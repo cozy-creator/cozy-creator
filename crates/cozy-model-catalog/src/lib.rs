@@ -319,18 +319,24 @@ mod tests {
     }
 
     #[test]
-    fn face_identity_refine_faces_embedder_declares_references_needs_rule() {
+    fn face_identity_requires_references_and_refine_embedder_slot() {
         let spec = &models::face_identity::SPEC;
+        let extract_ep = spec.entrypoint("extract_faces").expect("extract_faces entrypoint");
+        let extract_refs = extract_ep.fields.iter().find(|f| f.name == "references").expect("extract references");
+        assert!(extract_refs.required, "extract_faces.references must be required");
         let refine_ep = spec.entrypoint("refine_faces").expect("refine_faces entrypoint");
+        let refine_refs = refine_ep.fields.iter().find(|f| f.name == "references").expect("refine references");
+        assert!(refine_refs.required, "refine_faces.references must be required");
+
         let embedder_slot = refine_ep
             .slots
             .expect("refine_faces slots")
             .iter()
             .find(|s| s.name == "face_embedder")
             .expect("face_embedder slot");
-        assert!(!embedder_slot.required);
+        assert!(embedder_slot.required);
         assert_eq!(embedder_slot.default_ref, Some("fal/auraface@0.1.0"));
-        assert_eq!(embedder_slot.needs, Some("size(request.references) > 0"));
+        assert_eq!(embedder_slot.needs, None);
 
         let doc = spec.to_package_manifest_json();
         let refine_fn = doc["functions"]
@@ -345,9 +351,9 @@ mod tests {
             .iter()
             .find(|m| m["slot"] == "face_embedder")
             .expect("face_embedder model JSON");
-        assert_eq!(embedder_json["on_demand"], json!(true));
+        assert_eq!(embedder_json.get("on_demand"), None);
         assert_eq!(embedder_json["default"], json!("fal/auraface@0.1.0"));
-        assert_eq!(embedder_json["needs"], json!("size(request.references) > 0"));
+        assert_eq!(embedder_json.get("needs"), None);
     }
 
     #[test]

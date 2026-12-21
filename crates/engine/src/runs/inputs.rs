@@ -109,12 +109,13 @@ fn is_staged(raw: &str, staged: &BTreeSet<String>) -> bool {
     false
 }
 
-fn parse_request_schema(entry: &Value) -> Option<Struct> {
-    if let Some(req) = entry.get("request").filter(|r| r.get("fields").is_some()) {
-        return serde_json::from_value(req.clone()).ok();
-    }
-    let fields = entry.get("fields")?.clone();
-    serde_json::from_value(serde_json::json!({ "fields": fields })).ok()
+fn parse_request_schema(entry: &Value) -> Result<Option<Struct>, Refused> {
+    let invalid = |message: String| Refused { code: "package_interface_invalid", message, locked: None };
+    let entry = api::interface::normalized_function(entry).map_err(invalid)?;
+    let Some(req) = entry.get("request").filter(|r| r.get("fields").is_some()) else {
+        return Ok(None);
+    };
+    serde_json::from_value(req.clone()).map(Some).map_err(|e| invalid(e.to_string()))
 }
 
 fn lookup_retired_field(doc: &Value, key: &str) -> Option<String> {
@@ -214,7 +215,7 @@ pub(super) fn validate_request_inputs_with_interface(
     let Some(obj) = input.as_object() else {
         return Ok(());
     };
-    let schema = parse_request_schema(entry);
+    let schema = parse_request_schema(entry)?;
     let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
     check_retired_fields(interface, entry, package, declared, obj)?;
     let Some(schema) = schema else {
@@ -258,7 +259,7 @@ pub(super) fn validate_and_strip_request_with_interface(
     let Some(obj) = input.as_object_mut() else {
         return Ok(Vec::new());
     };
-    let schema = parse_request_schema(entry);
+    let schema = parse_request_schema(entry)?;
     let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
     check_retired_fields(interface, entry, package, declared, obj)?;
     let Some(schema) = schema else {

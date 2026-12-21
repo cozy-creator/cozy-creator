@@ -429,8 +429,8 @@ struct BlackwellAttnAttrs {
 template <bool kSparse, bool kReturnLse>
 cudaError_t ensure_blackwell_smem(cudaStream_t stream) {
     int dev = 0;
-    const cudaError_t err =
-        strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &dev);
+    const cudaError_t err = strassen::kernels::ensure_kernel_attrs_for_current_device(
+        BlackwellAttnAttrs<kSparse, kReturnLse>::kRegistrar, stream, &dev);
     if (err != cudaSuccess) {
         return err;
     }

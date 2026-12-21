@@ -1,7 +1,8 @@
 //! A package's manifest (`cozy.package/1`), as the Runtime describes it: the one place
 //! every Rust reader spells its paths. Each accessor is tolerant: a member absent, null or of
 //! another shape reads as absent, so no reader refuses a member it does not use.
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -45,27 +46,89 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Its App, `module:attribute` (legacy) or resolved from canonical `cozy.package/1` `package` / `module`.
+/// The application label for an already selected executor. A package can use another
+/// name for an existing native implementation without becoming a built-in package.
 pub fn application(document: &Value) -> Option<&str> {
-    if let Some(app) = document["application"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(app);
+    let canonical = document["format"] == crate::package_manifest::FORMAT;
+    let legacy = document["application"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if canonical && legacy.is_some() {
+        return None;
     }
-    if let Some(pkg) = document["package"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(builtin) = crate::builtins::find(pkg)
-    {
+    if !document["module"].is_null() {
+        return (document["module"].is_object() && document["family"].is_null()).then_some("wasm:app");
+    }
+    if legacy.is_some() {
+        return legacy;
+    }
+    let package = document["package"].as_str()?;
+    if let Some(builtin) = crate::builtins::find(package) {
+        if canonical && !document["family"].is_null() && document["family"] != builtin.spec.family_name() {
+            return None;
+        }
         return Some(builtin.application);
     }
-    if document.get("module").is_some_and(Value::is_object) {
-        return Some("wasm:app");
+    if !canonical || crate::model_ref::ModelId::parse(package).ok()?.to_string() != package {
+        return None;
     }
-    None
+    renamed_native_application(document)
+}
+
+/// Require an unambiguous embedded Strassen implementation. Never guess between
+/// shared families (H3 / Orbit, LLMs), or reinterpret a module as native code.
+fn renamed_native_application(document: &Value) -> Option<&'static str> {
+    let family = document["family"].as_str()?;
+    let mut candidates = crate::builtins::all().iter().filter(|b| b.model_family == Some(family));
+    let builtin = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    PackageManifest::validate_for_publish(document).ok()?;
+    if let Some(req) = cozy_req(document) {
+        crate::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION")).ok()?;
+    }
+    let parsed = Interface::parse(document).ok()?;
+    if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
+        return None;
+    }
+    let supported = builtin.interface();
+    for function in &parsed.callables {
+        let native = supported.callables.iter().find(|c| c.name == function.name)?;
+        let spec = builtin.spec.entrypoint(&function.name)?;
+        let declared = entrypoint(document, &function.name)?;
+        if (native.internal && !function.internal)
+            || (function.accelerator == Some(false) && native.accelerator != Some(false))
+            || declared.get("module").is_some_and(|m| m.as_str() != spec.module)
+            || declared.get("export").is_some_and(|e| e != spec.export.unwrap_or(spec.name))
+            || spec.fields.iter().any(|f| f.required && function.field(f.name).is_none())
+            || native.models.iter().any(|m| !m.on_demand && !function.models.iter().any(|s| s.param == m.param))
+        {
+            return None;
+        }
+        for field in &function.request.fields {
+            if native.field(&field.name)?.ty != field.ty {
+                return None;
+            }
+        }
+        for (slot, raw) in function.models.iter().zip(models(declared)) {
+            let expected = native.models.iter().find(|m| m.param == slot.param)?;
+            if slot.class != expected.class || slot.weights != expected.weights || (slot.on_demand && !expected.on_demand) {
+                return None;
+            }
+            // An explicit empty projection fetches the whole checkpoint. With no projection,
+            // Engine uses component_use. Only require the native slot's denoiser components.
+            if !expected.weights && !expected.on_demand && let Some(required) = expected.component_use.get("denoise") {
+                let selected = if raw.get("components").is_some() {
+                    slot.components.clone()
+                } else {
+                    slot.fetched_components()
+                };
+                if !selected.is_empty() && required.iter().any(|key| expected.components.contains(key) && !selected.contains(key)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(builtin.application)
 }
 
 /// Every entrypoint/function it declares, in its order (reads `functions` in `cozy.package/1` or `entrypoints`).
@@ -88,6 +151,7 @@ pub fn request(document: &Value, name: &str) -> Value {
     let Some(entry) = entrypoint(document, name) else {
         return Value::Null;
     };
+    let Ok(entry) = normalized_function(entry) else { return Value::Null };
     let mut request = entry["request"].clone();
     if entry["accelerator"] == Value::Bool(false) {
         request["accelerator"] = Value::Bool(false);
@@ -162,17 +226,134 @@ pub fn models(entry: &Value) -> &[Value] {
     entry["models"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// A model slot's path (`<entrypoint>.models.<param>`) or short `slot` name (`cozy.package/1`).
+/// Canonical read view for a function, shared by package validation, description and runtime.
+/// Keep the signed document and all extension fields intact. Borrow already normalized entries.
+pub fn normalized_function(entry: &Value) -> Result<Cow<'_, Value>, String> {
+    let function = name(entry).unwrap_or_default();
+    let invalid = |detail: &str| format!("function {function:?}: {detail}");
+    let mut view = Cow::Borrowed(entry);
+    if !entry["request"].is_null() && !entry["request"].is_object() {
+        return Err(invalid("request must be an object"));
+    }
+    let nested = &entry["request"]["fields"];
+    let flat = &entry["fields"];
+    if !flat.is_null() {
+        if !nested.is_null() && flat != nested {
+            return Err(invalid("fields and request.fields disagree"));
+        }
+        if let Some(fields) = view.to_mut().as_object_mut().and_then(|object| object.remove("fields")) {
+            view.to_mut()["request"]["fields"] = fields;
+        }
+    }
+    let fields = &view["request"]["fields"];
+    if !fields.is_null() {
+        let fields = fields.as_array().ok_or_else(|| invalid("request.fields must be an array"))?;
+        let mut names = BTreeSet::new();
+        for field in fields {
+            let name = field["name"].as_str().filter(|n| !n.trim().is_empty())
+                .ok_or_else(|| invalid("missing field name"))?;
+            if !names.insert(name) {
+                return Err(invalid(&format!("duplicate field {name:?}")));
+            }
+        }
+    }
+    let calls = entry["calls"].as_array().into_iter().flatten().enumerate()
+        .map(|(i, call)| (Some(i), call, call["function"].as_str().unwrap_or_default()));
+    for (index, scope, owner) in std::iter::once((None, entry, function)).chain(calls) {
+        if !scope["models"].is_null() && !scope["models"].is_array() {
+            return Err(invalid("models must be an array"));
+        }
+        let mut seen = BTreeSet::new();
+        for (i, slot) in models(scope).iter().enumerate() {
+            let (path, param) = checked_slot(owner, slot).map_err(|e| invalid(&e))?;
+            if !seen.insert(param) {
+                return Err(invalid(&format!("duplicate model slot {path:?}")));
+            }
+            if slot["slot"] == param && slot["path"] == path.as_ref() && slot.get("param").is_none() {
+                continue;
+            }
+            let scope = match index {
+                Some(i) => &mut view.to_mut()["calls"][i],
+                None => view.to_mut(),
+            };
+            let slot = &mut scope["models"][i];
+            slot["slot"] = Value::String(param.to_owned());
+            slot["path"] = Value::String(path.into_owned());
+            if let Some(slot) = slot.as_object_mut() {
+                slot.remove("param");
+            }
+        }
+    }
+    Ok(view)
+}
+
+/// Canonicalize an owned working copy before Engine promotes child slots.
+pub fn normalize_functions(document: &mut Value) -> Result<(), String> {
+    let key = if document[FUNCTIONS].is_array() { FUNCTIONS } else { ENTRYPOINTS };
+    if let Some(functions) = document.get_mut(key).and_then(Value::as_array_mut) {
+        for function in functions {
+            if let Cow::Owned(normalized) = normalized_function(function)? {
+                *function = normalized;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn slot_names(slot: &Value) -> Result<(Option<&str>, &str), String> {
+    let string = |key: &str| match slot.get(key) {
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if value.trim() == value => Ok(Some(value.as_str())),
+        None | Some(Value::Null) => Ok(None),
+        _ => Err(format!("invalid model slot {key}")),
+    };
+    let path = string("path")?;
+    let short = string("slot")?;
+    let legacy = string("param")?;
+    if let (Some(a), Some(b)) = (short, legacy) && a != b {
+        return Err(format!("model slot {a:?} disagrees with param {b:?}"));
+    }
+    let short = short.or(legacy);
+    let param = match path {
+        Some(p) => {
+            let (_, param) = p.split_once(".models.").filter(|(owner, _)| !owner.is_empty())
+                .ok_or_else(|| format!("invalid model path {p:?}"))?;
+            if let Some(short) = short && short != param {
+                return Err(format!("model slot {short:?} disagrees with path {p:?}"));
+            }
+            param
+        }
+        None => short.ok_or("missing model slot or path")?,
+    };
+    if param.is_empty() || param.contains('.') || param.trim() != param {
+        return Err(format!("invalid model slot parameter {param:?}"));
+    }
+    Ok((path, param))
+}
+
+fn checked_slot<'a>(function: &str, slot: &'a Value) -> Result<(Cow<'a, str>, &'a str), String> {
+    let (path, param) = slot_names(slot)?;
+    match path {
+        Some(p) if p.split_once(".models.").is_some_and(|(owner, _)| owner == function) => Ok((Cow::Borrowed(p), param)),
+        Some(p) => Err(format!("model path {p:?} does not belong to {function:?}")),
+        None if function.is_empty() => Err("a short model slot needs a function name".to_owned()),
+        None => Ok((Cow::Owned(format!("{function}.models.{param}")), param)),
+    }
+}
+
+/// Resolve a slot against its owning function before comparison, lookup or binding.
+pub fn full_slot_path<'a>(function: &str, slot: &'a Value) -> Result<Cow<'a, str>, String> {
+    checked_slot(function, slot).map(|(path, _)| path)
+}
+
+/// The spelling on the wire. Use [`full_slot_path`] for binding with an owning function.
 pub fn slot_path(slot: &Value) -> Option<&str> {
-    slot["path"].as_str().or_else(|| slot["slot"].as_str())
+    slot_names(slot).ok().map(|(path, name)| path.unwrap_or(name))
 }
 
 /// A model slot's parameter name, whether written as `path: "<fn>.models.<param>"` or `slot: "<param>"`.
 pub fn slot_param(slot: &Value) -> Option<&str> {
-    if let Some(short) = slot["slot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(short);
-    }
-    slot["path"].as_str()?.rsplit_once(".models.").map(|(_, p)| p)
+    slot_names(slot).ok().map(|(_, name)| name)
 }
 
 /// Whether it never opens a GPU (`accelerator: false`).
@@ -229,18 +410,10 @@ impl Slot {
     /// A declared slot, its parameter read from its path; why when it is not
     /// `<callable>.models.<param>`.
     pub fn read(raw: &Value) -> Result<Self, String> {
+        let (_, param) = slot_names(raw)?;
         let mut slot = Self::deserialize(raw).map_err(|e| e.to_string())?;
-        if slot.param.is_empty() {
-            slot.param = Self::param_of(&slot.path)?;
-        }
+        slot.param = param.to_string();
         Ok(slot)
-    }
-
-    fn param_of(path: &str) -> Result<String, String> {
-        match path.split_once(".models.") {
-            Some((callable, param)) if !callable.is_empty() && !param.is_empty() && !param.contains('.') => Ok(param.to_owned()),
-            _ => Err(format!("model path {path:?} is not <callable>.models.<parameter>")),
-        }
     }
 }
 
@@ -360,7 +533,7 @@ pub struct Callable {
     pub models: Vec<Slot>,
     #[serde(default, deserialize_with = "or_default")]
     pub request: Struct,
-    /// Canonical `cozy.package/1` top-level field list (merged into `request.fields` during `checked()`).
+    /// Legacy flat input. `Interface::parse` normalizes this into `request.fields` before decoding.
     #[serde(default, deserialize_with = "or_default")]
     pub fields: Vec<Field>,
     #[serde(default, deserialize_with = "or_default")]
@@ -696,7 +869,14 @@ impl Interface {
         };
         for raw in entrypoints(document) {
             let name = name(raw).unwrap_or_default().to_owned();
-            match Callable::deserialize(raw).map_err(|e| e.to_string()) {
+            let raw = match normalized_function(raw) {
+                Ok(raw) => raw,
+                Err(why) => {
+                    out.unavailable.push((name, why));
+                    continue;
+                }
+            };
+            match Callable::deserialize(raw.as_ref()).map_err(|e| e.to_string()) {
                 Ok(mut callable) => {
                     // Inherit package-level retired fields when not overridden per-function.
                     for (k, v) in &out.retired_fields {
@@ -705,10 +885,7 @@ impl Interface {
                             .entry(k.clone())
                             .or_insert_with(|| v.clone());
                     }
-                    match callable.checked() {
-                        Ok(callable) => out.callables.push(callable),
-                        Err(why) => out.unavailable.push((name, why)),
-                    }
+                    out.callables.push(callable);
                 }
                 Err(why) => out.unavailable.push((name, why)),
             }
@@ -787,36 +964,6 @@ impl Interface {
 }
 
 impl Callable {
-    fn checked(mut self) -> Result<Self, String> {
-        if self.request.fields.is_empty() && !self.fields.is_empty() {
-            self.request.fields = std::mem::take(&mut self.fields);
-        }
-        let prefix = format!("{}.models.", self.name);
-        for slot in &mut self.models {
-            if slot.path.is_empty() && !slot.param.is_empty() {
-                slot.path = format!("{prefix}{}", slot.param);
-                continue;
-            }
-            match slot.path.strip_prefix(&prefix) {
-                Some(param) if !param.is_empty() && !param.contains('.') => {
-                    slot.param = param.to_owned()
-                }
-                _ => {
-                    return Err(format!(
-                        "model path {:?} is not {prefix}<parameter>",
-                        slot.path
-                    ));
-                }
-            }
-        }
-        for slot in self.calls.iter_mut().flat_map(|call| &mut call.models) {
-            if slot.param.is_empty() {
-                slot.param = Slot::param_of(&slot.path)?;
-            }
-        }
-        Ok(self)
-    }
-
     /// A conversion reads `<input-model> [<org/model>]`: it has model slots and writes weights.
     pub fn is_conversion(&self) -> bool {
         !self.models.is_empty() && !self.weights_outputs.is_empty()

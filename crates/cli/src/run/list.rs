@@ -16,9 +16,9 @@ const SHOWN: u64 = 20;
 /// What `--json` keeps of a run in a list (`--full`: all of it): the table's facts, by the record's names.
 pub(crate) const FIELDS: &[&str] = &[
     "older", "machine", "unreadable", "runs.id", "runs.number", "runs.name", "runs.kind", "runs.target", "runs.project", "runs.project_id", "runs.machine",
-    "runs.status", "runs.retry", "runs.queue_position", "runs.waiting", "runs.progress", "runs.stalled", "runs.reason.code",
+    "runs.gpu_width", "runs.status", "runs.retry", "runs.queue_position", "runs.waiting", "runs.progress", "runs.stalled", "runs.reason.code",
     "runs.reason.message", "runs.created_at_ms", "runs.accepted_at_ms", "runs.started_at_ms", "runs.settled_at_ms",
-    "runs.execution_ms", "others.id", "others.name", "others.machine_number", "others.target", "others.machine", "others.status",
+    "runs.execution_ms", "others.id", "others.name", "others.machine_number", "others.target", "others.machine", "others.gpu_width", "others.status",
     "others.machine_state", "others.waiting", "others.reason.code", "others.reason.message", "others.accepted_at_ms",
     "others.started_at_ms", "others.settled_at_ms",
 ];
@@ -341,5 +341,52 @@ fn time(run: &Run) -> String {
         (_, Some(ms), _) => seconds(ms),
         (_, None, Some(at)) => run.settled_at_ms.map_or_else(|| "—".into(), |end| seconds(end.saturating_sub(at).max(0) as u64)),
         _ => "—".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_list_view_preserves_run_gpu_width_without_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(
+            true,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(dir.path()),
+                user_home: dir.path().to_path_buf(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-bg-2gpu",
+            "number": 7,
+            "name": "PRJ-7",
+            "kind": "call",
+            "target": "_/ltx-2.5/generate@0.4.0",
+            "hub": "https://tensorhub.com",
+            "machine": "pod-2gpu",
+            "status": "in_progress",
+            "created_at_ms": 1000,
+            "gpu_width": 2
+        }))
+        .unwrap();
+        let list = RunList {
+            runs: vec![run],
+            older: 0,
+            machine: Some("pod-2gpu".into()),
+            unreadable: vec![],
+            others: vec![],
+        };
+        let rendered = output::json_view(&ctx, &list, FIELDS).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(doc.pointer("/runs/0/gpu_width"), Some(&serde_json::json!(2)));
+        assert_eq!(doc.pointer("/runs/0/id"), Some(&serde_json::json!("run-bg-2gpu")));
+        output::view(&ctx, &list, FIELDS).unwrap();
     }
 }

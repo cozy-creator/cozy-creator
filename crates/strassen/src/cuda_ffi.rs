@@ -407,6 +407,67 @@ impl Drop for CtxPushGuard<'_> {
     }
 }
 
+/// Owned RAII retention lease on one CUDA device's primary context (`cuDeviceGet` +
+/// `cuDevicePrimaryCtxRetain` paired with `cuDevicePrimaryCtxRelease_v2` on drop, `cr-422`).
+/// Keeps the primary context alive for the full lifetime of dependent handles (such as
+/// `NcclProcessRankComm`) even on fresh workers where `varena` has not been opened yet.
+pub struct PrimaryCtxLease {
+    driver: CudaDriver,
+    dev: CuDevice,
+    ctx: CuContext,
+}
+
+// SAFETY: `CudaDriver` is `Send + Sync`; `CuDevice` is a handle and `CuContext` stays retained
+// until `Drop` releases the process-wide primary context reference count.
+unsafe impl Send for PrimaryCtxLease {}
+// SAFETY: CUDA primary context retention count is process-wide and thread-safe.
+unsafe impl Sync for PrimaryCtxLease {}
+
+impl PrimaryCtxLease {
+    /// Resolve `ordinal` via `cuDeviceGet`, retain its primary CUDA context, and verify it carries
+    /// no sticky fatal fault (`varena` poison state + `cuCtxSynchronize()`).
+    pub fn retain_checked(ordinal: c_int, op_name: &str) -> Result<Self> {
+        if let Some(mgr) = varena::GpuMemoryManager::get(ordinal) && mgr.is_poisoned() {
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: varena GPU memory manager on device {ordinal} is poisoned before {op_name}"
+            )));
+        }
+        let driver = CudaDriver::load()?;
+        let dev = driver.device_get(ordinal)?;
+        let ctx = driver.device_primary_ctx_retain(dev)?;
+        if ctx.is_null() {
+            // SAFETY: Balances `device_primary_ctx_retain(dev)`.
+            let _ = unsafe { driver.device_primary_ctx_release(dev) };
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: null primary context for device {ordinal}"
+            )));
+        }
+        let lease = Self { driver, dev, ctx };
+        lease.with_pushed(|| {
+            let Some(sync_fn) = lease.driver.cu_ctx_synchronize else {
+                return Ok(());
+            };
+            // SAFETY: `lease.ctx` is bound as current context on this thread by `with_pushed`.
+            CudaDriver::check_ctx_sync_result(ordinal, op_name, unsafe { sync_fn() })
+        })?;
+        Ok(lease)
+    }
+
+    /// Push this retained primary context onto the current thread for the duration of `f`.
+    pub fn with_pushed<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.ctx` stays retained in `self` until after `_push` drops.
+        let _push = unsafe { self.driver.ctx_push_current(self.ctx) }?;
+        f()
+    }
+}
+
+impl Drop for PrimaryCtxLease {
+    fn drop(&mut self) {
+        // SAFETY: Balances `device_primary_ctx_retain(self.dev)` after dependent handles drop.
+        let _ = unsafe { self.driver.device_primary_ctx_release(self.dev) };
+    }
+}
+
 impl CudaDriver {
     /// Load `nvcuda.dll` (Windows) or `libcuda.so.1` / `libcuda.so` (Linux) and resolve
     /// context/stream/graph/mem entrypoints.
@@ -1326,6 +1387,22 @@ impl CudaDriver {
         };
         // SAFETY: Caller guarantees an active CUDA context on the calling thread.
         check_cu("cuCtxSynchronize", unsafe { sync_fn() })
+    }
+
+    /// Classify a raw `cuCtxSynchronize()` `CUresult`: returns `Ok(())` on `0`,
+    /// `Error::DeviceFault("cuda_context_poisoned: ...")` ONLY on sticky fatal `CUresult` codes,
+    /// and regular non-poisoning [`check_cu`] (`OutOfMemory` / `Kernel`) on non-sticky errors.
+    fn check_ctx_sync_result(ordinal: c_int, op_name: &str, rc: c_int) -> Result<()> {
+        if rc == 0 {
+            return Ok(());
+        }
+        if crate::cuda_errors::is_sticky_cu_result(rc) || rc == 721 {
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: device {ordinal} primary context unhealthy before {op_name}: {}",
+                crate::cuda_errors::format_cu_error("cuCtxSynchronize", rc)
+            )));
+        }
+        check_cu("cuCtxSynchronize", rc)
     }
 
     /// # Safety
@@ -5930,12 +6007,29 @@ enum CudnnLaunchResult {
     InsufficientWorkspace(Option<Error>),
 }
 
+fn read_tl_cudnn_compile_stats(cudnn: &StrassenCudnnBundle) -> Option<[u64; 4]> {
+    let (f, mut u, mut c, mut h, mut d) = (cudnn.compile_stats?, 0i64, 0i64, 0i64, 0i64);
+    // SAFETY: Stack out-pointers are valid for the call; reads thread-local sidecar counters only.
+    (unsafe { f(1, &mut u, &mut c, &mut h, &mut d) } == 0).then_some([u.max(0) as u64, c.max(0) as u64, h.max(0) as u64, d.max(0) as u64])
+}
+struct CudnnCompileScope<'a>(&'a StrassenCudnnBundle, Option<[u64; 4]>);
+impl<'a> CudnnCompileScope<'a> { #[inline] fn enter(c: &'a StrassenCudnnBundle) -> Self { Self(c, read_tl_cudnn_compile_stats(c)) } }
+impl Drop for CudnnCompileScope<'_> {
+    #[inline] fn drop(&mut self) {
+        if let (Some(b), Some(a)) = (self.1, read_tl_cudnn_compile_stats(self.0)) {
+            crate::v1::telemetry::record_cudnn_compile(a[0].saturating_sub(b[0]), a[1].saturating_sub(b[1]), a[2].saturating_sub(b[2]), a[3].saturating_sub(b[3]));
+        }
+    }
+}
+
 fn launch_cudnn_with_ws(
+    cudnn: &StrassenCudnnBundle,
     init_ws: Option<&DeviceBuf>,
     stream: StreamHandle,
     query_ws: impl FnOnce() -> Option<usize>,
     mut launch: impl FnMut(*mut c_void, usize) -> CuResult,
 ) -> CudnnLaunchResult {
+    let _cudnn_tel = CudnnCompileScope::enter(cudnn);
     let (init_ptr, init_bytes) = init_ws
         .map_or((std::ptr::null_mut(), 0usize), |w| (w.ptr() as *mut c_void, w.bytes()));
     let rc = launch(init_ptr, init_bytes);
@@ -5958,12 +6052,14 @@ fn launch_cudnn_with_ws(
 }
 
 fn launch_cudnn_with_scratch_and_ws(
+    cudnn: &StrassenCudnnBundle,
     init_scratch: Option<(u64, usize)>,
     init_ws: &DeviceBuf,
     stream: StreamHandle,
     query: impl FnOnce() -> Option<(usize, usize)>,
     mut launch: impl FnMut(*mut c_void, usize, *mut c_void, usize) -> CuResult,
 ) -> CudnnLaunchResult {
+    let _cudnn_tel = CudnnCompileScope::enter(cudnn);
     let (init_s_ptr, init_s_bytes) =
         init_scratch.map_or((std::ptr::null_mut(), 0usize), |(p, b)| (p as *mut c_void, b));
     let (init_w_ptr, init_w_bytes) = (init_ws.ptr() as *mut c_void, init_ws.bytes());
@@ -6039,6 +6135,14 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
+    if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 { return Err(Error::Config(format!("invalid cuDNN SDPA dims (B={batch}, H_q={h_q}, H_kv={h_kv}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"))); }
+    let (has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = bias.map_or((0, 0, 0, 0, 0, 0), |b| (1, b.dims[0], b.dims[1], b.dims[2], b.dims[3], i32::from(b.is_f32)));
+    Ok(StrassenCudnnSdpaDesc { dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 }, batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal), q_batch_stride: strides[0], q_seq_stride: strides[1], k_batch_stride: strides[2], k_seq_stride: strides[3], v_batch_stride: strides[4], v_seq_stride: strides[5], o_batch_stride: strides[6], o_seq_stride: strides[7], has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32 })
+}
+
 /// Advisory live persistent cuDNN shared scratch bytes (`0`: shared per-device cuDNN fallback
 /// scratch was deleted in P0.37; every cuDNN op uses caller-owned workspace/scratch).
 pub fn cudnn_scratch_bytes(_device: i32) -> usize {
@@ -6103,6 +6207,14 @@ impl StrassenKernelOps {
     #[inline]
     pub fn sidecar(&self) -> &KernelSidecarBundle {
         &self.sidecar
+    }
+
+    /// Configure the persistent on-disk cuDNN plan cache directory in the loaded sidecar (`P1.6`).
+    pub fn set_cudnn_cache_dir(&self, dir: &Path) -> Result<()> {
+        let Some(f) = self.sidecar.cudnn().and_then(|c| c.set_cache_dir) else { return Ok(()); };
+        let s = dir.to_string_lossy();
+        // SAFETY: UTF-8 path bytes are valid for the duration of the FFI call.
+        check_cu("cudnn_set_cache_dir", unsafe { f(s.as_ptr(), s.len()) })
     }
 
     #[inline]
@@ -6327,6 +6439,7 @@ impl StrassenKernelOps {
             )
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -6386,6 +6499,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_conv3d_f16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -6452,6 +6566,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_ndhwc_*".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -6518,6 +6633,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_*_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -6558,6 +6674,7 @@ impl StrassenKernelOps {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Kernel("loaded sidecar does not export strassen_cudnn_sdpa_* symbols".into())
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         let rc = unsafe {
             (cudnn.sdpa_prepare)(
@@ -6580,48 +6697,22 @@ impl StrassenKernelOps {
         check_cu("cudnn_sdpa_prepare", rc)
     }
 
-    /// Query exact `cudnn-frontend` SDPA workspace bytes (MHA/GQA, optional row_bias, BF16/FP16)
-    /// with zero GPU alloc. Returns `Ok(None)` when cuDNN is unavailable or declines the shape
-    /// (never fabricates `0`).
+    /// Query exact `cudnn-frontend` SDPA workspace bytes (zero GPU alloc) with eager-identical
+    /// [`StrassenCudnnSdpaDesc`] & [`classify_cudnn_plan_ws_status`] semantics.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_workspace_bytes(
-        &self,
-        batch: i32,
-        h_q: i32,
-        h_kv: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        causal: bool,
-        has_bias: bool,
-        is_f16: bool,
+        &self, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32,
+        strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>, is_f16: bool,
     ) -> Result<Option<u64>> {
-        if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 {
-            return Ok(None);
-        }
-        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
-        let (q_s, kv_s) = (i64::from(h_q) * i64::from(head_dim), i64::from(h_kv) * i64::from(head_dim));
-        if !has_bias && h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
-            // SAFETY: Validated positive dims/strides; sidecar workspace query performs zero GPU allocation.
-            let ws = unsafe { f(batch, h_q, seq_q, seq_k, head_dim, q_s, kv_s, kv_s, q_s, c_int::from(causal)) };
-            return Ok((ws >= 0).then_some(ws as u64));
-        }
-        let desc = StrassenCudnnSdpaDesc {
-            dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 },
-            batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal),
-            q_batch_stride: -1, q_seq_stride: q_s, k_batch_stride: -1, k_seq_stride: kv_s,
-            v_batch_stride: -1, v_seq_stride: kv_s, o_batch_stride: -1, o_seq_stride: q_s,
-            has_bias: i32::from(has_bias),
-            bias_b: i32::from(has_bias),
-            bias_h: i32::from(has_bias),
-            bias_q: i32::from(has_bias),
-            bias_k: if has_bias { seq_k } else { 0 },
-            bias_is_f32: 0,
-        };
+        let Some(cudnn) = self.sidecar.cudnn() else { return Err(Error::Kernel("cuDNN not loaded: sidecar lacks cuDNN symbols".into())); };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        // SAFETY: Zero-arg pure C probe in `cudnn_fe.cpp` (`strassen_cudnn_loader::ensure_loaded`).
+        if unsafe { (cudnn.sdpa_available)() == 0 } { return Err(Error::Unsupported("cuDNN not loaded (libcudnn.so.9 unavailable)".into())); }
+        let desc = build_cudnn_sdpa_plan_desc(is_f16, batch, h_q, h_kv, seq_q, seq_k, head_dim, strides, causal, bias)?;
         let mut ws: usize = 0;
-        // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU allocation.
+        // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU alloc.
         let rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut ws) };
-        Ok((rc == 0).then_some(ws as u64))
+        classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", rc, ws)
     }
 
     /// Query exact `cudnn-frontend` Conv2d workspace + layout-transpose scratch bytes (zero GPU alloc).
@@ -6630,9 +6721,11 @@ impl StrassenKernelOps {
         &self, n: i32, c_in: i32, h_in: i32, w_in: i32, c_out: i32, kh: i32, kw: i32,
         sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, is_nhwc: bool, is_f16: bool,
     ) -> Result<Option<u64>> {
-        let Some(f) = self.sidecar.cudnn().and_then(|c| if is_f16 { c.conv2d_f16_workspace_bytes } else { c.conv2d_workspace_bytes }) else {
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let Some(f) = (if is_f16 { cudnn.conv2d_f16_workspace_bytes } else { cudnn.conv2d_workspace_bytes }) else {
             return Ok(None);
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         let mut scratch: usize = 0;
         // SAFETY: Sidecar Conv2d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
         let ws = unsafe { f(n, c_in, h_in, w_in, c_out, kh, kw, sh, sw, ph, pw, dh, dw, c_int::from(is_nhwc), &mut scratch) };
@@ -6646,7 +6739,9 @@ impl StrassenKernelOps {
         st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32, dlt: i32, dlh: i32, dlw: i32,
         dtype_code: c_int, is_ndhwc: bool,
     ) -> Result<Option<u64>> {
-        let Some(f) = self.sidecar.cudnn().and_then(|c| c.conv3d_workspace_bytes) else { return Ok(None); };
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let Some(f) = cudnn.conv3d_workspace_bytes else { return Ok(None); };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         let mut scratch: usize = 0;
         // SAFETY: Sidecar 5D Conv3d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
         let ws = unsafe { f(n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, c_int::from(is_ndhwc), &mut scratch) };
@@ -6678,6 +6773,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         if let Some(cudnn) = self.sidecar.cudnn() {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -6821,6 +6917,7 @@ impl StrassenKernelOps {
             && let Some(func) = cudnn.sdpa_f16
         {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -6927,6 +7024,7 @@ impl StrassenKernelOps {
         workspace: Option<&DeviceBuf>,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_f16", batch, heads, seq_q, seq_k, head_dim)?;
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_f16".into())
         })?;
@@ -6934,6 +7032,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_f16".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             workspace,
             stream,
             || {
@@ -7011,6 +7110,7 @@ impl StrassenKernelOps {
         v_seq_stride: i64,
         o_seq_stride: i64,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_prepare", batch, heads, seq_q, seq_k, head_dim)?;
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Unsupported(
                 "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
@@ -7021,6 +7121,7 @@ impl StrassenKernelOps {
                 "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
             )
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7067,10 +7168,12 @@ impl StrassenKernelOps {
         workspace: Option<&DeviceBuf>,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_bf16", batch, heads, seq_q, seq_k, head_dim)?;
         if let Some(cudnn) = self.sidecar.cudnn()
             && let Some(func) = cudnn.sdpa_causal_bf16
         {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -7182,6 +7285,7 @@ impl StrassenKernelOps {
         let func = cudnn.conv2d_prepare.ok_or_else(|| {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_prepare".into())
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/kernel metadata for NHWC Graph plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7225,6 +7329,7 @@ impl StrassenKernelOps {
                 "loaded sidecar does not export cudnn_conv2d_nhwc_prepare".into(),
             )
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/kernel metadata for native NHWC Graph plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7271,6 +7376,7 @@ impl StrassenKernelOps {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_nhwc_bf16".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -7325,6 +7431,7 @@ impl StrassenKernelOps {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_bf16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -7380,6 +7487,7 @@ impl StrassenKernelOps {
             )
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -7432,6 +7540,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -7804,6 +7913,7 @@ impl StrassenKernelOps {
         scale: f32,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("flash_attention_d128_causal", batch, heads, seq_q, seq_k, head_dim)?;
         let func = self.ew().flash_sdpa_d128_causal.ok_or_else(|| {
             Error::Unsupported(
                 "loaded sidecar does not export flash_attention_d128_causal; rebuild sidecar".into(),
@@ -7837,6 +7947,18 @@ impl StrassenKernelOps {
         check_cu("flash_attention_d128_causal", rc)?;
         crate::v1::telemetry::inc_attn_fa2_causal_d128();
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn raw_flash_sdpa_d128_causal_rc(
+        &self, q: CuDevicePtr, k: CuDevicePtr, v: CuDevicePtr, out: CuDevicePtr,
+        batch: i32, heads: i32, seq_q: i32, seq_k: i32, head_dim: i32,
+        qs: i64, ks: i64, vs: i64, os: i64, scale: f32, stream: StreamHandle,
+    ) -> Result<CuResult> {
+        let func = self.ew().flash_sdpa_d128_causal.ok_or_else(|| Error::Unsupported("sidecar lacks flash_attention_d128_causal".into()))?;
+        // SAFETY: Caller supplies valid device buffers for direct sidecar launch-guard verification.
+        Ok(unsafe { func(q as *const c_void, k as *const c_void, v as *const c_void, out as *mut c_void, batch, heads, seq_q, seq_k, head_dim, qs, ks, vs, os, scale, stream.raw()) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14066,6 +14188,7 @@ impl StrassenConvVaeOps {
             return false;
         };
         let stride = (heads * head_dim) as i64;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Pre-finalizes cuDNN 9 SDPA execution plan for contiguous `[B, S, H, D]`.
         unsafe {
             (cudnn.sdpa_prepare)(
@@ -14105,6 +14228,7 @@ impl StrassenConvVaeOps {
         let Some(prepare) = cudnn.conv2d_prepare else {
             return false;
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Pre-finalizes cuDNN 9 NHWC Graph Conv2d plan outside capture.
         unsafe {
             prepare(
@@ -14234,6 +14358,7 @@ impl StrassenConvVaeOps {
             && let Some(func_ex) = cudnn.conv2d_f16_ex
         {
             let outcome = launch_cudnn_with_scratch_and_ws(
+                cudnn,
                 Some((im2col_buf.ptr(), im2col_buf.bytes())),
                 cublas_ws,
                 stream,
@@ -14487,6 +14612,7 @@ impl StrassenConvVaeOps {
             && let Some(func_ex) = cudnn.conv2d_bf16_ex
         {
             let outcome = launch_cudnn_with_scratch_and_ws(
+                cudnn,
                 Some((im2col_buf.ptr(), im2col_buf.bytes())),
                 cublas_ws,
                 stream,
@@ -15165,6 +15291,7 @@ impl StrassenConvVaeOps {
                 && let Some(cudnn) = self.sidecar.cudnn()
             {
                 let outcome = launch_cudnn_with_ws(
+                    cudnn,
                     None,
                     stream,
                     || {
@@ -15258,6 +15385,7 @@ impl StrassenConvVaeOps {
                 && let Some(func) = cudnn.sdpa_f16
             {
                 let outcome = launch_cudnn_with_ws(
+                    cudnn,
                     None,
                     stream,
                     || {
@@ -17161,6 +17289,7 @@ impl StrassenKernelOps {
         }) else {
             return Ok(false);
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
 
         let (bias_ptr, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = match bias {
             Some((ptr, b_key)) => (
@@ -17174,36 +17303,12 @@ impl StrassenKernelOps {
             None => (std::ptr::null(), 0, 0, 0, 0, 0),
         };
 
-        // Plan & query the exact workspace bytes for this complete SDPA descriptor (GQA,
-        // explicit batch/seq strides, causal, bias shape & dtype) before launching.
-        let desc = StrassenCudnnSdpaDesc {
-            dtype: if is_f16 {
-                StrassenCudnnSdpaDesc::DTYPE_F16
-            } else {
-                StrassenCudnnSdpaDesc::DTYPE_BF16
-            },
-            batch,
-            h_q,
-            h_kv,
-            seq_q,
-            seq_k,
-            head_dim,
-            causal: i32::from(causal),
-            q_batch_stride,
-            q_seq_stride,
-            k_batch_stride,
-            k_seq_stride,
-            v_batch_stride,
-            v_seq_stride,
-            o_batch_stride,
-            o_seq_stride,
-            has_bias: i32::from(bias.is_some()),
-            bias_b,
-            bias_h,
-            bias_q,
-            bias_k,
-            bias_is_f32,
-        };
+        // Plan & query workspace bytes via the single shared Stage-2/eager SDPA descriptor builder.
+        let desc = build_cudnn_sdpa_plan_desc(
+            is_f16, batch, h_q, h_kv, seq_q, seq_k, head_dim,
+            [q_batch_stride, q_seq_stride, k_batch_stride, k_seq_stride, v_batch_stride, v_seq_stride, o_batch_stride, o_seq_stride],
+            causal, bias.map(|(_, k)| k),
+        )?;
         let mut needed_ws: usize = 0;
         // SAFETY: `desc` and `needed_ws` are valid stack values for the duration of the call;
         // `cudnn.sdpa_prepare_desc` performs zero GPU allocations and returns exact workspace bytes.
@@ -18373,6 +18478,18 @@ pub struct GgmlRopeLaunch {
     pub inplace: bool,
 }
 
+/// Validate bottom-right causal SDPA sequence geometry (`seq_q <= seq_k`) and positive dims
+/// so neither cuDNN causal SDPA nor `flash_attention_d128_causal` can silently write zero rows.
+fn validate_causal_sdpa_dims(op: &'static str, batch: i32, heads: i32, seq_q: i32, seq_k: i32, head_dim: i32) -> Result<()> {
+    if batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 {
+        return Err(Error::Config(format!("{op} requires positive dims (got B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})")));
+    }
+    if seq_q > seq_k {
+        return Err(Error::Unsupported(format!("{op} requires seq_q <= seq_k for bottom-right causal mask (got S_q={seq_q}, S_k={seq_k})")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod perf_fuse_ffi_tests {
     use super::*;
@@ -18593,6 +18710,30 @@ mod perf_fuse_ffi_tests {
                 .expect_err("non-801 CUDA error must return Err, never Ok(false)");
             assert!(err.to_string().contains(sym), "expected {sym} for CUresult {rc}, got: {err}");
         }
+
+        assert_eq!((classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", 0, 65536).unwrap(), classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", CUDA_ERROR_NOT_SUPPORTED, 0).unwrap()), (Some(65536), None));
+        for rc in [1, CUDA_ERROR_MEMORY_ALLOCATION, 700, 719, 999] { assert!(classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", rc, 0).is_err(), "rc={rc} must return Err"); }
+    }
+    #[test]
+    fn row_bias_plan_tag_builds_identical_cudnn_sdpa_desc_as_eager() {
+        let tag = "sdpa:b=2,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=0,dtype=bf16,bias=1,bias_shape=2x1x4096x4096,bias_dtype=f32,qs=3072,ks=1024,vs=1024,os=3072,qbs=12582912,kbs=4194304,vbs=4194304,obs=12582912,backend=auto";
+        let crate::toolkit::plan::ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } = crate::toolkit::plan::parse_vendor_plan_tag(tag).unwrap() else { unreachable!() };
+        assert!(has_bias && bias_dims == Some([2, 1, 4096, 4096]) && bias_dtype == Some(crate::v1::tensor::DType::F32));
+        let plan_desc = build_cudnn_sdpa_plan_desc(dtype == crate::v1::tensor::DType::Fp16, b, hq, hkv, sq, sk, d, strides, causal, Some(CudnnSdpaBiasKey { dims: bias_dims.unwrap(), is_f32: bias_dtype == Some(crate::v1::tensor::DType::F32) })).unwrap();
+        let eager_desc = build_cudnn_sdpa_plan_desc(false, 2, 24, 8, 4096, 4096, 128, [4096 * 3072, 3072, 4096 * 1024, 1024, 4096 * 1024, 1024, 4096 * 3072, 3072], false, Some(CudnnSdpaBiasKey { dims: [2, 1, 4096, 4096], is_f32: true })).unwrap();
+        let f = |x: &StrassenCudnnSdpaDesc| -> [i64; 22] { [i64::from(x.dtype), i64::from(x.batch), i64::from(x.h_q), i64::from(x.h_kv), i64::from(x.seq_q), i64::from(x.seq_k), i64::from(x.head_dim), i64::from(x.causal), x.q_batch_stride, x.q_seq_stride, x.k_batch_stride, x.k_seq_stride, x.v_batch_stride, x.v_seq_stride, x.o_batch_stride, x.o_seq_stride, i64::from(x.has_bias), i64::from(x.bias_b), i64::from(x.bias_h), i64::from(x.bias_q), i64::from(x.bias_k), i64::from(x.bias_is_f32)] };
+        assert_eq!((f(&plan_desc), plan_desc.bias_is_f32), (f(&eager_desc), 1));
+    }
+
+    #[test]
+    fn causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims() {
+        assert!(validate_causal_sdpa_dims("flash_attention_d128_causal", 1, 4, 64, 64, 128).is_ok());
+        assert!(validate_causal_sdpa_dims("flash_attention_d128_causal", 2, 4, 37, 113, 128).is_ok());
+        assert!(matches!(validate_causal_sdpa_dims("flash_attention_d128_causal", 1, 4, 65, 64, 128), Err(Error::Unsupported(_))));
+        assert!(matches!(validate_causal_sdpa_dims("cudnn_sdpa_causal_bf16", 1, 4, 16, 8, 128), Err(Error::Unsupported(_))));
+        for (b, h, sq, sk, d) in [(0, 4, 8, 8, 128), (1, 0, 8, 8, 128), (1, 4, 0, 8, 128), (1, 4, 8, 0, 128), (1, 4, 8, 8, 0)] {
+            assert!(matches!(validate_causal_sdpa_dims("flash_attention_d128_causal", b, h, sq, sk, d), Err(Error::Config(_))));
+        }
     }
 }
 
@@ -18743,5 +18884,18 @@ mod conv2d_fallback_tests {
         let ptr = backing.as_ptr();
         let slab = RegisteredHostSlab::register_or_fallback(None, backing);
         assert!(!slab.is_cuda_registered() && slab.len() == 4096 && slab.as_ptr() == ptr && slab.as_slice()[0] == 0x5A);
+    }
+
+    #[test]
+    fn cr422_ctx_sync_classifier_only_poisons_on_sticky_cu_results() {
+        assert!(CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 0).is_ok());
+        for sticky in [214, 700, 709, 710, 719, 721, 999] {
+            let err = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", sticky).unwrap_err();
+            assert!(err.is_device_fault() && err.to_string().contains("cuda_context_poisoned"), "code {sticky}: {err}");
+        }
+        let oom = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 2).unwrap_err();
+        assert!(oom.is_oom() && !oom.is_device_fault());
+        let non_sticky = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 900).unwrap_err();
+        assert!(!non_sticky.is_device_fault() && !non_sticky.to_string().contains("cuda_context_poisoned"));
     }
 }

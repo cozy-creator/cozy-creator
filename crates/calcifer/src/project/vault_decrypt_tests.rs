@@ -72,10 +72,14 @@ fn legacy_missing_media_is_skipped_but_live_external_link_is_refused() {
 #[test]
 fn decrypt_recovery_and_plain_retention() {
     let owned = tempfile::tempdir().unwrap();
+    let home_dir = owned.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", FIXTURE, "--nocapture"])
         .env("COZY_DECRYPT_FIXTURE", owned.path())
-        .env("TENSORFS_HOME", owned.path().join("tensorfs"))
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("LOCALAPPDATA", &home_dir)
         .output().unwrap();
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));

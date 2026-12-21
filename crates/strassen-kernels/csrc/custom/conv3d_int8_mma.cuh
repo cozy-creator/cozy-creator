@@ -317,7 +317,8 @@ inline cudaError_t launch_conv(const ConvParams &p, cudaStream_t stream) {
   auto kernel = conv3d_int8_mma_kernel<OutT, BM, BN, BK, WM, WN, STAGES>;
   constexpr size_t smem = ConvKernelAttrs<OutT, BM, BN, BK, WM, WN, STAGES>::kSmem;
   int device = 0;
-  const cudaError_t e = strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+  const cudaError_t e = strassen::kernels::ensure_kernel_attrs_for_current_device(
+      ConvKernelAttrs<OutT, BM, BN, BK, WM, WN, STAGES>::kRegistrar, stream, &device);
   if (e != cudaSuccess) return e;
   if (!ConvKernelAttrs<OutT, BM, BN, BK, WM, WN, STAGES>::kRegistrar.is_configured(device)) {
     return cudaErrorInvalidConfiguration;

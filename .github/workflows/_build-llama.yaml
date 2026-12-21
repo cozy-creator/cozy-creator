@@ -394,25 +394,36 @@ jobs:
             linux-x86_64)
               fetch_redist "$cuda_base/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.51-archive.tar.xz" "539edc1056e44d319f2112e9971c6415d78d4dde04b3f6ffbd20ec808e718526" libcudart.so.13
               fetch_redist "$cuda_base/libcublas/linux-x86_64/libcublas-linux-x86_64-13.3.0.5-archive.tar.xz" "9f3c23d55b098d9159c435db59f228df79493152a778d4d367e7d60470d8c64b" libcublas.so.13 libcublasLt.so.13
+              fetch_redist "$cuda_base/cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-13.2.51-archive.tar.xz" "5a1897196b0276a82969db61ff4b3cd8d91fcf354f616945ed927f7224485083" libnvrtc.so.13 libnvrtc-builtins.so.13.2
               fetch_redist "$cudnn_base/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz" "2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6" \
                 libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9
               ;;
             linux-sbsa)
               fetch_redist "$cuda_base/cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.2.51-archive.tar.xz" "379363621c59c8d6faeea2f7a527eae91fc7db8cb2121cb42fe7972a48462f67" libcudart.so.13
               fetch_redist "$cuda_base/libcublas/linux-sbsa/libcublas-linux-sbsa-13.3.0.5-archive.tar.xz" "edadce2ec8d997ffb08f5a1c4ee6b1d14a2c883f2aa11e1d3208b4f077d9225f" libcublas.so.13 libcublasLt.so.13
+              fetch_redist "$cuda_base/cuda_nvrtc/linux-sbsa/cuda_nvrtc-linux-sbsa-13.2.51-archive.tar.xz" "fae41bccac873951144119e94ab2ebd50d188d382129110eecb382c8fdefbabf" libnvrtc.so.13 libnvrtc-builtins.so.13.2
               fetch_redist "$cudnn_base/cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz" "1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518" \
                 libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9
               ;;
             *) echo "::error::unsupported CUDA_ARCH '$CUDA_ARCH'"; exit 1 ;;
           esac
 
-          # Keep the runtime archive lean: never bundle ~100 MiB NVRTC (NVIDIA's built-in
-          # cuDNN 9 `libcudnn_engines_runtime_compiled.so.9` does not depend on libnvrtc).
-          if find "$stage" -maxdepth 2 -iname '*nvrtc*' | grep -q .; then
-            echo "::error::unexpected NVRTC library bundled in $stage"
-            find "$stage" -maxdepth 2 -ls
-            exit 1
-          fi
+          # cuDNN 9 `libcudnn_engines_runtime_compiled.so.9` dlopens `libnvrtc.so.13` via
+          # `libcudnn_graph.so.9` (`nvrtcHelper::load()`), which dlopens `libnvrtc-builtins.so.13.2`
+          # (Owner decision 2026-12-20: runtime compilation allowed). Verify both NVRTC libraries
+          # are staged beside cuDNN with `$ORIGIN` RPATH so driver-only hosts find them without a
+          # CUDA Toolkit.
+          for nvrtc_lib in libnvrtc.so.13 libnvrtc-builtins.so.13.2; do
+            [ -f "$stage/$nvrtc_lib" ] || { echo "::error::missing bundled $nvrtc_lib in $stage"; exit 1; }
+            nvrtc_dyn="$(readelf -d "$stage/$nvrtc_lib")"
+            if ! printf '%s\n' "$nvrtc_dyn" | grep -E 'RPATH|RUNPATH' | grep -F '$ORIGIN' >/dev/null; then
+              echo "::error::$stage/$nvrtc_lib missing \$ORIGIN RPATH"; exit 1
+            fi
+            nvrtc_ldd="$(LD_LIBRARY_PATH="$cuda_stub_dir" ldd "$stage/$nvrtc_lib")"
+            if printf '%s\n' "$nvrtc_ldd" | grep -iE 'libpython|libtorch|not found'; then
+              echo "::error::$stage/$nvrtc_lib has forbidden or unresolved dynamic deps:"; printf '%s\n' "$nvrtc_ldd"; exit 1
+            fi
+          done
 
           for elf in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
             [ -L "$elf" ] && continue
@@ -571,6 +582,20 @@ jobs:
             }
           } finally { $CudnnArc.Dispose(); Remove-Item -Force $CudnnZip -ErrorAction SilentlyContinue }
 
+          $NvrtcZip = Join-Path $env:RUNNER_TEMP "cuda_nvrtc-win.zip"
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $NvrtcZip "$Base/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.2.51-archive.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download cuda_nvrtc" }
+          if ((Get-FileHash -Path $NvrtcZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne "e85d74221e685fd12040b129eb0f91055b34f9149651cf5259079e21ba690897") { throw "SHA-256 mismatch for cuda_nvrtc" }
+          $NvrtcDlls = @("nvrtc64_130_0.dll","nvrtc-builtins64_132.dll")
+          $NvrtcArc = [System.IO.Compression.ZipFile]::OpenRead($NvrtcZip)
+          try {
+            foreach ($Dll in $NvrtcDlls) {
+              $Entry = $NvrtcArc.Entries | Where-Object { $_.FullName -like "*/bin/x64/$Dll" } | Select-Object -First 1
+              if (-not $Entry) { throw "Missing $Dll in cuda_nvrtc archive" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $CudaBinX64 $Dll), $true)
+            }
+          } finally { $NvrtcArc.Dispose(); Remove-Item -Force $NvrtcZip -ErrorAction SilentlyContinue }
+
           $env:CUDA_PATH = $CudaRoot
           $env:PATH = "$(Join-Path $CudaRoot 'bin');$CudaBinX64;$(Join-Path $CudaRoot 'nvvm\bin');$($env:PATH)"
           $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -582,7 +607,7 @@ jobs:
           $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
           if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force $StageDir }
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-          foreach ($Dll in (@("cublasLt64_13.dll","cublas64_13.dll","cudart64_13.dll") + $CudnnDlls)) {
+          foreach ($Dll in (@("cublasLt64_13.dll","cublas64_13.dll","cudart64_13.dll") + $NvrtcDlls + $CudnnDlls)) {
             Copy-Item -LiteralPath (Join-Path $CudaBinX64 $Dll) -Destination (Join-Path $StageDir $Dll) -Force
           }
 
@@ -599,11 +624,14 @@ jobs:
           $LlamaDlls = @("llama.dll","mtmd.dll","ggml.dll","ggml-base.dll","ggml-cpu.dll","ggml-cuda.dll")
           foreach ($Dll in $LlamaDlls) { Copy-Item -LiteralPath (Join-Path $LlamaInstallDir "bin\$Dll") -Destination (Join-Path $StageDir $Dll) -Force }
 
-          # Keep the runtime archive lean: never bundle ~100 MiB NVRTC (NVIDIA's built-in
-          # cuDNN 9 `cudnn_engines_runtime_compiled64_9.dll` does not depend on nvrtc).
-          $ForbiddenFiles = @(Get-ChildItem -LiteralPath $StageDir -File | Where-Object { $_.Name -match '(?i)nvrtc' })
-          if ($ForbiddenFiles.Count -gt 0) {
-            throw "Unexpected NVRTC DLL bundled in ${StageDir}: $(($ForbiddenFiles | ForEach-Object Name) -join ', ')"
+          # cuDNN 9 `cudnn_engines_runtime_compiled64_9.dll` loads `nvrtc64_130_0.dll` via
+          # `cudnn_graph64_9.dll` (`nvrtcHelper::load()`), which loads `nvrtc-builtins64_132.dll`
+          # (Owner decision 2026-12-20: runtime compilation allowed). Verify both NVRTC DLLs are
+          # staged beside cuDNN so driver-only Windows hosts run without a CUDA Toolkit.
+          foreach ($Dll in $NvrtcDlls) {
+            if (-not (Test-Path -LiteralPath (Join-Path $StageDir $Dll))) {
+              throw "Missing bundled NVRTC DLL '${Dll}' in ${StageDir}"
+            }
           }
 
           foreach ($Name in (@("cozy-llama.exe") + $LlamaDlls)) {

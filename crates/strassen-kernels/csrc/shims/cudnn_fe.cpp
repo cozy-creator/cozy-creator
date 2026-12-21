@@ -13,12 +13,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -29,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -38,9 +44,6 @@
 #include "export.h"
 #include "kernel_table.hpp"
 
-#ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
-#define CUDNN_FRONTEND_SKIP_JSON_LIB
-#endif
 #ifndef NV_CUDNN_DISABLE_EXCEPTION
 #define NV_CUDNN_DISABLE_EXCEPTION
 #endif
@@ -74,6 +77,7 @@ constexpr size_t kMaxCachedPlans = 512;
 constexpr size_t kMaxCachedPlanBytesPerPool = 64u * 1024u * 1024u;
 constexpr size_t kEstimatedPlanDescBytes = 256u * 1024u;
 constexpr size_t kEstimatedNegativeEntryBytes = 4u * 1024u;
+constexpr size_t kMaxDiskPlanBlobBytes = 64u * 1024u * 1024u, kMaxIdleHandlesPerDevice = 8u;
 constexpr int64_t kMaxTotalWorkspaceBytes = 256LL * 1024LL * 1024LL;
 
 // Subclass `fe::graph::Graph` strictly to read the protected frontend-subtree workspace size
@@ -82,6 +86,7 @@ constexpr int64_t kMaxTotalWorkspaceBytes = 256LL * 1024LL * 1024LL;
 class StrassenFeGraph : public fe::graph::Graph {
 public:
     int64_t fe_workspace_bytes() const { return get_fe_workspace_size_subtree(); }
+    int64_t selected_backend_workspace_bytes() const { return selected_plan_is_valid() ? plans.execution_plans[static_cast<size_t>(plans.candidate)]->getWorkspaceSize() : -1; }
 
     bool selected_plan_is_valid() const {
         return plans.candidate >= 0 &&
@@ -147,6 +152,9 @@ inline size_t fnv1a_hash(const void* data, size_t len) {
     }
     return static_cast<size_t>(h);
 }
+inline uint64_t fnv1a_hash_seeded(const void* data, size_t len, uint64_t h) {
+    const auto* p = static_cast<const uint8_t*>(data); for (size_t i = 0; i < len; ++i) { h ^= p[i]; h *= 0x100000001b3ULL; } return h;
+}
 
 struct SdpaPlanKey {
     int device, dt, batch, h_q, h_kv, seq_q, seq_k, head_dim;
@@ -183,6 +191,8 @@ inline fe::DataType_t to_fe_dt(int dt) {
     return fe::DataType_t::BFLOAT16;
 }
 
+enum class PlanStatus;
+
 template <typename Key>
 struct PlanCache {
     struct Entry {
@@ -193,8 +203,10 @@ struct PlanCache {
         bool supported = false;
         typename std::list<Key>::iterator lru_it;
     };
+    struct InFlightBuild { std::mutex mu; std::condition_variable cv; bool done = false; PlanStatus status{}; Entry entry; };
     using Map = std::unordered_map<Key, Entry, PodHash<Key>>;
     Map map;
+    std::unordered_map<Key, std::shared_ptr<InFlightBuild>, PodHash<Key>> in_flight;
     std::list<Key> lru;
     size_t bytes = 0;
 
@@ -239,20 +251,34 @@ struct PlanCache {
 };
 
 struct DeviceState {
-    cudnnHandle_t handle = nullptr;
+    // Separate exec/build handle pools so slow compiles never block concurrent execution/capture (P1.6).
+    std::vector<cudnnHandle_t> exec_handles, build_handles;
+    std::condition_variable exec_cv;
+    int active_exec_handles = 0, cc_major = 0, cc_minor = 0;
+    bool cc_queried = false;
 };
 
 struct GlobalState {
     std::mutex mu;
     std::unordered_map<int, DeviceState> devices;
+    std::filesystem::path cache_dir;
     PlanCache<SdpaPlanKey> sdpa_plans;
     PlanCache<ConvPlanKey> conv_plans;
     PlanCache<Conv3dPlanKey> conv3d_plans;
+    std::atomic<uint64_t> stats_compile_us{0}, stats_compiles{0}, stats_cache_hits{0}, stats_disk_hits{0};
 };
+
+thread_local uint64_t tl_compile_us = 0, tl_compiles = 0, tl_cache_hits = 0, tl_disk_hits = 0;
 
 GlobalState& state() {
     static auto* g = new GlobalState();
     return *g;
+}
+
+inline void record_cache_hit(GlobalState& g) { tl_cache_hits += 1; g.stats_cache_hits.fetch_add(1, std::memory_order_relaxed); }
+inline void record_compile_event(GlobalState& g, uint64_t elapsed_us, bool from_disk) {
+    const uint64_t us = std::max<uint64_t>(elapsed_us, 1u); tl_compile_us += us; g.stats_compile_us.fetch_add(us, std::memory_order_relaxed);
+    if (from_disk) { tl_disk_hits += 1; g.stats_disk_hits.fetch_add(1, std::memory_order_relaxed); } else { tl_compiles += 1; g.stats_compiles.fetch_add(1, std::memory_order_relaxed); }
 }
 
 enum class PlanStatus {
@@ -281,9 +307,21 @@ inline bool message_looks_like_oom(const std::string& msg) {
            msg.find("MemoryAllocation") != std::string::npos;
 }
 
+inline bool message_indicates_missing_nvrtc_or_sublibrary(const std::string& msg) {
+    return msg.find("libnvrtc") != std::string::npos ||
+           msg.find("nvrtc") != std::string::npos ||
+           msg.find("NVRTC") != std::string::npos ||
+           msg.find("SUBLIBRARY_LOADING_FAILED") != std::string::npos ||
+           msg.find("SUBLIBRARY_UNAVAILABLE") != std::string::npos ||
+           msg.find("SUBLIBRARY_VERSION_MISMATCH") != std::string::npos ||
+           msg.find("RUNTIME_PREREQUISITE_MISSING") != std::string::npos ||
+           msg.find("Unable to load any of") != std::string::npos;
+}
+
 inline PlanStatus classify_fe_error(fe::error_object err) {
     if (err.is_good()) return PlanStatus::Ok;
-    if (message_looks_like_oom(err.get_message())) return PlanStatus::Oom;
+    const std::string& msg = err.get_message();
+    if (message_looks_like_oom(msg)) return PlanStatus::Oom;
     switch (err.get_code()) {
         case fe::error_code_t::OK:
             return PlanStatus::Ok;
@@ -291,46 +329,75 @@ inline PlanStatus classify_fe_error(fe::error_object err) {
         case fe::error_code_t::UNSUPPORTED_GRAPH_FORMAT:
         case fe::error_code_t::SHAPE_DEDUCTION_FAILED:
         case fe::error_code_t::ATTRIBUTE_NOT_SET:
+        case fe::error_code_t::NVRTC_COMPILATION_FAILED:
             return PlanStatus::Unsupported;
         case fe::error_code_t::INVALID_VALUE:
         case fe::error_code_t::INVALID_TENSOR_NAME:
         case fe::error_code_t::INVALID_VARIANT_PACK:
             return PlanStatus::InvalidDescriptor;
+        case fe::error_code_t::HEURISTIC_QUERY_FAILED:
+        case fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED:
+        case fe::error_code_t::CUDNN_BACKEND_API_FAILED:
+            // Driver-only hosts lacking NVRTC or optional cuDNN sublibraries fail
+            // deterministically during heuristic/plan creation; return `Unsupported` (801) so the
+            // negative result is cached and Strassen native kernels take over without retrying.
+            if (message_indicates_missing_nvrtc_or_sublibrary(msg) ||
+                (err.get_code() == fe::error_code_t::HEURISTIC_QUERY_FAILED &&
+                 msg.find("NOT_SUPPORTED") != std::string::npos)) {
+                return PlanStatus::Unsupported;
+            }
+            return PlanStatus::Transient;
         default:
-            // `CUDA_API_FAILED`, `CUDNN_BACKEND_API_FAILED`, `HANDLE_ERROR`,
-            // `GRAPH_EXECUTION_PLAN_CREATION_FAILED`, `HEURISTIC_QUERY_FAILED`, etc.
+            // `CUDA_API_FAILED`, `HANDLE_ERROR`, `GRAPH_EXECUTION_FAILED`, etc.
             // may be caused by transient OOM or context state — NEVER poison the cache.
             return PlanStatus::Transient;
     }
 }
 
-DeviceState* ensure_device_handle_locked(
-    GlobalState& g, int dev, bool allow_create, cudaError_t* out_err = nullptr) {
-    auto& ds = g.devices[dev];
-    if (ds.handle != nullptr) {
+// RAII per-device `cudnnHandle_t` lease; never calls `cudnnCreate`/`cudnnDestroy` under `g.mu`.
+class ScopedCudnnHandle {
+public:
+    ScopedCudnnHandle(GlobalState& g, int dev, bool for_build, bool allow_create, cudaError_t* out_err = nullptr) : g_(g), dev_(dev), for_build_(for_build) {
         if (out_err) *out_err = cudaSuccess;
-        return &ds;
-    }
-    if (!allow_create) {
-        if (out_err) *out_err = cudaErrorNotSupported;
-        return nullptr;
-    }
-    const cudnnStatus_t st = cudnnCreate(&ds.handle);
-    if (st != CUDNN_STATUS_SUCCESS || ds.handle == nullptr) {
-        ds.handle = nullptr;
-        if (out_err) {
-            if (st == CUDNN_STATUS_ALLOC_FAILED) {
-                *out_err = cudaErrorMemoryAllocation;
-            } else if (st == CUDNN_STATUS_NOT_INITIALIZED) {
-                *out_err = cudaErrorNotSupported;
-            } else {
-                *out_err = cudaErrorUnknown;
-            }
+        { std::unique_lock<std::mutex> lk(g_.mu); auto& ds = g_.devices[dev_]; auto& pool = for_build_ ? ds.build_handles : ds.exec_handles;
+          if (pool.empty() && !allow_create && !for_build_) ds.exec_cv.wait(lk, [&]() { return !ds.exec_handles.empty() || !ds.build_handles.empty() || ds.active_exec_handles == 0; });
+          auto& src = (!pool.empty() || for_build_ || allow_create) ? pool : ds.build_handles;
+          if (!src.empty()) { handle_ = src.back(); src.pop_back(); if (!for_build_) ds.active_exec_handles += 1; return; }
+          if (!allow_create) { if (out_err) *out_err = cudaErrorNotSupported; return; } }
+        cudnnHandle_t created = nullptr; const cudnnStatus_t st = cudnnCreate(&created);
+        if (st != CUDNN_STATUS_SUCCESS || !created) {
+            if (out_err) *out_err = (st == CUDNN_STATUS_ALLOC_FAILED) ? cudaErrorMemoryAllocation : (st == CUDNN_STATUS_NOT_INITIALIZED ? cudaErrorNotSupported : cudaErrorUnknown);
+            return;
         }
-        return nullptr;
+        handle_ = created;
+        if (!for_build_) { std::lock_guard<std::mutex> lk(g_.mu); g_.devices[dev_].active_exec_handles += 1; }
     }
-    if (out_err) *out_err = cudaSuccess;
-    return &ds;
+    ~ScopedCudnnHandle() {
+        if (!handle_) return;
+        bool destroy = false;
+        { std::lock_guard<std::mutex> lk(g_.mu); auto& ds = g_.devices[dev_]; auto& pool = for_build_ ? ds.build_handles : ds.exec_handles;
+          if (pool.size() < kMaxIdleHandlesPerDevice) pool.push_back(handle_); else destroy = true;
+          if (!for_build_ && ds.active_exec_handles > 0) ds.active_exec_handles -= 1; ds.exec_cv.notify_one(); }
+        if (destroy) cudnnDestroy(handle_);
+    }
+    ScopedCudnnHandle(const ScopedCudnnHandle&) = delete; ScopedCudnnHandle& operator=(const ScopedCudnnHandle&) = delete;
+    cudnnHandle_t get() const { return handle_; } explicit operator bool() const { return handle_ != nullptr; }
+private:
+    GlobalState& g_; int dev_; bool for_build_; cudnnHandle_t handle_ = nullptr;
+};
+
+template <typename Key>
+std::string disk_plan_filename(GlobalState& g, const char* kind, Key k) {
+    int maj = 0, min = 0; bool ok = false;
+    { std::lock_guard<std::mutex> lk(g.mu); if (auto it = g.devices.find(k.device); it != g.devices.end() && it->second.cc_queried) { maj = it->second.cc_major; min = it->second.cc_minor; ok = true; } }
+    if (!ok && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, k.device) == cudaSuccess && cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, k.device) == cudaSuccess) {
+        std::lock_guard<std::mutex> lk(g.mu); auto& ds = g.devices[k.device]; ds.cc_major = maj; ds.cc_minor = min; ds.cc_queried = true;
+    }
+    k.device = 0; char buf[160];
+    std::snprintf(buf, sizeof(buf), "cudnn_plan_v1_sm%d%d_cudnn%zu_%s_%016llx%016llx.ubjson", maj, min, strassen_cudnn_loader::loaded_version(), kind,
+                  static_cast<unsigned long long>(fnv1a_hash_seeded(&k, sizeof(Key), 0xcbf29ce484222325ULL)),
+                  static_cast<unsigned long long>(fnv1a_hash_seeded(&k, sizeof(Key), 0xaf63dc4c8601ec8cULL)));
+    return buf;
 }
 
 inline PlanStatus classify_check_support_error(fe::error_object err) {
@@ -424,6 +491,29 @@ PlanStatus finalize_fe_graph(
     return PlanStatus::Ok;
 }
 
+bool try_load_cached_plan(const std::filesystem::path& dir, const std::string& file, cudnnHandle_t handle, int64_t max_ws, std::shared_ptr<StrassenFeGraph>& out_g, int64_t& out_ws, int64_t& out_fe_ws) {
+    std::error_code ec; const auto path = dir / file;
+    const auto sz = dir.empty() ? 0u : std::filesystem::file_size(path, ec);
+    if (dir.empty() || ec || sz == 0 || sz > kMaxDiskPlanBlobBytes) return false;
+    std::ifstream in(path, std::ios::binary); std::vector<uint8_t> blob(static_cast<size_t>(sz));
+    if (!in.is_open() || !in.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(sz)) || static_cast<size_t>(in.gcount()) != static_cast<size_t>(sz)) return false;
+    auto graph = std::make_shared<StrassenFeGraph>(); std::vector<fe::NumericalNote_t> notes; int64_t ws = 0;
+    auto dst = graph->deserialize(handle, blob, false, false);  // `run_warmup=false`: zero GPU alloc
+    const bool ok = dst.is_good() && graph->selected_plan_is_valid() && graph->selected_numeric_notes(notes) && std::none_of(notes.begin(), notes.end(), is_denied_numeric_note) && graph->get_workspace_size(ws).is_good() && ws >= 0 && (max_ws < 0 || ws <= max_ws);
+    if (!ok) { if (dst.is_good() || dst.get_code() == fe::error_code_t::INVALID_VALUE) std::filesystem::remove(path, ec); return false; }
+    const int64_t bws = graph->selected_backend_workspace_bytes();
+    out_ws = ws; out_fe_ws = std::max<int64_t>(graph->fe_workspace_bytes(), (bws >= 0 && ws >= bws) ? (ws - bws) : 0); out_g = std::move(graph);
+    return true;
+}
+void persist_plan_best_effort(const std::filesystem::path& dir, const std::string& file, const StrassenFeGraph& graph) {
+    std::error_code ec; std::vector<uint8_t> blob;
+    if (dir.empty() || !graph.serialize(blob, false).is_good() || blob.empty() || (std::filesystem::create_directories(dir, ec), ec)) return;
+    static std::atomic<uint64_t> tmp_seq{0};
+    const auto tmp = dir / (file + ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+    { std::ofstream out(tmp, std::ios::binary | std::ios::trunc); if (!out.is_open()) return; out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size())); if (!out.flush().good()) { out.close(); std::filesystem::remove(tmp, ec); return; } }
+    std::filesystem::rename(tmp, dir / file, ec); if (ec) { std::error_code rm_ec; std::filesystem::remove(tmp, rm_ec); }
+}
+
 template <typename EntryT>
 struct PlanBuildResult {
     PlanStatus status = PlanStatus::Unsupported;
@@ -474,8 +564,8 @@ PlanStatus make_sdpa_plan_key(int dev, const StrassenCudnnSdpaDesc& desc, SdpaPl
     return PlanStatus::Ok;
 }
 
-PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
-    DeviceState& ds, const SdpaPlanKey& k) {
+PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan(
+    cudnnHandle_t handle, const SdpaPlanKey& k) {
     PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> out;
     if (k.h_q <= 0 || k.h_kv <= 0 || (k.h_q % k.h_kv) != 0 || (k.causal && k.seq_q > k.seq_k)) {
         out.status = PlanStatus::Unsupported;
@@ -540,7 +630,7 @@ PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
         int64_t ws = 0;
         int64_t fe_ws = 0;
         res.status = finalize_fe_graph(
-            *graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK},
+            *graph, handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK},
             kMaxTotalWorkspaceBytes, ws, fe_ws);
         if (res.status == PlanStatus::Ok) {
             res.entry.graph = std::move(graph);
@@ -566,8 +656,8 @@ PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
 }
 
 template <typename EntryT>
-PlanBuildResult<EntryT> build_conv_nd_plan_locked(
-    DeviceState& ds,
+PlanBuildResult<EntryT> build_conv_nd_plan(
+    cudnnHandle_t handle,
     int dt,
     const std::vector<int64_t>& x_dims,
     const std::vector<int64_t>& x_strides,
@@ -601,7 +691,7 @@ PlanBuildResult<EntryT> build_conv_nd_plan_locked(
     int64_t ws = 0;
     int64_t fe_ws = 0;
     out.status = finalize_fe_graph(
-        *graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK},
+        *graph, handle, {fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK},
         kMaxTotalWorkspaceBytes, ws, fe_ws);
     if (out.status == PlanStatus::Ok) {
         out.entry.graph = std::move(graph);
@@ -612,13 +702,13 @@ PlanBuildResult<EntryT> build_conv_nd_plan_locked(
     return out;
 }
 
-PlanBuildResult<PlanCache<ConvPlanKey>::Entry> build_conv2d_plan_locked(
-    DeviceState& ds, const ConvPlanKey& k) {
+PlanBuildResult<PlanCache<ConvPlanKey>::Entry> build_conv2d_plan(
+    cudnnHandle_t handle, const ConvPlanKey& k) {
     const int64_t h_out = (static_cast<int64_t>(k.h_in) + 2LL * k.pad_h - (static_cast<int64_t>(k.kh - 1) * k.dilation_h + 1)) / k.stride_h + 1;
     const int64_t w_out = (static_cast<int64_t>(k.w_in) + 2LL * k.pad_w - (static_cast<int64_t>(k.kw - 1) * k.dilation_w + 1)) / k.stride_w + 1;
     if (h_out <= 0 || w_out <= 0) return {PlanStatus::InvalidDescriptor, {}};
-    return build_conv_nd_plan_locked<PlanCache<ConvPlanKey>::Entry>(
-        ds, k.dt,
+    return build_conv_nd_plan<PlanCache<ConvPlanKey>::Entry>(
+        handle, k.dt,
         {k.n, k.c_in, k.h_in, k.w_in}, {int64_t(k.h_in) * k.w_in * k.c_in, 1, int64_t(k.w_in) * k.c_in, k.c_in},
         {k.c_out, k.c_in, k.kh, k.kw}, {int64_t(k.kh) * k.kw * k.c_in, 1, int64_t(k.kw) * k.c_in, k.c_in},
         {k.n, k.c_out, h_out, w_out}, {h_out * w_out * k.c_out, 1, w_out * k.c_out, k.c_out},
@@ -626,14 +716,14 @@ PlanBuildResult<PlanCache<ConvPlanKey>::Entry> build_conv2d_plan_locked(
         k.x_align, k.w_align, k.y_align);
 }
 
-PlanBuildResult<PlanCache<Conv3dPlanKey>::Entry> build_conv3d_plan_locked(
-    DeviceState& ds, const Conv3dPlanKey& k) {
+PlanBuildResult<PlanCache<Conv3dPlanKey>::Entry> build_conv3d_plan(
+    cudnnHandle_t handle, const Conv3dPlanKey& k) {
     const int64_t d_out = (static_cast<int64_t>(k.d_in) + k.pad_t_left + k.pad_t_right - (static_cast<int64_t>(k.kt - 1) * k.dilation_t + 1)) / k.stride_t + 1;
     const int64_t h_out = (static_cast<int64_t>(k.h_in) + 2LL * k.pad_h - (static_cast<int64_t>(k.kh - 1) * k.dilation_h + 1)) / k.stride_h + 1;
     const int64_t w_out = (static_cast<int64_t>(k.w_in) + 2LL * k.pad_w - (static_cast<int64_t>(k.kw - 1) * k.dilation_w + 1)) / k.stride_w + 1;
     if (d_out <= 0 || h_out <= 0 || w_out <= 0) return {PlanStatus::InvalidDescriptor, {}};
-    return build_conv_nd_plan_locked<PlanCache<Conv3dPlanKey>::Entry>(
-        ds, k.dt,
+    return build_conv_nd_plan<PlanCache<Conv3dPlanKey>::Entry>(
+        handle, k.dt,
         {k.n, k.c_in, k.d_in, k.h_in, k.w_in},
         {int64_t(k.d_in) * k.h_in * k.w_in * k.c_in, 1, int64_t(k.h_in) * k.w_in * k.c_in, int64_t(k.w_in) * k.c_in, k.c_in},
         {k.c_out, k.c_in, k.kt, k.kh, k.kw},
@@ -645,42 +735,50 @@ PlanBuildResult<PlanCache<Conv3dPlanKey>::Entry> build_conv3d_plan_locked(
         k.x_align, k.w_align, k.y_align);
 }
 
-// Fetch or build a cached plan; cache positive plans and ONLY deterministic `PlanStatus::Unsupported`
-// negative entries. Recoverable OOM/transient/invalid errors are NEVER cached.
+// Fetch or build a cached plan WITHOUT holding `g.mu` across compile or disk I/O (P1.6).
 template <typename Key, typename BuildFn>
-PlanStatus get_or_build_plan_locked(
-    PlanCache<Key>& cache,
-    const Key& key,
-    bool capturing,
-    BuildFn&& build_fn,
-    typename PlanCache<Key>::Entry* out_entry) {
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-        if (it->second.supported && it->second.graph) {
-            *out_entry = it->second;
-            return PlanStatus::Ok;
+PlanStatus get_or_build_plan(GlobalState& g, PlanCache<Key>& cache, const Key& key, const char* disk_kind, bool capturing, BuildFn&& build_fn, typename PlanCache<Key>::Entry* out_entry) {
+    using InFlight = typename PlanCache<Key>::InFlightBuild;
+    std::shared_ptr<InFlight> slot; bool is_builder = false; std::filesystem::path cache_dir;
+    { std::lock_guard<std::mutex> lk(g.mu);
+      if (auto it = cache.find(key); it != cache.end()) { record_cache_hit(g); if (it->second.supported && it->second.graph) { *out_entry = it->second; return PlanStatus::Ok; } return PlanStatus::Unsupported; }
+      if (capturing) return PlanStatus::Unsupported;
+      if (auto inf = cache.in_flight.find(key); inf != cache.in_flight.end()) slot = inf->second;
+      else { slot = std::make_shared<InFlight>(); slot->status = PlanStatus::Transient; cache.in_flight.emplace(key, slot); is_builder = true; cache_dir = g.cache_dir; } }
+    if (!is_builder) { std::unique_lock<std::mutex> slk(slot->mu); slot->cv.wait(slk, [&]() { return slot->done; }); if (slot->status == PlanStatus::Ok) *out_entry = slot->entry; return slot->status; }
+    struct Guard {
+        GlobalState& g; PlanCache<Key>& c; const Key& k; std::shared_ptr<InFlight> s; bool ok = false;
+        ~Guard() { if (ok) return; { std::lock_guard<std::mutex> lk(g.mu); c.in_flight.erase(k); } { std::lock_guard<std::mutex> slk(s->mu); s->status = PlanStatus::Transient; s->done = true; } s->cv.notify_all(); }
+    } guard{g, cache, key, slot, false};
+    PlanBuildResult<typename PlanCache<Key>::Entry> built; bool from_disk = false; const auto t0 = std::chrono::steady_clock::now();
+    cudaError_t h_err = cudaSuccess; ScopedCudnnHandle build_h(g, key.device, true, true, &h_err);
+    if (!build_h) {
+        built.status = (h_err == cudaErrorMemoryAllocation) ? PlanStatus::Oom : (h_err == cudaErrorNotSupported ? PlanStatus::Unsupported : PlanStatus::Transient);
+    } else {
+        std::string cache_file = cache_dir.empty() ? std::string() : disk_plan_filename(g, disk_kind, key);
+        std::shared_ptr<StrassenFeGraph> loaded; int64_t ws = 0, fe_ws = 0;
+        if (!cache_dir.empty() && try_load_cached_plan(cache_dir, cache_file, build_h.get(), kMaxTotalWorkspaceBytes, loaded, ws, fe_ws)) {
+            built.status = PlanStatus::Ok; built.entry = {std::move(loaded), ws, fe_ws, 0u, true, {}}; from_disk = true;
+        } else {
+            built = build_fn(build_h.get());
+            if (built.status == PlanStatus::Ok && built.entry.graph && !cache_dir.empty()) persist_plan_best_effort(cache_dir, cache_file, *built.entry.graph);
         }
-        return PlanStatus::Unsupported;
     }
-    if (capturing) {
-        return PlanStatus::Unsupported;
-    }
-    auto built = build_fn();
-    if (built.status == PlanStatus::Ok) {
-        auto ins = cache.insert(key, std::move(built.entry));
-        *out_entry = ins->second;
-        return PlanStatus::Ok;
-    }
-    if (built.status == PlanStatus::Unsupported) {
-        typename PlanCache<Key>::Entry neg;
-        neg.supported = false;
-        cache.insert(key, std::move(neg));
-    }
+    const uint64_t elapsed_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (built.status != PlanStatus::InvalidDescriptor) record_compile_event(g, elapsed_us, from_disk);
+    typename PlanCache<Key>::Entry published;
+    { std::lock_guard<std::mutex> lk(g.mu);
+      if (built.status == PlanStatus::Ok) published = cache.insert(key, std::move(built.entry))->second;
+      else if (built.status == PlanStatus::Unsupported) { typename PlanCache<Key>::Entry neg; neg.supported = false; cache.insert(key, std::move(neg)); }
+      cache.in_flight.erase(key); }
+    { std::lock_guard<std::mutex> slk(slot->mu); slot->status = built.status; if (built.status == PlanStatus::Ok) slot->entry = published; slot->done = true; }
+    guard.ok = true; slot->cv.notify_all();
+    if (built.status == PlanStatus::Ok) *out_entry = std::move(published);
     return built.status;
 }
 
 int execute_graph_with_workspace(
-    DeviceState& ds,
+    GlobalState& g, int dev, bool capturing,
     const StrassenFeGraph& graph,
     int64_t total_ws_bytes,
     int64_t fe_ws_bytes,
@@ -695,9 +793,12 @@ int execute_graph_with_workspace(
     if (ws_needed > 0 && (caller_ws == nullptr || caller_ws_bytes < ws_needed)) {
         return static_cast<int>(cudaErrorMemoryAllocation);
     }
+    cudaError_t h_err = cudaSuccess;
+    ScopedCudnnHandle exec_h(g, dev, /*for_build=*/false, /*allow_create=*/!capturing, &h_err);
+    if (!exec_h) return static_cast<int>(h_err);
     void* ws_ptr = ws_needed > 0 ? caller_ws : nullptr;
-    if (cudnnSetStream(ds.handle, stream) != CUDNN_STATUS_SUCCESS) return static_cast<int>(cudaErrorUnknown);
-    auto st = graph.execute(ds.handle, vpack, ws_ptr);
+    if (cudnnSetStream(exec_h.get(), stream) != CUDNN_STATUS_SUCCESS) return static_cast<int>(cudaErrorUnknown);
+    auto st = graph.execute(exec_h.get(), vpack, ws_ptr);
     if (st.is_bad()) {
         std::fprintf(stderr, "[strassen_cudnn_fe] execute failed: %s\n", st.get_message().c_str());
         const PlanStatus ps = classify_fe_error(st);
@@ -709,17 +810,13 @@ int execute_graph_with_workspace(
 int prepare_sdpa_desc_impl(const StrassenCudnnSdpaDesc& desc, size_t* out_ws_bytes) {
     if (!strassen_cudnn_loader::ensure_loaded()) return static_cast<int>(cudaErrorNotSupported);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
     SdpaPlanKey key{};
     const PlanStatus ks = make_sdpa_plan_key(dev, desc, key);
     if (ks != PlanStatus::Ok) return plan_status_to_cuda_error(ks);
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, true, &h_err);
-    if (!ds) return static_cast<int>(h_err);
     PlanCache<SdpaPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.sdpa_plans, key, false, [&]() { return build_sdpa_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.sdpa_plans, key, "sdpa", false, [&](cudnnHandle_t h) { return build_sdpa_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
     if (out_ws_bytes != nullptr) {
         *out_ws_bytes = entry.workspace_bytes > 0 ? static_cast<size_t>(entry.workspace_bytes) : 0u;
@@ -797,19 +894,13 @@ int execute_sdpa_ex_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
     SdpaPlanKey key{};
     const PlanStatus key_st = make_sdpa_plan_key(dev, desc, key);
     if (key_st != PlanStatus::Ok) return plan_status_to_cuda_error(key_st);
-
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, !capturing, &h_err);
-    if (!ds) return static_cast<int>(h_err);
-
     PlanCache<SdpaPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.sdpa_plans, key, capturing, [&]() { return build_sdpa_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.sdpa_plans, key, "sdpa", capturing, [&](cudnnHandle_t h) { return build_sdpa_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
 
     float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(d)));
@@ -819,7 +910,7 @@ int execute_sdpa_ex_impl(
     };
     if (has_bias) vpack[kUidBias] = const_cast<void*>(bias);
     return execute_graph_with_workspace(
-        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
+        g, dev, capturing, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv2d_nhwc_impl(
@@ -836,24 +927,19 @@ int execute_conv2d_nhwc_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, !capturing, &h_err);
-    if (!ds) return static_cast<int>(h_err);
-
     const ConvPlanKey key{dev, dt, n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw,
                           align_for_channels(ci, 2u, reinterpret_cast<uintptr_t>(x)),
                           align_for_channels(ci, 2u, reinterpret_cast<uintptr_t>(w)),
                           align_for_channels(co, 2u, reinterpret_cast<uintptr_t>(y))};
     PlanCache<ConvPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.conv_plans, key, capturing, [&]() { return build_conv2d_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.conv_plans, key, "conv2d", capturing, [&](cudnnHandle_t h) { return build_conv2d_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, const_cast<void*>(x)}, {kUidConvW, const_cast<void*>(w)}, {kUidConvY, y}};
     return execute_graph_with_workspace(
-        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
+        g, dev, capturing, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv2d_nchw_impl(
@@ -870,12 +956,7 @@ int execute_conv2d_nchw_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, !capturing, &h_err);
-    if (!ds) return static_cast<int>(h_err);
-
     const size_t xb = align_up_256(size_t(n) * ci * hi * wi * 2u);
     const size_t wb = align_up_256(size_t(co) * ci * kh * kw * 2u);
     const size_t yb = align_up_256(size_t(n) * co * ho * wo * 2u);
@@ -883,8 +964,8 @@ int execute_conv2d_nchw_impl(
     const ConvPlanKey key{dev, dt, n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw,
                           align_for_channels(ci, 2u, 0), align_for_channels(ci, 2u, 0), align_for_channels(co, 2u, 0)};
     PlanCache<ConvPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.conv_plans, key, capturing, [&]() { return build_conv2d_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.conv_plans, key, "conv2d", capturing, [&](cudnnHandle_t h) { return build_conv2d_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
 
     const int64_t total_ws = std::max<int64_t>(entry.workspace_bytes, entry.fe_workspace_bytes);
@@ -917,7 +998,7 @@ int execute_conv2d_nchw_impl(
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, x_nhwc}, {kUidConvW, const_cast<void*>(skip_w ? w : w_buf)}, {kUidConvY, y_nhwc}};
     const int rc = execute_graph_with_workspace(
-        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
+        g, dev, capturing, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
     if (rc != static_cast<int>(cudaSuccess)) return rc;
     if (auto err = launch_batched_transpose_bf16(y_nhwc, y, n, int64_t(ho) * wo, co, stream); err != cudaSuccess)
         return static_cast<int>(err);
@@ -941,24 +1022,19 @@ int execute_conv3d_ndhwc_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, !capturing, &h_err);
-    if (!ds) return static_cast<int>(h_err);
-
     const Conv3dPlanKey key{dev, dt, n, ci, di, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw,
                             align_for_channels(ci, eb, reinterpret_cast<uintptr_t>(x)),
                             align_for_channels(ci, eb, reinterpret_cast<uintptr_t>(w)),
                             align_for_channels(co, eb, reinterpret_cast<uintptr_t>(y))};
     PlanCache<Conv3dPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.conv3d_plans, key, capturing, [&]() { return build_conv3d_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.conv3d_plans, key, "conv3d", capturing, [&](cudnnHandle_t h) { return build_conv3d_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, const_cast<void*>(x)}, {kUidConvW, const_cast<void*>(w)}, {kUidConvY, y}};
     return execute_graph_with_workspace(
-        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
+        g, dev, capturing, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv3d_ncdhw_impl(
@@ -978,12 +1054,7 @@ int execute_conv3d_ncdhw_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
-    cudaError_t h_err = cudaSuccess;
-    auto* ds = ensure_device_handle_locked(g, dev, !capturing, &h_err);
-    if (!ds) return static_cast<int>(h_err);
-
     const size_t xb = align_up_256(size_t(n) * ci * di * hi * wi * eb);
     const size_t wb = align_up_256(size_t(co) * ci * kt * kh * kw * eb);
     const size_t yb = align_up_256(size_t(n) * co * size_t(d_out) * size_t(h_out) * size_t(w_out) * eb);
@@ -991,8 +1062,8 @@ int execute_conv3d_ncdhw_impl(
     const Conv3dPlanKey key{dev, dt, n, ci, di, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw,
                             align_for_channels(ci, eb, 0), align_for_channels(ci, eb, 0), align_for_channels(co, eb, 0)};
     PlanCache<Conv3dPlanKey>::Entry entry;
-    const PlanStatus ps = get_or_build_plan_locked(
-        g.conv3d_plans, key, capturing, [&]() { return build_conv3d_plan_locked(*ds, key); }, &entry);
+    const PlanStatus ps = get_or_build_plan(
+        g, g.conv3d_plans, key, "conv3d", capturing, [&](cudnnHandle_t h) { return build_conv3d_plan(h, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
 
     const int64_t total_ws = std::max<int64_t>(entry.workspace_bytes, entry.fe_workspace_bytes);
@@ -1027,7 +1098,7 @@ int execute_conv3d_ncdhw_impl(
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, x_ndhwc}, {kUidConvW, const_cast<void*>(skip_w ? w : w_buf)}, {kUidConvY, y_ndhwc}};
     const int rc = execute_graph_with_workspace(
-        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
+        g, dev, capturing, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
     if (rc != static_cast<int>(cudaSuccess)) return rc;
     if (auto err = launch_tx(y_ndhwc, y, n, d_out * h_out * w_out, co); err != cudaSuccess) return static_cast<int>(err);
     return static_cast<int>(cudaSuccess);
@@ -1043,15 +1114,12 @@ int64_t conv2d_ws_impl(
     const int wo = (wi + 2 * pw - ((kw - 1) * dw + 1)) / sw + 1;
     if (ho <= 0 || wo <= 0 || !strassen_cudnn_loader::ensure_loaded()) return -1;
     auto& g = state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = current_cuda_device();
-    auto* ds = ensure_device_handle_locked(g, dev, true);
-    if (!ds) return -1;
     const ConvPlanKey key{dev, dt, n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw,
                           align_for_channels(ci, 2u, 0), align_for_channels(ci, 2u, 0), align_for_channels(co, 2u, 0)};
     PlanCache<ConvPlanKey>::Entry entry;
-    if (get_or_build_plan_locked(
-            g.conv_plans, key, false, [&]() { return build_conv2d_plan_locked(*ds, key); }, &entry) != PlanStatus::Ok) {
+    if (get_or_build_plan(
+            g, g.conv_plans, key, "conv2d", false, [&](cudnnHandle_t h) { return build_conv2d_plan(h, key); }, &entry) != PlanStatus::Ok) {
         return -1;
     }
     if (is_nhwc == 0 && out_scratch) {
@@ -1067,11 +1135,25 @@ int64_t conv2d_ws_impl(
 
 extern "C" {
 
+STRASSEN_EXPORT int cudnn_compile_stats(int tl, int64_t* us, int64_t* c, int64_t* h, int64_t* d) {
+    auto& g = strassen_cudnn::state();
+    if (us) *us = static_cast<int64_t>(tl ? strassen_cudnn::tl_compile_us : g.stats_compile_us.load(std::memory_order_relaxed));
+    if (c) *c = static_cast<int64_t>(tl ? strassen_cudnn::tl_compiles : g.stats_compiles.load(std::memory_order_relaxed));
+    if (h) *h = static_cast<int64_t>(tl ? strassen_cudnn::tl_cache_hits : g.stats_cache_hits.load(std::memory_order_relaxed));
+    if (d) *d = static_cast<int64_t>(tl ? strassen_cudnn::tl_disk_hits : g.stats_disk_hits.load(std::memory_order_relaxed));
+    return static_cast<int>(cudaSuccess);
+}
+STRASSEN_EXPORT int cudnn_set_cache_dir(const uint8_t* p, size_t n) {
+    if (n > 0 && !p) return static_cast<int>(cudaErrorInvalidValue);
+    auto& g = strassen_cudnn::state(); std::lock_guard<std::mutex> lk(g.mu);
+    g.cache_dir = n ? std::filesystem::path(std::string(reinterpret_cast<const char*>(p), n)) : std::filesystem::path();
+    return static_cast<int>(cudaSuccess);
+}
+
 STRASSEN_EXPORT int cudnn_sdpa_available() {
     if (!strassen_cudnn_loader::ensure_loaded()) return 0;
     auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lk(g.mu);
-    return strassen_cudnn::ensure_device_handle_locked(g, strassen_cudnn::current_cuda_device(), true) ? 1 : 0;
+    return strassen_cudnn::ScopedCudnnHandle(g, strassen_cudnn::current_cuda_device(), false, true) ? 1 : 0;
 }
 
 STRASSEN_EXPORT int cudnn_conv2d_available() { return cudnn_sdpa_available(); }
@@ -1233,10 +1315,7 @@ STRASSEN_EXPORT int64_t cudnn_conv3d_workspace_bytes(
     if (d_out <= 0 || h_out <= 0 || w_out <= 0 || !strassen_cudnn_loader::ensure_loaded()) return -1;
 
     auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lk(g.mu);
     const int dev = strassen_cudnn::current_cuda_device();
-    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
-    if (!ds) return -1;
     const int dt = (is_f32 == 1) ? strassen_cudnn::kDtFloat
                                  : ((is_f32 == 2) ? strassen_cudnn::kDtHalf : strassen_cudnn::kDtBfloat16);
     const size_t eb = (is_f32 == 1) ? 4u : 2u;
@@ -1246,9 +1325,9 @@ STRASSEN_EXPORT int64_t cudnn_conv3d_workspace_bytes(
         strassen_cudnn::align_for_channels(ci, eb, 0),
         strassen_cudnn::align_for_channels(co, eb, 0)};
     strassen_cudnn::PlanCache<strassen_cudnn::Conv3dPlanKey>::Entry entry;
-    if (strassen_cudnn::get_or_build_plan_locked(
-            g.conv3d_plans, key, false,
-            [&]() { return strassen_cudnn::build_conv3d_plan_locked(*ds, key); }, &entry) !=
+    if (strassen_cudnn::get_or_build_plan(
+            g, g.conv3d_plans, key, "conv3d", false,
+            [&](cudnnHandle_t h) { return strassen_cudnn::build_conv3d_plan(h, key); }, &entry) !=
         strassen_cudnn::PlanStatus::Ok) {
         return -1;
     }

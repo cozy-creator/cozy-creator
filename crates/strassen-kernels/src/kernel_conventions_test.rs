@@ -162,8 +162,10 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
     assert!(attrs_code.contains("cudaStreamIsCapturing"));
     assert!(attrs_code.contains("init_registered_kernel_attrs_for_current_context"));
     assert!(
-        attrs_code.contains("if (!all_ok)"),
-        "kernel_attrs.cuh must not mark device configured after per-entry failures"
+        attrs_code.contains("ready_ctx_token")
+            && attrs_code.contains("failed_ctx_token")
+            && !attrs_code.contains("if (!all_ok)"),
+        "kernel_attrs.cuh must gate readiness and failure state per entry, never device-wide"
     );
     assert!(
         attrs_code.contains("if (cap_err != cudaSuccess)"),
@@ -187,4 +189,99 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
             "generated kernel_table.cu ({sm}, {os}) must run module-load kernel attr init"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p039_kernel_attrs_per_entry_isolation_and_capture_host_mock() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let mock_hdr = concat!(
+        "#pragma once\n#include <stddef.h>\n",
+        "enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorInvalidConfiguration = 9, ",
+        "cudaErrorInvalidDevice = 10, cudaErrorInvalidResourceHandle = 33, cudaErrorStreamCaptureUnsupported = 900, cudaErrorUnknown = 999 };\n",
+        "enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone = 0, cudaStreamCaptureStatusActive = 1 };\n",
+        "enum cudaDeviceAttr { cudaDevAttrMaxSharedMemoryPerBlockOptin = 97 };\n",
+        "enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize = 8 };\n",
+        "constexpr unsigned int cudaOccupancyDisableCachingOverride = 1u;\n",
+        "struct CUstream_st; using cudaStream_t = CUstream_st*;\n",
+        "cudaError_t cudaGetDevice(int*); cudaError_t cudaGetLastError();\n",
+        "cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus*);\n",
+        "cudaError_t cudaDeviceGetAttribute(int*, cudaDeviceAttr, int);\n",
+        "cudaError_t cudaFuncSetAttribute(const void*, cudaFuncAttribute, int);\n",
+        "cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int*, const void*, int, size_t, unsigned int);\n",
+    );
+    let driver_cpp = r#"#define STRASSEN_KERNEL_ATTRS_IMPL 1
+#include "kernel_attrs.cuh"
+#include <cassert>
+namespace {
+int g_dev = 0, g_optin = 100 << 10, g_fail_dev = -1, g_ctx_obj = 0;
+void* g_ctx = nullptr; unsigned long long g_ctx_id = 101;
+cudaStreamCaptureStatus g_cap = cudaStreamCaptureStatusNone;
+cudaError_t g_cap_err = cudaSuccess; const void* g_fail_fn = nullptr;
+int g_get_attr = 0, g_is_cap = 0, g_set_a = 0, g_set_b = 0, g_set_c = 0;
+int kFnA = 0, kFnB = 0, kFnBig = 0, kFnC = 0, kFnOcc0 = 0;
+int mock_get_ctx(void** out) { *out = g_ctx; return 0; }
+int mock_get_id(void*, unsigned long long* out) { *out = g_ctx_id; return 0; }
+}  // namespace
+cudaError_t cudaGetDevice(int* d) { *d = g_dev; return cudaSuccess; }
+cudaError_t cudaGetLastError() { return cudaSuccess; }
+cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) {
+    ++g_is_cap; if (g_cap_err != cudaSuccess) return g_cap_err; *s = g_cap; return cudaSuccess;
+}
+cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) { ++g_get_attr; *v = g_optin; return cudaSuccess; }
+cudaError_t cudaFuncSetAttribute(const void* fn, cudaFuncAttribute, int) {
+    if (fn == &kFnA) ++g_set_a; else if (fn == &kFnB) ++g_set_b; else if (fn == &kFnC) ++g_set_c;
+    return (fn == g_fail_fn && (g_fail_dev < 0 || g_fail_dev == g_dev)) ? cudaErrorInvalidValue : cudaSuccess;
+}
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* b, const void* fn, int, size_t, unsigned int) {
+    *b = (fn == &kFnOcc0) ? 0 : 2; return cudaSuccess;
+}
+int main() {
+    using namespace strassen::kernels;
+    int occ_b[kMaxAttrDevices] = {}, occ_zero[kMaxAttrDevices] = {}, dev = -1;
+    KernelAttrRegistrar regA(&kFnA, 64 << 10), regB(&kFnB, 64 << 10, 256, &occ_b);
+    KernelAttrRegistrar regBig(&kFnBig, 132 << 10), regOcc0(&kFnOcc0, 32 << 10, 256, &occ_zero);
+    init_registered_kernel_attrs_for_current_context();
+    assert(g_get_attr == 0 && g_set_a == 0 && g_set_b == 0);
+    g_cu_ctx_get_id.store(&mock_get_id, std::memory_order_relaxed);
+    g_cu_ctx_get_current.store(&mock_get_ctx, std::memory_order_release);
+    g_ctx = &g_ctx_obj; g_fail_fn = &kFnA; g_fail_dev = 0;
+    init_registered_kernel_attrs_for_current_context();
+    assert(!regA.is_configured(0) && regB.is_configured(0) && occ_b[0] == 2 && !regBig.is_configured(0) && !regOcc0.is_configured(0));
+    assert(device_max_optin_smem(0) == g_optin && g_get_attr == 1 && g_set_a == 1 && g_set_b == 1);
+    int cap0 = g_is_cap;
+    assert(ensure_kernel_attrs_for_current_device(regB, nullptr, &dev) == cudaSuccess && dev == 0);
+    assert(ensure_kernel_attrs_for_current_device(regBig, nullptr, &dev) == cudaSuccess && !regBig.is_configured(0));
+    assert(g_get_attr == 1 && g_set_a == 1 && g_set_b == 1 && g_is_cap == cap0);
+    assert(ensure_kernel_attrs_for_current_device(regA, nullptr, &dev) == cudaErrorInvalidValue && g_get_attr == 1 && g_set_a == 2 && g_set_b == 1);
+    assert(ensure_kernel_attrs_for_current_device(regOcc0, nullptr, &dev) == cudaErrorInvalidConfiguration);
+    g_cap = cudaStreamCaptureStatusActive; int cap1 = g_is_cap;
+    assert(ensure_kernel_attrs_for_current_device(regB, nullptr, &dev) == cudaSuccess && g_is_cap == cap1 && g_set_a == 2 && g_set_b == 1);
+    assert(ensure_kernel_attrs_for_current_device(regA, nullptr, &dev) == cudaErrorInvalidValue && g_set_a == 2);
+    assert(ensure_kernel_attrs_for_current_device(regOcc0, nullptr, &dev) == cudaErrorInvalidConfiguration);
+    KernelAttrRegistrar regC(&kFnC, 64 << 10);
+    assert(ensure_kernel_attrs_for_current_device(regC, nullptr, &dev) == cudaErrorStreamCaptureUnsupported && g_set_c == 0);
+    g_cap_err = cudaErrorInvalidResourceHandle;
+    assert(ensure_kernel_attrs_for_current_device(regC, nullptr, &dev) == cudaErrorInvalidResourceHandle && g_set_c == 0);
+    g_cap_err = cudaSuccess; g_cap = cudaStreamCaptureStatusNone; g_fail_dev = 99;
+    assert(ensure_kernel_attrs_for_current_device(regA, nullptr, &dev) == cudaSuccess && regA.is_configured(0) && g_get_attr == 1 && g_set_a == 3 && g_set_b == 1);
+    g_dev = 1;
+    assert(ensure_kernel_attrs_for_current_device(regA, nullptr, &dev) == cudaSuccess && dev == 1 && regA.is_configured(1));
+    g_dev = 0; g_ctx_id = 202; g_cap = cudaStreamCaptureStatusActive;
+    assert(ensure_kernel_attrs_for_current_device(regB, nullptr, &dev) == cudaErrorStreamCaptureUnsupported);
+    g_cap = cudaStreamCaptureStatusNone;
+    assert(ensure_kernel_attrs_for_current_device(regB, nullptr, &dev) == cudaSuccess && regB.is_configured(0) && g_get_attr == 3 && g_set_b == 3);
+    return 0;
+}
+"#;
+    let (src, bin) = (dir.path().join("t.cpp"), dir.path().join("t"));
+    std::fs::write(dir.path().join("cuda_runtime.h"), mock_hdr).expect("write mock header");
+    std::fs::write(&src, driver_cpp).expect("write mock driver");
+    let cc = std::process::Command::new("c++")
+        .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2", "-I"])
+        .arg(dir.path()).arg("-I").arg(csrc_root().join("include")).arg(&src)
+        .arg("-o").arg(&bin).args(["-ldl", "-pthread"]).output().expect("run c++");
+    assert!(cc.status.success(), "c++ failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+    let out = std::process::Command::new(&bin).output().expect("run host mock");
+    assert!(out.status.success(), "host mock failed:\n{}", String::from_utf8_lossy(&out.stderr));
 }

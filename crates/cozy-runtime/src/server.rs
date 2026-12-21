@@ -58,12 +58,10 @@ use crate::model_need::{
 use crate::worker_state::WorkerState;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
     DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
-    ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile,
-    query_physical_gpu_uuid,
+    LlmSidecarResidency, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
+    RegimeWeightProfile, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -110,6 +108,7 @@ pub type BuiltinHandler =
 struct ServerPreLlmVramHost {
     siblings: Vec<(String, Arc<ConstructionWarmCache>)>,
     vram_authority: Arc<GpuMemoryAuthority>,
+    prewarm: Option<Arc<BackgroundPrewarmCoordinator>>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
 }
@@ -164,7 +163,28 @@ impl PreLlmVramHost for ServerPreLlmVramHost {
         }
         demoted
     }
+
+    fn evict_idle_host_ram_siblings_until(&self, should_stop: &dyn Fn() -> bool) -> usize {
+        if should_stop() { return 0; }
+        let mut evicted = self.prewarm.as_ref().map_or(0, |p| p.clear_retained_except(None));
+        if should_stop() { return evicted; }
+        let mut candidates: Vec<(u64, &Arc<ConstructionWarmCache>)> = self.siblings.iter().filter_map(|(name, cache)| {
+            let dev = cache.cached_key()?.device;
+            let leased = cache.is_leased() || self.vram_authority.device(dev).is_some_and(|c| c.has_active_lease(name));
+            (!leased && cache.residency() == Some(WarmResidency::HostRam))
+                .then(|| (cache.last_used_seq().unwrap_or(0), cache))
+        }).collect();
+        candidates.sort_by_key(|(seq, _)| *seq);
+        for (_seq, cache) in candidates {
+            if should_stop() { break; }
+            if cache.demote_to_ram_or_evict(|_| false, |_| {}).is_changed() { evicted += 1; }
+        }
+        evicted
+    }
 }
+
+#[derive(Default)]
+struct LoadPrewarmEngineCell(#[cfg(feature = "cuda")] std::cell::OnceCell<Option<Arc<strassen::engine::Engine>>>);
 
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Clone)]
@@ -183,6 +203,7 @@ pub struct ServerConfig {
     pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
+    pub kernel_cache: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
     /// runners in host memory for fast PCIe/unified-memory reload. When `None`, workers derive a
@@ -220,6 +241,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch", &self.target_arch)
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
+            .field("kernel_cache", &self.kernel_cache)
             .field("sidecar_path", &self.sidecar_path)
             .field("wasm_module", &self.wasm_module)
             .field("wasm_sha256", &self.wasm_sha256)
@@ -243,6 +265,7 @@ impl Default for ServerConfig {
             target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
+            kernel_cache: None,
             sidecar_path: None,
             host_ram_budget_bytes: None,
             llm_client: LlmClientConfig {
@@ -1469,6 +1492,7 @@ struct PrewarmState {
     active_construction: Option<String>,
     active_level: Option<Level>,
     active_cancel: Option<Arc<AtomicBool>>,
+    active_job_generation: u64,
     worker_busy: bool,
     worker_spawned: bool,
     shutdown: bool,
@@ -1685,6 +1709,20 @@ impl BackgroundPrewarmCoordinator {
         self.cv.notify_all();
     }
 
+    /// Wait for an already-cancelled in-flight background prewarm job to unwind before reclaiming
+    /// GPU and pinned host weight slabs (`cl-1443`). Returns immediately when idle or when an
+    /// active, uncancelled prewarm belongs to another queued construction.
+    fn drain_cancelled(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.worker_busy || state.active_construction.is_some() {
+            return;
+        }
+        let cancelled_gen = state.active_job_generation;
+        while state.worker_busy && state.active_job_generation == cancelled_gen && !state.shutdown {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Stop the background worker thread and drop every retained prewarmed construction (e.g. on
     /// session teardown).
     /// Non-blocking prewarm shutdown used after a sticky CUDA context fault so we cancel and
@@ -1876,6 +1914,7 @@ impl BackgroundPrewarmCoordinator {
                     }
                     if let Some(job) = state.pending.take() {
                         state.worker_busy = true;
+                        state.active_job_generation = job.generation;
                         state.active_construction = Some(job.prewarm.construction.clone());
                         state.active_level = Some(job.prewarm.level);
                         state.active_cancel = Some(Arc::clone(&job.cancel));
@@ -2280,6 +2319,9 @@ impl ExecutorSession {
     ) -> Self {
         if config.llm_client.companion_root.is_none() {
             config.llm_client.companion_root = config.root.clone();
+        }
+        if let Some(ref cache_root) = config.kernel_cache {
+            strassen::engine::set_default_cudnn_cache_dir(Some(cache_root.join("cudnn_plans")));
         }
         let devices = initial_devices.unwrap_or_default();
         let primary_gpu = if devices.trim().is_empty() {
@@ -3019,6 +3061,7 @@ impl ExecutorSession {
             &self.worker_state,
             primary_dev,
             self.snapshot_resident_models(),
+            true,
         );
         write_frame(writer, &frame)
     }
@@ -3097,6 +3140,39 @@ impl ExecutorSession {
         }
     }
 
+    /// Check whether this worker's CUDA context is latched poisoned or fails a live primary-context
+    /// `cuCtxSynchronize` health check after an NCCL failure/abort or aborted invoke (`cr-422`).
+    fn check_cuda_context_health(&self, devices: &[i32], probe_device0_if_empty: bool) -> Option<String> {
+        if let Some(reason) = self.worker_state.cuda_poisoned_reason_for(devices) {
+            return Some(reason);
+        }
+        if self.is_cuda_poisoned() {
+            return Some("CUDA context poisoned".into());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let probe_devs: Vec<i32> = if !devices.is_empty() { devices.to_vec() } else if probe_device0_if_empty { vec![0] } else { Vec::new() };
+            for dev in probe_devs {
+                if let Err(err) = strassen::internal::cuda_ffi::PrimaryCtxLease::retain_checked(dev, "context health check")
+                    && (err.is_device_fault() || is_sticky_cuda_fault(&err.to_string()))
+                {
+                    return Some(err.to_string());
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = probe_device0_if_empty;
+        None
+    }
+
+    fn nccl_init_poisoned_frame(&mut self, devs: &[i32], comm_id: u64, comm_generation: u64, gang_gpus: Vec<executor_api::PhysicalGpuId>, detail: String, reason: String) -> Frame {
+        self.poison_cuda_context_for(devs, &reason);
+        let mut frame = self.nccl_init_failed_frame("init_nccl_comm", CUDA_CONTEXT_POISONED_CODE, comm_id, comm_generation, gang_gpus, detail);
+        frame.quiescent = false;
+        frame.poisoned = reason;
+        frame
+    }
+
     fn on_init_nccl_comm(&mut self, cmd: executor_api::InitNcclComm) -> Frame {
         let gpu = self.worker_state.gpu_uuid();
         let inc = self.worker_state.worker_incarnation();
@@ -3111,6 +3187,10 @@ impl ExecutorSession {
             );
         }
         let comm_id = cmd.effective_comm_id();
+        let devs = self.session_devices();
+        if let Some(reason) = self.check_cuda_context_health(&devs, false) {
+            return self.nccl_init_poisoned_frame(&devs, comm_id, cmd.comm_generation, cmd.gang_gpus, reason.clone(), reason);
+        }
         match self.worker_state.init_nccl_comm_with_ranks(
             comm_id,
             cmd.comm_generation,
@@ -3136,14 +3216,19 @@ impl ExecutorSession {
                 },
                 ..Frame::default()
             },
-            Err(err) => self.nccl_init_failed_frame(
-                "init_nccl_comm",
-                "nccl_init_failed",
-                comm_id,
-                cmd.comm_generation,
-                cmd.gang_gpus,
-                err,
-            ),
+            Err(err) => {
+                if let Some(reason) = is_nccl_cuda_error_message(&err).then(|| err.clone()).or_else(|| self.check_cuda_context_health(&devs, true)) {
+                    return self.nccl_init_poisoned_frame(&devs, comm_id, cmd.comm_generation, cmd.gang_gpus, err, reason);
+                }
+                self.nccl_init_failed_frame(
+                    "init_nccl_comm",
+                    "nccl_init_failed",
+                    comm_id,
+                    cmd.comm_generation,
+                    cmd.gang_gpus,
+                    err,
+                )
+            }
         }
     }
 
@@ -3154,11 +3239,15 @@ impl ExecutorSession {
         let _ = self
             .worker_state
             .abort_nccl_comm_by_id(comm_id, cmd.comm_generation, &cmd.reason);
+        let devs = self.session_devices();
+        let poisoned = self.check_cuda_context_health(&devs, true);
+        if let Some(ref reason) = poisoned { self.poison_cuda_context_for(&devs, reason); }
         Frame {
             event: Some(Event::NcclCommAborted),
             reply: "abort_nccl_comm".into(),
             ok: true,
-            quiescent: true,
+            quiescent: poisoned.is_none(),
+            poisoned: poisoned.unwrap_or_default(),
             comm_id,
             gang_gpus: cmd.gang_gpus,
             comm_generation: cmd.comm_generation,
@@ -4064,6 +4153,9 @@ impl ExecutorSession {
             }
         }
 
+        let load_tel = strassen::telemetry::enter_scope();
+        let load_primary_dev = first_device_ordinal(&load.devices).or_else(|| first_device_ordinal(&self.devices)).unwrap_or(0);
+        let load_cuda_eng = LoadPrewarmEngineCell::default();
         let header = primary_checkpoint.header();
         let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
             let weights = match CheckpointResolver::resolve(header, arch) {
@@ -4091,7 +4183,8 @@ impl ExecutorSession {
             let dry_run_act_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<u64, (&'static str, String)> {
                 let tape = self.build_dry_run_tape_for_slots(family, geom, &dry_run_slots, 1, 0, None, &load_dry_run_opts)
                     .map_err(|detail| ("dry_run_plan_failed", detail))?;
-                Ok(DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1).working_activation_bytes())
+                let resolver = self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng);
+                Ok(DevicePrepPlan::prepare(&tape, resolver.as_ref(), 1).working_activation_bytes())
             };
             let plan_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
                 (BlockStreamSchedule, ScheduleVerification, u64),
@@ -4245,12 +4338,24 @@ impl ExecutorSession {
         let load_regime = varena::select_regime(load_profile.to_regime_input(load_usable, load_peak_act));
         tracing::info!(construction = %load.construction, family, regime = execution_regime_name(load_regime.regime), fits = load_regime.fits, "varena::select_regime evaluated load");
 
-        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Pre-warm cuDNN plans for non-DiT models whose default dry-run tape carries vendor ops (`P1.6`).
+        if loaded_ref.dit_plan.is_none() && self.plugin_host.registry().contains(family)
+            && let Ok(tape) = self.build_dry_run_tape_for_slots(family, &default_denoise_geometry_for_family(family), &loaded_ref.dry_run_weight_slots_excluding(&BTreeMap::new()), 1, 0, None, &strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(self.vram_budget_bytes))
+        {
+            let _ = DevicePrepPlan::prepare(&tape, self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng).as_ref(), 1);
+        }
+        let load_dispatch = load_tel.snapshot();
+        let (cudnn_warm_ms, prepare_ms) = (load_dispatch.cudnn_compile_ms(), t0.elapsed().as_secs_f64() * 1000.0);
+        let mut stages = vec![("resolve_cozytensors_and_vmm_plan".into(), prepare_ms)];
+        if load_dispatch.cudnn_compiles + load_dispatch.cudnn_disk_hits + load_dispatch.cudnn_cache_hits > 0 {
+            stages.push(("prewarm_cudnn_plans".into(), cudnn_warm_ms));
+            tracing::info!(construction = %load.construction, family, cudnn_compile_ms = format_args!("{cudnn_warm_ms:.2}"), compiles = load_dispatch.cudnn_compiles, disk_hits = load_dispatch.cudnn_disk_hits, cache_hits = load_dispatch.cudnn_cache_hits, "pre-warmed cuDNN plans at model load");
+        }
         let facts = LoadFacts {
             cuda_init_ms: Some(0.0),
             prepare_ms: Some(prepare_ms),
-            stages: vec![("resolve_cozytensors_and_vmm_plan".into(), prepare_ms)],
-            warm_ms: Some(0.0),
+            stages,
+            warm_ms: Some(cudnn_warm_ms),
             filled_bytes: Some(stored_bytes),
             device_free_bytes: Some(self.vram_budget_bytes as i64),
             device_total_bytes: Some(self.vram_budget_bytes as i64),
@@ -5294,28 +5399,10 @@ impl ExecutorSession {
             .fold(0u64, u64::saturating_add);
         let mut exclude_owners: Vec<&str> = Vec::new();
         if let Some(ex) = exclude {
-            exclude_owners.push(ex);
             if let Some(loaded) = self.constructions.get(ex) {
-                exclude_owners.push(loaded.primary_checkpoint.id().sha256.as_str());
-                for opt_ck in [
-                    &loaded.vae_checkpoint,
-                    &loaded.audio_vae_checkpoint,
-                    &loaded.pdd8_checkpoint,
-                    &loaded.regenerate_lora_checkpoint,
-                    &loaded.connectors_checkpoint,
-                    &loaded.text_connector_checkpoint,
-                    &loaded.flash_vsr_checkpoint,
-                    &loaded.latent_upsampler_checkpoint,
-                    &loaded.vocoder_checkpoint,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    exclude_owners.push(opt_ck.id().sha256.as_str());
-                }
-                for slot in loaded.slots.values() {
-                    exclude_owners.push(slot.checkpoint.id().sha256.as_str());
-                }
+                collect_construction_pinned_owners(ex, loaded, &mut exclude_owners);
+            } else {
+                exclude_owners.push(ex);
             }
         }
         if retained > budget || budget == 0 {
@@ -5411,6 +5498,83 @@ impl ExecutorSession {
         }
         if let Some(client) = self.llm_client_cache.take() {
             drop(client);
+        }
+    }
+
+    /// Immediately release GPU and host-RAM residency when an `Invoke` settles as `failed` or
+    /// `canceled` (`P1.2`), keeping the lightweight `LoadedConstruction` header loaded (`Cold`)
+    /// so Engine's `loaded` set stays in sync with zero lingering VRAM, pinned slabs, or idle TE.
+    fn release_residency_on_failed_or_cancelled_settle(&mut self, construction: &str, active_devices: &[i32]) {
+        self.prewarm.release(construction);
+        let Some(loaded) = self.constructions.get(construction) else { return; };
+        let te_key = |c: &LoadedConstruction| c.text_encoder_binding.as_ref().map(|(s, _, comp)| {
+            llm_construction_name(s, Some(comp.as_str()), c.text_encoder_weights_fingerprint.as_deref())
+        });
+        let (mut target_ref, mut sibling_ref) = (Vec::new(), Vec::new());
+        collect_construction_pinned_owners(construction, loaded, &mut target_ref);
+        let target_owners: Vec<String> = target_ref.into_iter().map(str::to_owned).collect();
+        let (te_construction, mut te_shared) = (te_key(loaded), false);
+        for (other_name, other) in &self.constructions {
+            if other_name == construction || !other.warm_runner.is_occupied() { continue; }
+            collect_construction_pinned_owners(other_name, other, &mut sibling_ref);
+            te_shared |= te_construction.is_some() && te_key(other) == te_construction;
+        }
+        let sibling_owners: Vec<String> = sibling_ref.into_iter().map(str::to_owned).collect();
+        let unshared_te = te_construction.filter(|_| !te_shared);
+
+        let session_devs = parse_all_cuda_devices(&self.devices);
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        let engine_devs: Vec<i32> = loaded.warm_runner.resident_engines().iter().map(|e| e.device_ordinal()).collect();
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        let engine_devs: Vec<i32> = Vec::new();
+        let mut target_devs = construction_target_devices(&engine_devs, loaded.warm_runner.cached_key().map(|k| k.device), &session_devs);
+        for d in active_devices.iter().copied().chain(
+            self.vram_authority.device_contexts().into_iter().filter(|c| c.model(construction).is_some()).map(|c| c.gpu_id()),
+        ) { if !target_devs.contains(&d) { target_devs.push(d); } }
+        let peak = loaded.default_peak_vram_bytes();
+        // Drop runner first so VMM WeightRegions unmap & SharedPinnedSlot Arcs become sole owners.
+        let evicted_runner_dev = loaded.warm_runner.clear();
+        if let Some(dev) = evicted_runner_dev && !target_devs.contains(&dev) { target_devs.push(dev); }
+
+        let poisoned = self.is_cuda_poisoned();
+        if !poisoned {
+            self.prewarm.drain_cancelled();
+        }
+        // Clear `shared_flux2_vae` and retire GPU idle/async fences BEFORE evicting pinned host
+        // slabs so `SharedPinnedSlot::evict_pinned()` observes `is_sole_owner() == true`.
+        for &dev in &target_devs {
+            let other_gpu = self.constructions.iter().any(|(n, c)| {
+                n != construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
+                    && c.warm_runner.cached_key().is_none_or(|k| k.device == dev)
+            });
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            if !poisoned {
+                if !other_gpu { let _ = self.shared_flux2_vae.clear_device(dev); reclaim_gpu_idle(dev); }
+                else { let _ = crate::gpu_residency::reclaim_after_eviction(dev); }
+            }
+            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
+            if !poisoned {
+                if !other_gpu {
+                    dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
+                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                    { let _ = dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false); }
+                } else if let Some(ref te) = unshared_te {
+                    dev_llm.release_idle_constructions(dev, std::slice::from_ref(te));
+                }
+            }
+            if let Some(ctx) = self.vram_authority.device(dev) {
+                ctx.set_model_residency(construction, ModelResidencyTier::Cold, 0, peak, 0, 0);
+                if let Some(snap) = dev_llm.last_memory_snapshot() { ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight()); }
+                else { ctx.update_llm_residency(LlmSidecarResidency::default()); }
+            }
+        }
+        let freed_pinned =
+            reclaim_pinned_host_slabs_for_release(&target_owners, &sibling_owners, poisoned);
+        if !poisoned && !self.has_active_gpu_construction() { self.evict_idle_llm_client_if_quiescent(); }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if !target_devs.is_empty() { self.sync_vram_authority_for_devices(&target_devs); }
+        if evicted_runner_dev.is_some() || freed_pinned > 0 {
+            tracing::info!(construction = %construction, devices = ?target_devs, evicted_runner = evicted_runner_dev.is_some(), freed_pinned_host_mib = freed_pinned >> 20, "released GPU and host residency on failed/cancelled invoke settle");
         }
     }
 
@@ -5659,10 +5823,33 @@ impl ExecutorSession {
         } else {
             parse_all_cuda_devices(&self.devices)
         };
+        let te_key = |c: &LoadedConstruction| {
+            c.text_encoder_binding.as_ref().map(|(s, _, comp)| {
+                llm_construction_name(
+                    s,
+                    Some(comp.as_str()),
+                    c.text_encoder_weights_fingerprint.as_deref(),
+                )
+            })
+        };
+        let mut removed_tes: Vec<String> = Vec::new();
+        let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
+                let mut owner_refs = Vec::new();
+                collect_construction_pinned_owners(name, &loaded, &mut owner_refs);
+                for o in owner_refs {
+                    if !removed_owners.iter().any(|existing| existing == o) {
+                        removed_owners.push(o.to_owned());
+                    }
+                }
+                if let Some(te) = te_key(&loaded)
+                    && !removed_tes.contains(&te)
+                {
+                    removed_tes.push(te);
+                }
                 if session_devs.is_empty() {
                     for ctx in self.vram_authority.device_contexts() {
                         ctx.remove_model(name);
@@ -5685,18 +5872,106 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain_excluding_construction(name);
         }
+        let poisoned = self.is_cuda_poisoned();
+        let has_active_gpu = self.has_active_gpu_construction();
+        // Wait for any cancelled prewarm job to drop its local slab Arcs, then drop shared
+        // `Flux2Vae` and retire GPU idle/async fences BEFORE evicting pinned host slabs so
+        // `SharedPinnedSlot::evict_pinned()` sees `is_sole_owner() == true` (`cl-1443`).
+        if !poisoned {
+            self.prewarm.drain_cancelled();
+        }
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        if self.constructions.is_empty() {
+        if !poisoned && !has_active_gpu {
             if session_devs.is_empty() {
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
                 }
             } else {
                 for &dev in &session_devs {
-                    if self.shared_flux2_vae.clear_device(dev) > 0 {
-                        reclaim_gpu_idle(dev);
+                    let _ = self.shared_flux2_vae.clear_device(dev);
+                    reclaim_gpu_idle(dev);
+                }
+            }
+        }
+        // Release pinned host-RAM weight slabs (`cuMemHostAlloc` / `SharedPinnedHostWeightCache`)
+        // owned by the released constructions (`cl-1443`): dropping only the warm runner leaves
+        // `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` holding 20–30 GiB of `/dev/zero (deleted)`
+        // shmem across `Command::Release`, starving subsequent standalone `cozy-llama` processes
+        // on 64 GiB pods.
+        let mut sibling_owners: Vec<String> = Vec::new();
+        for (other_name, other) in &self.constructions {
+            if !other.warm_runner.is_occupied() {
+                continue;
+            }
+            let mut refs = Vec::new();
+            collect_construction_pinned_owners(other_name, other, &mut refs);
+            for o in refs {
+                if !sibling_owners.iter().any(|existing| existing == o) {
+                    sibling_owners.push(o.to_owned());
+                }
+            }
+        }
+        let freed_pinned_host =
+            reclaim_pinned_host_slabs_for_release(&removed_owners, &sibling_owners, poisoned);
+        if freed_pinned_host > 0 {
+            tracing::info!(
+                constructions = ?constructions,
+                freed_pinned_host_mib = freed_pinned_host >> 20,
+                remaining_occupied = !sibling_owners.is_empty(),
+                "released pinned host weight slabs on Command::Release"
+            );
+        }
+        let target_devs: Vec<i32> = if session_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            session_devs.clone()
+        };
+        // Unload idle shared `cozy-llama` TE residency synchronously before `Hello` confirms
+        // `Release` (`cl-1443`): dropping only the client handle leaves `--multi-client` daemons
+        // holding 8–16 GiB of TE VRAM for `--idle-timeout-secs 600` behind incoming standalone LLMs.
+        if !poisoned {
+            let active_gpu_tes: Vec<String> = self
+                .constructions
+                .values()
+                .filter(|other| other.warm_runner.residency() == Some(WarmResidency::Gpu))
+                .filter_map(te_key)
+                .collect();
+            match plan_on_release_llm_cleanup(has_active_gpu, &removed_tes, &active_gpu_tes) {
+                OnReleaseLlmAction::FullUnloadAll => {
+                    for &dev in &target_devs {
+                        let dev_llm = self.worker_state.llm_client_for_gpu(dev);
+                        dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
+                        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                        {
+                            let _ = dev_llm.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                        }
+                        if let Some(ctx) = self.vram_authority.device(dev) {
+                            if let Some(snap) = dev_llm.last_memory_snapshot() {
+                                ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                            } else {
+                                ctx.update_llm_residency(LlmSidecarResidency::default());
+                            }
+                        }
                     }
                 }
+                OnReleaseLlmAction::UnloadUnshared(unshared_tes) => {
+                    for &dev in &target_devs {
+                        let dev_llm = self.worker_state.llm_client_for_gpu(dev);
+                        dev_llm.release_idle_constructions(dev, &unshared_tes);
+                        if let Some(ctx) = self.vram_authority.device(dev) {
+                            if let Some(snap) = dev_llm.last_memory_snapshot() {
+                                ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                            } else {
+                                ctx.update_llm_residency(LlmSidecarResidency::default());
+                            }
+                        }
+                    }
+                }
+                OnReleaseLlmAction::None => {}
             }
         }
         self.evict_idle_llm_client_if_quiescent();
@@ -5932,6 +6207,12 @@ impl ExecutorSession {
 
         let mut res = self.on_invoke_inner(invoke, writer);
         self.preview_deadlines.remove(&request_id);
+        drop(_yield_guard);
+        if let Ok(ref frame) = res
+            && invoke_settled_failed_or_cancelled(frame)
+        {
+            self.release_residency_on_failed_or_cancelled_settle(&construction, &active_devices);
+        }
 
         if let Ok(ref mut frame) = res {
             let dispatch_delta = telemetry_scope.snapshot();
@@ -6488,6 +6769,7 @@ impl ExecutorSession {
                 .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
+        let mut admitted_planned_sdpa: Option<Arc<strassen::plan::PlannedSdpaBindings>> = None;
         let admitted_plan_and_guard = if !target_devs.is_empty() {
             let (mut tape, mut profile) = match self.build_invoke_admission_tape(
                 &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
@@ -6548,6 +6830,9 @@ impl ExecutorSession {
             let _ = profile;
             match admit_res {
                 Ok((plan, reservation, guard, regimes, full_plan)) => {
+                    strassen::telemetry::record_planned_kernel_counts(&plan.planned_kernel_counts);
+                    let bindings = plan.sdpa_bindings();
+                    if !bindings.is_empty() { admitted_planned_sdpa = Some(Arc::new(bindings)); }
                     #[cfg(test)]
                     {
                         self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
@@ -6720,6 +7005,7 @@ impl ExecutorSession {
                 invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(ServerPreLlmVramHost {
                     siblings: sibling_caches,
                     vram_authority: Arc::clone(&self.vram_authority),
+                    prewarm: Some(Arc::clone(&self.prewarm)),
                     shared_flux2_vae: self.shared_flux2_vae.clone(),
                 })));
                 let leases: Vec<_> = target_devs
@@ -6765,8 +7051,7 @@ impl ExecutorSession {
         } else {
             strassen::plan::StepVerificationMode::ObserveOnly
         };
-        let plan_mismatches_before = strassen::plan::step_verifier_mismatch_count();
-        let plan_checked_before = strassen::plan::step_verifier_checked_steps_count();
+        let step_verification_scope = strassen::plan::enter_step_verification_scope();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -6901,6 +7186,7 @@ impl ExecutorSession {
             attention_backend: effective_attention_backend,
             quant_policy,
             step_verification_mode,
+            planned_sdpa: admitted_planned_sdpa,
         };
         let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
         struct NcclInvokeGuard {
@@ -7024,17 +7310,20 @@ impl ExecutorSession {
             &adjustments,
         ))
         })();
-        let plan_verification_mismatches = strassen::plan::step_verifier_mismatch_count()
-            .saturating_sub(plan_mismatches_before);
-        let plan_verification_checked_steps = strassen::plan::step_verifier_checked_steps_count()
-            .saturating_sub(plan_checked_before);
+        let plan_verification_counts = step_verification_scope.snapshot();
+        drop(step_verification_scope);
         if let Ok(ref mut frame) = result {
             let metrics = frame.metrics.get_or_insert_with(Metrics::default);
-            metrics.plan_verification_mismatches = Some(plan_verification_mismatches);
-            metrics.plan_verification_checked_steps = Some(plan_verification_checked_steps);
+            metrics.plan_verification_mismatches = Some(plan_verification_counts.mismatches);
+            metrics.plan_verification_checked_steps = Some(plan_verification_counts.checked_steps);
+            metrics.plan_verification_mode = Some(step_verification_mode.as_str().to_owned());
         }
         if let Ok(ref mut frame) = result
-            && let Some(reason) = frame_cuda_poisoned_reason(frame)
+            && let Some(reason) = frame_cuda_poisoned_reason(frame).or_else(|| {
+                (!frame.ok || !frame.quiescent || frame.outcome.as_ref().is_none_or(|o| o.terminal != "succeeded"))
+                    .then(|| self.check_cuda_context_health(&target_devs, false))
+                    .flatten()
+            })
         {
             frame.quiescent = false;
             if frame.poisoned.is_empty() {
@@ -7343,44 +7632,57 @@ impl ExecutorSession {
         Ok((tape, profile))
     }
 
-    fn resolve_workspace_resolver_for_tape(&self, construction: &str, primary_dev: i32, tape: &DryRunTape) -> Box<dyn WorkspaceResolver> {
+    #[cfg(feature = "cuda")]
+    fn pin_loaded_sidecar_from_engine(&self, eng: &strassen::engine::Engine) {
+        if let Some(b) = eng.sidecar_bundle() { let mut s = self.loaded_sidecar.lock().unwrap_or_else(|e| e.into_inner()); if s.is_none() { *s = Some(b); } }
+    }
+
+    /// Stage-2 load-time [`WorkspaceResolver`] pre-warming catalog default cuDNN plans (`P1.6`).
+    fn resolve_load_workspace_resolver(&self, primary_dev: i32, tape: &DryRunTape, engine_cell: &LoadPrewarmEngineCell) -> Box<dyn WorkspaceResolver> {
         #[cfg(test)]
-        if let Some(ref resolver) = self.test_hooks.workspace_resolver {
-            struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
-            impl WorkspaceResolver for ArcResolver {
-                fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
-                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
-            }
-            return Box::new(ArcResolver(Arc::clone(resolver)));
+        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return r; }
+        #[cfg(feature = "cuda")]
+        {
+            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Box::new(CudaFallbackWorkspaceResolver); }
+            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
+                && let Some(eng) = engine_cell.0.get_or_init(|| {
+                    if let Some(e) = self.constructions.values().find_map(|c| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev)) { return Some(e); }
+                    if self.devices.trim().is_empty() { return None; }
+                    let sm = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(primary_dev).ok()?;
+                    let sidecar = discover_sidecar_path(self.config.sidecar_path.as_deref(), resolve_live_sm_arch(sm, self.config.target_arch, self.config.target_arch_explicit).ok()?)?;
+                    let eng = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(primary_dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes)).ok()?;
+                    self.pin_loaded_sidecar_from_engine(&eng);
+                    Some(eng)
+                })
+            { return Box::new(CudaWorkspaceResolver::new(eng)); }
         }
+        #[cfg(not(feature = "cuda"))] let _ = (primary_dev, tape, engine_cell);
+        #[cfg(all(feature = "metal", not(feature = "cuda")))] { Box::new(MetalWorkspaceResolver) }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))] { Box::new(OfflineUnknownResolver) }
+    }
+
+    fn resolve_workspace_resolver_for_tape(
+        &self, construction: &str, primary_dev: i32, tape: &DryRunTape,
+    ) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
+        #[cfg(test)]
+        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return Ok(r); }
         #[cfg(feature = "cuda")]
         {
             let find_eng = |c: &LoadedConstruction| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev);
-            if let Some(eng) = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng)) {
-                return Box::new(CudaWorkspaceResolver::new(&eng));
-            }
-            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) {
-                return Box::new(CudaFallbackWorkspaceResolver);
-            }
-            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
-                && let Some(loaded) = self.constructions.get(construction)
-                && let Ok((dev, sidecar)) = probe_plugin_device(loaded, &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref())
-                && let Ok(eng) = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes))
-            {
-                return Box::new(CudaWorkspaceResolver::new(&eng));
-            }
+            let warm = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng))
+                .map(|eng| Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver>);
+            let loaded = self.constructions.get(construction);
+            return resolve_cuda_workspace_resolver_with(
+                construction, primary_dev, tape, warm, loaded.is_some(),
+                || probe_plugin_device(loaded.expect("checked"), &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref()).map_err(|e| e.to_string()),
+                |dev, sc| strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(sc).with_optional_vram_budget_bytes(self.vram_cap_bytes))
+                    .map(|eng| { self.pin_loaded_sidecar_from_engine(&eng); Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver> }).map_err(|e| e.to_string()),
+            );
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        {
-            let _ = (construction, primary_dev, tape);
-            Box::new(MetalWorkspaceResolver)
-        }
-        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
-        {
-            #[cfg(not(feature = "cuda"))]
-            let _ = (construction, primary_dev, tape);
-            Box::new(OfflineUnknownResolver)
-        }
+        { let _ = (construction, primary_dev, tape); Ok(Box::new(MetalWorkspaceResolver)) }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        { let _ = (construction, primary_dev, tape); Ok(Box::new(OfflineUnknownResolver)) }
     }
 
     fn admit_plan_with_busy_retry(
@@ -7412,9 +7714,28 @@ impl ExecutorSession {
         &mut self, tape: &DryRunTape, profile: RegimeWeightProfile, target_devs: &[i32],
         logical_world_size: usize, logical_rank: usize, construction: &str, request_id: &str,
     ) -> std::result::Result<(DevicePrepPlan, AdmissionReservation, GangVramReservation, Vec<varena::RegimeDecision>, DevicePrepPlan), (DeviceAdmissionError, DevicePrepPlan, DevicePrepPlan)> {
-        let resolver = self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape);
         let eff_world = logical_world_size.max(target_devs.len()).max(1);
+        let resolver = match self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape) {
+            Ok(r) => r,
+            Err(init_err) => {
+                struct InitErrResolver(String);
+                impl WorkspaceResolver for InitErrResolver {
+                    fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Unknown { reason: self.0.clone() } }
+                }
+                let mut full_plan = DevicePrepPlan::prepare(tape, &InitErrResolver(init_err.to_string()), eff_world);
+                for u in &mut full_plan.unknowns { u.category = "cuda_resolver_init".to_owned(); }
+                return Err((DeviceAdmissionError { kind: AdmissionError::UnresolvedUnknowns { unknowns: full_plan.unknowns.clone() }, gpu_id: target_devs.first().copied(), gpu_uuid: None }, full_plan.clone(), full_plan));
+            }
+        };
         let full_plan = DevicePrepPlan::prepare(tape, resolver.as_ref(), eff_world);
+        if full_plan.is_quarantined() {
+            tracing::warn!(
+                construction = %construction,
+                request_id = %request_id,
+                plan_key = format_args!("{:#018x}", full_plan.op_sequence_fingerprint),
+                "re-deriving Stage-2 DevicePrepPlan for previously quarantined plan key"
+            );
+        }
         let plan = if target_devs.len() == 1 && eff_world > 1 {
             let rank_total = full_plan.per_rank_total_bytes.get(logical_rank).copied().unwrap_or_else(|| full_plan.max_rank_peak_bytes());
             DevicePrepPlan { per_rank_total_bytes: vec![rank_total], ..full_plan.clone() }
@@ -7425,7 +7746,7 @@ impl ExecutorSession {
         match self.admit_plan_with_busy_retry(&plan, target_devs, construction, request_id, &protected) {
             Ok((reservation, gang_guard)) => {
                 let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
+                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, crate::gpu_residency::plan_rank_activation_bytes(&plan, profile, r)))
                 }).collect();
                 Ok((plan, reservation, gang_guard, regimes, full_plan))
             }
@@ -7443,6 +7764,74 @@ impl ExecutorSession {
         self.prepare_and_admit_dry_run_tape_for_rank(tape, profile, target_devs, target_devs.len().max(1), 0, construction, request_id)
             .map(|(p, r, g, reg, _)| (p, r, g, reg)).map_err(|(e, _, _)| e)
     }
+}
+
+fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConstruction, out: &mut Vec<&'a str>) {
+    out.push(name);
+    out.push(loaded.primary_checkpoint.id().sha256.as_str());
+    for opt_ck in [
+        &loaded.vae_checkpoint, &loaded.audio_vae_checkpoint, &loaded.pdd8_checkpoint,
+        &loaded.regenerate_lora_checkpoint, &loaded.connectors_checkpoint, &loaded.text_connector_checkpoint,
+        &loaded.flash_vsr_checkpoint, &loaded.latent_upsampler_checkpoint, &loaded.vocoder_checkpoint,
+    ].into_iter().flatten() {
+        out.push(opt_ck.id().sha256.as_str());
+    }
+    for slot in loaded.slots.values() {
+        out.push(slot.checkpoint.id().sha256.as_str());
+    }
+}
+
+/// Evict pinned host-RAM weight slabs owned by released constructions while sparing any remaining
+/// occupied sibling construction (`cl-1443`). When zero occupied constructions remain (and the
+/// CUDA context is not poisoned), also clears `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` so no
+/// `cuMemHostAlloc` mappings linger across `Command::Release` behind incoming standalone LLMs.
+fn reclaim_pinned_host_slabs_for_release(
+    removed_owners: &[String],
+    sibling_owners: &[String],
+    poisoned: bool,
+) -> usize {
+    if poisoned {
+        return 0;
+    }
+    if sibling_owners.is_empty() {
+        let freed =
+            strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]);
+        #[cfg(feature = "cuda")]
+        let freed = freed.saturating_add(
+            strassen::internal::weights::varena_bind::clear_shared_pinned_host_weight_cache(),
+        );
+        freed
+    } else if removed_owners.is_empty() {
+        0
+    } else {
+        let target_refs: Vec<&str> = removed_owners.iter().map(String::as_str).collect();
+        let sibling_refs: Vec<&str> = sibling_owners.iter().map(String::as_str).collect();
+        strassen::internal::weights::evict_pinned_host_slabs_for_owners_excluding(
+            &target_refs,
+            &sibling_refs,
+        )
+    }
+}
+
+fn invoke_settled_failed_or_cancelled(frame: &Frame) -> bool {
+    !frame.poisoned.is_empty()
+        || frame.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum CudaWorkspaceResolverError {
+    #[error("no CUDA engine: construction `{construction}` is not loaded to probe cuda:{device}")] MissingConstruction { construction: String, device: i32 },
+    #[error("CUDA device probe failed for `{construction}` on cuda:{device}: {detail}")] ProbeFailed { construction: String, device: i32, detail: String },
+    #[error("CUDA engine initialization failed for `{construction}` on cuda:{device}: {detail}")] EngineInitFailed { construction: String, device: i32, detail: String },
+}
+#[cfg(any(feature = "cuda", test))]
+fn resolve_cuda_workspace_resolver_with(construction: &str, primary_dev: i32, tape: &DryRunTape, warm_resolver: Option<Box<dyn WorkspaceResolver>>, has_loaded: bool, probe_dev: impl FnOnce() -> std::result::Result<(i32, PathBuf), String>, init_engine: impl FnOnce(i32, &Path) -> std::result::Result<Box<dyn WorkspaceResolver>, String>) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
+    if let Some(resolver) = warm_resolver { return Ok(resolver); }
+    if !tape.ops.iter().any(|op| op.vendor_plan_tag.is_some()) || CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Ok(Box::new(CudaFallbackWorkspaceResolver)); }
+    if !has_loaded { return Err(CudaWorkspaceResolverError::MissingConstruction { construction: construction.to_owned(), device: primary_dev }); }
+    let (dev, sidecar) = probe_dev().map_err(|detail| CudaWorkspaceResolverError::ProbeFailed { construction: construction.to_owned(), device: primary_dev, detail })?;
+    init_engine(dev, &sidecar).map_err(|detail| CudaWorkspaceResolverError::EngineInitFailed { construction: construction.to_owned(), device: dev, detail })
 }
 
 fn execution_regime_name(regime: varena::ExecutionRegime) -> &'static str {
@@ -7813,6 +8202,12 @@ enum InvokeError {
     ExecutionFailed(String),
 }
 
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
+    }
+}
+
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
@@ -8130,6 +8525,13 @@ fn attach_invoke_telemetry(
     }
 
     let mut obs: Vec<Value> = Vec::new();
+    for (k, &calls) in &delta.planned_kernel_counts {
+        obs.push(match strassen::plan::SdpaKernelChoice::parse(k) {
+            Some(c) => json!({ "name": "attention.planned", "value": c.telemetry_key(), "fields": { "component": family, "planned": k, "telemetry_key": c.telemetry_key(), "calls": calls } }),
+            None => json!({ "name": "kernel.planned", "value": k, "fields": { "component": family, "planned": k, "calls": calls } }),
+        });
+    }
+    if !delta.planned_kernel_counts.is_empty() { frame.metrics.get_or_insert_with(Metrics::default).planned_kernel_counts = delta.planned_kernel_counts.clone(); }
     for &(name, calls) in &attn_counts {
         obs.push(json!({
             "name": "attention.selected",
@@ -8279,6 +8681,11 @@ fn attach_invoke_telemetry(
         );
     }
 
+    let cudnn_compile_ms = delta.cudnn_compile_ms();
+    if delta.cudnn_compiles + delta.cudnn_cache_hits + delta.cudnn_disk_hits > 0 {
+        obs.push(json!({ "name": "kernel.cudnn_cache", "value": format!("compile_ms={cudnn_compile_ms:.2} compiles={} cache_hits={} disk_hits={}", delta.cudnn_compiles, delta.cudnn_cache_hits, delta.cudnn_disk_hits), "fields": { "component": family, "compile_ms": cudnn_compile_ms, "compiles": delta.cudnn_compiles, "cache_hits": delta.cudnn_cache_hits, "disk_hits": delta.cudnn_disk_hits } }));
+    }
+
     if !obs.is_empty() {
         frame.observations = Value::Array(obs);
     }
@@ -8289,14 +8696,17 @@ fn attach_invoke_telemetry(
         primary_gpu.into_iter().collect()
     };
     let degree = participating_gpus.len().max(1);
-    if !attn_counts.is_empty() || !requested_pin.is_empty() || degree > 1 {
+    if !attn_counts.is_empty() || !requested_pin.is_empty() || degree > 1 || delta.cudnn_compile_us > 0 {
+        let first_cudnn_idx = attn_counts.iter().position(|&(name, _)| name.starts_with("cudnn"));
         let mut kernels: Vec<Value> = attn_counts
             .iter()
-            .map(|&(name, calls)| {
+            .enumerate()
+            .map(|(idx, &(name, calls))| {
                 json!({
                     "kernel": name,
                     "state": "served",
                     "served": true,
+                    "compile_ms": if first_cudnn_idx == Some(idx) { cudnn_compile_ms } else { 0.0 },
                     "detail": format!("{calls} calls"),
                 })
             })
@@ -8306,10 +8716,11 @@ fn attach_invoke_telemetry(
                 "kernel": "cudnn->flash-attention-fallback",
                 "state": "fallback",
                 "served": false,
+                "compile_ms": 0.0,
                 "detail": format!("{} calls", delta.attn_cudnn9_fallback_fa2),
             }));
         }
-        let gpus_json: Vec<Value> = if participating_gpus.is_empty() {
+        let mut gpus_json: Vec<Value> = if participating_gpus.is_empty() {
             vec![json!({
                 "gpu": primary_gpu.unwrap_or(0),
                 "uuid": cached_gpu_uuid(primary_gpu.unwrap_or(0)),
@@ -8342,6 +8753,11 @@ fn attach_invoke_telemetry(
                 })
                 .collect()
         };
+        if first_cudnn_idx.is_none() && delta.cudnn_compile_us > 0
+            && let Some(Value::Object(m)) = gpus_json.first_mut()
+        {
+            m.insert("kernels".into(), json!([{ "kernel": "cudnn", "source": if delta.cudnn_compiles > 0 { "compiled" } else { "store" }, "compile_ms": cudnn_compile_ms }]));
+        }
         let mut exec_obj = serde_json::Map::new();
         exec_obj.insert("degree".into(), json!(degree));
         exec_obj.insert("gpus".into(), Value::Array(gpus_json));
@@ -8409,6 +8825,7 @@ fn attach_invoke_telemetry(
             requested_pin,
             attention_applied = frame.attention_applied,
             attn = %attn_str,
+            cudnn_compile_ms = format_args!("{cudnn_compile_ms:.2}"),
             cudnn_fallbacks = delta.attn_cudnn9_fallback_fa2,
             exact_overrides = delta.attn_exact_layer_overrides,
             prefix_exact = delta.attn_prefix_exact_calls,
@@ -8643,36 +9060,6 @@ fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Non-pinned dynamic/state/workspace/graph/collective working bytes for `rank` derived from a
-/// Stage-2 [`DevicePrepPlan`] without double-counting `profile.pinned_weight_bytes` or streamed
-/// block transfers (`transfer_peak_bytes`).
-fn plan_rank_activation_bytes(
-    plan: &DevicePrepPlan,
-    profile: RegimeWeightProfile,
-    rank: usize,
-) -> u64 {
-    let rank_total = plan
-        .per_rank_total_bytes
-        .get(rank)
-        .copied()
-        .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let shared_base = plan
-        .working_activation_bytes()
-        .saturating_add(plan.transfer_peak_bytes)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes);
-    let rank_collective = rank_total.saturating_sub(shared_base);
-    let non_pinned_persistent = plan
-        .persistent_state_bytes
-        .saturating_sub(strassen::plan::round_up_vmm_page(profile.pinned_weight_bytes));
-    plan.activation_peak_bytes
-        .saturating_add(plan.dynamic_bound_peak_bytes)
-        .saturating_add(non_pinned_persistent)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes)
-        .saturating_add(rank_collective)
-}
-
 /// Compute exact live free VRAM headroom (bytes) required before invoking a construction
 /// purely from its Stage-2 [`DevicePrepPlan`], selected [`varena::ExecutionRegime`], and
 /// live currently-mapped `resident_weight_bytes` (zero magic safety constants or GPU-size gates).
@@ -8693,7 +9080,7 @@ fn plan_required_free_vram_bytes(
         .first()
         .copied()
         .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let dynamic_peak = plan_rank_activation_bytes(plan, profile, 0);
+    let dynamic_peak = crate::gpu_residency::plan_rank_activation_bytes(plan, profile, 0);
     let (weight_target, regime_peak) = match regime {
         varena::ExecutionRegime::FullResident => {
             let w = profile.total_weight_bytes;
@@ -10502,10 +10889,75 @@ fn is_llm_application(app: &str) -> bool {
     lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnReleaseLlmAction {
+    FullUnloadAll,
+    UnloadUnshared(Vec<String>),
+    None,
+}
+
+/// Decide how `ExecutorSession::on_release` should unload idle `cozy-llama` TE residency
+/// (`cl-1443`):
+/// - When no GPU-resident constructions remain (even if `HostRam`/`Cold` siblings stay in
+///   `self.constructions`), or when no remaining GPU construction uses a text encoder at all
+///   (e.g., `ltx-2.5` released while `birefnet` stays on GPU), unload `"*"` + run residual check.
+/// - Otherwise unload only the removed TE keys not shared by any remaining **GPU-resident**
+///   construction.
+fn plan_on_release_llm_cleanup(
+    has_active_gpu_construction: bool,
+    removed_tes: &[String],
+    active_gpu_tes: &[String],
+) -> OnReleaseLlmAction {
+    if !has_active_gpu_construction {
+        return OnReleaseLlmAction::FullUnloadAll;
+    }
+    if removed_tes.is_empty() {
+        return OnReleaseLlmAction::None;
+    }
+    if active_gpu_tes.is_empty() {
+        return OnReleaseLlmAction::FullUnloadAll;
+    }
+    let unshared: Vec<String> = removed_tes
+        .iter()
+        .filter(|te| !active_gpu_tes.iter().any(|active| active == *te))
+        .cloned()
+        .collect();
+    if unshared.is_empty() {
+        OnReleaseLlmAction::None
+    } else {
+        OnReleaseLlmAction::UnloadUnshared(unshared)
+    }
+}
+
+/// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
+/// `Engine::NodeScheduler` (`cl-1443`).
+///
+/// - When `quiescent == true` (between invokes), `Command::Release` drops both streamed and
+///   pinned model weights plus the idle `cozy-llama` TE sidecar, so all of `weight_resident_bytes`
+///   plus `idle_llm_sidecar_bytes` are reported as reclaimable and `varena_pinned_bytes` is `0`
+///   (keeping the two buckets strictly disjoint for `vram_shortfall_on_gpu` under `--vram-cap`).
+/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `idle_llm_sidecar_bytes`
+///   is NEVER added because standalone borrowers cannot trigger `Command::Release` on an active
+///   permanent worker, and `pinned_bytes` remains excluded from reclaimable VRAM.
+#[cfg(any(test, feature = "cuda"))]
+fn compute_reported_reclaimable_and_pinned_vram(
+    weight_resident_bytes: u64,
+    pinned_bytes: u64,
+    idle_llm_sidecar_bytes: u64,
+    quiescent: bool,
+) -> (u64, u64) {
+    if quiescent {
+        (weight_resident_bytes.saturating_add(idle_llm_sidecar_bytes), 0)
+    } else {
+        (weight_resident_bytes.saturating_sub(pinned_bytes), pinned_bytes)
+    }
+}
+
 fn build_residency_report_frame(
     worker_state: &WorkerState,
     primary_dev: i32,
     resident_models: Vec<ResidentModel>,
+    quiescent: bool,
 ) -> Frame {
     #[cfg(feature = "cuda")]
     let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
@@ -10513,11 +10965,25 @@ fn build_residency_report_frame(
         let free = varena::query_nvml_free_bytes(primary_dev)
             .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
             .unwrap_or(0);
-        let (rec, pin) = stats.map_or((0, 0), |st| (st.weight_resident_bytes.saturating_sub(st.pinned_bytes) as u64, st.pinned_bytes as u64));
-        (free, rec, pin)
+        let (weight_res, pin) = stats.map_or((0, 0), |st| {
+            (st.weight_resident_bytes as u64, st.pinned_bytes as u64)
+        });
+        let llm_idle = if quiescent {
+            worker_state
+                .llm_client_for_gpu(primary_dev)
+                .idle_reclaimable_vram_bytes(|pid| varena::nvml_process_used_bytes(primary_dev, pid))
+        } else {
+            0
+        };
+        let (rec, rep_pin) =
+            compute_reported_reclaimable_and_pinned_vram(weight_res, pin, llm_idle, quiescent);
+        (free, rec, rep_pin)
     };
     #[cfg(not(feature = "cuda"))]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = (0u64, 0u64, 0u64);
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
+        let _ = quiescent;
+        (0u64, 0u64, 0u64)
+    };
     let (gpu, inc) = (worker_state.gpu_uuid(), worker_state.worker_incarnation());
     Frame {
         event: Some(Event::ResidencyReport),
@@ -10681,7 +11147,7 @@ impl ActiveYieldRegistry {
                 models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
             }
         }
-        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models));
+        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, false));
     }
 
     /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
@@ -10860,6 +11326,19 @@ impl Drop for ActiveYieldGuard {
     }
 }
 
+/// Returns `true` when an `InitNcclComm` failure string indicates a CUDA driver error or
+/// poisoned CUDA context requiring worker retirement & respawn (`cr-422`).
+fn is_nccl_cuda_error_message(msg: &str) -> bool {
+    if is_sticky_cuda_fault(msg) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unhandled cuda error")
+        || lower.contains("cuda_context_poisoned")
+        || lower.contains("cuda_error_")
+        || lower.contains("ncclunhandledcudaerror")
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`,
 /// `Command::AbortNcclComm`, and the 8-step Option B gang preemption commands (`SuspendGang`,
@@ -10933,12 +11412,21 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     let comm_id = abort.effective_comm_id();
                                     let _ = reader_worker_state
                                         .abort_nccl_comm_by_id(comm_id, abort.comm_generation, &abort.reason);
+                                    let poison_reason = reader_worker_state
+                                        .cuda_poisoned_reason_for(&[0])
+                                        .or_else(|| {
+                                            reader_worker_state
+                                                .is_cuda_poisoned()
+                                                .then(|| "CUDA context poisoned".into())
+                                        });
                                     if let Some(ref sink) = yield_sink {
                                         let frame = Frame {
                                             event: Some(Event::NcclCommAborted),
                                             comm_id,
                                             comm_generation: abort.comm_generation,
                                             gang_gpus: abort.gang_gpus,
+                                            quiescent: poison_reason.is_none(),
+                                            poisoned: poison_reason.unwrap_or_default(),
                                             hello: executor_api::Hello {
                                                 gpu_uuid: reader_worker_state.gpu_uuid().0,
                                                 worker_incarnation: reader_worker_state
@@ -11860,6 +12348,7 @@ fn refusal(reply: &str, code: &str, detail: &str) -> Frame {
     Frame {
         reply: reply.into(),
         ok: false,
+        quiescent: true,
         code: code.into(),
         detail: detail.into(),
         terminal: "refused".into(),
@@ -17300,6 +17789,19 @@ mod tests {
     }
 
     #[test]
+    fn cuda_resolver_returns_typed_error_and_telemetry_records_planned_kernels() {
+        let mut tape = DryRunTape::new("sdpa-needs-cuda");
+        tape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], strassen::tensor::DType::Bf16).with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
+        assert!(matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, false, || unreachable!(), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::MissingConstruction { .. })) && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Err("no sidecar".into()), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::ProbeFailed { ref detail, .. }) if detail == "no sidecar") && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Ok((0, PathBuf::from("sm120.so"))), |_, _| Err("cuCtxCreate OOM".into())), Err(CudaWorkspaceResolverError::EngineInitFailed { ref detail, .. }) if detail == "cuCtxCreate OOM") && resolve_cuda_workspace_resolver_with("c1", 0, &DryRunTape::new("empty"), None, false, || unreachable!(), |_, _| unreachable!()).is_ok());
+        let (scope, planned, mut frame) = (strassen::telemetry::enter_scope(), BTreeMap::from([("flash_attention_d128_causal".into(), 32usize), ("cudnn_conv2d".into(), 2usize)]), Frame::default());
+        strassen::telemetry::record_planned_kernel_counts(&planned);
+        let snap = scope.snapshot();
+        attach_invoke_telemetry(&mut frame, "req-b1", "qwen", "generate", "", Some(0), &[0], None, SmArch::Sm120, &snap, &[], &[], 12.0);
+        let obs = frame.observations.as_array().expect("observations");
+        assert!(snap.planned_kernel_counts == planned && frame.metrics.as_ref().unwrap().planned_kernel_counts == planned && obs.iter().any(|o| o["name"] == "attention.planned" && o["value"] == "flash-attention-d128-causal" && o["fields"]["calls"] == 32) && obs.iter().any(|o| o["name"] == "kernel.planned" && o["value"] == "cudnn_conv2d" && o["fields"]["calls"] == 2));
+    }
+
+    #[test]
     fn loaded_sidecar_identity_path_matching_survives_unlinked_file_and_isolates_custom_workers() {
         let dir = Path::new("/tmp/cozy-sidecars");
         let file = dir.join("libstrassen_kernels_sm89.so");
@@ -19176,6 +19678,113 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         );
     }
 
+    #[test]
+    fn residency_report_includes_idle_llm_sidecar_and_quiescent_pinned_vram() {
+        const GIB_U64: u64 = 1024 * 1024 * 1024;
+        let sock_file = tempfile::NamedTempFile::new().unwrap();
+        let sock_path = sock_file.path().to_path_buf();
+        let cache = SharedLlmClientCache::new();
+        *cache.shared_daemon.lock().unwrap() = Some((sock_path.clone(), 42_424));
+
+        // 1. Bare-metal NVML probe returns 14 GiB idle TE; quiescent report folds pinned weights
+        //    + idle TE into reclaimable and sets reported pinned = 0 (disjoint for `--vram-cap`).
+        let llm_idle = cache.idle_reclaimable_vram_bytes(|pid| (pid == 42_424).then_some(14 * GIB_U64));
+        assert_eq!(llm_idle, 14 * GIB_U64);
+        let (rec_quiescent, pin_quiescent) =
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, true);
+        assert_eq!((rec_quiescent, pin_quiescent), (16 * GIB_U64, 0));
+        let avail_for_scheduler = (15 * GIB_U64 + rec_quiescent).min(32 * GIB_U64);
+        assert!(
+            avail_for_scheduler >= 22 * GIB_U64,
+            "quiescent GPU with idle 14 GiB TE must report >= 22 GiB available to NodeScheduler (got {avail_for_scheduler})"
+        );
+
+        // 2. Mid-invoke (`quiescent == false`): MUST exclude `idle_llm_sidecar_bytes` and keep
+        //    pinned bytes separate so Tier-2 borrowing and Tier-1 co-residency never overcount.
+        let (rec_active, pin_active) =
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, false);
+        assert_eq!((rec_active, pin_active), (2 * GIB_U64 - (512 << 20), 512 << 20));
+
+        // 3. Docker PID namespace: NVML `probe(pid)` returns `Some(0)` while authoritative RPC
+        //    snapshot reports 14.6 GiB loaded in the live shared daemon.
+        let docker_te_bytes = 14 * GIB_U64 + (600 << 20);
+        cache.record_memory_snapshot(Some(crate::llm_client::LlmMemorySnapshot {
+            vram_live_bytes: Some(docker_te_bytes),
+            resident_vram_bytes: Some(docker_te_bytes),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cache.idle_reclaimable_vram_bytes(|_| Some(0)),
+            docker_te_bytes,
+            "Docker PID-namespace Some(0) from NVML must fall back to authoritative RPC bytes"
+        );
+        // Bare-metal NVML showing weights + 600 MiB warm context only reports RPC weight bytes.
+        assert_eq!(
+            cache.idle_reclaimable_vram_bytes(|_| Some(docker_te_bytes + (600 << 20))),
+            docker_te_bytes
+        );
+
+        // 4. Warm CUDA context residual (`<= 1.5 GiB`) without loaded weights reports 0.
+        cache.record_memory_snapshot(None);
+        cache.loaded_vram_bytes.store(0, Ordering::Release);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(512 << 20)), 0);
+
+        // 5. While `in_flight > 0` or `preserve_matching_te == true`, report 0 reclaimable bytes.
+        cache.loaded_vram_bytes.store(14 * GIB_U64, Ordering::Release);
+        cache.in_flight.store(1, Ordering::Release);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 0);
+        cache.in_flight.store(0, Ordering::Release);
+        {
+            let _guard = cache.preserve_matching_te_guard(true);
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 0);
+        }
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 14 * GIB_U64);
+
+        // 6. Missing Unix socket for detached shared daemon returns 0 when NVML returns None/Some(0).
+        drop(sock_file);
+        #[cfg(unix)]
+        {
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(0)), 0);
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 0);
+        }
+
+        // 7. After synchronous unload confirms 0 VRAM (and NVML <= 1.5 GiB context), report 0,
+        //    but if a sibling reloads 14 GiB into the shared daemon (`probed > 1.5 GiB` while our
+        //    stale RPC snapshot is 0), bare-metal NVML must still report the 14 GiB as reclaimable.
+        cache.record_memory_snapshot(Some(crate::llm_client::LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: Some(0),
+            ..Default::default()
+        }));
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(512 << 20)), 0);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 14 * GIB_U64);
+    }
+
+    #[test]
+    fn on_release_llm_cleanup_plan_respects_gpu_residency_and_non_te_siblings() {
+        let te_a = vec!["te-gemma4".to_owned()];
+        // No GPU constructions remain (even if HostRam/Cold siblings remain in `constructions`).
+        assert_eq!(
+            plan_on_release_llm_cleanup(false, &te_a, &[]),
+            OnReleaseLlmAction::FullUnloadAll
+        );
+        // Remaining GPU construction uses no TE (e.g. `ltx-2.5` released while `birefnet` stays on GPU).
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &[]),
+            OnReleaseLlmAction::FullUnloadAll
+        );
+        // Remaining GPU construction uses a different TE (while HostRam sibling sharing `te-gemma4` is ignored).
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &["te-qwen3".to_owned()]),
+            OnReleaseLlmAction::UnloadUnshared(vec!["te-gemma4".to_owned()])
+        );
+        // Remaining GPU construction shares the exact same TE -> keep it warm.
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &["te-gemma4".to_owned()]),
+            OnReleaseLlmAction::None
+        );
+    }
+
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn server_pre_llm_vram_host_demotes_idle_siblings_lru_and_skips_active_leases() {
@@ -19204,6 +19813,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 ("flux-gpu1".into(), Arc::clone(&other_gpu)),
             ],
             vram_authority: Arc::clone(&authority),
+            prewarm: None,
         };
         // Stop once oldest LRU (`minimax-h3`) is demoted; never touch active lease or GPU 1.
         assert_eq!(
@@ -19216,6 +19826,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(newer_img.residency(), Some(WarmResidency::HostRam));
         assert_eq!(active_leased.residency(), Some(WarmResidency::Gpu));
         assert_eq!(other_gpu.residency(), Some(WarmResidency::Gpu));
+        // Under low host/cgroup RAM, evict idle HostRam siblings in LRU order, skipping GPU/leased slots.
+        assert_eq!(host.evict_idle_host_ram_siblings_until(&|| older_h3.residency().is_none()), 1);
+        assert_eq!((older_h3.residency(), newer_img.residency()), (None, Some(WarmResidency::HostRam)));
+        assert_eq!(host.evict_idle_host_ram_siblings_until(&|| false), 1);
+        assert_eq!((newer_img.residency(), active_leased.residency(), other_gpu.residency()), (None, Some(WarmResidency::Gpu), Some(WarmResidency::Gpu)));
     }
 
     #[test]
@@ -19332,6 +19947,21 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(!init_err.ok && init_err.comm_id == 19 && init_err.comm_generation == 4);
         assert_eq!(init_err.gang_gpus, gang);
         assert!(!init_err.hello.gpu_uuid.is_empty());
+
+        // 1b. cr-422: CUDA error classifier & poisoned session fail closed on InitNcclComm/AbortNcclComm.
+        assert!(is_nccl_cuda_error_message("ncclCommInitRank(rank=0, world=2) failed: ncclResult 1: unhandled cuda error"));
+        assert!(is_nccl_cuda_error_message("cuda_context_poisoned: prior fault") && is_nccl_cuda_error_message("CUDA_ERROR_ILLEGAL_ADDRESS"));
+        assert!(!is_nccl_cuda_error_message("exceeded 2-communicator per-GPU limit") && !is_nccl_cuda_error_message("invalid base64 ncclUniqueId"));
+        let mut poisoned_sess = ExecutorSession::new(ServerConfig::default());
+        poisoned_sess.poison_cuda_context("sticky fault prior to nccl init");
+        let p_init = poisoned_sess.handle_command(Command::InitNcclComm(executor_api::InitNcclComm {
+            comm_id: 21, gang_gpus: gang.clone(), comm_generation: 5, rank: 0, world_size: 2, ordered_physical_ranks: vec![0, 1], unique_id_b64: "A".repeat(172), worker_incarnation: 0,
+        })).expect("poisoned init reply");
+        assert!(p_init.event == Some(Event::NcclInitFailed) && !p_init.ok && !p_init.quiescent && p_init.code == CUDA_CONTEXT_POISONED_CODE && p_init.poisoned.contains("sticky fault"));
+        let p_abort = poisoned_sess.handle_command(Command::AbortNcclComm(executor_api::AbortNcclComm {
+            comm_id: 21, gang_gpus: gang.clone(), comm_generation: 5, worker_incarnation: 0, reason: "peer failed".into(),
+        })).expect("poisoned abort reply");
+        assert!(p_abort.event == Some(Event::NcclCommAborted) && !p_abort.quiescent && p_abort.poisoned.contains("sticky fault"));
 
         // 2. Invoke referencing unknown group_generation fails closed with nccl_comm_missing and emits Event::ResidencyReport.
         let spool = dir.path().join("spool-missing-comm");
@@ -19506,6 +20136,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 parallel_capabilities: None,
                 last_invoke_admission: None,
             }
+        }
+    }
+
+    impl ExecutorTestHooks {
+        pub(super) fn boxed_workspace_resolver(&self) -> Option<Box<dyn WorkspaceResolver>> {
+            struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
+            impl WorkspaceResolver for ArcResolver {
+                fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
+                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
+            }
+            self.workspace_resolver.as_ref().map(|r| -> Box<dyn WorkspaceResolver> { Box::new(ArcResolver(Arc::clone(r))) })
         }
     }
 
@@ -19801,5 +20442,242 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(busy_frame.fields.get("required_vram_bytes").and_then(Value::as_u64), Some(20 * GIB));
         assert_eq!(busy_frame.fields.get("usable_vram_bytes").and_then(Value::as_u64), Some(12 * GIB));
         assert_eq!(busy_frame.fields.get("total_vram_bytes").and_then(Value::as_u64), Some(32 * GIB));
+    }
+
+    #[test]
+    fn p1_6_load_prewarms_default_shapes_plumbs_kernel_cache_and_reports_real_compile_ms() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingWarmResolver(Arc<AtomicUsize>);
+        impl WorkspaceResolver for CountingWarmResolver {
+            fn resolve_workspace(&self, _q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution {
+                self.0.fetch_add(1, Ordering::Relaxed); strassen::telemetry::record_cudnn_compile(4_200, 1, 0, 0); strassen::plan::WorkspaceResolution::Resolved(0)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (cache_root, hdr, queries) = (dir.path().join("kernel-cache"), dir.path().join("flux2-prewarm.cozytensors"), Arc::new(AtomicUsize::new(0)));
+        fs::write(&hdr, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig { kernel_cache: Some(cache_root.clone()), ..ServerConfig::default() })
+            .with_test_workspace_resolver(Arc::new(CountingWarmResolver(Arc::clone(&queries))));
+        assert_eq!(strassen::engine::default_cudnn_cache_dir(), Some(cache_root.join("cudnn_plans")));
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.gpu_memory_limit = Some(24 * 1024 * 1024 * 1024);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let load = session.handle_command(sample_load_command(&hdr)).unwrap();
+        let facts = load.facts.expect("load facts");
+        assert!(load.ok && queries.load(Ordering::Relaxed) > 0 && facts.warm_ms.unwrap_or(0.0) > 0.0 && facts.stages.iter().any(|(n, ms)| n == "prewarm_cudnn_plans" && *ms > 0.0));
+        let (mut cold_f, mut warm_f, mut conv_f) = (Frame::default(), Frame::default(), Frame::default());
+        attach_invoke_telemetry(&mut cold_f, "req-c", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_compile_us: 15_750, cudnn_compiles: 1, ..Default::default() }, &[], &[], 120.0);
+        attach_invoke_telemetry(&mut warm_f, "req-w", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_cache_hits: 24, ..Default::default() }, &[], &[], 80.0);
+        attach_invoke_telemetry(&mut conv_f, "req-v", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { cudnn_compile_us: 8_500, cudnn_compiles: 1, ..Default::default() }, &[], &[], 40.0);
+        assert!((cold_f.execution["gpus"][0]["attention"]["kernels"][0]["compile_ms"].as_f64().unwrap() - 15.75).abs() < 1e-6 && cold_f.observations.as_array().unwrap().iter().any(|o| o["name"] == "kernel.cudnn_cache"));
+        assert_eq!(warm_f.execution["gpus"][0]["attention"]["kernels"][0]["compile_ms"].as_f64(), Some(0.0));
+        assert!((conv_f.execution["gpus"][0]["kernels"][0]["compile_ms"].as_f64().unwrap() - 8.5).abs() < 1e-6);
+        strassen::engine::set_default_cudnn_cache_dir(None);
+    }
+
+    #[test]
+    fn invoke_settled_failed_or_cancelled_classifies_terminal_outcomes() {
+        let mk = |t: &str| Frame {
+            reply: "invoke".into(), ok: true, quiescent: true,
+            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+            ..Frame::default()
+        };
+        assert!(invoke_settled_failed_or_cancelled(&mk("failed")) && invoke_settled_failed_or_cancelled(&mk("canceled")));
+        assert!(invoke_settled_failed_or_cancelled(&Frame { poisoned: "sticky cuda fault".into(), ..Frame::default() }));
+        assert!(!invoke_settled_failed_or_cancelled(&mk("succeeded")) && !invoke_settled_failed_or_cancelled(&mk("completed")) && !invoke_settled_failed_or_cancelled(&mk("refused")));
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn failed_and_cancelled_invoke_release_gpu_and_host_residency_at_settle_and_admit_next_run() {
+        use crate::warm_cache::WarmRunnerKey;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        struct FixedWsResolver(u64);
+        impl WorkspaceResolver for FixedWsResolver {
+            fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Resolved(self.0) }
+        }
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (dir.path().join("a.cozytensors"), dir.path().join("b.cozytensors"));
+        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB))
+            .with_test_workspace_resolver(Arc::new(FixedWsResolver(256 * MIB)));
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        (start.application, start.gpu_memory_limit) = ("minimax-h3".into(), None);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+            let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
+            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+        }
+        let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
+        assert_ne!(sha_a, sha_b);
+        let key_a = WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
+        session.constructions["model-a"].warm_runner.insert(key_a.clone(), ());
+        let gpu0 = session.vram_authority.get_or_create_device(0, 24 * GIB);
+        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 21 * GIB, 21 * GIB, 16 * GIB, 1);
+        assert!(gpu0.snapshot().accounted_free_vram_bytes < 4 * GIB);
+        let slab_bytes = 8 * (MIB as usize);
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes);
+        let reg_slab = |sha: &str, b: &Arc<strassen::internal::weights::GlobalPinnedHostBudget>| {
+            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
+            strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
+            s.set(Arc::new(b.try_reserve(slab_bytes).expect("fill host budget")));
+            s
+        };
+        let slot_a = reg_slab(&sha_a, &host_budget);
+        assert!(host_budget.try_reserve(slab_bytes).is_none());
+
+        // 1. Failed run releases warm runner, GPU authority, pinned host slabs & emits Cold report at settle.
+        assert!(session.handle_command(make_test_prepare("req-a-fail", "model-a", "generate", json!({"prompt": "storm", "duration_s": 5, "turbo": false}))).unwrap().ok);
+        let Command::Invoke(mut inv_fail) = sample_invoke_command("req-a-fail", &dir.path().join("s1")) else { unreachable!() };
+        (inv_fail.construction, inv_fail.entrypoint, inv_fail.target_devices, inv_fail.display_limit) = ("model-a".into(), "generate".into(), vec![0], vec![512 * MIB]);
+        let mut wire = Vec::new();
+        let reply = session.handle_command_with_writer(Command::Invoke(inv_fail), &mut wire).unwrap().unwrap();
+        assert_eq!(reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("failed"));
+        assert!(session.constructions["model-a"].warm_runner.residency().is_none() && !slot_a.is_present() && host_budget.used_bytes() == 0);
+        assert_eq!((gpu0.snapshot().gpu_model_count, gpu0.snapshot().model_weight_vram_bytes, gpu0.snapshot().host_ram_models_bytes), (0, 0, 0));
+        assert!(reply.resident_models.as_deref().unwrap_or(&[]).iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold));
+        let (mut rdr, mut saw_cold) = (Cursor::new(wire), false);
+        while let Some(raw) = read_frame(&mut rdr).unwrap() {
+            let f: Frame = serde_json::from_slice(&raw).unwrap();
+            if f.event == Some(Event::ResidencyReport) { saw_cold |= f.gpu_residency[0].resident_models.iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold); }
+        }
+        assert!(saw_cold);
+
+        // Second run immediately claims freed host RAM + 20 GiB GPU VRAM and succeeds admission.
+        let _run_b_host = host_budget.try_reserve(slab_bytes).expect("second run must claim freed host RAM");
+        session.apply_invoke_display_limit(&[], &[0]);
+        assert!(gpu0.snapshot().accounted_free_vram_bytes >= 20 * GIB);
+        let _admitted = session.vram_authority.admit_and_reserve_plan(&[0], &unit_plan(4 * GIB, 16 * GIB), "req-b", &BTreeSet::from(["model-b".to_owned()]), &[]).expect("second run must succeed");
+        drop((_admitted, _run_b_host));
+
+        // 2. Cancelled run (`hunyuan_cancel`) releases its own residency while sparing healthy siblings.
+        session.constructions["model-a"].warm_runner.insert(key_a, ());
+        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
+        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 2);
+        gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 3);
+        let host_budget2 = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
+        slot_a.set(Arc::new(host_budget2.try_reserve(slab_bytes).unwrap()));
+        let slot_b = reg_slab(&sha_b, &host_budget2);
+        assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel", "duration_s": 5, "turbo": false}))).unwrap().ok);
+        assert!(session.handle_command(Command::Cancel(Cancel { request_id: "req-a-cancel".into() })).is_none());
+        let Command::Invoke(mut inv_cancel) = sample_invoke_command("req-a-cancel", &dir.path().join("s2")) else { unreachable!() };
+        (inv_cancel.construction, inv_cancel.entrypoint, inv_cancel.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
+        let cancel_reply = session.handle_command(Command::Invoke(inv_cancel)).unwrap();
+        assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
+        assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (None, Some(WarmResidency::Gpu)));
+        assert!(!slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 1 && gpu0.snapshot().model_weight_vram_bytes == 8 * GIB);
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn on_release_evicts_pinned_host_slabs_for_released_constructions() {
+        use crate::warm_cache::WarmRunnerKey;
+        const MIB: usize = 1024 * 1024;
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (dir.path().join("rel-a.cozytensors"), dir.path().join("rel-b.cozytensors"));
+        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "minimax-h3".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+            let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
+            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+        }
+        let (sha_a, sha_b) = (
+            session.constructions["model-a"].primary_checkpoint.id().sha256.clone(),
+            session.constructions["model-b"].primary_checkpoint.id().sha256.clone(),
+        );
+        assert_ne!(sha_a, sha_b);
+        session.constructions["model-a"].warm_runner.insert(
+            WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto()),
+            (),
+        );
+        session.constructions["model-b"].warm_runner.insert(
+            WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()),
+            (),
+        );
+
+        let slab_bytes = 8 * MIB;
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 3);
+        let reg_slab = |sha: &str| {
+            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
+                strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"),
+                slab_bytes,
+            ));
+            strassen::internal::weights::global_pinned_slab_registry().register(
+                Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
+            );
+            s.set(Arc::new(host_budget.try_reserve(slab_bytes).expect("fill host budget")));
+            s
+        };
+        let slot_a = reg_slab(&sha_a);
+        let slot_b = reg_slab(&sha_b);
+        let slot_orphan = reg_slab("orphaned-unmatched-sha");
+        assert_eq!(host_budget.used_bytes(), slab_bytes * 3);
+
+        // Demote model-b to `WarmResidency::HostRam` to prove HostRam siblings are spared while
+        // `Cold` siblings do not block full sweep.
+        assert!(session.constructions["model-b"].warm_runner.demote_to_ram().is_some());
+        assert_eq!(session.constructions["model-b"].warm_runner.residency(), Some(WarmResidency::HostRam));
+
+        // 1. Partial `Command::Release(["model-a"])` evicts model-a's pinned host slabs while
+        //    sparing the occupied `HostRam` sibling model-b (and untouched orphan until full sweep).
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-a".into()],
+        }));
+        assert!(!slot_a.is_present(), "Command::Release must evict released construction's pinned host slabs");
+        assert!(slot_b.is_present(), "Command::Release must spare remaining HostRam sibling's pinned host slabs");
+        assert!(slot_orphan.is_present());
+        assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
+
+        // 2. Load a Cold (unoccupied) sibling model-c, then release model-b: Cold sibling must NOT
+        //    block the full sweep, so both model-b AND the orphaned slab are reclaimed to 0.
+        let Command::Load(mut load_c) = sample_load_command(&hdr_a) else { unreachable!() };
+        (load_c.construction, load_c.models[0].model_class) = ("model-c".into(), "MiniMaxH3Transformer3DModel".into());
+        assert!(session.handle_command(Command::Load(load_c)).unwrap().ok);
+        assert!(session.constructions["model-c"].warm_runner.residency().is_none());
+
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-b".into()],
+        }));
+        assert!(!slot_b.is_present(), "releasing last occupied construction must evict its pinned host slabs");
+        assert!(!slot_orphan.is_present(), "Cold sibling must not block full sweep of orphaned pinned host slabs");
+        assert_eq!(host_budget.used_bytes(), 0, "host budget must drop to 0 once zero occupied constructions remain");
+    }
+
+    #[test]
+    fn reclaim_pinned_host_slabs_for_release_skips_when_poisoned() {
+        const MIB: usize = 1024 * 1024;
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(4 * MIB);
+        let slot = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
+            strassen::internal::weights::direct_pinned_owner_tag("poison-sha", "transformer", "denoise"),
+            4 * MIB,
+        ));
+        strassen::internal::weights::global_pinned_slab_registry().register(
+            Arc::downgrade(&slot) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
+        );
+        slot.set(Arc::new(host_budget.try_reserve(4 * MIB).unwrap()));
+        assert_eq!(
+            reclaim_pinned_host_slabs_for_release(&["poison-sha".into()], &[], true),
+            0,
+            "poisoned worker must skip pinned host slab free"
+        );
+        assert!(slot.is_present() && host_budget.used_bytes() == 4 * MIB);
+        // Non-poisoned release frees the slot cleanly (and cleans up the global registry).
+        assert_eq!(
+            reclaim_pinned_host_slabs_for_release(&["poison-sha".into()], &[], false),
+            4 * MIB
+        );
+        assert!(!slot.is_present() && host_budget.used_bytes() == 0);
     }
 }

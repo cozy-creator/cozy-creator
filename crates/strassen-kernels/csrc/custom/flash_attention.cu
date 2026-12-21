@@ -900,6 +900,9 @@ STRASSEN_EXPORT int flash_attention_d128_causal(
         || head_dim > kFlashMaxHeadDim) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
+    if (seq_q > seq_k) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
     const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
     const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
     const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;

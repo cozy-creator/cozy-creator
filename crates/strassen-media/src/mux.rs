@@ -936,6 +936,48 @@ fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
     })
 }
 
+/// Parse `(major, minor)` from `ffmpeg -version` output (or bare `"4.4.2"`, `"n6.0"`, etc.).
+pub fn parse_ffmpeg_version(output: &str) -> Option<(u32, u32)> {
+    let first = output.lines().find(|l| !l.trim().is_empty())?.trim();
+    let token = first.strip_prefix("ffmpeg version ").unwrap_or(first).split_whitespace().next()?;
+    let mut parts = token.strip_prefix('n').unwrap_or(token).split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_digits: String = parts.next()?.chars().take_while(char::is_ascii_digit).collect();
+    (!minor_digits.is_empty()).then(|| minor_digits.parse().ok()).flatten().map(|m| (major, m))
+}
+
+/// Whether `ffmpeg -version` output supports `-fps_mode` (FFmpeg `>= 5.1`, or git `N-107268+`).
+pub fn ffmpeg_version_supports_fps_mode(output: &str) -> bool {
+    if let Some(ver) = parse_ffmpeg_version(output) { return ver >= (5, 1); }
+    let Some(first) = output.lines().find(|l| !l.trim().is_empty()) else { return false; };
+    let token = first.trim().strip_prefix("ffmpeg version ").unwrap_or(first.trim()).split_whitespace().next().unwrap_or("");
+    token.strip_prefix("N-")
+        .and_then(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok())
+        .is_some_and(|rev| rev >= 107_268)
+}
+
+/// One-time cached `ffmpeg -version` probe (`true` on FFmpeg `>= 5.1`, `false` for `-vsync` fallback).
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_supports_fps_mode() -> bool {
+    static SUPPORTS_FPS_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS_FPS_MODE.get_or_init(|| {
+        Command::new("ffmpeg").arg("-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).output()
+            .ok().is_some_and(|o| o.status.success() && ffmpeg_version_supports_fps_mode(&String::from_utf8_lossy(&o.stdout)))
+    })
+}
+
+/// Returns `["-fps_mode", "passthrough"]` on FFmpeg `>= 5.1`, else `["-vsync", "0"]`.
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_passthrough_args() -> [&'static str; 2] {
+    if ffmpeg_supports_fps_mode() { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
+}
+
+/// Returns `["-fps_mode", "vfr"]` on FFmpeg `>= 5.1`, else `["-vsync", "vfr"]`.
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_vfr_args() -> [&'static str; 2] {
+    if ffmpeg_supports_fps_mode() { ["-fps_mode", "vfr"] } else { ["-vsync", "vfr"] }
+}
+
 /// Return true if `ffmpeg` is invocable on `PATH`.
 #[cfg(feature = "ffmpeg")]
 pub fn ffmpeg_available() -> bool {
@@ -2361,7 +2403,7 @@ impl Mp4Reader {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
         if start_frame > 0 {
-            cmd.args(["-fps_mode", "passthrough"]);
+            cmd.args(ffmpeg_passthrough_args());
         } else if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
@@ -2709,6 +2751,24 @@ fn parse_rate_pair(raw: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ffmpeg_version_and_fps_mode_floor() {
+        for (raw, expected) in [
+            ("4.4.2", Some((4, 4))), ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", Some((4, 4))),
+            ("5.0", Some((5, 0))), ("5.1", Some((5, 1))), ("6.1.1", Some((6, 1))), ("7.1", Some((7, 1))),
+            ("n6.0", Some((6, 0))), ("ffmpeg version n5.1-2-gabc Copyright", Some((5, 1))),
+            ("ffmpeg version N-112345-gabcdef Copyright", None), ("", None),
+        ] {
+            assert_eq!(parse_ffmpeg_version(raw), expected, "raw={raw:?}");
+        }
+        for old in ["4.4.2", "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", "5.0", "n5.0", "ffmpeg version N-100000-gabc", "unknown"] {
+            assert!(!ffmpeg_version_supports_fps_mode(old), "expected -vsync fallback for {old:?}");
+        }
+        for modern in ["5.1", "5.1.4", "6.1.1", "7.1", "n6.0", "ffmpeg version n5.1-2-gabc", "ffmpeg version N-112345-gabcdef"] {
+            assert!(ffmpeg_version_supports_fps_mode(modern), "expected -fps_mode support for {modern:?}");
+        }
+    }
 
     #[test]
     fn crossfade_phases_rounding_shot_cuts_and_wav_decode() {

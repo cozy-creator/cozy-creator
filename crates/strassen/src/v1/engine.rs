@@ -16,7 +16,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ use crate::v1::adapter::{
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
 };
 use crate::toolkit::plan::{
-    DryRunTape, DynamicBound, ScratchArenaEvent, StepVerificationMode, TapeOp,
+    DryRunTape, DynamicBound, PlannedSdpaBindings, ScratchArenaEvent, StepVerificationMode, TapeOp,
 };
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
@@ -615,6 +615,12 @@ pub fn set_default_shared_gpu(shared: bool) {
 pub fn default_shared_gpu() -> bool {
     DEFAULT_SHARED_GPU.load(Ordering::Acquire)
 }
+
+static DEFAULT_CUDNN_CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Configure the persistent on-disk cuDNN execution plan cache directory (`--kernel-cache`, `P1.6`).
+pub fn set_default_cudnn_cache_dir(dir: Option<PathBuf>) { *DEFAULT_CUDNN_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir; }
+/// Query the configured persistent on-disk cuDNN execution plan cache directory (`P1.6`).
+pub fn default_cudnn_cache_dir() -> Option<PathBuf> { DEFAULT_CUDNN_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 /// Configuration for initializing a live CUDA [`Engine`].
 #[derive(Debug, Clone)]
@@ -1236,6 +1242,15 @@ impl BakedOverlayHostState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn drop_host_buf(&self) -> usize {
+        let prev = { let mut g = self.host_buf.lock().unwrap_or_else(|e| e.into_inner()); let p = g.take(); if p.is_some() { self.has_host_buf.store(false, Ordering::Release); } p };
+        match prev {
+            Some(BakedOverlayHostBuf::Pinned(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
+            Some(BakedOverlayHostBuf::Pageable(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
+            None => 0,
+        }
+    }
 }
 
 /// `varena::Source` backing a copy-on-write GPU-baked weight block (`BakedBlockOverlay`).
@@ -1431,6 +1446,18 @@ impl BakedBlockOverlay {
         self.host_state
             .set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
         self.region.set_evict_capture_needed(false);
+    }
+
+    pub(crate) fn mark_unbacked_evicted(&self) {
+        self.host_state.unbacked_evicted.store(true, Ordering::Release);
+        self.region.set_evict_capture_needed(false);
+    }
+    pub(crate) fn drop_host_buf_preserving_invariants(&self) -> usize {
+        let freed = self.host_state.drop_host_buf();
+        if !self.host_state.has_host_buf() {
+            if self.region.holds_contents() { self.region.set_evict_capture_needed(true); } else { self.mark_unbacked_evicted(); }
+        }
+        freed
     }
 
     pub(crate) fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
@@ -1790,6 +1817,7 @@ pub struct Engine {
     /// Live [`StepVerificationMode`] propagated to all `StepCtx`s and model pipelines backed by
     /// this [`Engine`] (`0` = `ObserveOnly`, `1` = `Strict`, wired from typed `--verify-plan`).
     step_verification_mode: AtomicU8,
+    planned_sdpa: RwLock<Option<Arc<PlannedSdpaBindings>>>,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
@@ -1813,6 +1841,7 @@ impl Engine {
             engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
             step_verification_mode: AtomicU8::new(0),
+            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
         })
@@ -1974,6 +2003,9 @@ impl Engine {
             None => crate::kernels::abi::KernelSidecarBundle::discover_and_load(arch)?,
         });
         let ops = StrassenKernelOps::from_bundle(Arc::clone(&sidecar))?;
+        if let Some(cache_dir) = default_cudnn_cache_dir() {
+            let _ = ops.set_cudnn_cache_dir(&cache_dir);
+        }
         let conv_vae_ops = StrassenConvVaeOps::from_bundle(sidecar).ok();
 
         // Measure and record actual CUDA/cuBLAS/cuDNN/sidecar baseline overhead once after eager
@@ -2036,6 +2068,7 @@ impl Engine {
                 step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
                     config.step_verification_mode,
                 )),
+                planned_sdpa: RwLock::new(None),
                 weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                     lora_cache: Mutex::new(HashMap::new()),
@@ -2111,6 +2144,7 @@ impl Engine {
             step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
                 config.step_verification_mode,
             )),
+            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -2137,6 +2171,12 @@ impl Engine {
         self.sm_count
     }
 
+    /// Clone the loaded CUDA sidecar handle owned by this engine, if any (`P1.6`).
+    #[cfg(feature = "cuda")]
+    pub fn sidecar_bundle(&self) -> Option<Arc<crate::kernels::abi::KernelSidecarBundle>> {
+        match &self.backend { EngineBackend::Cuda(cuda) => Some(Arc::clone(cuda.ops.bundle())), _ => None }
+    }
+
     /// Active live [`StepVerificationMode`] configured on this [`Engine`].
     #[inline]
     pub fn step_verification_mode(&self) -> StepVerificationMode {
@@ -2152,6 +2192,14 @@ impl Engine {
     pub fn set_step_verification_mode(&self, mode: StepVerificationMode) {
         self.step_verification_mode
             .store(Self::encode_step_verification_mode(mode), Ordering::Release);
+    }
+
+    /// Bind or query Stage-2 [`PlannedSdpaBindings`] so eager attention obeys the admitted plan (`B1`).
+    pub fn set_planned_sdpa_bindings(&self, bindings: Option<Arc<PlannedSdpaBindings>>) {
+        *self.planned_sdpa.write().unwrap_or_else(|e| e.into_inner()) = bindings;
+    }
+    pub fn planned_sdpa_bindings(&self) -> Option<Arc<PlannedSdpaBindings>> {
+        self.planned_sdpa.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[inline]
@@ -2337,13 +2385,10 @@ impl Engine {
         let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
         use crate::toolkit::plan::{ParsedVendorPlanTag, cuda_conv2d_fallback_workspace_bytes, cuda_conv3d_fallback_workspace_bytes};
         match *tag {
-            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, dtype, .. } => {
-                let is_f16 = match dtype {
-                    DType::Bf16 => false,
-                    DType::Fp16 => true,
-                    other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")),
-                };
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, has_bias, is_f16).map_err(|e| e.to_string())
+            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } => {
+                let is_f16 = match dtype { DType::Bf16 => false, DType::Fp16 => true, other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")) };
+                let bias = has_bias.then(|| crate::cuda_ffi::CudnnSdpaBiasKey { dims: bias_dims.unwrap_or([1, 1, 1, sk]), is_f32: bias_dtype == Some(DType::F32) });
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, strides, causal, bias, is_f16).map_err(|e| e.to_string())
             }
             ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
                 if groups != 1 || dtype == DType::F32 {
@@ -2367,6 +2412,41 @@ impl Engine {
                     Ok(None) | Err(_) => cuda_conv3d_fallback_workspace_bytes(tag).map(Some),
                 }
             }
+        }
+    }
+
+    /// Query exact loaded CUDA sidecar `ScratchArena` workspace bytes for one of the 6 Category-B
+    /// attention kernels (`Int8Mma`, `SolInt8`, `Int8Fp8Wgmma`, `SolWgmma`, `Fp8Tcgen05`, `SolFp8`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn query_sidecar_attn_workspace(
+        &self,
+        kernel: crate::toolkit::plan::SdpaKernelChoice,
+        desc: &crate::toolkit::plan::SdpaKernelDesc,
+    ) -> std::result::Result<Option<u64>, String> {
+        use crate::kernels::abi::StrassenAttnDesc;
+        use crate::toolkit::plan::SdpaKernelChoice;
+        let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
+        let mode = match kernel {
+            SdpaKernelChoice::Int8Mma => StrassenAttnDesc::MODE_INT8_DENSE,
+            SdpaKernelChoice::SolInt8 => StrassenAttnDesc::MODE_SOL_INT8,
+            SdpaKernelChoice::Int8Fp8Wgmma => StrassenAttnDesc::MODE_SAGE2_FP8,
+            SdpaKernelChoice::SolWgmma => StrassenAttnDesc::MODE_SOL_WGMMA,
+            SdpaKernelChoice::Fp8Tcgen05 => StrassenAttnDesc::MODE_FP8_DENSE,
+            SdpaKernelChoice::SolFp8 => StrassenAttnDesc::MODE_SOL_FP8,
+            _ => return Ok(None),
+        };
+        if cuda.ops.has_attn_fwd() {
+            return cuda.ops.attn_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, mode)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string());
+        }
+        match kernel {
+            SdpaKernelChoice::Int8Mma if cuda.ops.has_int8_attn() => cuda.ops
+                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, false, false)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
+            SdpaKernelChoice::SolInt8 if cuda.ops.has_sol_attn() => cuda.ops
+                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, true, false)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
+            _ => Ok(None),
         }
     }
 
@@ -2501,17 +2581,6 @@ impl Engine {
             return cuda.ops.cudnn_sdpa_causal_available();
         }
         false
-    }
-
-    /// Whether this engine can execute bottom-right causal BF16 `head_dim == 128` SDPA natively
-    /// on device (cuDNN 9 causal SDPA or `flash_attention_d128_causal` on CUDA; native on CPU/Metal).
-    pub fn has_sdpa_causal_d128(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = self.bind_current_thread_context();
-            return cuda.ops.cudnn_sdpa_causal_available() || cuda.ops.has_flash_sdpa_d128_causal();
-        }
-        true
     }
 
     /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::toolkit::plan::select_cuda_sdpa_kernel`].
@@ -2824,8 +2893,15 @@ impl Engine {
     /// Batched D2H pinned capture (Trigger 2) runs ONLY for the evicted batch, stopping as soon as
     /// `remaining_shortfall(freed_so_far) == 0`. Returning `usize::MAX` performs a full single-batch
     /// reclaim of all regions owned by this engine (identical to [`Self::reclaim_own_vmm_weights`]).
-    pub fn reclaim_own_vmm_weights_deficit(
+    pub fn reclaim_own_vmm_weights_deficit(&self, remaining_shortfall: impl FnMut(usize) -> usize) -> usize {
+        self.reclaim_own_vmm_weights_deficit_with_host_capture(true, remaining_shortfall)
+    }
+
+    /// Deficit-sized VMM reclaim with explicit control over D2H pinned host capture (`false` skips
+    /// host copies on low-RAM containers before a `cozy-llama` load).
+    pub fn reclaim_own_vmm_weights_deficit_with_host_capture(
         &self,
+        #[allow(unused_variables)] allow_host_capture: bool,
         mut remaining_shortfall: impl FnMut(usize) -> usize,
     ) -> usize {
         let initial_shortfall = remaining_shortfall(0);
@@ -2944,6 +3020,12 @@ impl Engine {
                         batch_candidates.iter().map(|c| c.region_id).collect();
                     let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
                     for cand in batch_candidates {
+                        if !allow_host_capture {
+                            if let EvictableRegion::Baked(o) = &evictables[cand.index] && !o.has_host_buf() && !o.is_pinned_ready() {
+                                o.region.set_evict_capture_needed(false);
+                            }
+                            continue;
+                        }
                         match &evictables[cand.index] {
                             EvictableRegion::Base(bound) => {
                                 let Some(alloc_len) = bound.needs_pinned_host_capture() else {
@@ -3063,9 +3145,18 @@ impl Engine {
                         }
                     }
                     evicted_regions = evicted_regions.saturating_add(batch_ids.len());
-                    cuda.varena_device
+                    let released = cuda.varena_device
                         .reclaim_regions_on_stream(&batch_ids, true, cuda.compute_stream.as_u64())
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    if !allow_host_capture {
+                        for cand in batch_candidates {
+                            if let EvictableRegion::Baked(overlay) = &evictables[cand.index] && !overlay.has_host_buf() {
+                                if !overlay.region.holds_contents() { overlay.mark_unbacked_evicted(); }
+                                else { overlay.region.set_evict_capture_needed(true); }
+                            }
+                        }
+                    }
+                    released
                 },
             );
             if !full_reclaim && evicted_regions > 0 {
@@ -3079,6 +3170,25 @@ impl Engine {
                 );
             }
             return total_released;
+        }
+        0
+    }
+
+    /// Drop clean re-bakeable host-RAM buffers on this engine's `BakedBlockOverlay`s up to `target_bytes`.
+    pub fn release_baked_overlay_host_cache(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 { return 0; }
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let overlays: Vec<_> = cuda.baked_block_overlays.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+            if overlays.iter().any(|o| o.has_host_buf()) {
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                let _ = cuda.varena_upload.sync_copy_stream();
+            }
+            return overlays.into_iter().fold(0usize, |freed, o| {
+                if freed >= target_bytes || !o.has_host_buf() || o.is_pinned_ready() { freed }
+                else { freed.saturating_add(o.drop_host_buf_preserving_invariants()) }
+            });
         }
         0
     }

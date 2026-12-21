@@ -68,6 +68,7 @@ pub(crate) struct GpuOccupancy {
     pub(crate) root_key: Option<RootKey>,
     pub(crate) run_key: Option<RunKey>,
     pub(crate) worker_pid: Option<u32>,
+    pub(crate) birth: Option<platform::process::Birth>,
     pub(crate) worker_incarnation: u64,
 }
 
@@ -218,6 +219,7 @@ pub(crate) struct GangGrant {
     #[allow(dead_code)]
     pub(crate) vram_budget_bytes: u64,
     pub(crate) yield_flag: Arc<AtomicBool>,
+    preempt_paused: Arc<AtomicBool>,
     ranks: Vec<DispatchedRank>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
@@ -259,11 +261,18 @@ impl GangGrant {
     }
 
     /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` across all `W` permanent gang workers.
-    pub(crate) fn execute_gang(mut self, payload: GangInvokePayload) -> io::Result<Frame> {
+    pub(crate) fn execute_gang(self, payload: GangInvokePayload) -> io::Result<Frame> {
+        self.execute_gang_with_stderr_end(payload).map(|(frame, _)| frame)
+    }
+
+    /// Fan out across all `W` permanent workers, also returning rank 0's `stderr.log` end byte
+    /// offset recorded strictly before `JobFinished` returns the worker to the scheduler.
+    pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<(Frame, u64)> {
         self.finished = true;
-        let (ranks, (tx, rx)) = (std::mem::take(&mut self.ranks), mpsc::channel());
-        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.yield_flag), tx, self.inbox.clone(), Arc::clone(&self.leases));
-        rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))
+        let (ranks, (tx, rx), stderr_end) = (std::mem::take(&mut self.ranks), mpsc::channel(), AtomicU64::new(0));
+        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.preempt_paused), tx, self.inbox.clone(), Arc::clone(&self.leases), Some(&stderr_end));
+        let frame = rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))?;
+        Ok((frame, stderr_end.load(Ordering::Acquire)))
     }
 
     /// Release an exclusive-lease grant cleanly with explicit `(ok, detail)`.
@@ -371,6 +380,7 @@ struct RankCallbacks {
     job_id: JobId,
     on_progress: Option<ProgressFn>,
     on_request: Option<RequestFn>,
+    gang_progress: Option<Arc<AtomicU64>>,
 }
 
 /// Shared rendezvous for captured exit status & stderr tail populated when a worker exits/reaps.
@@ -415,7 +425,8 @@ impl WorkerExitSlot {
 }
 
 struct RpcLivenessCtx<'a> {
-    on_liveness: Option<&'a LivenessFn>, yield_flag: Option<&'a AtomicBool>,
+    on_liveness: Option<&'a LivenessFn>, preempt_paused: Option<&'a AtomicBool>,
+    gang_progress: Option<&'a AtomicU64>,
     sample_interval: Duration, liveness_floor: Duration, busy_without_progress_kill_after: Duration,
 }
 
@@ -446,9 +457,9 @@ struct WorkerClient {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// Deferred async `(constructions, lease_ids)` unloads enqueued while busy; reconciled when
-    /// the matching FIFO `Hello` reply arrives in `handle_worker_frame` (`#5158`).
-    pending_async_unloads: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>,
+    /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
+    /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
+    unconfirmed_unloads: Arc<Mutex<BTreeSet<String>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -533,22 +544,24 @@ impl WorkerClient {
                     tracker = tracker.with_busy_without_progress_kill_after(liveness.busy_without_progress_kill_after);
                 }
                 let base_progress = self.progress_counter.load(Ordering::Acquire);
+                let base_gang_progress = liveness.gang_progress.map_or(0, |g| g.load(Ordering::Acquire));
                 let mut last_progress = 0u64;
                 let init_rep = tracker.observe(&sampler.sample(0), Instant::now());
                 if let Some(cb) = liveness.on_liveness { cb(&init_rep); }
                 loop {
                     match rx.try_recv() { Ok(r) => break r, Err(mpsc::TryRecvError::Disconnected) => break eof(), Err(mpsc::TryRecvError::Empty) => {} }
                     let _ = platform::signal::wait_any_for(&[wake.waitable()], Some(liveness.sample_interval));
-                    let woken = wake.clear();
+                    let _ = wake.clear();
                     match rx.try_recv() { Ok(r) => break r, Err(mpsc::TryRecvError::Disconnected) => break eof(), Err(mpsc::TryRecvError::Empty) => {} }
-                    let cur_prog = self.progress_counter.load(Ordering::Acquire).saturating_sub(base_progress);
+                    let cur_prog = self.progress_counter.load(Ordering::Acquire).saturating_sub(base_progress)
+                        .saturating_add(liveness.gang_progress.map_or(0, |g| g.load(Ordering::Acquire).saturating_sub(base_gang_progress)));
                     let obs = if self.in_flight_requests.load(Ordering::Acquire) > 0 {
                         last_progress = cur_prog;
                         platform::liveness::Observation { progress: cur_prog, waits_on: Some("engine request".into()), ..Default::default() }
-                    } else if woken && cur_prog > last_progress {
+                    } else if cur_prog > last_progress {
                         last_progress = cur_prog;
                         platform::liveness::Observation { progress: cur_prog, ..Default::default() }
-                    } else if liveness.yield_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    } else if liveness.preempt_paused.is_some_and(|f| f.load(Ordering::Acquire)) {
                         last_progress = cur_prog;
                         platform::liveness::Observation { progress: cur_prog, waits_on: Some("gang preemption lender".into()), ..Default::default() }
                     } else {
@@ -562,6 +575,7 @@ impl WorkerClient {
                         let stalled = device_executor::ExecutorStalled { pid: birth.pid, report };
                         let reason = stalled.to_string();
                         tracing::warn!(gpu = %self.gpu, incarnation = self.incarnation, pid = birth.pid, command = expected_reply, "{reason}; sending KillWorker");
+                        self.alive.store(false, Ordering::Release);
                         let _ = inbox.send(InboxMsg::KillWorker { gpu: self.gpu.clone(), incarnation: self.incarnation, reason });
                         break Err(io::Error::new(io::ErrorKind::TimedOut, stalled));
                     }
@@ -592,6 +606,15 @@ impl WorkerClient {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingNcclOp { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, initializing: bool }
+
+fn is_nccl_cuda_error(detail: &str) -> bool {
+    if executor_api::is_sticky_cuda_fault(detail) { return true; }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("unhandled cuda error") || lower.contains("cuda_context_poisoned") || lower.contains("cuda_error_") || lower.contains("ncclunhandledcudaerror")
+}
+
 struct WorkerHandle {
     ordinal: u32,
     incarnation: u64,
@@ -602,7 +625,7 @@ struct WorkerHandle {
     executor: Option<DeviceExecutor>,
     reader_thread: Option<JoinHandle<()>>,
     exit_thread: Option<JoinHandle<()>>,
-    pending_nccl: Option<(u64, u64, Vec<PhysicalGpuId>)>,
+    pending_nccl: Option<PendingNcclOp>,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -632,6 +655,7 @@ struct ActiveJob {
     gang_gpus: Vec<PhysicalGpuId>,
     comm: Option<(u64, u64)>,
     yielded: Arc<AtomicBool>,
+    preempt_paused: Arc<AtomicBool>,
 }
 
 enum InboxMsg {
@@ -658,10 +682,12 @@ enum InboxMsg {
         incarnation: u64,
         reason: String,
     },
+    NcclInitFailed { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64, detail: String, poisoned: bool },
     NcclRefused {
         gpu: PhysicalGpuId,
         incarnation: u64,
         detail: String,
+        poisoned: bool,
     },
     ForgetProject(String),
     ReleaseConstructions {
@@ -718,11 +744,19 @@ pub(crate) fn verify_worker_hello(
     Ok(())
 }
 
+struct WorkerLivenessEntry {
+    gpu: PhysicalGpuId,
+    incarnation: u64,
+    birth: Option<platform::process::Birth>,
+    alive: Arc<AtomicBool>,
+}
+
 /// Imperative single-threaded `Engine::NodeScheduler` reactor handle (`cl-1443`, `cl-1444`).
 pub(crate) struct NodeScheduler {
     inbox: mpsc::Sender<InboxMsg>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -760,6 +794,7 @@ impl NodeScheduler {
         let (tx, rx) = mpsc::channel();
         let overlays = Arc::new(RwLock::new(BTreeMap::new()));
         let occupancy = Arc::new(RwLock::new(Vec::new()));
+        let worker_liveness = Arc::new(RwLock::new(Vec::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
@@ -785,6 +820,7 @@ impl NodeScheduler {
             leases: Arc::clone(&leases),
             overlays: Arc::clone(&overlays),
             occupancy: Arc::clone(&occupancy),
+            worker_liveness: Arc::clone(&worker_liveness),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -810,6 +846,7 @@ impl NodeScheduler {
             inbox: tx,
             overlays,
             occupancy,
+            worker_liveness,
             host_budget,
             shared_pool,
             leases,
@@ -855,8 +892,20 @@ impl NodeScheduler {
     }
 
     pub(crate) fn is_worker_alive(&self, gpu: &PhysicalGpuId, incarnation: u64) -> bool {
-        self.occupancy.read().unwrap_or_else(|e| e.into_inner()).iter()
-            .any(|o| o.gpu == *gpu && o.worker_incarnation == incarnation && !o.out_of_service)
+        self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .any(|e| e.gpu == *gpu && e.incarnation == incarnation && e.alive.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_live_worker_birth(&self, birth: &platform::process::Birth) -> bool {
+        self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .any(|e| e.birth.as_ref() == Some(birth) && e.alive.load(Ordering::Acquire))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark_worker_dead_for_test(&self, birth: &platform::process::Birth) {
+        for e in self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            if e.birth.as_ref() == Some(birth) { e.alive.store(false, Ordering::Release); }
+        }
     }
     pub(crate) fn try_respawn_failed_workers(&self) -> bool {
         let (reply, rx) = mpsc::channel();
@@ -943,7 +992,7 @@ impl NodeScheduler {
                 }
                 _ => false,
             };
-            if ok { item.client.clear_loaded_constructions(&item.constructions); confirmed.insert(item.gpu); }
+            if ok { confirmed.insert(item.gpu); }
         }
         confirmed
     }
@@ -951,7 +1000,8 @@ impl NodeScheduler {
     fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeSet<PhysicalGpuId> {
         let liveness = RpcLivenessCtx {
             on_liveness: None,
-            yield_flag: None,
+            preempt_paused: None,
+            gang_progress: None,
             sample_interval: platform::liveness::SAMPLE_INTERVAL,
             liveness_floor: platform::liveness::DEFAULT_FLOOR,
             busy_without_progress_kill_after: platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER,
@@ -965,7 +1015,8 @@ impl NodeScheduler {
         if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
         let liveness = RpcLivenessCtx {
             on_liveness: None,
-            yield_flag: None,
+            preempt_paused: None,
+            gang_progress: None,
             sample_interval,
             liveness_floor,
             busy_without_progress_kill_after: platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER,
@@ -1102,6 +1153,7 @@ struct Reactor {
     leases: Arc<WorkerLeaseTable>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -1244,13 +1296,33 @@ impl Reactor {
         true
     }
 
+    fn kill_worker_now(&mut self, gpu: PhysicalGpuId, incarnation: u64, reason: String) {
+        if self.workers.get(&gpu).is_some_and(|w| w.incarnation == incarnation) {
+            if let Some(w) = self.workers.remove(&gpu) { self.reap_worker_async(w, reason.clone()); }
+            self.leases.release_owner(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation });
+            self.apply_event(CoreEvent::WorkerExited { gpu, worker_incarnation: incarnation, reason });
+        } else if self.workers.get(&gpu).is_none_or(|w| w.incarnation > incarnation) {
+            self.leases.release_owner(&WorkerLeaseOwner::Permanent { gpu, incarnation });
+        }
+    }
+
+    fn clear_pending_nccl(&mut self, gpu: &PhysicalGpuId, comm_id: u64, comm_generation: u64) {
+        if let Some(w) = self.workers.get_mut(gpu) {
+            if w.pending_nccl.as_ref().is_some_and(|p| p.comm_id == comm_id && p.comm_generation == comm_generation) {
+                w.pending_nccl = None;
+            }
+        }
+    }
+
     fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
-        if constructions.is_empty() || c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
+        if constructions.is_empty() { return None; }
+        c.clear_loaded_constructions(constructions);
+        if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
         let lease_ids = self.leases.begin_unload(&owner, constructions);
+        c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).extend(constructions.iter().cloned());
         let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, wait_confirm && c.birth.is_some()).ok()?;
-        if !wait_confirm { c.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).push((constructions.to_vec(), lease_ids.clone())); }
         Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
@@ -1266,10 +1338,8 @@ impl Reactor {
                         ..
                     } = ev
                     {
-                        if let Some(r0) = gang_gpus.first() {
-                            if let Some(w) = self.workers.get_mut(r0) {
-                                w.pending_nccl = None;
-                            }
+                        if let Some(r0) = gang_gpus.first().cloned() {
+                            self.clear_pending_nccl(&r0, comm_id, comm_generation);
                         }
                         let ordered_physical_ranks = gang_gpus
                             .iter()
@@ -1283,12 +1353,10 @@ impl Reactor {
                             },
                         );
                     }
-                    if let CoreEvent::NcclCommReady { ref gpu, .. }
-                    | CoreEvent::NcclInitFailed { ref gpu, .. } = ev
+                    if let CoreEvent::NcclCommReady { ref gpu, comm_id, comm_generation, .. }
+                    | CoreEvent::NcclInitFailed { ref gpu, comm_id, comm_generation, .. } = ev
                     {
-                        if let Some(w) = self.workers.get_mut(gpu) {
-                            w.pending_nccl = None;
-                        }
+                        self.clear_pending_nccl(gpu, comm_id, comm_generation);
                     }
                     let mut hardware_fault_arrived = false;
                     let recovered_gpu = match &ev {
@@ -1352,54 +1420,23 @@ impl Reactor {
                     gpu,
                     incarnation,
                     reason,
-                } => {
-                    let matches = self
-                        .workers
-                        .get(&gpu)
-                        .is_some_and(|w| w.incarnation == incarnation);
-                    if matches {
-                        if let Some(w) = self.workers.remove(&gpu) {
-                            self.reap_worker_async(w, reason.clone());
-                        }
-                        self.leases.release_owner(&WorkerLeaseOwner::Permanent {
-                            gpu: gpu.clone(),
-                            incarnation,
-                        });
-                        self.apply_event(CoreEvent::WorkerExited {
-                            gpu,
-                            worker_incarnation: incarnation,
-                            reason,
-                        });
-                    } else if self
-                        .workers
-                        .get(&gpu)
-                        .is_none_or(|w| w.incarnation > incarnation)
-                    {
-                        self.leases.release_owner(&WorkerLeaseOwner::Permanent {
-                            gpu,
-                            incarnation,
-                        });
+                } => self.kill_worker_now(gpu, incarnation, reason),
+                InboxMsg::NcclInitFailed { comm_id, comm_generation, gang_gpus, gpu, worker_incarnation, detail, poisoned } => {
+                    if self.workers.get(&gpu).is_some_and(|w| w.incarnation == worker_incarnation) {
+                        self.clear_pending_nccl(&gpu, comm_id, comm_generation);
+                    }
+                    if poisoned || is_nccl_cuda_error(&detail) {
+                        self.kill_worker_now(gpu, worker_incarnation, format!("nccl_init_failed (CUDA error): {detail}"));
+                    } else {
+                        self.apply_event(CoreEvent::NcclInitFailed { comm_id, comm_generation, gang_gpus, gpu, worker_incarnation, detail });
                     }
                 }
-                InboxMsg::NcclRefused {
-                    gpu,
-                    incarnation,
-                    detail,
-                } => {
-                    let pending = self
-                        .workers
-                        .get_mut(&gpu)
-                        .filter(|w| w.incarnation == incarnation)
-                        .and_then(|w| w.pending_nccl.take());
-                    if let Some((comm_id, comm_generation, gang_gpus)) = pending {
-                        self.apply_event(CoreEvent::NcclInitFailed {
-                            comm_id,
-                            comm_generation,
-                            gang_gpus,
-                            gpu,
-                            worker_incarnation: incarnation,
-                            detail,
-                        });
+                InboxMsg::NcclRefused { gpu, incarnation, detail, poisoned } => {
+                    let pending = self.workers.get_mut(&gpu).filter(|w| w.incarnation == incarnation).and_then(|w| w.pending_nccl.take());
+                    if poisoned || is_nccl_cuda_error(&detail) {
+                        self.kill_worker_now(gpu, incarnation, format!("nccl refused (CUDA error): {detail}"));
+                    } else if let Some(p) = pending {
+                        self.apply_event(CoreEvent::NcclInitFailed { comm_id: p.comm_id, comm_generation: p.comm_generation, gang_gpus: p.gang_gpus, gpu, worker_incarnation: incarnation, detail });
                     }
                 }
                 InboxMsg::ForgetProject(project) => {
@@ -1483,6 +1520,8 @@ impl Reactor {
                         let mut set: BTreeSet<String> = c.loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
                         set.extend(c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         set.extend(self.leases.resident_constructions(&owner));
+                        set.extend(self.leases.unloading_constructions(&owner));
+                        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
                         if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
                             pending.push(confirm);
@@ -1535,6 +1574,7 @@ impl Reactor {
 
     fn shutdown_all(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(sig) = &self.stop_signal { sig.set(); }
         for (_, pending) in std::mem::take(&mut self.pending_jobs) {
             let err = io::Error::new(io::ErrorKind::Interrupted, "node scheduler stopped");
@@ -1595,6 +1635,7 @@ impl Reactor {
     fn publish_snapshots(&self) {
         let ov = self.core.gpu_status_overlays();
         *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
+        let mut liveness = Vec::with_capacity(self.gpu_info.len());
         let mut occ: Vec<GpuOccupancy> = self
             .gpu_info
             .values()
@@ -1621,6 +1662,18 @@ impl Reactor {
                     .and_then(|jid| self.active_jobs.get(&jid))
                     .map(|a| &a.meta);
                 let w = self.workers.get(&info.gpu);
+                if !out_of_service {
+                    if let Some(w) = w {
+                        if let Some(c) = w.client.as_ref() {
+                            liveness.push(WorkerLivenessEntry {
+                                gpu: info.gpu.clone(),
+                                incarnation: w.incarnation,
+                                birth: c.birth.clone(),
+                                alive: Arc::clone(&c.alive),
+                            });
+                        }
+                    }
+                }
                 GpuOccupancy {
                     gpu: info.gpu.clone(),
                     ordinal: info.ordinal,
@@ -1632,12 +1685,14 @@ impl Reactor {
                     root_key: meta.and_then(|m| m.root_key.clone()),
                     run_key: meta.and_then(|m| m.run_key.clone()),
                     worker_pid: w.and_then(|w| w.pid),
+                    birth: w.and_then(|w| w.client.as_ref()).and_then(|c| c.birth.clone()),
                     worker_incarnation: w.map_or(0, |w| w.incarnation),
                 }
             })
             .collect();
         occ.sort_by_key(|o| o.ordinal);
         *self.occupancy.write().unwrap_or_else(|e| e.into_inner()) = occ;
+        *self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()) = liveness;
         if let Some(cb) = self.wake.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             cb();
         }
@@ -1702,7 +1757,11 @@ impl Reactor {
 
     fn finish_applied_event(&mut self, pre: Option<(JobId, &'static str, PhysicalGpuId, u64, u64, u64)>, sync_yield_job: Option<JobId>, cmds: Vec<CoreCommand>) {
         if let Some(jid) = sync_yield_job {
-            if let Some(a) = self.active_jobs.get(&jid) { a.yielded.store(self.core.is_job_suspended(jid), Ordering::Release); }
+            if let Some(a) = self.active_jobs.get(&jid) {
+                let suspended = self.core.is_job_suspended(jid);
+                a.yielded.store(suspended, Ordering::Release);
+                a.preempt_paused.store(suspended, Ordering::Release);
+            }
         }
         if let Some((jid, kind, lg, step_idx, epoch, freed)) = pre {
             let emit = match kind {
@@ -1763,6 +1822,7 @@ impl Reactor {
 
     fn execute_commands(&mut self, cmds: Vec<CoreCommand>) {
         let mut pending_dispatches: BTreeMap<JobId, Vec<CoreCommand>> = BTreeMap::new();
+        let mut wedged_to_kill: Vec<(PhysicalGpuId, u64, String)> = Vec::new();
         for cmd in cmds {
             match cmd {
                 CoreCommand::SpawnWorker {
@@ -1788,11 +1848,12 @@ impl Reactor {
                         .filter(|w| w.incarnation == worker_incarnation)
                     {
                         Some(w) => {
-                            w.pending_nccl = Some((comm_id, comm_generation, gang_gpus.clone()));
-                            match &w.client {
+                            let res = match &w.client {
                                 Some(c) => c.send_wire(&wire).err().map(|e| e.to_string()),
                                 None => Some("worker has no IPC channel".into()),
-                            }
+                            };
+                            if res.is_none() { w.pending_nccl = Some(PendingNcclOp { comm_id, comm_generation, gang_gpus: gang_gpus.clone(), initializing: false }); }
+                            res
                         }
                         None => Some("rank-0 worker missing or incarnation stale".into()),
                     };
@@ -1836,11 +1897,12 @@ impl Reactor {
                         .filter(|w| w.incarnation == worker_incarnation)
                     {
                         Some(w) => {
-                            w.pending_nccl = Some((comm_id, comm_generation, gang_gpus.clone()));
-                            match &w.client {
+                            let res = match &w.client {
                                 Some(c) => c.send_wire(&wire).err().map(|e| e.to_string()),
                                 None => Some("worker has no IPC channel".into()),
-                            }
+                            };
+                            if res.is_none() { w.pending_nccl = Some(PendingNcclOp { comm_id, comm_generation, gang_gpus: gang_gpus.clone(), initializing: true }); }
+                            res
                         }
                         None => Some("gang worker missing or incarnation stale".into()),
                     };
@@ -1865,7 +1927,14 @@ impl Reactor {
                     gang_gpus,
                     reason,
                 } => {
-                    if let Some(w) = self
+                    let wedged = self.workers.get(&gpu).filter(|w| w.incarnation == worker_incarnation).is_some_and(|w| {
+                        w.pending_nccl.as_ref().is_some_and(|p| p.initializing && p.comm_id == comm_id && p.comm_generation == comm_generation)
+                    });
+                    if wedged {
+                        let kill_reason = format!("killing worker {gpu} (incarnation {worker_incarnation}) wedged in in-flight ncclCommInitRank (comm_id={comm_id}, gen={comm_generation}): {reason}");
+                        tracing::warn!(%gpu, worker_incarnation, comm_id, comm_generation, "{kill_reason}");
+                        wedged_to_kill.push((gpu, worker_incarnation, kill_reason));
+                    } else if let Some(w) = self
                         .workers
                         .get(&gpu)
                         .filter(|w| w.incarnation == worker_incarnation)
@@ -1938,6 +2007,9 @@ impl Reactor {
                     if let Some(flag) = self.yield_flags.get(&job_id) {
                         flag.store(true, Ordering::Release);
                     }
+                    if let Some(a) = self.active_jobs.get(&job_id) {
+                        a.preempt_paused.store(false, Ordering::Release);
+                    }
                     if let Some(w) = self
                         .workers
                         .get(&gpu)
@@ -1966,7 +2038,10 @@ impl Reactor {
                     }
                 }
                 CoreCommand::SuspendGang { stamp, job_id, gpu, worker_incarnation, lending_gpu, is_lender, reason } => {
-                    if let Some(a) = self.active_jobs.get(&job_id) { a.yielded.store(true, Ordering::Release); }
+                    if let Some(a) = self.active_jobs.get(&job_id) {
+                        a.yielded.store(true, Ordering::Release);
+                        a.preempt_paused.store(true, Ordering::Release);
+                    }
                     let wire = WireCommand::SuspendGang(SuspendGang { stamp, request_id: self.active_request_id(job_id), lending_gpu, is_lender, reason });
                     if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) {
                         let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable { stamp, gpu, eta_ms: None, reason }));
@@ -1986,7 +2061,10 @@ impl Reactor {
                 }
                 CoreCommand::ResumeGang { stamp, job_id, gpu, worker_incarnation, step_idx } => {
                     if !self.core.is_job_suspended(job_id) {
-                        if let Some(a) = self.active_jobs.get(&job_id) { a.yielded.store(false, Ordering::Release); }
+                        if let Some(a) = self.active_jobs.get(&job_id) {
+                            a.yielded.store(false, Ordering::Release);
+                            a.preempt_paused.store(false, Ordering::Release);
+                        }
                     }
                     let wire = WireCommand::ResumeGang(ResumeGang { stamp, request_id: self.active_request_id(job_id), step_idx });
                     let _ = self.send_worker_wire(&gpu, worker_incarnation, &wire);
@@ -2014,6 +2092,9 @@ impl Reactor {
         }
         for (job_id, rank_cmds) in pending_dispatches {
             self.launch_dispatched_job(job_id, rank_cmds);
+        }
+        for (gpu, inc, reason) in wedged_to_kill {
+            self.kill_worker_now(gpu, inc, reason);
         }
     }
 
@@ -2140,7 +2221,7 @@ impl Reactor {
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
-                    pending_async_unloads: Arc::new(Mutex::new(Vec::new())),
+                    unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -2309,6 +2390,7 @@ impl Reactor {
             .get(&job_id)
             .cloned()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let preempt_paused = Arc::new(AtomicBool::new(false));
         self.active_jobs.insert(
             job_id,
             ActiveJob {
@@ -2316,6 +2398,7 @@ impl Reactor {
                 gang_gpus: gang_gpus.clone(),
                 comm,
                 yielded,
+                preempt_paused: Arc::clone(&preempt_paused),
             },
         );
         match pending.action {
@@ -2366,6 +2449,7 @@ impl Reactor {
                     host_ram_credit_bytes: host_credit,
                     vram_budget_bytes: vram_budget,
                     yield_flag,
+                    preempt_paused,
                     ranks,
                     inbox: self.inbox_tx.clone(),
                     leases: Arc::clone(&self.leases),
@@ -2391,15 +2475,10 @@ impl Reactor {
                 }
                 let inbox = self.inbox_tx.clone();
                 let leases = Arc::clone(&self.leases);
-                let yield_flag = self
-                    .yield_flags
-                    .get(&job_id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
-                        execute_gang_job(job_id, ranks, *payload, yield_flag, reply, inbox, leases)
+                        execute_gang_job(job_id, ranks, *payload, preempt_paused, reply, inbox, leases, None)
                     })
                 {
                     self.job_threads.push(handle);
@@ -2440,24 +2519,30 @@ fn execute_gang_job(
     job_id: JobId,
     ranks: Vec<DispatchedRank>,
     payload: GangInvokePayload,
-    yield_flag: Arc<AtomicBool>,
+    preempt_paused: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<io::Result<Frame>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&AtomicU64>,
 ) {
     let aborted = AtomicBool::new(false);
-    let results: Vec<(u32, io::Result<Frame>)> = std::thread::scope(|scope| {
+    let gang_progress = Arc::new(AtomicU64::new(0));
+    let results: Vec<(u32, u64, io::Result<Frame>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter()
             .map(|r| {
                 let ranks_ref = &ranks;
                 let payload_ref = &payload;
-                let yield_ref = &yield_flag;
+                let paused_ref = &preempt_paused;
+                let gang_progress_ref = &gang_progress;
                 let aborted_ref = &aborted;
                 let inbox_ref = &inbox;
                 let leases_ref = &leases;
                 scope.spawn(move || {
-                    let res = run_single_rank(r, payload_ref, yield_ref, inbox_ref, leases_ref);
+                    let stderr_from = (!r.root_path.as_os_str().is_empty())
+                        .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
+                        .unwrap_or(0);
+                    let res = run_single_rank(r, payload_ref, paused_ref, gang_progress_ref, inbox_ref, leases_ref, stderr_end_out);
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -2496,7 +2581,7 @@ fn execute_gang_job(
                             cancel_gang_peers(ranks_ref, r.rank, &payload_ref.request_id);
                         }
                     }
-                    (r.rank, res)
+                    (r.rank, stderr_from, res)
                 })
             })
             .collect();
@@ -2504,57 +2589,66 @@ fn execute_gang_job(
             .into_iter()
             .map(|h| {
                 h.join()
-                    .unwrap_or_else(|_| (u32::MAX, Err(io::Error::other("gang rank thread panicked"))))
+                    .unwrap_or_else(|_| (u32::MAX, 0, Err(io::Error::other("gang rank thread panicked"))))
             })
             .collect()
     });
 
+    let clean_terminal = |f: &Frame, term: &str| {
+        f.ok && f.quiescent && f.poisoned.is_empty()
+            && !crate::gpu_service::is_reply_cuda_poisoned(f)
+            && f.outcome.as_ref().is_some_and(|o| o.terminal == term)
+    };
     let mut rank0: Option<io::Result<Frame>> = None;
-    let mut follower_err: Option<io::Error> = None;
-    for (rank, res) in results {
+    let mut followers: Vec<(u32, u64, io::Result<Frame>)> = Vec::with_capacity(results.len().saturating_sub(1));
+    for (rank, stderr_from, res) in results {
         if rank == 0 {
             rank0 = Some(res);
         } else {
-            match res {
-                Ok(f)
-                    if f.ok
-                        && f.quiescent
-                        && f.poisoned.is_empty()
-                        && f.outcome
-                            .as_ref()
-                            .is_some_and(|o| o.terminal == "succeeded") =>
-                {
-                    // Follower ranks legitimately complete quiescent with NO result_ref/outputs.
-                }
-                Ok(f) => {
-                    follower_err.get_or_insert_with(|| {
-                        io::Error::other(format!(
-                            "follower rank {rank} failed: {} {}",
-                            f.code,
-                            if !f.detail.is_empty() {
-                                f.detail
-                            } else {
-                                f.outcome.map(|o| o.message).unwrap_or_default()
-                            }
-                        ))
-                    });
-                }
-                Err(e) => {
-                    follower_err.get_or_insert(e);
-                }
+            followers.push((rank, stderr_from, res));
+        }
+    }
+    let rank0_non_succeeded_frame = rank0
+        .as_ref()
+        .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded")));
+    let mut follower_err: Option<io::Error> = None;
+    for (rank, stderr_from, res) in followers {
+        match res {
+            Ok(f)
+                if clean_terminal(&f, "succeeded")
+                    || (rank0_non_succeeded_frame && clean_terminal(&f, "canceled")) =>
+            {
+                // Follower ranks legitimately complete quiescent with NO result_ref/outputs
+                // (or cooperatively cancel cleanly when rank 0 did not succeed).
+            }
+            Ok(f) => {
+                follower_err.get_or_insert_with(|| {
+                    let r = ranks.iter().find(|r| r.rank == rank);
+                    let phase = if f.reply == "prepare_request" { WorkerRpcPhase::PrepareRequest } else { WorkerRpcPhase::Invoke };
+                    let code = if !f.code.is_empty() { f.code.clone() }
+                        else if let Some(c) = f.outcome.as_ref().map(|o| o.code.as_str()).filter(|c| !c.is_empty() && *c != "ok") { c.to_owned() }
+                        else if !f.poisoned.is_empty() { "executor_poisoned".into() }
+                        else { "follower_failed".into() };
+                    let detail = if !f.detail.is_empty() { f.detail }
+                        else if !f.poisoned.is_empty() { f.poisoned }
+                        else { f.outcome.map(|o| o.message).unwrap_or_default() };
+                    let stderr_tail = r.map_or_else(String::new, |r| read_worker_stderr_tail(&r.root_path, stderr_from));
+                    io::Error::other(WorkerCallError {
+                        pid: r.and_then(|r| r.pid), phase, reused_worker: false, channel_lost: false,
+                        refusal_code: Some(code.clone()), ended: None, stderr_tail, exit_unproven: None,
+                        stalled: None, message: format!("follower rank {rank} failed: {code} {detail}"),
+                    })
+                });
+            }
+            Err(e) => {
+                follower_err.get_or_insert(e);
             }
         }
     }
 
     let (ok, detail, final_res) = match (rank0, follower_err) {
         (Some(Ok(frame)), None) => {
-            let ok = frame.ok
-                && frame.quiescent
-                && frame.poisoned.is_empty()
-                && frame
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|o| o.terminal == "succeeded");
+            let ok = clean_terminal(&frame, "succeeded");
             let detail = if ok {
                 String::new()
             } else {
@@ -2591,10 +2685,15 @@ fn read_worker_stderr_tail(root_path: &PathBuf, from: u64) -> String {
     crate::process::tail_from(&root_path.join("stderr.log"), from, crate::triage::MAX_STDERR)
 }
 
-fn advance_worker_stderr_from(r: &DispatchedRank) {
+fn record_rank0_stderr_end(r: &DispatchedRank, stderr_end_out: Option<&AtomicU64>, advance: bool) {
     if r.root_path.as_os_str().is_empty() { return; }
     let len = std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len());
-    r.client.stderr_from.store(len, Ordering::Release);
+    if advance { r.client.stderr_from.store(len, Ordering::Release); }
+    if r.rank == 0 { if let Some(slot) = stderr_end_out { slot.store(len, Ordering::Release); } }
+}
+
+fn advance_worker_stderr_from(r: &DispatchedRank) {
+    record_rank0_stderr_end(r, None, true);
 }
 
 fn build_worker_call_error(
@@ -2641,9 +2740,11 @@ fn refusal_call_error(r: &DispatchedRank, phase: WorkerRpcPhase, reused_worker: 
 fn run_single_rank(
     r: &DispatchedRank,
     payload: &GangInvokePayload,
-    yield_flag: &AtomicBool,
+    preempt_paused: &AtomicBool,
+    gang_progress: &Arc<AtomicU64>,
     inbox: &mpsc::Sender<InboxMsg>,
     leases: &Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&AtomicU64>,
 ) -> io::Result<Frame> {
     let owner = WorkerLeaseOwner::Permanent {
         gpu: r.client.gpu.clone(),
@@ -2658,7 +2759,8 @@ fn run_single_rank(
     ));
     let liveness = RpcLivenessCtx {
         on_liveness: (r.rank == 0).then(|| payload.on_liveness.as_ref()).flatten(),
-        yield_flag: Some(yield_flag), sample_interval, liveness_floor, busy_without_progress_kill_after,
+        preempt_paused: Some(preempt_paused), gang_progress: Some(gang_progress.as_ref()),
+        sample_interval, liveness_floor, busy_without_progress_kill_after,
     };
     let mut last_reply = Frame {
         reply: "load".into(),
@@ -2714,6 +2816,7 @@ fn run_single_rank(
             if !reply.ok || load_poisoned {
                 if load_poisoned {
                     let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
+                    r.client.alive.store(false, Ordering::Release);
                     let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
                 }
                 let err = refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply);
@@ -2737,7 +2840,7 @@ fn run_single_rank(
                 traceback: String::new(),
             });
         }
-        advance_worker_stderr_from(r);
+        record_rank0_stderr_end(r, stderr_end_out, true);
         return Ok(last_reply);
     }
     let prep = r
@@ -2745,15 +2848,16 @@ fn run_single_rank(
         .rpc_observed(&WireCommand::PrepareRequest(payload.prepare.clone()), None, &liveness, inbox)
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?;
     if !prep.ok {
-        if crate::gpu_service::is_reply_cuda_poisoned(&prep) {
+        let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
+        if poisoned {
+            r.client.alive.store(false, Ordering::Release);
             let _ = inbox.send(InboxMsg::KillWorker {
                 gpu: r.client.gpu.clone(),
                 incarnation: r.client.incarnation,
                 reason: "CUDA context poisoned on prepare_request".into(),
             });
-        } else {
-            advance_worker_stderr_from(r);
         }
+        record_rank0_stderr_end(r, stderr_end_out, !poisoned);
         return Ok(prep);
     }
     let extra_digests = leases.uncovered_digests(&owner, &payload.construction, &payload.invoke_extra_digests);
@@ -2776,6 +2880,7 @@ fn run_single_rank(
         job_id: r.job_id,
         on_progress: (r.rank == 0).then(|| payload.on_progress.clone()).flatten(),
         on_request: payload.on_request.clone(),
+        gang_progress: Some(Arc::clone(gang_progress)),
     });
     let reply = r
         .client
@@ -2783,10 +2888,11 @@ fn run_single_rank(
     drop(invoke_extra_guard);
     let reply = reply
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Invoke, reused_worker, err, inbox))?;
-    if !reply.quiescent
+    let poisoned = !reply.quiescent
         || !reply.poisoned.is_empty()
-        || crate::gpu_service::is_reply_cuda_poisoned(&reply)
-    {
+        || crate::gpu_service::is_reply_cuda_poisoned(&reply);
+    if poisoned {
+        r.client.alive.store(false, Ordering::Release);
         let _ = inbox.send(InboxMsg::KillWorker {
             gpu: r.client.gpu.clone(),
             incarnation: r.client.incarnation,
@@ -2796,9 +2902,8 @@ fn run_single_rank(
                 "worker unsettled or CUDA-poisoned after invoke".into()
             },
         });
-    } else {
-        advance_worker_stderr_from(r);
     }
+    record_rank0_stderr_end(r, stderr_end_out, !poisoned);
     Ok(reply)
 }
 
@@ -2904,14 +3009,19 @@ fn handle_worker_frame(
             } else {
                 incarnation
             };
-            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclInitFailed {
+            let poisoned = !frame.quiescent || !frame.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&frame) || is_nccl_cuda_error(&frame.detail);
+            if poisoned {
+                client.alive.store(false, Ordering::Release);
+            }
+            let _ = inbox.send(InboxMsg::NcclInitFailed {
                 comm_id: frame.comm_id,
                 comm_generation: frame.comm_generation,
                 gang_gpus: frame.gang_gpus,
                 gpu: gpu.clone(),
                 worker_incarnation: inc,
                 detail: frame.detail,
-            }));
+                poisoned,
+            });
             return;
         }
         Some(WireEvent::NcclCommAborted) => {
@@ -2920,6 +3030,10 @@ fn handle_worker_frame(
             } else {
                 incarnation
             };
+            // Do NOT inspect `!frame.quiescent`: pre-#5236 OOB `NcclCommAborted` frames omit `quiescent` (default false).
+            let poison_reason = (!frame.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&frame)).then(|| {
+                if !frame.poisoned.is_empty() { frame.poisoned.clone() } else { "CUDA-poisoned after abort_nccl_comm".into() }
+            });
             let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclCommAborted {
                 comm_id: frame.comm_id,
                 comm_generation: frame.comm_generation,
@@ -2927,6 +3041,10 @@ fn handle_worker_frame(
                 gpu: gpu.clone(),
                 worker_incarnation: inc,
             }));
+            if let Some(reason) = poison_reason {
+                client.alive.store(false, Ordering::Release);
+                let _ = inbox.send(InboxMsg::KillWorker { gpu: gpu.clone(), incarnation: inc, reason });
+            }
             return;
         }
         Some(WireEvent::GangStepStopped) => {
@@ -2991,7 +3109,12 @@ fn handle_worker_frame(
                     .then(|| guard.get(&frame.request_id))
                     .flatten()
                     .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                entry.map(|cb| (cb.rank, cb.job_id, cb.on_progress.clone()))
+                entry.map(|cb| {
+                    if let Some(gp) = &cb.gang_progress {
+                        gp.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (cb.rank, cb.job_id, cb.on_progress.clone())
+                })
             };
             if let Some((rank, job_id, on_progress)) = cb_info {
                 if let Some(phase) = frame.phase {
@@ -3063,16 +3186,14 @@ fn handle_worker_frame(
     }
 
     // Command reply frames (`event: None`).
+    // Classify poison from explicit poison signals only (not default `quiescent: false` on healthy `refusal(...)` replies).
     if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
-        let _ = inbox.send(InboxMsg::NcclRefused {
-            gpu: gpu.clone(),
-            incarnation,
-            detail: if !frame.detail.is_empty() {
-                frame.detail
-            } else {
-                frame.code
-            },
-        });
+        let detail = if !frame.detail.is_empty() { frame.detail.clone() } else { frame.code.clone() };
+        let poisoned = !frame.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&frame) || is_nccl_cuda_error(&detail);
+        if poisoned {
+            client.alive.store(false, Ordering::Release);
+        }
+        let _ = inbox.send(InboxMsg::NcclRefused { gpu: gpu.clone(), incarnation, detail, poisoned });
         return;
     }
     let pending = {
@@ -3087,12 +3208,15 @@ fn handle_worker_frame(
         matched.map(|idx| list.remove(idx))
     };
     if frame.ok && frame.reply == "hello" {
-        let _ = leases.reconcile_unloading_from_hello(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation }, &frame.hello.active_leases);
-        let mut cleared = Vec::new();
-        client.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cs, lids)| {
-            if hello_confirms_unload(&frame, cs, lids) { cleared.extend(cs.iter().cloned()); false } else { true }
+        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation };
+        let _ = leases.reconcile_unloading_from_hello(&owner, &frame.hello.active_leases);
+        let still_leased: BTreeSet<String> = leases.unloading_constructions(&owner).into_iter().collect();
+        client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| {
+            still_leased.contains(c)
+                || frame.resident_models.as_deref().is_some_and(|models| {
+                    models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && m.construction == *c)
+                })
         });
-        if !cleared.is_empty() { client.clear_loaded_constructions(&cleared); }
     }
     if let Some(ref models) = frame.resident_models {
         let warm_models: Vec<String> = models
@@ -3182,8 +3306,16 @@ mod tests {
         refuse_next_load: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        cancel_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_poisoned: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        hello_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
+        init_nccl_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
+        fail_next_init_nccl: Arc<Mutex<BTreeMap<PhysicalGpuId, (Option<bool>, String)>>>,
+        hang_next_init_nccl: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        progress_steps_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, (usize, u64)>>>,
+        sleep_ms_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
+        enforce_loaded_on_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         peer_streams: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Arc<Mutex<LocalStream>>>>>,
     }
 
@@ -3211,8 +3343,16 @@ mod tests {
                 refuse_next_load: Arc::new(Mutex::new(BTreeSet::new())),
                 refuse_next_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 fail_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
+                cancel_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
                 fail_next_invoke_poisoned: Arc::new(Mutex::new(BTreeSet::new())),
                 ignore_release: Arc::new(Mutex::new(BTreeSet::new())),
+                hello_hooks: Arc::new(Mutex::new(BTreeMap::new())),
+                init_nccl_hooks: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_next_init_nccl: Arc::new(Mutex::new(BTreeMap::new())),
+                hang_next_init_nccl: Arc::new(Mutex::new(BTreeSet::new())),
+                progress_steps_on_next_invoke: Arc::new(Mutex::new(BTreeMap::new())),
+                sleep_ms_on_next_invoke: Arc::new(Mutex::new(BTreeMap::new())),
+                enforce_loaded_on_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 peer_streams: Arc::new(Mutex::new(BTreeMap::new())),
             })
         }
@@ -3246,7 +3386,8 @@ mod tests {
             incarnation: u64,
             multi_gpu: bool,
         ) -> io::Result<Option<SpawnedWorker>> {
-            if let Some(hook) = self.spawn_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation)) {
+            let hook = self.spawn_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation));
+            if let Some(hook) = hook {
                 hook();
             }
             if let Some(err_msg) = self
@@ -3316,7 +3457,8 @@ mod tests {
                 Arc::clone(&self.preempt_cmds),
             );
             let mut peer_read = peer_stream;
-            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            // `(resumed, canceled, closed)`: wedged mocks ignore `Cancel` and only exit on `closed`.
+            let gate = Arc::new((Mutex::new((false, false, false)), Condvar::new()));
             let (cmd_tx, cmd_rx) = mpsc::channel::<WireCommand>();
             let (ans_tx, ans_rx) = mpsc::channel::<Answer>();
             let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
@@ -3326,10 +3468,19 @@ mod tests {
                 g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen),
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
             );
-            let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
+            let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
                 Arc::clone(&self.starts_seen), Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.drop_eof_next_load), Arc::clone(&self.hang_next_invoke), Arc::clone(&self.hang_next_hello), Arc::clone(&self.request_on_next_invoke), Arc::clone(&self.refuse_next_load),
                 Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
-                Arc::clone(&self.fail_next_invoke_poisoned), Arc::clone(&self.ignore_release),
+                Arc::clone(&self.cancel_next_invoke_quiescent), Arc::clone(&self.fail_next_invoke_poisoned), Arc::clone(&self.ignore_release),
+            );
+            let (hello_hooks_cmd, init_nccl_hooks_cmd, fail_init_cmd, hang_init_cmd, prog_inv_cmd, sleep_inv_cmd, enforce_loaded_cmd) = (
+                Arc::clone(&self.hello_hooks),
+                Arc::clone(&self.init_nccl_hooks),
+                Arc::clone(&self.fail_next_init_nccl),
+                Arc::clone(&self.hang_next_init_nccl),
+                Arc::clone(&self.progress_steps_on_next_invoke),
+                Arc::clone(&self.sleep_ms_on_next_invoke),
+                Arc::clone(&self.enforce_loaded_on_prepare),
             );
             std::thread::spawn(move || {
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
@@ -3339,9 +3490,11 @@ mod tests {
                         WireCommand::Hello => {
                             if hang_hello_cmd.lock().unwrap().remove(&g_cmd) {
                                 let mut st = gate_cmd.0.lock().unwrap();
-                                while !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
+                                while !st.2 { st = gate_cmd.1.wait(st).unwrap(); }
                                 break;
                             }
+                            let hook = hello_hooks_cmd.lock().unwrap().remove(&g_cmd);
+                            if let Some(hook) = hook { hook(); }
                             let active_leases: Vec<String> = worker_leases.values().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
                             Some(Frame { reply: "hello".into(), ok: true, quiescent: true, hello: Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, active_leases, ..Hello::default() }, ..Frame::default() })
                         }
@@ -3358,7 +3511,7 @@ mod tests {
                             if refuse_load_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "injected_load_refusal".into(), ..Frame::default() })
                             } else {
-                                worker_leases.insert(load.construction, load.store_leases);
+                                worker_leases.entry(load.construction).or_default().extend(load.store_leases);
                                 Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
@@ -3369,7 +3522,9 @@ mod tests {
                             None
                         }
                         WireCommand::PrepareRequest(p) => {
-                            if refuse_cmd.lock().unwrap().remove(&g_cmd) {
+                            if enforce_loaded_cmd.lock().unwrap().contains(&g_cmd) && !worker_leases.contains_key(&p.construction) {
+                                Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "unknown_construction".into(), detail: format!("construction {:?} is not loaded", p.construction), ..Frame::default() })
+                            } else if refuse_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "prepare_refused".into(), detail: "injected_rank_prepare_refusal".into(), ..Frame::default() })
                             } else {
                                 Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() })
@@ -3382,9 +3537,21 @@ mod tests {
                             hello: Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default()
                         }),
                         WireCommand::InitNcclComm(i) => {
+                            let hook = init_nccl_hooks_cmd.lock().unwrap().remove(&g_cmd);
+                            if let Some(hook) = hook { hook(); }
+                            if hang_init_cmd.lock().unwrap().remove(&g_cmd) {
+                                let mut st = gate_cmd.0.lock().unwrap();
+                                while !st.2 { st = gate_cmd.1.wait(st).unwrap(); }
+                                break;
+                            }
                             let mut set = live_cmd.lock().unwrap();
                             let h = Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, ..Hello::default() };
-                            if enforce_two_comm_limit && !set.contains(&i.comm_id) && set.len() >= 2 {
+                            if let Some((mode, detail)) = fail_init_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(match mode {
+                                    None => Frame { reply: "init_nccl_comm".into(), ok: false, quiescent: false, code: "stale_worker_incarnation".into(), detail, ..Frame::default() },
+                                    Some(poisoned) => Frame { event: Some(WireEvent::NcclInitFailed), reply: "init_nccl_comm".into(), ok: false, quiescent: !poisoned, code: if poisoned { executor_api::CUDA_CONTEXT_POISONED_CODE } else { "nccl_init_failed" }.into(), poisoned: if poisoned { detail.clone() } else { String::new() }, comm_id: i.comm_id, comm_generation: i.comm_generation, gang_gpus: i.gang_gpus, detail, hello: h, ..Frame::default() },
+                                })
+                            } else if enforce_two_comm_limit && !set.contains(&i.comm_id) && set.len() >= 2 {
                                 Some(Frame { event: Some(WireEvent::NcclInitFailed), reply: "init_nccl_comm".into(), ok: false, quiescent: true, comm_id: i.comm_id, comm_generation: i.comm_generation, gang_gpus: i.gang_gpus, detail: "exceeded 2-communicator per-GPU limit".into(), hello: h, ..Frame::default() })
                             } else {
                                 set.insert(i.comm_id);
@@ -3398,9 +3565,9 @@ mod tests {
                             inv_leases_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), inv.store_leases.clone()));
                             if kill_rank1 && rank == 1 { let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both); break; }
                             if hang_inv_cmd.lock().unwrap().remove(&g_cmd) {
-                                // Simulate a deadlocked worker that never replies until killed.
+                                // Simulate a truly wedged worker (e.g. stuck in NCCL) that ignores Cancel until killed/closed.
                                 let mut st = gate_cmd.0.lock().unwrap();
-                                while !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
+                                while !st.2 { st = gate_cmd.1.wait(st).unwrap(); }
                                 break;
                             }
                             if req_inv_cmd.lock().unwrap().remove(&g_cmd) {
@@ -3426,15 +3593,32 @@ mod tests {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new() }), ..Frame::default() })
+                            } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new() }), ..Frame::default() })
                             } else {
                                 let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| serial_loop && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
-                                    *gate_cmd.0.lock().unwrap() = (false, false);
+                                    { let mut st = gate_cmd.0.lock().unwrap(); st.0 = false; st.1 = false; }
                                     let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
                                     let mut st = gate_cmd.0.lock().unwrap();
-                                    while !st.0 && !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
-                                    if st.1 { (false, "canceled") } else { (true, "succeeded") }
+                                    while !st.0 && !st.1 && !st.2 { st = gate_cmd.1.wait(st).unwrap(); }
+                                    if st.1 || st.2 { (false, "canceled") } else { (true, "succeeded") }
                                 } else {
-                                    if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
+                                    let prog_steps = prog_inv_cmd.lock().unwrap().remove(&g_cmd);
+                                    let sleep_ms = sleep_inv_cmd.lock().unwrap().remove(&g_cmd);
+                                    if let Some((steps, interval_ms)) = prog_steps {
+                                        for step in 1..=steps as u64 {
+                                            if !send_frame(&Frame {
+                                                event: Some(WireEvent::Progress), request_id: inv.request_id.clone(),
+                                                phase: Some(executor_api::StagePhase::Denoise), position: Some(step), total: Some(steps as u64),
+                                                ..Frame::default()
+                                            }) { break; }
+                                            if step < steps as u64 {
+                                                std::thread::sleep(Duration::from_millis(interval_ms));
+                                            }
+                                        }
+                                    } else if let Some(ms) = sleep_ms {
+                                        std::thread::sleep(Duration::from_millis(ms));
+                                    } else if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
                                     (true, "succeeded")
                                 };
                                 let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
@@ -3505,7 +3689,7 @@ mod tests {
                         if !send_frame(&frame) { break; }
                     }
                 }
-                gate.0.lock().unwrap().1 = true;
+                gate.0.lock().unwrap().2 = true;
                 gate.1.notify_all();
             });
 
@@ -3995,7 +4179,7 @@ mod tests {
         lease.finish(true, "");
         let bg_frame = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg reply").expect("bg ok");
         assert_eq!(bg_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-bg-video"));
-        assert!(!bg.yield_flag.load(Ordering::Acquire));
+        assert!(wait_until(Duration::from_secs(3), || !bg.yield_flag.load(Ordering::Acquire) && records.lock().unwrap().len() >= 4));
 
         let cmds = spawner.preempt_cmds.lock().unwrap().clone();
         assert_eq!(cmds.iter().filter(|(g, k, l, _)| *g == gpu_id(0) && *k == "suspend_gang" && *l).count(), 1);
@@ -4784,6 +4968,238 @@ mod tests {
         let e3 = run_err(4, "req-b3", "c-beta-eof");
         let w3 = e3.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("werr3");
         assert!(w3.stderr_tail.is_empty() && !w3.to_string().contains(CANARY) && !w3.to_string().contains("PROJECT_BETA_LOAD_STDERR"));
+        sched.stop();
+    }
+
+    #[test]
+    fn oversized_host_ram_job_fails_immediately_through_scheduler_shell() {
+        let spawner = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 6 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(24 * GIB)), spawner).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(900),
+                priority: JobPriority::Interactive,
+                model_key: "qwen-32b-q8".into(),
+                allowed_widths: vec![1],
+                independent_borrower_path: true,
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: 37 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta { request_id: "pro46-oversized".into(), ..Default::default() },
+            JobAction::OnDispatch(Box::new(move |res| {
+                let _ = tx.send(res);
+            })),
+        );
+        let err = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("immediate failure reply")
+            .err()
+            .expect("must fail upfront");
+        assert!(err.contains("insufficient host RAM"), "unexpected error: {err}");
+        sched.stop();
+    }
+
+    #[test]
+    fn p1_3_async_release_clears_loaded_before_hello_while_keeping_leases_pending() {
+        use super::super::leases::test_helpers::{lease_counts, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let handle = writer.lock().unwrap().handle();
+        let digests_y = BTreeSet::from([handle.put_bytes(&vec![0xA5u8; 4096]).expect("put y").sha256]);
+        let digests_busy = BTreeSet::from([handle.put_bytes(&vec![0x5Au8; 8192]).expect("put busy").sha256]);
+        let spawner = MockSpawner::new();
+        spawner.enforce_loaded_on_prepare.lock().unwrap().insert(gpu_id(0));
+        let sched = NodeScheduler::boot(vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }], PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        let pid0 = sched.gpu_occupancy()[0].worker_pid.expect("gpu0 pid");
+        let y_loads = || spawner.loads_seen.lock().unwrap().iter().filter(|(_, _, c, _)| c == "model-y").count();
+        let wait_idle = || assert!(wait_until(Duration::from_secs(2), || !sched.gpu_occupancy()[0].busy));
+
+        // 1. Load model-y, enter busy Invoke on model-busy, and send async Release(model-y) with Hello paused.
+        assert!(submit_c2_job(&sched, 1, 1, vec![gpu_id(0)], make_leased_payload("y-1", "model-y", digests_y.clone(), BTreeSet::new(), false), false).expect("y-1").ok);
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        wait_idle();
+        let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+        let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+        spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
+        let mut busy_payload = make_leased_payload("busy-1", "model-busy", digests_busy, BTreeSet::new(), false);
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
+        let sched_bg = Arc::clone(&sched);
+        let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 2, 1, vec![gpu_id(0)], busy_payload, false));
+        in_rx.recv_timeout(Duration::from_secs(3)).expect("gpu0 entered Invoke");
+        let ((hello_hit_tx, hello_hit_rx), (hello_go_tx, hello_go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+        spawner.hello_hooks.lock().unwrap().insert(gpu_id(0), Box::new(move || { let _ = hello_hit_tx.send(()); let _ = hello_go_rx.recv(); }));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+        let _ = go_tx.send(());
+        assert!(busy_thr.join().expect("busy join").expect("busy ok").ok);
+        hello_hit_rx.recv_timeout(Duration::from_secs(3)).expect("worker reached Hello behind Release");
+        wait_idle();
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+
+        // 2. Dispatch next model-y job BEFORE Hello arrives: must issue Load(model-y) while old lease stays pending.
+        let sched_y2 = Arc::clone(&sched);
+        let y2_payload = make_leased_payload("y-2", "model-y", digests_y.clone(), BTreeSet::new(), false);
+        let y2_thr = std::thread::spawn(move || submit_c2_job(&sched_y2, 3, 1, vec![gpu_id(0)], y2_payload, false));
+        assert!(wait_until(Duration::from_secs(3), || lease_counts(&writer) == (3, 4096 + 8192)));
+        let _ = hello_go_tx.send(());
+        let y2 = y2_thr.join().expect("y2 join").expect("y2 rpc ok");
+        assert!(y2.ok, "y-2 must reload behind Release instead of failing PrepareRequest: {y2:?}");
+        assert_eq!(y_loads(), 2);
+        assert!(wait_until(Duration::from_secs(3), || lease_counts(&writer) == (2, 4096 + 8192)));
+        wait_idle();
+
+        // 3. Ignored Release keeps lease/bytes protected, allows idempotent reload, and later evict_idle_workers reclaims all.
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+        assert!(submit_c2_job(&sched, 4, 1, vec![gpu_id(0)], make_leased_payload("y-3", "model-y", digests_y.clone(), BTreeSet::new(), false), false).expect("y3").ok);
+        assert_eq!(y_loads(), 3);
+        wait_idle();
+        spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+        assert_eq!((sched.evict_idle_workers(), lease_counts(&writer)), (1, (0, 0)));
+
+        // 4. Ignored Release followed directly by evict_idle_workers still re-releases the unconfirmed construction.
+        assert!(submit_c2_job(&sched, 5, 1, vec![gpu_id(0)], make_leased_payload("y-4", "model-y", digests_y, BTreeSet::new(), true), false).expect("y4").ok);
+        wait_idle();
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+        assert_eq!((sched.evict_idle_workers(), lease_counts(&writer)), (1, (0, 0)));
+
+        // 5. `wasm_loaded` is also cleared on Release so the next wasm job re-sends Load.
+        let mk_wasm = |req| { let mut p = make_gang_payload(req, "wasm-y"); (p.start_template.application, p.start_template.wasm_module) = ("wasm:app".into(), Some(PathBuf::from("/pkg/y.wasm"))); p };
+        assert!(submit_c2_job(&sched, 6, 1, vec![gpu_id(0)], mk_wasm("wy-1"), false).expect("wy1").ok);
+        wait_idle();
+        assert!(sched.release_constructions(pid0, &["wasm-y".into()]));
+        assert!(submit_c2_job(&sched, 7, 1, vec![gpu_id(0)], mk_wasm("wy-2"), false).expect("wy2").ok);
+        assert_eq!(spawner.loads_seen.lock().unwrap().iter().filter(|(_, _, c, _)| c == "wasm-y").count(), 2);
+        sched.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cr422_nonzero_rank_shared_gang_progress_avoids_false_kill_while_deadlock_kills() {
+        struct ChildKillGuard(std::process::Child);
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let spawn_spinner = || ChildKillGuard(
+            std::process::Command::new("sh").args(["-c", "while :; do :; done"]).spawn().expect("spawn cpu spinner"),
+        );
+        let c0 = spawn_spinner();
+        let c1 = spawn_spinner();
+        let sp = MockSpawner::new();
+        sp.births.lock().unwrap().insert((gpu_id(0), 1), platform::process::Birth::of(c0.0.id()).expect("b0"));
+        sp.births.lock().unwrap().insert((gpu_id(1), 1), platform::process::Birth::of(c1.0.id()).expect("b1"));
+        let g2 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        // 1. Healthy 2-rank gang: rank 0 emits step 1 immediately and then every 50ms for 1200ms
+        //    while rank 1 spins CPU silently for 900ms (> 500ms busy_without_progress_kill_after)
+        //    -> completes cleanly, zero kills even under 2-vCPU CI scheduling jitter!
+        sp.progress_steps_on_next_invoke.lock().unwrap().insert(gpu_id(0), (25, 50));
+        sp.sleep_ms_on_next_invoke.lock().unwrap().insert(gpu_id(1), 900);
+        let progress_seen = Arc::new(AtomicU64::new(0));
+        let ps = Arc::clone(&progress_seen);
+        let mut ok_payload = make_gang_payload("cr422-gang-progress-ok", "minimax-h3");
+        ok_payload.liveness_override = Some((Duration::from_millis(50), Duration::from_secs(60), Duration::from_millis(500)));
+        ok_payload.on_progress = Some(Arc::new(move |_, _| { ps.fetch_add(1, Ordering::AcqRel); }));
+        let frame = submit_c2_job(&sched, 1, 2, vec![gpu_id(0), gpu_id(1)], ok_payload, false).expect("healthy 2-rank gang must NOT kill silent nonzero rank while rank 0 progresses");
+        assert!(frame.ok && progress_seen.load(Ordering::Acquire) >= 8);
+        assert!(sched.gpu_occupancy().iter().all(|o| !o.out_of_service && o.worker_incarnation == 1));
+
+        // 2. Deadlocked 2-rank gang: NEITHER rank emits progress while both spin CPU -> watchdog kills!
+        sp.hang_next_invoke.lock().unwrap().insert(gpu_id(0));
+        sp.hang_next_invoke.lock().unwrap().insert(gpu_id(1));
+        let mut stuck_payload = make_gang_payload("cr422-gang-deadlock", "minimax-h3");
+        stuck_payload.liveness_override = Some((Duration::from_millis(50), Duration::from_secs(60), Duration::from_millis(250)));
+        let err = submit_c2_job(&sched, 2, 2, vec![gpu_id(0), gpu_id(1)], stuck_payload, false).expect_err("deadlocked 2-rank gang with zero progress must be killed");
+        let werr = err.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("WorkerCallError");
+        assert!(werr.stalled.as_ref().is_some_and(|s| s.report.evidence == Some(platform::liveness::Evidence::BusyWithoutProgress)), "expected BusyWithoutProgress stall, got {werr:?}");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service && o.worker_incarnation == 2)), "both deadlocked ranks must be killed and respawned cleanly despite CancelWorkerJob");
+        sched.stop();
+        drop((c0, c1));
+    }
+
+    #[test]
+    fn cr422_asymmetric_nccl_init_failure_kills_wedged_peer_and_recovers() {
+        let sp = MockSpawner::new();
+        let g2 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        // 1. Rank 0 fails InitNcclComm with unhandled CUDA error while rank 1 is blocked inside InitNcclComm:
+        //    BOTH poisoned rank 0 AND wedged rank 1 respawn (incarnation 2), and GPU 1 serves follow-up job!
+        let (entered_tx, entered_rx) = mpsc::channel();
+        sp.init_nccl_hooks.lock().unwrap().insert(gpu_id(1), Box::new(move || { let _ = entered_tx.send(()); }));
+        sp.init_nccl_hooks.lock().unwrap().insert(gpu_id(0), Box::new(move || { let _ = entered_rx.recv_timeout(Duration::from_secs(3)); }));
+        sp.hang_next_init_nccl.lock().unwrap().insert(gpu_id(1));
+        sp.fail_next_init_nccl.lock().unwrap().insert(gpu_id(0), (Some(true), "ncclCommInitRank(rank=0, world=2) failed: ncclResult 1: unhandled cuda error".into()));
+        let err1 = submit_c2_job(&sched, 1, 2, vec![gpu_id(0), gpu_id(1)], make_gang_payload("cr422-asym-cuda", "minimax-h3"), false).expect_err("asymmetric CUDA NCCL init failure must fail gang");
+        assert!(err1.to_string().contains("unhandled cuda error"), "unexpected err1: {err1}");
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && o.worker_incarnation == 2) }));
+        assert!(submit_c2_job(&sched, 2, 1, vec![gpu_id(1)], make_gang_payload("cr422-birefnet-1", "birefnet"), false).expect("follow-up 1-GPU job on recovered GPU 1 must complete instead of hanging").ok);
+
+        // 2. Non-CUDA refusal(...) on rank 0 (`event: None`, default `quiescent: false`) while rank 1 is blocked:
+        //    wedged rank 1 respawns (incarnation 3) while healthy rank 0 is NOT falsely killed (stays inc 2)!
+        let (e2_tx, e2_rx) = mpsc::channel();
+        sp.init_nccl_hooks.lock().unwrap().insert(gpu_id(1), Box::new(move || { let _ = e2_tx.send(()); }));
+        sp.init_nccl_hooks.lock().unwrap().insert(gpu_id(0), Box::new(move || { let _ = e2_rx.recv_timeout(Duration::from_secs(3)); }));
+        sp.hang_next_init_nccl.lock().unwrap().insert(gpu_id(1));
+        sp.fail_next_init_nccl.lock().unwrap().insert(gpu_id(0), (None, "expected incarnation 2, got 1".into()));
+        let err2 = submit_c2_job(&sched, 3, 2, vec![gpu_id(0), gpu_id(1)], make_gang_payload("cr422-asym-refusal", "minimax-h3"), false).expect_err("refusal must fail gang");
+        assert!(err2.to_string().contains("expected incarnation 2"), "unexpected err2: {err2}");
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && !occ[0].out_of_service && occ[0].worker_incarnation == 2 && !occ[1].out_of_service && occ[1].worker_incarnation == 3 }));
+        assert!(submit_c2_job(&sched, 4, 1, vec![gpu_id(1)], make_gang_payload("cr422-birefnet-2", "birefnet"), false).expect("follow-up 1-GPU job on respawned GPU 1 must complete cleanly").ok);
+        sched.stop();
+    }
+
+    #[test]
+    fn cr422_canceled_2gpu_gang_returns_rank0_canceled_frame_and_recovers() {
+        let sp = MockSpawner::new();
+        let g2 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let gang = vec![gpu_id(0), gpu_id(1)];
+
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
+        let frame = submit_c2_job(&sched, 1, 2, gang.clone(), make_gang_payload("cr422-cancel-2gpu", "minimax-h3"), true)
+            .expect("cooperative 2-GPU cancel must return rank 0 canceled frame");
+        assert!(frame.ok && frame.quiescent && frame.poisoned.is_empty());
+        assert_eq!(frame.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
+
+        let ok = submit_c2_job(&sched, 2, 2, gang.clone(), make_gang_payload("cr422-followup-2gpu", "minimax-h3"), true)
+            .expect("follow-up 2-GPU gang must succeed on the same live workers");
+        assert!(ok.ok && ok.outcome.as_ref().map(|o| o.terminal.as_str()) == Some("succeeded"));
+        assert!(sched.gpu_occupancy().iter().all(|o| !o.out_of_service && o.worker_incarnation == 1));
+
+        // Rank 0 quiescent failure + follower clean peer-cancel preserves rank 0's error frame.
+        sp.fail_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
+        let failed = submit_c2_job(&sched, 3, 2, gang.clone(), make_gang_payload("cr422-r0-fail-r1-cancel", "minimax-h3"), true)
+            .expect("follower peer-cancel must preserve rank 0 failure frame");
+        assert_eq!(failed.outcome.as_ref().map(|o| (o.terminal.as_str(), o.message.as_str())), Some(("failed", "injected_invoke_failure")));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
+
+        // Rank 0 clean cancel + follower poisoned still surfaces the follower error and clears liveness synchronously.
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.fail_next_invoke_poisoned.lock().unwrap().insert(gpu_id(1));
+        let err = submit_c2_job(&sched, 4, 2, gang, make_gang_payload("cr422-r0-cancel-r1-poison", "minimax-h3"), true)
+            .expect_err("poisoned follower during cancel must surface follower error");
+        let werr = err.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("WorkerCallError");
+        assert_eq!(werr.refusal_code.as_deref(), Some("cuda_context_poisoned"));
+        assert!(!sched.is_worker_alive(&gpu_id(1), 1));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ[0].worker_incarnation == 1 && !occ[1].out_of_service && occ[1].worker_incarnation == 2 }));
         sched.stop();
     }
 }

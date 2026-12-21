@@ -269,7 +269,7 @@ impl PluginRegistry {
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
     /// at `Load` time before opening checkpoints.
     ///
-    /// Supports both full `cozy.package/1` `functions[*].request.fields[*].name` arrays and the
+    /// Supports flat and nested `cozy.package/1` field declarations and the
     /// compact `functions[*].inputs` object format used by unit tests.
     pub fn validate_package_interface(
         &self,
@@ -281,10 +281,8 @@ impl PluginRegistry {
         };
         let primary_spec = plugin.plugin_spec();
         let companion_specs = plugin.plugin_companion_specs();
-        let Some(functions) = interface_doc.get("functions").and_then(Value::as_array) else {
-            return Ok(());
-        };
-        for func in functions {
+        for raw in api::interface::entrypoints(interface_doc) {
+            let func = api::interface::normalized_function(raw)?;
             let Some(ep_name) = func.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -2389,12 +2387,14 @@ impl PluginHost {
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
             let step_verify_mode = run_ctx.policies().step_verification_mode;
+            let planned_sdpa = run_ctx.policies().planned_sdpa.clone();
             let mut mode_engines = lease.session.engines();
             if !mode_engines.iter().any(|e| Arc::ptr_eq(e, &primary_engine)) {
                 mode_engines.push(Arc::clone(&primary_engine));
             }
             for eng in &mode_engines {
                 eng.set_step_verification_mode(step_verify_mode);
+                eng.set_planned_sdpa_bindings(planned_sdpa.clone());
             }
             struct StepVerificationModeGuard(Vec<Arc<Engine>>);
             impl Drop for StepVerificationModeGuard {
@@ -2403,6 +2403,7 @@ impl PluginHost {
                         eng.set_step_verification_mode(
                             strassen::plan::StepVerificationMode::ObserveOnly,
                         );
+                        eng.set_planned_sdpa_bindings(None);
                     }
                 }
             }
@@ -2424,6 +2425,7 @@ impl PluginHost {
                         existing.set_cancel(Arc::clone(&cancel_token));
                         existing.set_loras(Arc::clone(&lease.active_loras));
                         existing.set_step_verification_mode(step_verify_mode);
+                        existing.set_planned_sdpa_bindings(planned_sdpa.clone());
                         existing.begin_step();
                         existing
                     }
@@ -2433,7 +2435,8 @@ impl PluginHost {
                     )?
                     .with_cancel(Arc::clone(&cancel_token))
                     .with_loras(Arc::clone(&lease.active_loras))
-                    .with_step_verification_mode(step_verify_mode),
+                    .with_step_verification_mode(step_verify_mode)
+                    .with_planned_sdpa_bindings(planned_sdpa),
                 };
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
@@ -2492,6 +2495,7 @@ impl PluginHost {
                     returned_step_ctx.set_step_verification_mode(
                         strassen::plan::StepVerificationMode::ObserveOnly,
                     );
+                    returned_step_ctx.set_planned_sdpa_bindings(None);
                     match returned_step_ctx.release_idle_run_leases() {
                         Ok(()) => {
                             lease.step_ctx = Some(returned_step_ctx);
@@ -2975,6 +2979,15 @@ mod tests {
         }
 
         // Manifest load-time validation accepts valid schema and refuses unknown/retired fields.
+        for fields in [
+            json!({"name":"generate","fields":[{"name":"bogus_field","type":"str"}]}),
+            json!({"name":"generate","request":{"fields":[{"name":"bogus_field","type":"str"}]}}),
+            json!({"name":"generate","fields":[{"name":"legacy_knob","type":"str"}]}),
+            json!({"name":"generate","fields":[{"name":"prompt","type":"str"}],"request":{"fields":[]}}),
+        ] {
+            let invalid = json!({"functions":[fields]});
+            assert!(host.registry().validate_package_interface("synthetic-migrated", &invalid).is_err(), "{invalid}");
+        }
         assert!(
             host.registry()
                 .validate_package_interface(

@@ -1711,6 +1711,13 @@ impl Runs {
                 let measured = (self.service.engine)
                     .read_journal(|journal| journal.measurements(&record.id))
                     .map_err(problem)?;
+                outcome.gpu_width = (record.width > 0).then_some(record.width).or_else(|| {
+                    let v: Value = serde_json::from_slice(measured.as_deref()?).ok()?;
+                    v.pointer("/execution/degree").and_then(Value::as_u64)
+                        .or_else(|| v.pointer("/execution/ranks").and_then(Value::as_array).map(|r| r.len() as u64))
+                        .filter(|&w| w > 0)
+                        .and_then(|w| u32::try_from(w).ok())
+                });
                 outcome.measurements = measured.and_then(raw);
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;
@@ -1810,5 +1817,144 @@ mod lease_tests {
         assert!(parse_artifact_hex(&format!("artifact:sha256:{}", hex.to_uppercase())).is_err());
         assert!(parse_artifact_hex("artifact:sha256:deadbeef").is_err());
         assert!(parse_artifact_hex("run:123/image").is_err());
+    }
+
+    fn test_runs_and_pool(dir: &std::path::Path) -> (Runs, Arc<crate::gpu_service::Pool>) {
+        let (engine_dir, gens_dir) = (dir.join("engine"), dir.join("gens"));
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&gens_dir).unwrap();
+        let store = crate::storage::open(&dir.join("store")).unwrap();
+        let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service = crate::service::Service::open(&engine_dir, &gens_dir, 1, store.clone()).unwrap();
+        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(json!({ "devices": "0,1" })).unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.join("pool"), cfg, store).unwrap();
+        let runs = Runs {
+            objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+            publisher: crate::published::Publisher::new(origin),
+            service,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
+        };
+        (runs, pool)
+    }
+
+    fn empty_completed() -> crate::journal::Outcome {
+        crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+            value: json!({}),
+            artifacts: vec![],
+            asset_bindings: vec![],
+            adjustments: vec![],
+        })
+    }
+
+    fn accept_claimed(runs: &Runs, actor_str: &str, req_id: &str, n: u64, parent_root: &str, width: u32) -> Execution {
+        let digest = format!("sha256:{n:064x}");
+        let (exec, _) = runs
+            .service
+            .engine
+            .accept_runs(
+                actor_str,
+                vec![crate::journal::Accepting {
+                    id: req_id,
+                    digest: &digest,
+                    invocation: crate::journal::Invocation {
+                        package: "_/ltx-2.5".into(),
+                        entrypoint: "generate".into(),
+                        parent: parent_root.into(),
+                        root: parent_root.into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(runs.service.engine.with_journal(|j| j.claim(&exec.id, width)).unwrap());
+        exec
+    }
+
+    #[test]
+    fn record_gpu_grant_roundtrips_through_runs_read_and_updates_root_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let actor = VerifiedActor { public_key: [0x11u8; 32], owner: true };
+        let actor_str = actor_id(actor);
+
+        // 1. Child GPU grant (1 GPU on a 2-GPU pool) updates root width and streams Event::Gpu + Outcome.gpu_width.
+        let root = accept_claimed(&runs, &actor_str, "req-orch", 1, "", 0);
+        let child = accept_claimed(&runs, &actor_str, "req-child", 2, &root.id, 1);
+        pool.record_gpu_grant_ordinals(&runs.service.engine, &child.id, &[0], 1);
+        assert_eq!(runs.service.engine.get(&root.id).unwrap().width, 1);
+        assert_eq!(runs.service.engine.get(&child.id).unwrap().width, 1);
+
+        let mut log = Log::default();
+        let live_events = runs.read(actor, "req-orch", &mut log).unwrap();
+        let gpu_ev = live_events.iter().find_map(|e| match &e.event {
+            v1::Event::Gpu(gpu) => Some(gpu),
+            _ => None,
+        }).expect("live Runs::read must emit Event::Gpu grant");
+        assert_eq!((gpu_ev.state.as_str(), gpu_ev.gpus.as_slice(), gpu_ev.width), ("grant", &[0u32][..], 1));
+
+        runs.service.engine.finish(&root.id, empty_completed()).unwrap();
+        let settled = runs.read(actor, "req-orch", &mut log).unwrap();
+        let outcome = settled.iter().find_map(|e| match &e.event {
+            v1::Event::Outcome(o) => Some(o),
+            _ => None,
+        }).expect("settled Runs::read must emit Event::Outcome");
+        assert_eq!(outcome.gpu_width, Some(1));
+
+        // 2. Direct 2-GPU gang grant streams gpus=[0, 1], width=2 and Outcome.gpu_width=Some(2).
+        let gang = accept_claimed(&runs, &actor_str, "req-gang2", 3, "", 2);
+        pool.record_gpu_grant_ordinals(&runs.service.engine, &gang.id, &[0, 1], 2);
+        runs.service.engine.finish(&gang.id, empty_completed()).unwrap();
+        let events = runs.read(actor, "req-gang2", &mut Log::default()).unwrap();
+        let gang_gpu = events.iter().find_map(|e| match &e.event {
+            v1::Event::Gpu(gpu) => Some(gpu),
+            _ => None,
+        }).expect("gang must emit Event::Gpu grant");
+        assert_eq!((gang_gpu.state.as_str(), gang_gpu.gpus.as_slice(), gang_gpu.width), ("grant", &[0u32, 1][..], 2));
+        let gang_out = events.iter().find_map(|e| match &e.event {
+            v1::Event::Outcome(o) => Some(o),
+            _ => None,
+        }).expect("gang must emit Event::Outcome");
+        assert_eq!(gang_out.gpu_width, Some(2));
+
+        pool.stop().unwrap();
+    }
+
+    #[test]
+    fn runs_read_outcome_gpu_width_falls_back_to_measurements_and_omits_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let actor = VerifiedActor { public_key: [0x22u8; 32], owner: true };
+        let actor_str = actor_id(actor);
+
+        let settle_outcome = |req_id: &str, n: u64, width: u32, measured: Option<&[u8]>| -> Option<u32> {
+            let exec = accept_claimed(&runs, &actor_str, req_id, n, "", width);
+            if let Some(bytes) = measured {
+                runs.service.engine.with_journal(|j| j.record_measurements(&exec.id, bytes)).unwrap();
+            }
+            runs.service.engine.finish(&exec.id, empty_completed()).unwrap();
+            let events = runs.read(actor, req_id, &mut Log::default()).unwrap();
+            events.into_iter().find_map(|e| match e.event {
+                v1::Event::Outcome(o) => Some(o.gpu_width),
+                _ => None,
+            }).expect("outcome event")
+        };
+
+        assert_eq!(settle_outcome("req-w1", 10, 1, None), Some(1));
+        assert_eq!(settle_outcome("req-deg", 11, 0, Some(br#"{"execution":{"degree":2}}"#)), Some(2));
+        assert_eq!(settle_outcome("req-ranks", 12, 0, Some(br#"{"execution":{"ranks":[{"gpu":0},{"gpu":1}]}}"#)), Some(2));
+        assert_eq!(settle_outcome("req-cpu", 13, 0, None), None);
+
+        pool.stop().unwrap();
     }
 }

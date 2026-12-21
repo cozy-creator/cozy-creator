@@ -1463,16 +1463,13 @@ pub(crate) trait RunJournal {
                     Acceptance::Stale
                 });
             }
+            let accepted_at = now_ms().max(row.created_at_ms);
+            let started_at = (state.started_at_ms > 0)
+                .then_some((state.started_at_ms as i64).max(accepted_at));
             tx.execute(
                 "UPDATE runs SET state = 'accepted', machine_number = ?2, machine_state = ?3, accepted_at = ?4,
                  started_at = ?5 WHERE id = ?1",
-                params![
-                    id,
-                    state.number as i64,
-                    state.state,
-                    now_ms(),
-                    (state.started_at_ms > 0).then_some(state.started_at_ms as i64)
-                ],
+                params![id, state.number as i64, state.state, accepted_at, started_at],
             )?;
             Ok(Acceptance::Fresh(vec![lifecycle(tx, id)?]))
         })
@@ -1497,7 +1494,8 @@ pub(crate) trait RunJournal {
                 events.extend(put_output(tx, &row, product)?);
             }
             let started = if let Some(at) = batch.started_at_ms.filter(|_| row.started_at_ms.is_none()) {
-                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, at])?;
+                let monotonic = row.accepted_at_ms.map_or(at, |accepted| at.max(accepted));
+                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, monotonic])?;
                 true
             } else {
                 false
@@ -3788,6 +3786,25 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             .as_ref()
             .map(|outcome| outcome.gpu.clone())
             .filter(|gpu| !gpu.is_empty()),
+        gpu_width: row.outcome.as_ref().and_then(outcome_gpu_width),
+    })
+}
+
+fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+    outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
+        let measured: serde_json::Value =
+            serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;
+        measured
+            .pointer("/execution/degree")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                measured
+                    .pointer("/execution/ranks")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|ranks| ranks.len() as u64)
+            })
+            .filter(|&w| w > 0)
+            .and_then(|w| u32::try_from(w).ok())
     })
 }
 

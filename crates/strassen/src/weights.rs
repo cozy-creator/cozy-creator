@@ -347,6 +347,16 @@ impl PinnedSlabRegistry {
     pub fn evict_all(&self, exclude_owner: Option<&str>) -> usize {
         self.evict_to_fit(usize::MAX, exclude_owner)
     }
+
+    /// Evict pinned slabs matching any owner in `owners` while sparing any in `exclude_owners`.
+    pub fn evict_matching_owners_excluding(&self, owners: &[&str], exclude_owners: &[&str]) -> usize {
+        if owners.is_empty() { return 0; }
+        self.live_entries().into_iter().filter(|e| {
+            e.pinned_bytes() > 0
+                && owners.iter().any(|o| e.matches_exclude(o))
+                && !exclude_owners.iter().any(|ex| e.matches_exclude(ex))
+        }).fold(0usize, |freed, e| freed.saturating_add(e.evict_pinned()))
+    }
 }
 
 #[inline]
@@ -392,6 +402,14 @@ pub fn evict_pinned_host_slabs_to_fit_excluding_any(
     exclude_owners: &[&str],
 ) -> usize {
     global_pinned_slab_registry().evict_to_fit_excluding_any(target_free_bytes, exclude_owners)
+}
+
+/// Evict pinned host-RAM slabs matching any prefix in `owners` while sparing `exclude_owners`.
+pub fn evict_pinned_host_slabs_for_owners_excluding(owners: &[&str], exclude_owners: &[&str]) -> usize {
+    let freed = global_pinned_slab_registry().evict_matching_owners_excluding(owners, exclude_owners);
+    #[cfg(feature = "cuda")]
+    if freed > 0 { varena_bind::prune_shared_pinned_host_weight_cache_if_init(); }
+    freed
 }
 
 /// Evict ALL demoted/streamed pinned host-RAM slabs globally, degrading cleanly to
@@ -1381,30 +1399,13 @@ impl CheckpointResolver {
         arch: &dyn DitArchitecture,
     ) -> Result<ResolvedModelWeights> {
         let component_name = arch.component_name();
-        let component = header.component(component_name).ok_or_else(|| {
+        header.component(component_name).ok_or_else(|| {
             let available: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
             Error::Weights(format!(
                 "checkpoint missing component {component_name:?} required by {} (available components: {available:?})",
                 arch.variant_name()
             ))
         })?;
-
-        let is_composed_view = component
-            .assets
-            .contains_key(COMPOSED_ADAPTER_GRAPH_ASSET);
-        let by_key: BTreeMap<&str, &Tensor> = component
-            .tensors
-            .iter()
-            .map(|t| (t.key.as_str(), t))
-            .collect();
-        let mut alias_by_key: BTreeMap<String, &Tensor> = BTreeMap::new();
-        if is_composed_view {
-            for t in &component.tensors {
-                if let Some(canonical) = strip_base_layer_alias_key(&t.key) {
-                    alias_by_key.entry(canonical).or_insert(t);
-                }
-            }
-        }
 
         let expected = arch.expected_tensors();
         let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
@@ -1413,11 +1414,7 @@ impl CheckpointResolver {
         // Validate every expected tensor exists and matches shape + lane constraints.
         let mut validated: BTreeMap<String, BoundTensor> = BTreeMap::new();
         for exp in &expected {
-            let Some(tensor) = by_key
-                .get(exp.key.as_str())
-                .copied()
-                .or_else(|| alias_by_key.get(exp.key.as_str()).copied())
-            else {
+            let Some(tensor) = resolve_header_tensor(header, component_name, &exp.key) else {
                 if exp.optional {
                     continue;
                 }
@@ -1880,7 +1877,6 @@ impl DirectChunkPlan {
         }
 
         let header = checkpoint.header();
-        let comp_header = header.component(component);
         let mut raw_spans: Vec<DirectChunkSpan> = Vec::new();
         let mut pending_patches: Vec<PendingPatch<'_>> = Vec::new();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1919,7 +1915,7 @@ impl DirectChunkPlan {
                 if part.length == 0 {
                     continue;
                 }
-                let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+                let hdr_tensor = resolve_header_tensor(header, component, &tensor.key);
                 let physical_key = hdr_tensor
                     .map(|t| t.key.as_str())
                     .unwrap_or(tensor.key.as_str());
@@ -2747,21 +2743,44 @@ pub fn strip_base_layer_alias_key(key: &str) -> Option<String> {
     None
 }
 
-/// Look up `key` inside `comp`, falling back to `<path>.base_layer.{weight,bias}` when `comp` is
-/// a composed Cozy adapter view (`model_adapters.json`).
+/// Always take an exact physical key, including when its encoding is unsupported.
+/// Only an absent key can fall back to a composed view's base-layer alias.
+fn resolve_with_alias<'a>(
+    key: &str,
+    lookup: impl Fn(&str) -> Option<&'a Tensor>,
+    composed: impl FnOnce() -> bool,
+) -> Option<&'a Tensor> {
+    lookup(key).or_else(|| {
+        if !composed() {
+            return None;
+        }
+        lookup(&base_layer_alias_key(key)?)
+    })
+}
+
+/// Use the header's existing component and tensor index for checkpoint-backed lookups.
+pub(crate) fn resolve_header_tensor<'a>(
+    header: &'a Header,
+    component: &str,
+    key: &str,
+) -> Option<&'a Tensor> {
+    resolve_with_alias(
+        key,
+        |k| header.tensor(component, k),
+        || header.component(component).is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)),
+    )
+}
+
+/// Component-only lookup for callers without a header, with the same composed-view rules.
 pub fn resolve_component_tensor<'a>(
     comp: &'a tensorfs::format::Component,
     key: &str,
 ) -> Option<&'a tensorfs::format::Tensor> {
-    if let Some(t) = comp.tensors.iter().find(|t| t.key == key) {
-        return Some(t);
-    }
-    if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
-        && let Some(alias) = base_layer_alias_key(key)
-    {
-        return comp.tensors.iter().find(|t| t.key == alias);
-    }
-    None
+    resolve_with_alias(
+        key,
+        |k| comp.tensors.iter().find(|t| t.key == k),
+        || comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET),
+    )
 }
 
 /// Return the canonical base tensor key for `key` inside `comp`, stripping the composed PEFT
@@ -2831,8 +2850,7 @@ pub fn compute_region_content_sha256(
 
         let has_transformed = tensor.parts.iter().any(|p| is_transformed_role(&p.role));
         if has_transformed {
-            let comp_hdr = checkpoint.header().component(component)?;
-            let hdr_tensor = resolve_component_tensor(comp_hdr, &tensor.key)?;
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key)?;
             hasher.update(b"transformed\0");
             let src_dtype = hdr_tensor.dtype.name();
             hasher.update(&(src_dtype.len() as u32).to_le_bytes());
@@ -3314,6 +3332,12 @@ pub mod varena_bind {
     /// returning exact bytes released back to the OS and [`super::GlobalPinnedHostBudget`].
     pub fn clear_shared_pinned_host_weight_cache() -> usize {
         global_shared_pinned_host_weight_cache().clear()
+    }
+
+    pub(super) fn prune_shared_pinned_host_weight_cache_if_init() {
+        if let Some(cache) = GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE.get() {
+            let _ = cache.prune_empty_unreferenced();
+        }
     }
 
     /// Shared handle between [`BoundBlockRegion`] and [`DirectChunkSource`] allowing both
@@ -4673,8 +4697,6 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
     let mut disk_bytes_read = 0u64;
     let mut jobs: Vec<(usize, usize, RegionWriteJob<'_>)> = Vec::new();
 
-    let comp_header = checkpoint.header().component(component);
-
     for tensor in &layout.tensors {
         let single_role = if tensor.parts.len() == 1 {
             tensor.parts[0].role.as_str()
@@ -4696,7 +4718,7 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
                     tensor.key
                 )));
             }
-            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key);
             let physical_key = hdr_tensor
                 .map(|t| t.key.as_str())
                 .unwrap_or(tensor.key.as_str());
@@ -5032,8 +5054,6 @@ fn pack_checkpoint_region_bytes_with_workers(
     let mut direct_copies: Vec<DirectCopy<'_>> = Vec::new();
     let mut all_ranges: Vec<(usize, usize)> = Vec::new();
 
-    let comp_header = checkpoint.header().component(component);
-
     for tensor in &layout.tensors {
         let single_role = if tensor.parts.len() == 1 {
             tensor.parts[0].role.as_str()
@@ -5056,7 +5076,7 @@ fn pack_checkpoint_region_bytes_with_workers(
                     dst.len()
                 )));
             }
-            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key);
             let physical_key = hdr_tensor
                 .map(|t| t.key.as_str())
                 .unwrap_or(tensor.key.as_str());
@@ -7586,6 +7606,23 @@ mod tests {
         assert_eq!(reg.evict_to_fit_excluding_any(6 * mib, &["cccc3333"]), 6 * mib);
         assert!(!slot_b.is_present());
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn evict_matching_owners_excluding_drops_failed_owner_and_preserves_siblings() {
+        let mib = 1024usize * 1024;
+        let (budget, reg) = (GlobalPinnedHostBudget::with_limit(20 * mib), PinnedSlabRegistry::new());
+        let mk = |sha: &str, bytes: usize| {
+            let s = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(direct_pinned_owner_tag(sha, "transformer", "denoise"), bytes));
+            reg.register(Arc::downgrade(&s) as Weak<dyn EvictablePinnedEntry>);
+            s.set(Arc::new(budget.try_reserve(bytes).unwrap()));
+            s
+        };
+        let (slot_failed, slot_sibling) = (mk("aaaa1111", 6 * mib), mk("bbbb2222", 5 * mib));
+        assert_eq!(reg.evict_matching_owners_excluding(&["aaaa1111"], &["bbbb2222"]), 6 * mib);
+        assert!(!slot_failed.is_present() && slot_sibling.is_present() && budget.used_bytes() == 5 * mib);
+        assert_eq!(reg.evict_matching_owners_excluding(&["bbbb2222"], &["bbbb2222"]), 0);
+        assert!(slot_sibling.is_present());
     }
 
     #[test]

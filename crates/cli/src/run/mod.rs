@@ -529,6 +529,8 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         term_paths(&mut paths, term, cwd).await?;
     }
     let mut files: Vec<FileTerm> = args.assets.iter().map(|raw| FileTerm::parse(raw)).collect();
+    let mut terms = args.terms();
+    validate_cli_terms(&terms, &files)?;
     for file in &files {
         paths.add(&file.file, cwd, false, "--file").await?;
     }
@@ -540,7 +542,6 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         }
         None => None,
     };
-    let mut terms = args.terms();
     apply_inline_file_bindings(&mut terms, &mut input, &mut files, |written| {
         paths.file_digest(written).map(|d| d.to_string())
     })?;
@@ -683,6 +684,35 @@ fn split_structured_term(term: &str) -> Option<(&str, &str)> {
     let colon = term.find(":=")?;
     let equals = term.find('=')?;
     (equals == colon + 1).then_some((&term[..colon], &term[colon + 2..]))
+}
+
+/// Rejects JSON-looking `prompt=` scalars (missing `:=`) and empty `--file =path` names early.
+fn validate_cli_terms(terms: &[String], files: &[FileTerm]) -> Result<(), Error> {
+    for term in terms {
+        if split_structured_term(term).is_some() { continue; }
+        let Some((key, raw)) = term.split_once('=') else { continue };
+        let trimmed = raw.trim();
+        if key.trim().eq_ignore_ascii_case("prompt")
+            && trimmed.starts_with('{') && trimmed.ends_with('}')
+            && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| {
+                v.as_object().is_some_and(|o| o.contains_key("text") || o.contains_key("references"))
+            })
+        {
+            return Err(Error::new(
+                Kind::Usage, "prompt_needs_structured_operator",
+                format!("`{key}=…` received a JSON prompt object as a plain string; use `{key}:=<json>`."),
+            ).remedy(format!("Rewrite `{key}=…` as `{key}:=…`.")));
+        }
+    }
+    for ft in files {
+        if ft.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+            return Err(Error::new(
+                Kind::Usage, "file_field_empty",
+                format!("Empty parameter name in `--file ={}`; use `--file <field>=<path>` or `--file <path>`.", ft.file),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_named_refs_in_value(
@@ -1118,5 +1148,17 @@ mod tests {
             let err = validate_run_gpus(&target, Some(2)).unwrap_err();
             assert_eq!(err.code, "gpus_requires_new");
         }
+    }
+
+    #[test]
+    fn cli_terms_reject_json_prompt_scalar_and_empty_file_field() {
+        let bad_prompt = vec![r#"prompt={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"a1"}]}"#.to_owned()];
+        assert_eq!(validate_cli_terms(&bad_prompt, &[]).unwrap_err().code, "prompt_needs_structured_operator");
+        let ok_structured = vec![r#"prompt:={"text":"edit <a1>","references":[]}"#.to_owned()];
+        assert!(validate_cli_terms(&ok_structured, &[]).is_ok());
+        let ok_prose = vec!["prompt=a fox in {fresh} snow".to_owned()];
+        assert!(validate_cli_terms(&ok_prose, &[]).is_ok());
+        let empty_name = vec![FileTerm::parse("=portrait.webp")];
+        assert_eq!(validate_cli_terms(&[], &empty_name).unwrap_err().code, "file_field_empty");
     }
 }

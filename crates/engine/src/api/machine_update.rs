@@ -320,6 +320,9 @@ fn refusal(code: u16, message: String) -> Error {
     if code == 409 && message.starts_with("legacy_python_update_retired:") {
         return Error::conflict("legacy_python_update_retired", message);
     }
+    if code == 409 && message.starts_with("update_commit_blocked:") {
+        return Error::conflict("update_commit_blocked", message);
+    }
     match code {
         400 => Error::validation("invalid_update", message),
         409 => Error::conflict("update_refused", message),

@@ -441,10 +441,15 @@ impl NcclLib {
         if code == NCCL_SUCCESS {
             Ok(())
         } else {
-            Err(Error::Kernel(format!(
+            let msg = format!(
                 "{op} failed with ncclResult {code}: {}",
                 self.error_string(code)
-            )))
+            );
+            if code == 1 {
+                Err(Error::DeviceFault(msg))
+            } else {
+                Err(Error::Kernel(msg))
+            }
         }
     }
 
@@ -648,6 +653,7 @@ pub struct NcclProcessRankComm {
     comm_mem_bytes: AtomicU64,
     estimated_vram_bytes: u64,
     live_slot_guard: Mutex<Option<LiveCommSlotGuard>>,
+    primary_ctx_lease: Mutex<Option<crate::cuda_ffi::PrimaryCtxLease>>,
 }
 
 // SAFETY: `NcclProcessRankComm` owns one `ncclComm_t` guarded by `RwLock<NcclComm>` + atomic
@@ -673,17 +679,20 @@ impl NcclProcessRankComm {
         let init_fn = lib.nccl_comm_init_rank.ok_or_else(|| Error::Unsupported(format!("{} lacks ncclCommInitRank", lib.loaded_from())))?;
         let nranks = c_int::try_from(world_size).map_err(|_| Error::Config("world_size overflows c_int".into()))?;
         let my_rank = c_int::try_from(rank).map_err(|_| Error::Config("rank overflows c_int".into()))?;
-        let mgr = varena::GpuMemoryManager::open(device).ok();
-        let free_before = mgr.as_ref().and_then(|m| m.raw_mem_info().ok()).map(|(f, _)| f as u64);
-
-        let mut comm: NcclComm = std::ptr::null_mut();
-        // SAFETY: `comm` is a valid out-pointer; `nranks`, `unique_id`, and `my_rank` match `nccl.h`.
-        lib.check("ncclCommInitRank", unsafe { init_fn(&mut comm, nranks, unique_id, my_rank) })?;
-        if comm.is_null() { return Err(Error::Kernel(format!("ncclCommInitRank(rank={rank}, world_size={world_size}) returned null"))); }
-
-        // SAFETY: `comm` was just initialized by `ncclCommInitRank` and is live.
-        let from_stats = unsafe { lib.comm_mem_stat(comm, NcclCommMemStat::GpuMemTotal) }.ok().flatten();
-        let free_after = mgr.as_ref().and_then(|m| m.raw_mem_info().ok()).map(|(f, _)| f as u64);
+        let primary_ctx_lease = crate::cuda_ffi::PrimaryCtxLease::retain_checked(device, "ncclCommInitRank")?;
+        let (comm, mgr, free_before, from_stats, free_after) = primary_ctx_lease.with_pushed(|| {
+            let mgr = varena::GpuMemoryManager::open(device).ok();
+            let free_before = mgr.as_ref().and_then(|m| m.raw_mem_info().ok()).map(|(f, _)| f as u64);
+            let mut comm: NcclComm = std::ptr::null_mut();
+            // SAFETY: `comm` is a valid out-pointer; `nranks`, `unique_id`, and `my_rank` match `nccl.h`;
+            // `device`'s primary CUDA context is retained by `primary_ctx_lease`, pushed, and verified healthy.
+            lib.check("ncclCommInitRank", unsafe { init_fn(&mut comm, nranks, unique_id, my_rank) })?;
+            if comm.is_null() { return Err(Error::Kernel(format!("ncclCommInitRank(rank={rank}, world_size={world_size}) returned null"))); }
+            // SAFETY: `comm` was just initialized by `ncclCommInitRank` and is live.
+            let from_stats = unsafe { lib.comm_mem_stat(comm, NcclCommMemStat::GpuMemTotal) }.ok().flatten();
+            let free_after = mgr.as_ref().and_then(|m| m.raw_mem_info().ok()).map(|(f, _)| f as u64);
+            Ok((comm, mgr, free_before, from_stats, free_after))
+        })?;
         let estimated_vram_bytes = estimated_nccl_comm_vram_bytes(world_size);
         let initial_bytes = resolve_nccl_comm_vram_bytes(from_stats, free_before, free_after, world_size);
         let vram_tag = next_nccl_comm_tag();
@@ -698,6 +707,7 @@ impl NcclProcessRankComm {
             warmed: AtomicBool::new(false), vram_tag, vram_debited_device: AtomicI32::new(debited_dev),
             comm_mem_bytes: AtomicU64::new(initial_bytes), estimated_vram_bytes,
             live_slot_guard: Mutex::new(Some(live_slot_guard)),
+            primary_ctx_lease: Mutex::new(Some(primary_ctx_lease)),
         })
     }
 
@@ -722,6 +732,7 @@ impl NcclProcessRankComm {
             warmed: AtomicBool::new(false), vram_tag: next_nccl_comm_tag(), vram_debited_device: AtomicI32::new(-1),
             comm_mem_bytes: AtomicU64::new(est), estimated_vram_bytes: est,
             live_slot_guard: Mutex::new(live_slot_guard),
+            primary_ctx_lease: Mutex::new(None),
         })
     }
 
@@ -896,6 +907,7 @@ impl NcclProcessRankComm {
         if let Some(lib) = self.lib { unsafe { lib.destroy_raw_comm(raw, true) }; }
         self.credit_varena_vram();
         self.live_slot_guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.primary_ctx_lease.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -906,6 +918,7 @@ impl Drop for NcclProcessRankComm {
         if let Some(lib) = self.lib { unsafe { lib.destroy_raw_comm(raw, !self.is_live()) }; }
         self.credit_varena_vram();
         self.live_slot_guard.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        self.primary_ctx_lease.get_mut().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

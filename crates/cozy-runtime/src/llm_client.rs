@@ -2335,6 +2335,22 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         Ok(())
     }
 
+    /// Synchronously release `constructions` (or `"*"`) via `Command::Release` + `Command::Hello`,
+    /// dropping both GPU weights and `PinnedGgufHostCache` host RAM.
+    pub fn release_constructions_with_snapshot(&mut self, constructions: &[String]) -> Result<Option<LlmMemorySnapshot>> {
+        if !self.started || constructions.is_empty() { return Ok(self.last_memory_snapshot.clone()); }
+        write_frame(&mut self.stream, &Command::Release(Release { constructions: constructions.to_vec() }))
+            .map_err(|e| Error::TextEncoder(format!("failed to send cozy-llama Release: {e}")))?;
+        let snapshot = self.query_memory_snapshot()?;
+        if constructions.iter().any(|c| c == "*" || c == &self.construction) {
+            (self.loaded, self.mmproj_loaded, self.loaded_vram_bytes) = (false, false, 0);
+            (self.loaded_snapshot, self.loaded_store, self.loaded_component) = (None, None, None);
+            (self.loaded_lora_snapshot, self.loaded_lora_store, self.loaded_lora_component) = (None, None, None);
+            self.loaded_weights_fingerprint = None;
+        }
+        Ok(snapshot)
+    }
+
     /// Synchronously demote a single loaded construction from GPU VRAM to host RAM via
     /// `Command::Map(Level::Ram)` before loading a replacement model on a single-slot daemon.
     ///
@@ -2516,6 +2532,15 @@ impl CozyLlamaClient<LocalStream> {
         client.endpoint_path = Some(endpoint.to_path_buf());
         client.handshake_inner(None, None, None, None)?;
         client.unload_to_ram_with_snapshot()
+    }
+
+    /// Connect to a shared `cozy-llama` IPC endpoint and release `constructions` (GPU + host RAM).
+    pub fn release_endpoint_constructions_with_snapshot(endpoint: &Path, devices: &str, constructions: &[String]) -> Result<Option<LlmMemorySnapshot>> {
+        let stream = connect_local_stream(endpoint).map_err(Error::Io)?;
+        let mut client = Self::from_stream_with_devices(stream, devices.to_owned(), String::new(), DEFAULT_LLM_MAX_OUTPUT_BYTES, None);
+        client.endpoint_path = Some(endpoint.to_path_buf());
+        client.handshake_inner(None, None, None, None)?;
+        client.release_constructions_with_snapshot(constructions)
     }
 
     /// Non-spawning probe for an already-running shared `cozy-llama` daemon listening at
@@ -2863,7 +2888,6 @@ impl CozyLlamaClient<LocalStream> {
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
 /// Maximum acceptable residual VRAM left in a `cozy-llama` process after `Map(Level::Ram)` soft
 /// unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Authoritative 1:1 soft-unload verifier:
@@ -3076,6 +3100,8 @@ pub trait PreLlmVramHost: Send + Sync {
     /// Demote idle GPU-resident sibling models on `device` (excluding the active/protected
     /// construction and any active-leased model) in LRU order until `should_stop()` returns `true`.
     fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize;
+    /// Drop speculative prewarm slabs and idle host-RAM siblings in LRU order until `should_stop()`.
+    fn evict_idle_host_ram_siblings_until(&self, _should_stop: &dyn Fn() -> bool) -> usize { 0 }
 }
 
 /// Summary of actions taken by [`relieve_vram_for_llm_load_with`] prior to invoking `cozy-llama`.
@@ -3130,9 +3156,40 @@ pub(crate) fn should_demote_incoming_vmm_for_llm(
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const SMALL_FULL_OFFLOAD_SHORTFALL_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
+/// Minimum host/cgroup RAM headroom (`2 GiB`, matching `executor_api::admit_llm_offload`'s floor).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) const MIN_LLM_LOAD_HOST_RAM_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Host/cgroup RAM bytes `executor_api::admit_llm_offload` requires for CPU offload (`cpu + max(cpu/4, 2 GiB)`).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[inline]
+pub(crate) fn required_cpu_offload_host_ram_bytes(effective_free_bytes: u64, needed_llm_bytes: u64) -> u64 {
+    let cpu = needed_llm_bytes.saturating_sub(effective_free_bytes);
+    if cpu == 0 { 0 } else { cpu.saturating_add((cpu / 4).max(MIN_LLM_LOAD_HOST_RAM_HEADROOM_BYTES)) }
+}
+
+/// Host/cgroup RAM headroom required before `cozy-llama` loads (`>= 2 GiB` floor + any CPU offload).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[inline]
+pub(crate) fn required_host_ram_for_llm_load_bytes(effective_free_bytes: u64, raw_needed_llm_bytes: u64) -> u64 {
+    if raw_needed_llm_bytes == 0 { 0 } else {
+        required_cpu_offload_host_ram_bytes(effective_free_bytes, raw_needed_llm_bytes)
+            .max(MIN_LLM_LOAD_HOST_RAM_HEADROOM_BYTES)
+    }
+}
+
+/// Whether Tier-3 VMM eviction may D2H-capture into pinned host RAM without starving `cozy-llama`.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[inline]
+pub(crate) fn should_capture_vmm_to_host_during_pre_llm_relief(
+    pinned_backing_available: bool, shortfall_bytes: u64, min_post_relief_host_ram_bytes: u64, available_host_ram_bytes: Option<u64>,
+) -> bool {
+    pinned_backing_available && available_host_ram_bytes.is_none_or(|a| a >= shortfall_bytes.saturating_add(min_post_relief_host_ram_bytes))
+}
+
 /// Request-aware Tier-3 gate: preserves [`should_demote_incoming_vmm_for_llm`] while allowing
-/// multimodal queries (preventing 160 s CPU `mmproj` fallback) and modest `<= 6 GiB` shortfalls
-/// that unlock full GPU offload.
+/// multimodal queries, modest `<= 6 GiB` shortfalls, and low-host-RAM containers where CPU
+/// offload would fail `executor_api::admit_llm_offload`.
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 #[inline]
 pub(crate) fn should_demote_incoming_vmm_for_llm_request(
@@ -3141,6 +3198,7 @@ pub(crate) fn should_demote_incoming_vmm_for_llm_request(
     unpinned_incoming_vmm_bytes: u64,
     pinned_backing_available: bool,
     has_visual_inputs: bool,
+    available_host_ram_bytes: Option<u64>,
 ) -> bool {
     if should_demote_incoming_vmm_for_llm(
         effective_free_bytes,
@@ -3148,6 +3206,8 @@ pub(crate) fn should_demote_incoming_vmm_for_llm_request(
         unpinned_incoming_vmm_bytes,
         pinned_backing_available,
     ) || (has_visual_inputs && effective_free_bytes < needed_llm_bytes)
+        || (effective_free_bytes < needed_llm_bytes
+            && available_host_ram_bytes.is_some_and(|a| required_cpu_offload_host_ram_bytes(effective_free_bytes, needed_llm_bytes) > a))
     {
         return true;
     }
@@ -3155,6 +3215,41 @@ pub(crate) fn should_demote_incoming_vmm_for_llm_request(
     shortfall > 0
         && shortfall <= SMALL_FULL_OFFLOAD_SHORTFALL_MAX_BYTES
         && effective_free_bytes.saturating_add(unpinned_incoming_vmm_bytes) >= needed_llm_bytes
+}
+
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreLlmHostRamReliefStats {
+    pub avail_before_bytes: u64, pub avail_after_bytes: u64,
+    pub pinned_slabs_freed_bytes: u64, pub baked_overlay_host_freed_bytes: u64, pub host_siblings_evicted: usize,
+}
+
+/// Reclaim clean host-RAM weight caches (pinned slabs -> baked overlay host -> idle HostRam siblings)
+/// when live host/cgroup RAM is below `required_host_ram_bytes`, stopping once headroom is met.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn relieve_host_ram_for_llm_load_with(
+    required_host_ram_bytes: u64, query_avail: impl Fn() -> Option<u64>,
+    mut evict_pinned_slabs: impl FnMut(u64) -> u64, mut release_baked_overlay_host: impl FnMut(u64) -> u64,
+    mut evict_host_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
+) -> PreLlmHostRamReliefStats {
+    let mut stats = PreLlmHostRamReliefStats::default();
+    let Some(avail0) = query_avail() else { return stats; };
+    (stats.avail_before_bytes, stats.avail_after_bytes) = (avail0, avail0);
+    if required_host_ram_bytes == 0 || avail0 >= required_host_ram_bytes { return stats; }
+
+    stats.pinned_slabs_freed_bytes = evict_pinned_slabs(required_host_ram_bytes.saturating_sub(avail0));
+    if let Some(a) = query_avail() { stats.avail_after_bytes = a; if a >= required_host_ram_bytes { return stats; } }
+    stats.baked_overlay_host_freed_bytes = release_baked_overlay_host(required_host_ram_bytes.saturating_sub(stats.avail_after_bytes));
+    if let Some(a) = query_avail() { stats.avail_after_bytes = a; if a >= required_host_ram_bytes { return stats; } }
+    let should_stop = || query_avail().is_some_and(|a| a >= required_host_ram_bytes);
+    stats.host_siblings_evicted = evict_host_siblings(&should_stop);
+    if let Some(a) = query_avail() { stats.avail_after_bytes = a; if a >= required_host_ram_bytes { return stats; } }
+    if stats.host_siblings_evicted > 0 {
+        let rem = required_host_ram_bytes.saturating_sub(stats.avail_after_bytes);
+        stats.pinned_slabs_freed_bytes = stats.pinned_slabs_freed_bytes.saturating_add(evict_pinned_slabs(rem));
+        if let Some(a) = query_avail() { stats.avail_after_bytes = a; }
+    }
+    stats
 }
 
 /// Execute the ordered 4-tier pre-LLM VRAM relief ladder when live free VRAM (plus any VRAM
@@ -3768,7 +3863,7 @@ impl SharedLlmClientCache {
             let vram = snap.authoritative_vram_bytes().unwrap_or(0);
             self.loaded_vram_bytes.store(vram, Ordering::Release);
             let rss = snap.authoritative_host_ram_bytes();
-            if rss > 0 {
+            if rss > 0 || snap.loaded_constructions == 0 {
                 self.live_host_ram_bytes.store(rss, Ordering::Release);
             }
             let mut tes = self
@@ -3784,6 +3879,7 @@ impl SharedLlmClientCache {
             vram
         } else {
             self.loaded_vram_bytes.store(0, Ordering::Release);
+            self.live_host_ram_bytes.store(0, Ordering::Release);
             self.warm_resident_tes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4082,6 +4178,48 @@ impl SharedLlmClientCache {
         }
     }
 
+    /// Release `constructions` (or `"*"`) on any idle cached or detached shared `cozy-llama`
+    /// daemon, dropping both GPU weights and `PinnedGgufHostCache` host RAM.
+    pub fn release_idle_constructions(&self, device: i32, constructions: &[String]) {
+        if constructions.is_empty() || self.in_flight.load(Ordering::Acquire) > 0 { return; }
+        let taken = {
+            let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_flight.load(Ordering::Acquire) > 0 { return; }
+            let t = g.take();
+            if t.is_some() { self.child_pid.store(0, Ordering::Release); }
+            t
+        };
+        if let Some(mut client) = taken {
+            let (pid, is_private) = (client.daemon_pid().unwrap_or(0), !client.is_shared_daemon());
+            if let Ok(snap) = client.release_constructions_with_snapshot(constructions) {
+                self.record_memory_snapshot(snap);
+                let drop_outside = {
+                    let mut r = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.in_flight.load(Ordering::Acquire) == 0 && r.is_none() {
+                        self.child_pid.store(pid, Ordering::Release);
+                        self.loaded_vram_bytes.store(client.loaded_vram_bytes(), Ordering::Release);
+                        *r = Some(client);
+                        None
+                    } else { Some(client) }
+                };
+                drop(drop_outside);
+            } else {
+                drop(client);
+                if is_private || self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
+            }
+            return;
+        }
+        if device >= 0 && let Some((ep, _)) = self.shared_daemon_target() && self.in_flight.load(Ordering::Acquire) == 0 {
+            if let Ok(snap) = CozyLlamaClient::release_endpoint_constructions_with_snapshot(&ep, &format!("cuda:{device}"), constructions) {
+                self.record_memory_snapshot(snap);
+            } else {
+                let mut g = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_ref().is_some_and(|(p, _)| p == &ep) { *g = None; }
+                if self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
+            }
+        }
+    }
+
     pub fn is_in_flight(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) > 0
     }
@@ -4091,6 +4229,76 @@ impl SharedLlmClientCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Report live GPU VRAM bytes held by an idle `cozy-llama` child or shared multi-client daemon
+    /// that `on_release` / `LlmSidecarVramDonor` can immediately reclaim (`cl-1443`).
+    ///
+    /// Returns `0` while any text-encoding RPC is in flight or when the last RPC snapshot already
+    /// confirmed zero live model weights (and NVML shows `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`).
+    pub fn idle_reclaimable_vram_bytes(&self, probe: impl Fn(u32) -> Option<u64>) -> u64 {
+        if self.in_flight.load(Ordering::Acquire) > 0
+            || self.preserve_matching_te.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let direct_pid = self.child_pid.load(Ordering::Acquire);
+        let (pid, detached_shared) = if direct_pid != 0 {
+            (direct_pid, false)
+        } else if let Some((_, spid)) = self.shared_daemon_target() {
+            (spid, true)
+        } else {
+            return 0;
+        };
+        if pid == 0 {
+            return 0;
+        }
+        let rpc_bytes = self
+            .last_memory_snapshot()
+            .and_then(|s| s.authoritative_vram_bytes());
+        let probed = probe(pid);
+        if rpc_bytes == Some(0)
+            && probed.is_none_or(|b| b <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)
+        {
+            return 0;
+        }
+        match probed {
+            // `None` or `Some(0)`: `varena::nvml_process_used_bytes` returns `Some(0)` whenever a
+            // container-namespaced PID is absent from host-PID NVML (`varena/src/backend.rs:367`).
+            // Verify liveness before falling back to authoritative RPC / tracked weight bytes.
+            None | Some(0) => {
+                if detached_shared {
+                    #[cfg(unix)]
+                    {
+                        let exists = self
+                            .shared_daemon_target()
+                            .is_some_and(|(ep, _)| ep.exists());
+                        if !exists {
+                            return 0;
+                        }
+                    }
+                }
+                rpc_bytes.unwrap_or_else(|| self.loaded_vram_bytes.load(Ordering::Acquire))
+            }
+            Some(bytes) => {
+                if bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+                    // Warm idle CUDA context residual only; soft-unload frees 0 bytes and
+                    // `reclaim_idle_if_above(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)` will not kill it.
+                    0
+                } else if let Some(rpc) = rpc_bytes
+                    && rpc > 0
+                    && bytes.saturating_sub(rpc) <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                {
+                    // `bytes` is just our known RPC weight bytes + warm CUDA context residual;
+                    // soft-unload frees `rpc` bytes while leaving the warm context.
+                    rpc.min(bytes)
+                } else {
+                    // Either no RPC snapshot or a sibling reloaded the shared daemon above our
+                    // stale RPC snapshot: full bare-metal NVML footprint is reclaimable.
+                    bytes
+                }
+            }
+        }
     }
 
     /// Close and return the cached IPC client while keeping any remembered shared-daemon
@@ -4304,6 +4512,7 @@ impl SharedLlmClientCache {
             Some(limit) => limit,
             None => total_vram,
         };
+        let raw_needed_llm_bytes = compute_pre_llm_relief_target_bytes(needs_load, has_visual_inputs, mmproj_loaded, stored_bytes, 0);
         let needed_llm_bytes = compute_pre_llm_relief_target_bytes(needs_load, has_visual_inputs, mmproj_loaded, stored_bytes, effective_vram);
         if needed_llm_bytes == 0 {
             return;
@@ -4372,6 +4581,10 @@ impl SharedLlmClientCache {
                 unpinned_incoming_vmm_bytes,
             );
 
+        let query_avail_host_ram = crate::gpu_residency::available_host_ram_bytes;
+        let min_post_relief_host_ram =
+            required_host_ram_for_llm_load_bytes(needed_llm_bytes, raw_needed_llm_bytes);
+
         let stats = relieve_vram_for_llm_load_gated(
             needed_llm_bytes,
             will_release_llm_bytes,
@@ -4385,13 +4598,17 @@ impl SharedLlmClientCache {
                 None => 0,
             },
             |effective_free| {
+                let avail_host = query_avail_host_ram();
+                let req_offload = required_cpu_offload_host_ram_bytes(effective_free, raw_needed_llm_bytes.max(needed_llm_bytes));
+                let low_ram_force = effective_free < needed_llm_bytes && avail_host.is_some_and(|a| req_offload > a);
                 let allow = should_demote_incoming_vmm_for_llm_request(
                     effective_free,
                     needed_llm_bytes,
                     unpinned_incoming_vmm_bytes,
                     pinned_backing_available,
                     has_visual_inputs,
-                );
+                    avail_host,
+                ) || low_ram_force;
                 if !allow {
                     tracing::info!(
                         device = dev,
@@ -4400,15 +4617,27 @@ impl SharedLlmClientCache {
                         needed_llm_mib = needed_llm_bytes >> 20,
                         total_incoming_vmm_mib = total_incoming_vmm_bytes >> 20,
                         unpinned_incoming_vmm_mib = unpinned_incoming_vmm_bytes >> 20,
+                        available_host_ram_mib = avail_host.map(|b| b >> 20),
+                        required_offload_host_ram_mib = req_offload >> 20,
                         "skipping Tier-3 unpinned incoming-DiT eviction on low-RAM host (partial-offload headroom sufficient)"
+                    );
+                } else if low_ram_force && !pinned_backing_available {
+                    tracing::info!(
+                        device = dev, construction = %config.construction, effective_free_mib = effective_free >> 20,
+                        needed_llm_mib = needed_llm_bytes >> 20, available_host_ram_mib = avail_host.map(|b| b >> 20),
+                        required_offload_host_ram_mib = req_offload >> 20,
+                        "forcing Tier-3 incoming-DiT VRAM eviction without host copy: host/cgroup RAM insufficient for LLM CPU offload"
                     );
                 }
                 allow
             },
             |shortfall| {
+                let allow_host_capture = should_capture_vmm_to_host_during_pre_llm_relief(
+                    pinned_backing_available, shortfall, min_post_relief_host_ram, query_avail_host_ram(),
+                );
                 let mut freed = 0u64;
                 for eng in &incoming_engines {
-                    let eng_freed = eng.reclaim_own_vmm_weights_deficit(|freed_on_eng| {
+                    let eng_freed = eng.reclaim_own_vmm_weights_deficit_with_host_capture(allow_host_capture, |freed_on_eng| {
                         let total_freed_now = freed.saturating_add(freed_on_eng as u64);
                         let rem = if let Some(live_free) = query_free() {
                             needed_llm_bytes
@@ -4444,6 +4673,31 @@ impl SharedLlmClientCache {
                 }
             },
         );
+
+        let required_post_relief_host_ram = query_free().map_or(MIN_LLM_LOAD_HOST_RAM_HEADROOM_BYTES, |f| {
+            required_host_ram_for_llm_load_bytes(f.saturating_add(will_release_llm_bytes), raw_needed_llm_bytes)
+        });
+        let host_stats = relieve_host_ram_for_llm_load_with(
+            required_post_relief_host_ram,
+            query_avail_host_ram,
+            |s| strassen::internal::weights::evict_pinned_host_slabs_to_fit(usize::try_from(s).unwrap_or(usize::MAX)) as u64,
+            |s| incoming_engines.iter().fold(0u64, |acc, eng| {
+                let rem = s.saturating_sub(acc);
+                if rem == 0 { acc } else { acc.saturating_add(eng.release_baked_overlay_host_cache(usize::try_from(rem).unwrap_or(usize::MAX)) as u64) }
+            }),
+            |stop| vram_host.as_ref().map_or(0, |h| h.evict_idle_host_ram_siblings_until(stop)),
+        );
+        if host_stats.pinned_slabs_freed_bytes > 0 || host_stats.baked_overlay_host_freed_bytes > 0 || host_stats.host_siblings_evicted > 0 {
+            tracing::info!(
+                device = dev, construction = %config.construction,
+                required_host_ram_mib = required_post_relief_host_ram >> 20,
+                avail_before_mib = host_stats.avail_before_bytes >> 20, avail_after_mib = host_stats.avail_after_bytes >> 20,
+                pinned_slabs_freed_mib = host_stats.pinned_slabs_freed_bytes >> 20,
+                baked_overlay_host_freed_mib = host_stats.baked_overlay_host_freed_bytes >> 20,
+                host_siblings_evicted = host_stats.host_siblings_evicted,
+                "pre-LLM host-RAM relief dropped clean host weight caches for cozy-llama headroom"
+            );
+        }
 
         if stats.tiers_executed > 0 {
             tracing::info!(
@@ -9725,12 +9979,83 @@ mod tests {
         let (rtx5090_vram, warm_h3) = (32_607 * mib, 4_906 * mib);
         let fresh_target = compute_pre_llm_relief_target_bytes(true, true, false, Some(26 * gib), rtx5090_vram);
         assert_eq!(fresh_target, rtx5090_vram - crate::server::MIN_DRIVER_OVERHEAD_BYTES);
-        assert!(should_demote_incoming_vmm_for_llm_request(rtx5090_vram - warm_h3, fresh_target, warm_h3, false, true));
-        assert!(!should_demote_incoming_vmm_for_llm_request(free_5090, needed_5090, incoming_5090, false, false));
+        assert!(should_demote_incoming_vmm_for_llm_request(rtx5090_vram - warm_h3, fresh_target, warm_h3, false, true, None));
+        assert!(!should_demote_incoming_vmm_for_llm_request(free_5090, needed_5090, incoming_5090, false, false, None));
+        assert!(!should_demote_incoming_vmm_for_llm_request(free_5090, needed_5090, incoming_5090, false, false, Some(20 * gib)));
         // Already-loaded `qwen3-vl-32b` (`defer_mmproj=true`): multimodal needs 3 GiB for GPU mmproj.
         assert_eq!(compute_pre_llm_relief_target_bytes(false, true, false, None, rtx5090_vram), MMPROJ_PRE_ENCODE_HEADROOM_BYTES);
         assert_eq!(compute_pre_llm_relief_target_bytes(false, true, true, None, rtx5090_vram), 0);
         assert_eq!(compute_pre_llm_relief_target_bytes(false, false, false, None, rtx5090_vram), 0);
+    }
+
+    #[test]
+    fn low_cgroup_ram_nagyunn_forces_tier3_without_host_copy_and_reclaims_clean_host_cache() {
+        let (mib, gib) = (1024u64 * 1024, 1024u64 * 1024 * 1024);
+
+        // 1. Exact `executor_api::admit_llm_offload` parity (incl. `nagyunn` 16894 + 4224 = 21118 MiB).
+        for (total, gpu, avail) in [
+            (21_118 * mib, 21_118 * mib, 493 * mib), (16_894 * mib, 0, 493 * mib),
+            (16_894 * mib, 0, 21_117 * mib), (16_894 * mib, 0, 21_118 * mib),
+            (21 * gib + 102 * mib, 9 * gib + 205 * mib, 493 * mib),
+            (21 * gib + 102 * mib, 20 * gib, 2 * gib), (21 * gib + 102 * mib, 20 * gib, 4 * gib),
+        ] {
+            assert_eq!(required_cpu_offload_host_ram_bytes(gpu, total) > avail, executor_api::admit_llm_offload(total, gpu, avail as i64).is_err());
+        }
+
+        // 2. Exact `nagyunn` RTX 5090 warm H3 repro (32 GiB VRAM, 9.2 GiB free, 21.1 GiB LLM,
+        //    22.8 GiB resident H3 VMM, 493 MiB free cgroup RAM): Tier 3 MUST fire without D2H copy.
+        let (free_vram, avail_ram) = (AtomicU64::new(9 * gib + 205 * mib), AtomicU64::new(493 * mib));
+        let (needed_llm, resident_h3_vmm) = (21 * gib + 102 * mib, 22 * gib + 819 * mib);
+        let gate = |eff| should_demote_incoming_vmm_for_llm_request(eff, needed_llm, resident_h3_vmm, false, false, Some(avail_ram.load(Ordering::Acquire)));
+        assert!(gate(free_vram.load(Ordering::Acquire)));
+        let stats = relieve_vram_for_llm_load_gated(
+            needed_llm, 0, || Some(free_vram.load(Ordering::Acquire)), || 0, |_| 0, gate,
+            |shortfall| {
+                assert!(!should_capture_vmm_to_host_during_pre_llm_relief(false, shortfall, required_host_ram_for_llm_load_bytes(needed_llm, needed_llm), Some(avail_ram.load(Ordering::Acquire))));
+                let evict = shortfall.min(resident_h3_vmm);
+                free_vram.fetch_add(evict, Ordering::AcqRel);
+                evict
+            },
+            |_| panic!("Tier 4 must not run once Tier 3 satisfied the 11.9 GiB shortfall"),
+        );
+        assert_eq!((stats.tiers_executed, stats.incoming_vmm_freed_bytes), (3, needed_llm - (9 * gib + 205 * mib)));
+        assert!(stats.free_after_bytes >= needed_llm);
+
+        // 3. Post-relief host trim drops only ~1.52 GiB of 16.4 GiB pinned cache to reach 2 GiB floor.
+        let pinned_cache = AtomicU64::new(16 * gib + 410 * mib);
+        let req_full = required_host_ram_for_llm_load_bytes(stats.free_after_bytes, needed_llm);
+        assert_eq!(req_full, MIN_LLM_LOAD_HOST_RAM_HEADROOM_BYTES);
+        let host_stats = relieve_host_ram_for_llm_load_with(
+            req_full, || Some(avail_ram.load(Ordering::Acquire)),
+            |s| { let d = s.min(pinned_cache.load(Ordering::Acquire)); pinned_cache.fetch_sub(d, Ordering::AcqRel); avail_ram.fetch_add(d, Ordering::AcqRel); d },
+            |_| panic!("baked overlay cache must not drop when pinned slabs met headroom"),
+            |_| panic!("idle HostRam siblings must not evict when pinned slabs met headroom"),
+        );
+        assert_eq!((host_stats.avail_before_bytes, host_stats.avail_after_bytes, host_stats.pinned_slabs_freed_bytes), (493 * mib, 2 * gib, 2 * gib - 493 * mib));
+        assert!(pinned_cache.load(Ordering::Acquire) > 14 * gib);
+
+        // 4. Residual CPU offload (40 GiB raw, 30 GiB free -> 12.5 GiB RAM) escalates pinned -> baked -> siblings + sweep.
+        let (avail_tight, pinned_after_sib) = (AtomicU64::new(500 * mib), AtomicU64::new(0));
+        let req_partial = required_host_ram_for_llm_load_bytes(30 * gib, 40 * gib);
+        assert_eq!(req_partial, 12 * gib + 512 * mib);
+        let partial = relieve_host_ram_for_llm_load_with(
+            req_partial, || Some(avail_tight.load(Ordering::Acquire)),
+            |s| {
+                let held = pinned_after_sib.load(Ordering::Acquire);
+                let f = if held > 0 { let d = s.min(held); pinned_after_sib.fetch_sub(d, Ordering::AcqRel); d } else { 4 * gib };
+                avail_tight.fetch_add(f, Ordering::AcqRel);
+                f
+            },
+            |_| { avail_tight.fetch_add(3 * gib, Ordering::AcqRel); 3 * gib },
+            |stop| { assert!(!stop()); avail_tight.fetch_add(2 * gib, Ordering::AcqRel); pinned_after_sib.store(4 * gib, Ordering::Release); 1 },
+        );
+        assert_eq!((partial.baked_overlay_host_freed_bytes, partial.host_siblings_evicted), (3 * gib, 1));
+        assert!(partial.avail_after_bytes >= req_partial);
+
+        // 5. High-RAM H100 preserves D2H capture; tight host RAM skips capture.
+        assert!(should_capture_vmm_to_host_during_pre_llm_relief(true, 37 * gib, 2 * gib, Some(80 * gib)));
+        assert!(!should_capture_vmm_to_host_during_pre_llm_relief(true, 9 * gib, 2 * gib, Some(10 * gib)));
+        assert!(should_capture_vmm_to_host_during_pre_llm_relief(true, 37 * gib, 2 * gib, None));
     }
 
     #[test]

@@ -47,7 +47,10 @@ use strassen_model::{
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-use crate::align::AlignTemplate;
+use crate::align::{
+    AlignTemplate, SimilarityTransform, estimate_similarity_transform, landmarks_f32_to_f64,
+    warp_affine_rgb_onto_base,
+};
 use crate::embedder::{ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use crate::occluder::FaceOccluder;
 use crate::pipeline::{FaceSwapConfig, FaceSwapPipeline, SourceIdentity, VideoFrameSwapOutput};
@@ -71,8 +74,9 @@ pub const DEFAULT_MAX_CROPS_PER_REFERENCE: usize = 2;
 pub const DEFAULT_MAX_TOTAL_CROPS: usize = 4;
 /// Default target square size (px) for cropped/upscaled face portraits in `extract_faces`.
 pub const DEFAULT_EXTRACT_TARGET_SIZE: usize = 512;
-/// Default maximum face area fraction below which a wide/full-body reference gets a tight crop.
-pub const DEFAULT_MAX_FACE_AREA_FRACTION: f32 = 0.20;
+/// Default maximum face area fraction for standalone `extract_faces` (`1.0` extracts portraits
+/// of any framing; callers may pass a smaller fraction such as `0.20` for wide-shot-only crops).
+pub const DEFAULT_MAX_FACE_AREA_FRACTION: f32 = 1.0;
 
 // ============================================================================
 // Component Discovery & Config Inference (ArcFace & AdaIN Swapper)
@@ -479,29 +483,51 @@ impl ReferenceGuidedTileRefiner {
         }
     }
 
-    fn refine_tile_inner(
+    /// Align `reference_face` onto `tile` via 5-point Umeyama similarity warp (falling back to
+    /// bbox alignment if landmarks are degenerate) so `ReferenceCropConfig` (1.6x) and
+    /// `DetailerTileConfig` (2.2x + top clamp) never double-expose eyes onto cheeks.
+    fn align_reference_to_tile(
+        tile: &RgbImage,
+        reference_face: &RgbImage,
+        src_face: &DetectedFace,
+        dst_face: &DetectedFace,
+    ) -> face_detailer::Result<RgbImage> {
+        let map_err = |e: FaceSwapError| face_detailer::FaceDetailerError::Geometry(e.to_string());
+        let (src_lm, dst_lm) = (landmarks_f32_to_f64(&src_face.landmarks), landmarks_f32_to_f64(&dst_face.landmarks));
+        if let Ok(m) = estimate_similarity_transform(&src_lm, &dst_lm) {
+            return warp_affine_rgb_onto_base(reference_face, tile, &m).map_err(map_err);
+        }
+        let (sw, sh) = (f64::from(src_face.width()), f64::from(src_face.height()));
+        let (dw, dh) = (f64::from(dst_face.width()), f64::from(dst_face.height()));
+        if sw > 1e-3 && sh > 1e-3 && dw > 1e-3 && dh > 1e-3 {
+            let s = ((dw / sw) * (dh / sh)).sqrt();
+            let (scx, scy) = (0.5 * f64::from(src_face.bbox[0] + src_face.bbox[2]), 0.5 * f64::from(src_face.bbox[1] + src_face.bbox[3]));
+            let (dcx, dcy) = (0.5 * f64::from(dst_face.bbox[0] + dst_face.bbox[2]), 0.5 * f64::from(dst_face.bbox[1] + dst_face.bbox[3]));
+            let m = SimilarityTransform { a: s, b: 0.0, tx: dcx - s * scx, ty: dcy - s * scy };
+            return warp_affine_rgb_onto_base(reference_face, tile, &m).map_err(map_err);
+        }
+        Self::resize_reference_to_tile(tile, reference_face)
+    }
+
+    fn resize_reference_to_tile(tile: &RgbImage, reference_face: &RgbImage) -> face_detailer::Result<RgbImage> {
+        if reference_face.width == tile.width && reference_face.height == tile.height {
+            return Ok(reference_face.clone());
+        }
+        let bytes = resize_bilinear_rgb8(
+            &reference_face.data, reference_face.width, reference_face.height,
+            tile.width, tile.height, RoundingMode::HalfAwayFromZero,
+        )?;
+        Ok(RgbImage::new(tile.width, tile.height, bytes)?)
+    }
+
+    fn refine_aligned_tile(
         &self,
         tile: &RgbImage,
         mask: &FeatheredMask,
-        reference_face: &RgbImage,
+        aligned_reference: &RgbImage,
     ) -> face_detailer::Result<RgbImage> {
-        let resized_ref = if reference_face.width == tile.width
-            && reference_face.height == tile.height
-        {
-            reference_face.clone()
-        } else {
-            let bytes = resize_bilinear_rgb8(
-                &reference_face.data,
-                reference_face.width,
-                reference_face.height,
-                tile.width,
-                tile.height,
-                RoundingMode::HalfAwayFromZero,
-            )?;
-            RgbImage::new(tile.width, tile.height, bytes)?
-        };
-
-        let matched = color_match_tile(&resized_ref, tile, &mask.data, &CompositeConfig::default())?;
+        let matched =
+            color_match_tile(aligned_reference, tile, &mask.data, &CompositeConfig::default())?;
         let strength = self.strength.clamp(0.0, 1.0);
         let mut blended = Vec::with_capacity(tile.data.len());
         for (px_idx, (src_px, dst_px)) in matched
@@ -525,7 +551,13 @@ impl ReferenceGuidedTileRefiner {
 
 impl FaceRefiner for ReferenceGuidedTileRefiner {
     fn refine_face(&mut self, request: &FaceRefineRequest<'_>) -> face_detailer::Result<RgbImage> {
-        self.refine_tile_inner(request.tile, request.mask, request.reference_face)
+        let aligned_ref = Self::align_reference_to_tile(
+            request.tile,
+            request.reference_face,
+            request.reference_face_in_crop,
+            &request.plan.face_in_tile,
+        )?;
+        self.refine_aligned_tile(request.tile, request.mask, &aligned_ref)
     }
 }
 
@@ -537,7 +569,9 @@ impl AlignedDiffusionRefiner for ReferenceGuidedTileRefiner {
         source_crop: &RgbImage,
         _source_embedding: &[f32],
     ) -> crate::Result<RgbImage> {
-        self.refine_tile_inner(target_aligned, mask, source_crop)
+        let resized_ref = Self::resize_reference_to_tile(target_aligned, source_crop)
+            .map_err(FaceSwapError::Detailer)?;
+        self.refine_aligned_tile(target_aligned, mask, &resized_ref)
             .map_err(FaceSwapError::Detailer)
     }
 }
@@ -610,6 +644,7 @@ pub fn augment_reference_rgb_with_face_crops(
         return Ok(ReferenceAugmentOutput {
             references: Vec::new(),
             extracted_crops: Vec::new(),
+            faces_detected: 0,
         });
     }
     augment_references_with_face_crops(detector, references, cfg)
@@ -687,6 +722,7 @@ fn build_face_swap_config(opts: &FaceIdentityPostPassOptions) -> FaceSwapConfig 
             blend_strength: opts.strength.clamp(0.0, 1.0),
             ..CompositeConfig::default()
         },
+        allow_cross_identity_fallback: true,
         ..FaceSwapConfig::default()
     }
 }
@@ -718,7 +754,10 @@ where
     );
     let sources = build_source_identities(&pipeline, references, &cfg)?;
     if sources.is_empty() {
-        return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
+        return Err(
+            "Face identity processing failed: no face detected in the supplied reference image(s)."
+                .to_owned(),
+        );
     }
 
     let out = pipeline
@@ -771,7 +810,10 @@ where
     );
     let sources = build_source_identities(&pipeline, references, &cfg)?;
     if sources.is_empty() {
-        return Ok(unchanged());
+        return Err(
+            "Face identity processing failed: no face detected in the supplied reference image(s)."
+                .to_owned(),
+        );
     }
 
     pipeline
@@ -794,6 +836,16 @@ impl LoadedFaceIdentityModels {
         references: &[RgbImage],
         opts: &FaceIdentityPostPassOptions,
     ) -> std::result::Result<FaceIdentityPostPassResult, String> {
+        self.apply_post_pass_with_detector(&self.detector, generated, references, opts)
+    }
+
+    fn apply_post_pass_with_detector(
+        &self,
+        detector: &dyn FaceDetector,
+        generated: &RgbImage,
+        references: &[RgbImage],
+        opts: &FaceIdentityPostPassOptions,
+    ) -> std::result::Result<FaceIdentityPostPassResult, String> {
         if !opts.mode.is_enabled() || references.is_empty() {
             return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
         }
@@ -806,11 +858,13 @@ impl LoadedFaceIdentityModels {
         match opts.mode {
             FaceIdentityMode::Off => Ok(FaceIdentityPostPassResult::unchanged(generated.clone())),
             FaceIdentityMode::Refine => {
-                let mut refiner = ReferenceGuidedTileRefiner::new(opts.strength);
+                // `run_face_refine_pass` applies `opts.strength` via `CompositeConfig::blend_strength`;
+                // keep the refiner at 1.0 so strength is not squared.
+                let mut refiner = ReferenceGuidedTileRefiner::new(1.0);
                 run_face_refine_pass(
                     generated,
                     references,
-                    &self.detector,
+                    detector,
                     embedder_ref,
                     &mut refiner,
                     opts,
@@ -824,13 +878,13 @@ impl LoadedFaceIdentityModels {
                     fallback = DiffusionFaceSwapBackend::new(
                         "cozy-reference-diffusion-swap",
                         256,
-                        ReferenceGuidedTileRefiner::new(opts.strength),
+                        ReferenceGuidedTileRefiner::new(1.0),
                     )
                     .map_err(calm_face_swap_error)?;
                     &fallback
                 };
                 run_face_lock_pass(
-                    generated, references, &self.detector, embedder_ref, backend, None, opts,
+                    generated, references, detector, embedder_ref, backend, None, opts,
                 )
             }
         }
@@ -959,6 +1013,9 @@ fn consume_extract_inputs(
     {
         references.push(single_img.clone());
     }
+    if references.is_empty() {
+        return Err(ModelError::InvalidInput("Face extraction requires at least one input image in `references`.".into()));
+    }
     Ok(NormalizedFaceIdentityRequest {
         entrypoint: FaceIdentityEntrypoint::ExtractFaces,
         image,
@@ -980,6 +1037,9 @@ fn consume_refine_inputs(inputs: RefineFacesInput) -> Result<NormalizedFaceIdent
         max_faces,
     } = inputs.into_fields();
 
+    if references.is_empty() {
+        return Err(ModelError::InvalidInput("Face refinement requires at least one reference portrait image in `references`.".into()));
+    }
     Ok(NormalizedFaceIdentityRequest {
         entrypoint: FaceIdentityEntrypoint::RefineFaces,
         image: Some(image),
@@ -1182,15 +1242,28 @@ pub fn build_face_identity_dry_run_tape(
 pub struct FaceIdentitySession {
     engine: Arc<Engine>,
     models: LoadedFaceIdentityModels,
+    #[cfg(test)]
+    detector_override: Option<Box<dyn FaceDetector + Send>>,
 }
 
 impl FaceIdentitySession {
     pub fn new(engine: Arc<Engine>, models: LoadedFaceIdentityModels) -> Self {
-        Self { engine, models }
+        Self { engine, models, #[cfg(test)] detector_override: None }
+    }
+
+    #[cfg(test)]
+    fn with_test_detector(engine: Arc<Engine>, models: LoadedFaceIdentityModels, detector: impl FaceDetector + Send + 'static) -> Self {
+        Self { engine, models, detector_override: Some(Box::new(detector)) }
     }
 
     pub fn models(&self) -> &LoadedFaceIdentityModels {
         &self.models
+    }
+
+    fn detector(&self) -> &dyn FaceDetector {
+        #[cfg(test)]
+        if let Some(ref det) = self.detector_override { return det.as_ref(); }
+        &self.models.detector
     }
 }
 
@@ -1248,30 +1321,25 @@ impl FaceIdentityPlugin {
         }
 
         if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
-            let (peak_vram_bytes, aug) = if references.is_empty() {
-                let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
-                (
-                    peak,
-                    ReferenceAugmentOutput {
-                        references: Vec::new(),
-                        extracted_crops: Vec::new(),
-                    },
-                )
-            } else {
-                let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
-                let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
-                let cfg = req.augment_config();
-                let aug = augment_reference_rgb_with_face_crops(
-                    &session_ref.models.detector,
-                    &references,
-                    &cfg,
-                )
+            if references.is_empty() {
+                return Err(ModelError::InvalidInput("Face extraction requires at least one input image in `references`.".into()));
+            }
+            let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
+            let peak_vram_bytes = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+            let aug = augment_reference_rgb_with_face_crops(session_ref.detector(), &references, &req.augment_config())
                 .map_err(ModelError::Execution)?;
-                (peak, aug)
-            };
 
             if ctx.is_cancelled() {
                 return Err(ModelError::Cancelled);
+            }
+            if aug.faces_detected == 0 {
+                return Err(ModelError::Execution("Face extraction detected 0 faces in the supplied reference image(s).".into()));
+            }
+            if aug.extracted_crops.is_empty() {
+                return Err(ModelError::InvalidInput(format!(
+                    "Face extraction detected {} face(s) in the supplied reference image(s) but extracted 0 crops because all exceeded `max_face_area_fraction` ({:.2}).",
+                    aug.faces_detected, req.max_face_area_fraction
+                )));
             }
 
             ctx.set_stage(req.entrypoint.stage_label());
@@ -1294,7 +1362,7 @@ impl FaceIdentityPlugin {
             meta.extra_doc_fields
                 .insert("entrypoint".into(), json!(req.entrypoint.as_str()));
             meta.extra_doc_fields
-                .insert("faces_detected".into(), json!(count));
+                .insert("faces_detected".into(), json!(aug.faces_detected));
             meta.extra_doc_fields.insert(
                 req.entrypoint.processed_field_name().into(),
                 json!(count),
@@ -1305,6 +1373,10 @@ impl FaceIdentityPlugin {
             return Ok(output);
         }
 
+        if references.is_empty() {
+            return Err(ModelError::InvalidInput(format!("`{}` requires at least one reference portrait image in `references`.", req.entrypoint.as_str())));
+        }
+
         let Some(image_src) = req.image.as_ref() else {
             return Err(ModelError::InvalidInput(
                 "Please provide an input `image` to process.".into(),
@@ -1313,26 +1385,25 @@ impl FaceIdentityPlugin {
         let target = Self::decode_staged_rgb(image_src)?;
         let opts = req.post_pass_options();
 
-        // When `refine_faces` is called with zero references, face refinement is a clean no-op
-        // that does not require `face_embedder` (or any model weights) to be loaded.
-        let (peak_vram_bytes, post) = if !opts.mode.is_enabled() || references.is_empty() {
-            let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
-            (
-                peak,
-                FaceIdentityPostPassResult::unchanged(target),
-            )
-        } else {
-            let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
-            let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
-            let post = session_ref
-                .models
-                .apply_post_pass(&target, &references, &opts)
-                .map_err(ModelError::Execution)?;
-            (peak, post)
-        };
+        let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
+        let peak_vram_bytes = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+        let post = session_ref
+            .models
+            .apply_post_pass_with_detector(session_ref.detector(), &target, &references, &opts)
+            .map_err(ModelError::Execution)?;
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
+        }
+        if post.faces_detected == 0 {
+            return Err(ModelError::Execution(format!("`{}` detected 0 faces in the input `image`.", req.entrypoint.as_str())));
+        }
+        if post.faces_processed == 0 {
+            let verb = if req.entrypoint == FaceIdentityEntrypoint::SwapFace { "swapped" } else { "refined" };
+            return Err(ModelError::Execution(format!(
+                "`{}` detected {} face(s) in `image` but {verb} 0 against the supplied `references`.",
+                req.entrypoint.as_str(), post.faces_detected
+            )));
         }
 
         ctx.set_stage(req.entrypoint.stage_label());
@@ -1485,10 +1556,10 @@ impl ModelPlugin for FaceIdentityPlugin {
     ) -> Result<PreparedInvocation> {
         let ep = FaceIdentityEntrypoint::from_entrypoint(entrypoint)?;
         let mut payload = self.normalize_request(ep.as_str(), payload)?;
-        // For `swap_face`, if the caller omitted `references`, allow the wire parser to proceed
-        // so `consume_swap_inputs` returns the calm reference-required message.
-        if ep == FaceIdentityEntrypoint::SwapFace
-            && let Some(obj) = payload.as_object_mut()
+        // If a direct runtime caller omitted `references`, allow wire parsing to proceed so
+        // `consume_*_inputs` returns a calm `InvalidInput` (or merges single-source `image` for
+        // direct runtime `extract_faces`). Calcifer still rejects omitted `references` at submit.
+        if let Some(obj) = payload.as_object_mut()
             && !obj.contains_key("references")
             && !obj.contains_key("reference_images")
             && !obj.contains_key("sources")
@@ -1865,33 +1936,36 @@ mod tests {
     fn standalone_plugin_requests_cpu_models_synthetic_and_taps() {
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("face.png");
-        let rgb = [100u8, 140, 180].repeat(64 * 64);
+        let other_path = dir.path().join("other.png");
+        let rgb: Vec<u8> = (0..64 * 64).flat_map(|i| [(40 + (i % 64) * 3) as u8, (60 + (i / 64) * 2) as u8, 140]).collect();
+        let other_rgb: Vec<u8> = (0..80 * 80).flat_map(|i| [(200 - (i % 80) * 2) as u8, (50 + (i / 80) * 2) as u8, 70]).collect();
         std::fs::write(
             &img_path,
             strassen_media::image::encode_png_rgb(&rgb, 64, 64).unwrap(),
         )
         .unwrap();
+        std::fs::write(&other_path, strassen_media::image::encode_png_rgb(&other_rgb, 80, 80).unwrap()).unwrap();
 
         let plugin = FaceIdentityPlugin::new();
         let meta = PrepareMeta::default();
 
-        // 1. `extract_faces` allows empty references cleanly.
-        let empty_prep = plugin
-            .prepare_wire("extract_faces", json!({ "references": [] }), &meta)
-            .unwrap();
-        assert_eq!(empty_prep.features["entrypoint"], json!("extract_faces"));
-        assert_eq!(empty_prep.features["references"], json!(0));
-
-        // 2. `swap_face` requires at least one reference portrait and refuses calmly when missing.
-        let missing_ref_err = plugin
-            .prepare_wire("swap-face", json!({ "image": "face_img" }), &meta)
-            .unwrap_err();
-        assert!(missing_ref_err.to_string().contains("reference"));
+        // 1. P1.10: all three entrypoints reject missing/empty `references` with `InvalidInput`.
+        for (ep, payload) in [
+            ("extract_faces", json!({})),
+            ("extract_faces", json!({ "references": [] })),
+            ("refine_faces", json!({ "image": "face_img" })),
+            ("refine_faces", json!({ "image": "face_img", "references": [] })),
+            ("swap-face", json!({ "image": "face_img" })),
+            ("swap_face", json!({ "image": "face_img", "references": [] })),
+        ] {
+            let err = plugin.prepare_wire(ep, payload, &meta).unwrap_err();
+            assert!(matches!(err, ModelError::InvalidInput(_)), "{ep}: {err:?}");
+        }
 
         // 2b. Non-catalog keys stripped by Engine (`output_format`, `source`, `prompt`) fail loudly.
         for (ep, bad) in [
-            ("refine_faces", json!({ "image": "face_img", "output_format": "png" })),
-            ("refine_faces", json!({ "image": "face_img", "source": "face_img" })),
+            ("refine_faces", json!({ "image": "face_img", "references": ["face_img"], "output_format": "png" })),
+            ("refine_faces", json!({ "image": "face_img", "references": ["face_img"], "source": "face_img" })),
             ("swap_face", json!({ "image": "face_img", "references": ["face_img"], "output_format": "png" })),
         ] {
             assert!(plugin.prepare_wire(ep, bad, &meta).is_err());
@@ -1899,7 +1973,7 @@ mod tests {
 
         // 3. Real CPU execution across `extract_faces`, `refine_faces`, and `swap_face`!
         let engine = Engine::cpu(SmArch::Sm120);
-        let make_session = || -> Box<dyn ModelSession> {
+        let make_session = |faces_by_width: BTreeMap<usize, Vec<DetectedFace>>| -> Box<dyn ModelSession> {
             let yunet_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
             let yunet = YuNet::from_loader(&yunet_wl, YuNetConfig::yunet_s()).unwrap();
             let arc_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 29);
@@ -1910,13 +1984,14 @@ mod tests {
                 AdaInSwapperConfig::tiny("cozy-adain-tiny"),
             )
             .unwrap();
-            Box::new(FaceIdentitySession::new(
+            Box::new(FaceIdentitySession::with_test_detector(
                 Arc::clone(&engine),
                 LoadedFaceIdentityModels {
                     detector: YuNetDetector::new(yunet, Arc::clone(&engine)),
                     embedder: Some(ArcFaceEmbedder::new(arcface, Arc::clone(&engine))),
                     swapper: Some(AdaInLatentSwapper::new(swap_net, Arc::clone(&engine))),
                 },
+                StubDetector { faces_by_width },
             ))
         };
 
@@ -1926,12 +2001,15 @@ mod tests {
             MediaKind::Image,
             img_path,
         ));
+        staged.insert(ResolvedStagedMedia::from_path("other_img", MediaKind::Image, other_path));
+
+        let one_face = BTreeMap::from([(64, vec![make_face(16.0, 16.0, 36.0, 36.0, 0.96)])]);
 
         // 3a. `refine_faces` (WebP + TapRecorder)
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
             .with_staged_inputs(staged.clone())
-            .with_session(make_session())
+            .with_session(make_session(one_face.clone()))
             .with_taps_enabled();
         let mut ctx = harness.ctx().unwrap();
         let refine_out = plugin
@@ -1947,6 +2025,7 @@ mod tests {
         assert!(matches!(refine_out, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64 && a.format == ImageFormat::Webp));
         assert_eq!(&ctx.emitted_images()[0].bytes[..4], b"RIFF");
         assert_eq!(&ctx.emitted_images()[0].bytes[8..12], b"WEBP");
+        assert_eq!(ctx.run_meta().extra_doc_fields["faces_refined"], json!(1));
         let report = ctx.oracle_report(plugin.spec().id, "f32", 0);
         assert_eq!(report.taps.len(), 2);
         let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
@@ -1956,7 +2035,7 @@ mod tests {
         let mut harness2 = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
             .with_staged_inputs(staged.clone())
-            .with_session(make_session());
+            .with_session(make_session(one_face.clone()));
         let mut ctx2 = harness2.ctx().unwrap();
         let swap_out = plugin
             .run_wire(
@@ -1973,122 +2052,127 @@ mod tests {
         assert!(matches!(swap_out, ModelOutput::Image(ref a) if a.format == ImageFormat::Webp));
         assert_eq!(&ctx2.emitted_images()[0].bytes[..4], b"RIFF");
         assert_eq!(&ctx2.emitted_images()[0].bytes[8..12], b"WEBP");
-        assert_eq!(ctx2.run_meta().extra_doc_fields["faces_swapped"], json!(0));
+        assert_eq!(ctx2.run_meta().extra_doc_fields["faces_swapped"], json!(1));
 
-        // 3c. `extract_faces` with empty references returns empty Multi + image_collection_result
+        // 3c. `extract_faces`: default `max_face_area_fraction=1.0` extracts close-up portraits;
+        //     explicit smaller threshold filtering all faces fails loudly with `InvalidInput`.
+        let closeup_face = BTreeMap::from([(64, vec![make_face(8.0, 8.0, 56.0, 56.0, 0.98)])]);
         let mut harness3 = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
-            .with_staged_inputs(staged)
-            .with_session(make_session());
+            .with_staged_inputs(staged.clone())
+            .with_session(make_session(closeup_face.clone()));
         let mut ctx3 = harness3.ctx().unwrap();
         let ext_out = plugin
-            .run_wire(&mut ctx3, "extract_faces", json!({ "references": [] }))
+            .run_wire(&mut ctx3, "extract_faces", json!({ "references": ["face_img"] }))
             .unwrap();
-        assert!(matches!(ext_out, ModelOutput::Multi { ref artifacts } if artifacts.is_empty()));
+        assert!(matches!(ext_out, ModelOutput::Multi { ref artifacts } if artifacts.len() == 1));
         assert!(ctx3.run_meta().image_collection_result);
-        assert_eq!(ctx3.run_meta().extra_doc_fields["crops_extracted"], json!(0));
+        assert_eq!(ctx3.run_meta().extra_doc_fields["faces_detected"], json!(1));
+        assert_eq!(ctx3.run_meta().extra_doc_fields["crops_extracted"], json!(1));
+
+        let run_err = |ep: &str, payload: Value, det_map| {
+            let mut h = LocalRunHarness::new().with_engine(Arc::clone(&engine))
+                .with_staged_inputs(staged.clone()).with_session(make_session(det_map));
+            let mut c = h.ctx().unwrap();
+            plugin.run_wire(&mut c, ep, payload).unwrap_err()
+        };
+        let err_filtered = run_err("extract_faces", json!({ "references": ["face_img"], "max_face_area_fraction": 0.20 }), closeup_face);
+        assert!(matches!(err_filtered, ModelError::InvalidInput(ref m) if m.contains("1 face(s)") && m.contains("max_face_area_fraction")), "{err_filtered:?}");
+
+        // 3d. P1.10: 0 detected faces & 0 processed/swapped faces MUST fail loudly across all entrypoints.
+        for (ep, payload, det_map, needle) in [
+            ("extract_faces", json!({ "references": ["face_img"] }), BTreeMap::new(), "0 faces"),
+            ("refine_faces", json!({ "image": "face_img", "references": ["face_img"] }), BTreeMap::new(), "0 faces"),
+            ("swap_face", json!({ "image": "other_img", "references": ["face_img"] }), one_face.clone(), "0 faces"),
+            ("refine_faces", json!({ "image": "face_img", "references": ["other_img"] }), one_face.clone(), "refined 0"),
+            ("swap_face", json!({ "image": "face_img", "references": ["other_img"] }), one_face, "no face detected in the supplied reference"),
+        ] {
+            let err = run_err(ep, payload, det_map);
+            assert!(matches!(err, ModelError::Execution(ref m) if m.contains(needle)), "{ep} zero-work error mismatch: {err:?}");
+        }
     }
 
     #[test]
-    fn refine_faces_handles_zero_references_without_embedder_and_runs_with_references() {
-        let dir = tempfile::tempdir().unwrap();
-        let target_path = dir.path().join("target.png");
-        let ref_path = dir.path().join("ref.png");
-        let target_rgb = [90u8, 130, 175].repeat(64 * 64);
-        let ref_rgb = [180u8, 120, 95].repeat(64 * 64);
-        std::fs::write(
-            &target_path,
-            strassen_media::image::encode_png_rgb(&target_rgb, 64, 64).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            &ref_path,
-            strassen_media::image::encode_png_rgb(&ref_rgb, 64, 64).unwrap(),
-        )
-        .unwrap();
-
+    fn refine_faces_requires_references_and_aligns_without_cheek_blotches() {
         let plugin = FaceIdentityPlugin::new();
+        let refine_ep = plugin.spec().entrypoint("refine_faces").expect("refine_faces entrypoint");
+        let emb_slot = refine_ep.slots.expect("slots").iter().find(|s| s.name == "face_embedder").unwrap();
+        assert!(emb_slot.required && emb_slot.default_ref == Some("fal/auraface@0.1.0") && emb_slot.needs.is_none());
 
-        // Catalog contract: `refine_faces` declares `face_embedder` (`fal/auraface@0.1.0`)
-        // on-demand gated by `size(request.references) > 0` so Engine skips downloading it for
-        // 0-reference calls and pre-fetches it whenever references are supplied.
-        let refine_ep = plugin
-            .spec()
-            .entrypoint("refine_faces")
-            .expect("refine_faces entrypoint");
-        let emb_slot = refine_ep
-            .slots
-            .expect("refine_faces slots")
-            .iter()
-            .find(|s| s.name == "face_embedder")
-            .expect("face_embedder slot");
-        assert!(!emb_slot.required);
-        assert_eq!(emb_slot.default_ref, Some("fal/auraface@0.1.0"));
-        assert_eq!(emb_slot.needs, Some("size(request.references) > 0"));
-
-        let mut staged = StagedInputs::new();
-        staged.insert(ResolvedStagedMedia::from_path(
-            "target_img",
-            MediaKind::Image,
-            target_path,
-        ));
-        staged.insert(ResolvedStagedMedia::from_path(
-            "ref_img",
-            MediaKind::Image,
-            ref_path,
-        ));
-
-        let engine = Engine::cpu(SmArch::Sm120);
-
-        // 1. `refine_faces` with 0 references (both omitted and explicit `[]`) MUST succeed
-        //    even with NO pre-loaded session and empty `WeightSlots` (never loading `face_embedder`).
-        for payload in [
-            json!({ "image": "target_img" }),
-            json!({ "image": "target_img", "references": [] }),
+        // P1.10: omitted or empty `references` errors cleanly without misleading `(or image)` hint.
+        for (ep, payload) in [
+            ("extract_faces", json!({})),
+            ("refine_faces", json!({ "image": "target_img" })),
+            ("refine_faces", json!({ "image": "target_img", "references": [] })),
         ] {
-            let mut harness = LocalRunHarness::new()
-                .with_engine(Arc::clone(&engine))
-                .with_staged_inputs(staged.clone());
-            let mut ctx = harness.ctx().unwrap();
-            let out = plugin
-                .run_wire(&mut ctx, "refine_faces", payload)
-                .expect("refine_faces with 0 references must succeed without face_embedder weights");
-            assert!(matches!(out, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64));
-            assert_eq!(ctx.run_meta().extra_doc_fields["faces_detected"], json!(0));
-            assert_eq!(ctx.run_meta().extra_doc_fields["faces_refined"], json!(0));
+            let err = plugin.prepare_wire(ep, payload, &PrepareMeta::default()).unwrap_err();
+            assert!(matches!(err, ModelError::InvalidInput(ref m) if !m.contains("(or `image`)")), "{ep}: {err:?}");
         }
 
-        // 2. `refine_faces` with >= 1 reference runs through detector + `ArcFaceEmbedder` cleanly.
-        let yunet_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
-        let yunet = YuNet::from_loader(&yunet_wl, YuNetConfig::yunet_s()).unwrap();
-        let arc_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 29);
-        let arcface = ArcFaceResNet::from_loader(&arc_wl, ArcFaceConfig::tiny()).unwrap();
-        let session = Box::new(FaceIdentitySession::new(
-            Arc::clone(&engine),
-            LoadedFaceIdentityModels {
-                detector: YuNetDetector::new(yunet, Arc::clone(&engine)),
-                embedder: Some(ArcFaceEmbedder::new(arcface, Arc::clone(&engine))),
-                swapper: None,
-            },
-        ));
+        // Cheek-blotch alignment regression test: face near top border clamps 2.2x tile to y0=0
+        // while 1.6x ref_crop does not. Aligned same-face refine must keep cheeks clean.
+        let mut portrait = solid_rgb(512, 512, [130, 125, 120]);
+        paint_rect(&mut portrait, 120, 30, 392, 330, [55, 30, 20]);
+        paint_rect(&mut portrait, 180, 95, 332, 295, [210, 155, 130]);
+        paint_rect(&mut portrait, 212, 162, 240, 180, [35, 25, 20]);
+        paint_rect(&mut portrait, 272, 162, 300, 180, [35, 25, 20]);
+        paint_rect(&mut portrait, 232, 240, 280, 252, [240, 235, 230]);
 
-        let mut harness_with_ref = LocalRunHarness::new()
-            .with_engine(Arc::clone(&engine))
-            .with_staged_inputs(staged)
-            .with_session(session);
-        let mut ctx_ref = harness_with_ref.ctx().unwrap();
-        let out_ref = plugin
-            .run_wire(
-                &mut ctx_ref,
-                "refine_faces",
-                json!({
-                    "image": "target_img",
-                    "references": ["ref_img"],
-                    "strength": 0.5,
-                }),
-            )
-            .expect("refine_faces with reference portrait must succeed");
-        assert!(matches!(out_ref, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64));
-        assert_eq!(ctx_ref.run_meta().extra_doc_fields["entrypoint"], json!("refine_faces"));
+        let detector = StubDetector { faces_by_width: BTreeMap::from([(512, vec![make_face(180.0, 95.0, 332.0, 295.0, 0.98)])]) };
+        let refined = run_face_refine_pass(
+            &portrait, std::slice::from_ref(&portrait), &detector, &HistogramGeometryEmbedder::default(),
+            &mut ReferenceGuidedTileRefiner::new(1.0), &FaceIdentityPostPassOptions::for_mode(FaceIdentityMode::Refine),
+        ).unwrap();
+        assert_eq!((refined.faces_detected, refined.faces_processed), (1, 1));
+
+        let (mut err_sum, mut n) = (0u64, 0u64);
+        for (x0, x1) in [(200usize, 235usize), (277usize, 312usize)] {
+            for y in 200..235 {
+                for x in x0..x1 {
+                    let p = (y * 512 + x) * 3;
+                    for c in 0..3 { err_sum += u64::from(portrait.data[p + c].abs_diff(refined.image.data[p + c])); n += 1; }
+                }
+            }
+        }
+        let cheek_mae = err_sum as f64 / n as f64;
+        assert!(cheek_mae < 4.0, "aligned same-face refine must not smear eyes onto cheeks (mae={cheek_mae:.2})");
+    }
+
+    #[test]
+    fn swap_face_cross_identity_swaps_unmatched_pair() {
+        struct OrthoEmbedder;
+        impl FaceEmbedder for OrthoEmbedder {
+            fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+                let p = ((crop.height / 2) * crop.width + (crop.width / 2)) * 3;
+                Ok(if crop.data[p] > crop.data[p + 2] { vec![1.0, 0.0, 0.0] } else { vec![0.0, 1.0, 0.0] })
+            }
+        }
+        let mut target = solid_rgb(160, 160, [60, 60, 60]);
+        paint_rect(&mut target, 40, 40, 120, 120, [220, 150, 120]);
+        let mut source_ref = solid_rgb(120, 120, [50, 50, 50]);
+        paint_rect(&mut source_ref, 24, 24, 96, 96, [90, 140, 225]);
+        paint_rect(&mut source_ref, 36, 70, 84, 88, [20, 20, 20]); // high-contrast chin/beard feature
+
+        let detector = StubDetector {
+            faces_by_width: BTreeMap::from([
+                (160, vec![make_face(40.0, 40.0, 120.0, 120.0, 0.96)]),
+                (120, vec![make_face(24.0, 24.0, 96.0, 96.0, 0.97)]),
+            ]),
+        };
+        let backend = DiffusionFaceSwapBackend::new("cozy-face-swap", 128, ReferenceGuidedTileRefiner::new(1.0)).unwrap();
+        let swapped = run_face_lock_pass(
+            &target, &[source_ref.clone()], &detector, &OrthoEmbedder, &backend, None,
+            &FaceIdentityPostPassOptions::for_mode(FaceIdentityMode::Lock),
+        ).unwrap();
+        assert_eq!((swapped.faces_detected, swapped.faces_processed), (1, 1));
+        assert_ne!(swapped.image.data, target.data);
+
+        // Video pass also errors when no reference contains a detectable face (no silent no-op).
+        let empty_ref_detector = StubDetector { faces_by_width: BTreeMap::from([(160, vec![make_face(40.0, 40.0, 120.0, 120.0, 0.96)])]) };
+        let err_vid = run_face_lock_video_pass(
+            &[target], &[source_ref], &empty_ref_detector, &OrthoEmbedder, &backend, None,
+            &FaceIdentityPostPassOptions::for_mode(FaceIdentityMode::Lock),
+        ).unwrap_err();
+        assert!(err_vid.contains("no face detected in the supplied reference"), "{err_vid}");
     }
 }

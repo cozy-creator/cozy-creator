@@ -2558,7 +2558,8 @@ impl Engine {
             let mut source = open_artifact(output_root, Path::new(&name))?;
             if encrypt {
                 let scope = self.active_scope()?;
-                let (digest, length, rel) = scope.seal_result_stream(id, index, source)?;
+                let (digest, length, rel) =
+                    scope.seal_result_stream(id, index, source, !self.zero_trace)?;
                 artifacts.push(Artifact {
                     name,
                     path: rel,

@@ -11,7 +11,7 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::dist::UlyssesScratch;
 use crate::v1::nn::ops::{cat, contiguous};
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{tiled_single_head_sdpa_bf16_scaled, to_dtype};
+use crate::v1::nn::ops::tiled_single_head_sdpa_bf16_scaled;
 use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::{Error, Result};
 
@@ -272,6 +272,33 @@ fn record_int8_attn_fallback(
     });
 }
 
+#[cfg(feature = "cuda")]
+#[inline]
+fn sdpa_tensors_aligned_16b(q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor, contig_out: bool) -> bool {
+    let (o_off, o_s0, o_s1) = if contig_out && !out.is_contiguous() { (0, 0, out.shape()[2] * out.shape()[3]) } else { (out.effective_byte_offset(), out.strides()[0], out.strides()[1]) };
+    ((q.effective_byte_offset() | k.effective_byte_offset() | v.effective_byte_offset() | o_off) & 15) == 0 && ((q.strides()[0] | q.strides()[1] | k.strides()[0] | k.strides()[1] | v.strides()[0] | v.strides()[1] | o_s0 | o_s1) & 7) == 0
+}
+#[cfg(feature = "cuda")]
+#[inline]
+fn sdpa_tensor_strides(q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor, contig_out: bool) -> [i64; 8] {
+    let (o0, o1) = if contig_out && !out.is_contiguous() { let d = out.shape()[2] * out.shape()[3]; (out.shape()[1] * d, d) } else { (out.strides()[0], out.strides()[1]) };
+    [q.strides()[0] as i64, q.strides()[1] as i64, k.strides()[0] as i64, k.strides()[1] as i64, v.strides()[0] as i64, v.strides()[1] as i64, o0 as i64, o1 as i64]
+}
+#[cfg(feature = "cuda")]
+#[inline]
+fn is_cat_b_backend(b: AttentionBackend) -> bool { matches!(b, AttentionBackend::Int8Mma | AttentionBackend::Int8Fp8Wgmma | AttentionBackend::Fp8Tcgen05 | AttentionBackend::BlockSparseInt8Mma | AttentionBackend::BlockSparseInt8Fp8Wgmma | AttentionBackend::BlockSparseFp8Tcgen05) }
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn check_row_bias_sdpa_plan(ctx: &StepCtx, q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor, spec: &AttnSpec<'_>, b: usize, s_q: usize, s_k: usize, h_q: usize, h_kv: usize, d: usize, dtype: DType, bias_dims: [i32; 4], bias_dtype: DType) -> Result<()> {
+    ctx.engine().bind_current_thread_context()?;
+    let pol = ctx.attn_policy();
+    let backend = pol.effective_backend_with_dense(ctx.engine().arch(), spec.layer_idx, spec.step_idx, spec.total_steps, effective_policy_tokens(spec, s_q, s_k), if spec.protected_prefix_tokens > 0 { spec.protected_prefix_tokens } else { pol.protected_prefix }, spec.is_exact_layer, spec.is_dense_layer)?;
+    let desc = crate::toolkit::plan::SdpaKernelDesc { b: b as i32, sq: s_q as i32, sk: s_k as i32, hq: h_q as i32, hkv: h_kv as i32, d: d as i32, causal: spec.causal, has_bias: true, dtype, backend, arch: ctx.engine().arch(), aligned_16b: sdpa_tensors_aligned_16b(q, k, v, out, false), strides: sdpa_tensor_strides(q, k, v, out, false), bias_dims: Some(bias_dims), bias_dtype: Some(bias_dtype) };
+    let sel = ctx.resolve_cuda_sdpa_kernel(&desc, &ctx.engine().cuda_sdpa_caps())?;
+    if sel.kernel != crate::toolkit::plan::SdpaKernelChoice::CudnnSdpaExBias { return Err(Error::Unsupported(format!("CUDA {dtype} row_bias SDPA cannot execute `{}`", sel.kernel.as_str()))); }
+    Ok(())
+}
+
 /// Multi-Head / Grouped-Query / Cross-Attention module (`[B, S_q, H, D]` × `[B, S_k, H_kv, D]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attention {
@@ -489,21 +516,32 @@ impl Attention {
                 spec.row_bias.is_some(),
                 is_ulysses,
             );
-            let bias_suffix = if spec.row_bias.is_some() { ",bias=1" } else { "" };
-            let backend_suffix = format!(",backend={}", resolved_backend.as_str());
-            let tag = format!(
-                "sdpa:b={b},sq={sdpa_sq},sk={sdpa_sk},hq={sdpa_hq},hkv={sdpa_hkv},d={d_q},causal={},dtype={}{bias_suffix}{backend_suffix}",
-                spec.causal as u8,
-                q.dtype()
-            );
+            let fmt_strides = |sq: usize, hkv: usize, exp_kv: bool| -> String {
+                if is_ulysses { return String::new(); }
+                let (dq, dkv) = (sdpa_hq * d_q, hkv * d_q);
+                let (q_bs, q_s) = (q.strides()[0], q.strides()[1]);
+                let (k_bs, k_s, v_bs, v_s, kv_off) = if exp_kv { (sdpa_sk * dq, dq, sdpa_sk * dq, dq, 0) } else { (k_eff.strides()[0], k_eff.strides()[1], v_eff.strides()[0], v_eff.strides()[1], k_eff.effective_byte_offset() | v_eff.effective_byte_offset()) };
+                let (o_bs, o_s, o_off) = if !(d_q > 256 || spec.head_gate.is_some()) || out.is_contiguous() { (out.strides()[0], out.strides()[1], out.effective_byte_offset()) } else { (sdpa_sq * dq, dq, 0) };
+                let mut s = if (q_s, k_s, v_s, o_s, q_bs, k_bs, v_bs, o_bs) != (dq, dkv, dkv, dq, sq * q_s, sdpa_sk * k_s, sdpa_sk * v_s, sq * o_s) { format!(",qs={q_s},ks={k_s},vs={v_s},os={o_s},qbs={q_bs},kbs={k_bs},vbs={v_bs},obs={o_bs}") } else { String::new() };
+                if ((q.effective_byte_offset() | kv_off | o_off) & 15) != 0 { s.push_str(",align16=0"); }
+                s
+            };
+            let bias_suffix = match spec.row_bias { Some(bias) => { let (bb, hb, qb, kb) = resolve_row_bias_dims(bias.shape(), b, sdpa_hq, sdpa_sq, sdpa_sk)?; format!(",bias=1,bias_shape={bb}x{hb}x{qb}x{kb},bias_dtype={}", bias.dtype()) } None => String::new() };
+            let (stride_suffix, backend_suffix) = (fmt_strides(sdpa_sq, sdpa_hkv, false), format!(",backend={}", resolved_backend.as_str()));
+            let tag = format!("sdpa:b={b},sq={sdpa_sq},sk={sdpa_sk},hq={sdpa_hq},hkv={sdpa_hkv},d={d_q},causal={},dtype={}{bias_suffix}{stride_suffix}{backend_suffix}", spec.causal as u8, q.dtype());
+            let pref_tag = (q.dtype() == DType::Bf16 && !spec.causal && spec.row_bias.is_none() && d_q == 128 && b == 1 && sdpa_sq == sdpa_sk && matches!(resolved_backend, AttentionBackend::BlockSparseInt8Mma | AttentionBackend::BlockSparseInt8Fp8Wgmma | AttentionBackend::BlockSparseFp8Tcgen05))
+                .then(|| eff_prefix.min(sdpa_sq)).filter(|&pc| pc > 0 && sdpa_hq > 0)
+                .map(|pc| format!("sdpa:b=1,sq={pc},sk={sdpa_sk},hq={sdpa_hq},hkv={sdpa_hq},d={d_q},causal=0,dtype=bf16{},backend={}", fmt_strides(pc, sdpa_hq, sdpa_hkv != sdpa_hq), policy.exact_backend.as_str()));
             if ws_bytes > 0 {
                 return ctx.scope(|ws_ctx| {
                     let _ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                     ws_ctx.record_dry_run_op("sdpa", &[q, &k_eff, &v_eff], &[out], Some(tag));
+                    if let Some(pt) = pref_tag { ws_ctx.record_dry_run_op("sdpa.out0", &[], &[], Some(pt)); }
                     Ok(())
                 });
             }
             ctx.record_dry_run_op("sdpa", &[q, &k_eff, &v_eff], &[out], Some(tag));
+            if let Some(pt) = pref_tag { ctx.record_dry_run_op("sdpa.out0", &[], &[], Some(pt)); }
             return Ok(());
         }
 
@@ -777,6 +815,8 @@ impl Attention {
                 i32::try_from(kb).map_err(|_| Error::Config("row_bias seq_k dim overflows i32".into()))?,
             ];
             let bias_is_f32 = bias_c.dtype() == DType::F32;
+            if !bias_is_f32 && bias_c.dtype() != DType::Bf16 { return Err(Error::Config(format!("CUDA BF16 row_bias must be F32 or BF16, got {}", bias_c.dtype()))); }
+            check_row_bias_sdpa_plan(ctx, q, k, v, &out_target, spec, b, s_q, s_k, h_q, h_kv, d, DType::Bf16, bias_dims, bias_c.dtype())?;
             let req_align =
                 crate::cuda_ffi::cudnn_sdpa_bias_required_alignment(bias_dims[3], bias_is_f32);
             if !cuda.resolve_va(&bias_c)?.is_multiple_of(req_align) {
@@ -790,7 +830,7 @@ impl Attention {
             };
             // Resolve VAs strictly after all scratch allocations (`contiguous` / `ctx.alloc`) so a
             // raw scratch slab growth can never leave stale freed pointers.
-            let mut executed = cuda.ops().try_cudnn_sdpa_bf16_ex(
+            let executed = cuda.ops().try_cudnn_sdpa_bf16_ex(
                 cuda.device(),
                 cuda.resolve_va(q)?,
                 cuda.resolve_va(k)?,
@@ -817,42 +857,6 @@ impl Attention {
                 cuda.cublas_workspace(),
                 cuda.compute_stream(),
             )?;
-            if !executed && bias_is_f32 {
-                // Some cuDNN 9.x builds only fuse BF16 bias into BF16 Flash SDPA; retry in BF16.
-                let bias_bf16 = to_dtype(ctx, &bias_c, DType::Bf16)?;
-                let bf16_key = crate::cuda_ffi::CudnnSdpaBiasKey {
-                    dims: bias_dims,
-                    is_f32: false,
-                };
-                // Re-resolve VAs after `to_dtype` scratch allocation.
-                executed = cuda.ops().try_cudnn_sdpa_bf16_ex(
-                    cuda.device(),
-                    cuda.resolve_va(q)?,
-                    cuda.resolve_va(k)?,
-                    cuda.resolve_va(v)?,
-                    cuda.resolve_va(&out_target)?,
-                    b as i32,
-                    h_q as i32,
-                    h_kv as i32,
-                    s_q as i32,
-                    s_k as i32,
-                    d as i32,
-                    q.strides()[0] as i64,
-                    q.strides()[1] as i64,
-                    k.strides()[0] as i64,
-                    k.strides()[1] as i64,
-                    v.strides()[0] as i64,
-                    v.strides()[1] as i64,
-                    out_target.strides()[0] as i64,
-                    out_target.strides()[1] as i64,
-                    scale,
-                    spec.causal,
-                    Some((cuda.resolve_va(&bias_bf16)?, bf16_key)),
-                    ctx.is_capturing(),
-                    cuda.cublas_workspace(),
-                    cuda.compute_stream(),
-                )?;
-            }
             if !executed {
                 return Err(Error::Unsupported(format!(
                     "CUDA Attention with AttnSpec::row_bias {:?} requires cuDNN 9 Composite Flash SDPA support (B={b}, H_q={h_q}, H_kv={h_kv}, S_q={s_q}, S_k={s_k}, D={d}, causal={})",
@@ -949,6 +953,10 @@ impl Attention {
             // sidecar workspace sizes (`cudaGetDevice` inside `comfy_kitchen` smem check).
             ctx.engine().bind_current_thread_context()?;
             let max_h_local = cross_plan.head_count(pg.rank());
+            let sdpa_caps = ctx.engine().cuda_sdpa_caps();
+            let ulysses_desc = crate::toolkit::plan::SdpaKernelDesc { b: 1, sq: global_seq_q as i32, sk: global_seq_kv as i32, hq: max_h_local as i32, hkv: max_h_local as i32, d: d as i32, causal: false, has_bias: false, dtype: DType::Bf16, backend: resolved_backend, arch, aligned_16b: ((max_h_local * d) & 7) == 0, strides: crate::toolkit::plan::sdpa_packed_strides(global_seq_q as i32, global_seq_kv as i32, max_h_local as i32, max_h_local as i32, d as i32), bias_dims: None, bias_dtype: None };
+            let ulysses_selected = (max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0).then(|| ctx.resolve_cuda_sdpa_kernel(&ulysses_desc, &sdpa_caps)).transpose()?;
+            let ulysses_cat_b_selected = ulysses_selected.is_some_and(|s| s.kernel.uses_sidecar_attn_workspace());
 
             #[derive(Clone, Copy)]
             enum UlyssesLocalPlan {
@@ -964,7 +972,8 @@ impl Attention {
                 AttentionBackend::Int8Mma => matches!(d, 64 | 128 | 256),
                 _ => d == 128,
             };
-            if ulysses_cat_b_dim_ok && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
+            if !ulysses_cat_b_selected && policy.explicit_backend && is_cat_b_backend(resolved_backend) { return Err(Error::Unsupported(format!("explicit --attention-kernel {} unsupported for Ulysses BF16 SDPA on {arch:?} (H={max_h_local}, S_q={global_seq_q}, S_k={global_seq_kv}, D={d}) or sidecar symbol missing", resolved_backend.as_str()))); }
+            if ulysses_cat_b_selected && ulysses_cat_b_dim_ok && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
                 use crate::kernels::abi::StrassenAttnDesc;
                 match resolved_backend {
                     AttentionBackend::Int8Mma => {
@@ -1223,32 +1232,22 @@ impl Attention {
                     None => None,
                 };
 
-                let has_fp16acc = cuda.ops().has_flash_sdpa_bf16_fp16acc();
-                let explicit_fp16acc =
-                    policy.explicit_backend && policy.backend == AttentionBackend::Fp16Accum;
-                let has_bias = spec.row_bias.is_some();
-                let use_fp16acc_dense = global_seq_q > 0
-                    && global_seq_kv > 0
-                    && should_use_fp16_accum_sdpa(arch, d, spec.causal, has_bias, resolved_backend, has_fp16acc);
+                let (has_fp16acc, explicit_fp16acc) = (sdpa_caps.flash_fp16acc, policy.explicit_backend && policy.backend == AttentionBackend::Fp16Accum);
                 if resolved_backend == AttentionBackend::Fp16Accum && d == 128 && !has_fp16acc {
                     static WARN_MISSING_FP16ACC_ULYSSES: Once = Once::new();
-                    handle_missing_attn_sidecar_symbol(
-                        resolved_backend,
-                        "flash_attention_fp16acc",
-                        arch,
-                        explicit_fp16acc,
-                        &WARN_MISSING_FP16ACC_ULYSSES,
-                    )?;
+                    handle_missing_attn_sidecar_symbol(resolved_backend, "flash_attention_fp16acc", arch, explicit_fp16acc, &WARN_MISSING_FP16ACC_ULYSSES)?;
                 }
-                let use_fp16acc_pref = global_seq_kv > 0
-                    && should_use_fp16_accum_sdpa(arch, d, spec.causal, has_bias, policy.exact_backend, has_fp16acc);
-                let cudnn_avail = cuda.ops().cudnn_sdpa_available();
-                let use_cudnn_dense =
-                    use_cudnn_for_dense_sdpa(resolved_backend, arch, d, cudnn_avail);
-                let use_cudnn_pref =
-                    use_cudnn_for_dense_sdpa(policy.exact_backend, arch, d, cudnn_avail);
-                let use_scalar_fallback =
-                    select_sdpa_backend(arch, d, false) == SdpaBackend::StrassenFlashScalar;
+                use crate::toolkit::plan::SdpaKernelChoice;
+                let dense_kernel = match ulysses_selected {
+                    Some(s) if s.kernel.uses_sidecar_attn_workspace() => crate::toolkit::plan::select_cat_b_decline_kernel(&ulysses_desc, &sdpa_caps).map_err(Error::Unsupported)?.kernel,
+                    Some(s) => s.kernel,
+                    None => SdpaKernelChoice::FlashAttentionBf16,
+                };
+                let pref_kernel = match local_plan {
+                    UlyssesLocalPlan::SolAttnFwd { prefix_clamped, .. } | UlyssesLocalPlan::LegacySolInt8 { prefix_clamped, .. } if prefix_clamped > 0 =>
+                        Some(ctx.resolve_cuda_sdpa_kernel(&crate::toolkit::plan::SdpaKernelDesc { sq: prefix_clamped as i32, backend: policy.exact_backend, strides: crate::toolkit::plan::sdpa_packed_strides(prefix_clamped as i32, global_seq_kv as i32, max_h_local as i32, max_h_local as i32, d as i32), ..ulysses_desc }, &sdpa_caps)?.kernel),
+                    _ => None,
+                };
                 let stream = cuda.compute_stream();
 
                 pg.ulysses_cross_sdpa_with_local(
@@ -1264,7 +1263,7 @@ impl Attention {
                     |q_va, k_va, v_va, out_va, h_local| {
                         let stride = (h_local * d) as i64;
                         let run_dense = || {
-                            if use_fp16acc_dense {
+                            if dense_kernel == SdpaKernelChoice::FlashAttentionFp16Acc {
                                 cuda.ops().flash_sdpa_bf16_fp16acc(
                                     q_va,
                                     k_va,
@@ -1282,7 +1281,7 @@ impl Attention {
                                     scale,
                                     stream,
                                 )
-                            } else if use_cudnn_dense {
+                            } else if dense_kernel == SdpaKernelChoice::CudnnSdpa {
                                 cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                     q_va,
                                     k_va,
@@ -1301,7 +1300,7 @@ impl Attention {
                                     Some(cuda.cublas_workspace()),
                                     stream,
                                 )
-                            } else if use_scalar_fallback {
+                            } else if dense_kernel == SdpaKernelChoice::FlashAttentionBf16 {
                                 cuda.ops().flash_sdpa_bf16_scalar(
                                     q_va,
                                     k_va,
@@ -1319,7 +1318,7 @@ impl Attention {
                                     scale,
                                     stream,
                                 )
-                            } else {
+                            } else if dense_kernel == SdpaKernelChoice::FlashAttentionD128 {
                                 cuda.ops().flash_sdpa_bf16(
                                     q_va,
                                     k_va,
@@ -1337,7 +1336,8 @@ impl Attention {
                                     scale,
                                     stream,
                                 )
-                            }
+                            } else if matches!(dense_kernel, SdpaKernelChoice::FlashAttentionD512 | SdpaKernelChoice::TiledSingleHeadD512) { cuda.conv_vae_ops().ok_or_else(|| Error::Kernel(format!("Ulysses d={d} (>256) SDPA requires strassen_conv_vae bundle")))?.flash_sdpa_bf16(q_va, k_va, v_va, out_va, 1, h_local, global_seq_q, global_seq_kv, d, scale, stream)
+                            } else { Err(Error::Unsupported(format!("Ulysses BF16 SDPA cannot execute selected kernel `{}`", dense_kernel.as_str()))) }
                         };
                         match local_plan {
                             UlyssesLocalPlan::AttnFwd { mode, .. } => {
@@ -1456,7 +1456,7 @@ impl Attention {
                                     stream,
                                 )?;
                                 if prefix_clamped > 0 {
-                                    if use_fp16acc_pref {
+                                    if pref_kernel == Some(SdpaKernelChoice::FlashAttentionFp16Acc) {
                                         cuda.ops().flash_sdpa_bf16_fp16acc(
                                             q_va,
                                             k_va,
@@ -1474,7 +1474,7 @@ impl Attention {
                                             scale,
                                             stream,
                                         )?;
-                                    } else if use_cudnn_pref {
+                                    } else if pref_kernel == Some(SdpaKernelChoice::CudnnSdpa) {
                                         cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                             q_va,
                                             k_va,
@@ -1493,7 +1493,7 @@ impl Attention {
                                             Some(cuda.cublas_workspace()),
                                             stream,
                                         )?;
-                                    } else {
+                                    } else if pref_kernel == Some(SdpaKernelChoice::FlashAttentionD128) {
                                         cuda.ops().flash_sdpa_bf16(
                                             q_va,
                                             k_va,
@@ -1511,7 +1511,8 @@ impl Attention {
                                             scale,
                                             stream,
                                         )?;
-                                    }
+                                    } else if pref_kernel == Some(SdpaKernelChoice::FlashAttentionBf16) { cuda.ops().flash_sdpa_bf16_scalar(q_va, k_va, v_va, out_va, 1, h_local as i32, prefix_clamped as i32, global_seq_kv as i32, d as i32, stride, stride, stride, stride, scale, stream)?;
+                                    } else { return Err(Error::Unsupported(format!("Ulysses protected-prefix SDPA cannot execute `{}`", pref_kernel.map_or("none", SdpaKernelChoice::as_str)))); }
                                 }
                                 Ok(())
                             }
@@ -1543,7 +1544,7 @@ impl Attention {
                                     stream,
                                 )?;
                                 if prefix_clamped > 0 {
-                                    if use_fp16acc_pref {
+                                    if pref_kernel == Some(SdpaKernelChoice::FlashAttentionFp16Acc) {
                                         cuda.ops().flash_sdpa_bf16_fp16acc(
                                             q_va,
                                             k_va,
@@ -1561,7 +1562,7 @@ impl Attention {
                                             scale,
                                             stream,
                                         )?;
-                                    } else if use_cudnn_pref {
+                                    } else if pref_kernel == Some(SdpaKernelChoice::CudnnSdpa) {
                                         cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                             q_va,
                                             k_va,
@@ -1580,7 +1581,7 @@ impl Attention {
                                             Some(cuda.cublas_workspace()),
                                             stream,
                                         )?;
-                                    } else {
+                                    } else if pref_kernel == Some(SdpaKernelChoice::FlashAttentionD128) {
                                         cuda.ops().flash_sdpa_bf16(
                                             q_va,
                                             k_va,
@@ -1598,7 +1599,8 @@ impl Attention {
                                             scale,
                                             stream,
                                         )?;
-                                    }
+                                    } else if pref_kernel == Some(SdpaKernelChoice::FlashAttentionBf16) { cuda.ops().flash_sdpa_bf16_scalar(q_va, k_va, v_va, out_va, 1, h_local as i32, prefix_clamped as i32, global_seq_kv as i32, d as i32, stride, stride, stride, stride, scale, stream)?;
+                                    } else { return Err(Error::Unsupported(format!("Ulysses protected-prefix SDPA cannot execute `{}`", pref_kernel.map_or("none", SdpaKernelChoice::as_str)))); }
                                 }
                                 Ok(())
                             }
@@ -1685,10 +1687,13 @@ impl Attention {
             dtype: DType::Bf16,
             backend: resolved_backend,
             arch: ctx.engine().arch(),
+            aligned_16b: sdpa_tensors_aligned_16b(q, k, v, &out_target, false),
+            strides: sdpa_tensor_strides(q, k, v, &out_target, false),
+            bias_dims: None,
+            bias_dtype: None,
         };
         let sdpa_caps = ctx.engine().cuda_sdpa_caps();
-        let selected_kernel = crate::toolkit::plan::select_cuda_sdpa_kernel(&sdpa_desc, &sdpa_caps)
-            .map_err(Error::Unsupported)?;
+        let selected_kernel = ctx.resolve_cuda_sdpa_kernel(&sdpa_desc, &sdpa_caps)?;
         let mut ran_native_gqa = false;
         if selected_kernel.kernel == crate::toolkit::plan::SdpaKernelChoice::CudnnSdpaGqa {
             let q_va = cuda.resolve_va(q)?;
@@ -1809,6 +1814,7 @@ impl Attention {
             let o_stride = out_target.strides()[1] as i64;
 
             if spec.causal {
+                ensure_causal_sdpa_batch_stride_ok("BF16", b, s_q, s_k, q, &k_mha, &v_mha, &out_target)?;
                 let out_va = cuda.resolve_va(&out_target)?;
                 let q_va = cuda.resolve_va(q)?;
                 let k_va = cuda.resolve_va(&k_mha)?;
@@ -1918,6 +1924,7 @@ impl Attention {
                 let v_stride = v_mha.strides()[1] as i64;
 
                 let mut dispatched_cat_b = false;
+                let cat_b_selected = effective_kernel.uses_sidecar_attn_workspace();
                 let cat_b_dim_ok = match resolved_backend {
                     AttentionBackend::Int8Mma => matches!(d, 64 | 128 | 256),
                     _ => d == 128,
@@ -1927,7 +1934,8 @@ impl Attention {
                         && k_mha.strides()[0] == s_k * k_mha.strides()[1]
                         && v_mha.strides()[0] == s_k * v_mha.strides()[1]
                         && out_target.strides()[0] == s_q * out_target.strides()[1]);
-                if cat_b_dim_ok && cat_b_batch_stride_ok && b > 0 && s_q > 0 && s_k > 0 {
+                if !cat_b_selected && policy.explicit_backend && is_cat_b_backend(resolved_backend) { return Err(Error::Unsupported(format!("explicit --attention-kernel {} unsupported on {:?} (B={b}, H_q={h_q}, S_q={s_q}, S_k={s_k}, D={d}) or sidecar symbol missing", resolved_backend.as_str(), ctx.engine().arch()))); }
+                if cat_b_selected && cat_b_dim_ok && cat_b_batch_stride_ok && b > 0 && s_q > 0 && s_k > 0 {
                     use crate::kernels::abi::StrassenAttnDesc;
                     let arch = ctx.engine().arch();
                     match resolved_backend {
@@ -2351,25 +2359,20 @@ impl Attention {
                                     // with exact 16-bit lossless dense attention.
                                     if prefix_clamped > 0 {
                                         crate::v1::telemetry::inc_attn_prefix_exact();
-                                        let use_fp16acc_pref = should_use_fp16_accum_sdpa(
-                                            arch,
-                                            d,
-                                            spec.causal,
-                                            spec.row_bias.is_some(),
-                                            policy.exact_backend,
-                                            cuda.ops().has_flash_sdpa_bf16_fp16acc(),
-                                        );
-                                        let use_cudnn_pref = use_cudnn_for_dense_sdpa(
-                                            policy.exact_backend,
-                                            arch,
-                                            d,
-                                            cuda.ops().cudnn_sdpa_available(),
-                                        );
+                                        let pref_desc = crate::toolkit::plan::SdpaKernelDesc {
+                                            sq: prefix_clamped as i32,
+                                            hkv: h_q as i32,
+                                            backend: policy.exact_backend,
+                                            aligned_16b: sdpa_tensors_aligned_16b(q, &k_mha, &v_mha, &out_target, false),
+                                            strides: sdpa_tensor_strides(q, &k_mha, &v_mha, &out_target, false),
+                                            ..sdpa_desc
+                                        };
+                                        let pref_kernel = ctx.resolve_cuda_sdpa_kernel(&pref_desc, &sdpa_caps)?.kernel;
                                         let q_va = cuda.resolve_va(q)?;
                                         let k_va = cuda.resolve_va(&k_mha)?;
                                         let v_va = cuda.resolve_va(&v_mha)?;
                                         let out_va = cuda.resolve_va(&out_target)?;
-                                        if use_fp16acc_pref {
+                                        if pref_kernel == SdpaKernelChoice::FlashAttentionFp16Acc {
                                             cuda.ops().flash_sdpa_bf16_fp16acc(
                                                 q_va,
                                                 k_va,
@@ -2387,7 +2390,7 @@ impl Attention {
                                                 scale,
                                                 cuda.compute_stream(),
                                             )?;
-                                        } else if use_cudnn_pref {
+                                        } else if pref_kernel == SdpaKernelChoice::CudnnSdpa {
                                             cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                                 q_va,
                                                 k_va,
@@ -2406,7 +2409,7 @@ impl Attention {
                                                 Some(cuda.cublas_workspace()),
                                                 cuda.compute_stream(),
                                             )?;
-                                        } else {
+                                        } else if pref_kernel == SdpaKernelChoice::FlashAttentionD128 {
                                             cuda.ops().flash_sdpa_bf16(
                                                 q_va,
                                                 k_va,
@@ -2424,7 +2427,8 @@ impl Attention {
                                                 scale,
                                                 cuda.compute_stream(),
                                             )?;
-                                        }
+                                        } else if pref_kernel == SdpaKernelChoice::FlashAttentionBf16 { cuda.ops().flash_sdpa_bf16_scalar(q_va, k_va, v_va, out_va, b as i32, h_q as i32, prefix_clamped as i32, s_k as i32, d as i32, q_stride, k_stride, v_stride, o_stride, scale, cuda.compute_stream())?;
+                                        } else { return Err(Error::Unsupported(format!("CUDA protected-prefix SDPA cannot execute `{}`", pref_kernel.as_str()))); }
                                     }
                                     dispatched_cat_b = true;
                                 }
@@ -2461,16 +2465,9 @@ impl Attention {
                         SdpaKernelChoice::CudnnSdpa
                         | SdpaKernelChoice::FlashAttentionD128
                         | SdpaKernelChoice::FlashAttentionBf16 => effective_kernel,
-                        _ => crate::toolkit::plan::select_cuda_sdpa_kernel(
-                            &crate::toolkit::plan::SdpaKernelDesc {
-                                hkv: h_q as i32,
-                                backend: AttentionBackend::Auto,
-                                ..sdpa_desc
-                            },
-                            &sdpa_caps,
-                        )
-                        .map_err(Error::Unsupported)?
-                        .kernel,
+                        _ => crate::toolkit::plan::select_cat_b_decline_kernel(&sdpa_desc, &sdpa_caps)
+                            .map_err(Error::Unsupported)?
+                            .kernel,
                     };
                     let q_va = cuda.resolve_va(q)?;
                     let k_va = cuda.resolve_va(&k_mha)?;
@@ -2620,9 +2617,8 @@ impl Attention {
                     .map_err(|_| Error::Config("row_bias seq_k dim overflows i32".into()))?,
             ];
             let bias_is_f32 = bias_c.dtype() == DType::F32;
-            if !bias_is_f32 && bias_c.dtype() != DType::Fp16 {
-                bias_c = to_dtype(ctx, &bias_c, DType::Fp16)?;
-            }
+            if !bias_is_f32 && bias_c.dtype() != DType::Fp16 { return Err(Error::Config(format!("CUDA FP16 row_bias must be F32 or FP16, got {}", bias_c.dtype()))); }
+            check_row_bias_sdpa_plan(ctx, q, k, v, &out_target, spec, b, s_q, s_k, h_q, h_kv, d, DType::Fp16, bias_dims, bias_c.dtype())?;
             let req_align =
                 crate::cuda_ffi::cudnn_sdpa_bias_required_alignment(bias_dims[3], bias_is_f32);
             if !cuda.resolve_va(&bias_c)?.is_multiple_of(req_align) {
@@ -2634,7 +2630,7 @@ impl Attention {
                 dims: bias_dims,
                 is_f32: bias_is_f32,
             };
-            let mut executed = cuda.ops().try_cudnn_sdpa_f16_ex(
+            let executed = cuda.ops().try_cudnn_sdpa_f16_ex(
                 cuda.device(),
                 cuda.resolve_va(q)?,
                 cuda.resolve_va(k)?,
@@ -2661,40 +2657,6 @@ impl Attention {
                 cuda.cublas_workspace(),
                 cuda.compute_stream(),
             )?;
-            if !executed && bias_is_f32 {
-                let bias_f16 = to_dtype(ctx, &bias_c, DType::Fp16)?;
-                let f16_key = crate::cuda_ffi::CudnnSdpaBiasKey {
-                    dims: bias_dims,
-                    is_f32: false,
-                };
-                executed = cuda.ops().try_cudnn_sdpa_f16_ex(
-                    cuda.device(),
-                    cuda.resolve_va(q)?,
-                    cuda.resolve_va(k)?,
-                    cuda.resolve_va(v)?,
-                    cuda.resolve_va(&out_target)?,
-                    b as i32,
-                    h_q as i32,
-                    h_kv as i32,
-                    s_q as i32,
-                    s_k as i32,
-                    d as i32,
-                    q.strides()[0] as i64,
-                    q.strides()[1] as i64,
-                    k.strides()[0] as i64,
-                    k.strides()[1] as i64,
-                    v.strides()[0] as i64,
-                    v.strides()[1] as i64,
-                    out_target.strides()[0] as i64,
-                    out_target.strides()[1] as i64,
-                    scale,
-                    spec.causal,
-                    Some((cuda.resolve_va(&bias_f16)?, f16_key)),
-                    ctx.is_capturing(),
-                    cuda.cublas_workspace(),
-                    cuda.compute_stream(),
-                )?;
-            }
             if !executed {
                 return Err(Error::Unsupported(format!(
                     "CUDA FP16 Attention with AttnSpec::row_bias {:?} requires cuDNN 9 Composite Flash SDPA support (B={b}, H_q={h_q}, H_kv={h_kv}, S_q={s_q}, S_k={s_k}, D={d}, causal={})",
@@ -2754,10 +2716,13 @@ impl Attention {
             dtype: DType::Fp16,
             backend: resolved_backend,
             arch: ctx.engine().arch(),
+            aligned_16b: sdpa_tensors_aligned_16b(q, k, v, out, d > 256 || spec.head_gate.is_some()),
+            strides: sdpa_tensor_strides(q, k, v, out, d > 256 || spec.head_gate.is_some()),
+            bias_dims: None,
+            bias_dtype: None,
         };
         let sdpa_caps = ctx.engine().cuda_sdpa_caps();
-        let selected_kernel = crate::toolkit::plan::select_cuda_sdpa_kernel(&sdpa_desc, &sdpa_caps)
-            .map_err(Error::Unsupported)?;
+        let selected_kernel = ctx.resolve_cuda_sdpa_kernel(&sdpa_desc, &sdpa_caps)?;
 
         let need_contiguous_out = d > 256 || spec.head_gate.is_some();
         let (mut out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
@@ -2823,6 +2788,7 @@ impl Attention {
 
             match effective_kernel {
                 SdpaKernelChoice::CudnnSdpaCausal => {
+                    ensure_causal_sdpa_batch_stride_ok("FP16", b, s_q, s_k, q, &k_mha, &v_mha, &out_target)?;
                     cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
                         cuda.resolve_va(q)?,
                         cuda.resolve_va(&k_mha)?,
@@ -3385,6 +3351,39 @@ pub(crate) fn effective_policy_tokens(spec: &AttnSpec<'_>, s_q: usize, s_k: usiz
     let eff_q = spec.global_seq_len.unwrap_or(s_q);
     let eff_k = spec.global_kv_seq_len.unwrap_or(s_k);
     eff_q.min(eff_k)
+}
+
+/// Guard against non-contiguous batch strides when dispatching `flash_attention_d128_causal`
+/// or `cudnn_sdpa_causal_*` (whose C ABI indexes batch `b` via `b * seq * seq_stride`).
+/// Allows `b == 1` (including Qwen's sequence-narrowed prefix slices) and packed-QKV views
+/// (`strides[0] == seq * strides[1]`), while refusing `b > 1` sequence-narrowed or broadcasted
+/// views that would otherwise silently mis-index batch `b >= 1`.
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+fn causal_sdpa_batch_stride_ok(
+    b: usize, s_q: usize, s_k: usize,
+    q_strides: &[usize], k_strides: &[usize], v_strides: &[usize], o_strides: &[usize],
+) -> bool {
+    b == 1
+        || (s_q.checked_mul(q_strides[1]) == Some(q_strides[0])
+            && s_k.checked_mul(k_strides[1]) == Some(k_strides[0])
+            && s_k.checked_mul(v_strides[1]) == Some(v_strides[0])
+            && s_q.checked_mul(o_strides[1]) == Some(o_strides[0]))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn ensure_causal_sdpa_batch_stride_ok(
+    dtype_label: &'static str, b: usize, s_q: usize, s_k: usize,
+    q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor,
+) -> Result<()> {
+    if causal_sdpa_batch_stride_ok(b, s_q, s_k, q.strides(), k.strides(), v.strides(), out.strides()) {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "CUDA causal {dtype_label} SDPA requires batch-contiguous strides for B={b} > 1 (q={:?}, k={:?}, v={:?}, out={:?}); call contiguous(ctx) first",
+        q.strides(), k.strides(), v.strides(), out.strides()
+    )))
 }
 
 /// Whether `Attention::forward_cuda_into` should auto-route single-head `d > 256` attention
@@ -4016,7 +4015,9 @@ mod gqa_tests {
         let body = &src[start..end];
 
         // 1. In the `row_bias` branch, no `resolve_va(q)` / `resolve_va(&out_target)` may occur
-        //    before `contiguous(ctx, bias)` or `ctx.alloc(bias_c.shape()` or before `to_dtype(ctx, &bias_c`.
+        //    before `contiguous(ctx, bias)` or `ctx.alloc(bias_c.shape()`, FP32 row_bias must
+        //    NEVER be silently downcast to BF16/FP16 on 801 decline, and all CUDA SDPA paths
+        //    must route through `ctx.resolve_cuda_sdpa_kernel` (never bypassing the selector).
         let bias_start = body
             .find("if let Some(bias) = spec.row_bias")
             .expect("row_bias branch");
@@ -4033,13 +4034,12 @@ mod gqa_tests {
                 && !bias_branch[..bias_align_alloc].contains("resolve_va(&out_target)"),
             "row_bias branch must not resolve Q/out VAs before bias contiguous/alignment allocs"
         );
-        let bias_to_bf16 = bias_branch
-            .find("to_dtype(ctx, &bias_c, DType::Bf16)")
-            .expect("row_bias BF16 retry");
         assert!(
-            bias_branch[bias_to_bf16..].contains("resolve_va(q)")
-                && bias_branch[bias_to_bf16..].contains("resolve_va(&out_target)"),
-            "row_bias BF16 retry must re-resolve Q/out VAs after to_dtype allocation"
+            !body.contains("to_dtype(ctx, &bias_c")
+                && !body.contains("use_cudnn_for_dense_sdpa(")
+                && !body.contains("should_use_fp16_accum_sdpa(")
+                && !body.contains("select_sdpa_backend("),
+            "BF16/FP16 CUDA attention must never downcast FP32 row_bias or bypass resolve_cuda_sdpa_kernel"
         );
 
         // 2. In the non-causal `d <= 256` Cat-B/dense dispatch branch, NEVER resolve Q/K/V/out
@@ -4261,5 +4261,232 @@ mod gqa_tests {
             assert!(dist_tape.ops.iter().any(|o| o.op_name == op), "missing {op}");
         }
         assert!(dist_tape.collective_bytes_per_rank.iter().all(|&b| b > 0));
+    }
+
+    #[test]
+    fn causal_sdpa_batch_stride_guard_accepts_packed_qkv_and_refuses_noncontiguous_batch() {
+        let (h, d) = (4usize, 128usize);
+        let hd = h * d;
+        // b = 1 allows sequence-narrowed views (Qwen prefix segment slicing).
+        assert!(causal_sdpa_batch_stride_ok(1, 64, 192, &[1024 * hd, hd, d, 1], &[1024 * hd, hd, d, 1], &[1024 * hd, hd, d, 1], &[64 * hd, hd, d, 1]));
+        // b = 2 accepts contiguous and packed-QKV (batch_stride == S * seq_stride).
+        let q_packed = [64 * 3 * hd, 3 * hd, d, 1];
+        let kv_contig = [128 * hd, hd, d, 1];
+        let o_contig = [64 * hd, hd, d, 1];
+        assert!(causal_sdpa_batch_stride_ok(2, 64, 128, &q_packed, &kv_contig, &kv_contig, &o_contig));
+        // b = 2 refuses sequence-narrowed non-contiguous batch stride and zero-broadcasted batch stride.
+        assert!(!causal_sdpa_batch_stride_ok(2, 64, 128, &[128 * hd, hd, d, 1], &kv_contig, &kv_contig, &o_contig));
+        assert!(!causal_sdpa_batch_stride_ok(2, 64, 128, &q_packed, &[0, hd, d, 1], &kv_contig, &o_contig));
+    }
+
+    #[cfg(feature = "cuda")]
+    fn make_deterministic_bf16_f32(len: usize, seed: u64) -> Vec<f32> {
+        use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..len).map(|_| {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            bf16_bits_to_f32(f32_to_bf16_bits((((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 1.4))
+        }).collect()
+    }
+
+    /// Exact F32-accumulated BF16 bottom-right causal SDPA reference matching
+    /// `qwen_image_2::block_causal_sdpa_segment_bf16(..., start=sk-sq, end=sk, key_end=sk, is_causal=true)`
+    /// extended across batch `0..b`.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn block_causal_sdpa_reference_bf16(
+        q_f32: &[f32], k_f32: &[f32], v_f32: &[f32], b: usize, sq: usize, sk: usize, heads: usize, head_dim: usize,
+    ) -> Vec<f32> {
+        use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+        assert!(sq <= sk, "block_causal_sdpa_reference_bf16 requires sq <= sk");
+        let (start, stride, scale) = (sk - sq, heads * head_dim, 1.0_f32 / (head_dim as f32).sqrt());
+        let (mut out, mut scores, mut acc) = (vec![0.0_f32; b * sq * stride], vec![f32::NEG_INFINITY; sk], vec![0.0_f32; head_dim]);
+        for bi in 0..b {
+            let (q_b, k_b, v_b) = (&q_f32[bi * sq * stride..], &k_f32[bi * sk * stride..], &v_f32[bi * sk * stride..]);
+            let o_b = &mut out[bi * sq * stride..(bi + 1) * sq * stride];
+            for q_rel in 0..sq {
+                let k_limit = (start + q_rel + 1).min(sk);
+                for h in 0..heads {
+                    let qr = &q_b[q_rel * stride + h * head_dim..][..head_dim];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (kp, slot) in scores.iter_mut().enumerate().take(k_limit) {
+                        let kr = &k_b[kp * stride + h * head_dim..][..head_dim];
+                        let s: f32 = qr.iter().zip(kr).map(|(a, x)| a * x).sum::<f32>() * scale;
+                        *slot = s;
+                        max_s = max_s.max(s);
+                    }
+                    acc.fill(0.0);
+                    if max_s.is_finite() {
+                        let mut denom = 0.0_f32;
+                        for s in scores.iter_mut().take(k_limit) {
+                            *s = if s.is_finite() { let e = (*s - max_s).exp(); denom += e; e } else { 0.0 };
+                        }
+                        let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                        for (kp, &p) in scores.iter().enumerate().take(k_limit) {
+                            if p == 0.0 { continue; }
+                            let vr = &v_b[kp * stride + h * head_dim..][..head_dim];
+                            for (a, &v) in acc.iter_mut().zip(vr) { *a += (p * inv) * v; }
+                        }
+                    }
+                    for (d_slot, &val) in o_b[q_rel * stride + h * head_dim..][..head_dim].iter_mut().zip(acc.iter()) {
+                        *d_slot = bf16_bits_to_f32(f32_to_bf16_bits(val));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_flash_causal_test_ctx(scratch_bytes: usize) -> StepCtx {
+        use std::sync::Arc;
+        use crate::v1::adapter::AttentionPolicy;
+        use crate::v1::engine::{Engine, EngineConfig};
+        let engine = Engine::cuda(EngineConfig::default()).expect("live CUDA GPU + sidecar required");
+        let policy = AttentionPolicy::auto().with_backend(AttentionBackend::FlashAttention).with_exact_backend(AttentionBackend::FlashAttention);
+        StepCtx::with_engine(Arc::clone(&engine), scratch_bytes).expect("StepCtx::with_engine").with_attn_policy(policy)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_parity_against_block_causal_reference() {
+        let (ctx, d) = (cuda_flash_causal_test_ctx(64 * 1024 * 1024), 128usize);
+        let check_parity = |label: &str, got: &[f32], expected: &[f32]| {
+            let (mut max_abs, mut sq_err, mut sq_ref) = (0.0_f32, 0.0_f64, 0.0_f64);
+            for (&g, &r) in got.iter().zip(expected.iter()) {
+                assert!(g.is_finite(), "{label}: non-finite output {g}");
+                let diff = (g - r).abs();
+                max_abs = max_abs.max(diff);
+                sq_err += f64::from(diff) * f64::from(diff);
+                sq_ref += f64::from(r) * f64::from(r);
+            }
+            let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt() as f32;
+            assert!(max_abs <= 2e-2 && rel_l2 < 1e-2, "{label}: max_abs_diff={max_abs}, rel_l2={rel_l2}");
+        };
+        for (i, &(b, sq, sk, h)) in [(1usize, 64usize, 64usize, 4usize), (1, 37, 37, 4), (1, 64, 192, 4), (1, 45, 113, 4), (1, 1, 97, 4), (2, 64, 64, 4), (2, 73, 137, 4)].iter().enumerate() {
+            ctx.begin_step();
+            let seed = 0x5194_0000_u64 + (i as u64) * 16;
+            let (qf, kf, vf) = (make_deterministic_bf16_f32(b * sq * h * d, seed), make_deterministic_bf16_f32(b * sk * h * d, seed + 1), make_deterministic_bf16_f32(b * sk * h * d, seed + 2));
+            let (q, k, v) = (ctx.from_host_f32_as_bf16(&qf, [b, sq, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&kf, [b, sk, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vf, [b, sk, h, d]).unwrap());
+            let scope = crate::v1::telemetry::enter_scope();
+            let out = Attention::new(h, d).forward(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true)).unwrap();
+            assert_eq!((scope.snapshot().attn_fa2_causal_d128, scope.snapshot().attn_cudnn9_causal), (1, 0), "({b},{sq},{sk},{h}) must run flash_attention_d128_causal");
+            drop(scope);
+            check_parity(&format!("({b},{sq},{sk},{h})"), &ctx.to_host_f32(&out).unwrap(), &block_causal_sdpa_reference_bf16(&qf, &kf, &vf, b, sq, sk, h, d));
+        }
+        // Packed-QKV strided layout (`b=2`, `seq_stride = 3*H*D`, `batch_stride = S*seq_stride`).
+        ctx.begin_step();
+        let (b, s, h) = (2usize, 64usize, 4usize);
+        let qkv_f = make_deterministic_bf16_f32(b * s * (3 * h) * d, 0x5194_9999);
+        let qkv = ctx.from_host_f32_as_bf16(&qkv_f, [b, s, 3 * h, d]).unwrap();
+        let (qv, kv, vv) = (qkv.narrow(2, 0, h).unwrap(), qkv.narrow(2, h, h).unwrap(), qkv.narrow(2, 2 * h, h).unwrap());
+        let scope = crate::v1::telemetry::enter_scope();
+        let out_s = Attention::new(h, d).forward(&ctx, &qv, &kv, &vv, AttnSpec::new().with_causal(true)).unwrap();
+        assert_eq!(scope.snapshot().attn_fa2_causal_d128, 1);
+        drop(scope);
+        let slice = |off: usize| -> Vec<f32> {
+            let mut buf = Vec::with_capacity(b * s * h * d);
+            for bi in 0..b { for si in 0..s { let p = ((bi * s + si) * (3 * h) + off) * d; buf.extend_from_slice(&qkv_f[p..p + h * d]); } }
+            buf
+        };
+        check_parity("packed-QKV b=2", &ctx.to_host_f32(&out_s).unwrap(), &block_causal_sdpa_reference_bf16(&slice(0), &slice(h), &slice(2 * h), b, s, s, h, d));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_refuses_sq_gt_sk_and_noncontiguous_batch() {
+        let ctx = cuda_flash_causal_test_ctx(32 * 1024 * 1024);
+        ctx.begin_step();
+        let (h, d, sq_bad, sk_bad) = (4usize, 128usize, 65usize, 64usize);
+        let (q_bad, k_bad, v_bad) = (ctx.from_host_f32_as_bf16(&vec![0.25_f32; sq_bad * h * d], [1, sq_bad, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; sk_bad * h * d], [1, sk_bad, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; sk_bad * h * d], [1, sk_bad, h, d]).unwrap());
+        let out_sent = ctx.from_host_f32_as_bf16(&vec![1.0_f32; sq_bad * h * d], [1, sq_bad, h, d]).unwrap();
+        assert!(matches!(Attention::new(h, d).forward(&ctx, &q_bad, &k_bad, &v_bad, AttnSpec::new().with_causal(true)), Err(Error::Unsupported(_))));
+
+        ctx.engine().bind_current_thread_context().unwrap();
+        let cuda = ctx.engine().cuda_inner().unwrap();
+        let (q_va, k_va, v_va, out_va) = (cuda.resolve_va(&q_bad).unwrap(), cuda.resolve_va(&k_bad).unwrap(), cuda.resolve_va(&v_bad).unwrap(), cuda.resolve_va(&out_sent).unwrap());
+        let (st, sc) = ((h * d) as i64, 1.0_f32 / (d as f32).sqrt());
+        assert!(matches!(cuda.ops().flash_sdpa_d128_causal(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, cuda.compute_stream()), Err(Error::Unsupported(_))));
+        assert!(matches!(cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, Some(cuda.cublas_workspace()), cuda.compute_stream()), Err(Error::Unsupported(_))));
+        let raw_rc = cuda.ops().raw_flash_sdpa_d128_causal_rc(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, cuda.compute_stream()).unwrap();
+        assert_eq!(raw_rc, 801, "flash_attention_d128_causal must return cudaErrorNotSupported (801) for sq > sk");
+        assert!(ctx.to_host_f32(&out_sent).unwrap().iter().all(|&x| (x - 1.0).abs() < 1e-3), "refused sq > sk must not zero output");
+
+        let (q_full, k_full, v_full) = (ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap());
+        let q_nc = q_full.narrow(1, 0, 64).unwrap();
+        assert!(matches!(Attention::new(h, d).forward(&ctx, &q_nc, &k_full, &v_full, AttnSpec::new().with_causal(true)), Err(Error::Unsupported(_))));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_graph_capture_replay_bit_exact() {
+        use crate::v1::graph::{GraphKey, GraphRunOutcome, StepGraph, geometry_hash};
+        let mut ctx = cuda_flash_causal_test_ctx(64 * 1024 * 1024);
+        let (b, sq, sk, h, d) = (2usize, 73usize, 137usize, 4usize, 128usize);
+        let (q, k, v) = (ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sq * h * d, 0xCA05_0001), [b, sq, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sk * h * d, 0xCA05_0002), [b, sk, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sk * h * d, 0xCA05_0003), [b, sk, h, d]).unwrap());
+        let (mut out_eager, mut out_graph, attn) = (ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), Attention::new(h, d));
+
+        ctx.begin_step();
+        let s_eager = crate::v1::telemetry::enter_scope();
+        attn.forward_into(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_eager).unwrap();
+        assert_eq!((s_eager.snapshot().attn_fa2_causal_d128, s_eager.snapshot().attn_cudnn9_causal), (1, 0));
+        drop(s_eager);
+        let (eager_bytes, eager_f32) = (ctx.to_host_bytes(&out_eager).unwrap(), ctx.to_host_f32(&out_eager).unwrap());
+        let zeros = vec![0u8; eager_bytes.len()];
+
+        let (mut graph, key) = (StepGraph::new(true), GraphKey::new(0, 0, geometry_hash(&[b, sq, sk, h, d])));
+        ctx.begin_step();
+        assert_eq!(graph.run(&mut ctx, key, |c| attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph)).unwrap(), GraphRunOutcome::Warmup);
+        ctx.upload_bf16_into(&mut out_graph, &zeros).unwrap();
+        ctx.begin_step();
+        let s_cap = crate::v1::telemetry::enter_scope();
+        assert_eq!(graph.run(&mut ctx, key, |c| { assert!(c.is_capturing()); attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph) }).unwrap(), GraphRunOutcome::Captured);
+        assert_eq!((s_cap.snapshot().attn_fa2_causal_d128, s_cap.snapshot().attn_cudnn9_causal), (1, 0));
+        drop(s_cap);
+        ctx.upload_bf16_into(&mut out_graph, &zeros).unwrap();
+        ctx.begin_step();
+        assert_eq!(graph.run(&mut ctx, key, |_| panic!("captured graph must replay without re-running closure")).unwrap(), GraphRunOutcome::Replayed);
+
+        let (replay_bytes, replay_f32) = (ctx.to_host_bytes(&out_graph).unwrap(), ctx.to_host_f32(&out_graph).unwrap());
+        let graph_max_abs_diff = eager_f32.iter().zip(replay_f32.iter()).map(|(a, x)| (a - x).abs()).fold(0.0_f32, f32::max);
+        assert_eq!(graph_max_abs_diff, 0.0, "expected bit-exact graph replay (got {graph_max_abs_diff})");
+        assert_eq!(replay_bytes, eager_bytes, "graph replay BF16 bytes must match eager bit-for-bit");
+        graph.clear_and_destroy(ctx.engine());
+    }
+
+    #[test]
+    fn dry_run_row_bias_tag_and_step_ctx_obeys_bound_sdpa_plan() {
+        use std::sync::Arc;
+        use crate::kernels::SmArch;
+        use crate::toolkit::plan::{CudaSdpaCaps, DevicePrepPlan, ParsedVendorPlanTag, SdpaKernelChoice, SdpaKernelDesc, WorkspaceQuery, WorkspaceResolution, WorkspaceResolutionDetail, WorkspaceResolver, parse_vendor_plan_tag, resolve_cuda_vendor_workspace_detail_with, sdpa_packed_strides};
+        let eng = crate::v1::engine::Engine::dry_run(SmArch::Sm120, 1, 0);
+        let ctx = StepCtx::with_engine(Arc::clone(&eng), 1 << 20).unwrap().with_attn_policy(crate::v1::adapter::AttentionPolicy { backend: AttentionBackend::BlockSparseInt8Mma, exact_backend: AttentionBackend::Auto, protected_prefix: 16, ..crate::v1::adapter::AttentionPolicy::auto() });
+        ctx.begin_step();
+        let (q, k, v, bias) = (ctx.alloc([1, 16, 4, 128], DType::Bf16).unwrap(), ctx.alloc([1, 32, 4, 128], DType::Bf16).unwrap(), ctx.alloc([1, 32, 4, 128], DType::Bf16).unwrap(), ctx.alloc([1, 4, 16, 32], DType::F32).unwrap());
+        let (qs, ks, vs) = (ctx.alloc([1, 64, 4, 128], DType::Bf16).unwrap(), ctx.alloc([1, 64, 4, 128], DType::Bf16).unwrap(), ctx.alloc([1, 64, 4, 128], DType::Bf16).unwrap());
+        let _ = (Attention::new(4, 128).forward(&ctx, &q, &k, &v, AttnSpec::new().with_row_bias(&bias)).unwrap(), Attention::new(4, 128).forward(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true)).unwrap(), Attention::new(4, 128).forward(&ctx, &qs, &ks, &vs, AttnSpec::new()).unwrap());
+        let tape = eng.finish_dry_run_tape().unwrap();
+        let bias_tag = tape.ops[0].vendor_plan_tag.as_deref().expect("bias sdpa tag");
+        let pref_tag = tape.ops.iter().find(|o| o.op_name == "sdpa.out0").and_then(|o| o.vendor_plan_tag.as_deref()).expect("protected-prefix sdpa.out0 tag");
+        assert!(bias_tag.contains("bias=1,bias_shape=1x4x16x32,bias_dtype=f32") && matches!(parse_vendor_plan_tag(bias_tag), Ok(ParsedVendorPlanTag::Sdpa { has_bias: true, bias_dims: Some([1, 4, 16, 32]), bias_dtype: Some(DType::F32), .. })) && pref_tag.contains("sq=16,sk=64") && pref_tag.contains("backend=auto"));
+        struct Rebound(bool);
+        impl WorkspaceResolver for Rebound {
+            fn resolve_workspace(&self, q: &WorkspaceQuery) -> WorkspaceResolution { self.resolve_workspace_detail(q).into_resolution() }
+            fn resolve_workspace_detail(&self, q: &WorkspaceQuery) -> WorkspaceResolutionDetail { resolve_cuda_vendor_workspace_detail_with(q, SmArch::Sm120, CudaSdpaCaps::for_arch(SmArch::Sm120, true), true, |_| Ok(self.0.then_some(4096)), |_, _| Ok(Some(65536))) }
+        }
+        let (plan1, plan2, live_eng, caps) = (Arc::new(DevicePrepPlan::prepare(&tape, &Rebound(false), 1).sdpa_bindings()), Arc::new(DevicePrepPlan::prepare(&tape, &Rebound(true), 1).sdpa_bindings()), crate::v1::engine::Engine::cpu(SmArch::Sm120), CudaSdpaCaps::for_arch(SmArch::Sm120, true));
+        let weak1 = Arc::downgrade(&plan1);
+        live_eng.set_planned_sdpa_bindings(Some(plan1));
+        let cached_ctx = StepCtx::with_engine(Arc::clone(&live_eng), 1 << 20).unwrap();
+        let desc = SdpaKernelDesc { b: 1, sq: 16, sk: 32, hq: 4, hkv: 4, d: 128, causal: true, has_bias: false, dtype: DType::Bf16, backend: AttentionBackend::Auto, arch: SmArch::Sm120, aligned_16b: true, strides: sdpa_packed_strides(16, 32, 4, 4, 128), bias_dims: None, bias_dtype: None };
+        let pref_desc = SdpaKernelDesc { sq: 16, sk: 64, causal: false, strides: [32768, 512, 32768, 512, 32768, 512, 32768, 512], ..desc };
+        assert_eq!((cached_ctx.resolve_cuda_sdpa_kernel(&desc, &caps).unwrap().kernel, cached_ctx.resolve_cuda_sdpa_kernel(&pref_desc, &caps).unwrap().kernel), (SdpaKernelChoice::FlashAttentionD128Causal, SdpaKernelChoice::FlashAttentionD128));
+        live_eng.set_planned_sdpa_bindings(None);
+        assert!(weak1.upgrade().is_none(), "cached StepCtx must not retain Request 1 PlannedSdpaBindings");
+        live_eng.set_planned_sdpa_bindings(Some(plan2));
+        assert_eq!((cached_ctx.resolve_cuda_sdpa_kernel(&desc, &caps).unwrap().kernel, cached_ctx.resolve_cuda_sdpa_kernel(&pref_desc, &caps).unwrap().kernel), (SdpaKernelChoice::CudnnSdpaCausal, SdpaKernelChoice::CudnnSdpa));
     }
 }

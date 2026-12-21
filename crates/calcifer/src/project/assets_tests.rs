@@ -6,10 +6,14 @@ use serde_json::json;
 #[test]
 fn typed_blank_media_persists_and_tool_removal_keeps_its_words() {
     let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "project::assets::tests::typed_nodes_fixture", "--nocapture"])
         .env("COZY_TYPED_NODE_ROOT", root.path())
-        .env("TENSORFS_HOME", root.path().join("tensorfs"))
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("LOCALAPPDATA", &home_dir)
         .output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
