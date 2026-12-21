@@ -560,8 +560,14 @@ impl HunyuanDecoderLayerDense {
                 let mut k_out = as_ctx.alloc([b, s_q, self.num_kv_heads, self.head_dim], x.dtype())?;
                 let mut v_out = as_ctx.alloc([b, s_q, self.num_kv_heads, self.head_dim], x.dtype())?;
                 as_ctx.scope(|ps| {
-                    let xn = self.input_layernorm.forward(ps, x)?;
-                    let qkv = self.qkv_proj.forward(ps, &xn)?;
+                    // Scope `xn` strictly around `qkv_proj` via `scoped_out` + `forward_into` so
+                    // the `[B, S, hidden]` pre-norm buffer is reclaimed before `parts[0].contiguous`
+                    // allocates `[B, S, H, D]` (saves 132 MiB peak activation scratch at 4 MP).
+                    let qkv_dim = self.num_kv_heads * (self.num_kv_groups + 2) * self.head_dim;
+                    let qkv = ps.scoped_out([b, s_q, qkv_dim], x.dtype(), |qs, qkv_dst| {
+                        let xn = self.input_layernorm.forward(qs, x)?;
+                        self.qkv_proj.forward_into(qs, &xn, qkv_dst)
+                    })?;
                     let qkv_5d = qkv.view([
                         b,
                         s_q,
@@ -587,7 +593,9 @@ impl HunyuanDecoderLayerDense {
                 if self.use_qk_norm {
                     as_ctx.scope(|ns| {
                         let qn = self.query_layernorm.forward(ns, &q_out)?;
-                        copy_into(ns, &qn, &mut q_out)?;
+                        copy_into(ns, &qn, &mut q_out)
+                    })?;
+                    as_ctx.scope(|ns| {
                         let kn = self.key_layernorm.forward(ns, &k_out)?;
                         copy_into(ns, &kn, &mut k_out)
                     })?;
