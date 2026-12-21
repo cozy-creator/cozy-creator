@@ -11993,6 +11993,10 @@ mod tests {
     }
 
     fn build_synthetic_flux2_header_cbor() -> Vec<u8> {
+        build_synthetic_flux2_header_cbor_named("transformer")
+    }
+
+    fn build_synthetic_flux2_header_cbor_named(component: &str) -> Vec<u8> {
         let model = Flux2Model::dev();
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
@@ -12018,7 +12022,7 @@ mod tests {
             length: cursor,
         };
         let comp = Component {
-            name: "transformer".into(),
+            name: component.into(),
             class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
             config: Config::new(),
             tensors,
@@ -12054,6 +12058,23 @@ mod tests {
             assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Flux 2 weights");
             assert_eq!(session.constructions.contains_key("c1"), expected_ok);
         }
+        // Hunyuan Image 3's Canvas image tool binds only `image.models.full` when turbo is off.
+        // Foreign weights under its `model` component must not fall through to detection.
+        let path = dir.path().join("renamed.cozytensors");
+        fs::write(&path, build_synthetic_flux2_header_cbor_named("model")).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "hunyuan_image_3:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+        let binding = &mut load.models[0];
+        binding.application = "hunyuan_image_3:app".into();
+        binding.model_parameter_name = "full".into();
+        binding.model_binding_path = "image.models.full".into();
+        binding.components = vec!["model".into()];
+        let reply = session.handle_command(Command::Load(load)).unwrap();
+        assert!(!reply.ok, "Hunyuan Image 3 `full` accepted FLUX.2 weights");
+        assert!(!session.constructions.contains_key("c1"));
     }
 
     fn sample_start_command() -> Command {

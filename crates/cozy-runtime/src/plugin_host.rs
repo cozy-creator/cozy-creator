@@ -503,7 +503,7 @@ impl DeclaredTransformer {
                     .any(|(_, names)| names.contains(&"transformer")))
             {
                 "transformer"
-            } else if name == "model" && slot.components == ["model"] {
+            } else if slot.components == ["model"] {
                 "model"
             } else {
                 return None;
