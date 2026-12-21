@@ -1552,17 +1552,16 @@ impl GpuMemoryManager {
         self.set_upcoming_region_order(&[]);
     }
 
-    /// Partition an ordered block sequence `regions` into a permanently resident
-    /// [`PinClass::LoopPrefix`] prefix (`0..K`) and ring-streamed [`PinClass::StreamTail`] tail
-    /// (`K..N`) against `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
+    /// Request that an ordered block sequence `regions` keep a [`PinClass::LoopPrefix`] prefix
+    /// (`0..K`) resident and stream a [`PinClass::StreamTail`] tail (`K..N`) within
+    /// `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
     ///
     /// - If `sum(regions) <= budget_bytes`, ALL regions `0..N` are classified `LoopPrefix`
     ///   (`full_resident = true`, `streamed_count = 0`).
-    /// - Otherwise, pins the maximum prefix `0..K` such that
-    ///   `sum(0..K) + max(K..N) <= budget_bytes`, classifying `K..N` as `StreamTail`.
-    /// - Persists directly on the [`WeightRegion`]s (independent of whether a [`LoopPlan`] is
-    ///   currently armed) so Belady-optimal prefix retention survives warmup, CUDA Graph capture,
-    ///   and warm Request #2 after downstream VAE decode.
+    /// - Otherwise, the largest prefix `0..K` such that `sum(0..K) + max(K..N) <= budget_bytes`.
+    /// - A request, not an override: varena stays the authority. A [`LoopPlan`] activation that
+    ///   finds the phase over its live budget recomputes the classes, and reclaim may still evict
+    ///   the prefix under pressure.
     pub fn pin_loop_prefix(&self, regions: &[RegionId], budget_bytes: usize) -> PrefixPinSummary {
         self.pin_loop_prefix_with_stream_slots(regions, budget_bytes, 1)
     }
@@ -1589,21 +1588,7 @@ impl GpuMemoryManager {
             }
             out
         };
-        let group_id = next_id();
-        self.apply_loop_prefix_inner(group_id, &resolved, budget_bytes, stream_slots, true)
-    }
-
-    /// Convenience variant of [`Self::pin_loop_prefix`] deriving `budget_bytes` automatically from
-    /// this manager's current `usable_capacity_bytes() - reserve_activation_bytes`.
-    pub fn pin_loop_prefix_auto(
-        &self,
-        regions: &[RegionId],
-        reserve_activation_bytes: usize,
-    ) -> PrefixPinSummary {
-        let budget = self
-            .usable_capacity_bytes()
-            .saturating_sub(reserve_activation_bytes);
-        self.pin_loop_prefix(regions, budget)
+        self.apply_loop_prefix_auto(next_id(), &resolved, budget_bytes, stream_slots)
     }
 
     /// Compute live weight budget available for automatic `LoopPlan` prefix partitioning:
@@ -1635,17 +1620,6 @@ impl GpuMemoryManager {
         budget_bytes: usize,
         stream_slots: usize,
     ) -> PrefixPinSummary {
-        self.apply_loop_prefix_inner(group_id, regions, budget_bytes, stream_slots, false)
-    }
-
-    fn apply_loop_prefix_inner(
-        &self,
-        group_id: u64,
-        regions: &[Arc<WeightRegion>],
-        budget_bytes: usize,
-        stream_slots: usize,
-        explicit: bool,
-    ) -> PrefixPinSummary {
         let n = regions.len();
         if n == 0 {
             return PrefixPinSummary::default();
@@ -1664,6 +1638,9 @@ impl GpuMemoryManager {
                     suffix_max[i] = suffix_max[i + 1].max(sizes[i]);
                 }
                 // Find maximum prefix `k < n` where `prefix_sum + slots * suffix_max[k] <= budget_bytes`.
+                // `suffix_max` shrinks as `k` grows, so a longer prefix can fit after a shorter one
+                // does not (a large shared region ahead of small blocks): scan until the prefix
+                // alone exceeds the budget.
                 let mut prefix_sum = 0usize;
                 let mut best_k = 0usize;
                 let mut best_prefix_bytes = 0usize;
@@ -1674,10 +1651,11 @@ impl GpuMemoryManager {
                         best_k = k;
                         best_prefix_bytes = prefix_sum;
                         best_window = window;
-                    } else {
-                        break;
                     }
                     prefix_sum = prefix_sum.saturating_add(sizes[k]);
+                    if prefix_sum > budget_bytes {
+                        break;
+                    }
                 }
                 (
                     best_k,
@@ -1694,21 +1672,12 @@ impl GpuMemoryManager {
             } else {
                 PinClass::StreamTail
             };
-            if explicit {
-                reg.set_pin_class(class);
-                reg.set_loop_order(Some(LoopOrderTag {
-                    group_id,
-                    index: idx,
-                    total: n,
-                }));
-            } else {
-                reg.set_pin_class_auto(class);
-                reg.set_loop_order_if_unset(LoopOrderTag {
-                    group_id,
-                    index: idx,
-                    total: n,
-                });
-            }
+            reg.set_pin_class_auto(class);
+            reg.set_loop_order_if_unset(LoopOrderTag {
+                group_id,
+                index: idx,
+                total: n,
+            });
         }
 
         PrefixPinSummary {

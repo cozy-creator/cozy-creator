@@ -4432,3 +4432,34 @@ fn warm_reclaim_watermark_handles_preexisting_completions_and_excluded_capture_d
         );
     }
 }
+
+#[test]
+fn prefix_request_fills_nonmonotonic_budget_and_varena_redecides() {
+    // #5295's live request puts a shared region larger than the blocks first. The old scan
+    // stopped at k = 0 (window 2 x 10 MiB > 18 MiB) although three regions fit.
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    let shared = mgr
+        .weight_region(10 * MIB, Arc::new(MockWeightSource::new(0)), None, None)
+        .unwrap();
+    let (_, blocks) = mock_loop_blocks(&mgr, 40);
+    let ids: Vec<RegionId> = std::iter::once(shared.id())
+        .chain(blocks.iter().map(|r| r.id()))
+        .collect();
+    let summary = mgr.pin_loop_prefix_with_stream_slots(&ids, 18 * MIB, 2);
+    assert_eq!(
+        summary.pinned_count, 3,
+        "shared + 2 blocks + 2 x 2 MiB slots fill 18 MiB"
+    );
+
+    // A request, not an override: varena's own plan re-decides from live state (80 MiB of
+    // blocks on a 64 MiB device). The explicit pin kept the request's 2 blocks.
+    let plan = LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), blocks.clone())])
+        .unwrap();
+    plan.activate("denoise").unwrap();
+    let prefix = blocks
+        .iter()
+        .take_while(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
+        .count();
+    assert!(prefix >= 30, "varena's own prefix: {prefix}");
+}
