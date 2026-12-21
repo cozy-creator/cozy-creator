@@ -528,6 +528,23 @@ where
     all_descs.extend(extra_input_descs.iter().cloned());
 
     let graph = Net::record_with_slot(config.weight_slot.clone(), &all_descs, resolver, forward)?;
+    // Reject incompatible vector fields before allocating or evaluating any step.
+    // Matching byte counts alone would also accept, for example, [2, 1] for [1, 2].
+    let out_val = graph.outputs[0];
+    let velocity_desc = graph.value_desc(out_val).ok_or_else(|| AuthorError::InvalidOp {
+        op: "run_diffusion_loop".to_owned(),
+        detail: "missing velocity descriptor".to_owned(),
+    })?;
+    if velocity_desc.shape != config.latent_shape {
+        return Err(AuthorError::InvalidShape {
+            op: "run_diffusion_loop".to_owned(),
+            detail: format!(
+                "velocity shape {:?} does not match latent shape {:?}",
+                velocity_desc.shape, config.latent_shape
+            ),
+        });
+    }
+    let velocity_bytes = velocity_desc.byte_len()?;
     let ladder = compile_plan_for(&graph, backend, &config.hw_budget)?;
 
     let mut latent_f32 = match &config.initial_latent {
@@ -555,34 +572,46 @@ where
     let cancel = callbacks.cancel_token();
     let latent_val = graph.inputs[0];
     let extra_val_ids = &graph.inputs[1..];
-    let out_val = graph.outputs[0];
-    let out_dtype = graph
-        .value_desc(out_val)
-        .ok_or_else(|| AuthorError::InvalidOp {
-            op: "run_diffusion_loop".to_owned(),
-            detail: "missing output descriptor".to_owned(),
-        })?
-        .dtype;
-
     let mut residency_modes = Vec::with_capacity(total_steps);
     let mut step_downs_total = 0usize;
     let mut total_allocs = 0u64;
     let mut prefix_kv_version = 0u64;
 
-    let mut eval_model = |step_in: &StepInput,
-                          cur_latent: &[f32],
-                          backend: &mut B,
-                          residency_modes: &mut Vec<ResidencyMode>,
-                          step_downs_total: &mut usize,
-                          total_allocs: &mut u64|
-     -> AuthorResult<Vec<f32>> {
-        let mut inputs = build_extra_inputs(step_in, extra_val_ids)?;
-        inputs.insert(latent_val, encode_f32_slice(cur_latent, config.dtype)?);
-        let (exec_out, receipt) = OomStepDownRunner::run(&graph, &ladder, backend, &inputs)?;
-        residency_modes.push(receipt.winning_mode);
-        *step_downs_total = step_downs_total.saturating_add(receipt.step_downs);
-        *total_allocs = total_allocs.saturating_add(exec_out.allocations_during_run);
-        decode_f32_slice(&exec_out.outputs[&out_val], out_dtype)
+    // Both Heun slopes evaluate the same guided vector field, at different latents.
+    let mut velocity_at = |step: StepInput, latent: &[f32]| -> AuthorResult<Vec<f32>> {
+        let mut evaluate = |is_uncond_pass| -> AuthorResult<Vec<f32>> {
+            if cancel.load(Ordering::Acquire) {
+                return Err(AuthorError::Cancelled);
+            }
+            let pass = StepInput { is_uncond_pass, ..step };
+            let mut inputs = build_extra_inputs(&pass, extra_val_ids)?;
+            inputs.insert(latent_val, encode_f32_slice(latent, config.dtype)?);
+            if cancel.load(Ordering::Acquire) {
+                return Err(AuthorError::Cancelled);
+            }
+            let (out, receipt) = OomStepDownRunner::run(&graph, &ladder, backend, &inputs)?;
+            residency_modes.push(receipt.winning_mode);
+            step_downs_total = step_downs_total.saturating_add(receipt.step_downs);
+            total_allocs = total_allocs.saturating_add(out.allocations_during_run);
+            let bytes = out.outputs.get(&out_val).ok_or_else(|| AuthorError::InvalidOp {
+                op: "run_diffusion_loop".to_owned(),
+                detail: "missing velocity output".to_owned(),
+            })?;
+            if bytes.len() as u64 != velocity_bytes {
+                return Err(AuthorError::InvalidShape {
+                    op: "run_diffusion_loop".to_owned(),
+                    detail: format!("expected {velocity_bytes} velocity bytes, got {}", bytes.len()),
+                });
+            }
+            decode_f32_slice(bytes, velocity_desc.dtype)
+        };
+        let mut velocity = evaluate(false)?;
+        if let CfgMode::Sequential { guidance_scale } = config.cfg {
+            for (cond, uncond) in velocity.iter_mut().zip(evaluate(true)?) {
+                *cond = uncond + guidance_scale * (*cond - uncond);
+            }
+        }
+        Ok(velocity)
     };
 
     for step_idx in 0..total_steps {
@@ -604,41 +633,7 @@ where
             prefix_kv_version,
         };
 
-        let pred_cond = eval_model(
-            &cond_step,
-            &latent_f32,
-            backend,
-            &mut residency_modes,
-            &mut step_downs_total,
-            &mut total_allocs,
-        )?;
-
-        let velocity = match config.cfg {
-            CfgMode::Disabled => pred_cond,
-            CfgMode::Sequential { guidance_scale } => {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(AuthorError::Cancelled);
-                }
-                let uncond_step = StepInput {
-                    is_uncond_pass: true,
-                    ..cond_step
-                };
-                let pred_uncond = eval_model(
-                    &uncond_step,
-                    &latent_f32,
-                    backend,
-                    &mut residency_modes,
-                    &mut step_downs_total,
-                    &mut total_allocs,
-                )?;
-                pred_uncond
-                    .iter()
-                    .zip(pred_cond.iter())
-                    .map(|(&u, &c)| u + guidance_scale * (c - u))
-                    .collect()
-            }
-        };
-
+        let velocity = velocity_at(cond_step, &latent_f32)?;
         let dt_f32 = dt as f32;
         match config.schedule.integrator {
             DenoiseIntegrator::FlowMatchEuler => {
@@ -653,18 +648,17 @@ where
                     .map(|(&x, &v)| x + dt_f32 * v)
                     .collect();
                 if sigma_next > 0.0 {
+                    // Conditioning follows the schedule point being sampled. A schedule
+                    // ending above zero has no remaining interval at that endpoint.
+                    let following = sigmas.get(step_idx + 2).copied().unwrap_or(sigma_next);
                     let next_step = StepInput {
+                        step_index: step_idx + 1,
                         sigma: sigma_next,
+                        sigma_next: following,
+                        dt: following - sigma_next,
                         ..cond_step
                     };
-                    let v_next = eval_model(
-                        &next_step,
-                        &x_euler,
-                        backend,
-                        &mut residency_modes,
-                        &mut step_downs_total,
-                        &mut total_allocs,
-                    )?;
+                    let v_next = velocity_at(next_step, &x_euler)?;
                     for ((x, &v0), &v1) in latent_f32
                         .iter_mut()
                         .zip(velocity.iter())
@@ -695,6 +689,156 @@ where
         total_allocations_during_run: total_allocs,
         prefix_kv_version,
     })
+}
+
+#[cfg(test)]
+mod diffusion_tests {
+    use super::*;
+    use crate::author::MemoryWeightResolver;
+    use crate::exec::cuda_backend::LiveExecBackend;
+    use crate::{Engine, kernels::SmArch};
+
+    #[derive(Default)]
+    struct Progress {
+        cancel: Arc<AtomicBool>,
+        calls: Vec<(usize, usize, f64)>,
+    }
+
+    impl RunCallbacks for Progress {
+        fn on_progress(&mut self, step: usize, total: usize, sigma: f64) {
+            self.calls.push((step, total, sigma));
+        }
+
+        fn cancel_token(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.cancel)
+        }
+    }
+
+    fn config() -> DiffusionRunConfig {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 16 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 2,
+            block_compute_ms_hint: 1.0,
+        };
+        DiffusionRunConfig::new([1], DType::F32, 0, 2, budget)
+            .with_schedule(DenoiseSchedule {
+                schedule: TimestepSchedule::from_sigmas(vec![1.0, 0.75, 0.0]).unwrap(),
+                integrator: DenoiseIntegrator::Heun,
+            })
+            .with_cfg(CfgMode::Sequential { guidance_scale: 2.0 })
+            .with_initial_latent(vec![5.0])
+    }
+
+    // Scalar vector field with conditional x+1 and unconditional x-1. All constants
+    // are dyadic, so the independent hand-calculated answers are exact in FP32.
+    fn scalar(
+        cfg: &DiffusionRunConfig,
+        callbacks: &mut Progress,
+        mut observe: impl FnMut(StepInput),
+    ) -> AuthorResult<DiffusionOutcome> {
+        run_diffusion_loop(
+            &[("bias", TensorDesc::contiguous([1], DType::F32))],
+            cfg,
+            &MemoryWeightResolver::new(),
+            &mut LiveExecBackend::new(Engine::cpu(SmArch::Sm120)),
+            callbacks,
+            |net, x| net.add(x[0], x[1]),
+            |step, ids| {
+                observe(*step);
+                let bias = if step.is_uncond_pass { -1.0f32 } else { 1.0 };
+                Ok(BTreeMap::from([(ids[0], bias.to_le_bytes().to_vec())]))
+            },
+        )
+    }
+
+    #[test]
+    fn heun_guides_both_evaluations_and_uses_euler_at_zero() {
+        let mut progress = Progress::default();
+        let mut passes = Vec::new();
+        let result = scalar(&config(), &mut progress, |s| passes.push(s.is_uncond_pass)).unwrap();
+        // Guided v=x+3. First slope 8 predicts 3, corrected slope 6 gives 3.25.
+        // The final Euler step subtracts 0.75 * 6.25.
+        assert_eq!(result.latent_f32, [-1.4375]);
+        assert_eq!(passes, [false, true, false, true, false, true]);
+        assert_eq!(result.residency_modes.len(), 6);
+        assert_eq!(result.steps_completed, 2);
+        assert_eq!(progress.calls, [(1, 2, 1.0), (2, 2, 0.75)]);
+    }
+
+    #[test]
+    fn heun_corrector_describes_the_endpoint_on_a_nonuniform_schedule() {
+        let mut points = Vec::new();
+        let cfg = config().with_cfg(CfgMode::Disabled);
+        let result = scalar(&cfg, &mut Progress::default(), |s| {
+            points.push((s.step_index, s.sigma, s.sigma_next, s.dt));
+        }).unwrap();
+        // Without guidance the first step gives 3.6875 and the final slope is 4.6875.
+        assert_eq!(result.latent_f32, [0.171875]);
+        assert_eq!(points, [(0, 1.0, 0.75, -0.25), (1, 0.75, 0.0, -0.75), (1, 0.75, 0.0, -0.75)]);
+    }
+
+    #[test]
+    fn euler_uses_one_guided_slope_per_interval() {
+        let mut cfg = config();
+        cfg.schedule.integrator = DenoiseIntegrator::FlowMatchEuler;
+        let result = scalar(&cfg, &mut Progress::default(), |_| {}).unwrap();
+        // x=5 -> 3 -> -1.5 under the same x+3 field.
+        assert_eq!(result.latent_f32, [-1.5]);
+        assert_eq!(result.residency_modes.len(), 4);
+    }
+
+    #[test]
+    fn heun_nonzero_final_endpoint_has_no_later_interval() {
+        let mut cfg = config();
+        cfg.schedule.schedule = TimestepSchedule::from_sigmas(vec![1.0, 0.75]).unwrap();
+        let mut last = None;
+        let result = scalar(&cfg, &mut Progress::default(), |s| last = Some(s)).unwrap();
+        assert_eq!(result.latent_f32, [3.25]);
+        let last = last.unwrap();
+        assert_eq!((last.sigma, last.sigma_next, last.dt), (0.75, 0.75, 0.0));
+    }
+
+    #[test]
+    fn cancelling_before_the_unconditional_corrector_never_reports_a_finished_step() {
+        let mut progress = Progress::default();
+        let cancel = progress.cancel_token();
+        let mut count = 0;
+        let result = scalar(&config(), &mut progress, |_| {
+            count += 1;
+            if count == 3 {
+                cancel.store(true, Ordering::Release);
+            }
+        });
+        assert!(matches!(result, Err(AuthorError::Cancelled)));
+        assert_eq!(count, 3);
+        assert!(progress.calls.is_empty());
+    }
+
+    #[test]
+    fn velocity_must_match_latent_shape_before_any_evaluation() {
+        let mut cfg = config().with_initial_latent(vec![2.0, 3.0]);
+        cfg.latent_shape = vec![1, 2];
+        cfg.schedule.integrator = DenoiseIntegrator::FlowMatchEuler;
+        for shorter in [true, false] {
+            let mut evaluations = 0;
+            let result = run_diffusion_loop(
+                &[],
+                &cfg,
+                &MemoryWeightResolver::new(),
+                &mut LiveExecBackend::new(Engine::cpu(SmArch::Sm120)),
+                &mut Progress::default(),
+                |net, x| if shorter { net.slice(x[0], 1, 0, 1) } else { net.reshape(x[0], [2, 1]) },
+                |_, _| {
+                    evaluations += 1;
+                    Ok(BTreeMap::new())
+                },
+            );
+            assert!(matches!(result, Err(AuthorError::InvalidShape { .. })), "{result:?}");
+            assert_eq!(evaluations, 0);
+        }
+    }
 }
 
 // ============================================================================
