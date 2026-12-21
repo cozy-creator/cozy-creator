@@ -1,0 +1,128 @@
+{
+  "format": "cozy.fit-vectors/1",
+  "contracts": {
+    "dit": {"digest": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "contract": {
+      "format": "cozy.weights/1",
+      "component": "transformer",
+      "variant": "fixture",
+      "config": {"attention_head_dim": 128, "num_attention_heads": 32, "out_channels": 128, "rope_theta": 2000.0, "shift": 1.15},
+      "defaults": ["out_channels"],
+      "encodings": {"dense": ["BF16", "F16", "F32"], "linear": ["BF16", "F16", "F32", "fp8.rowwise", "int8.convrot"]},
+      "tensors": [
+        ["x_embedder.weight", [4096, 128], "dense"],
+        ["guidance_embedder.linear_1.weight", [4096, 256], "dense", {"used_by": ["guided"]}],
+        ["proj_out.weight", [128, 4096], "dense"]
+      ],
+      "blocks": [{"prefix": "transformer_blocks", "count": 2, "tensors": [["attn.norm_q.weight", [128], "dense", {"keep": "F32"}], ["attn.to_q.weight", [4096, 4096], "linear"]]}]
+    }},
+    "tokenizer": {"digest": "sha256:bada820098ec52c243fca6e4ffb92b2da77927a2df1ea450e27ee08a0a8bebff", "contract": {
+      "format": "cozy.weights/1",
+      "component": "tokenizer",
+      "variant": "fixture",
+      "assets": ["tokenizer.json", "vocab.json"]
+    }},
+    "wide": {"digest": "sha256:062eb1ca2a4dedf204836509ba3096fec9e3366d2c46a637850a4bf871cd8141", "contract": {
+      "format": "cozy.weights/1",
+      "component": "transformer",
+      "variant": "wide",
+      "encodings": {"dense": ["F32"]},
+      "blocks": [{"prefix": "layers", "count": 66, "tensors": [["weight", [4], "dense"]]}]
+    }}
+  },
+  "cases": [
+    {"name": "base fits: default config key absent, int equals float, encoded linear, one unused tensor", "contract": "dit", "kind": "base",
+     "component": {"name": "transformer", "config": {"_class_name": "Flux2Transformer2DModel", "attention_head_dim": 128, "num_attention_heads": 32, "rope_theta": 2000, "shift": 1.15}, "tensors": [
+       ["x_embedder.weight", "BF16", [4096, 128]],
+       ["guidance_embedder.linear_1.weight", "BF16", [4096, 256]],
+       ["proj_out.weight", "BF16", [128, 4096]],
+       ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.0.attn.to_q.weight", "BF16", [4096, 4096]],
+       ["transformer_blocks.1.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.1.attn.to_q.weight", "BF16", [4096, 4096], "int8.convrot"],
+       ["extra_head.weight", "BF16", [16, 4096]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "fits", "checked": 7, "unused": 1}},
+    {"name": "base partial: a tensor only one entrypoint reads is missing", "contract": "dit", "kind": "base",
+     "component": {"name": "transformer", "config": {"_class_name": "Flux2Transformer2DModel", "attention_head_dim": 128, "num_attention_heads": 32, "rope_theta": 2000, "shift": 1.15}, "tensors": [
+       ["x_embedder.weight", "BF16", [4096, 128]],
+       ["proj_out.weight", "BF16", [128, 4096]],
+       ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.0.attn.to_q.weight", "BF16", [4096, 4096]],
+       ["transformer_blocks.1.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.1.attn.to_q.weight", "BF16", [4096, 4096]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "partial", "unavailable": ["guided"], "checked": 7, "problems": [{"key": "guidance_embedder.linear_1.weight", "reason": "missing"}]}},
+    {"name": "base unfit: config value, missing config key, unaccepted encodings, wrong shape", "contract": "dit", "kind": "base",
+     "component": {"name": "transformer", "config": {"attention_head_dim": 128, "num_attention_heads": 24, "out_channels": 64, "rope_theta": 2000.0}, "tensors": [
+       ["x_embedder.weight", "BF16", [4096, 128], "int8.convrot"],
+       ["guidance_embedder.linear_1.weight", "BF16", [4096, 256]],
+       ["proj_out.weight", "BF16", [128, 4096]],
+       ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.0.attn.to_q.weight", "BF16", [4096, 3072]],
+       ["transformer_blocks.1.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.1.attn.to_q.weight", "F8_E4M3", [4096, 4096]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "unfit", "checked": 7, "problems": [
+       {"key": "num_attention_heads", "reason": "config", "expected": 32, "found": 24},
+       {"key": "out_channels", "reason": "config", "expected": 128, "found": 64},
+       {"key": "shift", "reason": "config_missing", "expected": 1.15},
+       {"key": "x_embedder.weight", "reason": "encoding", "expected": "dense", "found": "int8.convrot"},
+       {"key": "transformer_blocks.0.attn.to_q.weight", "reason": "shape", "expected": [4096, 4096], "found": [4096, 3072]},
+       {"key": "transformer_blocks.1.attn.to_q.weight", "reason": "encoding", "expected": "linear", "found": "F8_E4M3"}
+     ]}},
+    {"name": "base fits with a warning: a kept-F32 tensor stored as BF16 (all plain: also read back through CBOR)", "contract": "dit", "kind": "base",
+     "component": {"name": "transformer", "config": {"_class_name": "Flux2Transformer2DModel", "attention_head_dim": 128, "num_attention_heads": 32, "rope_theta": 2000, "shift": 1.15}, "tensors": [
+       ["x_embedder.weight", "BF16", [4096, 128]],
+       ["guidance_embedder.linear_1.weight", "BF16", [4096, 256]],
+       ["proj_out.weight", "BF16", [128, 4096]],
+       ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
+       ["transformer_blocks.0.attn.to_q.weight", "BF16", [4096, 4096]],
+       ["transformer_blocks.1.attn.norm_q.weight", "BF16", [128]],
+       ["transformer_blocks.1.attn.to_q.weight", "BF16", [4096, 4096]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "fits", "checked": 7, "warnings": [{"key": "transformer_blocks.1.attn.norm_q.weight", "reason": "fidelity", "expected": "F32", "found": "BF16"}]}},
+    {"name": "weightless component missing a run file", "contract": "tokenizer", "kind": "base",
+     "component": {"name": "tokenizer", "assets": ["tokenizer.json"]},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "tokenizer", "variant": "fixture", "contract": "sha256:bada820098ec52c243fca6e4ffb92b2da77927a2df1ea450e27ee08a0a8bebff", "result": "unfit", "checked": 0, "problems": [{"key": "vocab.json", "reason": "asset_missing"}]}},
+    {"name": "report cap: 66 missing tensors list 64", "contract": "wide", "kind": "base",
+     "component": {"name": "transformer"},
+     "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "wide", "contract": "sha256:062eb1ca2a4dedf204836509ba3096fec9e3366d2c46a637850a4bf871cd8141", "result": "unfit", "checked": 66, "problems": [{"key": "layers.0.weight", "reason": "missing"}, {"key": "layers.1.weight", "reason": "missing"}, {"key": "layers.2.weight", "reason": "missing"}, {"key": "layers.3.weight", "reason": "missing"}, {"key": "layers.4.weight", "reason": "missing"}, {"key": "layers.5.weight", "reason": "missing"}, {"key": "layers.6.weight", "reason": "missing"}, {"key": "layers.7.weight", "reason": "missing"}, {"key": "layers.8.weight", "reason": "missing"}, {"key": "layers.9.weight", "reason": "missing"}, {"key": "layers.10.weight", "reason": "missing"}, {"key": "layers.11.weight", "reason": "missing"}, {"key": "layers.12.weight", "reason": "missing"}, {"key": "layers.13.weight", "reason": "missing"}, {"key": "layers.14.weight", "reason": "missing"}, {"key": "layers.15.weight", "reason": "missing"}, {"key": "layers.16.weight", "reason": "missing"}, {"key": "layers.17.weight", "reason": "missing"}, {"key": "layers.18.weight", "reason": "missing"}, {"key": "layers.19.weight", "reason": "missing"}, {"key": "layers.20.weight", "reason": "missing"}, {"key": "layers.21.weight", "reason": "missing"}, {"key": "layers.22.weight", "reason": "missing"}, {"key": "layers.23.weight", "reason": "missing"}, {"key": "layers.24.weight", "reason": "missing"}, {"key": "layers.25.weight", "reason": "missing"}, {"key": "layers.26.weight", "reason": "missing"}, {"key": "layers.27.weight", "reason": "missing"}, {"key": "layers.28.weight", "reason": "missing"}, {"key": "layers.29.weight", "reason": "missing"}, {"key": "layers.30.weight", "reason": "missing"}, {"key": "layers.31.weight", "reason": "missing"}, {"key": "layers.32.weight", "reason": "missing"}, {"key": "layers.33.weight", "reason": "missing"}, {"key": "layers.34.weight", "reason": "missing"}, {"key": "layers.35.weight", "reason": "missing"}, {"key": "layers.36.weight", "reason": "missing"}, {"key": "layers.37.weight", "reason": "missing"}, {"key": "layers.38.weight", "reason": "missing"}, {"key": "layers.39.weight", "reason": "missing"}, {"key": "layers.40.weight", "reason": "missing"}, {"key": "layers.41.weight", "reason": "missing"}, {"key": "layers.42.weight", "reason": "missing"}, {"key": "layers.43.weight", "reason": "missing"}, {"key": "layers.44.weight", "reason": "missing"}, {"key": "layers.45.weight", "reason": "missing"}, {"key": "layers.46.weight", "reason": "missing"}, {"key": "layers.47.weight", "reason": "missing"}, {"key": "layers.48.weight", "reason": "missing"}, {"key": "layers.49.weight", "reason": "missing"}, {"key": "layers.50.weight", "reason": "missing"}, {"key": "layers.51.weight", "reason": "missing"}, {"key": "layers.52.weight", "reason": "missing"}, {"key": "layers.53.weight", "reason": "missing"}, {"key": "layers.54.weight", "reason": "missing"}, {"key": "layers.55.weight", "reason": "missing"}, {"key": "layers.56.weight", "reason": "missing"}, {"key": "layers.57.weight", "reason": "missing"}, {"key": "layers.58.weight", "reason": "missing"}, {"key": "layers.59.weight", "reason": "missing"}, {"key": "layers.60.weight", "reason": "missing"}, {"key": "layers.61.weight", "reason": "missing"}, {"key": "layers.62.weight", "reason": "missing"}, {"key": "layers.63.weight", "reason": "missing"}], "more_problems": 2}},
+    {"name": "LoRA fits: two adapted modules, an alpha, a DoRA magnitude and a whole saved tensor", "contract": "dit", "kind": "adapter",
+     "component": {"name": "transformer", "config": {"peft_type": "LORA", "r": 16, "lora_alpha": 16}, "tensors": [
+       ["transformer_blocks.0.attn.to_q.lora_A.weight", "BF16", [16, 4096]],
+       ["transformer_blocks.0.attn.to_q.lora_B.weight", "BF16", [4096, 16]],
+       ["transformer_blocks.0.attn.to_q.alpha", "F32", []],
+       ["transformer_blocks.1.attn.to_q.lora_A.weight", "BF16", [16, 4096]],
+       ["transformer_blocks.1.attn.to_q.lora_B.weight", "BF16", [4096, 16]],
+       ["transformer_blocks.1.attn.to_q.lora_magnitude_vector", "BF16", [4096]],
+       ["proj_out.weight", "BF16", [128, 4096]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "adapter", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "fits", "checked": 3}},
+    {"name": "LoRA unfit: rank, unknown module, in-dim, unpaired factor, whole-tensor shape", "contract": "dit", "kind": "adapter",
+     "component": {"name": "transformer", "config": {"peft_type": "LORA", "r": 16, "lora_alpha": 16}, "tensors": [
+       ["transformer_blocks.0.attn.to_k.lora_A.weight", "BF16", [16, 4096]],
+       ["transformer_blocks.0.attn.to_k.lora_B.weight", "BF16", [4096, 16]],
+       ["transformer_blocks.0.attn.to_q.lora_A.weight", "BF16", [16, 6144]],
+       ["transformer_blocks.0.attn.to_q.lora_B.weight", "BF16", [4096, 16]],
+       ["transformer_blocks.1.attn.to_q.lora_A.weight", "BF16", [16, 4096]],
+       ["x_embedder.weight", "BF16", [4096, 64]],
+       ["guidance_embedder.linear_1.lora_A.weight", "BF16", [8, 256]],
+       ["guidance_embedder.linear_1.lora_B.weight", "BF16", [4096, 4]]
+     ]},
+     "expected": {"format": "cozy.fit/1", "kind": "adapter", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "unfit", "checked": 5, "problems": [
+       {"key": "guidance_embedder.linear_1", "reason": "rank", "expected": 8, "found": 4},
+       {"key": "transformer_blocks.0.attn.to_k", "reason": "missing"},
+       {"key": "transformer_blocks.0.attn.to_q", "reason": "shape", "expected": [4096, 4096], "found": [4096, 6144]},
+       {"key": "transformer_blocks.1.attn.to_q", "reason": "unpaired"},
+       {"key": "x_embedder.weight", "reason": "shape", "expected": [4096, 128], "found": [4096, 64]}
+     ]}}
+  ],
+  "invalid": [
+    {"name": "a class encodings lacks", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "tensors": [["w", [1], "conv"]]}},
+    {"name": "a key repeated by a block", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "tensors": [["b.0.w", [1], "dense"]], "blocks": [{"prefix": "b", "count": 1, "tensors": [["w", [1], "dense"]]}]}},
+    {"name": "a default config lacks", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "config": {"a": 1}, "defaults": ["b"]}},
+    {"name": "an entry of five elements", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "tensors": [["w", [1], "dense", {}, 0]]}},
+    {"name": "an unknown member", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "tensors": [["w", [1], "dense"]], "arch": "_/flux-2/transformer"}},
+    {"name": "another document kind", "contract": {"format": "cozy.weights/2", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}}}
+  ]
+}

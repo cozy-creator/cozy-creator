@@ -3,15 +3,18 @@
 //! Pure zero-network, zero-async, zero-quantizer runtime format layer.
 
 mod cbor;
+mod contract;
 pub mod decode;
 mod doc;
 mod dtype;
+mod fit;
 pub mod json;
 mod model;
 mod role;
 pub mod tables;
 mod value;
 
+pub use contract::{Blocks, Contract, Entry, CONTRACT_FORMAT};
 pub use decode::{check, decode, PartBytes, SCHEMES};
 pub use doc::{
     is_digest, segment, Body, ClassRef, Component, Encoding, GlobalScale, GroupDescriptor, Header,
@@ -19,6 +22,7 @@ pub use doc::{
     Tensor, CONFIG_FILE,
 };
 pub use dtype::Dtype;
+pub use fit::{Fit, FitKind, FitResult, Problem, Reason, FIT_CAP, FIT_FORMAT};
 pub use json::config_json;
 pub use model::{
     check_file, label, model_name, newest_by, newest_first, Model, Release, ReleaseVisibility,

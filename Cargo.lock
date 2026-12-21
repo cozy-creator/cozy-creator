@@ -1033,6 +1033,7 @@ dependencies = [
  "pep440_rs",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",

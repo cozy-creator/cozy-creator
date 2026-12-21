@@ -12,6 +12,8 @@ publish.workspace = true
 pep440_rs.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+# RFC 8785 canonical JSON: the bytes a weight contract's digest names (spec/contract.md).
+serde_json_canonicalizer.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
