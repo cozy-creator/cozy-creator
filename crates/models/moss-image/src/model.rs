@@ -749,8 +749,8 @@ pub fn record_moss_step_graph(
     Net::record(&desc_refs, resolver, |net, ins| {
         let mut ref_pairs = Vec::new();
         if spec.ref_tokens > 0 {
-            for pair in ins[6..].chunks_exact(2) {
-                ref_pairs.push((pair[0], pair[1]));
+            for &[k_ref, v_ref] in ins[6..].as_chunks::<2>().0 {
+                ref_pairs.push((k_ref, v_ref));
             }
         }
         moss_dit_forward(net, cfg, spec, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], &ref_pairs)

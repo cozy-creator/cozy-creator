@@ -935,12 +935,12 @@ fn validate_quant_policy_supported(policy: &QuantPolicy, act_dtype: DType) -> Re
         DType::F32 => QuantLane::Bf16,
         _ => QuantLane::Bf16,
     };
-    let pref_ok = match (policy.preference, act_dtype) {
-        (QuantPreference::Auto, _) => true,
-        (QuantPreference::ForceBf16, DType::Bf16) => true,
-        (QuantPreference::ForceFp16, DType::Fp16) => true,
-        _ => false,
-    };
+    let pref_ok = matches!(
+        (policy.preference, act_dtype),
+        (QuantPreference::Auto, _)
+            | (QuantPreference::ForceBf16, DType::Bf16)
+            | (QuantPreference::ForceFp16, DType::Fp16)
+    );
     let overrides_ok = policy
         .layer_overrides
         .values()
@@ -1241,8 +1241,8 @@ impl MossImageSession {
             vec![ref_latents_bytes, t0_sin, cos_ref, sin_ref, one_f32_bytes()],
         )?;
         let mut layers = Vec::with_capacity(self.config.num_layers);
-        for pair in ids.chunks_exact(2) {
-            layers.push((out.outputs[&pair[0]].clone(), out.outputs[&pair[1]].clone()));
+        for &[k_id, v_id] in ids.as_chunks::<2>().0 {
+            layers.push((out.outputs[&k_id].clone(), out.outputs[&v_id].clone()));
         }
         Ok(MossRefKv {
             ref_tokens,

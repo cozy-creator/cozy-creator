@@ -6,7 +6,10 @@ use std::thread;
 
 use cozy_plugin_spec::{MediaKind, ModelOutput, ResolvedStagedMedia, StagedInputs};
 use serde_json::json;
-use strassen::adapter::{AttentionBackend, InferenceProfile, LoraDelta, LoraFormat, QuantPolicy};
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet,
+    QuantPolicy,
+};
 use strassen::author::{
     AuthorError, MemoryWeightResolver, Net, compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
@@ -616,32 +619,54 @@ fn dora_row_magnitudes_are_preserved_in_weight_byte_source() {
     let up = [0.4_f32, -0.2];
     let mag = [3.0_f32, 0.5];
 
-    let lora_only = LoraDelta {
-        adapter_name: "a",
-        target_module: "layers.0.proj.q",
-        in_features: 2,
-        out_features: 2,
-        rank: 1,
-        lora_scale: 1.0,
-        strength: 1.0,
-        effective_scale: 1.0,
-        down: &down,
-        up: &up,
-        dora_magnitude: None,
-        format: LoraFormat::DiffusersPeft,
-    };
-    let dora = LoraDelta {
-        dora_magnitude: Some(&mag),
-        ..lora_only
-    };
+    let lora_set = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "a",
+        LoraFormat::DiffusersLora,
+        1.0,
+        vec![
+            LoraLayerDelta::new(
+                "layers.0.proj.q",
+                2,
+                2,
+                1,
+                1.0,
+                down.to_vec(),
+                up.to_vec(),
+                None,
+                LoraFormat::DiffusersLora,
+            )
+            .unwrap(),
+        ],
+    ));
+    let dora_set = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "a",
+        LoraFormat::Dora,
+        1.0,
+        vec![
+            LoraLayerDelta::new(
+                "layers.0.proj.q",
+                2,
+                2,
+                1,
+                1.0,
+                down.to_vec(),
+                up.to_vec(),
+                Some(mag.to_vec()),
+                LoraFormat::Dora,
+            )
+            .unwrap(),
+        ],
+    ));
+    let lora_deltas = lora_set.deltas_for("layers.0.proj.q");
+    let dora_deltas = dora_set.deltas_for("layers.0.proj.q");
 
     let w_lora = decode_f32_slice(
-        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &[lora_only]).unwrap(),
+        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &lora_deltas).unwrap(),
         DType::F32,
     )
     .unwrap();
     let w_dora = decode_f32_slice(
-        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &[dora]).unwrap(),
+        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &dora_deltas).unwrap(),
         DType::F32,
     )
     .unwrap();
@@ -697,8 +722,7 @@ fn unsupported_request_settings_are_refused_loudly() {
         strassen_model::QUANT_POLICY_RESOURCE_KEY,
         Arc::new(QuantPolicy::force_int8()),
     );
-    let err = plugin
-        .load_session(Engine::cpu(SmArch::Sm89), &slots)
+    let err = ModelPlugin::load_session(&plugin, Engine::cpu(SmArch::Sm89), &slots)
         .err()
         .expect("ForceInt8 must refuse loudly");
     assert!(err.to_string().contains("quant policy"), "got {err}");

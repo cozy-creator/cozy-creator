@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::json;
-use strassen::adapter::{AttentionBackend, InferenceProfile, LoraDelta, LoraFormat, QuantPolicy};
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet,
+    QuantPolicy,
+};
 use strassen::author::{
     AuthorError, MemoryWeightResolver, Net, compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
@@ -1223,20 +1226,27 @@ fn dora_preserves_row_magnitudes_for_hunyuan_lora() {
     let down = [0.0_f32; 2];
     let up = [0.0_f32; 2];
     let mag = [3.0_f32, 5.0];
-    let delta = LoraDelta {
-        target_module: "model.layers.0.self_attn.qkv_proj",
-        down: &down,
-        up: &up,
-        dora_magnitude: Some(&mag),
-        rank: 1,
-        in_features: 2,
-        out_features: 2,
-        lora_scale: 1.0,
-        strength: 1.0,
-        effective_scale: 1.0,
-        format: LoraFormat::Standard,
-    };
-    let out_bytes = apply_lora_deltas_bytes(&base, DType::F32, &[delta]).unwrap();
+    let dora_set = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "dora_test",
+        LoraFormat::Dora,
+        1.0,
+        vec![
+            LoraLayerDelta::new(
+                "model.layers.0.self_attn.qkv_proj",
+                2,
+                2,
+                1,
+                1.0,
+                down.to_vec(),
+                up.to_vec(),
+                Some(mag.to_vec()),
+                LoraFormat::Dora,
+            )
+            .unwrap(),
+        ],
+    ));
+    let deltas = dora_set.deltas_for("model.layers.0.self_attn.qkv_proj");
+    let out_bytes = apply_lora_deltas_bytes(&base, DType::F32, &deltas).unwrap();
     let out = decode_f32_slice(&out_bytes, DType::F32).unwrap();
     assert!((out[0] - 3.0).abs() < 1e-5);
     assert!(out[1].abs() < 1e-5);
@@ -1258,7 +1268,7 @@ fn plugin_refuses_unsupported_attention_backend_quant_policy_and_profile() {
             QuantLane::Bf16,
             7,
         );
-        h.weights.insert_loader("transformer", wl);
+        h.weights.insert_loader("transformer", Arc::new(wl));
         h.weights
             .insert_resource("transformer_config", Arc::new(cfg.clone()));
         h.weights

@@ -604,7 +604,7 @@ impl HunyuanWeightSource {
                 continue;
             }
             let loc = match &t.body {
-                Body::Data(loc) => loc.clone(),
+                Body::Data(loc) => *loc,
                 Body::Encoded { .. } => {
                     return Err(Error::Unsupported(format!(
                         "Hunyuan-Image-3 checkpoint tensor `{}` uses encoded quantized storage which is not supported by the dense strassen::author path",

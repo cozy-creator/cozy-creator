@@ -64,12 +64,12 @@ fn validate_quant_policy_supported(policy: &QuantPolicy, act_dtype: DType) -> Re
         DType::Fp16 => QuantLane::Fp16,
         _ => QuantLane::Bf16,
     };
-    let pref_ok = match (policy.preference, act_dtype) {
-        (QuantPreference::Auto, _) => true,
-        (QuantPreference::ForceBf16, DType::Bf16) => true,
-        (QuantPreference::ForceFp16, DType::Fp16) => true,
-        _ => false,
-    };
+    let pref_ok = matches!(
+        (policy.preference, act_dtype),
+        (QuantPreference::Auto, _)
+            | (QuantPreference::ForceBf16, DType::Bf16)
+            | (QuantPreference::ForceFp16, DType::Fp16)
+    );
     let overrides_ok = policy
         .layer_overrides
         .values()
