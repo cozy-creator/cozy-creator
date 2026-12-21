@@ -1869,11 +1869,10 @@ mod tests {
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
         };
-        use tensorfs::store::{ReadOnlyStore, StoreWriter};
+        use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = StoreWriter::open_exclusive(dir.path()).unwrap();
-        let ro = ReadOnlyStore::open(dir.path()).unwrap();
+        let store = Store::open(dir.path()).unwrap();
 
         let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
             let obj = store.put_bytes(tag).unwrap();
@@ -1899,7 +1898,7 @@ mod tests {
             }
             let hdr = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
             let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            Arc::new(ro.checkpoint_by_digest(&href.sha256).unwrap())
+            Arc::new(store.checkpoint(&href).unwrap())
         };
 
         let primary_int8 = make_ckpt(b"h3-primary-int8-with-decoder", &["transformer", "vae_decoder"]);
@@ -1933,17 +1932,25 @@ mod tests {
             .prepare("generate", serde_json::json!({ "prompt": "test" }), &meta)
             .unwrap();
         let mut slots_primary = WeightSlots::default();
-        slots_primary.insert_checkpoint("transformer", Arc::clone(&primary_int8));
+        slots_primary.insert_checkpoint("transformer", Arc::clone(&primary_int8), None);
         let mut slots_companion = WeightSlots::default();
-        slots_companion.insert_checkpoint("transformer", Arc::clone(&primary_int8));
-        slots_companion.insert_checkpoint("vae", Arc::clone(&companion_bf16));
+        slots_companion.insert_checkpoint("transformer", Arc::clone(&primary_int8), None);
+        slots_companion.insert_checkpoint("vae", Arc::clone(&companion_bf16), None);
 
-        let k_primary = plugin
-            .warm_session_key(&prepared, &slots_primary, InferenceProfile::Quality)
-            .unwrap();
-        let k_companion = plugin
-            .warm_session_key(&prepared, &slots_companion, InferenceProfile::Quality)
-            .unwrap();
+        let k_primary = <MinimaxH3ImagePlugin as strassen_model::ModelPlugin>::warm_session_key(
+            &plugin,
+            &prepared,
+            &slots_primary,
+            InferenceProfile::Quality,
+        )
+        .unwrap();
+        let k_companion = <MinimaxH3ImagePlugin as strassen_model::ModelPlugin>::warm_session_key(
+            &plugin,
+            &prepared,
+            &slots_companion,
+            InferenceProfile::Quality,
+        )
+        .unwrap();
         assert_ne!(
             k_primary, k_companion,
             "attaching a companion BF16 VAE must produce a distinct WarmSessionKeySpec"
