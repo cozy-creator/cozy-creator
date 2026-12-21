@@ -54,6 +54,10 @@ pub(crate) struct Local {
     root: PathBuf,
     home: Home,
     config: config::Config,
+    /// Whether this `Local` instance owns the process-global Calcifer file store writer
+    /// (`runs::files::SHARED_WRITER`). Enabled only by the serving daemon (`Machines::start_serving`)
+    /// so isolated/auxiliary `Machines` instances never publish or hold process-global writer state.
+    attach_shared_writer: bool,
     pub(crate) starting: tokio::sync::Mutex<()>,
     next_generation: AtomicU64,
     /// True while this Calcifer is executing `InProcessHost::boot_local` (which holds `agent.lock`
@@ -87,11 +91,17 @@ impl Local {
             root: config.machine.root(home),
             home: home.clone(),
             config: config.clone(),
+            attach_shared_writer: false,
             starting: tokio::sync::Mutex::new(()),
             next_generation: AtomicU64::new(1),
             booting: AtomicBool::new(false),
             hosted: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_shared_writer(mut self, attach: bool) -> Self {
+        self.attach_shared_writer = attach;
+        self
     }
 
     fn lock(&self) -> PathBuf {
@@ -327,7 +337,9 @@ impl Local {
                 .map(|slot| slot.host.clone())
         };
         if let Some(host) = stale {
-            if let Some(writer) = host.store_writer() {
+            if self.attach_shared_writer
+                && let Some(writer) = host.store_writer()
+            {
                 crate::runs::files::detach_shared_writer(&writer);
             }
             let stopping = host.clone();
@@ -380,7 +392,9 @@ impl Local {
         );
         let endpoint = endpoint_of_host(&host);
         let machine = host.machine();
-        if let Some(writer) = host.store_writer() {
+        if self.attach_shared_writer
+            && let Some(writer) = host.store_writer()
+        {
             crate::runs::files::attach_shared_writer(writer);
         }
         *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
@@ -406,7 +420,9 @@ impl Local {
             }
         };
         if let Some(host) = host {
-            if let Some(writer) = host.store_writer() {
+            if self.attach_shared_writer
+                && let Some(writer) = host.store_writer()
+            {
                 crate::runs::files::detach_shared_writer(&writer);
             }
             let stopping = host.clone();
@@ -427,7 +443,9 @@ impl Local {
             hosted.as_ref().map(|slot| slot.host.clone())
         };
         if let Some(host) = host {
-            if let Some(writer) = host.store_writer() {
+            if self.attach_shared_writer
+                && let Some(writer) = host.store_writer()
+            {
                 crate::runs::files::detach_shared_writer(&writer);
             }
             host.shutdown();
@@ -563,7 +581,7 @@ mod tests {
     use api::{ids::Digest, machine as v1};
     use sha2::{Digest as _, Sha256};
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn calcifer_hosts_local_in_process_without_loopback_http_and_shuts_down_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());
@@ -584,6 +602,18 @@ mod tests {
         assert!(machines.local_runs());
         assert!(machines.local.in_process().is_some());
         assert!(!machines.local.external_running());
+        let host_writer = machines
+            .local
+            .in_process()
+            .expect("in-process host")
+            .1
+            .store_writer()
+            .expect("host store writer");
+        assert!(
+            !crate::runs::files::is_shared_writer(&host_writer),
+            "isolated Machines::start must not publish its StoreWriter into process-global SHARED_WRITER"
+        );
+        drop(host_writer);
         assert!(
             !root.join("var/lib/cozy/engine/api-ready.json").exists(),
             "in-process local machine must not start a loopback HTTP server or write api-ready.json"
@@ -639,6 +669,7 @@ mod tests {
         assert_eq!(canceled.state, "canceled");
 
         // Graceful shutdown clears link, stops the in-process host, and releases root/store locks.
+        drop(link);
         machines.close();
         calcifer.close();
         assert!(machines.local.in_process().is_none());
@@ -663,7 +694,7 @@ mod tests {
         calcifer2.close();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_generation_stop_cannot_tear_down_newer_in_process_host() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());

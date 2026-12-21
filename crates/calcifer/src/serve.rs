@@ -381,7 +381,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     let mut token = [0; 32];
     getrandom::fill(&mut token).expect("the OS provides randomness");
     let token = hex::encode(token);
-    let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config, false);
+    let machines = Machines::start_serving(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config);
     steps.done("machines");
     let api = Api::new(calcifer.clone(), machines.clone(), &token);
     api.browser_address.set(address).expect("listener address set once");

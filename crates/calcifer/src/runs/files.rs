@@ -46,18 +46,28 @@ pub(crate) fn detach_shared_writer(writer: &engine::in_process::SharedStoreWrite
     let mut slot = SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer)) { *slot = None; }
 }
+#[cfg(test)]
+pub(crate) fn is_shared_writer(writer: &engine::in_process::SharedStoreWriter) -> bool {
+    SHARED_WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|cur| Arc::ptr_eq(cur, writer))
+}
 fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 #[derive(Clone)]
 pub(crate) struct StoreHandle {
-    writer: engine::in_process::SharedStoreWriter,
+    /// Declared before `writer` so its cloned `Store`/`Arc<OwnerLock>` drops before the final
+    /// `SharedStoreWriter` strong ref releases `<store>/owner.lock`.
     handle: WriterHandle,
+    writer: engine::in_process::SharedStoreWriter,
 }
 
 impl StoreHandle {
     fn from_shared(writer: engine::in_process::SharedStoreWriter) -> Self {
         let handle = writer.lock().unwrap_or_else(|e| e.into_inner()).handle();
-        Self { writer, handle }
+        Self { handle, writer }
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -70,14 +80,28 @@ impl StoreHandle {
 }
 
 fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
+    open_active_writer_inner(path, false)
+}
+
+fn open_active_writer_inner(path: PathBuf, wait_for_drop: bool) -> Result<StoreHandle, Error> {
     let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", why);
-    let mut writer = StoreWriter::open_exclusive(&path).map_err(|e| unusable(e.to_string()))?;
+    let mut attempts = 0u32;
+    let mut writer = loop {
+        match StoreWriter::open_exclusive(&path) {
+            Ok(writer) => break writer,
+            Err(tensorfs::store::Error::StoreBusy { .. }) if wait_for_drop && attempts < 25 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => return Err(unusable(e.to_string())),
+        }
+    };
     writer
         .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
         .map_err(|e| unusable(e.to_string()))?;
     let _ = platform::durable::set_mode(writer.root(), 0o700);
     let handle = writer.handle();
-    Ok(StoreHandle { writer: Arc::new(Mutex::new(writer)), handle })
+    Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)) })
 }
 
 #[derive(serde::Deserialize)]
@@ -161,13 +185,16 @@ pub(crate) fn store() -> Result<StoreHandle, Error> {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
     let mut slot = STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut had_cached_same_root = false;
     if let Some((cached_root, weak)) = slot.as_ref()
         && *cached_root == root
-        && let Some(writer) = weak.upgrade()
     {
-        return Ok(StoreHandle::from_shared(writer));
+        if let Some(writer) = weak.upgrade() {
+            return Ok(StoreHandle::from_shared(writer));
+        }
+        had_cached_same_root = true;
     }
-    let handle = open_active_writer(root.clone())?;
+    let handle = open_active_writer_inner(root.clone(), had_cached_same_root)?;
     *slot = Some((root, Arc::downgrade(&handle.writer)));
     Ok(handle)
 }

@@ -170,11 +170,13 @@ pub type SharedStoreWriter = Arc<Mutex<tensorfs::store::StoreWriter>>;
 struct HeldLocks {
     _agent: Held,
     _owner: std::fs::File,
-    store_writer: SharedStoreWriter,
+    store_writer: Option<SharedStoreWriter>,
 }
 
 impl Drop for HeldLocks {
     fn drop(&mut self) {
+        // Drop the TensorFS StoreWriter before releasing engine/owner.lock and agent.lock.
+        let _ = self.store_writer.take();
         // Explicitly unlock before closing so a concurrent `fork()` before `execve()` in the
         // same process cannot retain `flock(2)` on an inherited open file description.
         let _ = self._owner.unlock();
@@ -642,7 +644,7 @@ impl InProcessHost {
                 HeldLocks {
                     _agent: agent_held,
                     _owner: owner_lock,
-                    store_writer,
+                    store_writer: Some(store_writer),
                 },
             ))
         })
@@ -798,7 +800,7 @@ impl InProcessHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|locks| Arc::clone(&locks.store_writer))
+            .and_then(|locks| locks.store_writer.as_ref().map(Arc::clone))
     }
 
     pub fn worker_id(&self) -> &str {
@@ -1077,19 +1079,46 @@ impl InProcessHost {
                 let _ = handle.join();
             }
         }
-        // Drop live Engine/Identity/Runs (and every Arc<Store> / OwnerLock) before releasing
-        // agent.lock and engine/owner.lock so a reboot immediately after shutdown never hits
-        // STORE_BUSY on lingering handles. If a background `look()` / RPC blocking task is just
-        // finishing its read, wait briefly for it to release its cloned `Arc<Runs>`.
+        // Drop `store_writer` and live Engine/Identity/Runs (and every Arc<Store> / OwnerLock)
+        // before releasing `agent.lock` and `engine/owner.lock` so a reboot immediately after
+        // shutdown never hits `STORE_BUSY` on lingering handles. Wait until both `Runs` and
+        // `SharedStoreWriter` clones have drained and `<store>/owner.lock` is actually unlocked
+        // before releasing the machine root locks.
         let weak_runs = live.as_ref().map(|live| Arc::downgrade(&live.runs));
+        let store_owner_lock = live
+            .as_ref()
+            .map(|live| live.identity.store.join(tensorfs::store::OWNER_LOCK));
+        let store_writer = self
+            .locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|locks| locks.store_writer.take());
+        let weak_writer = store_writer.as_ref().map(Arc::downgrade);
+        drop(store_writer);
         drop(live);
-        if let Some(weak_runs) = weak_runs {
-            for _ in 0..50 {
-                if weak_runs.strong_count() == 0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..250 {
+            let runs_drained = weak_runs.as_ref().is_none_or(|w| w.strong_count() == 0);
+            let writer_drained = weak_writer.as_ref().is_none_or(|w| w.strong_count() == 0);
+            let lock_released = !runs_drained
+                || !writer_drained
+                || store_owner_lock.as_ref().is_none_or(|path| {
+                    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+                        Ok(file) => match platform::lock::try_claim(&file) {
+                            Ok(true) => {
+                                let _ = file.unlock();
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(_) => true,
+                        },
+                        Err(_) => true,
+                    }
+                });
+            if runs_drained && writer_drained && lock_released {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(2));
         }
         let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
         *done = true;
@@ -2774,6 +2803,67 @@ mod tests {
         assert_eq!(rebooted.cert_pin(), first_pin);
         let frame2 = rebooted.machine().status().await.unwrap();
         assert_eq!(frame2.node.phase, v1::NodePhase::Ready);
+        rebooted.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_store_writer_clones_before_releasing_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(dir.path().join("tensorfs-store"));
+        config.machine.visible_devices = Some(String::new());
+        let actor_public_key = MlDsa65Keypair::from_seed(&[12_u8; 32])
+            .unwrap()
+            .verifying_key()
+            .actor_bytes();
+        let opts = |home, config| LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        };
+
+        let host = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
+            .await
+            .unwrap();
+        let held_writer = host.store_writer().expect("in-process host exposes store_writer");
+        let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
+        let agent_lock_bg = agent_lock.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_bg = Arc::clone(&released);
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                LockFile::new(&agent_lock_bg).try_lock(LockKind::Exclusive).unwrap().is_none(),
+                "agent.lock must stay held while a cloned store_writer is still alive during shutdown"
+            );
+            released_bg.store(true, Ordering::Release);
+            drop(held_writer);
+        });
+
+        start_tx.send(()).unwrap();
+        host.shutdown();
+        holder.join().unwrap();
+        assert!(
+            released.load(Ordering::Acquire),
+            "shutdown() must wait for cloned store_writer references to drain before returning"
+        );
+        assert!(
+            LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "agent.lock must be released once shutdown() returns"
+        );
+
+        let rebooted = InProcessMachine::boot_local(opts(home, config)).await.unwrap();
+        assert_eq!(rebooted.boot_id(), host.boot_id());
         rebooted.shutdown();
     }
 
