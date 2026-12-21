@@ -29,6 +29,7 @@
 pub mod bigvgan;
 pub mod budgets;
 pub mod clip;
+pub mod clip_net;
 pub mod fixture;
 pub mod hires;
 pub mod manifest;

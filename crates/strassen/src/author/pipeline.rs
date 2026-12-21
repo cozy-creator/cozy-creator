@@ -196,7 +196,8 @@ where
         config.tile_width,
         config.overlap_y,
         config.overlap_x,
-    )?;
+    )
+    .map_err(|e| AuthorError::Strassen(crate::Error::Config(e.to_string())))?;
     let mut tile_halvings = 0usize;
 
     'grid_attempt: loop {
