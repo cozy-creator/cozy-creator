@@ -124,7 +124,9 @@ pub(crate) async fn submit(
                 return Ok((false, state(&id, &update)));
             }
             // A machine still starting queues it, as an update in progress does: never refused.
-            stage(&updates, &runs, actor, owns, &id, request.spec, &identity.gpus, identity.readiness.proved())?;
+            // Readiness is checked atomically inside `Updates::request` (after staging I/O) so a
+            // submission that begins before `prove_readiness` finishes can never stall in `queued.json`.
+            stage(&updates, &runs, actor, owns, &id, request.spec, &identity.gpus)?;
             let update = updates.update(&id).ok_or_else(|| Error::internal("update_unrecorded", "the update was not recorded"))?;
             Ok((true, state(&id, &update)))
         })
@@ -190,7 +192,6 @@ fn check_unknown_fields(cohort: &Cohort) -> Result<(), Error> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stage(
     updates: &Arc<Updates>,
     runs: &Runs,
@@ -199,7 +200,6 @@ fn stage(
     id: &str,
     spec: v1::RunSpec,
     gpus: &[crate::machine::receipt::Gpu],
-    ready: bool,
 ) -> Result<(), Error> {
     let payload = spec.payload.as_ref().map_or("{}", |payload| payload.get());
     let cohort: Cohort = serde_json::from_str(payload).map_err(|e| {
@@ -290,7 +290,7 @@ fn stage(
         notes,
     };
     updates
-        .request(request, ready, |code| crate::machine::supervise::leave(code))
+        .request(request, |code| crate::machine::supervise::leave(code))
         .map(|_| ())
         .map_err(|(code, message)| refusal(code, message))
 }

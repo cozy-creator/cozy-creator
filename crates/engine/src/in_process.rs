@@ -624,10 +624,9 @@ impl InProcessHost {
                 &service,
                 None,
             )?;
-            if let Err(error) = updates.commit() {
+            if let Err(error) = updates.commit_and_ready(|| {}, |_| {}) {
                 tracing::warn!("Runtime update commit: {error}");
             }
-            updates.next(|_| {});
             service_guard.disarm();
 
             Ok((

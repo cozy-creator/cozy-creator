@@ -352,13 +352,14 @@ fn run_machine(
         .spawn(move || {
             let updates = committing;
             readiness.wait_proved();
-            // A Runtime update this process started on is now committed.
-            if let Err(error) = updates.commit() {
+            // A Runtime update this process started on is now committed, readiness is reported to
+            // the supervisor, and any queued update starts atomically once ready flips true.
+            if let Err(error) = updates.commit_and_ready(
+                || ready.report(),
+                |code| crate::machine::supervise::leave(code),
+            ) {
                 tracing::warn!("Runtime update commit: {error}");
             }
-            // An update queued behind the one this restart ended starts now.
-            updates.next(|code| crate::machine::supervise::leave(code));
-            ready.report();
         })?;
     // A machine serves every package on its pool: its GPUs (the envelope, sorted by index; a
     // degree-K plan uses the first K) and deviceless executors, with the executor environment
