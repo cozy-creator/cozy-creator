@@ -212,7 +212,7 @@ struct WinFp8TmaGemm {
 
         int device = 0;
         const cudaError_t attr_err =
-            strassen::kernels::ensure_kernel_attrs_for_current_device(s, &device);
+            strassen::kernels::ensure_kernel_attrs_for_current_device(kAttrRegistrar, s, &device);
         if (attr_err != cudaSuccess) return attr_err;
         if (!kAttrRegistrar.is_configured(device)) return cudaErrorInvalidConfiguration;
         using StrideA = typename Kernel::StrideA;
