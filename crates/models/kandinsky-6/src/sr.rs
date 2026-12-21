@@ -1,10 +1,11 @@
 //! Kandinsky 6.0 Video Super-Resolution 2.0 (`Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers`)
-//! built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`).
+//! with `Kandinsky6SRTransformer3DModel` authored on `strassen::author::Net` +
+//! `CudaExecBackend` + `OomStepDownRunner` (`#![forbid(unsafe_code)]`).
 //!
 //! Exact Rust port of Diffusers:
 //! - `Kandinsky6SRTransformer3DModel` (1.41B, 459 tensors, 32 blocks, `in_visual_dim = 64`,
 //!   `out_visual_dim = 640`, `model_dim = 1792`, `ff_dim = 7168`, `axes_dims = [16, 24, 24]`,
-//!   `patch_size = [1, 1, 1]`, text-free `pooled_bias` + 2-step π-Flow DX `PiflowScheduler`).
+//!   `patch_size = [1, 1, 1]`, text-free `pooled_bias` + 2-step π-Flow DX `PiflowSampler`).
 //! - `Kandinsky6SRVAE` (Causal 3D K-VAE, 378 tensors, `f16t4`, `z_channels = 64`,
 //!   `scaling_factor = 0.910344004631042`, `SEGMENT_FRAMES = 16`, `pixels / 128 - 1`).
 //! - `Kandinsky6SRLatentUpscalerBank` (x2 + x4 cascaded 3D modulated-norm latent upscalers).
@@ -12,25 +13,40 @@
 //!   `[(512, 512), (512, 768), (768, 512)]`, Hann-window tile blending, variance-preserving
 //!   `lq_noise_scale = 0.7`, anchor-free 129-channel conditioning).
 
-use std::sync::Arc;
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+use strassen::adapter::LoraSet;
+use strassen::author::{
+    AuthorResult, Net, Value, WeightResolver, compile_plan_for, decode_f32_slice, encode_f32_slice,
+};
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, HardwareBudget,
+    LiveBackendConfig, LiveBackendStats, OpGraph, PlanLadder, ResidencyMode, TensorDesc, ValId,
+    WeightByteSource,
+};
 use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::nn::{
-    self, AttnSpec, Attention, Conv3d, Conv3dConfig, LayerNorm, Linear, RMSNorm, RMSNorm2d,
-    RopeTable, UlyssesMode,
-};
+use strassen::nn::{self, Conv3d, Conv3dConfig, RMSNorm2d};
 use strassen::tensor::{DType, Tensor};
-use strassen::weights::{
-    PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
-};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::yield_gate::StepYieldGate;
 use tensorfs::format::Component;
+use tensorfs::store::Checkpoint;
 
-use crate::dit::{build_video_3d_rope, reshape_piflow_grid_first, sinusoidal_time_embedding_f32};
+use crate::dit::{reshape_piflow_grid_first_f32, sinusoidal_time_embedding_f32};
+use crate::exec_support::{
+    Kandinsky6WeightStore, adaln_modulate, compute_video_3d_rope_f32, default_hw_budget,
+    execute_plan_with_stepdown, gate_residual, map_author_err, map_exec_err, map_plan_err,
+    repeat_axis,
+};
 use crate::pipeline::{seeded_gaussian_f32, video_ncthw_f32_to_rgb8};
-use crate::scheduler::{FlowMatchEulerScheduler, PiflowScheduler};
+use crate::sampler::{FlowMatchEulerSampler, PiflowSampler};
 use crate::{Kandinsky6Error, Result};
 
 /// Default Hub reference for Kandinsky 6.0 VSR 2.0 (2-step π-Flow distilled Full HD upscaler).
@@ -556,325 +572,425 @@ impl DitArchitecture for Kandinsky6SRModel {
 }
 
 // ============================================================================
-// Kandinsky6SRTransformer3DModel (1.41B, 459 tensors)
+// Kandinsky6SRTransformer3DModel (1.41B, 459 tensors) on `strassen::author`
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct SrModulation {
-    out_layer: Linear,
+fn sr_net_modulation<'p>(
+    net: &Net<'p>,
+    name: &str,
+    t_emb: Value<'p>,
+    out_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let m = net.sub(name);
+    m.linear_bias("out_layer", m.silu(t_emb)?, out_dim)
 }
 
-impl SrModulation {
-    fn load(w: &WeightLoader, time_dim: usize, out_dim: usize) -> strassen::Result<Self> {
-        Ok(Self {
-            out_layer: w.linear_bias("out_layer", time_dim, out_dim)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, t_emb: &Tensor) -> strassen::Result<Tensor> {
-        let act = nn::silu(ctx, t_emb)?;
-        self.out_layer.forward(ctx, &act)
-    }
-}
-
-fn sr_split_mod(ctx: &StepCtx, m: &Tensor, sizes: &[usize]) -> strassen::Result<Vec<Tensor>> {
+fn sr_net_split_mod<'p>(
+    net: &Net<'p>,
+    m: Value<'p>,
+    sizes: &[usize],
+) -> AuthorResult<Vec<Value<'p>>> {
     let mut out = Vec::with_capacity(sizes.len());
     let mut offset = 0usize;
     for &sz in sizes {
-        out.push(m.narrow(1, offset, sz)?.contiguous(ctx)?);
+        out.push(net.slice(m, 1, offset, sz)?);
         offset += sz;
     }
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
-struct SrAttention {
-    to_query: Linear,
-    to_key: Linear,
-    to_value: Linear,
-    query_norm: RMSNorm,
-    key_norm: RMSNorm,
-    out_layer: Linear,
-    attn: Attention,
-    dim: usize,
-    heads: usize,
-    head_dim: usize,
-}
+#[allow(clippy::too_many_arguments)]
+fn sr_net_block<'p>(
+    blk: &Net<'p>,
+    cfg: &Kandinsky6SRConfig,
+    x: Value<'p>,
+    t_emb: Value<'p>,
+    ones_d_f32: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let x_shape = blk.shape(x)?;
+    let (b, seq, d) = (x_shape[0], x_shape[1], cfg.model_dim);
+    let (heads, hd) = (cfg.num_heads(), cfg.head_dim());
 
-impl SrAttention {
-    fn load(w: &WeightLoader, dim: usize, head_dim: usize) -> strassen::Result<Self> {
-        let heads = dim / head_dim;
-        Ok(Self {
-            to_query: w.linear_bias("to_query", dim, dim)?,
-            to_key: w.linear_bias("to_key", dim, dim)?,
-            to_value: w.linear_bias("to_value", dim, dim)?,
-            query_norm: w.rms_norm("query_norm", head_dim, SR_RMS_NORM_EPS)?,
-            key_norm: w.rms_norm("key_norm", head_dim, SR_RMS_NORM_EPS)?,
-            out_layer: w.linear_bias("out_layer", dim, dim)?,
-            attn: Attention::new(heads, head_dim),
-            dim,
+    let p = sr_net_split_mod(
+        blk,
+        sr_net_modulation(blk, "visual_modulation", t_emb, 6 * d)?,
+        &[d; 6],
+    )?;
+
+    // 1. AdaLN self-attention with fused per-head Q/K RMSNorm + interleaved 3D RoPE.
+    let h_sa = adaln_modulate(blk, "sa_norm", x, p[0], p[1], ones_d_f32, SR_LAYER_NORM_EPS)?;
+    let sa = blk.sub("self_attention");
+    let q_raw = sa.reshape(sa.linear_bias("to_query", h_sa, d)?, [b, seq, heads, hd])?;
+    let k_raw = sa.reshape(sa.linear_bias("to_key", h_sa, d)?, [b, seq, heads, hd])?;
+    let v_raw = sa.reshape(sa.linear_bias("to_value", h_sa, d)?, [b, seq, heads, hd])?;
+    let (q, k) = sa.qk_norm_rope_named(
+        q_raw,
+        k_raw,
+        cos,
+        sin,
+        "query_norm",
+        "key_norm",
+        SR_RMS_NORM_EPS,
+        true,
+    )?;
+    let attended = sa.attention(
+        q,
+        k,
+        v_raw,
+        AttentionParams {
             heads,
-            head_dim,
-        })
-    }
+            kv_heads: heads,
+            head_dim: hd,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let o_sa = sa.linear_bias("out_layer", sa.reshape(attended, [b, seq, d])?, d)?;
+    let x = gate_residual(blk, x, o_sa, p[2])?;
 
-    fn forward(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        rope: &RopeTable,
-        layer_idx: usize,
-    ) -> strassen::Result<Tensor> {
-        let b = x.dim(0)?;
-        let s_len = x.dim(1)?;
-        let dtype = x.dtype();
-        ctx.scoped_out([b, s_len, self.dim], dtype, |s, out| {
-            let mut q = self
-                .to_query
-                .forward(s, x)?
-                .view([b, s_len, self.heads, self.head_dim])?;
-            let mut k = self
-                .to_key
-                .forward(s, x)?
-                .view([b, s_len, self.heads, self.head_dim])?;
-            let v = self
-                .to_value
-                .forward(s, x)?
-                .view([b, s_len, self.heads, self.head_dim])?;
-            rope.apply_qk_in_place(s, &mut q, &mut k, Some(&self.query_norm), Some(&self.key_norm))?;
-            let spec = AttnSpec::new()
-                .with_layer(layer_idx)
-                .with_ulysses(UlyssesMode::Auto);
-            let attn_out = self.attn.forward(s, &q, &k, &v, spec)?;
-            let flat = attn_out.view([b, s_len, self.dim])?;
-            let proj = self.out_layer.forward(s, &flat)?;
-            nn::copy_into(s, &proj, out)
-        })
-    }
+    // 2. AdaLN bias-free exact-erf GELU FFN.
+    let h_ff = adaln_modulate(blk, "ff_norm", x, p[3], p[4], ones_d_f32, SR_LAYER_NORM_EPS)?;
+    let ff = blk.sub("feed_forward").sub("net");
+    let up = ff.gelu_erf(ff.sub("0").linear("proj", h_ff, cfg.ff_dim)?)?;
+    let o_ff = ff.linear("2", up, d)?;
+    gate_residual(blk, x, o_ff, p[5])
 }
 
-#[derive(Debug, Clone)]
-struct SrFeedForward {
-    up_proj: Linear,
-    down_proj: Linear,
-}
+/// Pure `strassen::author::Net` forward pass for `Kandinsky6SRTransformer3DModel`.
+#[allow(clippy::too_many_arguments)]
+pub fn sr_step_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Kandinsky6SRConfig,
+    x_flat: Value<'p>,
+    t_sin: Value<'p>,
+    pooled_bias_row: Value<'p>,
+    ones_d_f32: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let b = net.shape(x_flat)?[0];
+    let (d, td) = (cfg.model_dim, cfg.time_dim);
+    let patch_prod: usize = cfg.patch_size.iter().product();
 
-impl SrFeedForward {
-    fn load(w: &WeightLoader, dim: usize, ff_dim: usize) -> strassen::Result<Self> {
-        let net = w.pp("net");
-        Ok(Self {
-            up_proj: net.pp("0").linear("proj", dim, ff_dim)?,
-            down_proj: net.linear("2", ff_dim, dim)?,
-        })
+    let te = net.sub("time_embeddings").sub("timestep_embedder");
+    let th1 = te.silu(te.linear_bias("linear_1", t_sin, td)?)?;
+    let t_mlp = te.linear_bias("linear_2", th1, td)?;
+    let pb_b = repeat_axis(net, pooled_bias_row, 0, b)?;
+    let t_emb = net.add(t_mlp, pb_b)?;
+
+    let mut h = net.sub("visual_embeddings").linear_bias("in_layer", x_flat, d)?;
+    for idx in 0..cfg.num_visual_blocks {
+        h = net.block(idx, "visual_transformer_blocks", |blk| {
+            sr_net_block(blk, cfg, h, t_emb, ones_d_f32, cos, sin)
+        })?;
     }
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let h = self.up_proj.forward(ctx, x)?;
-        let h = nn::gelu(ctx, &h)?;
-        self.down_proj.forward(ctx, &h)
-    }
+    let ol = net.sub("out_layer");
+    let p = sr_net_split_mod(&ol, sr_net_modulation(&ol, "modulation", t_emb, 2 * d)?, &[d, d])?;
+    let normed = adaln_modulate(&ol, "norm", h, p[0], p[1], ones_d_f32, SR_LAYER_NORM_EPS)?;
+    ol.linear_bias("out_layer", normed, patch_prod * cfg.out_visual_dim)
 }
 
-/// One AdaLN-modulated self-attention + GELU FFN block (`Kandinsky6SRTransformerBlock`).
-#[derive(Debug, Clone)]
-pub struct Kandinsky6SRBlock {
-    visual_modulation: SrModulation,
-    self_attention_norm: LayerNorm,
-    self_attention: SrAttention,
-    feed_forward_norm: LayerNorm,
-    feed_forward: SrFeedForward,
+/// Record [`sr_step_forward`] into an immutable [`OpGraph`].
+pub fn record_sr_step_graph(
+    cfg: &Kandinsky6SRConfig,
+    batch: usize,
+    seq_len: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let patch_prod: usize = cfg.patch_size.iter().product();
+    let in_dim = patch_prod * cfg.visual_input_channels();
+    let descs = [
+        ("x_flat", TensorDesc::contiguous(vec![batch, seq_len, in_dim], dtype)),
+        ("t_sin", TensorDesc::contiguous(vec![batch, cfg.model_dim], dtype)),
+        ("pooled_bias", TensorDesc::contiguous(vec![1, cfg.time_dim], dtype)),
+        ("ones_d_f32", TensorDesc::contiguous(vec![batch, cfg.model_dim], DType::F32)),
+        ("cos", TensorDesc::contiguous(vec![seq_len, cfg.head_dim() / 2], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![seq_len, cfg.head_dim() / 2], DType::F32)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        sr_step_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5])
+    })
 }
 
-impl Kandinsky6SRBlock {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6SRConfig) -> strassen::Result<Self> {
-        let d = cfg.model_dim;
-        Ok(Self {
-            visual_modulation: SrModulation::load(&w.pp("visual_modulation"), cfg.time_dim, 6 * d)?,
-            self_attention_norm: LayerNorm::no_affine(d, SR_LAYER_NORM_EPS),
-            self_attention: SrAttention::load(&w.pp("self_attention"), d, cfg.head_dim())?,
-            feed_forward_norm: LayerNorm::no_affine(d, SR_LAYER_NORM_EPS),
-            feed_forward: SrFeedForward::load(&w.pp("feed_forward"), d, cfg.ff_dim)?,
-        })
-    }
-
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        t_emb: &Tensor,
-        rope: &RopeTable,
-        layer_idx: usize,
-    ) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let mods = self.visual_modulation.forward(s, t_emb)?;
-            let parts = sr_split_mod(s, &mods, &[self.self_attention_norm.dim; 6])?;
-            let (sa_shift, sa_scale, sa_gate) = (&parts[0], &parts[1], &parts[2]);
-            let (ff_shift, ff_scale, ff_gate) = (&parts[3], &parts[4], &parts[5]);
-
-            let h_sa = self.self_attention_norm.forward_adaln(s, x, sa_shift, sa_scale)?;
-            let out_sa = self.self_attention.forward(s, &h_sa, rope, layer_idx)?;
-            nn::gate_residual_in_place(s, x, &out_sa, Some(sa_gate))?;
-
-            let h_ff = self.feed_forward_norm.forward_adaln(s, x, ff_shift, ff_scale)?;
-            let out_ff = self.feed_forward.forward(s, &h_ff)?;
-            nn::gate_residual_in_place(s, x, &out_ff, Some(ff_gate))?;
-            Ok(())
-        })
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SrPlanKey {
+    batch: usize,
+    seq_len: usize,
+    dtype: DType,
+    usable_vram_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    steps: usize,
 }
 
-#[derive(Debug, Clone)]
-struct Kandinsky6SRShared {
-    time_linear_1: Linear,
-    time_linear_2: Linear,
-    pooled_bias: WeightTensor,
-    visual_in_layer: Linear,
-    out_modulation: SrModulation,
-    out_norm: LayerNorm,
-    out_linear: Linear,
-}
-
-impl Kandinsky6SRShared {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6SRConfig) -> strassen::Result<Self> {
-        let d = cfg.model_dim;
-        let td = cfg.time_dim;
-        let patch_prod: usize = cfg.patch_size.iter().product();
-        let te = w.pp("time_embeddings").pp("timestep_embedder");
-        let ol = w.pp("out_layer");
-        Ok(Self {
-            time_linear_1: te.linear_bias("linear_1", d, td)?,
-            time_linear_2: te.linear_bias("linear_2", td, td)?,
-            pooled_bias: w.tensor("pooled_bias", [td])?,
-            visual_in_layer: w.pp("visual_embeddings").linear_bias(
-                "in_layer",
-                patch_prod * cfg.visual_input_channels(),
-                d,
-            )?,
-            out_modulation: SrModulation::load(&ol.pp("modulation"), td, 2 * d)?,
-            out_norm: LayerNorm::no_affine(d, SR_LAYER_NORM_EPS),
-            out_linear: ol.linear_bias("out_layer", d, patch_prod * cfg.out_visual_dim)?,
-        })
-    }
-}
-
-/// Complete Kandinsky 6.0 VSR 2.0 `Kandinsky6SRTransformer3DModel`.
+/// Complete Kandinsky 6.0 VSR 2.0 `Kandinsky6SRTransformer3DModel` backed by
+/// `strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`.
+///
+/// Field drop order invariant: `backend` drops BEFORE `engine`.
 pub struct Kandinsky6SRTransformer3DModel {
     config: Kandinsky6SRConfig,
-    shared: PinnedModule<Kandinsky6SRShared>,
-    blocks: StreamedBlocks<Kandinsky6SRBlock>,
+    store: Arc<Kandinsky6WeightStore>,
+    backend: CudaExecBackend,
     manifest: WeightManifest,
+    plan_cache: HashMap<SrPlanKey, (OpGraph, PlanLadder)>,
+    hw_budget: HardwareBudget,
+    use_graphs: bool,
+    last_residency_modes: Vec<ResidencyMode>,
+    last_step_downs: usize,
+    plan_cache_hits: u64,
+    // Declared LAST so `Engine` outlives `CudaExecBackend` on Drop.
+    engine: Arc<Engine>,
 }
 
 impl Kandinsky6SRTransformer3DModel {
-    pub fn load(config: &Kandinsky6SRConfig, w: WeightLoader) -> Result<Self> {
+    /// Construct from a live TensorFS checkpoint (`"transformer"` component).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        use_graphs: bool,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        let comp = checkpoint
+            .component(component)
+            .map_err(|e| Kandinsky6Error::Config(format!("checkpoint missing `{component}`: {e}")))?;
+        let config = Kandinsky6SRConfig::from_component(comp)?;
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let store = Arc::new(Kandinsky6WeightStore::from_checkpoint(
+            checkpoint,
+            component,
+            DType::Bf16,
+            loras,
+        )?);
+        Self::from_weight_store(engine, config, store, use_graphs, hw_budget)
+    }
+
+    /// Construct deterministic synthetic weights for testing & offline benchmarks.
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: Kandinsky6SRConfig,
+        seed: u64,
+        activation_dtype: DType,
+        use_graphs: bool,
+    ) -> Result<Self> {
         config.validate()?;
-        let shared = w.pinned_group("pinned_shared", |g| Kandinsky6SRShared::load(g, config))?;
-        let blocks = w.streamed_blocks(
-            config.num_visual_blocks,
-            |i| format!("visual_transformer_blocks.{i}"),
-            |i, g| Kandinsky6SRBlock::load(&g.pp(format!("visual_transformer_blocks.{i}")), config),
-        )?;
-        let manifest = w.finish_manifest();
+        let expected = config.expected_tensors();
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let store = Arc::new(Kandinsky6WeightStore::synthetic(
+            &expected,
+            seed,
+            activation_dtype,
+            loras,
+        )?);
+        let hw_budget = default_hw_budget(&engine, None, None, KANDINSKY6_SR_DEFAULT_STEPS);
+        Self::from_weight_store(engine, config, store, use_graphs, hw_budget)
+    }
+
+    /// Construct from an existing [`Kandinsky6WeightStore`].
+    pub fn from_weight_store(
+        engine: Arc<Engine>,
+        config: Kandinsky6SRConfig,
+        store: Arc<Kandinsky6WeightStore>,
+        use_graphs: bool,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let manifest =
+            Kandinsky6WeightStore::build_manifest(&config.expected_tensors(), store.target_dtype())?;
+        let mut backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: use_graphs,
+                oom_limit_bytes: None,
+            },
+        );
+        let src: Arc<dyn WeightByteSource> = store.clone();
+        backend.bind_weight_source(src);
         Ok(Self {
-            config: config.clone(),
-            shared,
-            blocks,
+            config,
+            store,
+            backend,
             manifest,
+            plan_cache: HashMap::new(),
+            hw_budget,
+            use_graphs,
+            last_residency_modes: Vec::new(),
+            last_step_downs: 0,
+            plan_cache_hits: 0,
+            engine,
         })
     }
 
+    /// Build the static weight manifest for `config` without allocating device memory.
+    pub fn manifest_for(config: &Kandinsky6SRConfig) -> Result<WeightManifest> {
+        config.validate()?;
+        Kandinsky6WeightStore::build_manifest(&config.expected_tensors(), DType::Bf16)
+    }
+
+    #[inline]
     pub fn config(&self) -> &Kandinsky6SRConfig {
         &self.config
     }
 
+    #[inline]
     pub fn manifest(&self) -> &WeightManifest {
         &self.manifest
     }
 
-    pub fn deactivate_plan(&mut self) {
-        self.blocks.deactivate_plan();
+    #[inline]
+    pub fn activation_dtype(&self) -> DType {
+        self.store.target_dtype()
     }
 
-    pub fn resume_plan(
-        &mut self,
-        loras: &strassen::adapter::LoraSet,
-        allow_plan_activate: bool,
-    ) -> strassen::Result<()> {
-        self.blocks.resume_plan(loras, allow_plan_activate)
+    #[inline]
+    pub fn weight_store(&self) -> &Arc<Kandinsky6WeightStore> {
+        &self.store
     }
 
-    /// Forward pass on `[B, T, H, W, 2*C+1]` latent tiles and `[B]` timesteps.
-    /// Returns `[B, n_grid, T, H, W, C]` (F32) for PiFlow or `[B, T, H, W, out_visual_dim]` (F32).
-    pub fn forward(
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+
+    #[inline]
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+
+    #[inline]
+    pub fn backend_stats(&self) -> &LiveBackendStats {
+        self.backend.stats()
+    }
+
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.hw_budget = hw_budget;
+    }
+
+    pub fn set_cancel_token(&self, token: Arc<AtomicBool>) {
+        self.store.set_cancel_token(token);
+    }
+
+    pub fn drain_ephemeral(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    #[inline]
+    pub fn last_residency_modes(&self) -> &[ResidencyMode] {
+        &self.last_residency_modes
+    }
+
+    #[inline]
+    pub fn last_step_downs(&self) -> usize {
+        self.last_step_downs
+    }
+
+    #[inline]
+    pub fn plan_cache_hits(&self) -> u64 {
+        self.plan_cache_hits
+    }
+
+    /// Forward pass on `[B, T, H, W, 2*C+1]` FP32 latent tiles and `[B]` timesteps.
+    /// Returns `([B, n_grid, T, H, W, C], shape)` for PiFlow or `([B, T, H, W, out_visual_dim], shape)`.
+    pub fn forward_f32(
         &mut self,
-        ctx: &mut StepCtx,
-        hidden_states: &Tensor,
+        hidden_states: &[f32],
+        shape: [usize; 5],
         timesteps: &[f32],
-        rope: &RopeTable,
-    ) -> Result<Tensor> {
-        if hidden_states.ndim() != 5 {
+        rope: (&[f32], &[f32]),
+    ) -> Result<(Vec<f32>, Vec<usize>)> {
+        let [b, t, h, w, c] = shape;
+        if hidden_states.len() != b * t * h * w * c {
             return Err(Kandinsky6Error::Config(format!(
-                "Kandinsky6SRTransformer3DModel expects 5D [B, T, H, W, C], got {:?}",
-                hidden_states.shape()
+                "SR hidden_states len ({}) != {shape:?}",
+                hidden_states.len()
             )));
         }
-        let (b, t, h, w, c) = (
-            hidden_states.dim(0)?,
-            hidden_states.dim(1)?,
-            hidden_states.dim(2)?,
-            hidden_states.dim(3)?,
-            hidden_states.dim(4)?,
-        );
         if timesteps.len() != b {
             return Err(Kandinsky6Error::Config(format!(
                 "SR timesteps len ({}) != batch ({b})",
                 timesteps.len()
             )));
         }
-        let d = self.config.model_dim;
-        let td = self.config.time_dim;
+        let dt = self.activation_dtype();
         let seq_len = t * h * w;
-
-        let (mut vis, t_emb) = self.shared.with_pinned(ctx, |sh| {
-            let sin_f32 = sinusoidal_time_embedding_f32(timesteps, d);
-            let sin_t = ctx.from_host_f32_as_bf16(&sin_f32, [b, d])?;
-            let th1 = sh.time_linear_1.forward(ctx, &sin_t)?;
-            let th1 = nn::silu(ctx, &th1)?;
-            let mut temb = sh.time_linear_2.forward(ctx, &th1)?;
-            let pb = nn::to_dtype(ctx, sh.pooled_bias.as_tensor(), temb.dtype())?;
-            let pb_row = pb.view([1, td])?;
-            let pb_b = if b == 1 {
-                pb_row
-            } else {
-                let parts = vec![&pb_row; b];
-                nn::cat(ctx, &parts, 0)?
-            };
-            nn::add_in_place(ctx, &mut temb, &pb_b)?;
-
-            let x_bf16 = nn::to_dtype(ctx, hidden_states, DType::Bf16)?;
-            let x_flat = x_bf16.view([b, seq_len, c])?;
-            let vis_emb = sh.visual_in_layer.forward(ctx, &x_flat)?;
-            Ok((vis_emb, temb))
-        })?;
-
-        self.blocks.for_each(ctx, None, |s, idx, blk| {
-            blk.forward_in_place(s, &mut vis, &t_emb, rope, idx)
-        })?;
-
-        let raw_f32 = self.shared.with_pinned(ctx, |sh| {
-            let mods = sh.out_modulation.forward(ctx, &t_emb)?;
-            let parts = sr_split_mod(ctx, &mods, &[d, d])?;
-            let (shift, scale) = (&parts[0], &parts[1]);
-            let normed = sh.out_norm.forward_adaln(ctx, &vis, shift, scale)?;
-            let projected = sh.out_linear.forward(ctx, &normed)?;
-            let out_5d = projected.view([b, t, h, w, self.config.out_visual_dim])?;
-            nn::to_dtype(ctx, &out_5d, DType::F32)
-        })?;
-
-        if let Some(n_grid) = self.config.piflow_n_grid {
-            reshape_piflow_grid_first(ctx, &raw_f32, n_grid)
+        let key = SrPlanKey {
+            batch: b,
+            seq_len,
+            dtype: dt,
+            usable_vram_bytes: self.hw_budget.usable_vram_bytes,
+            vram_cap_bytes: self.hw_budget.vram_cap_bytes,
+            steps: self.hw_budget.steps,
+        };
+        if self.plan_cache.contains_key(&key) {
+            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         } else {
-            Ok(raw_f32)
+            let graph = record_sr_step_graph(&self.config, b, seq_len, dt, self.store.as_ref())
+                .map_err(map_author_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                .map_err(map_plan_err)?;
+            self.plan_cache.insert(key.clone(), (graph, ladder));
+        }
+
+        let (graph, ladder) = self.plan_cache.get(&key).expect("cached SR plan");
+        let sin_f32 = sinusoidal_time_embedding_f32(timesteps, self.config.model_dim);
+        let pooled_bias = self.store.read_weight_f32("pooled_bias")?;
+        let ones_d = vec![1.0_f32; b * self.config.model_dim];
+
+        let mut inputs = BTreeMap::<ValId, Vec<u8>>::new();
+        inputs.insert(
+            graph.inputs[0],
+            encode_f32_slice(hidden_states, dt).map_err(map_author_err)?,
+        );
+        inputs.insert(
+            graph.inputs[1],
+            encode_f32_slice(&sin_f32, dt).map_err(map_author_err)?,
+        );
+        inputs.insert(
+            graph.inputs[2],
+            encode_f32_slice(&pooled_bias, dt).map_err(map_author_err)?,
+        );
+        inputs.insert(
+            graph.inputs[3],
+            encode_f32_slice(&ones_d, DType::F32).map_err(map_author_err)?,
+        );
+        inputs.insert(
+            graph.inputs[4],
+            encode_f32_slice(rope.0, DType::F32).map_err(map_author_err)?,
+        );
+        inputs.insert(
+            graph.inputs[5],
+            encode_f32_slice(rope.1, DType::F32).map_err(map_author_err)?,
+        );
+
+        let (exec_out, receipt) = execute_plan_with_stepdown(
+            &mut self.backend,
+            graph,
+            ladder,
+            &inputs,
+            self.use_graphs,
+        )
+        .map_err(map_exec_err)?;
+        self.last_residency_modes.push(receipt.winning_mode);
+        self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
+
+        let raw_bytes = exec_out
+            .outputs
+            .get(&graph.outputs[0])
+            .ok_or_else(|| Kandinsky6Error::Config("missing SR output tensor".into()))?;
+        let raw_f32 = decode_f32_slice(raw_bytes, dt).map_err(map_author_err)?;
+        let out_shape = vec![b, t, h, w, self.config.out_visual_dim];
+        if let Some(n_grid) = self.config.piflow_n_grid {
+            reshape_piflow_grid_first_f32(&raw_f32, &out_shape, n_grid)
+        } else {
+            Ok((raw_f32, out_shape))
         }
     }
 }
@@ -2533,6 +2649,18 @@ impl Kandinsky6SRPipeline {
         self.yield_gate.as_ref()
     }
 
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.transformer.set_hw_budget(hw_budget);
+    }
+
+    pub fn set_cancel_token(&self, token: Arc<AtomicBool>) {
+        self.transformer.set_cancel_token(token);
+    }
+
+    pub fn drain_ephemeral(&mut self) {
+        self.transformer.drain_ephemeral();
+    }
+
     /// Super-resolve a `[1, 3, T, H, W]` video in `[-1, 1]` (`T = 1 + k * 4`), returning RGB8 frames
     /// and emitting per-step progress `on_step(completed_steps, total_steps)`.
     pub fn upscale<F>(
@@ -2700,24 +2828,26 @@ impl Kandinsky6SRPipeline {
         let h_lat = lq_tiles[0].dim(3)?;
         let w_lat = lq_tiles[0].dim(4)?;
         let c_lat = cfg.in_visual_dim;
-        let rope = build_video_3d_rope(ctx, t_lat, h_lat, w_lat, cfg.axes_dims, cfg.scale_factor, 0)?;
+        let (rope_cos, rope_sin) =
+            compute_video_3d_rope_f32(t_lat, h_lat, w_lat, cfg.axes_dims, cfg.scale_factor, 0)?;
 
-        let piflow_sched = PiflowScheduler {
+        let piflow_sampler = PiflowSampler {
             shift: cfg.shift,
-            ..PiflowScheduler::default_kandinsky6()
+            ..PiflowSampler::default_kandinsky6()
         };
-        let euler_sched = FlowMatchEulerScheduler {
+        let euler_sampler = FlowMatchEulerSampler {
             shift: cfg.shift,
-            ..FlowMatchEulerScheduler::default_kandinsky6()
+            ..FlowMatchEulerSampler::default_kandinsky6()
         };
 
         let active_yield_gate = self.yield_gate.clone();
         let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
         let cancel_token = Arc::clone(ctx.cancel_token());
+        self.transformer.set_cancel_token(Arc::clone(&cancel_token));
 
         for (tile_idx, lq_ncthw) in lq_tiles.iter().enumerate() {
             if ctx.is_cancelled() {
-                self.transformer.deactivate_plan();
+                self.transformer.drain_ephemeral();
                 return Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled));
             }
             let lq_thwc = lq_ncthw.permute(&[0, 2, 3, 4, 1])?.contiguous(ctx)?;
@@ -2730,13 +2860,12 @@ impl Kandinsky6SRPipeline {
                 .collect();
 
             if let Some(n_grid) = cfg.piflow_n_grid {
-                let segments = piflow_sched.segments(steps)?;
-                for (s_idx, seg) in segments.iter().enumerate() {
+                let segments = piflow_sampler.segments(steps)?;
+                for seg in &segments {
                     if ctx.is_cancelled() {
-                        self.transformer.deactivate_plan();
+                        self.transformer.drain_ephemeral();
                         return Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled));
                     }
-                    ctx.begin_step();
                     let cond_in = crate::pipeline::build_visual_cond_input(
                         &latents,
                         t_lat,
@@ -2746,51 +2875,39 @@ impl Kandinsky6SRPipeline {
                         0,
                         cfg.visual_cond,
                     );
-                    let x_in = ctx.from_host_f32(
+                    let (u_grid, _shape) = self.transformer.forward_f32(
                         &cond_in,
                         [1, t_lat, h_lat, w_lat, cfg.visual_input_channels()],
+                        &[seg.dit_timestep],
+                        (&rope_cos, &rope_sin),
                     )?;
-                    let pred = self
-                        .transformer
-                        .forward(ctx, &x_in, &[seg.dit_timestep], &rope)?;
-                    let u_grid = ctx.to_host_f32(&pred)?;
-                    piflow_sched.step_segment(&mut latents, &u_grid, n_grid, seg)?;
+                    piflow_sampler.step_segment(&mut latents, &u_grid, n_grid, seg)?;
                     completed_steps += 1;
                     on_step(completed_steps, total_steps);
                     if let Some(ref gate) = active_yield_gate
                         && completed_steps < total_steps
                     {
-                        let more_steps_in_tile = s_idx + 1 < steps;
-                        let engine = Arc::clone(ctx.engine());
-                        let loras = Arc::clone(ctx.loras());
                         gate.maybe_yield_at_step_boundary_with(
                             completed_steps - 1,
                             Some(&cancel_token),
                             &mut self.transformer,
                             |transformer| {
-                                engine.sync_compute()?;
-                                transformer.deactivate_plan();
-                                Ok(engine.reclaim_own_vmm_weights() as u64)
+                                transformer.engine().sync_compute()?;
+                                transformer.drain_ephemeral();
+                                Ok(0)
                             },
-                            |transformer| {
-                                if more_steps_in_tile {
-                                    transformer.resume_plan(&loras, true)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |_transformer| Ok(()),
                         )?;
                     }
                 }
             } else {
-                let sigmas = euler_sched.sigmas(steps);
+                let sigmas = euler_sampler.sigmas(steps);
                 for s_idx in 0..steps {
                     if ctx.is_cancelled() {
-                        self.transformer.deactivate_plan();
+                        self.transformer.drain_ephemeral();
                         return Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled));
                     }
-                    ctx.begin_step();
-                    let ts = euler_sched.timestep_from_sigma(sigmas[s_idx]);
+                    let ts = euler_sampler.timestep_from_sigma(sigmas[s_idx]);
                     let cond_in = crate::pipeline::build_visual_cond_input(
                         &latents,
                         t_lat,
@@ -2800,13 +2917,13 @@ impl Kandinsky6SRPipeline {
                         0,
                         cfg.visual_cond,
                     );
-                    let x_in = ctx.from_host_f32(
+                    let (vel, _shape) = self.transformer.forward_f32(
                         &cond_in,
                         [1, t_lat, h_lat, w_lat, cfg.visual_input_channels()],
+                        &[ts],
+                        (&rope_cos, &rope_sin),
                     )?;
-                    let pred = self.transformer.forward(ctx, &x_in, &[ts], &rope)?;
-                    let vel = ctx.to_host_f32(&pred)?;
-                    FlowMatchEulerScheduler::step_in_place(
+                    FlowMatchEulerSampler::step_in_place(
                         &mut latents,
                         &vel,
                         sigmas[s_idx],
@@ -2817,31 +2934,22 @@ impl Kandinsky6SRPipeline {
                     if let Some(ref gate) = active_yield_gate
                         && completed_steps < total_steps
                     {
-                        let more_steps_in_tile = s_idx + 1 < steps;
-                        let engine = Arc::clone(ctx.engine());
-                        let loras = Arc::clone(ctx.loras());
                         gate.maybe_yield_at_step_boundary_with(
                             completed_steps - 1,
                             Some(&cancel_token),
                             &mut self.transformer,
                             |transformer| {
-                                engine.sync_compute()?;
-                                transformer.deactivate_plan();
-                                Ok(engine.reclaim_own_vmm_weights() as u64)
+                                transformer.engine().sync_compute()?;
+                                transformer.drain_ephemeral();
+                                Ok(0)
                             },
-                            |transformer| {
-                                if more_steps_in_tile {
-                                    transformer.resume_plan(&loras, true)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |_transformer| Ok(()),
                         )?;
                     }
                 }
             }
 
-            self.transformer.deactivate_plan();
+            self.transformer.drain_ephemeral();
             let lat_thwc = ctx.from_host_f32(&latents, [1, t_lat, h_lat, w_lat, c_lat])?;
             let lat_ncthw = lat_thwc.permute(&[0, 4, 1, 2, 3])?.contiguous(ctx)?;
             let dec = self.vae.decode_latents(ctx, &lat_ncthw)?;
@@ -2890,8 +2998,11 @@ impl Kandinsky6SRPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strassen::{QuantLane, SmArch};
     use strassen::engine::Engine;
+    use strassen::exec::{
+        ExecTarget, compile_plan_ladder_prepared, verify_schedule,
+    };
+    use strassen::{QuantLane, SmArch};
 
     #[test]
     fn canonical_vsr2_manifest_counts_and_tile_helpers() {
@@ -2901,8 +3012,8 @@ mod tests {
         assert_eq!(cfg.visual_input_channels(), 129);
         assert_eq!(cfg.piflow_n_grid, Some(10));
 
-        let dit = Kandinsky6SRTransformer3DModel::load(&cfg, WeightLoader::manifest()).unwrap();
-        assert_eq!(dit.manifest().weights.len(), KANDINSKY6_SR_TRANSFORMER_TENSOR_COUNT);
+        let manifest = Kandinsky6SRTransformer3DModel::manifest_for(&cfg).unwrap();
+        assert_eq!(manifest.weights.len(), KANDINSKY6_SR_TRANSFORMER_TENSOR_COUNT);
 
         let vae = Kandinsky6SRVAE::load(&Kandinsky6SRVaeConfig::canonical(), WeightLoader::manifest())
             .unwrap();
@@ -2922,9 +3033,12 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm90);
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
         let dit_cfg = Kandinsky6SRConfig::tiny_for_test(true);
-        let dit = Kandinsky6SRTransformer3DModel::load(
-            &dit_cfg,
-            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 71),
+        let dit = Kandinsky6SRTransformer3DModel::synthetic(
+            Arc::clone(&engine),
+            dit_cfg,
+            71,
+            DType::Bf16,
+            false,
         )
         .unwrap();
         let vae_cfg = Kandinsky6SRVaeConfig::tiny_for_test();
@@ -2959,6 +3073,108 @@ mod tests {
     }
 
     #[test]
+    fn author_sr_dit_sm120_warm_cache_oom_stepdown_and_cancellation() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = Kandinsky6SRConfig::tiny_for_test(true);
+        let mut dit = Kandinsky6SRTransformer3DModel::synthetic(
+            Arc::clone(&engine),
+            cfg.clone(),
+            79,
+            DType::Bf16,
+            false,
+        )
+        .unwrap();
+
+        // 1. Verify Sm120 CUDA kernel planning & schedule verification.
+        let graph =
+            record_sr_step_graph(&cfg, 1, 8, DType::Bf16, dit.weight_store().as_ref()).unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 2 * 1024 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 2,
+            block_compute_ms_hint: 4.0,
+        };
+        let ladder =
+            compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 16))
+                .expect("SR DiT must plan cleanly on ExecTarget::Sm120");
+        for plan in &ladder.plans {
+            verify_schedule(&graph, plan).expect("SR Sm120 schedule must verify");
+        }
+
+        // 2. Warm cache hit & 0 B pinned movement across consecutive steps.
+        let x = vec![0.1_f32; 2 * 2 * 2 * cfg.visual_input_channels()];
+        let (rc, rs) = compute_video_3d_rope_f32(2, 2, 2, cfg.axes_dims, cfg.scale_factor, 0).unwrap();
+        let (out1, sh1) = dit
+            .forward_f32(&x, [1, 2, 2, 2, cfg.visual_input_channels()], &[800.0], (&rc, &rs))
+            .unwrap();
+        assert_eq!(sh1, vec![1, 4, 2, 2, 2, cfg.in_visual_dim]);
+        assert!(out1.iter().all(|v| v.is_finite()));
+        assert_eq!(dit.plan_cache_hits(), 0);
+
+        let (out2, _) = dit
+            .forward_f32(&x, [1, 2, 2, 2, cfg.visual_input_channels()], &[800.0], (&rc, &rs))
+            .unwrap();
+        assert_eq!(dit.plan_cache_hits(), 1);
+        assert_eq!(dit.backend_stats().pinned_bytes_uploaded_last_run, 0);
+        assert_eq!(dit.backend_stats().allocations_during_run, 0);
+        assert_eq!(out1, out2);
+
+        // 3. OOM step-down via simulated `oom_limit_bytes` produces bit-identical output.
+        let cpu_ladder = compile_plan_for(&graph, dit.backend(), &budget).unwrap();
+        let full_peak = cpu_ladder.plans[0].peak_total_vram_bytes;
+        if let Some(fallback) = cpu_ladder
+            .plans
+            .iter()
+            .skip(1)
+            .find(|p| p.residency_mode != ResidencyMode::FullResident && p.peak_total_vram_bytes < full_peak)
+        {
+            let sin_f32 = sinusoidal_time_embedding_f32(&[800.0], cfg.model_dim);
+            let pb_f32 = dit.weight_store().read_weight_f32("pooled_bias").unwrap();
+            let ones_d = vec![1.0_f32; cfg.model_dim];
+            let ins = BTreeMap::from([
+                (graph.inputs[0], encode_f32_slice(&x, DType::Bf16).unwrap()),
+                (graph.inputs[1], encode_f32_slice(&sin_f32, DType::Bf16).unwrap()),
+                (graph.inputs[2], encode_f32_slice(&pb_f32, DType::Bf16).unwrap()),
+                (graph.inputs[3], encode_f32_slice(&ones_d, DType::F32).unwrap()),
+                (graph.inputs[4], encode_f32_slice(&rc, DType::F32).unwrap()),
+                (graph.inputs[5], encode_f32_slice(&rs, DType::F32).unwrap()),
+            ]);
+            let weight_src: Arc<dyn WeightByteSource> = dit.weight_store().clone();
+            let mut full_be = CudaExecBackend::new(Arc::clone(&engine));
+            full_be.bind_weight_source(Arc::clone(&weight_src));
+            let (full_out, full_rec) =
+                strassen::exec::OomStepDownRunner::run(&graph, &cpu_ladder, &mut full_be, &ins)
+                    .unwrap();
+            assert_eq!(full_rec.step_downs, 0);
+
+            let mut oom_be = CudaExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: false,
+                    oom_limit_bytes: Some(fallback.peak_total_vram_bytes),
+                },
+            );
+            oom_be.bind_weight_source(weight_src);
+            let (oom_out, oom_rec) =
+                strassen::exec::OomStepDownRunner::run(&graph, &cpu_ladder, &mut oom_be, &ins)
+                    .unwrap();
+            assert!(oom_rec.step_downs >= 1);
+            assert_ne!(oom_rec.winning_mode, ResidencyMode::FullResident);
+            assert_eq!(oom_out.outputs[&graph.outputs[0]], full_out.outputs[&graph.outputs[0]]);
+        }
+
+        // 4. Cooperative H2D cancellation.
+        let cancel = Arc::new(AtomicBool::new(true));
+        dit.drain_ephemeral();
+        dit.set_cancel_token(cancel);
+        let err = dit
+            .forward_f32(&x, [1, 2, 2, 2, cfg.visual_input_channels()], &[800.0], (&rc, &rs))
+            .unwrap_err();
+        assert!(matches!(err, Kandinsky6Error::Strassen(strassen::Error::Cancelled)));
+    }
+
+    #[test]
     fn upscale_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use strassen::yield_gate::YieldWaitOutcome;
@@ -2966,9 +3182,12 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm90);
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
         let dit_cfg = Kandinsky6SRConfig::tiny_for_test(true);
-        let dit = Kandinsky6SRTransformer3DModel::load(
-            &dit_cfg,
-            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 71),
+        let dit = Kandinsky6SRTransformer3DModel::synthetic(
+            Arc::clone(&engine),
+            dit_cfg,
+            71,
+            DType::Bf16,
+            false,
         )
         .unwrap();
         let vae_cfg = Kandinsky6SRVaeConfig::tiny_for_test();

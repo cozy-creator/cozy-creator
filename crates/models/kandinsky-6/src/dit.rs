@@ -1,12 +1,12 @@
 //! Kandinsky 6.0 Dual-Stream CrossDiT (`DiffusionTransformer3D` / `PiFlowDiffusionTransformer3D`),
-//! built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`) with [`StreamedBlocks`] and
-//! [`StepGraph`] capture across the 32 (Lite 3B) or 60 (Pro 29B) fused blocks.
+//! authored directly on `strassen::author::Net` and executed through
+//! `strassen::exec::CudaExecBackend` + `OomStepDownRunner` (`#![forbid(unsafe_code)]`).
 //!
 //! Preserves every upstream numerical parity detail from `kandinsky/core/components/dit.py`:
-//! - Sinusoidal time embeddings (`cos` first, then `sin`, `max_period = 10000.0`) + FP32 MLP.
+//! - Sinusoidal time embeddings (`cos` first, then `sin`, `max_period = 10000.0`) + MLP.
 //! - Separate video & audio text branches (`num_text_blocks = 2` Lite / `4` Pro), exact erf GELU
 //!   bias-free FFN (`FeedForward.net.{0.proj, 2}`).
-//! - `FusedTransformerDecoderBlock` exact ordering:
+//! - `FusedTransformerDecoderBlock` exact 5-stage ordering:
 //!   1. Video Self-Attention
 //!   2. Video -> Text Cross-Attention (DEFER residual add; save `vis_pre_ca` for A->V!)
 //!   3. Audio Self-Attention + Audio -> Text Cross-Attention (save `aud_pre_ca` for V->A!)
@@ -17,27 +17,44 @@
 //!      - `av_cross_attention(Q=aud_for_av, KV=vis_pre_ca, rope_q=aud_rope, rope_kv=vis_rope)`
 //!      - Swapped gates (`cross_gates=True`): `vis += av_gate * vis_from_aud`, `aud += va_gate * aud_from_vis`
 //!   5. Video & Audio FFN
-//! - Video `OutLayer` unpatchify order `(B, T, H/2, W/2, out_visual_dim, pT, pH, pW)` -> `(B, T, H, W, C)`.
+//! - Video `OutLayer` unpatchify order `(B, T_p, H_p, W_p, out_visual_dim, pT, pH, pW)` -> `(B, T, H, W, C)`.
 //! - Audio `OutLayerAudio` **double affine-free `LayerNorm`** (`norm(AdaLN(norm, aud, scale, shift))`).
 //! - Optional PiFlow grid reshape (`n_grid = 10`): `[B, ..., n_grid * C]` -> `[B, n_grid, ..., C]`.
 
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::dist::UlyssesPlan;
-use strassen::nn::{
-    self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
+
+use strassen::DType;
+use strassen::adapter::LoraSet;
+use strassen::author::{
+    AuthorError, AuthorResult, Net, Value, WeightResolver, compile_plan_for, decode_f32_slice,
+    encode_f32_slice,
 };
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, HardwareBudget,
+    LiveBackendConfig, LiveBackendStats, OpGraph, PlanLadder, ResidencyMode, TensorDesc, ValId,
+    WeightByteSource,
+};
+use strassen::weights::WeightManifest;
+use tensorfs::store::Checkpoint;
 
 use crate::config::Kandinsky6Config;
+use crate::exec_support::{
+    Kandinsky6WeightStore, adaln_modulate, broadcast_1d_to_bsd, default_hw_budget,
+    execute_plan_with_stepdown, gate_residual, map_author_err, map_exec_err, map_plan_err,
+};
 use crate::{Kandinsky6Error, Result};
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 const RMS_NORM_EPS: f32 = 1e-6;
+const ROPE_THETA: f32 = 10_000.0;
 
 // ============================================================================
-// Sinusoidal Time Embeddings & RoPE Builders
+// Pure Host Math Helpers (Sinusoidal Time, Patchify, Unpatchify, PiFlow Grid)
 // ============================================================================
 
 /// Compute Kandinsky 6.0 sinusoidal timestep embedding (`cos` first, then `sin`, FP32):
@@ -61,978 +78,31 @@ pub fn sinusoidal_time_embedding_f32(times: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
-/// Build Kandinsky 6.0 3D Video Interleaved RoPE table for `(t_gen, h_patch, w_patch)` with
-/// `scale_factor` (typically `(1.0, 2.0, 2.0)`) and optional `tail_ref_count` (`0`, `1`, or `2`
-/// appended reference frames for I2AV / FLF2AV `tail_cond_first_frame`).
-pub fn build_video_3d_rope(
-    ctx: &StepCtx,
-    t_gen: usize,
-    h_patch: usize,
-    w_patch: usize,
-    axes_dims: [usize; 3],
-    scale_factor: [f64; 3],
-    tail_ref_count: usize,
-) -> Result<RopeTable> {
-    if t_gen == 0 || h_patch == 0 || w_patch == 0 {
-        return Err(Kandinsky6Error::Config(format!(
-            "build_video_3d_rope requires positive (t, h_p, w_p), got ({t_gen}, {h_patch}, {w_patch})"
-        )));
-    }
-    if tail_ref_count > 2 {
-        return Err(Kandinsky6Error::Config(format!(
-            "tail_ref_count must be 0, 1, or 2, got {tail_ref_count}"
-        )));
-    }
-    let mut t_positions: Vec<usize> = (0..t_gen).collect();
-    if tail_ref_count == 1 {
-        t_positions.push(0);
-    } else if tail_ref_count == 2 {
-        t_positions.push(0);
-        t_positions.push(t_gen.saturating_sub(1));
-    }
-
-    let total = t_positions.len() * h_patch * w_patch;
-    let mut positions = Vec::with_capacity(total);
-    for &t in &t_positions {
-        let tf = (t as f64 / scale_factor[0]) as f32;
-        for h in 0..h_patch {
-            let hf = (h as f64 / scale_factor[1]) as f32;
-            for w in 0..w_patch {
-                let wf = (w as f64 / scale_factor[2]) as f32;
-                positions.push(vec![tf, hf, wf]);
-            }
-        }
-    }
-    Ok(RopeTable::from_nd_axes(
-        ctx,
-        &positions,
-        &axes_dims,
-        10_000.0,
-        RopeLayout::Interleaved,
-    )?)
-}
-
-/// Build Kandinsky 6.0 1D Audio Interleaved RoPE table (`pos * get_freqs(head_dim_a/2, 10000) * audio_freqs_scaling`).
-pub fn build_audio_1d_rope(
-    ctx: &StepCtx,
-    audio_len: usize,
-    head_dim_a: usize,
-    audio_freqs_scaling: f64,
-) -> Result<RopeTable> {
-    let positions: Vec<Vec<f32>> = (0..audio_len)
-        .map(|pos| vec![((pos as f64) * audio_freqs_scaling) as f32])
-        .collect();
-    Ok(RopeTable::from_nd_axes(
-        ctx,
-        &positions,
-        &[head_dim_a],
-        10_000.0,
-        RopeLayout::Interleaved,
-    )?)
-}
-
-/// Build Kandinsky 6.0 1D Text Interleaved RoPE table (`max_period = 10000.0`).
-pub fn build_text_1d_rope(ctx: &StepCtx, text_len: usize, head_dim: usize) -> Result<RopeTable> {
-    Ok(RopeTable::from_1d(
-        ctx,
-        text_len,
-        head_dim,
-        10_000.0,
-        RopeLayout::Interleaved,
-    )?)
-}
-
-/// Build an additive SDPA attention bias tensor `[B, 1, 1, S_k]` from boolean key masks (`true` = valid,
-/// `false` = masked to `-1e9`). Returns `None` if all keys are valid.
-pub fn build_text_attn_bias(ctx: &StepCtx, mask: &[Vec<bool>]) -> Result<Option<Tensor>> {
-    if mask.is_empty() {
-        return Ok(None);
-    }
-    let batch = mask.len();
-    let sk = mask[0].len();
-    if mask.iter().all(|row| row.iter().all(|&v| v)) {
-        return Ok(None);
-    }
-    let mut bias = Vec::with_capacity(batch * sk);
-    for row in mask {
-        if row.len() != sk {
-            return Err(Kandinsky6Error::Config(format!(
-                "attention mask row length ({}) != {sk}",
-                row.len()
-            )));
-        }
-        for &valid in row {
-            bias.push(if valid { 0.0f32 } else { -1.0e9_f32 });
-        }
-    }
-    Ok(Some(ctx.from_host_f32(&bias, [batch, 1, 1, sk])?))
-}
-
-// ============================================================================
-// Submodules
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct TimeEmbeddings {
-    model_dim: usize,
-    linear_1: Linear,
-    linear_2: Linear,
-}
-
-impl TimeEmbeddings {
-    fn load(w: &WeightLoader, model_dim: usize, time_dim: usize) -> strassen::Result<Self> {
-        let te = w.pp("timestep_embedder");
-        Ok(Self {
-            model_dim,
-            linear_1: te.linear_bias("linear_1", model_dim, time_dim)?,
-            linear_2: te.linear_bias("linear_2", time_dim, time_dim)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, times: &[f32]) -> strassen::Result<Tensor> {
-        let b = times.len();
-        let sin_f32 = sinusoidal_time_embedding_f32(times, self.model_dim);
-        let sin_t = ctx.from_host_f32_as_bf16(&sin_f32, [b, self.model_dim])?;
-        let h1 = self.linear_1.forward(ctx, &sin_t)?;
-        let h1 = nn::silu(ctx, &h1)?;
-        self.linear_2.forward(ctx, &h1)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TextEmbeddings {
-    in_layer: Linear,
-    norm: LayerNorm,
-}
-
-impl TextEmbeddings {
-    fn load(w: &WeightLoader, in_dim: usize, out_dim: usize) -> strassen::Result<Self> {
-        Ok(Self {
-            in_layer: w.linear_bias("in_layer", in_dim, out_dim)?,
-            norm: w.layer_norm("norm", out_dim, LAYER_NORM_EPS, true)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let h = self.in_layer.forward(ctx, x)?;
-        self.norm.forward(ctx, &h)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Modulation {
-    out_layer: Linear,
-}
-
-impl Modulation {
-    fn load(w: &WeightLoader, time_dim: usize, out_dim: usize) -> strassen::Result<Self> {
-        Ok(Self {
-            out_layer: w.linear_bias("out_layer", time_dim, out_dim)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, t_emb: &Tensor) -> strassen::Result<Tensor> {
-        let act = nn::silu(ctx, t_emb)?;
-        self.out_layer.forward(ctx, &act)
-    }
-}
-
-/// Bias-free exact-GELU FeedForward (`net.0.proj -> gelu -> net.2`).
-#[derive(Debug, Clone)]
-struct FeedForward {
-    up_proj: Linear,
-    down_proj: Linear,
-}
-
-impl FeedForward {
-    fn load(w: &WeightLoader, dim: usize, ff_dim: usize) -> strassen::Result<Self> {
-        let net = w.pp("net");
-        Ok(Self {
-            up_proj: net.pp("0").linear("proj", dim, ff_dim)?,
-            down_proj: net.linear("2", ff_dim, dim)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let h = self.up_proj.forward(ctx, x)?;
-        let h = nn::gelu(ctx, &h)?;
-        self.down_proj.forward(ctx, &h)
-    }
-}
-
-/// Multi-head self or cross attention with Q/K per-head `RMSNorm` and optional RoPE.
-#[derive(Debug, Clone)]
-struct MultiheadAttention {
-    to_query: Linear,
-    to_key: Linear,
-    to_value: Linear,
-    query_norm: RMSNorm,
-    key_norm: RMSNorm,
-    out_layer: Linear,
-    attn: Attention,
-    q_dim: usize,
-    heads: usize,
-    head_dim: usize,
-}
-
-impl MultiheadAttention {
-    fn load(w: &WeightLoader, q_dim: usize, kv_dim: usize, head_dim: usize) -> strassen::Result<Self> {
-        let heads = q_dim / head_dim;
-        Ok(Self {
-            to_query: w.linear_bias("to_query", q_dim, q_dim)?,
-            to_key: w.linear_bias("to_key", kv_dim, q_dim)?,
-            to_value: w.linear_bias("to_value", kv_dim, q_dim)?,
-            query_norm: w.rms_norm("query_norm", head_dim, RMS_NORM_EPS)?,
-            key_norm: w.rms_norm("key_norm", head_dim, RMS_NORM_EPS)?,
-            out_layer: w.linear_bias("out_layer", q_dim, q_dim)?,
-            attn: Attention::new(heads, head_dim),
-            q_dim,
-            heads,
-            head_dim,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward(
-        &self,
-        ctx: &StepCtx,
-        q_in: &Tensor,
-        kv_in: &Tensor,
-        rope_q: Option<&RopeTable>,
-        rope_kv: Option<&RopeTable>,
-        attn_bias: Option<&Tensor>,
-        layer_idx: usize,
-        allow_ulysses: bool,
-        global_seq_q: Option<usize>,
-        global_seq_kv: Option<usize>,
-    ) -> strassen::Result<Tensor> {
-        let b = q_in.dim(0)?;
-        let sq = q_in.dim(1)?;
-        let sk = kv_in.dim(1)?;
-        let dtype = q_in.dtype();
-
-        ctx.scoped_out([b, sq, self.q_dim], dtype, |s, out| {
-            let mut q = self
-                .to_query
-                .forward(s, q_in)?
-                .view([b, sq, self.heads, self.head_dim])?;
-            let mut k = self
-                .to_key
-                .forward(s, kv_in)?
-                .view([b, sk, self.heads, self.head_dim])?;
-            let v = self
-                .to_value
-                .forward(s, kv_in)?
-                .view([b, sk, self.heads, self.head_dim])?;
-
-            match (rope_q, rope_kv) {
-                (Some(rq), Some(rk)) if std::ptr::eq(rq, rk) => {
-                    rq.apply_qk_in_place(s, &mut q, &mut k, Some(&self.query_norm), Some(&self.key_norm))?;
-                }
-                (rq_opt, rk_opt) => {
-                    if let Some(rq) = rq_opt {
-                        rq.apply_in_place(s, &mut q, Some(&self.query_norm))?;
-                    } else {
-                        q = self.query_norm.forward(s, &q)?;
-                    }
-                    if let Some(rk) = rk_opt {
-                        rk.apply_in_place(s, &mut k, Some(&self.key_norm))?;
-                    } else {
-                        k = self.key_norm.forward(s, &k)?;
-                    }
-                }
-            }
-
-            let mut spec = AttnSpec::new()
-                .with_layer(layer_idx)
-                .with_ulysses(if allow_ulysses {
-                    UlyssesMode::Auto
-                } else {
-                    UlyssesMode::Disabled
-                });
-            if allow_ulysses {
-                if let Some(gq) = global_seq_q {
-                    spec = spec.with_global_seq(gq);
-                }
-                if let Some(gkv) = global_seq_kv {
-                    spec = spec.with_global_kv_seq(gkv);
-                }
-            }
-            if let Some(bias) = attn_bias {
-                spec = spec.with_row_bias(bias);
-            }
-            let attn_out = self.attn.forward(s, &q, &k, &v, spec)?;
-            let flat = attn_out.view([b, sq, self.q_dim])?;
-            let proj = self.out_layer.forward(s, &flat)?;
-            nn::copy_into(s, &proj, out)
-        })
-    }
-}
-
-/// Split a `[B, total]` modulation tensor into contiguous slices along the last dimension.
-fn split_mod(ctx: &StepCtx, m: &Tensor, sizes: &[usize]) -> strassen::Result<Vec<Tensor>> {
-    let mut out = Vec::with_capacity(sizes.len());
-    let mut offset = 0usize;
-    for &sz in sizes {
-        let part = m.narrow(1, offset, sz)?.contiguous(ctx)?;
-        out.push(part);
-        offset += sz;
-    }
-    Ok(out)
-}
-
-/// Text-branch `TransformerEncoderBlock` (`video_text_transformer_blocks.*`, `audio_text_transformer_blocks.*`).
-#[derive(Debug, Clone)]
-struct TransformerEncoderBlock {
-    text_modulation: Modulation,
-    attn_norm: LayerNorm,
-    attn: MultiheadAttention,
-    ff_norm: LayerNorm,
-    feed_forward: FeedForward,
-}
-
-impl TransformerEncoderBlock {
-    fn load(
-        w: &WeightLoader,
-        dim: usize,
-        time_dim: usize,
-        ff_dim: usize,
-        head_dim: usize,
-    ) -> strassen::Result<Self> {
-        Ok(Self {
-            text_modulation: Modulation::load(&w.pp("text_modulation"), time_dim, 6 * dim)?,
-            attn_norm: LayerNorm::no_affine(dim, LAYER_NORM_EPS),
-            attn: MultiheadAttention::load(&w.pp("attn"), dim, dim, head_dim)?,
-            ff_norm: LayerNorm::no_affine(dim, LAYER_NORM_EPS),
-            feed_forward: FeedForward::load(&w.pp("feed_forward"), dim, ff_dim)?,
-        })
-    }
-
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        t_emb: &Tensor,
-        rope: &RopeTable,
-        attn_bias: Option<&Tensor>,
-        layer_idx: usize,
-    ) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let mods = self.text_modulation.forward(s, t_emb)?;
-            let parts = split_mod(s, &mods, &[self.attn_norm.dim; 6])?;
-            let (sa_shift, sa_scale, sa_gate) = (&parts[0], &parts[1], &parts[2]);
-            let (ff_shift, ff_scale, ff_gate) = (&parts[3], &parts[4], &parts[5]);
-
-            let h_sa = self.attn_norm.forward_adaln(s, x, sa_shift, sa_scale)?;
-            let out_sa = self.attn.forward(
-                s, &h_sa, &h_sa, Some(rope), Some(rope), attn_bias, layer_idx, false, None, None,
-            )?;
-            nn::gate_residual_in_place(s, x, &out_sa, Some(sa_gate))?;
-
-            let h_ff = self.ff_norm.forward_adaln(s, x, ff_shift, ff_scale)?;
-            let out_ff = self.feed_forward.forward(s, &h_ff)?;
-            nn::gate_residual_in_place(s, x, &out_ff, Some(ff_gate))?;
-            Ok(())
-        })
-    }
-}
-
-/// One modality's decoder sub-block (`video_dec_block` or `audio_dec_block`).
-#[derive(Debug, Clone)]
-struct DecoderSubBlock {
-    visual_modulation: Modulation,
-    self_attention_norm: LayerNorm,
-    self_attention: MultiheadAttention,
-    cross_attention_norm: LayerNorm,
-    cross_attention: MultiheadAttention,
-    feed_forward_norm: LayerNorm,
-    feed_forward: FeedForward,
-}
-
-impl DecoderSubBlock {
-    fn load(
-        w: &WeightLoader,
-        dim: usize,
-        time_dim: usize,
-        ff_dim: usize,
-        head_dim: usize,
-    ) -> strassen::Result<Self> {
-        Ok(Self {
-            visual_modulation: Modulation::load(&w.pp("visual_modulation"), time_dim, 9 * dim)?,
-            self_attention_norm: LayerNorm::no_affine(dim, LAYER_NORM_EPS),
-            self_attention: MultiheadAttention::load(&w.pp("self_attention"), dim, dim, head_dim)?,
-            cross_attention_norm: LayerNorm::no_affine(dim, LAYER_NORM_EPS),
-            cross_attention: MultiheadAttention::load(&w.pp("cross_attention"), dim, dim, head_dim)?,
-            feed_forward_norm: LayerNorm::no_affine(dim, LAYER_NORM_EPS),
-            feed_forward: FeedForward::load(&w.pp("feed_forward"), dim, ff_dim)?,
-        })
-    }
-}
-
-/// Streamed `FusedTransformerDecoderBlock` (`visual_transformer_blocks.{0..N-1}`).
-#[derive(Debug, Clone)]
-pub struct FusedTransformerDecoderBlock {
-    video_dec_block: DecoderSubBlock,
-    audio_dec_block: DecoderSubBlock,
-    va_cross_attention: MultiheadAttention,
-    av_cross_attention: MultiheadAttention,
-    va_modulation: Modulation,
-    av_modulation: Modulation,
-    va_normalization: LayerNorm,
-    av_normalization: LayerNorm,
-    ca_rope: bool,
-    cross_gates: bool,
-    fix_modulation: bool,
-    model_dim: usize,
-    model_dim_a: usize,
-}
-
-impl FusedTransformerDecoderBlock {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6Config) -> strassen::Result<Self> {
-        let dv = cfg.model_dim;
-        let da = cfg.model_dim_a;
-        let hdv = cfg.head_dim();
-        let hda = cfg.head_dim_a();
-        Ok(Self {
-            video_dec_block: DecoderSubBlock::load(
-                &w.pp("video_dec_block"),
-                dv,
-                cfg.time_dim,
-                cfg.ff_dim,
-                hdv,
-            )?,
-            audio_dec_block: DecoderSubBlock::load(
-                &w.pp("audio_dec_block"),
-                da,
-                cfg.time_dim_a,
-                cfg.ff_dim_a,
-                hda,
-            )?,
-            va_cross_attention: MultiheadAttention::load(&w.pp("va_cross_attention"), dv, da, hdv)?,
-            av_cross_attention: MultiheadAttention::load(&w.pp("av_cross_attention"), da, dv, hda)?,
-            va_modulation: Modulation::load(
-                &w.pp("va_modulation"),
-                cfg.time_dim,
-                cfg.va_modulation_out_dim(),
-            )?,
-            av_modulation: Modulation::load(
-                &w.pp("av_modulation"),
-                cfg.time_dim_a,
-                cfg.av_modulation_out_dim(),
-            )?,
-            va_normalization: LayerNorm::no_affine(dv, LAYER_NORM_EPS),
-            av_normalization: LayerNorm::no_affine(da, LAYER_NORM_EPS),
-            ca_rope: cfg.ca_rope,
-            cross_gates: cfg.cross_gates,
-            fix_modulation: cfg.fix_modulation,
-            model_dim: dv,
-            model_dim_a: da,
-        })
-    }
-
-    /// Execute one fused CrossDiT block in-place on `vis` and optional `aud`, preserving the exact
-    /// 5-stage ordering, pre-text-CA K/V capture, and swapped cross-modal gates (`cross_gates=True`).
-    ///
-    /// Wrapped in `ctx.scope` so all per-block scratch intermediates are reclaimed immediately
-    /// after each streamed block.
-    #[allow(clippy::too_many_arguments)]
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        vis: Option<&mut Tensor>,
-        aud: Option<&mut Tensor>,
-        text_v: Option<&Tensor>,
-        text_a: Option<&Tensor>,
-        t_v: Option<&Tensor>,
-        t_a: Option<&Tensor>,
-        vis_rope: Option<&RopeTable>,
-        aud_rope: Option<&RopeTable>,
-        text_attn_bias: Option<&Tensor>,
-        block_idx: usize,
-        global_vis_seq: usize,
-        global_aud_seq: usize,
-    ) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let mut vis = vis;
-            let mut aud = aud;
-
-            // 1 & 2. Video SA + Video -> Text CA (DEFER text-CA residual; save `vis_pre_ca`!)
-            let mut vis_saved: Option<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> = None;
-            if let (Some(v), Some(tv), Some(tm_v), Some(vr)) =
-                (vis.as_deref_mut(), text_v, t_v, vis_rope)
-            {
-                let vmods = self.video_dec_block.visual_modulation.forward(s, tm_v)?;
-                let vp = split_mod(s, &vmods, &[self.model_dim; 9])?;
-
-                let h_sa = self
-                    .video_dec_block
-                    .self_attention_norm
-                    .forward_adaln(s, v, &vp[0], &vp[1])?;
-                let out_sa = self.video_dec_block.self_attention.forward(
-                    s,
-                    &h_sa,
-                    &h_sa,
-                    Some(vr),
-                    Some(vr),
-                    None,
-                    block_idx,
-                    true,
-                    Some(global_vis_seq),
-                    Some(global_vis_seq),
-                )?;
-                nn::gate_residual_in_place(s, v, &out_sa, Some(&vp[2]))?;
-
-                let vis_pre_ca = self
-                    .video_dec_block
-                    .cross_attention_norm
-                    .forward_adaln(s, v, &vp[3], &vp[4])?;
-                let vis_out_t = self.video_dec_block.cross_attention.forward(
-                    s, &vis_pre_ca, tv, None, None, text_attn_bias, block_idx, false, None, None,
-                )?;
-                vis_saved = Some((
-                    vis_pre_ca,
-                    vis_out_t,
-                    vp[5].clone(), // gate_v
-                    vp[6].clone(), // ff_shift
-                    vp[7].clone(), // ff_scale
-                    vp[8].clone(), // ff_gate
-                ));
-            }
-
-            // 3. Audio SA + Audio -> Text CA (save `aud_pre_ca`!)
-            let mut aud_ff_params: Option<(Tensor, Tensor, Tensor)> = None;
-            if let (Some(a), Some(ta), Some(tm_a), Some(ar)) =
-                (aud.as_deref_mut(), text_a, t_a, aud_rope)
-            {
-                let amods = self.audio_dec_block.visual_modulation.forward(s, tm_a)?;
-                let ap = split_mod(s, &amods, &[self.model_dim_a; 9])?;
-
-                let h_sa = self
-                    .audio_dec_block
-                    .self_attention_norm
-                    .forward_adaln(s, a, &ap[0], &ap[1])?;
-                let out_sa = self.audio_dec_block.self_attention.forward(
-                    s,
-                    &h_sa,
-                    &h_sa,
-                    Some(ar),
-                    Some(ar),
-                    None,
-                    block_idx,
-                    true,
-                    Some(global_aud_seq),
-                    Some(global_aud_seq),
-                )?;
-                nn::gate_residual_in_place(s, a, &out_sa, Some(&ap[2]))?;
-
-                let aud_pre_ca = self
-                    .audio_dec_block
-                    .cross_attention_norm
-                    .forward_adaln(s, a, &ap[3], &ap[4])?;
-                let aud_out_t = self.audio_dec_block.cross_attention.forward(
-                    s, &aud_pre_ca, ta, None, None, text_attn_bias, block_idx, false, None, None,
-                )?;
-                nn::gate_residual_in_place(s, a, &aud_out_t, Some(&ap[5]))?;
-
-                // 4. Bidirectional Cross-Modal Attention (V <-> A) when both streams are active.
-                if let (
-                    Some(v),
-                    Some((vis_pre_ca, vis_out_t, gate_v, _, _, _)),
-                    Some(tm_v),
-                    Some(vr),
-                ) = (vis.as_deref_mut(), vis_saved.as_ref(), t_v, vis_rope)
-                {
-                    let (t_va_mod, t_av_mod) = if self.fix_modulation {
-                        (tm_v, tm_a)
-                    } else {
-                        (tm_a, tm_v)
-                    };
-                    let va_raw = self.va_modulation.forward(s, t_va_mod)?;
-                    let av_raw = self.av_modulation.forward(s, t_av_mod)?;
-
-                    let (va_shift, va_scale, va_gate, av_shift, av_scale, av_gate) =
-                        if self.cross_gates {
-                            let va_p = split_mod(
-                                s,
-                                &va_raw,
-                                &[self.model_dim, self.model_dim, self.model_dim_a],
-                            )?;
-                            let av_p = split_mod(
-                                s,
-                                &av_raw,
-                                &[self.model_dim_a, self.model_dim_a, self.model_dim],
-                            )?;
-                            (
-                                va_p[0].clone(),
-                                va_p[1].clone(),
-                                va_p[2].clone(),
-                                av_p[0].clone(),
-                                av_p[1].clone(),
-                                av_p[2].clone(),
-                            )
-                        } else {
-                            let va_p = split_mod(s, &va_raw, &[self.model_dim; 3])?;
-                            let av_p = split_mod(s, &av_raw, &[self.model_dim_a; 3])?;
-                            (
-                                va_p[0].clone(),
-                                va_p[1].clone(),
-                                va_p[2].clone(),
-                                av_p[0].clone(),
-                                av_p[1].clone(),
-                                av_p[2].clone(),
-                            )
-                        };
-
-                    // NOW add deferred video text-CA residual BEFORE `va_normalization`!
-                    nn::gate_residual_in_place(s, v, vis_out_t, Some(gate_v))?;
-
-                    let vis_for_va =
-                        self.va_normalization.forward_adaln(s, v, &va_shift, &va_scale)?;
-                    let aud_for_av =
-                        self.av_normalization.forward_adaln(s, a, &av_shift, &av_scale)?;
-
-                    let (rq_v, rk_a) = if self.ca_rope {
-                        (Some(vr), Some(ar))
-                    } else {
-                        (None, None)
-                    };
-                    let vis_from_aud = self.va_cross_attention.forward(
-                        s,
-                        &vis_for_va,
-                        &aud_pre_ca,
-                        rq_v,
-                        rk_a,
-                        None,
-                        block_idx,
-                        true,
-                        Some(global_vis_seq),
-                        Some(global_aud_seq),
-                    )?;
-                    let aud_from_vis = self.av_cross_attention.forward(
-                        s,
-                        &aud_for_av,
-                        vis_pre_ca,
-                        rk_a,
-                        rq_v,
-                        None,
-                        block_idx,
-                        true,
-                        Some(global_aud_seq),
-                        Some(global_vis_seq),
-                    )?;
-
-                    // Swapped gates when `cross_gates == true`:
-                    // `av_gate` (dim D_v) gates video; `va_gate` (dim D_a) gates audio!
-                    let (v_gate, a_gate) = if self.cross_gates {
-                        (&av_gate, &va_gate)
-                    } else {
-                        (&va_gate, &av_gate)
-                    };
-                    nn::gate_residual_in_place(s, v, &vis_from_aud, Some(v_gate))?;
-                    nn::gate_residual_in_place(s, a, &aud_from_vis, Some(a_gate))?;
-                }
-
-                aud_ff_params = Some((ap[6].clone(), ap[7].clone(), ap[8].clone()));
-            } else if let (Some(v), Some((_, vis_out_t, gate_v, _, _, _))) =
-                (vis.as_deref_mut(), vis_saved.as_ref())
-            {
-                // Video-only (T2V): apply deferred text-CA residual.
-                nn::gate_residual_in_place(s, v, vis_out_t, Some(gate_v))?;
-            }
-
-            // 5. Video & Audio FFN.
-            if let (Some(v), Some((_, _, _, ff_shift, ff_scale, ff_gate))) = (vis, vis_saved) {
-                let h_ff = self
-                    .video_dec_block
-                    .feed_forward_norm
-                    .forward_adaln(s, v, &ff_shift, &ff_scale)?;
-                let out_ff = self.video_dec_block.feed_forward.forward(s, &h_ff)?;
-                nn::gate_residual_in_place(s, v, &out_ff, Some(&ff_gate))?;
-            }
-            if let (Some(a), Some((ff_shift, ff_scale, ff_gate))) = (aud, aud_ff_params) {
-                let h_ff = self
-                    .audio_dec_block
-                    .feed_forward_norm
-                    .forward_adaln(s, a, &ff_shift, &ff_scale)?;
-                let out_ff = self.audio_dec_block.feed_forward.forward(s, &h_ff)?;
-                nn::gate_residual_in_place(s, a, &out_ff, Some(&ff_gate))?;
-            }
-
-            Ok(())
-        })
-    }
-}
-
-/// Video `OutLayer` (AdaLN + Linear -> unpatchify `(B, T, H/2, W/2, out_visual_dim, pT, pH, pW)`).
-#[derive(Debug, Clone)]
-struct OutLayerVideo {
-    modulation: Modulation,
-    norm: LayerNorm,
-    out_layer: Linear,
-    model_dim: usize,
-    out_visual_dim: usize,
+/// Patchify `[B, T, H, W, C]` FP32 latents with `(pT, pH, pW)` into
+/// `[B, (T/pT)*(H/pH)*(W/pW), pT*pH*pW*C]`, matching exact upstream `VisualEmbeddings` flatten
+/// order `(pT, pH, pW, C)`.
+pub fn patchify_visual_f32(
+    src: &[f32],
+    shape: [usize; 5],
     patch_size: [usize; 3],
-}
-
-impl OutLayerVideo {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6Config) -> strassen::Result<Self> {
-        Ok(Self {
-            modulation: Modulation::load(&w.pp("modulation"), cfg.time_dim, 2 * cfg.model_dim)?,
-            norm: LayerNorm::no_affine(cfg.model_dim, LAYER_NORM_EPS),
-            out_layer: w.linear_bias("out_layer", cfg.model_dim, cfg.visual_patch_out_dim())?,
-            model_dim: cfg.model_dim,
-            out_visual_dim: cfg.out_visual_dim,
-            patch_size: cfg.patch_size,
-        })
-    }
-
-    fn forward(
-        &self,
-        ctx: &StepCtx,
-        vis: &Tensor,
-        t_v: &Tensor,
-        t_patches: usize,
-        h_patches: usize,
-        w_patches: usize,
-    ) -> strassen::Result<Tensor> {
-        let b = vis.dim(0)?;
-        let mods = self.modulation.forward(ctx, t_v)?;
-        let parts = split_mod(ctx, &mods, &[self.model_dim, self.model_dim])?;
-        let h = self.norm.forward_adaln(ctx, vis, &parts[0], &parts[1])?;
-        let proj = self.out_layer.forward(ctx, &h)?; // [B, T_p*H_p*W_p, out_visual_dim * pT * pH * pW]
-
-        let [pt, ph, pw] = self.patch_size;
-        let out_t = t_patches * pt;
-        let out_h = h_patches * ph;
-        let out_w = w_patches * pw;
-        let c = self.out_visual_dim;
-
-        // Exact upstream unpatchify order (`dit.py` L308-313):
-        // view(B, T_p, H_p, W_p, out_visual_dim, pT, pH, pW)
-        //   .permute(0, 1, 5, 2, 6, 3, 7, 4)
-        //   -> (B, T, H, W, out_visual_dim)
-        let proj_f32 = ctx.to_host_f32(&proj)?;
-        let mut unpatched = vec![0.0f32; b * out_t * out_h * out_w * c];
-        let patch_stride = c * pt * ph * pw;
-        for bi in 0..b {
-            for tp in 0..t_patches {
-                for hp in 0..h_patches {
-                    for wp in 0..w_patches {
-                        let tok = ((bi * t_patches + tp) * h_patches + hp) * w_patches + wp;
-                        let src = &proj_f32[tok * patch_stride..(tok + 1) * patch_stride];
-                        for ch in 0..c {
-                            for dt in 0..pt {
-                                for dh in 0..ph {
-                                    for dw in 0..pw {
-                                        let s_idx = ((ch * pt + dt) * ph + dh) * pw + dw;
-                                        let ot = tp * pt + dt;
-                                        let oh = hp * ph + dh;
-                                        let ow = wp * pw + dw;
-                                        let d_idx = (((bi * out_t + ot) * out_h + oh) * out_w + ow) * c + ch;
-                                        unpatched[d_idx] = src[s_idx];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ctx.from_host_f32(&unpatched, [b, out_t, out_h, out_w, c])
-    }
-}
-
-/// Audio `OutLayerAudio` with **mandatory double affine-free `LayerNorm`** (`dit.py` L340-342).
-#[derive(Debug, Clone)]
-struct OutLayerAudio {
-    modulation: Modulation,
-    norm: LayerNorm,
-    out_layer: Linear,
-    model_dim_a: usize,
-}
-
-impl OutLayerAudio {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6Config) -> strassen::Result<Self> {
-        Ok(Self {
-            modulation: Modulation::load(&w.pp("modulation"), cfg.time_dim_a, 2 * cfg.model_dim_a)?,
-            norm: LayerNorm::no_affine(cfg.model_dim_a, LAYER_NORM_EPS),
-            out_layer: w.linear_bias("out_layer", cfg.model_dim_a, cfg.out_audio_dim)?,
-            model_dim_a: cfg.model_dim_a,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, aud: &Tensor, t_a: &Tensor) -> strassen::Result<Tensor> {
-        let mods = self.modulation.forward(ctx, t_a)?;
-        let parts = split_mod(ctx, &mods, &[self.model_dim_a, self.model_dim_a])?;
-        // 1st norm + AdaLN modulation
-        let x = self.norm.forward_adaln(ctx, aud, &parts[0], &parts[1])?;
-        // 2nd affine-free LayerNorm (mandatory for upstream parity!)
-        let x = self.norm.forward(ctx, &x)?;
-        let out = self.out_layer.forward(ctx, &x)?;
-        nn::to_dtype(ctx, &out, DType::F32)
-    }
-}
-
-/// Pinned shared heads and text towers of Kandinsky 6.0 CrossDiT.
-#[derive(Debug, Clone)]
-struct Kandinsky6Shared {
-    visual_in_layer: Linear,
-    visual_token_type_embeddings: Option<WeightTensor>,
-    audio_embeddings: TextEmbeddings,
-    video_time_embeddings: TimeEmbeddings,
-    audio_time_embeddings: TimeEmbeddings,
-    video_text_embeddings: TextEmbeddings,
-    audio_text_embeddings: TextEmbeddings,
-    video_pooled_text_embeddings: TextEmbeddings,
-    audio_pooled_text_embeddings: TextEmbeddings,
-    video_text_blocks: Vec<TransformerEncoderBlock>,
-    audio_text_blocks: Vec<TransformerEncoderBlock>,
-    out_layer: OutLayerVideo,
-    audio_out_layer: OutLayerAudio,
-}
-
-impl Kandinsky6Shared {
-    fn load(w: &WeightLoader, cfg: &Kandinsky6Config) -> strassen::Result<Self> {
-        let visual_in_layer = w
-            .pp("visual_embeddings")
-            .linear_bias("in_layer", cfg.visual_patch_in_dim(), cfg.model_dim)?;
-        let visual_token_type_embeddings = if cfg.visual_token_type_num_embeddings > 0 {
-            Some(w.tensor(
-                "visual_token_type_embeddings.weight",
-                [cfg.visual_token_type_num_embeddings, cfg.model_dim],
-            )?)
-        } else {
-            None
-        };
-        let audio_embeddings =
-            TextEmbeddings::load(&w.pp("audio_embeddings"), cfg.in_audio_dim, cfg.model_dim_a)?;
-        let video_time_embeddings =
-            TimeEmbeddings::load(&w.pp("video_time_embeddings"), cfg.model_dim, cfg.time_dim)?;
-        let audio_time_embeddings =
-            TimeEmbeddings::load(&w.pp("audio_time_embeddings"), cfg.model_dim_a, cfg.time_dim_a)?;
-        let video_text_embeddings =
-            TextEmbeddings::load(&w.pp("video_text_embeddings"), cfg.in_text_dim, cfg.model_dim)?;
-        let audio_text_embeddings =
-            TextEmbeddings::load(&w.pp("audio_text_embeddings"), cfg.in_text_dim, cfg.model_dim_a)?;
-        let video_pooled_text_embeddings = TextEmbeddings::load(
-            &w.pp("video_pooled_text_embeddings"),
-            cfg.in_text_dim2,
-            cfg.time_dim,
-        )?;
-        let audio_pooled_text_embeddings = TextEmbeddings::load(
-            &w.pp("audio_pooled_text_embeddings"),
-            cfg.in_text_dim2,
-            cfg.time_dim_a,
-        )?;
-
-        let mut video_text_blocks = Vec::with_capacity(cfg.num_text_blocks);
-        let mut audio_text_blocks = Vec::with_capacity(cfg.num_text_blocks);
-        let vt_w = w.pp("video_text_transformer_blocks");
-        let at_w = w.pp("audio_text_transformer_blocks");
-        for i in 0..cfg.num_text_blocks {
-            video_text_blocks.push(TransformerEncoderBlock::load(
-                &vt_w.pp(i.to_string()),
-                cfg.model_dim,
-                cfg.time_dim,
-                cfg.ff_dim,
-                cfg.head_dim(),
-            )?);
-            audio_text_blocks.push(TransformerEncoderBlock::load(
-                &at_w.pp(i.to_string()),
-                cfg.model_dim_a,
-                cfg.time_dim_a,
-                cfg.ff_dim_a,
-                cfg.head_dim_a(),
-            )?);
-        }
-
-        let out_layer = OutLayerVideo::load(&w.pp("out_layer"), cfg)?;
-        let audio_out_layer = OutLayerAudio::load(&w.pp("audio_out_layer"), cfg)?;
-
-        Ok(Self {
-            visual_in_layer,
-            visual_token_type_embeddings,
-            audio_embeddings,
-            video_time_embeddings,
-            audio_time_embeddings,
-            video_text_embeddings,
-            audio_text_embeddings,
-            video_pooled_text_embeddings,
-            audio_pooled_text_embeddings,
-            video_text_blocks,
-            audio_text_blocks,
-            out_layer,
-            audio_out_layer,
-        })
-    }
-}
-
-/// Cached time-independent projections of Qwen2.5-VL and CLIP embeddings reused across all steps.
-#[derive(Debug, Clone)]
-pub struct ProjectedTextCache {
-    pub video_text: Tensor,
-    pub video_pooled: Tensor,
-    pub audio_text: Tensor,
-    pub audio_pooled: Tensor,
-}
-
-/// Fixed-VA persistent working buffers for CUDA Graph capture & replay across denoising steps.
-#[derive(Debug, Clone)]
-pub struct Kandinsky6StepWork {
-    pub vis_embed: Option<Tensor>,
-    pub aud_embed: Option<Tensor>,
-    pub video_te: Option<Tensor>,
-    pub audio_te: Option<Tensor>,
-    pub video_tm: Option<Tensor>,
-    pub audio_tm: Option<Tensor>,
-}
-
-/// Output of one [`Kandinsky6Dit::forward`] call (in F32 for scheduler precision).
-///
-/// - For Base SFT (`piflow_n_grid == None`):
-///   - `video`: `Some([B, T, H, W, out_visual_dim])`
-///   - `audio`: `Some([B, A, out_audio_dim])`
-/// - For PiFlow Distill (`piflow_n_grid == Some(N)`):
-///   - `video`: `Some([B, N, T, H, W, base_out_visual_dim])`
-///   - `audio`: `Some([B, N, A, base_out_audio_dim])`
-#[derive(Debug, Clone)]
-pub struct Kandinsky6DitOutput {
-    pub video: Option<Tensor>,
-    pub audio: Option<Tensor>,
-}
-
-/// Patchify `[B, T, H, W, C]` with `(pT, pH, pW)` into `[B, (T/pT)*(H/pH)*(W/pW), pT*pH*pW*C]`,
-/// matching exact upstream `VisualEmbeddings` flatten order `(pT, pH, pW, C)`.
-pub fn patchify_visual_latents(
-    ctx: &StepCtx,
-    x_video: &Tensor,
-    patch_size: [usize; 3],
-) -> Result<(Tensor, [usize; 3])> {
-    if x_video.ndim() != 5 {
+) -> Result<(Vec<f32>, [usize; 3])> {
+    let [b, t, h, w, c] = shape;
+    let expected = b * t * h * w * c;
+    if src.len() != expected {
         return Err(Kandinsky6Error::Config(format!(
-            "visual input must be 5D [B, T, H, W, C], got {:?}",
-            x_video.shape()
+            "patchify_visual_f32 input len ({}) != {shape:?} ({expected})",
+            src.len()
         )));
     }
-    let (b, t, h, w, c) = (
-        x_video.dim(0)?,
-        x_video.dim(1)?,
-        x_video.dim(2)?,
-        x_video.dim(3)?,
-        x_video.dim(4)?,
-    );
     let [pt, ph, pw] = patch_size;
-    if !t.is_multiple_of(pt) || !h.is_multiple_of(ph) || !w.is_multiple_of(pw) {
+    if pt == 0 || ph == 0 || pw == 0 || !t.is_multiple_of(pt) || !h.is_multiple_of(ph) || !w.is_multiple_of(pw) {
         return Err(Kandinsky6Error::Config(format!(
             "visual dims ({t}, {h}, {w}) must be divisible by patch_size ({pt}, {ph}, {pw})"
         )));
     }
-    let tp = t / pt;
-    let hp = h / ph;
-    let wp = w / pw;
+    let (tp, hp, wp) = (t / pt, h / ph, w / pw);
     let patch_dim = pt * ph * pw * c;
-    let src = ctx.to_host_f32(x_video)?;
-    let mut dst = vec![0.0f32; b * tp * hp * wp * patch_dim];
+    let mut dst = vec![0.0_f32; b * tp * hp * wp * patch_dim];
     for bi in 0..b {
         for ti in 0..tp {
             for hi in 0..hp {
@@ -1056,24 +126,80 @@ pub fn patchify_visual_latents(
             }
         }
     }
-    let patched = ctx.from_host_f32_as_bf16(&dst, [b, tp * hp * wp, patch_dim])?;
-    Ok((patched, [tp, hp, wp]))
+    Ok((dst, [tp, hp, wp]))
 }
 
-/// Reshape `[B, ..., N * C]` into PiFlow grid-first layout `[B, N, ..., C]`.
-pub fn reshape_piflow_grid_first(ctx: &StepCtx, tensor: &Tensor, n_grid: usize) -> Result<Tensor> {
-    let shape = tensor.shape().to_vec();
-    let last = *shape.last().ok_or_else(|| Kandinsky6Error::Config("empty tensor".into()))?;
-    if !last.is_multiple_of(n_grid) {
+/// Unpatchify `[B, T_p*H_p*W_p, out_visual_dim * pT * pH * pW]` FP32 output into
+/// `[B, T, H, W, out_visual_dim]`, matching exact upstream `OutLayer` (`dit.py` L308-313):
+/// `view(B, T_p, H_p, W_p, out_visual_dim, pT, pH, pW).permute(0, 1, 5, 2, 6, 3, 7, 4)`.
+#[allow(clippy::too_many_arguments)]
+pub fn unpatchify_visual_f32(
+    proj_f32: &[f32],
+    b: usize,
+    t_patches: usize,
+    h_patches: usize,
+    w_patches: usize,
+    out_visual_dim: usize,
+    patch_size: [usize; 3],
+) -> Vec<f32> {
+    let [pt, ph, pw] = patch_size;
+    let (out_t, out_h, out_w) = (t_patches * pt, h_patches * ph, w_patches * pw);
+    let c = out_visual_dim;
+    let patch_stride = c * pt * ph * pw;
+    let mut unpatched = vec![0.0_f32; b * out_t * out_h * out_w * c];
+    for bi in 0..b {
+        for tp in 0..t_patches {
+            for hp in 0..h_patches {
+                for wp in 0..w_patches {
+                    let tok = ((bi * t_patches + tp) * h_patches + hp) * w_patches + wp;
+                    let src = &proj_f32[tok * patch_stride..(tok + 1) * patch_stride];
+                    for ch in 0..c {
+                        for dt in 0..pt {
+                            for dh in 0..ph {
+                                for dw in 0..pw {
+                                    let s_idx = ((ch * pt + dt) * ph + dh) * pw + dw;
+                                    let ot = tp * pt + dt;
+                                    let oh = hp * ph + dh;
+                                    let ow = wp * pw + dw;
+                                    let d_idx =
+                                        (((bi * out_t + ot) * out_h + oh) * out_w + ow) * c + ch;
+                                    unpatched[d_idx] = src[s_idx];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unpatched
+}
+
+/// Reshape `[B, ..., N * C]` FP32 tensor into PiFlow grid-first layout `[B, N, ..., C]`.
+pub fn reshape_piflow_grid_first_f32(
+    src: &[f32],
+    shape: &[usize],
+    n_grid: usize,
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    let last = *shape
+        .last()
+        .ok_or_else(|| Kandinsky6Error::Config("empty tensor shape".into()))?;
+    if n_grid == 0 || !last.is_multiple_of(n_grid) {
         return Err(Kandinsky6Error::Config(format!(
             "PiFlow output last dim ({last}) not divisible by n_grid ({n_grid})"
+        )));
+    }
+    let expected: usize = shape.iter().product();
+    if src.len() != expected {
+        return Err(Kandinsky6Error::Config(format!(
+            "PiFlow input len ({}) != {shape:?} ({expected})",
+            src.len()
         )));
     }
     let b = shape[0];
     let c = last / n_grid;
     let mid: usize = shape[1..shape.len() - 1].iter().product();
-    let src = ctx.to_host_f32(tensor)?;
-    let mut dst = vec![0.0f32; src.len()];
+    let mut dst = vec![0.0_f32; src.len()];
     for bi in 0..b {
         for m in 0..mid {
             for g in 0..n_grid {
@@ -1088,598 +214,1164 @@ pub fn reshape_piflow_grid_first(ctx: &StepCtx, tensor: &Tensor, n_grid: usize) 
     out_shape.push(n_grid);
     out_shape.extend_from_slice(&shape[1..shape.len() - 1]);
     out_shape.push(c);
-    let dv = strassen::tensor::DimVec::from_slice(&out_shape)?;
-    Ok(ctx.from_host_f32(&dst, dv)?)
+    Ok((dst, out_shape))
 }
 
-/// Complete Kandinsky 6.0 `DiffusionTransformer3D` CrossDiT model.
+// ============================================================================
+// Pure `strassen::author::Net` CrossDiT Mathematics (Zero Platform Plumbing)
+// ============================================================================
+
+fn net_text_embeddings<'p>(
+    net: &Net<'p>,
+    name: &str,
+    x: Value<'p>,
+    out_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let sub = net.sub(name);
+    let h = sub.linear_bias("in_layer", x, out_dim)?;
+    sub.layer_norm("norm", h, LAYER_NORM_EPS, true)
+}
+
+fn net_time_embeddings<'p>(
+    net: &Net<'p>,
+    name: &str,
+    t_sin: Value<'p>,
+    time_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let te = net.sub(name).sub("timestep_embedder");
+    let h1 = te.silu(te.linear_bias("linear_1", t_sin, time_dim)?)?;
+    te.linear_bias("linear_2", h1, time_dim)
+}
+
+fn net_modulation<'p>(
+    net: &Net<'p>,
+    name: &str,
+    t_emb: Value<'p>,
+    out_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let m = net.sub(name);
+    let act = m.silu(t_emb)?;
+    m.linear_bias("out_layer", act, out_dim)
+}
+
+fn net_split_mod<'p>(
+    net: &Net<'p>,
+    m: Value<'p>,
+    sizes: &[usize],
+) -> AuthorResult<Vec<Value<'p>>> {
+    let mut out = Vec::with_capacity(sizes.len());
+    let mut offset = 0usize;
+    for &sz in sizes {
+        out.push(net.slice(m, 1, offset, sz)?);
+        offset += sz;
+    }
+    Ok(out)
+}
+
+/// Bias-free exact-erf GELU FeedForward (`feed_forward.net.{0.proj, 2}`).
+fn net_ffn<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    dim: usize,
+    ff_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let ff = net.sub("feed_forward").sub("net");
+    let h = ff.gelu_erf(ff.sub("0").linear("proj", x, ff_dim)?)?;
+    ff.linear("2", h, dim)
+}
+
+/// Multi-head self or cross attention with per-head Q/K RMSNorm and optional interleaved RoPE.
+///
+/// - When `rope_q` and `rope_kv` share the same sequence length (self-attention), emits the fused
+///   `qk_norm_rope_named` D17 composite (`qk_norm_rope_bf16` on CUDA).
+/// - When `rope_q` and `rope_kv` are distinct (cross-modal V<->A attention with `ca_rope`),
+///   emits separate `rms_norm_weighted` + `rope` per branch so unequal `S_q != S_k` remains
+///   strictly inside `cuda_bind.rs`'s `kernel_domain`.
+/// - When neither branch uses RoPE (text cross-attention), emits `rms_norm_weighted` only.
+#[allow(clippy::too_many_arguments)]
+fn net_mha<'p>(
+    net: &Net<'p>,
+    name: &str,
+    q_in: Value<'p>,
+    kv_in: Value<'p>,
+    q_dim: usize,
+    head_dim: usize,
+    rope_q: Option<(Value<'p>, Value<'p>)>,
+    rope_kv: Option<(Value<'p>, Value<'p>)>,
+) -> AuthorResult<Value<'p>> {
+    let heads = q_dim / head_dim;
+    let q_shape = net.shape(q_in)?;
+    let kv_shape = net.shape(kv_in)?;
+    let (b, sq, sk) = (q_shape[0], q_shape[1], kv_shape[1]);
+
+    let attn = net.sub(name);
+    let q_raw = attn.reshape(attn.linear_bias("to_query", q_in, q_dim)?, [b, sq, heads, head_dim])?;
+    let k_raw = attn.reshape(attn.linear_bias("to_key", kv_in, q_dim)?, [b, sk, heads, head_dim])?;
+    let v_raw = attn.reshape(attn.linear_bias("to_value", kv_in, q_dim)?, [b, sk, heads, head_dim])?;
+
+    let (q, k) = match (rope_q, rope_kv) {
+        (Some((cq, sq_r)), Some((ck, sk_r))) if cq == ck && sq_r == sk_r && sq == sk => {
+            attn.qk_norm_rope_named(
+                q_raw,
+                k_raw,
+                cq,
+                sq_r,
+                "query_norm",
+                "key_norm",
+                RMS_NORM_EPS,
+                true,
+            )?
+        }
+        (rq_opt, rk_opt) => {
+            let mut qn = attn.rms_norm_weighted("query_norm", q_raw, RMS_NORM_EPS)?;
+            if let Some((cq, sq_r)) = rq_opt {
+                qn = attn.rope(qn, cq, sq_r, true, ROPE_THETA)?;
+            }
+            let mut kn = attn.rms_norm_weighted("key_norm", k_raw, RMS_NORM_EPS)?;
+            if let Some((ck, sk_r)) = rk_opt {
+                kn = attn.rope(kn, ck, sk_r, true, ROPE_THETA)?;
+            }
+            (qn, kn)
+        }
+    };
+
+    let attended = attn.attention(
+        q,
+        k,
+        v_raw,
+        AttentionParams {
+            heads,
+            kv_heads: heads,
+            head_dim,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let flat = attn.reshape(attended, [b, sq, q_dim])?;
+    attn.linear_bias("out_layer", flat, q_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_text_encoder_block<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    t_emb: Value<'p>,
+    ones_d_f32: Value<'p>,
+    rope: (Value<'p>, Value<'p>),
+    dim: usize,
+    ff_dim: usize,
+    head_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let mods = net_modulation(blk, "text_modulation", t_emb, 6 * dim)?;
+    let p = net_split_mod(blk, mods, &[dim; 6])?;
+
+    let h_sa = adaln_modulate(blk, "attn_norm", x, p[0], p[1], ones_d_f32, LAYER_NORM_EPS)?;
+    let o_sa = net_mha(blk, "attn", h_sa, h_sa, dim, head_dim, Some(rope), Some(rope))?;
+    let x = gate_residual(blk, x, o_sa, p[2])?;
+
+    let h_ff = adaln_modulate(blk, "ff_norm", x, p[3], p[4], ones_d_f32, LAYER_NORM_EPS)?;
+    let o_ff = net_ffn(blk, h_ff, dim, ff_dim)?;
+    gate_residual(blk, x, o_ff, p[5])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_fused_block<'p>(
+    blk: &Net<'p>,
+    cfg: &Kandinsky6Config,
+    vis: Option<Value<'p>>,
+    aud: Option<Value<'p>>,
+    text_v: Option<Value<'p>>,
+    text_a: Option<Value<'p>>,
+    t_v: Option<Value<'p>>,
+    t_a: Option<Value<'p>>,
+    ones_dv_f32: Option<Value<'p>>,
+    ones_da_f32: Option<Value<'p>>,
+    vis_rope: Option<(Value<'p>, Value<'p>)>,
+    aud_rope: Option<(Value<'p>, Value<'p>)>,
+) -> AuthorResult<(Option<Value<'p>>, Option<Value<'p>>)> {
+    let (dv, da) = (cfg.model_dim, cfg.model_dim_a);
+    let (hdv, hda) = (cfg.head_dim(), cfg.head_dim_a());
+
+    // 1 & 2. Video SA + Video -> Text CA (DEFER text-CA residual; capture `vis_pre_ca` for A->V!).
+    let mut vis_cur = vis;
+    let mut vis_saved: Option<(
+        Value<'p>,
+        Value<'p>,
+        Value<'p>,
+        Value<'p>,
+        Value<'p>,
+        Value<'p>,
+    )> = None;
+    if let (Some(v), Some(tv), Some(tm_v), Some(vr), Some(ones_v)) =
+        (vis_cur, text_v, t_v, vis_rope, ones_dv_f32)
+    {
+        let vb = blk.sub("video_dec_block");
+        let vp = net_split_mod(&vb, net_modulation(&vb, "visual_modulation", tm_v, 9 * dv)?, &[dv; 9])?;
+        let h_sa = adaln_modulate(&vb, "sa_norm", v, vp[0], vp[1], ones_v, LAYER_NORM_EPS)?;
+        let o_sa = net_mha(&vb, "self_attention", h_sa, h_sa, dv, hdv, Some(vr), Some(vr))?;
+        let v_after_sa = gate_residual(&vb, v, o_sa, vp[2])?;
+
+        let vis_pre_ca = adaln_modulate(&vb, "ca_norm", v_after_sa, vp[3], vp[4], ones_v, LAYER_NORM_EPS)?;
+        let vis_out_t = net_mha(&vb, "cross_attention", vis_pre_ca, tv, dv, hdv, None, None)?;
+        vis_cur = Some(v_after_sa);
+        vis_saved = Some((vis_pre_ca, vis_out_t, vp[5], vp[6], vp[7], vp[8]));
+    }
+
+    // 3. Audio SA + Audio -> Text CA (capture `aud_pre_ca` for V->A!).
+    let mut aud_cur = aud;
+    let mut aud_ff_params: Option<(Value<'p>, Value<'p>, Value<'p>)> = None;
+    if let (Some(a), Some(ta), Some(tm_a), Some(ar), Some(ones_a)) =
+        (aud_cur, text_a, t_a, aud_rope, ones_da_f32)
+    {
+        let ab = blk.sub("audio_dec_block");
+        let ap = net_split_mod(&ab, net_modulation(&ab, "visual_modulation", tm_a, 9 * da)?, &[da; 9])?;
+        let h_sa = adaln_modulate(&ab, "sa_norm", a, ap[0], ap[1], ones_a, LAYER_NORM_EPS)?;
+        let o_sa = net_mha(&ab, "self_attention", h_sa, h_sa, da, hda, Some(ar), Some(ar))?;
+        let a_after_sa = gate_residual(&ab, a, o_sa, ap[2])?;
+
+        let aud_pre_ca = adaln_modulate(&ab, "ca_norm", a_after_sa, ap[3], ap[4], ones_a, LAYER_NORM_EPS)?;
+        let aud_out_t = net_mha(&ab, "cross_attention", aud_pre_ca, ta, da, hda, None, None)?;
+        let mut a_state = gate_residual(&ab, a_after_sa, aud_out_t, ap[5])?;
+
+        // 4. Bidirectional V <-> A Cross-Modal Attention when both streams are active.
+        if let (
+            Some(v_sa),
+            Some((vis_pre_ca, vis_out_t, gate_v, _, _, _)),
+            Some(tm_v),
+            Some(vr),
+            Some(ones_v),
+        ) = (vis_cur, vis_saved, t_v, vis_rope, ones_dv_f32)
+        {
+            let (t_va_mod, t_av_mod) = if cfg.fix_modulation {
+                (tm_v, tm_a)
+            } else {
+                (tm_a, tm_v)
+            };
+            let va_raw = net_modulation(blk, "va_modulation", t_va_mod, cfg.va_modulation_out_dim())?;
+            let av_raw = net_modulation(blk, "av_modulation", t_av_mod, cfg.av_modulation_out_dim())?;
+            let va_p = if cfg.cross_gates {
+                net_split_mod(blk, va_raw, &[dv, dv, da])?
+            } else {
+                net_split_mod(blk, va_raw, &[dv; 3])?
+            };
+            let av_p = if cfg.cross_gates {
+                net_split_mod(blk, av_raw, &[da, da, dv])?
+            } else {
+                net_split_mod(blk, av_raw, &[da; 3])?
+            };
+
+            // Add deferred video text-CA residual BEFORE `va_normalization`!
+            let v_before_va = gate_residual(blk, v_sa, vis_out_t, gate_v)?;
+            let vis_for_va = adaln_modulate(blk, "va_norm", v_before_va, va_p[0], va_p[1], ones_v, LAYER_NORM_EPS)?;
+            let aud_for_av = adaln_modulate(blk, "av_norm", a_state, av_p[0], av_p[1], ones_a, LAYER_NORM_EPS)?;
+
+            let (rq_v, rk_a) = if cfg.ca_rope {
+                (Some(vr), Some(ar))
+            } else {
+                (None, None)
+            };
+            let vis_from_aud =
+                net_mha(blk, "va_cross_attention", vis_for_va, aud_pre_ca, dv, hdv, rq_v, rk_a)?;
+            let aud_from_vis =
+                net_mha(blk, "av_cross_attention", aud_for_av, vis_pre_ca, da, hda, rk_a, rq_v)?;
+
+            // Swapped gates when `cross_gates == true`: `av_p[2]` (D_v) gates video; `va_p[2]` (D_a) gates audio.
+            let (v_gate, a_gate) = if cfg.cross_gates {
+                (av_p[2], va_p[2])
+            } else {
+                (va_p[2], av_p[2])
+            };
+            vis_cur = Some(gate_residual(blk, v_before_va, vis_from_aud, v_gate)?);
+            a_state = gate_residual(blk, a_state, aud_from_vis, a_gate)?;
+        }
+
+        aud_cur = Some(a_state);
+        aud_ff_params = Some((ap[6], ap[7], ap[8]));
+    } else if let (Some(v_sa), Some((_, vis_out_t, gate_v, _, _, _))) = (vis_cur, vis_saved) {
+        // Video-only (T2V): apply deferred text-CA residual.
+        vis_cur = Some(gate_residual(blk, v_sa, vis_out_t, gate_v)?);
+    }
+
+    // 5. Video & Audio FFN.
+    if let (Some(v), Some((_, _, _, ff_shift, ff_scale, ff_gate)), Some(ones_v)) =
+        (vis_cur, vis_saved, ones_dv_f32)
+    {
+        let vb = blk.sub("video_dec_block");
+        let h_ff = adaln_modulate(&vb, "ff_norm", v, ff_shift, ff_scale, ones_v, LAYER_NORM_EPS)?;
+        let o_ff = net_ffn(&vb, h_ff, dv, cfg.ff_dim)?;
+        vis_cur = Some(gate_residual(&vb, v, o_ff, ff_gate)?);
+    }
+    if let (Some(a), Some((ff_shift, ff_scale, ff_gate)), Some(ones_a)) =
+        (aud_cur, aud_ff_params, ones_da_f32)
+    {
+        let ab = blk.sub("audio_dec_block");
+        let h_ff = adaln_modulate(&ab, "ff_norm", a, ff_shift, ff_scale, ones_a, LAYER_NORM_EPS)?;
+        let o_ff = net_ffn(&ab, h_ff, da, cfg.ff_dim_a)?;
+        aud_cur = Some(gate_residual(&ab, a, o_ff, ff_gate)?);
+    }
+
+    Ok((vis_cur, aud_cur))
+}
+
+/// Pure `Net` forward for step-invariant Qwen2.5-VL + CLIP text projection:
+/// returns `[video_text, video_pooled, audio_text, audio_pooled]`.
+pub fn kandinsky6_text_proj_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Kandinsky6Config,
+    qwen_embeds: Value<'p>,
+    clip_pooled: Value<'p>,
+) -> AuthorResult<Vec<Value<'p>>> {
+    let vt = net_text_embeddings(net, "video_text_embeddings", qwen_embeds, cfg.model_dim)?;
+    let vp = net_text_embeddings(net, "video_pooled_text_embeddings", clip_pooled, cfg.time_dim)?;
+    let at = net_text_embeddings(net, "audio_text_embeddings", qwen_embeds, cfg.model_dim_a)?;
+    let ap = net_text_embeddings(net, "audio_pooled_text_embeddings", clip_pooled, cfg.time_dim_a)?;
+    Ok(vec![vt, vp, at, ap])
+}
+
+/// Record [`kandinsky6_text_proj_forward`] into an immutable [`OpGraph`].
+pub fn record_kandinsky6_text_proj_graph(
+    cfg: &Kandinsky6Config,
+    batch: usize,
+    text_len: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        ("qwen_embeds", TensorDesc::contiguous(vec![batch, text_len, cfg.in_text_dim], dtype)),
+        ("clip_pooled", TensorDesc::contiguous(vec![batch, cfg.in_text_dim2], dtype)),
+    ];
+    Net::record_multi(&descs, resolver, |net, ins| {
+        kandinsky6_text_proj_forward(net, cfg, ins[0], ins[1])
+    })
+}
+
+/// Pure `Net` forward for one Kandinsky 6.0 CrossDiT denoising step.
+///
+/// Supports all three stream configurations:
+/// - Video + Audio (`vis_patched = Some`, `aud_in = Some`) -> returns `[vis_proj_out, aud_out]`
+/// - Video-only T2V (`vis_patched = Some`, `aud_in = None`) -> returns `[vis_proj_out]`
+/// - Audio-only (`vis_patched = None`, `aud_in = Some`) -> returns `[aud_out]`
+///
+/// `token_type_runs` encodes optional `visual_token_type_embeddings` spans `[(row_idx, num_tokens)]`
+/// referencing `token_type_rows` (`[1, model_dim]` per distinct row) so I2AV/FLF2AV tail
+/// conditioning runs with ~7 KB host inputs instead of full `[B, v_tokens, D]` H2D buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn kandinsky6_step_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Kandinsky6Config,
+    vis_patched: Option<Value<'p>>,
+    aud_in: Option<Value<'p>>,
+    video_text_proj: Option<Value<'p>>,
+    video_pooled_proj: Option<Value<'p>>,
+    audio_text_proj: Option<Value<'p>>,
+    audio_pooled_proj: Option<Value<'p>>,
+    t_sin_v: Option<Value<'p>>,
+    t_sin_a: Option<Value<'p>>,
+    ones_dv_f32: Option<Value<'p>>,
+    ones_da_f32: Option<Value<'p>>,
+    vis_rope: Option<(Value<'p>, Value<'p>)>,
+    aud_rope: Option<(Value<'p>, Value<'p>)>,
+    text_rope_v: Option<(Value<'p>, Value<'p>)>,
+    text_rope_a: Option<(Value<'p>, Value<'p>)>,
+    token_type_runs: &[(usize, usize)],
+    token_type_rows: &[Value<'p>],
+) -> AuthorResult<Vec<Value<'p>>> {
+    if vis_patched.is_none() && aud_in.is_none() {
+        return Err(AuthorError::InvalidOp {
+            op: "kandinsky6_step_forward".to_owned(),
+            detail: "requires at least one of vis_patched or aud_in".to_owned(),
+        });
+    }
+
+    // 1. Pinned time embeddings + text encoder blocks + patch/audio input embeddings.
+    let (v_te, v_tm) = if let (Some(ts_v), Some(vp), Some(vt), Some(tr_v), Some(ones_v)) =
+        (t_sin_v, video_pooled_proj, video_text_proj, text_rope_v, ones_dv_f32)
+    {
+        let tm = net.add(net_time_embeddings(net, "video_time_embeddings", ts_v, cfg.time_dim)?, vp)?;
+        let mut te = vt;
+        for i in 0..cfg.num_text_blocks {
+            let blk = net.sub("video_text_transformer_blocks").sub(i.to_string());
+            te = net_text_encoder_block(&blk, te, tm, ones_v, tr_v, cfg.model_dim, cfg.ff_dim, cfg.head_dim())?;
+        }
+        (Some(te), Some(tm))
+    } else {
+        (None, None)
+    };
+
+    let (a_te, a_tm) = if let (Some(ts_a), Some(ap), Some(at), Some(tr_a), Some(ones_a)) =
+        (t_sin_a, audio_pooled_proj, audio_text_proj, text_rope_a, ones_da_f32)
+    {
+        let tm = net.add(net_time_embeddings(net, "audio_time_embeddings", ts_a, cfg.time_dim_a)?, ap)?;
+        let mut te = at;
+        for i in 0..cfg.num_text_blocks {
+            let blk = net.sub("audio_text_transformer_blocks").sub(i.to_string());
+            te = net_text_encoder_block(&blk, te, tm, ones_a, tr_a, cfg.model_dim_a, cfg.ff_dim_a, cfg.head_dim_a())?;
+        }
+        (Some(te), Some(tm))
+    } else {
+        (None, None)
+    };
+
+    let mut vis = if let Some(vp) = vis_patched {
+        let b = net.shape(vp)?[0];
+        let mut emb = net.sub("visual_embeddings").linear_bias("in_layer", vp, cfg.model_dim)?;
+        if !token_type_runs.is_empty() {
+            let mut parts = Vec::with_capacity(token_type_runs.len());
+            for &(slot_idx, count) in token_type_runs {
+                if count == 0 {
+                    continue;
+                }
+                let row = token_type_rows[slot_idx];
+                parts.push(broadcast_1d_to_bsd(net, row, b, count)?);
+            }
+            if !parts.is_empty() {
+                let type_bias = if parts.len() == 1 {
+                    parts[0]
+                } else {
+                    net.concat(&parts, 1)?
+                };
+                emb = net.add(emb, type_bias)?;
+            }
+        }
+        Some(emb)
+    } else {
+        None
+    };
+
+    let mut aud = if let Some(xa) = aud_in {
+        Some(net_text_embeddings(net, "audio_embeddings", xa, cfg.model_dim_a)?)
+    } else {
+        None
+    };
+
+    // 2. Streamed `visual_transformer_blocks.{0..num_visual_blocks-1}` (32 Lite / 60 Pro).
+    for idx in 0..cfg.num_visual_blocks {
+        let (next_v, next_a) = net.block(idx, "visual_transformer_blocks", |blk| {
+            net_fused_block(
+                blk,
+                cfg,
+                vis,
+                aud,
+                v_te,
+                a_te,
+                v_tm,
+                a_tm,
+                ones_dv_f32,
+                ones_da_f32,
+                vis_rope,
+                aud_rope,
+            )
+        })?;
+        vis = next_v;
+        aud = next_a;
+    }
+
+    // 3. Output heads (`OutLayerVideo` & double affine-free LayerNorm `OutLayerAudio`).
+    let mut outputs = Vec::with_capacity(2);
+    if let (Some(v), Some(tm_v), Some(ones_v)) = (vis, v_tm, ones_dv_f32) {
+        let ol = net.sub("out_layer");
+        let p = net_split_mod(&ol, net_modulation(&ol, "modulation", tm_v, 2 * cfg.model_dim)?, &[cfg.model_dim; 2])?;
+        let h = adaln_modulate(&ol, "norm", v, p[0], p[1], ones_v, LAYER_NORM_EPS)?;
+        outputs.push(ol.linear_bias("out_layer", h, cfg.visual_patch_out_dim())?);
+    }
+    if let (Some(a), Some(tm_a), Some(ones_a)) = (aud, a_tm, ones_da_f32) {
+        let ao = net.sub("audio_out_layer");
+        let p = net_split_mod(&ao, net_modulation(&ao, "modulation", tm_a, 2 * cfg.model_dim_a)?, &[cfg.model_dim_a; 2])?;
+        // 1st norm + AdaLN modulation
+        let h1 = adaln_modulate(&ao, "norm_1", a, p[0], p[1], ones_a, LAYER_NORM_EPS)?;
+        // 2nd affine-free LayerNorm (mandatory for upstream parity!)
+        let h2 = ao.layer_norm("norm_2", h1, LAYER_NORM_EPS, false)?;
+        outputs.push(ao.linear_bias("out_layer", h2, cfg.out_audio_dim)?);
+    }
+
+    Ok(outputs)
+}
+
+/// Geometry key describing one recorded CrossDiT step graph (`record_kandinsky6_step_graph`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Kandinsky6StepGeometry {
+    pub batch: usize,
+    pub v_tokens: usize,
+    pub a_tokens: usize,
+    pub text_len: usize,
+    /// Run-length encoded `(slot_idx, token_count)` spans for `visual_token_type_embeddings`.
+    pub token_type_runs: Vec<(usize, usize)>,
+    pub num_type_rows: usize,
+    pub dtype: DType,
+}
+
+/// Record [`kandinsky6_step_forward`] into an immutable [`OpGraph`].
+pub fn record_kandinsky6_step_graph(
+    cfg: &Kandinsky6Config,
+    geom: &Kandinsky6StepGeometry,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let has_v = geom.v_tokens > 0;
+    let has_a = geom.a_tokens > 0;
+    if !has_v && !has_a {
+        return Err(AuthorError::InvalidOp {
+            op: "record_kandinsky6_step_graph".to_owned(),
+            detail: "v_tokens and a_tokens cannot both be 0".to_owned(),
+        });
+    }
+    let (b, s_txt, dt) = (geom.batch, geom.text_len, geom.dtype);
+    let mut descs: Vec<(&str, TensorDesc)> = Vec::new();
+    if has_v {
+        descs.push(("vis_patched", TensorDesc::contiguous(vec![b, geom.v_tokens, cfg.visual_patch_in_dim()], dt)));
+        descs.push(("video_text_proj", TensorDesc::contiguous(vec![b, s_txt, cfg.model_dim], dt)));
+        descs.push(("video_pooled_proj", TensorDesc::contiguous(vec![b, cfg.time_dim], dt)));
+        descs.push(("t_sin_v", TensorDesc::contiguous(vec![b, cfg.model_dim], dt)));
+        descs.push(("ones_dv_f32", TensorDesc::contiguous(vec![b, cfg.model_dim], DType::F32)));
+        descs.push(("vis_cos", TensorDesc::contiguous(vec![geom.v_tokens, cfg.head_dim() / 2], DType::F32)));
+        descs.push(("vis_sin", TensorDesc::contiguous(vec![geom.v_tokens, cfg.head_dim() / 2], DType::F32)));
+        descs.push(("text_cos_v", TensorDesc::contiguous(vec![s_txt, cfg.head_dim() / 2], DType::F32)));
+        descs.push(("text_sin_v", TensorDesc::contiguous(vec![s_txt, cfg.head_dim() / 2], DType::F32)));
+        for _ in 0..geom.num_type_rows {
+            descs.push(("token_type_row", TensorDesc::contiguous(vec![1, cfg.model_dim], dt)));
+        }
+    }
+    if has_a {
+        descs.push(("aud_in", TensorDesc::contiguous(vec![b, geom.a_tokens, cfg.in_audio_dim], dt)));
+        descs.push(("audio_text_proj", TensorDesc::contiguous(vec![b, s_txt, cfg.model_dim_a], dt)));
+        descs.push(("audio_pooled_proj", TensorDesc::contiguous(vec![b, cfg.time_dim_a], dt)));
+        descs.push(("t_sin_a", TensorDesc::contiguous(vec![b, cfg.model_dim_a], dt)));
+        descs.push(("ones_da_f32", TensorDesc::contiguous(vec![b, cfg.model_dim_a], DType::F32)));
+        descs.push(("aud_cos", TensorDesc::contiguous(vec![geom.a_tokens, cfg.head_dim_a() / 2], DType::F32)));
+        descs.push(("aud_sin", TensorDesc::contiguous(vec![geom.a_tokens, cfg.head_dim_a() / 2], DType::F32)));
+        descs.push(("text_cos_a", TensorDesc::contiguous(vec![s_txt, cfg.head_dim_a() / 2], DType::F32)));
+        descs.push(("text_sin_a", TensorDesc::contiguous(vec![s_txt, cfg.head_dim_a() / 2], DType::F32)));
+    }
+
+    let runs = geom.token_type_runs.clone();
+    let num_type_rows = geom.num_type_rows;
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let mut cursor = 0usize;
+        let (vis_p, v_tp, v_pp, ts_v, ones_v, vr, tr_v, type_rows) = if has_v {
+            let vp = ins[cursor];
+            let vtp = ins[cursor + 1];
+            let vpp = ins[cursor + 2];
+            let tsv = ins[cursor + 3];
+            let ov = ins[cursor + 4];
+            let vr_p = (ins[cursor + 5], ins[cursor + 6]);
+            let tr_p = (ins[cursor + 7], ins[cursor + 8]);
+            cursor += 9;
+            let trs = &ins[cursor..cursor + num_type_rows];
+            cursor += num_type_rows;
+            (Some(vp), Some(vtp), Some(vpp), Some(tsv), Some(ov), Some(vr_p), Some(tr_p), trs)
+        } else {
+            (None, None, None, None, None, None, None, &[][..])
+        };
+
+        let (aud_i, a_tp, a_pp, ts_a, ones_a, ar, tr_a) = if has_a {
+            let ai = ins[cursor];
+            let atp = ins[cursor + 1];
+            let app = ins[cursor + 2];
+            let tsa = ins[cursor + 3];
+            let oa = ins[cursor + 4];
+            let ar_p = (ins[cursor + 5], ins[cursor + 6]);
+            let tr_p = (ins[cursor + 7], ins[cursor + 8]);
+            (Some(ai), Some(atp), Some(app), Some(tsa), Some(oa), Some(ar_p), Some(tr_p))
+        } else {
+            (None, None, None, None, None, None, None)
+        };
+
+        kandinsky6_step_forward(
+            net,
+            cfg,
+            vis_p,
+            aud_i,
+            v_tp,
+            v_pp,
+            a_tp,
+            a_pp,
+            ts_v,
+            ts_a,
+            ones_v,
+            ones_a,
+            vr,
+            ar,
+            tr_v,
+            tr_a,
+            &runs,
+            type_rows,
+        )
+    })
+}
+
+// ============================================================================
+// Runtime Types & `Kandinsky6Dit` (`CudaExecBackend` + `OomStepDownRunner`)
+// ============================================================================
+
+/// Immutable projected Qwen2.5-VL + CLIP embeddings cached across all denoising steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedTextCache {
+    pub video_text: Vec<u8>,
+    pub video_pooled: Vec<u8>,
+    pub audio_text: Vec<u8>,
+    pub audio_pooled: Vec<u8>,
+    pub batch: usize,
+    pub text_len: usize,
+    pub dtype: DType,
+}
+
+/// Output of one [`Kandinsky6Dit::forward_step_f32`] call (FP32 for sampler precision).
+///
+/// - Base SFT (`piflow_n_grid == None`):
+///   - `video`: `[B, T, H, W, out_visual_dim]`
+///   - `audio`: `[B, A, out_audio_dim]`
+/// - PiFlow Distill (`piflow_n_grid == Some(N)`):
+///   - `video`: `[B, N, T, H, W, base_out_visual_dim]`
+///   - `audio`: `[B, N, A, base_out_audio_dim]`
+#[derive(Debug, Clone)]
+pub struct Kandinsky6DitOutput {
+    pub video: Option<Vec<f32>>,
+    pub video_shape: Option<Vec<usize>>,
+    pub audio: Option<Vec<f32>>,
+    pub audio_shape: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BudgetKey {
+    usable_vram_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    steps: usize,
+}
+
+impl From<&HardwareBudget> for BudgetKey {
+    fn from(b: &HardwareBudget) -> Self {
+        Self {
+            usable_vram_bytes: b.usable_vram_bytes,
+            vram_cap_bytes: b.vram_cap_bytes,
+            steps: b.steps,
+        }
+    }
+}
+
+/// Complete Kandinsky 6.0 `DiffusionTransformer3D` CrossDiT backed by `strassen::author::Net` +
+/// `CudaExecBackend` + `OomStepDownRunner`.
+///
+/// Field drop order invariant: `backend` drops BEFORE `engine`.
 pub struct Kandinsky6Dit {
     config: Kandinsky6Config,
-    shared: PinnedModule<Kandinsky6Shared>,
-    blocks: StreamedBlocks<FusedTransformerDecoderBlock>,
+    store: Arc<Kandinsky6WeightStore>,
+    backend: CudaExecBackend,
     manifest: WeightManifest,
+    text_plan_cache: HashMap<(usize, usize, DType, BudgetKey), (OpGraph, PlanLadder)>,
+    step_plan_cache: HashMap<(Kandinsky6StepGeometry, BudgetKey), (OpGraph, PlanLadder)>,
+    hw_budget: HardwareBudget,
+    use_graphs: bool,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+    last_residency_modes: Vec<ResidencyMode>,
+    last_step_downs: usize,
+    plan_cache_hits: u64,
+    plan_cache_misses: u64,
+    // Declared LAST so `Engine` outlives `CudaExecBackend` on Drop.
+    engine: Arc<Engine>,
 }
 
 impl Kandinsky6Dit {
-    pub fn load(config: &Kandinsky6Config, w: WeightLoader) -> Result<Self> {
+    /// Construct from a live TensorFS checkpoint (`"transformer"` component).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+        use_graphs: bool,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        let comp = checkpoint
+            .component(component)
+            .map_err(|e| Kandinsky6Error::Config(format!("checkpoint missing `{component}`: {e}")))?;
+        let config = Kandinsky6Config::from_component(comp)?;
+        let store = Arc::new(Kandinsky6WeightStore::from_checkpoint(
+            checkpoint,
+            component,
+            DType::Bf16,
+            Arc::clone(&loras),
+        )?);
+        Self::from_weight_store(engine, config, store, loras, use_graphs, hw_budget)
+    }
+
+    /// Construct deterministic synthetic weights for testing & offline benchmarks.
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: Kandinsky6Config,
+        seed: u64,
+        activation_dtype: DType,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+        use_graphs: bool,
+    ) -> Result<Self> {
         config.validate()?;
-        let shared = w.pinned_group("pinned_shared", |g| Kandinsky6Shared::load(g, config))?;
-        let blocks = w.streamed_blocks(
-            config.num_visual_blocks,
-            |i| format!("visual_transformer_blocks.{i}"),
-            |i, g| {
-                FusedTransformerDecoderBlock::load(
-                    &g.pp(format!("visual_transformer_blocks.{i}")),
-                    config,
-                )
+        let expected = config.expected_tensors();
+        let store = Arc::new(Kandinsky6WeightStore::synthetic(
+            &expected,
+            seed,
+            activation_dtype,
+            Arc::clone(&loras),
+        )?);
+        let hw_budget = default_hw_budget(&engine, None, None, config.variant.default_steps());
+        Self::from_weight_store(engine, config, store, loras, use_graphs, hw_budget)
+    }
+
+    /// Construct from an existing [`Kandinsky6WeightStore`].
+    pub fn from_weight_store(
+        engine: Arc<Engine>,
+        config: Kandinsky6Config,
+        store: Arc<Kandinsky6WeightStore>,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+        use_graphs: bool,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let manifest =
+            Kandinsky6WeightStore::build_manifest(&config.expected_tensors(), store.target_dtype())?;
+        let mut backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: use_graphs,
+                oom_limit_bytes: None,
             },
-        )?;
-        let manifest = w.finish_manifest();
+        );
+        let src: Arc<dyn WeightByteSource> = store.clone();
+        backend.bind_weight_source(src);
         Ok(Self {
-            config: config.clone(),
-            shared,
-            blocks,
+            config,
+            store,
+            backend,
             manifest,
+            text_plan_cache: HashMap::new(),
+            step_plan_cache: HashMap::new(),
+            hw_budget,
+            use_graphs,
+            loras,
+            last_residency_modes: Vec::new(),
+            last_step_downs: 0,
+            plan_cache_hits: 0,
+            plan_cache_misses: 0,
+            engine,
         })
     }
 
+    #[inline]
     pub fn config(&self) -> &Kandinsky6Config {
         &self.config
     }
 
+    #[inline]
     pub fn manifest(&self) -> &WeightManifest {
         &self.manifest
     }
 
-    /// Deactivate the CrossDiT `StreamedBlocks` VMM streaming plan and drain lookahead prefetching
-    /// without discarding host-RAM weight regions (`xs-262`).
-    pub fn deactivate_plan(&mut self) {
-        self.blocks.deactivate_plan();
+    #[inline]
+    pub fn activation_dtype(&self) -> DType {
+        self.store.target_dtype()
     }
 
-    /// Re-activate the CrossDiT `StreamedBlocks` VMM streaming plan after a step-boundary yield
-    /// (`xs-262`).
-    pub fn resume_plan(
+    #[inline]
+    pub fn weight_store(&self) -> &Arc<Kandinsky6WeightStore> {
+        &self.store
+    }
+
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+
+    #[inline]
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+
+    #[inline]
+    pub fn backend_stats(&self) -> &LiveBackendStats {
+        self.backend.stats()
+    }
+
+    #[inline]
+    pub fn hw_budget(&self) -> &HardwareBudget {
+        &self.hw_budget
+    }
+
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.hw_budget = hw_budget;
+    }
+
+    /// Hot-swap active LoRA/DoRA adapters without reloading base checkpoint files; drains cached
+    /// device weight slabs so the next step reloads fused weights cleanly.
+    pub fn set_loras(&mut self, set: Arc<LoraSet>) -> Result<()> {
+        self.engine.sync_compute()?;
+        *self.loras.write().unwrap_or_else(|e| e.into_inner()) = set;
+        self.backend.drain_and_release_ephemeral();
+        Ok(())
+    }
+
+    pub fn set_cancel_token(&self, token: Arc<AtomicBool>) {
+        self.store.set_cancel_token(token);
+    }
+
+    /// Release ephemeral arenas, weight caches, and captured graphs on `CudaExecBackend`.
+    pub fn drain_ephemeral(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    #[inline]
+    pub fn last_residency_modes(&self) -> &[ResidencyMode] {
+        &self.last_residency_modes
+    }
+
+    #[inline]
+    pub fn last_step_downs(&self) -> usize {
+        self.last_step_downs
+    }
+
+    #[inline]
+    pub fn plan_cache_hits(&self) -> u64 {
+        self.plan_cache_hits
+    }
+
+    #[inline]
+    pub fn plan_cache_misses(&self) -> u64 {
+        self.plan_cache_misses
+    }
+
+    /// Project time-independent Qwen2.5-VL `[B, S_txt, in_text_dim]` and CLIP `[B, in_text_dim2]`
+    /// FP32 embeddings once per generation into an immutable [`ProjectedTextCache`].
+    pub fn project_text_f32(
         &mut self,
-        loras: &strassen::adapter::LoraSet,
-        allow_plan_activate: bool,
-    ) -> strassen::Result<()> {
-        self.blocks.resume_plan(loras, allow_plan_activate)
-    }
-
-    /// Project time-independent Qwen2.5-VL `[B, S_txt, 3584]` and CLIP `[B, 768]` embeddings once
-    /// per generation into persistent tensors that survive `StepCtx::begin_step` across all steps.
-    pub fn project_text(
-        &self,
-        ctx: &StepCtx,
-        qwen_embeds: &Tensor,
-        clip_pooled: &Tensor,
-    ) -> Result<ProjectedTextCache> {
-        let b = qwen_embeds.dim(0)?;
-        let s_txt = qwen_embeds.dim(1)?;
-        let mut video_text = ctx.alloc_persistent([b, s_txt, self.config.model_dim], DType::Bf16)?;
-        let mut video_pooled = ctx.alloc_persistent([b, self.config.time_dim], DType::Bf16)?;
-        let mut audio_text = ctx.alloc_persistent([b, s_txt, self.config.model_dim_a], DType::Bf16)?;
-        let mut audio_pooled = ctx.alloc_persistent([b, self.config.time_dim_a], DType::Bf16)?;
-        ctx.scope(|s| {
-            let qwen_bf16 = nn::to_dtype(s, qwen_embeds, DType::Bf16)?;
-            let clip_bf16 = nn::to_dtype(s, clip_pooled, DType::Bf16)?;
-            self.shared.with_pinned(s, |sh| {
-                let vt = sh.video_text_embeddings.forward(s, &qwen_bf16)?;
-                let vp = sh.video_pooled_text_embeddings.forward(s, &clip_bf16)?;
-                let at = sh.audio_text_embeddings.forward(s, &qwen_bf16)?;
-                let ap = sh.audio_pooled_text_embeddings.forward(s, &clip_bf16)?;
-                nn::copy_into(s, &vt, &mut video_text)?;
-                nn::copy_into(s, &vp, &mut video_pooled)?;
-                nn::copy_into(s, &at, &mut audio_text)?;
-                nn::copy_into(s, &ap, &mut audio_pooled)?;
-                Ok(())
-            })
-        })?;
-        Ok(ProjectedTextCache {
-            video_text,
-            video_pooled,
-            audio_text,
-            audio_pooled,
-        })
-    }
-
-    /// Allocate fixed-VA persistent working buffers for CUDA Graph capture & replay across all
-    /// denoising steps of a generation call.
-    pub fn alloc_step_work(
-        &self,
-        ctx: &StepCtx,
+        qwen_f32: &[f32],
         batch: usize,
-        v_tokens: usize,
-        a_tokens: usize,
-        txt_len: usize,
-    ) -> Result<Kandinsky6StepWork> {
-        let vis_embed = if v_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, v_tokens, self.config.model_dim], DType::Bf16)?)
-        } else {
-            None
-        };
-        let aud_embed = if a_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, a_tokens, self.config.model_dim_a], DType::Bf16)?)
-        } else {
-            None
-        };
-        let video_te = if v_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, txt_len, self.config.model_dim], DType::Bf16)?)
-        } else {
-            None
-        };
-        let audio_te = if a_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, txt_len, self.config.model_dim_a], DType::Bf16)?)
-        } else {
-            None
-        };
-        let video_tm = if v_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, self.config.time_dim], DType::Bf16)?)
-        } else {
-            None
-        };
-        let audio_tm = if a_tokens > 0 {
-            Some(ctx.alloc_persistent([batch, self.config.time_dim_a], DType::Bf16)?)
-        } else {
-            None
-        };
-        Ok(Kandinsky6StepWork {
-            vis_embed,
-            aud_embed,
-            video_te,
-            audio_te,
-            video_tm,
-            audio_tm,
+        text_len: usize,
+        clip_f32: &[f32],
+    ) -> Result<ProjectedTextCache> {
+        let dt = self.activation_dtype();
+        let q_bytes = encode_f32_slice(qwen_f32, dt).map_err(map_author_err)?;
+        let c_bytes = encode_f32_slice(clip_f32, dt).map_err(map_author_err)?;
+        self.project_text_bytes(&q_bytes, batch, text_len, &c_bytes)
+    }
+
+    /// Project pre-encoded (`activation_dtype`) Qwen2.5-VL & CLIP embeddings into an immutable
+    /// [`ProjectedTextCache`].
+    pub fn project_text_bytes(
+        &mut self,
+        qwen_bytes: &[u8],
+        batch: usize,
+        text_len: usize,
+        clip_bytes: &[u8],
+    ) -> Result<ProjectedTextCache> {
+        let dt = self.activation_dtype();
+        let key = (batch, text_len, dt, BudgetKey::from(&self.hw_budget));
+        if !self.text_plan_cache.contains_key(&key) {
+            let graph = record_kandinsky6_text_proj_graph(
+                &self.config,
+                batch,
+                text_len,
+                dt,
+                self.store.as_ref(),
+            )
+            .map_err(map_author_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                .map_err(map_plan_err)?;
+            self.text_plan_cache.insert(key.clone(), (graph, ladder));
+        }
+        let (graph, ladder) = self.text_plan_cache.get(&key).expect("cached text plan");
+        let mut inputs = BTreeMap::<ValId, Vec<u8>>::new();
+        inputs.insert(graph.inputs[0], qwen_bytes.to_vec());
+        inputs.insert(graph.inputs[1], clip_bytes.to_vec());
+        let (out, _receipt) = execute_plan_with_stepdown(&mut self.backend, graph, ladder, &inputs, false)
+            .map_err(map_exec_err)?;
+        Ok(ProjectedTextCache {
+            video_text: out.outputs.get(&graph.outputs[0]).cloned().unwrap_or_default(),
+            video_pooled: out.outputs.get(&graph.outputs[1]).cloned().unwrap_or_default(),
+            audio_text: out.outputs.get(&graph.outputs[2]).cloned().unwrap_or_default(),
+            audio_pooled: out.outputs.get(&graph.outputs[3]).cloned().unwrap_or_default(),
+            batch,
+            text_len,
+            dtype: dt,
         })
     }
 
-    /// Run one forward pass of Kandinsky 6.0 CrossDiT (eager or with optional fixed-VA persistent
-    /// [`Kandinsky6StepWork`] + [`StepGraph`]).
+    /// Execute one Kandinsky 6.0 CrossDiT denoising step on FP32 host inputs, returning FP32
+    /// unpatchified (and optional PiFlow grid-first reshaped) outputs.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    pub fn forward_step_f32(
         &mut self,
-        ctx: &mut StepCtx,
-        x_video: Option<&Tensor>,
-        x_audio: Option<&Tensor>,
+        x_video: Option<(&[f32], [usize; 5])>,
+        x_audio: Option<(&[f32], [usize; 3])>,
         projected_text: &ProjectedTextCache,
         time_video: &[f32],
         time_audio: &[f32],
-        vis_rope: Option<&RopeTable>,
-        aud_rope: Option<&RopeTable>,
-        text_rope_v: &RopeTable,
-        text_rope_a: &RopeTable,
-        text_attn_bias: Option<&Tensor>,
+        vis_rope: Option<(&[f32], &[f32])>,
+        aud_rope: Option<(&[f32], &[f32])>,
+        text_rope_v: Option<(&[f32], &[f32])>,
+        text_rope_a: Option<(&[f32], &[f32])>,
         visual_token_type_ids: Option<&[usize]>,
-        graphs: Option<&mut StepGraph>,
-    ) -> Result<Kandinsky6DitOutput> {
-        self.forward_with_work(
-            ctx,
-            x_video,
-            x_audio,
-            projected_text,
-            time_video,
-            time_audio,
-            vis_rope,
-            aud_rope,
-            text_rope_v,
-            text_rope_a,
-            text_attn_bias,
-            visual_token_type_ids,
-            None,
-            graphs,
-        )
-    }
-
-    /// Run one forward pass of Kandinsky 6.0 CrossDiT using fixed-VA persistent working buffers
-    /// when provided so CUDA Graph capture & replay read/write stable device addresses across steps.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_work(
-        &mut self,
-        ctx: &mut StepCtx,
-        x_video: Option<&Tensor>,
-        x_audio: Option<&Tensor>,
-        projected_text: &ProjectedTextCache,
-        time_video: &[f32],
-        time_audio: &[f32],
-        vis_rope: Option<&RopeTable>,
-        aud_rope: Option<&RopeTable>,
-        text_rope_v: &RopeTable,
-        text_rope_a: &RopeTable,
-        text_attn_bias: Option<&Tensor>,
-        visual_token_type_ids: Option<&[usize]>,
-        mut work: Option<&mut Kandinsky6StepWork>,
-        graphs: Option<&mut StepGraph>,
     ) -> Result<Kandinsky6DitOutput> {
         if x_video.is_none() && x_audio.is_none() {
             return Err(Kandinsky6Error::Config(
-                "Kandinsky6Dit::forward requires at least one of x_video or x_audio".into(),
+                "Kandinsky6Dit::forward_step_f32 requires at least one of x_video or x_audio"
+                    .into(),
             ));
         }
 
-        // 1. Pinned shared phase: time + pooled conditioning, text encoder blocks, visual & audio
-        //    patch embeddings. When `work` is provided, run inside a lexical scope and copy into
-        //    fixed-VA persistent buffers so CUDA Graph replay sees identical device addresses!
-        let (
-            mut owned_vis,
-            vis_grid,
-            mut owned_aud,
-            owned_v_te,
-            owned_a_te,
-            owned_v_tm,
-            owned_a_tm,
-        ) = if let Some(ref mut w) = work {
-            let grid = ctx.scope(|s| {
-                self.shared.with_pinned(s, |sh| {
-                    if x_video.is_some() {
-                        let mut tm = sh.video_time_embeddings.forward(s, time_video)?;
-                        nn::add_in_place(s, &mut tm, &projected_text.video_pooled)?;
-                        let mut te = s.alloc_like(&projected_text.video_text)?;
-                        nn::copy_into(s, &projected_text.video_text, &mut te)?;
-                        for (idx, blk) in sh.video_text_blocks.iter().enumerate() {
-                            blk.forward_in_place(s, &mut te, &tm, text_rope_v, text_attn_bias, idx)?;
-                        }
-                        if let Some(dst) = w.video_tm.as_mut() {
-                            nn::copy_into(s, &tm, dst)?;
-                        }
-                        if let Some(dst) = w.video_te.as_mut() {
-                            nn::copy_into(s, &te, dst)?;
-                        }
-                    }
+        let dt = self.activation_dtype();
+        let batch = projected_text.batch;
+        let text_len = projected_text.text_len;
 
-                    if x_audio.is_some() {
-                        let mut tm = sh.audio_time_embeddings.forward(s, time_audio)?;
-                        nn::add_in_place(s, &mut tm, &projected_text.audio_pooled)?;
-                        let mut te = s.alloc_like(&projected_text.audio_text)?;
-                        nn::copy_into(s, &projected_text.audio_text, &mut te)?;
-                        for (idx, blk) in sh.audio_text_blocks.iter().enumerate() {
-                            blk.forward_in_place(s, &mut te, &tm, text_rope_a, text_attn_bias, idx)?;
-                        }
-                        if let Some(dst) = w.audio_tm.as_mut() {
-                            nn::copy_into(s, &tm, dst)?;
-                        }
-                        if let Some(dst) = w.audio_te.as_mut() {
-                            nn::copy_into(s, &te, dst)?;
-                        }
-                    }
+        // Patchify visual input and run-length encode optional `visual_token_type_ids`.
+        let (vis_patched_bytes, vis_grid, v_tokens, token_type_runs, type_row_bytes) =
+            if let Some((v_f32, v_shape)) = x_video {
+                if v_shape[0] != batch {
+                    return Err(Kandinsky6Error::Config(format!(
+                        "x_video batch ({}) != projected_text batch ({batch})",
+                        v_shape[0]
+                    )));
+                }
+                let (patched, grid) = patchify_visual_f32(v_f32, v_shape, self.config.patch_size)?;
+                let [tp, hp, wp] = grid;
+                let vt = tp * hp * wp;
+                let p_bytes = encode_f32_slice(&patched, dt).map_err(map_author_err)?;
 
-                    let vis_grid = if let Some(xv) = x_video {
-                        let (patched, grid) = patchify_visual_latents(s, xv, self.config.patch_size)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                        let mut emb = sh.visual_in_layer.forward(s, &patched)?;
-                        if let (Some(type_ids), Some(table)) = (
-                            visual_token_type_ids,
-                            sh.visual_token_type_embeddings.as_ref(),
-                        ) {
-                            let [tp, hp, wp] = grid;
-                            if type_ids.len() != tp {
-                                return Err(strassen::Error::Config(format!(
-                                    "visual_token_type_ids len ({}) != T_patches ({tp})",
-                                    type_ids.len()
-                                )));
+                let (runs, row_bytes) = if let Some(type_ids) = visual_token_type_ids
+                    && self.config.visual_token_type_num_embeddings > 0
+                {
+                    if type_ids.len() != tp {
+                        return Err(Kandinsky6Error::Config(format!(
+                            "visual_token_type_ids len ({}) != T_patches ({tp})",
+                            type_ids.len()
+                        )));
+                    }
+                    let tbl = self
+                        .store
+                        .read_weight_f32("visual_token_type_embeddings.weight")?;
+                    let d = self.config.model_dim;
+                    let spatial = hp * wp;
+                    let max_row = self.config.visual_token_type_num_embeddings - 1;
+                    let mut distinct_rows: Vec<usize> = Vec::new();
+                    let mut rle: Vec<(usize, usize)> = Vec::new();
+                    for &raw_id in type_ids {
+                        let row_id = raw_id.min(max_row);
+                        let slot_idx = match distinct_rows.iter().position(|&r| r == row_id) {
+                            Some(pos) => pos,
+                            None => {
+                                distinct_rows.push(row_id);
+                                distinct_rows.len() - 1
                             }
-                            let b = emb.dim(0)?;
-                            let d = self.config.model_dim;
-                            let spatial = hp * wp;
-                            let tbl_f32 = s.to_host_f32(table.as_tensor())?;
-                            let mut add_buf = vec![0.0f32; b * tp * spatial * d];
-                            for bi in 0..b {
-                                for (ti, &tid) in type_ids.iter().enumerate() {
-                                    let row_idx =
-                                        tid.min(self.config.visual_token_type_num_embeddings - 1);
-                                    let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
-                                    for sp in 0..spatial {
-                                        let tok = (bi * tp + ti) * spatial + sp;
-                                        add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
-                                    }
-                                }
-                            }
-                            let add_t =
-                                s.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?;
-                            nn::add_in_place(s, &mut emb, &add_t)?;
-                        }
-                        if let Some(dst) = w.vis_embed.as_mut() {
-                            nn::copy_into(s, &emb, dst)?;
-                        }
-                        Some(grid)
-                    } else {
-                        None
-                    };
-
-                    if let Some(xa) = x_audio {
-                        let xa_bf16 = nn::to_dtype(s, xa, DType::Bf16)?;
-                        let emb = sh.audio_embeddings.forward(s, &xa_bf16)?;
-                        if let Some(dst) = w.aud_embed.as_mut() {
-                            nn::copy_into(s, &emb, dst)?;
+                        };
+                        if let Some(last) = rle.last_mut()
+                            && last.0 == slot_idx
+                        {
+                            last.1 += spatial;
+                        } else {
+                            rle.push((slot_idx, spatial));
                         }
                     }
+                    let mut r_bytes = Vec::with_capacity(distinct_rows.len());
+                    for row_id in distinct_rows {
+                        let slice = &tbl[row_id * d..(row_id + 1) * d];
+                        r_bytes.push(encode_f32_slice(slice, dt).map_err(map_author_err)?);
+                    }
+                    (rle, r_bytes)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                (Some(p_bytes), Some(grid), vt, runs, row_bytes)
+            } else {
+                (None, None, 0, Vec::new(), Vec::new())
+            };
 
-                    Ok(vis_grid)
-                })
-            })?;
-            (None, grid, None, None, None, None, None)
+        let (aud_bytes, a_tokens) = if let Some((a_f32, a_shape)) = x_audio {
+            if a_shape[0] != batch {
+                return Err(Kandinsky6Error::Config(format!(
+                    "x_audio batch ({}) != projected_text batch ({batch})",
+                    a_shape[0]
+                )));
+            }
+            (Some(encode_f32_slice(a_f32, dt).map_err(map_author_err)?), a_shape[1])
         } else {
-            self.shared.with_pinned(ctx, |sh| {
-                let (video_te, video_tm) = if x_video.is_some() {
-                    let mut tm = sh.video_time_embeddings.forward(ctx, time_video)?;
-                    nn::add_in_place(ctx, &mut tm, &projected_text.video_pooled)?;
-                    let mut te = ctx.alloc_like(&projected_text.video_text)?;
-                    nn::copy_into(ctx, &projected_text.video_text, &mut te)?;
-                    for (idx, blk) in sh.video_text_blocks.iter().enumerate() {
-                        blk.forward_in_place(ctx, &mut te, &tm, text_rope_v, text_attn_bias, idx)?;
-                    }
-                    (Some(te), Some(tm))
-                } else {
-                    (None, None)
-                };
-
-                let (audio_te, audio_tm) = if x_audio.is_some() {
-                    let mut tm = sh.audio_time_embeddings.forward(ctx, time_audio)?;
-                    nn::add_in_place(ctx, &mut tm, &projected_text.audio_pooled)?;
-                    let mut te = ctx.alloc_like(&projected_text.audio_text)?;
-                    nn::copy_into(ctx, &projected_text.audio_text, &mut te)?;
-                    for (idx, blk) in sh.audio_text_blocks.iter().enumerate() {
-                        blk.forward_in_place(ctx, &mut te, &tm, text_rope_a, text_attn_bias, idx)?;
-                    }
-                    (Some(te), Some(tm))
-                } else {
-                    (None, None)
-                };
-
-                let (vis_embed, vis_grid) = if let Some(xv) = x_video {
-                    let (patched, grid) = patchify_visual_latents(ctx, xv, self.config.patch_size)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    let mut emb = sh.visual_in_layer.forward(ctx, &patched)?;
-                    if let (Some(type_ids), Some(table)) = (
-                        visual_token_type_ids,
-                        sh.visual_token_type_embeddings.as_ref(),
-                    ) {
-                        let [tp, hp, wp] = grid;
-                        if type_ids.len() != tp {
-                            return Err(strassen::Error::Config(format!(
-                                "visual_token_type_ids len ({}) != T_patches ({tp})",
-                                type_ids.len()
-                            )));
-                        }
-                        let b = emb.dim(0)?;
-                        let d = self.config.model_dim;
-                        let spatial = hp * wp;
-                        let tbl_f32 = ctx.to_host_f32(table.as_tensor())?;
-                        let mut add_buf = vec![0.0f32; b * tp * spatial * d];
-                        for bi in 0..b {
-                            for (ti, &tid) in type_ids.iter().enumerate() {
-                                let row_idx =
-                                    tid.min(self.config.visual_token_type_num_embeddings - 1);
-                                let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
-                                for sp in 0..spatial {
-                                    let tok = (bi * tp + ti) * spatial + sp;
-                                    add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
-                                }
-                            }
-                        }
-                        let add_t = ctx.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?;
-                        nn::add_in_place(ctx, &mut emb, &add_t)?;
-                    }
-                    (Some(emb), Some(grid))
-                } else {
-                    (None, None)
-                };
-
-                let aud_embed = if let Some(xa) = x_audio {
-                    let xa_bf16 = nn::to_dtype(ctx, xa, DType::Bf16)?;
-                    Some(sh.audio_embeddings.forward(ctx, &xa_bf16)?)
-                } else {
-                    None
-                };
-
-                Ok((vis_embed, vis_grid, aud_embed, video_te, audio_te, video_tm, audio_tm))
-            })?
+            (None, 0)
         };
 
-        let has_work = work.is_some();
-        let (mut vis_ref, mut aud_ref, v_te_ref, a_te_ref, v_tm_ref, a_tm_ref) =
-            if let Some(w) = work {
-                (
-                    w.vis_embed.as_mut(),
-                    w.aud_embed.as_mut(),
-                    w.video_te.as_ref(),
-                    w.audio_te.as_ref(),
-                    w.video_tm.as_ref(),
-                    w.audio_tm.as_ref(),
-                )
-            } else {
-                (
-                    owned_vis.as_mut(),
-                    owned_aud.as_mut(),
-                    owned_v_te.as_ref(),
-                    owned_a_te.as_ref(),
-                    owned_v_tm.as_ref(),
-                    owned_a_tm.as_ref(),
-                )
-            };
-
-        // 2. Streamed fused CrossDiT blocks with optional StepGraph capture (single-GPU) or
-        //    transparent 1x..8x Ulysses Sequence Parallelism across video & audio streams.
-        let v_tok = vis_ref.as_deref().map_or(0, |t| t.dim(1).unwrap_or(0));
-        let a_tok = aud_ref.as_deref().map_or(0, |t| t.dim(1).unwrap_or(0));
-        let b_dim = vis_ref
-            .as_deref()
-            .or(aud_ref.as_deref())
-            .map_or(1, |t| t.dim(0).unwrap_or(1));
-        let txt_len = projected_text.video_text.dim(1)?;
-
-        let dist_pg = ctx
-            .dist()
-            .filter(|pg| pg.is_distributed() && b_dim == 1)
-            .cloned();
-
-        let (gathered_vis, gathered_aud) = if let Some(ref pg) = dist_pg {
-            let world_size = pg.world_size();
-            let rank = pg.rank();
-            let v_plan = if v_tok > 0 {
-                Some(UlyssesPlan::new(
-                    world_size,
-                    v_tok,
-                    self.config.num_heads(),
-                    self.config.head_dim(),
-                )?)
-            } else {
-                None
-            };
-            let a_plan = if a_tok > 0 {
-                Some(UlyssesPlan::new(
-                    world_size,
-                    a_tok,
-                    self.config.num_heads_a(),
-                    self.config.head_dim_a(),
-                )?)
-            } else {
-                None
-            };
-
-            let mut vis_local = match (vis_ref.as_deref(), v_plan.as_ref()) {
-                (Some(v), Some(vp)) => Some(
-                    v.narrow(1, vp.seq_offset(rank), vp.seq_count(rank))?
-                        .contiguous(ctx)?,
-                ),
-                _ => None,
-            };
-            let mut aud_local = match (aud_ref.as_deref(), a_plan.as_ref()) {
-                (Some(a), Some(ap)) => Some(
-                    a.narrow(1, ap.seq_offset(rank), ap.seq_count(rank))?
-                        .contiguous(ctx)?,
-                ),
-                _ => None,
-            };
-            let vis_rope_local = match (vis_rope, v_plan.as_ref()) {
-                (Some(vr), Some(vp)) => {
-                    let s0 = vp.seq_offset(rank);
-                    Some(vr.slice(s0..s0 + vp.seq_count(rank))?)
-                }
-                _ => None,
-            };
-            let aud_rope_local = match (aud_rope, a_plan.as_ref()) {
-                (Some(ar), Some(ap)) => {
-                    let s0 = ap.seq_offset(rank);
-                    Some(ar.slice(s0..s0 + ap.seq_count(rank))?)
-                }
-                _ => None,
-            };
-
-            let geom_hash = geometry_hash(&[
-                b_dim,
-                v_tok,
-                a_tok,
-                world_size,
-                rank,
-                txt_len,
-                self.config.model_dim,
-                self.config.model_dim_a,
-                usize::from(text_attn_bias.is_some()),
-                usize::from(visual_token_type_ids.is_some()),
-            ]);
-
-            // Disable CUDA graph capture around NCCL Ulysses collectives.
-            self.blocks
-                .for_each_with_geometry(ctx, geom_hash, None, |s, idx, blk| {
-                    blk.forward_in_place(
-                        s,
-                        vis_local.as_mut(),
-                        aud_local.as_mut(),
-                        v_te_ref,
-                        a_te_ref,
-                        v_tm_ref,
-                        a_tm_ref,
-                        vis_rope_local.as_ref(),
-                        aud_rope_local.as_ref(),
-                        text_attn_bias,
-                        idx,
-                        v_tok,
-                        a_tok,
-                    )
-                })?;
-
-            let v_full = match (vis_local.as_ref(), v_plan.as_ref()) {
-                (Some(vl), Some(vp)) => {
-                    Some(ctx.all_gather_sequence_ragged_dim(vl, 1, vp.seq_counts())?)
-                }
-                _ => None,
-            };
-            let a_full = match (aud_local.as_ref(), a_plan.as_ref()) {
-                (Some(al), Some(ap)) => {
-                    Some(ctx.all_gather_sequence_ragged_dim(al, 1, ap.seq_counts())?)
-                }
-                _ => None,
-            };
-            (v_full, a_full)
+        let geom = Kandinsky6StepGeometry {
+            batch,
+            v_tokens,
+            a_tokens,
+            text_len,
+            token_type_runs,
+            num_type_rows: type_row_bytes.len(),
+            dtype: dt,
+        };
+        let cache_key = (geom.clone(), BudgetKey::from(&self.hw_budget));
+        if self.step_plan_cache.contains_key(&cache_key) {
+            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         } else {
-            let geom_hash = geometry_hash(&[
-                b_dim,
-                v_tok,
-                a_tok,
-                txt_len,
-                self.config.model_dim,
-                self.config.model_dim_a,
-                usize::from(text_attn_bias.is_some()),
-                usize::from(visual_token_type_ids.is_some()),
-            ]);
+            self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
+            let graph = record_kandinsky6_step_graph(&self.config, &geom, self.store.as_ref())
+                .map_err(map_author_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                .map_err(map_plan_err)?;
+            self.step_plan_cache.insert(cache_key.clone(), (graph, ladder));
+        }
 
-            let active_graphs = if has_work { graphs } else { None };
-            self.blocks
-                .for_each_with_geometry(ctx, geom_hash, active_graphs, |s, idx, blk| {
-                    blk.forward_in_place(
-                        s,
-                        vis_ref.as_deref_mut(),
-                        aud_ref.as_deref_mut(),
-                        v_te_ref,
-                        a_te_ref,
-                        v_tm_ref,
-                        a_tm_ref,
-                        vis_rope,
-                        aud_rope,
-                        text_attn_bias,
-                        idx,
-                        v_tok,
-                        a_tok,
-                    )
-                })?;
+        let (graph, ladder) = self.step_plan_cache.get(&cache_key).expect("cached step plan");
+        let mut inputs = BTreeMap::<ValId, Vec<u8>>::new();
+        let mut cursor = 0usize;
+
+        if let Some(vp_bytes) = vis_patched_bytes {
+            let (vc, vs) = vis_rope.ok_or_else(|| {
+                Kandinsky6Error::Config("x_video requires vis_rope (cos, sin)".into())
+            })?;
+            let (trc, trs) = text_rope_v.ok_or_else(|| {
+                Kandinsky6Error::Config("x_video requires text_rope_v (cos, sin)".into())
+            })?;
+            let ts_v = sinusoidal_time_embedding_f32(time_video, self.config.model_dim);
+            let ones_v = vec![1.0_f32; batch * self.config.model_dim];
+
+            inputs.insert(graph.inputs[cursor], vp_bytes);
+            inputs.insert(graph.inputs[cursor + 1], projected_text.video_text.clone());
+            inputs.insert(graph.inputs[cursor + 2], projected_text.video_pooled.clone());
+            inputs.insert(
+                graph.inputs[cursor + 3],
+                encode_f32_slice(&ts_v, dt).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 4],
+                encode_f32_slice(&ones_v, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 5],
+                encode_f32_slice(vc, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 6],
+                encode_f32_slice(vs, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 7],
+                encode_f32_slice(trc, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 8],
+                encode_f32_slice(trs, DType::F32).map_err(map_author_err)?,
+            );
+            cursor += 9;
+            for r_bytes in type_row_bytes {
+                inputs.insert(graph.inputs[cursor], r_bytes);
+                cursor += 1;
+            }
+        }
+
+        if let Some(ab) = aud_bytes {
+            let (ac, as_) = aud_rope.ok_or_else(|| {
+                Kandinsky6Error::Config("x_audio requires aud_rope (cos, sin)".into())
+            })?;
+            let (trc, trs) = text_rope_a.ok_or_else(|| {
+                Kandinsky6Error::Config("x_audio requires text_rope_a (cos, sin)".into())
+            })?;
+            let ts_a = sinusoidal_time_embedding_f32(time_audio, self.config.model_dim_a);
+            let ones_a = vec![1.0_f32; batch * self.config.model_dim_a];
+
+            inputs.insert(graph.inputs[cursor], ab);
+            inputs.insert(graph.inputs[cursor + 1], projected_text.audio_text.clone());
+            inputs.insert(graph.inputs[cursor + 2], projected_text.audio_pooled.clone());
+            inputs.insert(
+                graph.inputs[cursor + 3],
+                encode_f32_slice(&ts_a, dt).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 4],
+                encode_f32_slice(&ones_a, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 5],
+                encode_f32_slice(ac, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 6],
+                encode_f32_slice(as_, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 7],
+                encode_f32_slice(trc, DType::F32).map_err(map_author_err)?,
+            );
+            inputs.insert(
+                graph.inputs[cursor + 8],
+                encode_f32_slice(trs, DType::F32).map_err(map_author_err)?,
+            );
+        }
+
+        let (exec_out, receipt) = execute_plan_with_stepdown(
+            &mut self.backend,
+            graph,
+            ladder,
+            &inputs,
+            self.use_graphs,
+        )
+        .map_err(map_exec_err)?;
+        self.last_residency_modes.push(receipt.winning_mode);
+        self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
+
+        let mut out_idx = 0usize;
+        let (video, video_shape) = if let Some([tp, hp, wp]) = vis_grid {
+            let raw_bytes = exec_out
+                .outputs
+                .get(&graph.outputs[out_idx])
+                .ok_or_else(|| Kandinsky6Error::Config("missing video output tensor".into()))?;
+            out_idx += 1;
+            let proj_f32 = decode_f32_slice(raw_bytes, dt).map_err(map_author_err)?;
+            let unpatched = unpatchify_visual_f32(
+                &proj_f32,
+                batch,
+                tp,
+                hp,
+                wp,
+                self.config.out_visual_dim,
+                self.config.patch_size,
+            );
+            let [pt, ph, pw] = self.config.patch_size;
+            let raw_shape = vec![
+                batch,
+                tp * pt,
+                hp * ph,
+                wp * pw,
+                self.config.out_visual_dim,
+            ];
+            if let Some(n_grid) = self.config.piflow_n_grid {
+                let (reshaped, sh) = reshape_piflow_grid_first_f32(&unpatched, &raw_shape, n_grid)?;
+                (Some(reshaped), Some(sh))
+            } else {
+                (Some(unpatched), Some(raw_shape))
+            }
+        } else {
             (None, None)
         };
 
-        let final_vis = gathered_vis.as_ref().or(vis_ref.as_deref());
-        let final_aud = gathered_aud.as_ref().or(aud_ref.as_deref());
-
-        // 3. Output heads (`OutLayerVideo` & double-LN `OutLayerAudio`) + optional PiFlow grid reshape.
-        let (raw_video, raw_audio) = self.shared.with_pinned(ctx, |sh| {
-            let v_out = if let (Some(v), Some([tp, hp, wp]), Some(tm_v)) =
-                (final_vis, vis_grid, v_tm_ref)
-            {
-                Some(sh.out_layer.forward(ctx, v, tm_v, tp, hp, wp)?)
+        let (audio, audio_shape) = if a_tokens > 0 {
+            let raw_bytes = exec_out
+                .outputs
+                .get(&graph.outputs[out_idx])
+                .ok_or_else(|| Kandinsky6Error::Config("missing audio output tensor".into()))?;
+            let aud_f32 = decode_f32_slice(raw_bytes, dt).map_err(map_author_err)?;
+            let raw_shape = vec![batch, a_tokens, self.config.out_audio_dim];
+            if let Some(n_grid) = self.config.piflow_n_grid {
+                let (reshaped, sh) = reshape_piflow_grid_first_f32(&aud_f32, &raw_shape, n_grid)?;
+                (Some(reshaped), Some(sh))
             } else {
-                None
-            };
-            let a_out = if let (Some(a), Some(tm_a)) = (final_aud, a_tm_ref) {
-                Some(sh.audio_out_layer.forward(ctx, a, tm_a)?)
-            } else {
-                None
-            };
-            Ok((v_out, a_out))
-        })?;
-
-        let (video, audio) = if let Some(n_grid) = self.config.piflow_n_grid {
-            let v = match raw_video {
-                Some(t) => Some(reshape_piflow_grid_first(ctx, &t, n_grid)?),
-                None => None,
-            };
-            let a = match raw_audio {
-                Some(t) => Some(reshape_piflow_grid_first(ctx, &t, n_grid)?),
-                None => None,
-            };
-            (v, a)
+                (Some(aud_f32), Some(raw_shape))
+            }
         } else {
-            (raw_video, raw_audio)
+            (None, None)
         };
 
-        Ok(Kandinsky6DitOutput { video, audio })
+        Ok(Kandinsky6DitOutput {
+            video,
+            video_shape,
+            audio,
+            audio_shape,
+        })
     }
 }

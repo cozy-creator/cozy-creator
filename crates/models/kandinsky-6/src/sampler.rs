@@ -1,8 +1,11 @@
-//! Flow-matching schedulers for Kandinsky 6.0:
-//! - [`FlowMatchEulerScheduler`]: Base SFT 50-step shifted Euler with Classifier-Free Guidance (`shift = 5.0`).
-//! - [`PiflowScheduler`] + [`DxPolicy`]: Distilled 10-step π-Flow (`n_grid = 10`, `CFG = 1.0`,
+//! Flow-matching samplers for Kandinsky 6.0 (`cr-428`):
+//! - [`FlowMatchEulerSampler`]: Base SFT 50-step shifted Euler with Classifier-Free Guidance
+//!   (`shift = 5.0`).
+//! - [`PiflowSampler`] + [`DxPolicy`]: Distilled 10-step π-Flow (`n_grid = 10`, `CFG = 1.0`,
 //!   `shift = 5.0`, `final_step_size_scale = 0.5`, `num_policy_substeps = 128`, `eps = 1e-6`),
 //!   exact port of `kandinsky/core/algo/piflow_math.py` and `piflow_sampler.py`.
+
+#![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
@@ -21,20 +24,20 @@ pub fn unwarp_timestep(sigma: f64, shift: f64) -> f64 {
     sigma / (shift + (1.0 - shift) * sigma)
 }
 
-/// Base SFT shifted Flow-Matching Euler scheduler (50 steps, `shift = 5.0`, CFG `5.0`).
+/// Base SFT shifted Flow-Matching Euler sampler (50 steps, `shift = 5.0`, CFG `5.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FlowMatchEulerScheduler {
+pub struct FlowMatchEulerSampler {
     pub shift: f64,
     pub num_train_timesteps: f64,
 }
 
-impl Default for FlowMatchEulerScheduler {
+impl Default for FlowMatchEulerSampler {
     fn default() -> Self {
         Self::default_kandinsky6()
     }
 }
 
-impl FlowMatchEulerScheduler {
+impl FlowMatchEulerSampler {
     pub const fn default_kandinsky6() -> Self {
         Self {
             shift: 5.0,
@@ -64,7 +67,7 @@ impl FlowMatchEulerScheduler {
     /// `uncond + scale * (cond - uncond)` via [`strassen::diffusion::cfg_blend_slice_f32`].
     pub fn cfg_blend_named(args: CfgArgs<'_, [f32]>) -> Result<Vec<f32>> {
         if args.cond.len() != args.uncond.len() {
-            return Err(Kandinsky6Error::Scheduler(format!(
+            return Err(Kandinsky6Error::Sampler(format!(
                 "CFG velocity length mismatch: cond={}, uncond={}",
                 args.cond.len(),
                 args.uncond.len()
@@ -88,9 +91,14 @@ impl FlowMatchEulerScheduler {
     }
 
     /// One Flow-Matching Euler step in-place: `x <- x + (sigma_next - sigma_cur) * v`.
-    pub fn step_in_place(x: &mut [f32], velocity: &[f32], sigma_cur: f64, sigma_next: f64) -> Result<()> {
+    pub fn step_in_place(
+        x: &mut [f32],
+        velocity: &[f32],
+        sigma_cur: f64,
+        sigma_next: f64,
+    ) -> Result<()> {
         if x.len() != velocity.len() {
-            return Err(Kandinsky6Error::Scheduler(format!(
+            return Err(Kandinsky6Error::Sampler(format!(
                 "Euler step length mismatch: x={}, v={}",
                 x.len(),
                 velocity.len()
@@ -104,7 +112,7 @@ impl FlowMatchEulerScheduler {
     }
 }
 
-/// One segment descriptor emitted by [`PiflowScheduler::segments`].
+/// One segment descriptor emitted by [`PiflowSampler::segments`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PiflowSegment {
     pub step_idx: usize,
@@ -144,7 +152,7 @@ impl DxPolicy {
     ) -> Result<Self> {
         let elem_len = x_t_src.len();
         if n_grid == 0 || u_grid.len() != n_grid * elem_len {
-            return Err(Kandinsky6Error::Scheduler(format!(
+            return Err(Kandinsky6Error::Sampler(format!(
                 "DxPolicy u_grid length ({}) != n_grid ({n_grid}) * elem_len ({elem_len})",
                 u_grid.len()
             )));
@@ -179,7 +187,7 @@ impl DxPolicy {
     /// Evaluate policy velocity `pi(x_t, sigma_t) = (x_t - x_0(raw_t)) / max(sigma_t, eps)` into `out_vel`.
     pub fn velocity_into(&self, x_t: &[f32], sigma_t: f64, out_vel: &mut [f32]) -> Result<()> {
         if x_t.len() != self.elem_len || out_vel.len() != self.elem_len {
-            return Err(Kandinsky6Error::Scheduler(format!(
+            return Err(Kandinsky6Error::Sampler(format!(
                 "DxPolicy velocity buffer mismatch: expected {}, got x={} out={}",
                 self.elem_len,
                 x_t.len(),
@@ -224,7 +232,8 @@ impl DxPolicy {
         total_substeps: usize,
     ) -> Result<f64> {
         let delta_raw_t = raw_t_start - raw_t_end;
-        let num_substeps = ((delta_raw_t * (total_substeps as f64)).round() as isize).max(1) as usize;
+        let num_substeps =
+            ((delta_raw_t * (total_substeps as f64)).round() as isize).max(1) as usize;
         let substep_size = delta_raw_t / (num_substeps as f64);
 
         let mut raw_t = raw_t_start;
@@ -247,10 +256,10 @@ impl DxPolicy {
     }
 }
 
-/// Distilled π-Flow scheduler (`n_grid = 10`, `shift = 5.0`, `final_step_size_scale = 0.5`,
+/// Distilled π-Flow sampler (`n_grid = 10`, `shift = 5.0`, `final_step_size_scale = 0.5`,
 /// `num_policy_substeps = 128`, `eps = 1e-6`, CFG-free).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PiflowScheduler {
+pub struct PiflowSampler {
     pub shift: f64,
     pub final_step_size_scale: f64,
     pub num_policy_substeps: usize,
@@ -258,13 +267,13 @@ pub struct PiflowScheduler {
     pub num_train_timesteps: f64,
 }
 
-impl Default for PiflowScheduler {
+impl Default for PiflowSampler {
     fn default() -> Self {
         Self::default_kandinsky6()
     }
 }
 
-impl PiflowScheduler {
+impl PiflowSampler {
     pub const fn default_kandinsky6() -> Self {
         Self {
             shift: 5.0,
@@ -278,8 +287,8 @@ impl PiflowScheduler {
     /// Compute the exact sequence of `num_steps` π-Flow segments from `tau = 1.0` to `eps`.
     pub fn segments(&self, num_steps: usize) -> Result<Vec<PiflowSegment>> {
         if num_steps == 0 {
-            return Err(Kandinsky6Error::Scheduler(
-                "PiflowScheduler requires num_steps >= 1".into(),
+            return Err(Kandinsky6Error::Sampler(
+                "PiflowSampler requires num_steps >= 1".into(),
             ));
         }
         let final_scale = self.final_step_size_scale.max(self.eps);

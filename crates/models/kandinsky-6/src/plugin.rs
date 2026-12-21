@@ -1,5 +1,5 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **Kandinsky 6.0**
-//! (`_/kandinsky-6`, `cr-408` Wave 3B).
+//! Strassen [`ModelPlugin`] and warm [`ModelSession`] for **Kandinsky 6.0** (`_/kandinsky-6`)
+//! on `strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Single-source-of-truth schemas flattened directly from
 //! [`cozy_model_catalog::models::kandinsky_6`], compiled under `#![forbid(unsafe_code)]`,
@@ -10,8 +10,8 @@
 //!   Hann-blended spatial tiling, [`Kandinsky6SRLatentUpscalerBank`], and original stereo audio
 //!   preservation.
 //! - Option B multi-GPU Ulysses Sequence Parallelism via [`strassen_model::UlyssesContext`]
-//!   (zero `cozy-runtime` dependency), [`StepYieldGate`] preemption on every step, [`TapRecorder`]
-//!   parity hooks, and structural [`GraphKey`].
+//!   (zero `cozy-runtime` dependency), [`StepYieldGate`] preemption on every step, and
+//!   [`TapRecorder`] parity hooks.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -21,8 +21,8 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use cozy_model_catalog::models::kandinsky_6::{
     GenerateInput, GenerateInputFields, SPEC as KANDINSKY_6_SPEC, UpscaleInput, UpscaleInputFields,
@@ -31,33 +31,31 @@ use cozy_plugin_spec::{MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInp
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
-use strassen::tensor::{DType, Tensor};
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
-use strassen::QuantLane;
+use strassen::tensor::Tensor;
 use strassen_media::mux::{Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, CompanionSlotSpec, ModelError, ModelPlugin,
     ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest,
-    UlyssesContext, WeightSlots,
+    UlyssesContext, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
+    open_component_loader,
 };
-#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
-use crate::audio::MelConverter44k;
-use crate::clip::{ClipTextEncoder, ClipTokenizer};
+use crate::audio::{
+    MelConverter44k, MmaudioBigVganVocoder, MmaudioVae, MmaudioVaeConfig, MmaudioVocoderConfig,
+};
+use crate::clip::{ClipTextConfig, ClipTextEncoder, ClipTokenizer};
 use crate::config::{
     KANDINSKY6_AUDIO_SAMPLE_RATE, KANDINSKY6_DEFAULT_FRAMES, KANDINSKY6_DEFAULT_HEIGHT,
     KANDINSKY6_DEFAULT_SHIFT, KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS,
     KANDINSKY6_QWEN_CROP_START, KANDINSKY6_SPATIAL_STRIDE, KANDINSKY6_TEXT_MAX_LEN,
-    snap_video_frames, video_latent_frames,
+    Kandinsky6Config, snap_video_frames,
 };
+use crate::dit::Kandinsky6Dit;
+use crate::exec_support::default_hw_budget;
 use crate::pipeline::{
     Kandinsky6ConditioningMedia, Kandinsky6GenerateParams, Kandinsky6Mode, Kandinsky6Pipeline,
     Kandinsky6TextConditioning, format_kandinsky6_qwen_prompt,
@@ -66,24 +64,13 @@ use crate::sr::{
     KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
     KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_DEFAULT_STEPS,
     KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES,
-    KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE,
-    Kandinsky6SRParams, Kandinsky6SRPipeline, resolve_sr_output_geometry,
+    KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE, Kandinsky6SRLatentUpscalerBank,
+    Kandinsky6SRLatentUpscalerConfig, Kandinsky6SRParams, Kandinsky6SRPipeline,
+    Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
+    looks_like_kandinsky6_sr_component, resolve_sr_output_geometry,
 };
-#[cfg(feature = "cuda")]
-use crate::{
-    audio::{MmaudioBigVganVocoder, MmaudioVae, MmaudioVaeConfig, MmaudioVocoderConfig},
-    clip::ClipTextConfig,
-    config::Kandinsky6Config,
-    dit::Kandinsky6Dit,
-    sr::{
-        Kandinsky6SRConfig, Kandinsky6SRLatentUpscalerBank, Kandinsky6SRLatentUpscalerConfig,
-        Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
-        looks_like_kandinsky6_sr_component,
-    },
-    video_vae::{AutoencoderKLHunyuanVideo, HunyuanVideoVaeConfig},
-};
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+use crate::ulysses_dit::Kandinsky6UlyssesDit;
+use crate::video_vae::{AutoencoderKLHunyuanVideo, HunyuanVideoVaeConfig};
 
 /// Minimum allowed duration (seconds) for Kandinsky 6.0 generation.
 pub const KANDINSKY6_MIN_DURATION_SECS: f64 = 1.0;
@@ -484,53 +471,6 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build a structural [`GraphKey`] (`cr-416`) that invalidates automatically across resolution,
-/// frame count, TI2VA/VSR mode, resolution scale, CFG regime, LoRA epoch, attention policy,
-/// dtype, and multi-GPU Ulysses rank topology.
-#[allow(clippy::too_many_arguments)]
-pub fn build_kandinsky6_graph_key(
-    model_instance_id: u64,
-    block_idx: usize,
-    phase: u16,
-    width: u32,
-    height: u32,
-    num_frames: u32,
-    mode: Kandinsky6Mode,
-    is_vsr: bool,
-    resolution_scale_milli: u32,
-    use_cfg: bool,
-    lora_epoch: u64,
-    ordered_ranks: &[u32],
-    dtype: DType,
-) -> Result<GraphKey> {
-    let t_lat = video_latent_frames(num_frames);
-    let h_lat = (height as usize) / 8;
-    let w_lat = (width as usize) / 8;
-    let regime = ExecutionRegime::new(format!(
-        "k6:vsr={is_vsr}:mode={mode:?}:scale={resolution_scale_milli}:cfg={use_cfg}"
-    ))
-    .with_segments(vec![RefSegmentMeta {
-        role_tag: u32::from(is_vsr),
-        token_len: t_lat * h_lat * w_lat,
-        start_offset: num_frames as usize,
-    }]);
-    let vis_sig = TensorSig::from_contiguous(&[1, t_lat, h_lat.max(1), w_lat.max(1), 16], dtype, 0)?;
-    Ok(GraphKey::builder(block_idx, phase)
-        .model_instance_id(model_instance_id)
-        .regime(&regime)
-        .lora_epoch(lora_epoch)
-        .comm(0, ordered_ranks.to_vec())
-        .io_sigs(vec![vis_sig])
-        .captured_scalars_f32(&[
-            width as f32,
-            height as f32,
-            num_frames as f32,
-            resolution_scale_milli as f32,
-            if use_cfg { 1.0 } else { 0.0 },
-        ])
-        .build())
-}
-
 /// Minimal pure-Rust RIFF/WAVE reader (PCM16 or IEEE float32, mono or stereo) resampled linearly
 /// to 44.1 kHz mono F32 in `[-1.0, 1.0]` for A2V lip-sync conditioning.
 pub fn load_wav_mono_44k(path: &Path) -> Result<Vec<f32>> {
@@ -662,7 +602,6 @@ fn rgb8_frames_to_5d_tensor(
     )
 }
 
-#[cfg(feature = "cuda")]
 fn load_mel_converter_from_checkpoint(ck: &Checkpoint, comp_name: &str) -> MelConverter44k {
     let parse_f32_le = |raw: &[u8]| -> Option<Vec<f32>> {
         if !raw.len().is_multiple_of(4) {
@@ -687,7 +626,6 @@ fn load_mel_converter_from_checkpoint(ck: &Checkpoint, comp_name: &str) -> MelCo
     MelConverter44k::analytical_44k()
 }
 
-#[cfg(feature = "cuda")]
 fn load_clip_tokenizer_from_checkpoint(ck: &Checkpoint) -> Option<ClipTokenizer> {
     let comp = ck
         .header()
@@ -739,62 +677,44 @@ fn staged_path<'a>(media: &'a StagedMedia, field: &str) -> Result<&'a Path> {
         })
 }
 
-#[cfg(feature = "cuda")]
-fn load_kandinsky6_ti2va_dit(
+fn load_kandinsky6_ulysses_dit(
     engine: &Arc<Engine>,
-    weights: &WeightSlots,
-) -> Result<(Kandinsky6Dit, QuantLane)> {
-    let primary = weights
-        .checkpoint("transformer")
-        .map(Arc::clone)
-        .ok_or_else(|| {
-            ModelError::Weights(
-                "Kandinsky 6.0 requires primary `transformer` checkpoint slot".into(),
-            )
-        })?;
-    let quant_policy = weights.quant_policy();
+    primary: &Arc<Checkpoint>,
+    quant_policy: QuantPolicy,
+) -> Result<Kandinsky6UlyssesDit> {
     let dit_comp = primary
         .component("transformer")
         .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dit_cfg =
-        Kandinsky6Config::from_component(dit_comp).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dit_loader = open_component_loader(engine, &primary, "transformer", quant_policy)?
-        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader.clone()).map_err(map_k6_err)?;
-    let dit_lane = dit_loader.dominant_lane();
-    Ok((dit, dit_lane))
+    let dit_cfg = Kandinsky6Config::from_component(dit_comp)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let dit_loader = open_component_loader(engine, primary, "transformer", quant_policy)?;
+    Kandinsky6UlyssesDit::load(&dit_cfg, dit_loader).map_err(map_k6_err)
 }
 
 /// DiT-only follower [`ModelSession`] cached on GPUs `1..P-1` during multi-GPU Ulysses Sequence
-/// Parallelism (shares [`load_kandinsky6_ti2va_dit`] with Rank 0 while omitting Video VAE, Audio
-/// VAE, Vocoder, and CLIP).
+/// Parallelism (omits Video VAE, Audio VAE, Vocoder, and CLIP).
 ///
-/// Field drop order invariant: `pipeline` drops BEFORE `engine`.
+/// Field drop order invariant: `dit` drops BEFORE `engine`.
 struct Kandinsky6FollowerSession {
-    pipeline: Box<Kandinsky6Pipeline>,
-    dit_lane: QuantLane,
+    dit: Box<Kandinsky6UlyssesDit>,
     engine: Arc<Engine>,
 }
 
 impl Kandinsky6FollowerSession {
     fn load(engine: Arc<Engine>, weights: &WeightSlots) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        {
-            let (dit, dit_lane) = load_kandinsky6_ti2va_dit(&engine, weights)?;
-            let pipeline = Kandinsky6Pipeline::new(dit, None, None, None, None, false);
-            Ok(Self {
-                pipeline: Box::new(pipeline),
-                dit_lane,
-                engine,
-            })
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (engine, weights);
-            Err(ModelError::Execution(
-                "Kandinsky 6.0 follower loading requires a CUDA build (`kandinsky-6/cuda`)".into(),
-            ))
-        }
+        let primary = weights
+            .checkpoint("transformer")
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                ModelError::Weights(
+                    "Kandinsky 6.0 follower requires primary `transformer` checkpoint slot".into(),
+                )
+            })?;
+        let dit = load_kandinsky6_ulysses_dit(&engine, &primary, weights.quant_policy())?;
+        Ok(Self {
+            dit: Box::new(dit),
+            engine,
+        })
     }
 }
 
@@ -804,13 +724,11 @@ impl ModelSession for Kandinsky6FollowerSession {
     }
 
     fn set_loras(&mut self, set: Arc<LoraSet>) -> Result<()> {
-        self.pipeline.set_loras(set);
+        self.dit.set_loras(set);
         Ok(())
     }
 
-    fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
-    }
+    fn release_scratch(&mut self) {}
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -945,13 +863,14 @@ const KANDINSKY6_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
 enum Kandinsky6SessionInner {
     Ti2va {
         pipeline: Box<Kandinsky6Pipeline>,
-        dit_lane: QuantLane,
         clip: Option<Box<ClipTextEncoder>>,
         clip_tokenizer: Option<Box<ClipTokenizer>>,
+        primary_checkpoint: Option<Arc<Checkpoint>>,
+        quant_policy: QuantPolicy,
+        ulysses_dit: Option<Box<Kandinsky6UlyssesDit>>,
     },
     Sr {
         pipeline: Box<Kandinsky6SRPipeline>,
-        dit_lane: QuantLane,
     },
 }
 
@@ -961,8 +880,6 @@ enum Kandinsky6SessionInner {
 /// Field drop order invariant: `inner` drops BEFORE `engine` so all GPU allocations are released
 /// while the CUDA context is still live.
 pub struct Kandinsky6Session {
-    instance_id: u64,
-    lora_epoch: u64,
     inner: Kandinsky6SessionInner,
     // Declared LAST so `Engine` outlives `Kandinsky6Pipeline` / `Kandinsky6SRPipeline` on Drop.
     engine: Arc<Engine>,
@@ -973,35 +890,27 @@ impl Kandinsky6Session {
     pub fn from_ti2va_pipeline(
         engine: Arc<Engine>,
         pipeline: Kandinsky6Pipeline,
-        dit_lane: QuantLane,
         clip: Option<ClipTextEncoder>,
         clip_tokenizer: Option<ClipTokenizer>,
     ) -> Self {
         Self {
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-            lora_epoch: 0,
             inner: Kandinsky6SessionInner::Ti2va {
                 pipeline: Box::new(pipeline),
-                dit_lane,
                 clip: clip.map(Box::new),
                 clip_tokenizer: clip_tokenizer.map(Box::new),
+                primary_checkpoint: None,
+                quant_policy: QuantPolicy::default(),
+                ulysses_dit: None,
             },
             engine,
         }
     }
 
     /// Wrap an already-constructed VSR 2.0 [`Kandinsky6SRPipeline`] into a [`Kandinsky6Session`].
-    pub fn from_sr_pipeline(
-        engine: Arc<Engine>,
-        pipeline: Kandinsky6SRPipeline,
-        dit_lane: QuantLane,
-    ) -> Self {
+    pub fn from_sr_pipeline(engine: Arc<Engine>, pipeline: Kandinsky6SRPipeline) -> Self {
         Self {
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-            lora_epoch: 0,
             inner: Kandinsky6SessionInner::Sr {
                 pipeline: Box::new(pipeline),
-                dit_lane,
             },
             engine,
         }
@@ -1009,218 +918,216 @@ impl Kandinsky6Session {
 
     /// Load a resident [`Kandinsky6Session`] from `engine` and `weights`.
     pub fn load(engine: Arc<Engine>, weights: &WeightSlots) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        {
-            let primary = weights
-                .checkpoint("transformer")
-                .map(Arc::clone)
-                .ok_or_else(|| {
-                    ModelError::Weights(
-                        "Kandinsky 6.0 requires primary `transformer` checkpoint slot".into(),
-                    )
-                })?;
-            let is_sr_checkpoint = primary
-                .component("transformer")
-                .ok()
-                .is_some_and(looks_like_kandinsky6_sr_component);
-            let mode_tag = weights
-                .resource::<String>("session_tag:mode")
-                .map(|s| s.as_str().to_owned());
-            let is_sr_mode = mode_tag.as_deref() == Some("sr") || is_sr_checkpoint;
-
-            if is_sr_mode {
-                let quant_policy = weights.quant_policy();
-                if !is_sr_checkpoint {
-                    return Err(ModelError::InvalidInput(
-                        "Kandinsky 6.0 `upscale` requires a Kandinsky-6.0-VSR-2.0 checkpoint (`Kandinsky6SRTransformer3DModel`), not a base TI2VA checkpoint"
-                            .into(),
-                    ));
-                }
-                let (vae_ck, vae_name) = weights.find_component(&primary, &["vae", "video_vae"],
-                    &["vae", "video_vae"],
+        let primary = weights
+            .checkpoint("transformer")
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                ModelError::Weights(
+                    "Kandinsky 6.0 requires primary `transformer` checkpoint slot".into(),
                 )
+            })?;
+        let usable_hint = weights
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let is_sr_checkpoint = primary
+            .component("transformer")
+            .ok()
+            .is_some_and(looks_like_kandinsky6_sr_component);
+        let mode_tag = weights
+            .resource::<String>("session_tag:mode")
+            .map(|s| s.as_str().to_owned());
+        let is_sr_mode = mode_tag.as_deref() == Some("sr") || is_sr_checkpoint;
+
+        if is_sr_mode {
+            if !is_sr_checkpoint {
+                return Err(ModelError::InvalidInput(
+                    "Kandinsky 6.0 `upscale` requires a Kandinsky-6.0-VSR-2.0 checkpoint (`Kandinsky6SRTransformer3DModel`), not a base TI2VA checkpoint"
+                        .into(),
+                ));
+            }
+            let (vae_ck, vae_name) = weights
+                .find_component(&primary, &["vae", "video_vae"], &["vae", "video_vae"])
                 .ok_or_else(|| {
                     ModelError::Weights(
                         "Kandinsky 6.0 VSR 2.0 is missing required `vae` (K-VAE f16t4) component in Load.models"
                             .into(),
                     )
                 })?;
-                let lu_pair = weights.find_component(&primary, &["latent_upscaler", "latent_upsampler"],
-                    &[KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT],
-                );
-                let tiling_scale = weights
-                    .resource::<String>("session_tag:tiling_scale")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
+            let lu_pair = weights.find_component(
+                &primary,
+                &["latent_upscaler", "latent_upsampler"],
+                &[KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT],
+            );
+            let tiling_scale = weights
+                .resource::<String>("session_tag:tiling_scale")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2);
 
-                let dit_comp = primary
-                    .component("transformer")
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_cfg = Kandinsky6SRConfig::from_component(dit_comp)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_loader = open_component_loader(&engine, &primary, "transformer", quant_policy)?
-                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                let dit = Kandinsky6SRTransformer3DModel::load(&dit_cfg, dit_loader.clone())
-                    .map_err(map_k6_err)?;
-                let dit_lane = dit_loader.dominant_lane();
-
-                let vae_comp = vae_ck
-                    .component(&vae_name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let vae_cfg = Kandinsky6SRVaeConfig::from_component(vae_comp)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let vae_loader =
-                    open_component_loader(&engine, &vae_ck, &vae_name, QuantPolicy::force_bf16())?;
-                let vae = Kandinsky6SRVAE::load(&vae_cfg, vae_loader).map_err(map_k6_err)?;
-
-                let latent_upscaler = if let Some((ck, name)) = lu_pair {
-                    let lu_comp = ck
-                        .component(&name)
-                        .map_err(|e| ModelError::Weights(e.to_string()))?;
-                    let lu_cfg = Kandinsky6SRLatentUpscalerConfig::from_component(lu_comp)
-                        .map_err(|e| ModelError::Weights(e.to_string()))?;
-                    if lu_cfg.is_empty() {
-                        tracing::warn!(
-                            component = %name,
-                            "Kandinsky 6.0 VSR latent_upscaler has neither x2 nor x4 weights; falling back to bilinear + K-VAE"
-                        );
-                    }
-                    let lu_loader =
-                        open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
-                    let bank = Kandinsky6SRLatentUpscalerBank::load_for_scale(
-                        &lu_cfg,
-                        &lu_loader,
-                        tiling_scale,
-                    )
-                    .map_err(map_k6_err)?;
-                    Some(bank)
-                } else {
-                    None
-                };
-
-                let pipeline = Kandinsky6SRPipeline::new(dit, vae, latent_upscaler);
-                return Ok(Self {
-                    instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-                    lora_epoch: 0,
-                    inner: Kandinsky6SessionInner::Sr {
-                        pipeline: Box::new(pipeline),
-                        dit_lane,
-                    },
-                    engine,
-                });
-            }
-
-            // TI2VA path: fail fast on missing `vae` and CLIP `tokenizer_2` before allocating GPU VRAM.
-            let (vvae_ck, vvae_name) = weights.find_component(&primary, &["vae", "video_vae"],
-                &["vae", "video_vae"],
+            let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint, KANDINSKY6_SR_DEFAULT_STEPS);
+            let dit = Kandinsky6SRTransformer3DModel::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(&primary),
+                "transformer",
+                true,
+                hw_budget,
             )
+            .map_err(map_k6_err)?;
+
+            let vae_comp = vae_ck
+                .component(&vae_name)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let vae_cfg = Kandinsky6SRVaeConfig::from_component(vae_comp)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let vae_loader =
+                open_component_loader(&engine, &vae_ck, &vae_name, QuantPolicy::force_bf16())?;
+            let vae = Kandinsky6SRVAE::load(&vae_cfg, vae_loader).map_err(map_k6_err)?;
+
+            let latent_upscaler = if let Some((ck, name)) = lu_pair {
+                let lu_comp = ck
+                    .component(&name)
+                    .map_err(|e| ModelError::Weights(e.to_string()))?;
+                let lu_cfg = Kandinsky6SRLatentUpscalerConfig::from_component(lu_comp)
+                    .map_err(|e| ModelError::Weights(e.to_string()))?;
+                if lu_cfg.is_empty() {
+                    tracing::warn!(
+                        component = %name,
+                        "Kandinsky 6.0 VSR latent_upscaler has neither x2 nor x4 weights; falling back to bilinear + K-VAE"
+                    );
+                }
+                let lu_loader =
+                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
+                let bank = Kandinsky6SRLatentUpscalerBank::load_for_scale(
+                    &lu_cfg,
+                    &lu_loader,
+                    tiling_scale,
+                )
+                .map_err(map_k6_err)?;
+                Some(bank)
+            } else {
+                None
+            };
+
+            let pipeline = Kandinsky6SRPipeline::new(dit, vae, latent_upscaler);
+            return Ok(Self {
+                inner: Kandinsky6SessionInner::Sr {
+                    pipeline: Box::new(pipeline),
+                },
+                engine,
+            });
+        }
+
+        // TI2VA path: fail fast on missing `vae` and CLIP `tokenizer_2` before allocating GPU VRAM.
+        let (vvae_ck, vvae_name) = weights
+            .find_component(&primary, &["vae", "video_vae"], &["vae", "video_vae"])
             .ok_or_else(|| {
                 ModelError::Weights(
                     "Kandinsky 6.0 is missing required `vae` (HunyuanVideo 3D VAE) component in Load.models"
                         .into(),
                 )
             })?;
-            let avae_pair = weights.find_component(&primary, &["audio_vae"], &["audio_vae"]);
-            let voc_pair = weights.find_component(&primary, &["vocoder"], &["vocoder"]);
-            let clip_pair = weights.find_component(&primary, &["text_encoder_2", "clip"],
-                &["text_encoder_2", "clip"],
-            );
-            let tok2_slot = weights.checkpoint("tokenizer_2").map(Arc::clone);
+        let avae_pair = weights.find_component(&primary, &["audio_vae"], &["audio_vae"]);
+        let voc_pair = weights.find_component(&primary, &["vocoder"], &["vocoder"]);
+        let clip_pair = weights.find_component(
+            &primary,
+            &["text_encoder_2", "clip"],
+            &["text_encoder_2", "clip"],
+        );
+        let tok2_slot = weights.checkpoint("tokenizer_2").map(Arc::clone);
 
-            let clip_tok = if let Some((ref ck, _)) = clip_pair {
-                let tok = tok2_slot
-                    .as_deref()
-                    .and_then(load_clip_tokenizer_from_checkpoint)
-                    .or_else(|| load_clip_tokenizer_from_checkpoint(ck))
-                    .or_else(|| load_clip_tokenizer_from_checkpoint(&primary));
-                if tok.is_none() {
-                    return Err(ModelError::Weights(
-                        "Kandinsky 6.0 CLIP `text_encoder_2` is loaded but `tokenizer_2` assets (`tokenizer.json` or `vocab.json` + `merges.txt`) are missing; refusing silent dummy token fallback"
-                            .into(),
-                    ));
-                }
-                tok
-            } else {
-                None
-            };
+        let clip_tok = if let Some((ref ck, _)) = clip_pair {
+            let tok = tok2_slot
+                .as_deref()
+                .and_then(load_clip_tokenizer_from_checkpoint)
+                .or_else(|| load_clip_tokenizer_from_checkpoint(ck))
+                .or_else(|| load_clip_tokenizer_from_checkpoint(&primary));
+            if tok.is_none() {
+                return Err(ModelError::Weights(
+                    "Kandinsky 6.0 CLIP `text_encoder_2` is loaded but `tokenizer_2` assets (`tokenizer.json` or `vocab.json` + `merges.txt`) are missing; refusing silent dummy token fallback"
+                        .into(),
+                ));
+            }
+            tok
+        } else {
+            None
+        };
 
-            let (dit, dit_lane) = load_kandinsky6_ti2va_dit(&engine, weights)?;
-            let audio_vae_scaling_factor = dit.config().audio_vae_scaling_factor;
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint, 10);
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let dit = Kandinsky6Dit::from_checkpoint(
+            Arc::clone(&engine),
+            Arc::clone(&primary),
+            "transformer",
+            loras,
+            true,
+            hw_budget,
+        )
+        .map_err(map_k6_err)?;
+        let audio_vae_scaling_factor = dit.config().audio_vae_scaling_factor;
 
-            let vvae_comp = vvae_ck
-                .component(&vvae_name)
+        let vvae_comp = vvae_ck
+            .component(&vvae_name)
+            .map_err(|e| ModelError::Weights(e.to_string()))?;
+        let vvae_cfg = HunyuanVideoVaeConfig::from_component(vvae_comp)
+            .map_err(|e| ModelError::Weights(e.to_string()))?;
+        let vvae_loader =
+            open_component_loader(&engine, &vvae_ck, &vvae_name, QuantPolicy::force_bf16())?;
+        let video_vae =
+            AutoencoderKLHunyuanVideo::load(&vvae_cfg, vvae_loader).map_err(map_k6_err)?;
+
+        let mut mel = MelConverter44k::analytical_44k();
+        let audio_vae = if let Some((ck, name)) = avae_pair {
+            let avae_comp = ck
+                .component(&name)
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let vvae_cfg = HunyuanVideoVaeConfig::from_component(vvae_comp)
+            let avae_cfg = MmaudioVaeConfig::from_component(avae_comp, audio_vae_scaling_factor)
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let vvae_loader =
-                open_component_loader(&engine, &vvae_ck, &vvae_name, QuantPolicy::force_bf16())?;
-            let video_vae =
-                AutoencoderKLHunyuanVideo::load(&vvae_cfg, vvae_loader).map_err(map_k6_err)?;
+            mel = load_mel_converter_from_checkpoint(&ck, &name);
+            let loader = open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
+            Some(MmaudioVae::load(&avae_cfg, loader).map_err(map_k6_err)?)
+        } else {
+            None
+        };
 
-            let mut mel = MelConverter44k::analytical_44k();
-            let audio_vae = if let Some((ck, name)) = avae_pair {
-                let avae_comp = ck
-                    .component(&name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let avae_cfg =
-                    MmaudioVaeConfig::from_component(avae_comp, audio_vae_scaling_factor)
-                        .map_err(|e| ModelError::Weights(e.to_string()))?;
-                mel = load_mel_converter_from_checkpoint(&ck, &name);
-                let loader =
-                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
-                Some(MmaudioVae::load(&avae_cfg, loader).map_err(map_k6_err)?)
-            } else {
-                None
-            };
+        let vocoder = if let Some((ck, name)) = voc_pair {
+            let voc_comp = ck
+                .component(&name)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let voc_cfg = MmaudioVocoderConfig::from_component(voc_comp)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let loader = open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
+            Some(MmaudioBigVganVocoder::load(&voc_cfg, loader).map_err(map_k6_err)?)
+        } else {
+            None
+        };
 
-            let vocoder = if let Some((ck, name)) = voc_pair {
-                let voc_comp = ck
-                    .component(&name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let voc_cfg = MmaudioVocoderConfig::from_component(voc_comp)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let loader =
-                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
-                Some(MmaudioBigVganVocoder::load(&voc_cfg, loader).map_err(map_k6_err)?)
-            } else {
-                None
-            };
+        let (clip, clip_tokenizer) = if let Some((ck, name)) = clip_pair {
+            let clip_comp = ck
+                .component(&name)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let clip_cfg = ClipTextConfig::from_component(clip_comp)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let loader = open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
+            let enc = ClipTextEncoder::load(&clip_cfg, loader).map_err(map_k6_err)?;
+            (Some(enc), clip_tok)
+        } else {
+            (None, None)
+        };
 
-            let (clip, clip_tokenizer) = if let Some((ck, name)) = clip_pair {
-                let clip_comp = ck
-                    .component(&name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let clip_cfg = ClipTextConfig::from_component(clip_comp)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let loader =
-                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
-                let enc = ClipTextEncoder::load(&clip_cfg, loader).map_err(map_k6_err)?;
-                (Some(enc), clip_tok)
-            } else {
-                (None, None)
-            };
-
-            let pipeline =
-                Kandinsky6Pipeline::new(dit, Some(video_vae), audio_vae, vocoder, Some(mel), true);
-            Ok(Self {
-                instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-                lora_epoch: 0,
-                inner: Kandinsky6SessionInner::Ti2va {
-                    pipeline: Box::new(pipeline),
-                    dit_lane,
-                    clip: clip.map(Box::new),
-                    clip_tokenizer: clip_tokenizer.map(Box::new),
-                },
-                engine,
-            })
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (engine, weights);
-            Err(ModelError::Execution(
-                "Kandinsky 6.0 checkpoint loading requires a CUDA build (`kandinsky-6/cuda`)".into(),
-            ))
-        }
+        let pipeline = Kandinsky6Pipeline::new(dit, Some(video_vae), audio_vae, vocoder, Some(mel));
+        Ok(Self {
+            inner: Kandinsky6SessionInner::Ti2va {
+                pipeline: Box::new(pipeline),
+                clip: clip.map(Box::new),
+                clip_tokenizer: clip_tokenizer.map(Box::new),
+                primary_checkpoint: Some(primary),
+                quant_policy: weights.quant_policy(),
+                ulysses_dit: None,
+            },
+            engine,
+        })
     }
 }
 
@@ -1231,17 +1138,26 @@ impl ModelSession for Kandinsky6Session {
 
     fn set_loras(&mut self, set: Arc<LoraSet>) -> Result<()> {
         if let Kandinsky6SessionInner::Ti2va {
-            ref mut pipeline, ..
+            ref mut pipeline,
+            ref mut ulysses_dit,
+            ..
         } = self.inner
         {
-            pipeline.set_loras(set);
-            self.lora_epoch = self.lora_epoch.wrapping_add(1);
+            pipeline.set_loras(Arc::clone(&set)).map_err(map_k6_err)?;
+            if let Some(ref mut u) = *ulysses_dit {
+                u.set_loras(set);
+            }
         }
         Ok(())
     }
 
     fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
+        match self.inner {
+            Kandinsky6SessionInner::Ti2va {
+                ref mut pipeline, ..
+            } => pipeline.drain_ephemeral(),
+            Kandinsky6SessionInner::Sr { ref mut pipeline } => pipeline.drain_ephemeral(),
+        }
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -1249,30 +1165,13 @@ impl ModelSession for Kandinsky6Session {
     }
 }
 
-/// Strassen v1 [`ModelPlugin`] for **Kandinsky 6.0** (`_/kandinsky-6`).
+/// Strassen [`ModelPlugin`] for **Kandinsky 6.0** (`_/kandinsky-6`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Kandinsky6Plugin;
 
 impl Kandinsky6Plugin {
     pub const fn new() -> Self {
         Self
-    }
-
-    fn resolve_attention_policy(
-        ctx: &RunCtx<'_>,
-        engine: &Engine,
-        dit_lane: QuantLane,
-    ) -> Result<AttentionPolicy> {
-        let mut policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            policy = policy.with_validated_backend(backend, engine.arch())?;
-        }
-        Ok(policy)
     }
 
     fn execute_sr(
@@ -1399,49 +1298,38 @@ impl Kandinsky6Plugin {
             None
         };
 
-        let (engine, dit_lane, instance_id, lora_epoch) = {
+        let engine = {
             let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
-            let Kandinsky6SessionInner::Sr { dit_lane, .. } = sess.inner else {
+            if !matches!(sess.inner, Kandinsky6SessionInner::Sr { .. }) {
                 return Err(ModelError::InvalidInput(
                     "expected Kandinsky 6.0 VSR session for `upscale`".into(),
                 ));
-            };
-            (
-                Arc::clone(&sess.engine),
-                dit_lane,
-                sess.instance_id,
-                sess.lora_epoch,
-            )
+            }
+            Arc::clone(&sess.engine)
         };
 
-        let dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
-        let _graph_key = build_kandinsky6_graph_key(
-            instance_id,
-            0,
-            0,
-            probe.width,
-            probe.height,
-            window_frames as u32,
-            Kandinsky6Mode::T2v,
-            true,
-            (req.resolution_scale * 1000.0).round() as u32,
-            false,
-            lora_epoch,
-            &[0],
-            dtype,
-        )?;
-
-        let attn_policy = Self::resolve_attention_policy(ctx, &engine, dit_lane)?;
+        let steps = req.steps.unwrap_or(KANDINSKY6_SR_DEFAULT_STEPS);
+        let usable_hint = ctx
+            .weights()
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = ctx.invoke_meta().vram_cap_bytes.or_else(|| {
+            ctx.weights()
+                .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v)
+        });
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint, steps);
         let cancel_flag = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
         let mut step_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
-            .with_attn_policy(attn_policy)
             .with_cancel(Arc::clone(&cancel_flag));
-        let steps = req.steps.unwrap_or(KANDINSKY6_SR_DEFAULT_STEPS);
+        {
+            let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
+            if let Kandinsky6SessionInner::Sr { ref mut pipeline } = sess.inner {
+                pipeline.set_hw_budget(hw_budget);
+                pipeline.set_cancel_token(Arc::clone(&cancel_flag));
+            }
+        }
 
         let mp4_path = work_dir.join("kandinsky6_out.mp4");
         let mut mp4_writer: Option<Mp4StreamWriter> = None;
@@ -1643,25 +1531,14 @@ impl Kandinsky6Plugin {
             return Err(ModelError::Cancelled);
         }
 
-        let (engine, cfg, dit_lane, instance_id, lora_epoch) = {
+        let (engine, cfg) = {
             let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
-            let Kandinsky6SessionInner::Ti2va {
-                ref pipeline,
-                dit_lane,
-                ..
-            } = sess.inner
-            else {
+            let Kandinsky6SessionInner::Ti2va { ref pipeline, .. } = sess.inner else {
                 return Err(ModelError::InvalidInput(
                     "expected Kandinsky 6.0 TI2VA session for `generate`".into(),
                 ));
             };
-            (
-                Arc::clone(&sess.engine),
-                pipeline.dit.config().clone(),
-                dit_lane,
-                sess.instance_id,
-                sess.lora_epoch,
-            )
+            (Arc::clone(&sess.engine), pipeline.dit.config().clone())
         };
 
         let steps = req.steps.unwrap_or_else(|| cfg.variant.default_steps());
@@ -1670,31 +1547,18 @@ impl Kandinsky6Plugin {
             .unwrap_or_else(|| cfg.variant.default_guidance());
         let mode = req.inferred_mode();
         let use_cfg = !cfg.is_piflow() && guidance_scale > 1.0;
-
         let ulysses = ctx.ulysses().cloned();
-        let world_size = ulysses.as_ref().map_or(1, UlyssesContext::world_size);
-        let dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
 
-        let ranks: Vec<u32> = (0..world_size as u32).collect();
-        let _graph_key = build_kandinsky6_graph_key(
-            instance_id,
-            0,
-            0,
-            req.width,
-            req.height,
-            req.num_frames,
-            mode,
-            false,
-            1000,
-            use_cfg,
-            lora_epoch,
-            &ranks,
-            dtype,
-        )?;
+        let usable_hint = ctx
+            .weights()
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = ctx.invoke_meta().vram_cap_bytes.or_else(|| {
+            ctx.weights()
+                .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v)
+        });
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint, steps);
 
         ctx.set_stage("encoding");
         let pos_req = kandinsky6_text_encode_request(&req.prompt, Some(cfg.in_text_dim));
@@ -1720,11 +1584,9 @@ impl Kandinsky6Plugin {
             None
         };
 
-        let attn_policy = Self::resolve_attention_policy(ctx, &engine, dit_lane)?;
         let cancel_flag = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
         let mut step_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
-            .with_attn_policy(attn_policy)
             .with_cancel(Arc::clone(&cancel_flag));
 
         let qwen_embeds =
@@ -1890,13 +1752,19 @@ impl Kandinsky6Plugin {
                     ModelError::Execution("expected Kandinsky6Session on RunCtx".into())
                 })?;
             let Kandinsky6SessionInner::Ti2va {
-                ref mut pipeline, ..
+                ref mut pipeline,
+                ref primary_checkpoint,
+                quant_policy,
+                ref mut ulysses_dit,
+                ..
             } = sess.inner
             else {
                 return Err(ModelError::InvalidInput(
                     "expected Kandinsky 6.0 TI2VA session".into(),
                 ));
             };
+            pipeline.set_hw_budget(hw_budget);
+            pipeline.set_cancel_token(Arc::clone(&cancel_flag));
 
             let out = if let Some(ref u) = ulysses
                 && u.is_distributed()
@@ -1997,12 +1865,37 @@ impl Kandinsky6Plugin {
                 )?;
                 let _ = u.broadcast_host_bytes(&engine, Some(&pkt))?;
 
+                // Lazily load the zero-debt Ulysses SP bridge on Rank 0 ONLY for world_size > 1,
+                // draining the single-GPU backend scratch first so VRAM stays bounded.
+                pipeline.drain_ephemeral();
+                if ulysses_dit.is_none() {
+                    let primary = primary_checkpoint.as_ref().ok_or_else(|| {
+                        ModelError::Weights(
+                            "distributed Ulysses SP requires checkpoint-backed Kandinsky6Session"
+                                .into(),
+                        )
+                    })?;
+                    let mut udit = load_kandinsky6_ulysses_dit(&engine, primary, quant_policy)?;
+                    udit.set_loras(Arc::clone(pipeline.loras()));
+                    *ulysses_dit = Some(Box::new(udit));
+                }
+                let udit = ulysses_dit.as_mut().expect("ulysses_dit initialized");
                 let mut r0_ctx = step_ctx.with_dist(Arc::clone(u.process_group()));
-                pipeline.set_yield_gate(yield_gate.clone());
-                let res = pipeline.generate(&mut r0_ctx, &params, &text, &media, |step_idx, total| {
-                    sink.on_progress(step_idx, total, None);
-                });
-                pipeline.set_yield_gate(None);
+                udit.set_yield_gate(yield_gate.clone());
+                let res = udit.generate(
+                    &mut r0_ctx,
+                    &params,
+                    &text,
+                    &media,
+                    pipeline.video_vae.as_ref(),
+                    pipeline.audio_vae.as_ref(),
+                    pipeline.vocoder.as_ref(),
+                    pipeline.mel_converter.as_ref(),
+                    |step_idx, total| {
+                        sink.on_progress(step_idx, total, None);
+                    },
+                );
+                udit.set_yield_gate(None);
                 match res {
                     Ok(o) => o,
                     Err(_) if cancel_flag.load(Ordering::Acquire) => {
@@ -2099,16 +1992,14 @@ impl Kandinsky6Plugin {
     ) -> Result<ModelOutput> {
         let cancel_flag = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
-        let (f_engine, dit_lane) = {
+        let f_engine = {
             let f_sess = ctx.session_as_mut::<Kandinsky6FollowerSession>()?;
-            (Arc::clone(&f_sess.engine), f_sess.dit_lane)
+            Arc::clone(&f_sess.engine)
         };
         let raw = ulysses.broadcast_host_bytes(&f_engine, None)?;
         let unpacked = unpack_k6_follower_packet(&raw)?;
-        let f_attn_policy = Self::resolve_attention_policy(ctx, &f_engine, dit_lane)?;
         f_engine.make_current()?;
         let mut f_ctx = StepCtx::with_engine(Arc::clone(&f_engine), 256 * 1024 * 1024)?
-            .with_attn_policy(f_attn_policy)
             .with_cancel(Arc::clone(&cancel_flag))
             .with_dist(Arc::clone(ulysses.process_group()));
         let f_qwen_embeds = f_ctx.from_host_bf16(
@@ -2150,13 +2041,22 @@ impl Kandinsky6Plugin {
         };
         let run_res = {
             let f_sess = ctx.session_as_mut::<Kandinsky6FollowerSession>()?;
-            f_sess.pipeline.set_yield_gate(yield_gate);
+            f_sess.dit.set_yield_gate(yield_gate);
             let res = f_sess
-                .pipeline
-                .generate(&mut f_ctx, &unpacked.meta.params, &f_text, &f_media, |_, _| {})
+                .dit
+                .generate(
+                    &mut f_ctx,
+                    &unpacked.meta.params,
+                    &f_text,
+                    &f_media,
+                    None,
+                    None,
+                    None,
+                    None,
+                    |_, _| {},
+                )
                 .map(|_| ());
-            f_sess.pipeline.set_yield_gate(None);
-            f_engine.release_ephemeral_buffers();
+            f_sess.dit.set_yield_gate(None);
             match res {
                 Ok(()) => Ok(()),
                 Err(_) if cancel_flag.load(Ordering::Acquire) => Err(ModelError::Cancelled),
@@ -2329,10 +2229,14 @@ impl ModelPlugin for Kandinsky6Plugin {
 mod tests {
     use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, SchemaError, StagedInputs};
     use serde_json::json;
+    use strassen::DType;
     use strassen::diffusion::CfgArgs;
     use strassen_model::{ModelPlugin, PrepareMeta, TapRecorder};
 
-    use crate::scheduler::FlowMatchEulerScheduler;
+    use crate::dit::{Kandinsky6StepGeometry, record_kandinsky6_step_graph};
+    use crate::exec_support::Kandinsky6WeightStore;
+    use crate::sampler::FlowMatchEulerSampler;
+    use crate::sr::{Kandinsky6SRConfig, record_sr_step_graph};
 
     use super::*;
 
@@ -2460,7 +2364,7 @@ mod tests {
     fn named_cfg_args_never_reverses_cond_and_uncond() {
         let cond = [4.0_f32, 0.0, -2.0];
         let uncond = [1.0_f32, 2.0, 0.0];
-        let blended = FlowMatchEulerScheduler::cfg_blend_named(CfgArgs {
+        let blended = FlowMatchEulerSampler::cfg_blend_named(CfgArgs {
             cond: &cond,
             uncond: &uncond,
             scale: 5.0,
@@ -2471,7 +2375,7 @@ mod tests {
         assert!((blended[1] - (-8.0)).abs() < 1e-6);
         assert!((blended[2] - (-10.0)).abs() < 1e-6);
         // Verify swapped cond/uncond would produce opposite sign direction!
-        let swapped = FlowMatchEulerScheduler::cfg_blend_named(CfgArgs {
+        let swapped = FlowMatchEulerSampler::cfg_blend_named(CfgArgs {
             cond: &uncond,
             uncond: &cond,
             scale: 5.0,
@@ -2481,109 +2385,99 @@ mod tests {
     }
 
     #[test]
-    fn graph_key_invalidates_across_resolution_frames_mode_scale_and_ranks() {
-        let k0 = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            848,
-            480,
-            121,
-            Kandinsky6Mode::T2av,
-            false,
-            1000,
-            false,
-            0,
-            &[0],
-            DType::Bf16,
+    fn author_plan_fingerprint_invalidates_across_resolution_frames_mode_and_streams() {
+        let cfg = Kandinsky6Config::tiny_for_test(true);
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let store =
+            Kandinsky6WeightStore::synthetic(&cfg.expected_tensors(), 11, DType::Bf16, loras)
+                .unwrap();
+
+        let g_t2av = record_kandinsky6_step_graph(
+            &cfg,
+            &Kandinsky6StepGeometry {
+                batch: 1,
+                v_tokens: 8,
+                a_tokens: 5,
+                text_len: 4,
+                token_type_runs: vec![],
+                num_type_rows: 0,
+                dtype: DType::Bf16,
+            },
+            &store,
         )
         .unwrap();
-        let k_res = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            480,
-            848,
-            121,
-            Kandinsky6Mode::T2av,
-            false,
-            1000,
-            false,
-            0,
-            &[0],
-            DType::Bf16,
+        let g_same = record_kandinsky6_step_graph(
+            &cfg,
+            &Kandinsky6StepGeometry {
+                batch: 1,
+                v_tokens: 8,
+                a_tokens: 5,
+                text_len: 4,
+                token_type_runs: vec![],
+                num_type_rows: 0,
+                dtype: DType::Bf16,
+            },
+            &store,
         )
         .unwrap();
-        let k_frames = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            848,
-            480,
-            241,
-            Kandinsky6Mode::T2av,
-            false,
-            1000,
-            false,
-            0,
-            &[0],
-            DType::Bf16,
+        let g_res = record_kandinsky6_step_graph(
+            &cfg,
+            &Kandinsky6StepGeometry {
+                batch: 1,
+                v_tokens: 16,
+                a_tokens: 5,
+                text_len: 4,
+                token_type_runs: vec![],
+                num_type_rows: 0,
+                dtype: DType::Bf16,
+            },
+            &store,
         )
         .unwrap();
-        let k_vsr = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            848,
-            480,
-            121,
-            Kandinsky6Mode::T2v,
-            true,
-            2250,
-            false,
-            0,
-            &[0],
-            DType::Bf16,
+        let g_t2v = record_kandinsky6_step_graph(
+            &cfg,
+            &Kandinsky6StepGeometry {
+                batch: 1,
+                v_tokens: 8,
+                a_tokens: 0,
+                text_len: 4,
+                token_type_runs: vec![],
+                num_type_rows: 0,
+                dtype: DType::Bf16,
+            },
+            &store,
         )
         .unwrap();
-        let k_ranks = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            848,
-            480,
-            121,
-            Kandinsky6Mode::T2av,
-            false,
-            1000,
-            false,
-            0,
-            &[0, 1],
-            DType::Bf16,
-        )
-        .unwrap();
-        let k_lora = build_kandinsky6_graph_key(
-            1,
-            0,
-            0,
-            848,
-            480,
-            121,
-            Kandinsky6Mode::T2av,
-            false,
-            1000,
-            false,
-            1,
-            &[0],
-            DType::Bf16,
+        let g_i2av = record_kandinsky6_step_graph(
+            &cfg,
+            &Kandinsky6StepGeometry {
+                batch: 1,
+                v_tokens: 12,
+                a_tokens: 5,
+                text_len: 4,
+                token_type_runs: vec![(0, 8), (1, 4)],
+                num_type_rows: 2,
+                dtype: DType::Bf16,
+            },
+            &store,
         )
         .unwrap();
 
-        assert_ne!(k0.fingerprint(), k_res.fingerprint());
-        assert_ne!(k0.fingerprint(), k_frames.fingerprint());
-        assert_ne!(k0.fingerprint(), k_vsr.fingerprint());
-        assert_ne!(k0.fingerprint(), k_ranks.fingerprint());
-        assert_ne!(k0.fingerprint(), k_lora.fingerprint());
+        let sr_cfg = Kandinsky6SRConfig::tiny_for_test(true);
+        let sr_store = Kandinsky6WeightStore::synthetic(
+            &sr_cfg.expected_tensors(),
+            13,
+            DType::Bf16,
+            Arc::new(RwLock::new(LoraSet::empty_arc())),
+        )
+        .unwrap();
+        let g_vsr = record_sr_step_graph(&sr_cfg, 1, 8, DType::Bf16, &sr_store).unwrap();
+
+        assert_eq!(g_t2av.fingerprint, g_same.fingerprint);
+        assert_ne!(g_t2av.fingerprint, g_res.fingerprint);
+        assert_ne!(g_t2av.fingerprint, g_t2v.fingerprint);
+        assert_ne!(g_t2av.fingerprint, g_i2av.fingerprint);
+        assert_ne!(g_t2av.fingerprint, g_vsr.fingerprint);
     }
 
     #[test]

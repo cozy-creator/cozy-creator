@@ -8,14 +8,17 @@
 //!
 //! Uses `Qwen2.5-VL-7B` (`hidden_states[-1][:, 129:]`, preserving exact upstream prompt template) +
 //! `CLIP ViT-L/14` (`pooler_output` `[B, 768]`), supporting both Base SFT (50-step FlowMatch Euler
-//! with CFG) and PiFlow Distill (10-step CFG-free `PiflowScheduler`).
+//! with CFG) and PiFlow Distill (10-step CFG-free `PiflowSampler`).
+
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::LoraSet;
 use strassen::ctx::StepCtx;
-use strassen::graph::StepGraph;
+use strassen::exec::HardwareBudget;
 use strassen::tensor::Tensor;
 use strassen::yield_gate::StepYieldGate;
 
@@ -26,11 +29,11 @@ use crate::config::{
     KANDINSKY6_VAE_SPATIAL_STRIDE, KANDINSKY6_VAE_TEMPORAL_STRIDE, audio_latent_frames,
     snap_video_frames, video_latent_frames,
 };
-use crate::dit::{
-    Kandinsky6Dit, build_audio_1d_rope, build_text_1d_rope, build_text_attn_bias,
-    build_video_3d_rope,
+use crate::dit::Kandinsky6Dit;
+use crate::exec_support::{
+    compute_audio_1d_rope_f32, compute_text_1d_rope_f32, compute_video_3d_rope_f32,
 };
-use crate::scheduler::{FlowMatchEulerScheduler, PiflowScheduler};
+use crate::sampler::{FlowMatchEulerSampler, PiflowSampler};
 use crate::video_vae::AutoencoderKLHunyuanVideo;
 use crate::{Kandinsky6Error, Result};
 
@@ -347,19 +350,20 @@ pub fn video_ncthw_f32_to_rgb8(video_f32: &[f32], t: usize, h: usize, w: usize) 
     rgb
 }
 
-/// Compact `B == 1` padded text embeddings `[1, S, D]` by slicing only valid (`mask == true`)
-/// tokens so `text_attn_bias` stays `None` on CUDA (avoiding dense `row_bias` unsupported path).
-fn compact_text_for_cuda(
+/// Compact `B == 1` padded text embeddings `[1, S, D]` directly into FP32 host values by
+/// keeping only valid (`mask == true`) tokens so attention stays strictly dense (`#5324`).
+fn compact_text_f32(
     ctx: &StepCtx,
     embeds: &Tensor,
     mask: Option<&[Vec<bool>]>,
-) -> Result<(Tensor, Option<Tensor>)> {
-    let Some(m) = mask else {
-        return Ok((embeds.clone(), None));
-    };
+) -> Result<(Vec<f32>, usize)> {
     let b = embeds.dim(0)?;
     let s = embeds.dim(1)?;
     let d = embeds.dim(2)?;
+    let host = ctx.to_host_f32(embeds)?;
+    let Some(m) = mask else {
+        return Ok((host, s));
+    };
     if b == 1 && m.len() == 1 && m[0].len() == s {
         let valid_indices: Vec<usize> = m[0]
             .iter()
@@ -367,23 +371,20 @@ fn compact_text_for_cuda(
             .filter_map(|(i, &ok)| ok.then_some(i))
             .collect();
         if valid_indices.len() == s {
-            return Ok((embeds.clone(), None));
+            return Ok((host, s));
         }
         let kept = if valid_indices.is_empty() {
             vec![0usize]
         } else {
             valid_indices
         };
-        let host = ctx.to_host_f32(embeds)?;
         let mut compacted = Vec::with_capacity(kept.len() * d);
         for &idx in &kept {
             compacted.extend_from_slice(&host[idx * d..(idx + 1) * d]);
         }
-        let t = ctx.from_host_f32_as_bf16(&compacted, [1, kept.len(), d])?;
-        return Ok((t, None));
+        return Ok((compacted, kept.len()));
     }
-    let bias = build_text_attn_bias(ctx, m)?;
-    Ok((embeds.clone(), bias))
+    Ok((host, s))
 }
 
 /// End-to-end Kandinsky 6.0 Pipeline owning the CrossDiT + optional Video VAE, Audio VAE, Vocoder,
@@ -394,7 +395,6 @@ pub struct Kandinsky6Pipeline {
     pub audio_vae: Option<MmaudioVae>,
     pub vocoder: Option<MmaudioBigVganVocoder>,
     pub mel_converter: Option<MelConverter44k>,
-    pub use_graphs: bool,
     loras: Arc<LoraSet>,
     yield_gate: Option<Arc<StepYieldGate>>,
 }
@@ -406,7 +406,6 @@ impl Kandinsky6Pipeline {
         audio_vae: Option<MmaudioVae>,
         vocoder: Option<MmaudioBigVganVocoder>,
         mel_converter: Option<MelConverter44k>,
-        enable_step_graph: bool,
     ) -> Self {
         Self {
             dit,
@@ -414,21 +413,22 @@ impl Kandinsky6Pipeline {
             audio_vae,
             vocoder,
             mel_converter,
-            use_graphs: enable_step_graph,
             loras: LoraSet::empty_arc(),
             yield_gate: None,
         }
     }
 
     /// Attach a runtime [`LoraSet`] applied to `transformer` during denoising.
-    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
-        self.loras = loras;
-        self
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Result<Self> {
+        self.set_loras(loras)?;
+        Ok(self)
     }
 
     /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT weights.
-    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
+        self.dit.set_loras(Arc::clone(&loras))?;
         self.loras = loras;
+        Ok(())
     }
 
     /// Return the active runtime [`LoraSet`].
@@ -436,8 +436,20 @@ impl Kandinsky6Pipeline {
         &self.loras
     }
 
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.dit.set_hw_budget(hw_budget);
+    }
+
+    pub fn set_cancel_token(&self, token: Arc<AtomicBool>) {
+        self.dit.set_cancel_token(token);
+    }
+
+    pub fn drain_ephemeral(&mut self) {
+        self.dit.drain_ephemeral();
+    }
+
     /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
-    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// steps so an interactive request can pause and release DiT scratch buffers without losing
     /// latent progress.
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
         self.yield_gate = Some(gate);
@@ -591,9 +603,8 @@ impl Kandinsky6Pipeline {
             (Some(noise), al)
         };
 
-        // 4. Precompute RoPE tables, attention mask bias, and cached text projections once.
-        let vis_rope = build_video_3d_rope(
-            ctx,
+        // 4. Precompute host FP64 RoPE tables and cached text projections once.
+        let (vis_cos, vis_sin) = compute_video_3d_rope_f32(
             t_gen,
             hp,
             wp,
@@ -602,8 +613,7 @@ impl Kandinsky6Pipeline {
             ref_count,
         )?;
         let aud_rope = if use_audio {
-            Some(build_audio_1d_rope(
-                ctx,
+            Some(compute_audio_1d_rope_f32(
                 a_len,
                 cfg.head_dim_a(),
                 cfg.audio_freqs_scaling,
@@ -611,60 +621,58 @@ impl Kandinsky6Pipeline {
         } else {
             None
         };
-        let (cond_q_compact, text_bias) =
-            compact_text_for_cuda(ctx, &text.qwen_embeds, text.attention_mask.as_deref())?;
-        let s_txt = cond_q_compact.dim(1)?;
-        let text_rope_v = build_text_1d_rope(ctx, s_txt, cfg.head_dim())?;
-        let text_rope_a = build_text_1d_rope(ctx, s_txt, cfg.head_dim_a())?;
+        let (cond_q_f32, s_txt) =
+            compact_text_f32(ctx, &text.qwen_embeds, text.attention_mask.as_deref())?;
+        let cond_clip_f32 = ctx.to_host_f32(&text.clip_pooled)?;
+        let (text_cos_v, text_sin_v) = compute_text_1d_rope_f32(s_txt, cfg.head_dim())?;
+        let (text_cos_a, text_sin_a) = compute_text_1d_rope_f32(s_txt, cfg.head_dim_a())?;
 
-        // Apply active transformer LoRAs strictly across CrossDiT text projection & denoising,
-        // restoring the caller's previous LoRA set before VAE / audio decoding.
-        let prev_loras = Arc::clone(ctx.loras());
-        ctx.set_loras(Arc::clone(&self.loras));
-        let denoise_res: Result<()> = (|| {
-        let proj_cond = self.dit.project_text(ctx, &cond_q_compact, &text.clip_pooled)?;
+        let cancel_token = Arc::clone(ctx.cancel_token());
+        self.dit.set_cancel_token(Arc::clone(&cancel_token));
 
-        let v_tokens = (t_total / cfg.patch_size[0]) * hp * wp;
-        let mut cond_work = self.dit.alloc_step_work(ctx, 1, v_tokens, a_len, s_txt)?;
-        let mut cond_graph = StepGraph::with_slot_namespace(self.use_graphs, 0);
+        let proj_cond = self
+            .dit
+            .project_text_f32(&cond_q_f32, 1, s_txt, &cond_clip_f32)?;
 
         let use_cfg = !cfg.is_piflow() && params.guidance_scale > 1.0001;
-        let mut uncond_state = if use_cfg {
+        let uncond_state = if use_cfg {
             let neg_q = text.neg_qwen_embeds.as_ref().ok_or_else(|| {
                 Kandinsky6Error::Config("Base CFG > 1.0 requires neg_qwen_embeds".into())
             })?;
             let neg_c = text.neg_clip_pooled.as_ref().ok_or_else(|| {
                 Kandinsky6Error::Config("Base CFG > 1.0 requires neg_clip_pooled".into())
             })?;
-            let (neg_q_compact, nb) =
-                compact_text_for_cuda(ctx, neg_q, text.neg_attention_mask.as_deref())?;
-            let s_neg = neg_q_compact.dim(1)?;
-            let neg_rope_v = build_text_1d_rope(ctx, s_neg, cfg.head_dim())?;
-            let neg_rope_a = build_text_1d_rope(ctx, s_neg, cfg.head_dim_a())?;
-            let pu = self.dit.project_text(ctx, &neg_q_compact, neg_c)?;
-            let uw = self.dit.alloc_step_work(ctx, 1, v_tokens, a_len, s_neg)?;
-            let ug = StepGraph::with_slot_namespace(self.use_graphs, 1);
-            Some((pu, nb, neg_rope_v, neg_rope_a, uw, ug))
+            let (neg_q_f32, s_neg) =
+                compact_text_f32(ctx, neg_q, text.neg_attention_mask.as_deref())?;
+            let neg_clip_f32 = ctx.to_host_f32(neg_c)?;
+            let neg_rope_v = compute_text_1d_rope_f32(s_neg, cfg.head_dim())?;
+            let neg_rope_a = compute_text_1d_rope_f32(s_neg, cfg.head_dim_a())?;
+            let pu = self
+                .dit
+                .project_text_f32(&neg_q_f32, 1, s_neg, &neg_clip_f32)?;
+            Some((pu, neg_rope_v, neg_rope_a))
         } else {
             None
         };
 
         let steps = params.steps.max(1);
-        let _plan_guard = ctx.engine().denoise_plan_guard();
         let active_yield_gate = self.yield_gate.clone();
         let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
-        let cancel_token = Arc::clone(ctx.cancel_token());
+        let vis_shape = [1, t_total, h_lat, w_lat, cfg.visual_input_channels()];
+        let aud_shape = [1, a_len, c_a];
+        let aud_rope_ref = aud_rope
+            .as_ref()
+            .map(|(c, s)| (c.as_slice(), s.as_slice()));
 
         // 5. Denoising loop: PiFlow (10-step CFG-free) vs Base SFT (50-step FlowMatch Euler + CFG).
         if let Some(n_grid) = cfg.piflow_n_grid {
-            let sched = PiflowScheduler {
+            let sampler = PiflowSampler {
                 shift: params.shift,
-                ..PiflowScheduler::default_kandinsky6()
+                ..PiflowSampler::default_kandinsky6()
             };
-            let segments = sched.segments(steps)?;
+            let segments = sampler.segments(steps)?;
             for (i, seg) in segments.iter().enumerate() {
                 ctx.check_cancelled()?;
-                ctx.begin_step();
                 let cond_in = build_visual_cond_input(
                     &video_latents,
                     t_total,
@@ -674,36 +682,26 @@ impl Kandinsky6Pipeline {
                     ref_count,
                     cfg.visual_cond,
                 );
-                let x_v_t = ctx.from_host_f32(&cond_in, [1, t_total, h_lat, w_lat, cfg.visual_input_channels()])?;
-                let x_a_t = match &audio_latents {
-                    Some(a) => Some(ctx.from_host_f32(a, [1, a_len, c_a])?),
-                    None => None,
-                };
                 let t_v = if sample_video { seg.dit_timestep } else { 0.0 };
                 let t_a = if sample_audio { seg.dit_timestep } else { 0.0 };
 
-                let out = self.dit.forward_with_work(
-                    ctx,
-                    Some(&x_v_t),
-                    x_a_t.as_ref(),
+                let out = self.dit.forward_step_f32(
+                    Some((&cond_in, vis_shape)),
+                    audio_latents.as_deref().map(|a| (a, aud_shape)),
                     &proj_cond,
                     &[t_v],
                     &[t_a],
-                    Some(&vis_rope),
-                    aud_rope.as_ref(),
-                    &text_rope_v,
-                    &text_rope_a,
-                    text_bias.as_ref(),
+                    Some((&vis_cos, &vis_sin)),
+                    aud_rope_ref,
+                    Some((&text_cos_v, &text_sin_v)),
+                    use_audio.then_some((text_cos_a.as_slice(), text_sin_a.as_slice())),
                     token_type_ids.as_deref(),
-                    Some(&mut cond_work),
-                    Some(&mut cond_graph),
                 )?;
 
                 if sample_video
-                    && let Some(ref v_grid_t) = out.video
+                    && let Some(ref u_v) = out.video
                 {
-                    let u_v = ctx.to_host_f32(v_grid_t)?;
-                    sched.step_segment(&mut video_latents, &u_v, n_grid, seg)?;
+                    sampler.step_segment(&mut video_latents, u_v, n_grid, seg)?;
                     if let Some(ref refs) = refs_thwc {
                         restore_tail_references_in_place(
                             &mut video_latents,
@@ -717,43 +715,38 @@ impl Kandinsky6Pipeline {
                     }
                 }
                 if sample_audio
-                    && let (Some(a_lat), Some(a_grid_t)) = (audio_latents.as_mut(), out.audio.as_ref())
+                    && let (Some(a_lat), Some(u_a)) = (audio_latents.as_mut(), out.audio.as_ref())
                 {
-                    let u_a = ctx.to_host_f32(a_grid_t)?;
-                    sched.step_segment(a_lat, &u_a, n_grid, seg)?;
+                    sampler.step_segment(a_lat, u_a, n_grid, seg)?;
                 }
                 on_step(i + 1, steps);
                 if let Some(ref gate) = active_yield_gate
                     && i + 1 < steps
                 {
-                    let allow_plan_activate = !self.use_graphs || i >= 1;
-                    let engine = Arc::clone(ctx.engine());
-                    let loras = Arc::clone(ctx.loras());
                     gate.maybe_yield_at_step_boundary_with(
                         i,
                         Some(&cancel_token),
                         &mut self.dit,
                         |dit| {
-                            engine.sync_compute()?;
-                            dit.deactivate_plan();
-                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                            dit.engine().sync_compute()?;
+                            dit.drain_ephemeral();
+                            Ok(0)
                         },
-                        |dit| dit.resume_plan(&loras, allow_plan_activate),
+                        |_dit| Ok(()),
                     )?;
                 }
             }
         } else {
-            let sched = FlowMatchEulerScheduler {
+            let sampler = FlowMatchEulerSampler {
                 shift: params.shift,
-                ..FlowMatchEulerScheduler::default_kandinsky6()
+                ..FlowMatchEulerSampler::default_kandinsky6()
             };
-            let sigmas = sched.sigmas(steps);
+            let sigmas = sampler.sigmas(steps);
             for i in 0..steps {
                 ctx.check_cancelled()?;
-                ctx.begin_step();
                 let sigma_cur = sigmas[i];
                 let sigma_next = sigmas[i + 1];
-                let ts = sched.timestep_from_sigma(sigma_cur);
+                let ts = sampler.timestep_from_sigma(sigma_cur);
                 let t_v = if sample_video { ts } else { 0.0 };
                 let t_a = if sample_audio { ts } else { 0.0 };
 
@@ -766,65 +759,57 @@ impl Kandinsky6Pipeline {
                     ref_count,
                     cfg.visual_cond,
                 );
-                let x_v_t = ctx.from_host_f32(&cond_in, [1, t_total, h_lat, w_lat, cfg.visual_input_channels()])?;
-                let x_a_t = match &audio_latents {
-                    Some(a) => Some(ctx.from_host_f32(a, [1, a_len, c_a])?),
-                    None => None,
-                };
 
-                let out_cond = self.dit.forward_with_work(
-                    ctx,
-                    Some(&x_v_t),
-                    x_a_t.as_ref(),
+                let out_cond = self.dit.forward_step_f32(
+                    Some((&cond_in, vis_shape)),
+                    audio_latents.as_deref().map(|a| (a, aud_shape)),
                     &proj_cond,
                     &[t_v],
                     &[t_a],
-                    Some(&vis_rope),
-                    aud_rope.as_ref(),
-                    &text_rope_v,
-                    &text_rope_a,
-                    text_bias.as_ref(),
+                    Some((&vis_cos, &vis_sin)),
+                    aud_rope_ref,
+                    Some((&text_cos_v, &text_sin_v)),
+                    use_audio.then_some((text_cos_a.as_slice(), text_sin_a.as_slice())),
                     token_type_ids.as_deref(),
-                    Some(&mut cond_work),
-                    Some(&mut cond_graph),
                 )?;
 
-                let out_uncond = if let Some((pu, nb, nrv, nra, uw, ug)) = uncond_state.as_mut() {
-                    Some(self.dit.forward_with_work(
-                        ctx,
-                        Some(&x_v_t),
-                        x_a_t.as_ref(),
+                let out_uncond = if let Some((pu, nrv, nra)) = uncond_state.as_ref() {
+                    Some(self.dit.forward_step_f32(
+                        Some((&cond_in, vis_shape)),
+                        audio_latents.as_deref().map(|a| (a, aud_shape)),
                         pu,
                         &[t_v],
                         &[t_a],
-                        Some(&vis_rope),
-                        aud_rope.as_ref(),
-                        nrv,
-                        nra,
-                        nb.as_ref(),
+                        Some((&vis_cos, &vis_sin)),
+                        aud_rope_ref,
+                        Some((&nrv.0, &nrv.1)),
+                        use_audio.then_some((nra.0.as_slice(), nra.1.as_slice())),
                         token_type_ids.as_deref(),
-                        Some(uw),
-                        Some(ug),
                     )?)
                 } else {
                     None
                 };
 
                 if sample_video
-                    && let Some(ref v_c) = out_cond.video
+                    && let Some(vc_f32) = out_cond.video
                 {
-                    let vc_f32 = ctx.to_host_f32(v_c)?;
-                    let vel = if let Some(vu_t) = out_uncond.as_ref().and_then(|u| u.video.as_ref()) {
-                        let vu_f32 = ctx.to_host_f32(vu_t)?;
-                        FlowMatchEulerScheduler::cfg_blend_named(strassen::diffusion::CfgArgs {
+                    let vel = if let Some(vu_f32) =
+                        out_uncond.as_ref().and_then(|u| u.video.as_deref())
+                    {
+                        FlowMatchEulerSampler::cfg_blend_named(strassen::diffusion::CfgArgs {
                             cond: &vc_f32,
-                            uncond: &vu_f32,
+                            uncond: vu_f32,
                             scale: params.guidance_scale,
                         })?
                     } else {
                         vc_f32
                     };
-                    FlowMatchEulerScheduler::step_in_place(&mut video_latents, &vel, sigma_cur, sigma_next)?;
+                    FlowMatchEulerSampler::step_in_place(
+                        &mut video_latents,
+                        &vel,
+                        sigma_cur,
+                        sigma_next,
+                    )?;
                     if let Some(ref refs) = refs_thwc {
                         restore_tail_references_in_place(
                             &mut video_latents,
@@ -839,48 +824,40 @@ impl Kandinsky6Pipeline {
                 }
 
                 if sample_audio
-                    && let (Some(a_lat), Some(a_c)) = (audio_latents.as_mut(), out_cond.audio.as_ref())
+                    && let (Some(a_lat), Some(ac_f32)) = (audio_latents.as_mut(), out_cond.audio)
                 {
-                    let ac_f32 = ctx.to_host_f32(a_c)?;
-                    let vel = if let Some(au_t) = out_uncond.as_ref().and_then(|u| u.audio.as_ref()) {
-                        let au_f32 = ctx.to_host_f32(au_t)?;
-                        FlowMatchEulerScheduler::cfg_blend_named(strassen::diffusion::CfgArgs {
+                    let vel = if let Some(au_f32) =
+                        out_uncond.as_ref().and_then(|u| u.audio.as_deref())
+                    {
+                        FlowMatchEulerSampler::cfg_blend_named(strassen::diffusion::CfgArgs {
                             cond: &ac_f32,
-                            uncond: &au_f32,
+                            uncond: au_f32,
                             scale: params.guidance_scale,
                         })?
                     } else {
                         ac_f32
                     };
-                    FlowMatchEulerScheduler::step_in_place(a_lat, &vel, sigma_cur, sigma_next)?;
+                    FlowMatchEulerSampler::step_in_place(a_lat, &vel, sigma_cur, sigma_next)?;
                 }
                 on_step(i + 1, steps);
                 if let Some(ref gate) = active_yield_gate
                     && i + 1 < steps
                 {
-                    let allow_plan_activate = !self.use_graphs || i >= 1;
-                    let engine = Arc::clone(ctx.engine());
-                    let loras = Arc::clone(ctx.loras());
                     gate.maybe_yield_at_step_boundary_with(
                         i,
                         Some(&cancel_token),
                         &mut self.dit,
                         |dit| {
-                            engine.sync_compute()?;
-                            dit.deactivate_plan();
-                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                            dit.engine().sync_compute()?;
+                            dit.drain_ephemeral();
+                            Ok(0)
                         },
-                        |dit| dit.resume_plan(&loras, allow_plan_activate),
+                        |_dit| Ok(()),
                     )?;
                 }
             }
         }
         drop(_yield_loop_guard);
-        drop(_plan_guard);
-        Ok(())
-        })();
-        ctx.set_loras(prev_loras);
-        denoise_res?;
 
         // 6. Crop tail reference frames before VAE decode (`[:, :T_gen]`).
         let gen_elems = t_gen * h_lat * w_lat * c_v;

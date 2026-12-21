@@ -17,11 +17,13 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{
-    self, Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, add_in_place,
-    clamp_in_place, copy_into, kaiser_sinc_resample1d, scale_in_place, snake_beta,
+    self, Conv1d, Conv1dConfig, PadMode1d, clamp_in_place, scale_in_place,
 };
 use strassen::tensor::{DType, DimVec, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen_components::bigvgan::{
+    BigVganActivationKind, BigVganConfig, BigVganFinalAct, BigVganKeyLayout, BigVganVocoder,
+};
 use tensorfs::format::Component;
 
 use crate::config::{
@@ -1076,240 +1078,46 @@ impl MmaudioVocoderConfig {
     pub fn total_upsample_factor(&self) -> usize {
         self.upsample_rates.iter().product()
     }
-}
 
-/// Anti-aliased SnakeBeta activation (`upsample.filter`, `act.{alpha,beta}`, `downsample.lowpass.filter`).
-#[derive(Debug, Clone)]
-struct BigVganAct {
-    ratio: usize,
-    logscale: bool,
-    alpha: WeightTensor,
-    beta: WeightTensor,
-    up_filter: WeightTensor,
-    down_filter: WeightTensor,
-}
-
-impl BigVganAct {
-    fn load(
-        w: &WeightLoader,
-        channels: usize,
-        ratio: usize,
-        kernel_size: usize,
-        logscale: bool,
-    ) -> strassen::Result<Self> {
-        let up_filter = w.tensor_dtype("upsample.filter", [1, 1, kernel_size], DType::F32)?;
-        let alpha = w.tensor_dtype("act.alpha", [channels], DType::F32)?;
-        let beta = w.tensor_dtype("act.beta", [channels], DType::F32)?;
-        let down_filter =
-            w.tensor_dtype("downsample.lowpass.filter", [1, 1, kernel_size], DType::F32)?;
-        Ok(Self {
-            ratio,
-            logscale,
-            alpha,
-            beta,
-            up_filter,
-            down_filter,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (b, c, l) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        ctx.scoped_out([b, c, l], DType::F32, |s, out| {
-            let up = kaiser_sinc_resample1d(s, x, self.up_filter.as_tensor(), self.ratio, true)?;
-            let act = snake_beta(s, &up, self.alpha.as_tensor(), self.beta.as_tensor(), self.logscale)?;
-            let down = kaiser_sinc_resample1d(s, &act, self.down_filter.as_tensor(), self.ratio, false)?;
-            copy_into(s, &down, out)
-        })
-    }
-}
-
-/// BigVGAN v2 `AMPBlock1` matching exact `resblocks.{j}` checkpoint keys (`activations.{0..5}`,
-/// `convs1.{0..2}`, `convs2.{0..2}`).
-#[derive(Debug, Clone)]
-struct AmpBlock1 {
-    activations: Vec<BigVganAct>,
-    convs1: Vec<Conv1d>,
-    convs2: Vec<Conv1d>,
-}
-
-impl AmpBlock1 {
-    fn load(
-        w: &WeightLoader,
-        channels: usize,
-        kernel_size: usize,
-        dilations: &[usize],
-        ratio: usize,
-        aa_kernel: usize,
-        logscale: bool,
-    ) -> strassen::Result<Self> {
-        let n = dilations.len();
-        let mut convs1 = Vec::with_capacity(n);
-        let mut convs2 = Vec::with_capacity(n);
-        let mut activations = Vec::with_capacity(2 * n);
-
-        let c1_w = w.pp("convs1");
-        let c2_w = w.pp("convs2");
-        let act_w = w.pp("activations");
-
-        for (i, &d) in dilations.iter().enumerate() {
-            let pad1 = (kernel_size * d - d) / 2;
-            convs1.push(c1_w.conv1d(
-                &i.to_string(),
-                Conv1dConfig::new(channels, channels, kernel_size)
-                    .with_dilation(d)
-                    .with_padding(pad1)
-                    .with_pad_mode(PadMode1d::Zero)
-                    .with_bias(true)
-                    .with_dtype(DType::F32),
-            )?);
-            let pad2 = (kernel_size - 1) / 2;
-            convs2.push(c2_w.conv1d(
-                &i.to_string(),
-                Conv1dConfig::new(channels, channels, kernel_size)
-                    .with_dilation(1)
-                    .with_padding(pad2)
-                    .with_pad_mode(PadMode1d::Zero)
-                    .with_bias(true)
-                    .with_dtype(DType::F32),
-            )?);
+    fn to_shared(&self) -> BigVganConfig {
+        BigVganConfig {
+            in_channels: self.num_mels,
+            out_channels: 1,
+            upsample_initial_channel: self.upsample_initial_channel,
+            upsample_rates: self.upsample_rates.clone(),
+            upsample_kernel_sizes: self.upsample_kernel_sizes.clone(),
+            resblock_kernel_sizes: self.resblock_kernel_sizes.clone(),
+            resblock_dilation_sizes: self.resblock_dilation_sizes.clone(),
+            activation: BigVganActivationKind::SnakeBeta,
+            alpha_logscale: self.snake_logscale,
+            antialias: true,
+            antialias_ratio: self.antialias_ratio,
+            antialias_kernel_size: self.antialias_kernel_size,
+            final_bias: self.use_bias_at_final,
+            final_act: if self.use_tanh_at_final {
+                BigVganFinalAct::Tanh
+            } else {
+                BigVganFinalAct::Clamp
+            },
+            key_layout: BigVganKeyLayout::BigVganV2,
+            alpha_shape_3d: false,
         }
-        for i in 0..(2 * n) {
-            activations.push(BigVganAct::load(
-                &act_w.pp(i.to_string()),
-                channels,
-                ratio,
-                aa_kernel,
-                logscale,
-            )?);
-        }
-
-        Ok(Self {
-            activations,
-            convs1,
-            convs2,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let shape = x.dim_vec();
-        ctx.scoped_out(shape, DType::F32, |sc, final_out| {
-            let mut h = sc.alloc(shape, DType::F32)?;
-            copy_into(sc, x, &mut h)?;
-            for i in 0..self.convs1.len() {
-                sc.scope(|s| {
-                    let xt = self.activations[2 * i].forward(s, &h)?;
-                    let xt = self.convs1[i].forward(s, &xt)?;
-                    let xt = self.activations[2 * i + 1].forward(s, &xt)?;
-                    let xt = self.convs2[i].forward(s, &xt)?;
-                    add_in_place(s, &mut h, &xt)
-                })?;
-            }
-            copy_into(sc, &h, final_out)
-        })
     }
 }
 
-#[derive(Debug, Clone)]
-struct BigVganInner {
-    conv_pre: Conv1d,
-    ups: Vec<ConvTranspose1d>,
-    resblocks: Vec<AmpBlock1>,
-    activation_post: BigVganAct,
-    conv_post: Conv1d,
-    num_kernels: usize,
-    use_tanh_at_final: bool,
-}
-
-/// Strict-FP32 BigVGAN v2 44.1 kHz mono vocoder (`MMAudioVocoder`, 667 tensors).
+/// Strict-FP32 BigVGAN v2 44.1 kHz mono vocoder (`MMAudioVocoder`, 667 tensors) delegating
+/// cleanly to [`strassen_components::bigvgan::BigVganVocoder`].
 pub struct MmaudioBigVganVocoder {
     config: MmaudioVocoderConfig,
-    inner: PinnedModule<BigVganInner>,
-    manifest: WeightManifest,
+    inner: BigVganVocoder,
 }
 
 impl MmaudioBigVganVocoder {
     pub fn load(config: &MmaudioVocoderConfig, w: WeightLoader) -> Result<Self> {
-        let inner = w.pinned_group("mmaudio_bigvgan_vocoder", |g| {
-            let conv_pre = g.conv1d(
-                "conv_pre",
-                Conv1dConfig::new(config.num_mels, config.upsample_initial_channel, 7)
-                    .with_padding(3)
-                    .with_bias(true)
-                    .with_dtype(DType::F32),
-            )?;
-
-            let ups_w = g.pp("ups");
-            let rb_w = g.pp("resblocks");
-            let mut ups = Vec::with_capacity(config.upsample_rates.len());
-            let mut resblocks = Vec::with_capacity(
-                config.upsample_rates.len() * config.resblock_kernel_sizes.len(),
-            );
-            let mut ch = config.upsample_initial_channel;
-            for (stage_i, (&u, &k)) in config
-                .upsample_rates
-                .iter()
-                .zip(config.upsample_kernel_sizes.iter())
-                .enumerate()
-            {
-                let next_ch = ch / 2;
-                ups.push(ups_w.pp(stage_i.to_string()).conv_transpose1d(
-                    "0",
-                    ConvTranspose1dConfig::new(ch, next_ch, k)
-                        .with_stride(u)
-                        .with_padding((k - u) / 2)
-                        .with_bias(true)
-                        .with_dtype(DType::F32),
-                )?);
-                for (j, (&rk, dils)) in config
-                    .resblock_kernel_sizes
-                    .iter()
-                    .zip(config.resblock_dilation_sizes.iter())
-                    .enumerate()
-                {
-                    let global_idx = stage_i * config.resblock_kernel_sizes.len() + j;
-                    resblocks.push(AmpBlock1::load(
-                        &rb_w.pp(global_idx.to_string()),
-                        next_ch,
-                        rk,
-                        dils,
-                        config.antialias_ratio,
-                        config.antialias_kernel_size,
-                        config.snake_logscale,
-                    )?);
-                }
-                ch = next_ch;
-            }
-
-            let activation_post = BigVganAct::load(
-                &g.pp("activation_post"),
-                ch,
-                config.antialias_ratio,
-                config.antialias_kernel_size,
-                config.snake_logscale,
-            )?;
-            let conv_post = g.conv1d(
-                "conv_post",
-                Conv1dConfig::new(ch, 1, 7)
-                    .with_padding(3)
-                    .with_bias(config.use_bias_at_final)
-                    .with_dtype(DType::F32),
-            )?;
-
-            Ok(BigVganInner {
-                conv_pre,
-                ups,
-                resblocks,
-                activation_post,
-                conv_post,
-                num_kernels: config.resblock_kernel_sizes.len(),
-                use_tanh_at_final: config.use_tanh_at_final,
-            })
-        })?;
-        let manifest = w.finish_manifest();
+        let inner = BigVganVocoder::load(config.to_shared(), &w).map_err(Kandinsky6Error::from)?;
         Ok(Self {
             config: config.clone(),
             inner,
-            manifest,
         })
     }
 
@@ -1318,7 +1126,7 @@ impl MmaudioBigVganVocoder {
     }
 
     pub fn manifest(&self) -> &WeightManifest {
-        &self.manifest
+        self.inner.manifest()
     }
 
     /// Synthesize mono 44.1 kHz waveform `[B, 1, T_mel * prod(upsample_rates)]` in `[-1.0, 1.0]`
@@ -1326,34 +1134,7 @@ impl MmaudioBigVganVocoder {
     pub fn forward(&self, ctx: &StepCtx, mel_bcl: &Tensor) -> Result<Tensor> {
         let mel_f32 = nn::to_dtype(ctx, mel_bcl, DType::F32)?;
         self.inner
-            .with_pinned(ctx, |m| {
-                let mut x = m.conv_pre.forward(ctx, &mel_f32)?;
-                let inv_k = 1.0 / (m.num_kernels as f32);
-                for (i, up) in m.ups.iter().enumerate() {
-                    x = up.forward(ctx, &x)?;
-                    let mut acc: Option<Tensor> = None;
-                    for j in 0..m.num_kernels {
-                        let rb_out = m.resblocks[i * m.num_kernels + j].forward(ctx, &x)?;
-                        match &mut acc {
-                            None => acc = Some(rb_out),
-                            Some(sum) => add_in_place(ctx, sum, &rb_out)?,
-                        }
-                    }
-                    let mut summed = acc.expect("num_kernels >= 1");
-                    scale_in_place(ctx, &mut summed, inv_k)?;
-                    x = summed;
-                }
-                x = m.activation_post.forward(ctx, &x)?;
-                x = m.conv_post.forward(ctx, &x)?;
-                if m.use_tanh_at_final {
-                    let vals = ctx.to_host_f32(&x)?;
-                    let t: Vec<f32> = vals.into_iter().map(f32::tanh).collect();
-                    x = ctx.from_host_f32(&t, x.dim_vec())?;
-                } else {
-                    clamp_in_place(ctx, &mut x, -1.0, 1.0)?;
-                }
-                Ok(x)
-            })
+            .forward(ctx, &mel_f32)
             .map_err(Kandinsky6Error::from)
     }
 }
