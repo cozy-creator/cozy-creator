@@ -700,13 +700,60 @@ impl OperationId {
     }
 }
 
+/// Nested cancellation scope: cancelled when its own flag or any ancestor's flag is set, so a
+/// parent's cancellation reaches every child but a child's never reaches its parent or siblings.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    own: Arc<AtomicBool>,
+    ancestors: Vec<Arc<AtomicBool>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::from_flag(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Root scope bound to an external flag (e.g. [`RunCallbacks::cancel_token`]).
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            own: flag,
+            ancestors: Vec::new(),
+        }
+    }
+
+    /// New scope with its own flag, cancelled by this scope but unable to cancel it.
+    pub fn child(&self) -> Self {
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(Arc::clone(&self.own));
+        Self {
+            own: Arc::new(AtomicBool::new(false)),
+            ancestors,
+        }
+    }
+
+    /// Cancel this scope and its descendants only.
+    pub fn cancel(&self) {
+        self.own.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.own.load(Ordering::Acquire) || self.ancestors.iter().any(|f| f.load(Ordering::Acquire))
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Immutable request metadata governing scheduling, cancellation, and memory budgets.
 #[derive(Debug, Clone)]
 pub struct RequestSpec {
     pub request_id: u64,
     pub operation: OperationId,
     pub hw_budget: HardwareBudget,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: CancelToken,
 }
 
 impl RequestSpec {
@@ -715,22 +762,23 @@ impl RequestSpec {
             request_id,
             operation,
             hw_budget,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: CancelToken::new(),
         }
     }
 
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
-        self.cancel = cancel;
+        self.cancel = CancelToken::from_flag(cancel);
         self
     }
 
-    /// Derive a child [`RequestSpec`] sharing the root cancellation token and budget ceiling.
+    /// Derive a child [`RequestSpec`] with the same budget ceiling and a nested cancellation
+    /// scope: cancelling this request cancels the child, never the reverse.
     pub fn child(&self, child_request_id: u64, operation: OperationId) -> Self {
         Self {
             request_id: child_request_id,
             operation,
             hw_budget: self.hw_budget,
-            cancel: Arc::clone(&self.cancel),
+            cancel: self.cancel.child(),
         }
     }
 }
@@ -746,12 +794,13 @@ pub struct ComputeOutcome {
 
 /// Must-use eager handle returned synchronously by [`Request::spawn_child`] (`07-authoring-contract.md`).
 ///
-/// Dropping an unjoined `ChildHandle` cancels its child token cleanly so no orphan work detaches.
+/// Dropping an unjoined `ChildHandle` cancels the child's own scope only; the parent request and
+/// sibling children keep running.
 #[must_use = "ChildHandle must be joined (or explicitly cancelled) so child work cannot orphan"]
 pub struct ChildHandle<O> {
     child_request_id: u64,
     operation: OperationId,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
     outcome: Option<AuthorResult<O>>,
 }
 
@@ -760,7 +809,7 @@ impl<O> ChildHandle<O> {
     pub fn resolved(
         child_request_id: u64,
         operation: OperationId,
-        cancel: Arc<AtomicBool>,
+        cancel: CancelToken,
         outcome: AuthorResult<O>,
     ) -> Self {
         Self {
@@ -781,9 +830,9 @@ impl<O> ChildHandle<O> {
         self.operation
     }
 
-    /// Propagate cancellation to this child request.
+    /// Cancel this child request (and its descendants), never its parent.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel.cancel();
     }
 
     /// Consume the handle and return the child's typed result.
@@ -795,8 +844,8 @@ impl<O> ChildHandle<O> {
 impl<O> Drop for ChildHandle<O> {
     fn drop(&mut self) {
         if self.outcome.is_some() {
-            // Unjoined handle dropped: mark child cancelled to guarantee zero orphaned work.
-            self.cancel.store(true, Ordering::Release);
+            // Unjoined handle dropped: cancel the child's own scope so no orphaned work runs.
+            self.cancel.cancel();
         }
     }
 }
@@ -838,7 +887,7 @@ impl<'a, H: ComputeHost> Request<'a, H> {
 
     /// Check cooperative cancellation.
     pub fn check_cancelled(&self) -> AuthorResult<()> {
-        if self.host.request_spec().cancel.load(Ordering::Acquire) {
+        if self.host.request_spec().cancel.is_cancelled() {
             Err(AuthorError::Cancelled)
         } else {
             Ok(())
@@ -892,8 +941,8 @@ impl<'a, H: ComputeHost> Request<'a, H> {
     {
         let child_id = self.host.next_child_id();
         let child_spec = self.host.request_spec().child(child_id, operation);
-        let cancel = Arc::clone(&child_spec.cancel);
-        let outcome = if cancel.load(Ordering::Acquire) {
+        let cancel = child_spec.cancel.clone();
+        let outcome = if cancel.is_cancelled() {
             Err(AuthorError::Cancelled)
         } else {
             entrypoint(&child_spec, args)
@@ -961,7 +1010,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<ComputeOutcome> {
-        if self.spec.cancel.load(Ordering::Acquire) {
+        if self.spec.cancel.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);

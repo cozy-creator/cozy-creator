@@ -23,9 +23,9 @@ pub use net::{
     WeightResolver, WeightSlot,
 };
 pub use pipeline::{
-    CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule,
-    DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec,
-    StepInput, Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice,
+    CancelToken, CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator,
+    DenoiseSchedule, DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request,
+    RequestSpec, StepInput, Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice,
     run_diffusion_loop, run_tiled_2d,
 };
 pub use tiling::{
@@ -743,6 +743,61 @@ mod tests {
         let e_out = eager_linear(&e_h3, &u_wu, Some(&u_bu), rows, 8, 8);
         assert_eq!(out1.exec.outputs[&graph.outputs[0]], encode_f32_slice(&e_out, DType::F32).unwrap());
         assert_eq!(out2.exec.outputs[&graph.outputs[0]], encode_f32_slice(&e_out, DType::F32).unwrap());
+    }
+
+    /// 08 §2 item 6: one consumer cancelling must not cancel work another still needs.
+    #[test]
+    fn test_5_child_cancellation_never_reaches_parent_or_siblings() {
+        let mut resolver = MemoryWeightResolver::new();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let w = deterministic_weights(1, 64, 0.03);
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "proj.weight",
+            &[8, 8],
+            &w,
+        );
+        let input_descs = [("x", TensorDesc::contiguous(vec![2, 8], DType::F32))];
+        let x_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.1 - 0.8).collect();
+        let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 * MIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let spec = RequestSpec::new(7, OperationId::new("parent", "run"), budget);
+        let mut host = LocalComputeHost::new(spec, backend);
+        let mut req = Request::new(&mut host);
+
+        drop(req.spawn_child(OperationId::new("post", "dropped"), (), |_, ()| Ok(1_u32)));
+        let cancelled =
+            req.spawn_child(OperationId::new("post", "cancelled"), (), |_, ()| Ok(2_u32));
+        cancelled.cancel();
+        drop(cancelled);
+
+        req.check_cancelled()
+            .expect("dropping or cancelling a child must not cancel the parent");
+        let sibling = req.spawn_child(OperationId::new("post", "sibling"), (), |spec, ()| {
+            assert!(
+                !spec.cancel.is_cancelled(),
+                "sibling must not inherit another child's cancel"
+            );
+            Ok(3_u32)
+        });
+        assert_eq!(sibling.join().expect("sibling join"), 3);
+        req.compute(&input_descs, &[x_bytes], &resolver, |net, ins| {
+            net.linear("proj", ins[0], 8)
+        })
+        .expect("parent compute must still run after a child was dropped or cancelled");
+
+        req.spec().cancel.cancel();
+        let late = req.spawn_child(OperationId::new("post", "late"), (), |_, ()| Ok(4_u32));
+        assert!(matches!(late.join(), Err(AuthorError::Cancelled)));
+        assert!(matches!(req.check_cancelled(), Err(AuthorError::Cancelled)));
     }
 
     /// Verify `07-authoring-contract.md` invariant: a changed projection shape must refuse loudly
