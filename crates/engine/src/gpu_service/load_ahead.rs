@@ -445,15 +445,19 @@ impl Pool {
         }
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = mpsc::channel();
+        let native = item.predicted.held.record.native_executor.as_ref();
         let spec = JobSpec {
             id: job_id,
             priority: JobPriority::Background,
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
-            per_rank_vram_bytes: 0,
+            per_rank_vram_bytes: self.plan_per_rank_vram_bytes(plan, native),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
+                .min(self.host_budget.total_budget_bytes()),
+            per_rank_host_ram_credit_bytes: self
+                .plan_strassen_host_ram_credit_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),
             ..JobSpec::default()
         };
@@ -475,6 +479,18 @@ impl Pool {
                 let _ = tx.send(res);
             })),
         );
+        // Close the `yield_to`-vs-`submit_job` race window: if foreground demand already halted
+        // this entry before `submit_job` reached the reactor, cancel it again now.
+        if self
+            .ahead
+            .loading
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| l.job_id == job_id && l.halted.is_some())
+        {
+            self.scheduler.cancel_job(job_id, "foreground_demand");
+        }
         let grant = match rx.recv() {
             Ok(Ok(grant)) => grant,
             Ok(Err(why)) => {
@@ -486,6 +502,20 @@ impl Pool {
                 return Err(("scheduler stopped".into(), true));
             }
         };
+        if grant.yield_flag.load(Ordering::Acquire)
+            || self
+                .ahead
+                .loading
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|l| l.job_id == job_id && l.halted.is_some())
+        {
+            grant.finish(false, "yielded");
+            self.ahead.loading.lock().unwrap().take();
+            item.hold_back("a run took the GPU; it loads again once the GPU is idle");
+            return Ok(());
+        }
         let primary_ordinal = grant.primary_ordinal() as usize;
         if let Some(loading) = self.ahead.loading.lock().unwrap().as_mut() {
             loading.gpus = vec![self.index(primary_ordinal)];

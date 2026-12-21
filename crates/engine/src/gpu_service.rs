@@ -448,6 +448,13 @@ fn selected_bytes(store: &Store, manifest: &str, components: &[String]) -> io::R
 /// over Strassen's shared CUDA/Metal context with 0 extra VRAM overhead.
 pub(crate) const ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES: u64 = 400 * 1024 * 1024;
 
+/// Static admission floor cap (4 GiB) for VMM-streaming Strassen jobs (`build_job_spec`):
+/// Strassen streams any checkpoint under a 6 GiB VRAM cap, so admission demands at most this
+/// working floor while standalone LLMs / isolated custom-GPU workers demand their real weight
+/// footprint (bounded by usable GPU capacity) so Tier-1 co-residency (`preempt.rs`) never
+/// collides oversized borrowers with active renders (`P1-10`).
+const STRASSEN_STREAMING_ADMISSION_CAP_BYTES: u64 = 4 << 30;
+
 /// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
 fn plan_gpu_bytes(plan: &Plan) -> u64 {
     let eager: u64 = plan
@@ -688,6 +695,24 @@ impl Drop for Live {
                 entry.live.remove(&self.2);
                 drop(models);
                 crate::reclaim::ask_reclaimable();
+            }
+        }
+    }
+}
+
+/// Scoped refcount guard marking GPUs with an active permanent-worker (`cozy-runtime`) execution
+/// so Tier-1 co-resident or Tier-2 borrowed standalone grants never issue `Command::Release`.
+struct PermanentGpuGuard {
+    active: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
+    gpus: Vec<PhysicalGpuId>,
+}
+impl Drop for PermanentGpuGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for gpu in &self.gpus {
+            if let Some(count) = map.get_mut(gpu) {
+                *count = count.saturating_sub(1);
+                if *count == 0 { map.remove(gpu); }
             }
         }
     }
@@ -1203,6 +1228,9 @@ pub(crate) struct Pool {
     worker_incarnations: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Authoritative single-threaded Option B `Engine::NodeScheduler` reactor (`cl-1443`, `cl-1444`).
     scheduler: Arc<NodeScheduler>,
+    /// Per-GPU refcount of active permanent-worker (`cozy-runtime`) calls; prevents standalone
+    /// grants from issuing `Command::Release` to a Tier-1 co-resident or Tier-2 suspended worker.
+    active_permanent_gpus: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
     /// Canonical per-ordinal physical GPU identifiers matching `devices` (`0..N-1`).
     gpu_ids: Vec<PhysicalGpuId>,
     /// Cached 1-GPU standalone `cozy-llama` workers (leased through `NodeScheduler` until D3 cutover).
@@ -1727,6 +1755,7 @@ impl Pool {
                 host_budget,
                 worker_incarnations,
                 scheduler,
+                active_permanent_gpus: Arc::new(Mutex::new(BTreeMap::new())),
                 gpu_ids,
                 nvlinked: matches!(
                     probed_interconnect,
@@ -1921,6 +1950,130 @@ impl Pool {
             return true;
         }
         false
+    }
+
+    fn has_idle_standalone_on(&self, ordinal: usize, keep_env: Option<&str>) -> bool {
+        self.standalone_llm.lock().unwrap().keys().any(|(env, start)| {
+            *start == ordinal && keep_env != Some(env.as_str())
+        })
+    }
+
+    fn refresh_nvml_free_after_standalone_evict(&self, ordinal: usize) {
+        let Some(fresh_free) = self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()) else {
+            return;
+        };
+        let Some(occ) = self.scheduler.gpu_occupancy().into_iter().find(|o| {
+            o.ordinal as usize == ordinal && !o.out_of_service && o.worker_incarnation > 0
+        }) else {
+            return;
+        };
+        let ov = self.scheduler.gpu_status_overlays().remove(&occ.gpu).unwrap_or_default();
+        let resident_models = ov.warm_models.into_iter().map(|construction| executor_api::ResidentModel {
+            construction, gpu: ordinal as u32, tier: executor_api::ResidencyTier::Gpu,
+            checkpoints: Vec::new(), needs_load: false,
+        }).collect();
+        self.scheduler.residency_report(occ.gpu.clone(), occ.worker_incarnation, executor_api::GpuResidency {
+            gpu: occ.gpu, local_ordinal: ordinal as u32, worker_incarnation: occ.worker_incarnation,
+            nvml_free_bytes: fresh_free, varena_reclaimable_bytes: ov.varena_reclaimable_bytes,
+            varena_pinned_bytes: ov.varena_pinned_bytes, nccl_comm_bytes: ov.nccl_comm_bytes,
+            host_ram_used_bytes: ov.host_ram_used_bytes, resident_models,
+        });
+    }
+
+    /// Terminates every idle standalone LLM worker on physical GPU `ordinal` (optionally keeping
+    /// one matching `keep_env`), reclaiming its VRAM before foreground or different-executor work.
+    fn evict_idle_standalone_on_ordinal(&self, ordinal: usize, keep_env: Option<&str>) -> u32 {
+        let keys: Vec<(String, usize)> = self.standalone_llm.lock().unwrap().keys()
+            .filter(|(env, start)| *start == ordinal && keep_env != Some(env.as_str()))
+            .cloned().collect();
+        let mut evicted = 0u32;
+        for key in keys {
+            if let Some(worker) = self.standalone_llm.lock().unwrap().remove(&key) {
+                self.terminate_standalone(worker);
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        if evicted > 0 {
+            self.refresh_nvml_free_after_standalone_evict(ordinal);
+            tracing::info!(ordinal, evicted, "evicted idle standalone LLM worker(s) on GPU before dispatch");
+            self.notes.note(serde_json::json!({ "event": "preempt_idle_standalone", "ordinal": ordinal, "evicted": evicted }));
+        }
+        evicted
+    }
+
+    fn mark_permanent_gpus_active(&self, gpus: &[PhysicalGpuId]) -> PermanentGpuGuard {
+        let mut active = self.active_permanent_gpus.lock().unwrap_or_else(|e| e.into_inner());
+        for gpu in gpus { *active.entry(gpu.clone()).or_insert(0) += 1; }
+        PermanentGpuGuard { active: Arc::clone(&self.active_permanent_gpus), gpus: gpus.to_vec() }
+    }
+
+    fn is_permanent_gpu_active(&self, gpu: &PhysicalGpuId) -> bool {
+        self.active_permanent_gpus.lock().unwrap_or_else(|e| e.into_inner()).get(gpu).is_some_and(|&c| c > 0)
+    }
+
+    fn resident_constructions_for_permanent_rank(
+        &self, gpu: &PhysicalGpuId, inc: u64, pid: Option<u32>, ordinal: usize, keep: Option<&str>,
+    ) -> Vec<String> {
+        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: inc };
+        let mut names: BTreeSet<String> = self.worker_leases.resident_constructions(&owner).into_iter().collect();
+        if let Some(pid) = pid {
+            if let Some(entry) = self.models.lock().unwrap().get(&pid) {
+                names.extend(entry.constructions.keys().filter(|c| !entry.live.contains_key(*c)).cloned());
+            }
+        }
+        if let Some(ov) = self.scheduler.gpu_status_overlays().get(gpu) {
+            names.extend(ov.warm_models.iter().cloned());
+        }
+        for (key, entry) in self.levels.lock().unwrap().iter() {
+            if key.start == ordinal
+                && !key.construction.starts_with(residency::SIDECAR_LLM_PREFIX)
+                && pid.is_none_or(|p| entry.owner.pid == p)
+            {
+                names.insert(key.construction.clone());
+            }
+        }
+        names.retain(|c| !c.is_empty() && keep != Some(c.as_str()));
+        names.into_iter().collect()
+    }
+
+    /// Releases idle resident constructions on a permanent GPU worker (`P1-11`, perf §5).
+    /// Skips GPUs whose permanent worker is actively executing or suspended mid-step (Tier-1/2).
+    fn evict_idle_permanent_worker_on_gpu(
+        &self, gpu: &PhysicalGpuId, inc: u64, pid: Option<u32>, ordinal: usize, keep: Option<&str>,
+    ) -> usize {
+        if self.is_permanent_gpu_active(gpu) { return 0; }
+        let constructions = self.resident_constructions_for_permanent_rank(gpu, inc, pid, ordinal, keep);
+        if constructions.is_empty() { return 0; }
+        let remaining_warm: Vec<String> = keep
+            .filter(|k| self.scheduler.gpu_status_overlays().get(gpu).is_some_and(|ov| ov.warm_models.iter().any(|m| m == k)))
+            .map(str::to_owned).into_iter().collect();
+        if let Some(pid) = pid { let _ = self.release_constructions(pid, &constructions); }
+        self.levels.lock().unwrap().retain(|key, _| !(key.start == ordinal && constructions.iter().any(|c| c == &key.construction)));
+        if inc > 0 { self.scheduler.update_warm_models(gpu.clone(), inc, remaining_warm); }
+        tracing::info!(gpu = %gpu, ordinal, released = ?constructions, "released idle permanent worker constructions on GPU");
+        self.notes.note(serde_json::json!({ "event": "evict_idle_permanent", "gpu": gpu.as_str(), "ordinal": ordinal, "released": constructions }));
+        constructions.len()
+    }
+
+    /// Releases unrelated idle resident constructions on every GPU granted by `grant` (`P1-11`).
+    fn evict_idle_permanent_for_grant(&self, grant: &GangGrant, keep: Option<&str>) -> usize {
+        let ranks = grant.rank_identities();
+        let mut released = 0usize;
+        if !ranks.is_empty() {
+            for (idx, (gpu, inc, pid)) in ranks.into_iter().enumerate() {
+                let ord = grant.ordered_physical_ranks.get(idx).copied().unwrap_or_else(|| grant.primary_ordinal()) as usize;
+                released += self.evict_idle_permanent_worker_on_gpu(&gpu, inc, pid, ord, keep);
+            }
+            return released;
+        }
+        let occ = self.scheduler.gpu_occupancy();
+        for (idx, gpu) in grant.gang_gpus.iter().enumerate() {
+            let ord = grant.ordered_physical_ranks.get(idx).copied().unwrap_or_else(|| grant.primary_ordinal()) as usize;
+            if let Some(o) = occ.iter().find(|o| o.gpu == *gpu && o.worker_incarnation > 0) {
+                released += self.evict_idle_permanent_worker_on_gpu(gpu, o.worker_incarnation, o.worker_pid, ord, keep);
+            }
+        }
+        released
     }
 
     fn end_idle_standalone_llm(&self, askers: &[u32]) -> bool {
@@ -2951,7 +3104,8 @@ impl Pool {
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
-            per_rank_vram_bytes: 0,
+            per_rank_vram_bytes: self
+                .plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref()),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),
@@ -4101,6 +4255,33 @@ impl Pool {
         self.stage_queued_next(engine, next);
     }
 
+    /// Static per-rank VRAM demand (bytes) submitted in [`JobSpec::per_rank_vram_bytes`].
+    /// Bounded by 75% of the smallest effective GPU VRAM (and 4 GiB for VMM-streaming Strassen
+    /// jobs) so 6 GiB caps and layer-offloading LLMs remain admissible while Tier-1 co-residency
+    /// refuses oversized borrowers accurately (`P1-10`).
+    pub(super) fn plan_per_rank_vram_bytes(
+        &self,
+        plan: &Plan,
+        native: Option<&crate::native_executor::NativeExecutor>,
+    ) -> u64 {
+        let min_effective_vram = self.devices.iter().filter_map(|dev| {
+            let total = memory::row(&dev.entry, &self.config.inventory).map_or(0, |r| r.memory_bytes);
+            let eff = match self.config.gpu_memory_limit.filter(|&l| l > 0) {
+                Some(cap) if total > 0 => total.min(cap),
+                Some(cap) => cap,
+                None => total,
+            };
+            (eff > 0).then_some(eff)
+        }).min().unwrap_or(0);
+        if min_effective_vram == 0 { return 0; }
+        let raw = plan_gpu_bytes_for_executor(plan, native);
+        if raw == 0 { return 0; }
+        let usable_cap = (min_effective_vram.saturating_mul(3) / 4).max(1);
+        let independent = matches!(native, Some(crate::native_executor::NativeExecutor::Llm(_)))
+            || native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+        if independent { raw.min(usable_cap) } else { raw.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES).min(usable_cap) }
+    }
+
     /// Build a [`JobSpec`] describing `record`/`plan` for submission into `NodeScheduler`.
     pub(crate) fn build_job_spec(
         &self,
@@ -4174,15 +4355,14 @@ impl Pool {
             &function,
             record.size.as_ref().unwrap_or(&empty_size),
         );
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         JobSpec {
             id: self.host_budget.alloc_job_id(),
             priority,
             model_key: plan.construction.clone(),
             allowed_widths,
             is_gang_capable,
-            // Strassen streams any checkpoint under a 6 GiB VRAM cap via VMM; leave
-            // `per_rank_vram_bytes = 0` so low-VRAM cards never refuse admission statically.
-            per_rank_vram_bytes: 0,
+            per_rank_vram_bytes,
             per_rank_host_ram_bytes,
             per_rank_host_ram_credit_bytes,
             preferred_gpus,
@@ -4232,6 +4412,28 @@ impl Pool {
         if let Some(why) = self.unservable_after_demand_recovery(min_width) {
             engine.fail_unstarted(&record.id, "gpu_lost", why)?;
             return Ok(None);
+        }
+        // Foreground admission immediately yields mismatched background preloads (`load_ahead` /
+        // `cozy:prepare`) and evicts idle standalone LLM squatters when they block clean VRAM (perf §5, `P1-11`).
+        if spec.priority != JobPriority::Background {
+            self.yield_to(std::slice::from_ref(&plan.construction));
+            let native = held.record.native_executor.as_ref();
+            let is_llm = matches!(native, Some(crate::native_executor::NativeExecutor::Llm(_)));
+            let custom = native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+            let keep_env = (is_llm && !custom).then_some(plan.executor.as_str());
+            let (occ, overlays) = (self.scheduler.gpu_occupancy(), self.scheduler.gpu_status_overlays());
+            let idle_clean = occ.iter().filter(|o| {
+                !o.out_of_service && !o.busy
+                    && !self.has_idle_standalone_on(o.ordinal as usize, keep_env)
+                    && overlays.get(&o.gpu).is_none_or(|ov| {
+                        !ov.telemetry_reported || ov.nvml_free_bytes.saturating_add(ov.varena_reclaimable_bytes) >= spec.per_rank_vram_bytes
+                    })
+            }).count();
+            if idle_clean < min_width {
+                for o in occ.iter().filter(|o| !o.out_of_service && !o.busy) {
+                    self.evict_idle_standalone_on_ordinal(o.ordinal as usize, keep_env);
+                }
+            }
         }
         let scope = engine.current_vault_scope();
         let run_id = record.id.clone();
@@ -4450,6 +4652,15 @@ impl Pool {
             grant.finish(false, "canceled before running");
             engine.returned_managed(id, &birth)?;
             return Ok(None);
+        }
+
+        // Reclaim VRAM held by idle standalone LLMs or unrelated idle permanent preloads (perf §5).
+        let evicted_standalone: u32 = ordinals.iter().map(|&o| self.evict_idle_standalone_on_ordinal(o as usize, None)).sum();
+        let released_permanent = self.evict_idle_permanent_for_grant(&grant, Some(&plan.construction));
+        if evicted_standalone > 0 || released_permanent > 0 {
+            let _ = engine.append_log(id, "info", &format!(
+                "preempted idle GPU preload before execution (evicted_standalone={evicted_standalone}, released_permanent={released_permanent})"
+            ));
         }
 
         let gpus: Vec<&Device> = ordinals
@@ -4805,7 +5016,9 @@ impl Pool {
             on_liveness: Some(on_liveness),
             liveness_override: None,
         };
+        let _permanent_gpu_guard = self.mark_permanent_gpus_active(&grant.gang_gpus);
         let reply = grant.execute_gang(payload);
+        drop(_permanent_gpu_guard);
         engine.set_liveness(id, None);
         self.sync_permanent_rank_models(
             &rank_identities,
@@ -4998,6 +5211,18 @@ impl Pool {
             .native_executor
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+        if let Some(ref g) = grant {
+            // P1-11: release any idle permanent worker's warm resident constructions (and any
+            // other idle standalone LLM) on this GPU BEFORE launching the standalone worker.
+            let released_perm = self.evict_idle_permanent_for_grant(g, None);
+            let keep_env = (is_llm && !uses_custom_gpu).then_some(plan.executor.as_str());
+            let evicted_llm = self.evict_idle_standalone_on_ordinal(start, keep_env);
+            if released_perm > 0 || evicted_llm > 0 {
+                let _ = engine.append_log(id, "info", &format!(
+                    "evicted idle GPU resident state before standalone execution (released_permanent={released_perm}, evicted_standalone={evicted_llm})"
+                ));
+            }
+        }
         let cancellation = Mutex::new(None::<Cancellation>);
         let stops = |cancel: Cancellation| {
             cancel.serve(id);
@@ -5852,13 +6077,24 @@ impl Pool {
                 on_liveness: None,
                 liveness_override: None,
             };
+            let yield_flag = Arc::clone(&grant.yield_flag);
+            let ordinals = grant.ordered_physical_ranks.clone();
+            let _permanent_gpu_guard = self.mark_permanent_gpus_active(&grant.gang_gpus);
             let reply = grant.execute_gang(payload);
+            drop(_permanent_gpu_guard);
             self.sync_permanent_rank_models(
                 &rank_identities,
                 &plan.construction,
                 &manifests,
                 weightless_load && reply.as_ref().is_ok_and(|f| f.ok),
             );
+            if yield_flag.load(Ordering::Acquire) {
+                for (idx, (gpu, inc, pid)) in rank_identities.iter().enumerate() {
+                    let ord = ordinals.get(idx).copied().unwrap_or(0) as usize;
+                    let _ = self.evict_idle_permanent_worker_on_gpu(gpu, *inc, *pid, ord, None);
+                }
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "prewarm yielded"));
+            }
             let reply = reply?;
             if !reply.ok {
                 return Err(io::Error::other(format!("prewarm failed: {}", reply.detail)));
@@ -5867,6 +6103,11 @@ impl Pool {
         }
         let start = grant.primary_ordinal() as usize;
         let host_credit = grant.host_ram_credit_bytes;
+        let _ = self.evict_idle_permanent_for_grant(&grant, None);
+        let _ = self.evict_idle_standalone_on_ordinal(
+            start,
+            is_llm.then_some(plan.executor.as_str()),
+        );
         let mut worker = match is_llm
             .then(|| {
                 self.standalone_llm
@@ -5893,6 +6134,11 @@ impl Pool {
             None,
         );
         match res {
+            Ok(_) if grant.yield_flag.load(Ordering::Acquire) => {
+                self.terminate_standalone(worker);
+                grant.finish(false, "yielded");
+                Err(io::Error::new(io::ErrorKind::Interrupted, "prewarm yielded"))
+            }
             Ok(_) => {
                 self.return_or_end_standalone(worker, is_llm, !is_llm);
                 grant.finish(true, "");
@@ -5946,7 +6192,8 @@ impl Pool {
                         model_key: plan.construction.clone(),
                         allowed_widths: vec![1],
                         is_gang_capable: false,
-                        per_rank_vram_bytes: 0,
+                        per_rank_vram_bytes: pool
+                            .plan_per_rank_vram_bytes(&plan, held.record.native_executor.as_ref()),
                         per_rank_host_ram_bytes: pool
                             .plan_strassen_host_ram_bytes(&plan)
                             .min(pool.host_budget.total_budget_bytes()),
@@ -6126,6 +6373,13 @@ impl Pool {
     pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
         self.halt_all_ahead();
         let mut evicted_executors = self.scheduler.evict_idle_workers();
+        for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service && !o.busy) {
+            if let Some(pid) = o.worker_pid {
+                if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) { entry.constructions.clear(); }
+            }
+            self.levels.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
+            if o.worker_incarnation > 0 { self.scheduler.update_warm_models(o.gpu, o.worker_incarnation, Vec::new()); }
+        }
         let victims: Vec<StandaloneWorker> = {
             let mut drained: Vec<StandaloneWorker> =
                 std::mem::take(&mut *self.standalone_llm.lock().unwrap())
@@ -8765,6 +9019,264 @@ if __name__ == "__main__":
         assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
         assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, 5);
         pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_11_standalone_grant_releases_idle_permanent_worker_and_prewarm_zero_lease_leaks() {
+        use crate::scheduler::leases::test_helpers::{lease_counts, open_active_writer};
+        use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
+        use std::sync::atomic::AtomicU64;
+
+        struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, root: PathBuf }
+        impl WorkerSpawner for EvictTestSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
+            fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                let (worker_pid, (engine_stream, mut peer_read)) = (41_000u32 + inc as u32, platform::ipc::pair()?);
+                let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
+                let worker_root = self.root.join(format!("w-{inc}"));
+                fs::create_dir_all(&worker_root)?;
+                let (fail_set, released, gpu_str) = (Arc::clone(&self.fail_load), Arc::clone(&self.released), gpu.0.clone());
+                std::thread::spawn(move || {
+                    let (mut reader, mut active_leases) = (crate::seam::FrameReader::default(), BTreeMap::<String, Vec<String>>::new());
+                    let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
+                    while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                        let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
+                        match cmd {
+                            executor_api::Command::Start(_) => { let _ = send(&executor_api::Frame { reply: "start".into(), ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Load(l) if fail_set.lock().unwrap().contains(&l.construction) => {
+                                let _ = send(&executor_api::Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_failed".into(), detail: "injected prewarm failure".into(), ..Default::default() });
+                            }
+                            executor_api::Command::Load(l) => {
+                                active_leases.insert(l.construction, l.store_leases);
+                                let _ = send(&executor_api::Frame { reply: "load".into(), ok: true, quiescent: true, ..Default::default() });
+                            }
+                            executor_api::Command::Release(rel) => {
+                                for c in &rel.constructions { active_leases.remove(c); }
+                                released.lock().unwrap().push(rel.constructions);
+                            }
+                            executor_api::Command::Hello => {
+                                let leases: Vec<String> = active_leases.values().flatten().cloned().collect();
+                                let _ = send(&executor_api::Frame {
+                                    reply: "hello".into(), ok: true, quiescent: true,
+                                    hello: executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu_str.clone(), worker_incarnation: inc, active_leases: leases, ..Default::default() },
+                                    ..Default::default()
+                                });
+                            }
+                            executor_api::Command::PrepareRequest(p) => { let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Invoke(inv) => {
+                                let body = br#"{"outputs":{}}"#;
+                                let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
+                                let _ = send(&executor_api::Frame {
+                                    reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
+                                    ..Default::default()
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(Some(SpawnedWorker::new(
+                    executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() },
+                    engine_stream, writer, Some(worker_pid), None, worker_root, None, None,
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(&dir.path().join("store"));
+        let blob_a = writer.lock().unwrap().put_bytes(&vec![0xAAu8; 4096]).expect("put a");
+        let blob_b = writer.lock().unwrap().put_bytes(&vec![0xBBu8; 8192]).expect("put b");
+        let store = Arc::new(writer.lock().unwrap().store().clone());
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-evict-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let released = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let spawner = Arc::new(EvictTestSpawner { inc: AtomicU64::new(0), fail_load: Arc::new(Mutex::new(BTreeSet::from(["c-prewarm-fail".to_owned()]))), released: Arc::clone(&released), root: dir.path().join("workers") });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner)).expect("pool");
+        pool.set_store_writer(Arc::clone(&writer));
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+        let (strassen_bin, llm_bin) = (dir.path().join("stub-runtime"), dir.path().join("nonexec-llm"));
+        fs::write(&strassen_bin, b"stub").unwrap();
+        fs::set_permissions(&strassen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&llm_bin, b"not-an-executable-elf").unwrap();
+        fs::set_permissions(&llm_bin, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let gens_dir = dir.path().join("gens");
+        let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
+        crate::published::publish_native_generation(&gens_dir, "44444444444444444444444444444444", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(strassen_bin)).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "55555555555555555555555555555555", "_/qwen-chat", "0.30.0", &iface, "sha256:llm", &crate::native_executor::NativeExecutor::Llm(llm_bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let (held_strassen, held_llm) = (catalog.resolve("44444444444444444444444444444444").unwrap(), catalog.resolve("55555555555555555555555555555555").unwrap());
+
+        let wait_pred = |mut pred: Box<dyn FnMut() -> bool>| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(4);
+            while Instant::now() < deadline && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            assert!(pred());
+        };
+        let make_plan = |held: &HeldGeneration, construction: &str, sha: &str, bytes: u64| {
+            let mut p = Plan {
+                id: format!("p-{construction}"), construction: construction.into(), executor: String::new(), executor_binary: None,
+                installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                sources: vec![], unbound: BTreeMap::new(), degree: 1,
+            };
+            p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            p
+        };
+        let acquire_grant = |priority: JobPriority, construction: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            pool.scheduler().submit_job(
+                JobSpec { id: pool.host_budget.alloc_job_id(), priority, model_key: construction.into(), allowed_widths: vec![1], ..JobSpec::default() },
+                JobMeta::default(), JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })),
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        let wait_idle = || wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some())));
+        wait_idle();
+
+        // 1. Prewarm failure releases lease immediately -> 0 leases leaked.
+        assert!(pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-fail", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-prewarm-fail"), &[]).is_err());
+        assert_eq!(lease_counts(&writer), (0, 0));
+        assert!(pool.active_worker_leases().is_empty());
+
+        // 2. Prewarm success binds 1 bounded lease; evict_idle() returns lease count to 0.
+        wait_idle();
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-dit", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-prewarm-dit"), &[]).expect("prewarm ok");
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        wait_idle();
+        pool.evict_idle().expect("evict_idle");
+        assert_eq!(lease_counts(&writer), (0, 0));
+        assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-prewarm-dit")));
+
+        // 3. P1-11: standalone LLM grant releases idle permanent worker's warm DiT BEFORE spawn,
+        //    while active-permanent-GPU guard protects Tier-1/Tier-2 active permanent workers.
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-resident-dit", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-resident-dit"), &[]).expect("prewarm resident");
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        wait_idle();
+        released.lock().unwrap().clear();
+
+        let g_guard = acquire_grant(JobPriority::Interactive, "c-llm-guard");
+        let active_guard = pool.mark_permanent_gpus_active(&g_guard.gang_gpus);
+        assert_eq!(pool.evict_idle_permanent_for_grant(&g_guard, None), 0);
+        assert!(released.lock().unwrap().is_empty() && lease_counts(&writer) == (1, 4096));
+        drop(active_guard);
+        g_guard.finish(true, "");
+        wait_idle();
+
+        let rec_llm = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "run-standalone-llm", digest: "sha256:run-standalone-llm",
+            invocation: crate::journal::Invocation { package: "_/qwen-chat".into(), entrypoint: "generate".into(), gpus: 1, priority: api::machine::RequestPriority::Interactive, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        assert!(pool.execute_standalone_worker(&engine, &rec_llm.id, catalog.resolve("55555555555555555555555555555555").unwrap(), make_plan(&held_llm, "c-llm-ask", &blob_b.sha256, 8192), Some(acquire_grant(JobPriority::Interactive, "c-llm-ask")), None).is_err());
+        wait_pred(Box::new(|| lease_counts(&writer) == (0, 0)));
+        assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-resident-dit")));
+
+        // 4. Foreground Strassen run switching constructions evicts unrelated idle preload first.
+        wait_idle();
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-bg-preload", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-bg-preload"), &[]).expect("prewarm bg");
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        wait_idle();
+        released.lock().unwrap().clear();
+
+        let rec_fg = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "run-fg-qwen", digest: "sha256:run-fg-qwen",
+            invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let fg_plan = make_plan(&held_strassen, "c-fg-qwen", &blob_b.sha256, 8192);
+        let rec_fg = engine.bind_prepared(&rec_fg.id, rec_fg.invocation.clone(), &fg_plan.id, Default::default(), None).unwrap();
+        let fg_spec = pool.build_job_spec(&engine, &rec_fg, &held_strassen, &fg_plan);
+        pool.submit_gpu_run(&engine, &rec_fg, catalog.resolve("44444444444444444444444444444444").unwrap(), fg_plan, fg_spec, None).unwrap();
+        wait_pred(Box::new(|| engine.get(&rec_fg.id).unwrap().state == State::Completed));
+        assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-bg-preload")));
+        wait_pred(Box::new(|| lease_counts(&writer) == (1, 8192)));
+        wait_idle();
+        pool.evict_idle().expect("final evict");
+        assert_eq!(lease_counts(&writer), (0, 0));
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn p1_10_build_job_spec_advertises_nonzero_vram_demand_and_guards_tier1_coresidency() {
+        use crate::scheduler::{Core, types::{Command, Event}};
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg48: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg48.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "GPU 0".into(), device_uuid: "GPU-vram-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 48 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let pool48 = Pool::new(&dir.path().join("pool48"), cfg48.clone(), store.clone()).expect("pool48");
+        pool48.host_budget.set_budget_bytes(128 * GIB);
+        let mut cfg6 = cfg48;
+        cfg6.gpu_memory_limit = Some(6 * GIB);
+        let pool6 = Pool::new(&dir.path().join("pool6"), cfg6, store.clone()).expect("pool6");
+        pool6.host_budget.set_budget_bytes(128 * GIB);
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+        let bin = dir.path().join("dummy-bin");
+        fs::write(&bin, b"stub").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let gens_dir = dir.path().join("gens");
+        let h3 = api::builtins::find_by_application("h3:app").expect("h3 builtin");
+        crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "77777777777777777777777777777777", "_/qwen-chat", "0.30.0", &h3.interface_value(), "sha256:llm", &crate::native_executor::NativeExecutor::Llm(bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let (held_h3, held_llm) = (catalog.resolve("66666666666666666666666666666666").unwrap(), catalog.resolve("77777777777777777777777777777777").unwrap());
+        let accept = |id: &str, prio: api::machine::RequestPriority| {
+            engine.accept_runs("u", vec![crate::journal::Accepting {
+                id, digest: &format!("sha256:{id}"),
+                invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus: 1, priority: prio, ..Default::default() },
+                objects: &[], spec: b"{}",
+            }], false).unwrap().into_iter().next().unwrap().unwrap().0
+        };
+        let mk_plan = |held: &HeldGeneration, bytes: u64| {
+            let mut p = Plan {
+                id: format!("p-{bytes}"), construction: format!("c-{bytes}"), executor: String::new(), executor_binary: None,
+                installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                sources: vec![], unbound: BTreeMap::new(), degree: 1,
+            };
+            p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            p
+        };
+
+        let h3_spec = pool48.build_job_spec(&engine, &accept("r-h3", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
+        let llm_32g = pool48.build_job_spec(&engine, &accept("r-llm32", api::machine::RequestPriority::Interactive), &held_llm, &mk_plan(&held_llm, 32 * GIB));
+        let llm_8g = pool48.build_job_spec(&engine, &accept("r-llm8", api::machine::RequestPriority::Interactive), &held_llm, &mk_plan(&held_llm, 8 * GIB));
+        assert_eq!((h3_spec.per_rank_vram_bytes, llm_32g.per_rank_vram_bytes, llm_8g.per_rank_vram_bytes), (4 * GIB, 32 * GIB, 8 * GIB));
+        let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
+        let llm_cap6 = pool6.build_job_spec(&engine, &accept("r-llm-6g", api::machine::RequestPriority::Interactive), &held_llm, &mk_plan(&held_llm, 32 * GIB));
+        assert_eq!((h3_cap6.per_rank_vram_bytes, llm_cap6.per_rank_vram_bytes), (4 * GIB, (6 * GIB) * 3 / 4));
+
+        // Verify Tier-1 co-residency refuses 32 GiB LLM when only 24 GiB is free (P1-10), while 8 GiB fits.
+        let g0 = PhysicalGpuId::new("GPU-vram-0");
+        let setup_core = || {
+            let mut c = Core::new();
+            let _ = c.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
+            let _ = c.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
+            let _ = c.apply(Tick(10), Event::SubmitJob(h3_spec.clone()));
+            let _ = c.apply(Tick(11), Event::JobProgress { job_id: h3_spec.id, gpu: g0.clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
+            let _ = c.apply(Tick(12), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 24 * GIB, host_ram_used_bytes: 4 * GIB, ..Default::default() } });
+            c
+        };
+        let cmds32 = setup_core().apply(Tick(13), Event::SubmitJob(llm_32g.clone()));
+        assert!(!cmds32.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == llm_32g.id)));
+        assert!(cmds32.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        let cmds8 = setup_core().apply(Tick(13), Event::SubmitJob(llm_8g.clone()));
+        assert!(cmds8.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == llm_8g.id)));
+
+        pool48.stop().expect("stop pool48");
+        pool6.stop().expect("stop pool6");
     }
 
 }

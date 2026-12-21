@@ -1,22 +1,29 @@
-//! Request-input allowlist enforcement and undeclared-field stripping at engine admission (`cr-359`).
+//! Request-input allowlist enforcement, retired-field refusal, alias folding, and undeclared-field
+//! stripping at engine admission (`cr-359`, `N6`).
 //!
+//! Refuses any retired input field declared by the callable/package interface (or built-in catalog)
+//! loudly with `option_retired` and an actionable remedy instead of silently dropping it. Folds
+//! declared field aliases (e.g. H3 `duration` -> `duration_s`) before validation and stripping.
 //! Checks every file-typed position declared by a callable's interface (`Asset`, `Media`,
 //! `Prompt` references, `Pickup`, `Tree`, recursively through `Struct`, `List`, `Map`, `Union`)
 //! against the run's staged `inputs` (`RunSpec.inputs`). Any non-empty value that does not name a
 //! staged input by field key or `sha256:` digest is refused with `input_not_staged` before any
-//! executor sees the run. Undeclared fields are dropped with an `unknown_field` warning.
+//! executor sees the run. Remaining undeclared fields are dropped with an `unknown_field` warning.
 
 use std::collections::BTreeSet;
 
-use api::interface::{Struct, Type};
+use api::interface::{Field, Struct, Type};
 use executor_api::{INPUT_NOT_STAGED_CODE, parse_sha256_digest};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{journal::InputFile, objects::Refused};
 
+/// Refusal code emitted when a caller sends a retired request field (matching `calcifer::runs::bind`).
+pub(super) const OPTION_RETIRED_CODE: &str = "option_retired";
+
 /// Top-level request fields accepted across callables beside their declared interface
 /// (matching `calcifer::runs::bind`). None of these can open a file path.
-const SYSTEM_FIELDS: &[&str] = &["lora_mode", "edit_frame", "face_identity"];
+const SYSTEM_FIELDS: &[&str] = &["lora_mode", "edit_frame"];
 
 /// Standard metadata keys permitted inside a `Type::Media` wire object beside its declared `extras`.
 const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
@@ -103,30 +110,123 @@ fn is_staged(raw: &str, staged: &BTreeSet<String>) -> bool {
 }
 
 fn parse_request_schema(entry: &Value) -> Option<Struct> {
-    let req = entry.get("request")?;
-    req.get("fields")?;
-    serde_json::from_value(req.clone()).ok()
+    if let Some(req) = entry.get("request").filter(|r| r.get("fields").is_some()) {
+        return serde_json::from_value(req.clone()).ok();
+    }
+    let fields = entry.get("fields")?.clone();
+    serde_json::from_value(serde_json::json!({ "fields": fields })).ok()
 }
 
-/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`
-/// without mutating `input` (used synchronously in `Runs::draft` / `Runs::admit`).
-pub(super) fn validate_request_inputs(
+fn lookup_retired_field(doc: &Value, key: &str) -> Option<String> {
+    let map = doc.get("retired_fields")?.as_object()?;
+    let val = map.get(key).or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))?;
+    val.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn check_retired_fields(
+    interface: Option<&Value>,
     entry: &Value,
+    package: Option<&str>,
+    declared_fields: &[Field],
+    obj: &Map<String, Value>,
+) -> Result<(), Refused> {
+    let ep_name = api::interface::name(entry).unwrap_or_default().trim();
+    let iface_pkg = interface.and_then(|doc| doc.get("package").and_then(Value::as_str)).map(str::trim).filter(|s| !s.is_empty());
+    let primary_pkg = package.map(str::trim).filter(|s| !s.is_empty()).or(iface_pkg);
+    let target_for = |pkg: Option<&str>| match (pkg, ep_name) {
+        (Some(p), ep) if !ep.is_empty() => Some(format!("{p}/{ep}")),
+        (Some(p), _) => Some(p.to_owned()),
+        (None, ep) if !ep.is_empty() => Some(ep.to_owned()),
+        _ => None,
+    };
+    let primary_target = target_for(primary_pkg);
+    let iface_target = (iface_pkg != primary_pkg).then(|| target_for(iface_pkg)).flatten();
+
+    for key in obj.keys() {
+        if declared_fields.iter().any(|f| f.name == *key) {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let reason = lookup_retired_field(entry, key)
+            .or_else(|| interface.and_then(|doc| lookup_retired_field(doc, key)))
+            .or_else(|| primary_target.as_deref().and_then(|t| api::builtins::retired_field_reason(t, &lower)))
+            .or_else(|| iface_target.as_deref().and_then(|t| api::builtins::retired_field_reason(t, &lower)))
+            .or_else(|| primary_pkg.and_then(|p| api::calcifer::tool::retired_option_reason(p, &lower)))
+            .or_else(|| iface_pkg.filter(|p| Some(*p) != primary_pkg).and_then(|p| api::calcifer::tool::retired_option_reason(p, &lower)))
+            .or_else(|| api::calcifer::tool::retired_option_reason("", &lower));
+        if let Some(reason) = reason {
+            let remedy = api::calcifer::tool::retired_option_remedy(&lower);
+            let detail = if reason.contains(remedy) { reason } else { format!("{reason} {remedy}") };
+            let message = match primary_target.as_deref() {
+                Some(t) => format!("{t}: {detail}"),
+                None => detail,
+            };
+            return Err(Refused { code: OPTION_RETIRED_CODE, message, locked: None });
+        }
+    }
+    Ok(())
+}
+
+fn fold_field_key(schema: &Struct, key: &str) -> Result<Option<String>, Refused> {
+    if schema.fields.iter().any(|f| f.name == key) {
+        return Ok(None);
+    }
+    let by_name: Vec<&str> = schema.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(key)).map(|f| f.name.as_str()).collect();
+    let matches = if !by_name.is_empty() {
+        by_name
+    } else {
+        schema.fields.iter().filter(|f| f.aliases().any(|a| a.eq_ignore_ascii_case(key))).map(|f| f.name.as_str()).collect()
+    };
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some((*one).to_owned())),
+        _ => Err(Refused { code: "invalid_request", message: format!("{key:?} folds onto more than one declared field"), locked: None }),
+    }
+}
+
+fn fold_request_aliases(schema: &Struct, obj: &mut Map<String, Value>) -> Result<(), Refused> {
+    let renames: Vec<(String, String)> = obj
+        .keys()
+        .filter_map(|key| match fold_field_key(schema, key) {
+            Ok(Some(canonical)) => Some(Ok((key.clone(), canonical))),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (old_key, canonical) in renames {
+        if let Some(val) = obj.remove(&old_key) {
+            obj.entry(canonical).or_insert(val);
+        }
+    }
+    Ok(())
+}
+
+/// Validate retired fields, declared aliases, and all file-typed fields in `input` against
+/// `entry`'s declared interface (and optional package-level `interface` / `package` name) without
+/// mutating `input` (used synchronously in `Runs::draft` / `Runs::admit`).
+pub(super) fn validate_request_inputs_with_interface(
+    interface: Option<&Value>,
+    entry: &Value,
+    package: Option<&str>,
     input: &Value,
     inputs: &[InputFile],
 ) -> Result<(), Refused> {
-    let Some(schema) = parse_request_schema(entry) else {
-        return Ok(());
-    };
     let Some(obj) = input.as_object() else {
         return Ok(());
     };
+    let schema = parse_request_schema(entry);
+    let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
+    check_retired_fields(interface, entry, package, declared, obj)?;
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    let mut folded = obj.clone();
+    fold_request_aliases(&schema, &mut folded)?;
     let staged = build_staged_set(inputs);
     let mut ignored = Vec::new();
     for field in &schema.fields {
-        if let Some(val) = obj.get(&field.name) {
-            let mut cloned = val.clone();
-            check_value(&field.ty, &mut cloned, &field.name, &staged, false, &mut ignored)?;
+        if let Some(val) = folded.get_mut(&field.name) {
+            check_value(&field.ty, val, &field.name, &staged, false, &mut ignored)?;
         } else if let Type::Prompt(spec) = field.ty.plain() {
             check_prompt_min_references(spec, None, &field.name)?;
         }
@@ -134,19 +234,37 @@ pub(super) fn validate_request_inputs(
     Ok(())
 }
 
-/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`,
-/// and strip any undeclared fields from `input`, returning their dotted paths for warning output.
-pub(super) fn validate_and_strip_request(
+/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`
+/// without mutating `input`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_request_inputs(
     entry: &Value,
+    input: &Value,
+    inputs: &[InputFile],
+) -> Result<(), Refused> {
+    validate_request_inputs_with_interface(None, entry, None, input, inputs)
+}
+
+/// Refuse retired fields loudly (`option_retired`), fold declared field aliases onto their
+/// canonical names, validate all file-typed fields in `input` against `entry`'s declared interface
+/// and `inputs`, and strip remaining undeclared fields from `input` for warning output.
+pub(super) fn validate_and_strip_request_with_interface(
+    interface: Option<&Value>,
+    entry: &Value,
+    package: Option<&str>,
     input: &mut Value,
     inputs: &[InputFile],
 ) -> Result<Vec<String>, Refused> {
-    let Some(schema) = parse_request_schema(entry) else {
-        return Ok(Vec::new());
-    };
     let Some(obj) = input.as_object_mut() else {
         return Ok(Vec::new());
     };
+    let schema = parse_request_schema(entry);
+    let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
+    check_retired_fields(interface, entry, package, declared, obj)?;
+    let Some(schema) = schema else {
+        return Ok(Vec::new());
+    };
+    fold_request_aliases(&schema, obj)?;
     let staged = build_staged_set(inputs);
     let mut ignored = Vec::new();
 
@@ -170,6 +288,17 @@ pub(super) fn validate_and_strip_request(
     ignored.sort();
     ignored.dedup();
     Ok(ignored)
+}
+
+/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`,
+/// and strip any undeclared fields from `input`, returning their dotted paths for warning output.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_and_strip_request(
+    entry: &Value,
+    input: &mut Value,
+    inputs: &[InputFile],
+) -> Result<Vec<String>, Refused> {
+    validate_and_strip_request_with_interface(None, entry, None, input, inputs)
 }
 
 /// Format the unknown-field warning string for dropped undeclared fields.
@@ -673,5 +802,73 @@ mod tests {
         let mut valid = json!({"prompt": {"text": "Turn <hero>", "references": [{"key": "hero", "type": "image", "file": img.digest}]}});
         validate_request_inputs(entry, &valid, std::slice::from_ref(&img)).unwrap();
         assert!(validate_and_strip_request(entry, &mut valid, &[img]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_retired_instructions_and_h3_multi_beat_fields_loudly_at_engine_admission() {
+        // 1. Qwen-Image 2: `instructions` and `keep_unchanged` refuse loudly with `option_retired`.
+        let qwen_iface = api::builtins::find("qwen-image-2").expect("qwen-image-2").interface_value();
+        let qwen_entry = api::interface::entrypoint(&qwen_iface, "generate").expect("qwen generate");
+        for mut payload in [
+            json!({"instructions": "red lighthouse on rocky coast"}),
+            json!({"prompt": "lighthouse", "keep_unchanged": true}),
+        ] {
+            let e_draft = validate_request_inputs_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &payload, &[]).unwrap_err();
+            let e_prep = validate_and_strip_request_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &mut payload, &[]).unwrap_err();
+            assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE));
+            assert!(e_prep.message.contains("prompt"), "{}", e_prep.message);
+        }
+
+        // 2. MiniMax-H3: `instructions`, `summary`, `beats`, `soundscape`, `music`, `face_identity`.
+        let h3_iface = api::builtins::find("minimax-h3").expect("minimax-h3").interface_value();
+        for ep in ["generate", "edit"] {
+            let h3_entry = api::interface::entrypoint(&h3_iface, ep).expect("h3 ep");
+            for (k, v) in [
+                ("instructions", json!("ocean waves")),
+                ("summary", json!({"text": "ocean waves"})),
+                ("beats", json!([{"duration": 5, "description": "waves"}])),
+                ("soundscape", json!("surf")),
+                ("music", json!("ambient")),
+                ("face_identity", json!({"mode": "strict"})),
+            ] {
+                let mut payload = json!({ k: v });
+                let e_draft = validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &payload, &[]).unwrap_err();
+                let e_prep = validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).unwrap_err();
+                assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE), "key={k} ep={ep}");
+                if matches!(k, "summary" | "beats" | "soundscape" | "music") {
+                    assert!(e_prep.message.contains("prompt") && e_prep.message.contains("duration_s"), "{}", e_prep.message);
+                }
+            }
+        }
+
+        // 3. Package-level `retired_fields` on a custom manifest also refuses loudly.
+        let custom_iface = json!({
+            "format": "cozy.package/1", "package": "acme/demo",
+            "retired_fields": { "legacy_prompt": "The `legacy_prompt` field was retired; pass `prompt`." },
+            "functions": [{ "name": "run", "request": { "fields": [{ "name": "prompt", "type": "str" }] } }]
+        });
+        let custom_entry = api::interface::entrypoint(&custom_iface, "run").expect("custom run");
+        let err = validate_and_strip_request_with_interface(Some(&custom_iface), custom_entry, Some("acme/demo"), &mut json!({"legacy_prompt": "hi"}), &[]).unwrap_err();
+        assert_eq!(err.code, OPTION_RETIRED_CODE);
+        assert!(err.message.contains("legacy_prompt"), "{}", err.message);
+    }
+
+    #[test]
+    fn folds_declared_aliases_like_h3_duration_at_engine_admission_without_warning() {
+        let h3_iface = api::builtins::find("minimax-h3").expect("minimax-h3").interface_value();
+        let h3_entry = api::interface::entrypoint(&h3_iface, "generate").expect("h3 generate");
+
+        let mut payload = json!({"prompt": "ocean waves at dusk", "duration": 10.0, "bogus_extra": 123});
+        validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &payload, &[]).expect("draft ok");
+        let ignored = validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).expect("prepare ok");
+        assert_eq!(ignored, vec!["bogus_extra".to_owned()]);
+        assert_eq!(payload["duration_s"], json!(10.0));
+        assert!(payload.get("duration").is_none() && payload.get("bogus_extra").is_none());
+
+        // Exact canonical spelling wins when both `duration_s` and `duration` are sent.
+        let mut both = json!({"prompt": "ocean waves", "duration_s": 12.0, "duration": 6.0});
+        assert!(validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut both, &[]).expect("both ok").is_empty());
+        assert_eq!(both["duration_s"], json!(12.0));
+        assert!(both.get("duration").is_none());
     }
 }
