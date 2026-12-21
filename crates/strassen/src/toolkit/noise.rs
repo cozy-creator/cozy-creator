@@ -1,5 +1,4 @@
-//! Deterministic PRNGs matching PyTorch CPU (`MT19937` + ATen Box-Muller), Philox4x32-10,
-//! explicit legacy SplitMix64 (`DeterministicNormalRng`), and legacy xorshift64*
+//! Deterministic PRNGs matching PyTorch CPU (`MT19937` + ATen Box-Muller) and Philox4x32-10
 //! (`strassen::toolkit::noise`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero global mutable RNG state, and zero hardcoded model
@@ -306,136 +305,19 @@ impl Philox4x32Rng {
     }
 }
 
-/// Explicit SplitMix64 + Box-Muller PRNG for legacy parity where required.
-#[derive(Debug, Clone)]
-pub struct SplitMix64Rng {
-    state: u64,
-    spare: Option<f64>,
-}
-
-impl SplitMix64Rng {
-    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-
-    pub const fn new(seed: u64) -> Self {
-        Self {
-            state: seed,
-            spare: None,
-        }
-    }
-
-    #[inline]
-    pub fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(Self::GAMMA);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        let out = Self::mix(self.state);
-        self.state = self.state.wrapping_add(Self::GAMMA);
-        out
-    }
-
-    #[inline]
-    fn next_open_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) * (1.0_f64 / ((1u64 << 53) as f64))
-    }
-
-    pub fn randn_f32(&mut self, count: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(count);
-        while out.len() < count {
-            if let Some(s) = self.spare.take() {
-                out.push(s as f32);
-                continue;
-            }
-            let u1 = self.next_open_unit();
-            let u2 = self.next_open_unit();
-            let r = (-2.0_f64 * u1.ln()).sqrt();
-            let theta = std::f64::consts::TAU * u2;
-            out.push((r * theta.cos()) as f32);
-            if out.len() < count {
-                out.push((r * theta.sin()) as f32);
-            } else {
-                self.spare = Some(r * theta.sin());
-            }
-        }
-        out
-    }
-}
-
-/// Legacy xorshift64* + Box-Muller PRNG reproducing Cozy 0.28 (`54bf79feb5`
-/// `deterministic_gaussian_f32` / `flux2_app::deterministic_gaussian_bf16`) bit-for-bit.
-#[derive(Debug, Clone)]
-pub struct Xorshift64StarRng {
-    state: u64,
-    spare: Option<f64>,
-}
-
-impl Xorshift64StarRng {
-    const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-    const ZERO_FALLBACK: u64 = 0x517c_c1b7_2722_0a95;
-    const MULT: u64 = 0x2545_f491_4f6c_dd1d;
-
-    pub const fn new(seed: u64) -> Self {
-        let s = seed.wrapping_add(Self::GAMMA);
-        let state = if s == 0 { Self::ZERO_FALLBACK } else { s };
-        Self { state, spare: None }
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        self.state.wrapping_mul(Self::MULT)
-    }
-
-    #[inline]
-    fn next_open_unit(&mut self) -> f64 {
-        let s = self.next_u64();
-        (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
-    }
-
-    #[inline]
-    pub fn randn_f32(&mut self, count: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(count);
-        while out.len() < count {
-            if let Some(s) = self.spare.take() {
-                out.push(s as f32);
-                continue;
-            }
-            let (u1, u2) = (self.next_open_unit(), self.next_open_unit());
-            let (r, theta) = ((-2.0_f64 * u1.ln()).sqrt(), std::f64::consts::TAU * u2);
-            out.push((r * theta.cos()) as f32);
-            if out.len() < count {
-                out.push((r * theta.sin()) as f32);
-            } else {
-                self.spare = Some(r * theta.sin());
-            }
-        }
-        out
-    }
-}
-
-/// Legacy Cozy 0.28 (`54bf79feb5`) xorshift64* + Box-Muller standard-normal vector.
-pub fn legacy_xorshift64star_gaussian_f32(seed: u64, count: usize) -> Vec<f32> {
-    Xorshift64StarRng::new(seed).randn_f32(count)
-}
-
-/// Legacy Cozy 0.28 (`54bf79feb5` `DeterministicNormalRng`) SplitMix64 + Box-Muller vector.
-pub fn legacy_deterministic_normal_f32(seed: u64, count: usize) -> Vec<f32> {
-    SplitMix64Rng::new(seed).randn_f32(count)
+/// SplitMix64's output function, used to derive child stream seeds.
+#[inline]
+const fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 #[derive(Debug, Clone)]
 enum NoiseBackend {
     TorchCpu(TorchCpuRng),
     Philox(Philox4x32Rng),
-    SplitMix64(SplitMix64Rng),
-    Xorshift64Star(Xorshift64StarRng),
 }
 
 /// Unified, zero-global-state Strassen noise generator (`strassen::noise::Noise`).
@@ -462,22 +344,6 @@ impl Noise {
         }
     }
 
-    /// Construct an explicit SplitMix64 + Box-Muller generator (`DeterministicNormalRng` parity).
-    pub fn splitmix64(seed: u64) -> Self {
-        Self {
-            seed,
-            backend: NoiseBackend::SplitMix64(SplitMix64Rng::new(seed)),
-        }
-    }
-
-    /// Construct a legacy xorshift64* + Box-Muller generator (`54bf79feb5` saved-seed parity).
-    pub fn xorshift64star(seed: u64) -> Self {
-        Self {
-            seed,
-            backend: NoiseBackend::Xorshift64Star(Xorshift64StarRng::new(seed)),
-        }
-    }
-
     /// Seed that initialized this generator.
     #[inline]
     pub const fn seed(&self) -> u64 {
@@ -487,9 +353,9 @@ impl Noise {
     /// Derive a deterministic, domain-separated child generator for `(domain, step)` without
     /// mutating the parent stream.
     pub fn stream(&self, domain: &str, step: u64) -> Self {
-        let mut h = SplitMix64Rng::mix(self.seed ^ step.rotate_left(17));
+        let mut h = mix64(self.seed ^ step.rotate_left(17));
         for &b in domain.as_bytes() {
-            h = SplitMix64Rng::mix(h ^ u64::from(b));
+            h = mix64(h ^ u64::from(b));
         }
         match &self.backend {
             NoiseBackend::TorchCpu(_) => Self::torch_cpu(h),
@@ -497,8 +363,6 @@ impl Noise {
                 seed: h,
                 backend: NoiseBackend::Philox(Philox4x32Rng::with_subsequence(h, step)),
             },
-            NoiseBackend::SplitMix64(_) => Self::splitmix64(h),
-            NoiseBackend::Xorshift64Star(_) => Self::xorshift64star(h),
         }
     }
 
@@ -507,8 +371,6 @@ impl Noise {
         match &mut self.backend {
             NoiseBackend::TorchCpu(rng) => rng.randn_f32(count),
             NoiseBackend::Philox(rng) => rng.randn_f32(count),
-            NoiseBackend::SplitMix64(rng) => rng.randn_f32(count),
-            NoiseBackend::Xorshift64Star(rng) => rng.randn_f32(count),
         }
     }
 
@@ -627,16 +489,11 @@ mod tests {
     }
 
     #[test]
-    fn philox_splitmix_and_child_streams_are_deterministic_and_distinct() {
+    fn philox_and_child_streams_are_deterministic_and_distinct() {
         let p1 = Noise::philox(123).randn_f32(64);
         let p2 = Noise::philox(123).randn_f32(64);
         assert_eq!(p1, p2);
         assert_ne!(p1, Noise::philox(124).randn_f32(64));
-
-        let s1 = Noise::splitmix64(123).randn_f32(64);
-        let s2 = Noise::splitmix64(123).randn_f32(64);
-        assert_eq!(s1, s2);
-        assert_ne!(s1, p1);
 
         let parent = Noise::torch_cpu(99);
         let c_a = parent.stream("latent", 0).randn_f32(16);
@@ -660,51 +517,5 @@ mod tests {
         let mut n_bf16 = Noise::torch_cpu(42);
         let t_bf16 = n_bf16.randn_tensor(&ctx, [2, 8], DType::Bf16).unwrap();
         assert_eq!(t_bf16.dtype(), DType::Bf16);
-    }
-
-    #[test]
-    fn legacy_rngs_match_54bf79feb5_vectors_bit_for_bit() {
-        let box_muller = |count: usize, mut u01: Box<dyn FnMut() -> f64>| -> Vec<u32> {
-            let mut out = Vec::with_capacity(count);
-            while out.len() < count {
-                let (r, th) = ((-2.0 * u01().ln()).sqrt(), std::f64::consts::TAU * u01());
-                out.push(((r * th.cos()) as f32).to_bits());
-                if out.len() < count {
-                    out.push(((r * th.sin()) as f32).to_bits());
-                }
-            }
-            out
-        };
-        let seeds = [
-            0u64, 42, 42 ^ 0x464c_5558_3200_0001, 42 ^ 0x464c_5558_3300_0001,
-            42 ^ 0x5157_454e_3200_0001, 42 ^ 0x4b52_4541_3200_0001,
-            0u64.wrapping_sub(0x9e37_79b9_7f4a_7c15),
-        ];
-        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        for seed in seeds {
-            for count in [1usize, 7, 16, 65] {
-                let mut xs = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                if xs == 0 {
-                    xs = 0x517c_c1b7_2722_0a95;
-                }
-                let want_x = box_muller(count, Box::new(move || {
-                    xs ^= xs >> 12; xs ^= xs << 25; xs ^= xs >> 27;
-                    (((xs.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
-                }));
-                assert_eq!(bits(Noise::xorshift64star(seed).randn_f32(count)), want_x);
-                assert_eq!(bits(legacy_xorshift64star_gaussian_f32(seed, count)), want_x);
-
-                let mut sm = seed;
-                let want_s = box_muller(count, Box::new(move || {
-                    let mut z = sm.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    sm = sm.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    ((((z ^ (z >> 31)) >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
-                }));
-                assert_eq!(bits(Noise::splitmix64(seed).randn_f32(count)), want_s);
-                assert_eq!(bits(legacy_deterministic_normal_f32(seed, count)), want_s);
-            }
-        }
     }
 }
