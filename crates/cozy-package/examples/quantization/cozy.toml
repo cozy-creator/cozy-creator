@@ -1,0 +1,44 @@
+# From the workspace root, run
+# cozy package build crates/cozy-package/examples/quantization --out target/recipe-demo
+# This builds the manifest only. The converter validates the actual checkpoint
+# and supported encoding at run time. This sample defines no quality guarantee.
+[package]
+name = "acme/flux-conversions"
+version = "1.0.0"
+family = "flux2"
+
+[[functions]]
+name = "quantize"
+accelerator = false
+models = [{ slot = "source", class = "Model", weights = true, required = true }]
+weights_outputs = [{ output_id = "int8" }]
+result = { input = "model" }
+
+[functions.request]
+fields = [
+    { name = "lane", type = "str" },
+    { name = "package", type = "str" },
+    { name = "release", type = "str" },
+    { name = "recipe", type = "str", default = "", wire = "optional" },
+]
+
+# Recipe names select alternatives within an output lane.
+[[recipes]]
+name = "klein_int8"
+lane = "int8"
+
+[recipes.model]
+class = "Flux2"
+component_use = { denoise = ["transformer"] }
+
+[recipes.plan]
+kind = "quantization"
+encoding = "int8.convrot"
+components = ["transformer"]
+include = ["transformer.transformer_blocks.*.attn.*.weight"]
+exclude = ["*.norm*.weight"]
+output_precision = "preserve"
+encodings = [
+    { pattern = "transformer.transformer_blocks.1.attn.to_q.weight", encoding = "fp8.rowwise" },
+    { pattern = "transformer.transformer_blocks.1.attn.to_k.weight", encoding = "int8.convrot" },
+]

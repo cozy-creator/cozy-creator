@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+mod recipes;
+
 /// Maximum `.wasm` module size (32 MiB).
 pub const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
 
@@ -27,6 +29,9 @@ pub struct CozyToml {
     pub package: CozyTomlPackage,
     #[serde(default)]
     pub functions: Vec<Value>,
+    /// Ordered `[[recipes]]` declarations in the existing `cozy.package/1` shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<Value>,
     #[serde(default)]
     pub mentions: BTreeMap<String, PromptSpec>,
     #[serde(default)]
@@ -403,6 +408,9 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
         );
     }
     doc.insert("functions".into(), Value::Array(functions));
+    if !cfg.recipes.is_empty() {
+        doc.insert("recipes".into(), Value::Array(cfg.recipes));
+    }
     if !cfg.prompting.is_empty() {
         doc.insert(
             "prompting".into(),
@@ -414,6 +422,9 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
     let mut errors = Vec::new();
     if let Err(errs) = PackageManifest::validate_for_publish(&doc_value) {
         errors.extend(errs);
+    }
+    if let Err(reason) = recipes::validate(&doc_value) {
+        errors.push(reason);
     }
     errors.extend(needs::faults(&doc_value));
     errors.extend(needs::estimate_faults(&doc_value));
