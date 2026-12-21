@@ -6563,6 +6563,12 @@ impl ExecutorSession {
                     Some((plan, primary_regime, guard))
                 }
                 Err((err, full_plan, local_plan)) => {
+                    let unresolved_summary = match &err.kind {
+                        AdmissionError::UnresolvedUnknowns { unknowns } => {
+                            Some(summarize_plan_unknowns(unknowns, Some(&tape)))
+                        }
+                        _ => None,
+                    };
                     #[cfg(test)]
                     {
                         self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
@@ -6575,9 +6581,9 @@ impl ExecutorSession {
                     let _ = (full_plan, local_plan);
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    let detail = format_admission_error_detail(&err);
+                    let detail = format_admission_error_detail(&err, unresolved_summary.as_deref());
                     if let AdmissionError::UnresolvedUnknowns { unknowns } = &err.kind {
-                        let summary = summarize_plan_unknowns(unknowns);
+                        let summary = unresolved_summary.as_deref().unwrap_or_default();
                         tracing::error!(
                             construction = %invoke.construction,
                             request_id = %invoke.request_id,
@@ -6607,7 +6613,15 @@ impl ExecutorSession {
                             "DevicePrepPlan admission refused invoke"
                         );
                     }
-                    return invoke_admission_error_to_frame(err, invoke.request_id, &variant_name, block_count, peak, t0);
+                    return invoke_admission_error_to_frame_with_summary(
+                        err,
+                        unresolved_summary.as_deref(),
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        peak,
+                        t0,
+                    );
                 }
             }
         } else {
@@ -7447,26 +7461,34 @@ fn record_device_uuid_on_ctx(ctx: &GpuDeviceResidency, dev: i32, worker_state: &
 }
 
 /// Maximum number of distinct unresolved `PlanUnknown` causes included in admission logs/frames.
-const MAX_PLAN_UNKNOWN_SUMMARY_CAUSES: usize = 5;
+const MAX_PLAN_UNKNOWN_SUMMARY_CAUSES: usize = 3;
 
-/// Group distinct `(category, reason)` entries from [`AdmissionError::UnresolvedUnknowns`] with
-/// occurrence counts and earliest `op_index` (strictly plan metadata: op names, vendor plan tags,
-/// shapes/dtypes — zero user prompts or filesystem paths).
-fn summarize_plan_unknowns(unknowns: &[PlanUnknown]) -> String {
+/// Group distinct `(category, op_name, descriptor, reason)` entries from
+/// [`AdmissionError::UnresolvedUnknowns`] with occurrence counts and earliest `op_index` (top 3
+/// distinct causes; strictly plan metadata: op index, op name, descriptor tag, shapes/dtypes —
+/// zero user prompts or filesystem paths).
+fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) -> String {
     if unknowns.is_empty() {
         return String::new();
     }
     struct Group<'a> {
         category: &'a str,
+        op_name: Option<&'a str>,
+        descriptor: Option<&'a str>,
         reason: &'a str,
         count: usize,
         first_op_index: Option<usize>,
         first_seen: usize,
     }
-    let mut index_by_key: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut index_by_key: HashMap<(&str, Option<&str>, Option<&str>, &str), usize> = HashMap::new();
     let mut groups: Vec<Group<'_>> = Vec::new();
     for (seen_idx, unk) in unknowns.iter().enumerate() {
-        let key = (unk.category.as_str(), unk.reason.as_str());
+        let tape_op = tape.and_then(|t| unk.op_index.and_then(|idx| t.ops.get(idx)));
+        let op_name = tape_op.map(|o| o.op_name.as_str()).filter(|s| !s.is_empty());
+        let descriptor = tape_op
+            .and_then(|o| o.vendor_plan_tag.as_deref())
+            .filter(|s| !s.is_empty());
+        let key = (unk.category.as_str(), op_name, descriptor, unk.reason.as_str());
         if let Some(&gi) = index_by_key.get(&key) {
             let g = &mut groups[gi];
             g.count += 1;
@@ -7478,6 +7500,8 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown]) -> String {
             index_by_key.insert(key, gi);
             groups.push(Group {
                 category: unk.category.as_str(),
+                op_name,
+                descriptor,
                 reason: unk.reason.as_str(),
                 count: 1,
                 first_op_index: unk.op_index,
@@ -7488,13 +7512,17 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown]) -> String {
     groups.sort_by_key(|g| (std::cmp::Reverse(g.count), g.first_seen));
     let mut parts = Vec::with_capacity(groups.len().min(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES));
     for g in groups.iter().take(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES) {
-        match g.first_op_index {
-            Some(op_idx) => parts.push(format!(
-                "{}x [{} first_op={op_idx}] {}",
-                g.count, g.category, g.reason
-            )),
-            None => parts.push(format!("{}x [{}] {}", g.count, g.category, g.reason)),
+        let mut meta = vec![g.category.to_owned()];
+        if let Some(op_idx) = g.first_op_index {
+            meta.push(format!("op_index={op_idx}"));
         }
+        if let Some(op_name) = g.op_name {
+            meta.push(format!("op={op_name}"));
+        }
+        if let Some(desc) = g.descriptor {
+            meta.push(format!("descriptor={desc}"));
+        }
+        parts.push(format!("{}x [{}] {}", g.count, meta.join(" "), g.reason));
     }
     let remaining = groups.len().saturating_sub(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES);
     let mut summary = parts.join("; ");
@@ -7504,20 +7532,56 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown]) -> String {
     summary
 }
 
-fn format_admission_error_detail(err: &DeviceAdmissionError) -> String {
+fn format_admission_error_detail(
+    err: &DeviceAdmissionError,
+    precomputed_summary: Option<&str>,
+) -> String {
     match &err.kind {
         AdmissionError::UnresolvedUnknowns { unknowns } if !unknowns.is_empty() => {
-            format!("{err}: {}", summarize_plan_unknowns(unknowns))
+            let summary = precomputed_summary
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    std::borrow::Cow::Owned(summarize_plan_unknowns(unknowns, None))
+                });
+            format!("{err}: {summary}")
         }
         _ => err.to_string(),
     }
 }
 
-fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String, variant_name: &str, block_count: usize, verified_peak: u64, t0: Instant) -> io::Result<Frame> {
+#[cfg(test)]
+fn invoke_admission_error_to_frame(
+    err: DeviceAdmissionError,
+    request_id: String,
+    variant_name: &str,
+    block_count: usize,
+    verified_peak: u64,
+    t0: Instant,
+) -> io::Result<Frame> {
+    invoke_admission_error_to_frame_with_summary(
+        err,
+        None,
+        request_id,
+        variant_name,
+        block_count,
+        verified_peak,
+        t0,
+    )
+}
+
+fn invoke_admission_error_to_frame_with_summary(
+    err: DeviceAdmissionError,
+    unresolved_summary: Option<&str>,
+    request_id: String,
+    variant_name: &str,
+    block_count: usize,
+    verified_peak: u64,
+    t0: Instant,
+) -> io::Result<Frame> {
     if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) {
         return invoke_error_to_frame(map_strassen_invoke_err(Error::OutOfMemory(err.to_string())), request_id, variant_name, block_count, verified_peak, t0);
     }
-    let message = format_admission_error_detail(&err);
+    let message = format_admission_error_detail(&err, unresolved_summary);
     let fields = match &err.kind {
         AdmissionError::DeviceBusy { required_bytes, usable_bytes, total_bytes, .. } => json!({
             "retryable": true,
@@ -7525,10 +7589,15 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
             "usable_vram_bytes": usable_bytes,
             "total_vram_bytes": total_bytes,
         }),
-        AdmissionError::UnresolvedUnknowns { unknowns } => json!({
-            "unresolved_count": unknowns.len(),
-            "unresolved_summary": summarize_plan_unknowns(unknowns),
-        }),
+        AdmissionError::UnresolvedUnknowns { unknowns } => {
+            let summary = unresolved_summary
+                .map(str::to_owned)
+                .unwrap_or_else(|| summarize_plan_unknowns(unknowns, None));
+            json!({
+                "unresolved_count": unknowns.len(),
+                "unresolved_summary": summary,
+            })
+        }
         _ => Value::Null,
     };
     Ok(Frame {
@@ -17135,34 +17204,67 @@ mod tests {
 
     #[test]
     fn summarize_plan_unknowns_groups_distinct_causes_and_surfaces_in_admission_frame() {
-        assert_eq!(summarize_plan_unknowns(&[]), "");
+        assert_eq!(summarize_plan_unknowns(&[], None), "");
+        let mut tape = DryRunTape::new("diag-test");
+        let sdpa_tag = "sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16";
+        let conv_tag = "conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3";
         let mk = |op: usize, r: &str| PlanUnknown {
             op_index: Some(op),
             category: "vendor_workspace".into(),
             reason: r.into(),
         };
-        let mut unknowns: Vec<PlanUnknown> = (0..40)
-            .map(|i| mk(3 + i, "vendor plan `sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16` for op `sdpa` declined"))
-            .chain((0..20).map(|i| mk(100 + i, "vendor plan `conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3` for op `conv2d` declined")))
-            .collect();
-        for (idx, r) in [(200, "cause-c"), (201, "cause-c"), (202, "cause-d"), (203, "cause-e"), (204, "cause-f"), (205, "cause-g")] {
+        let mut unknowns = Vec::new();
+        for _ in 0..40 {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new("sdpa", vec![vec![1, 24, 4096, 128]], vec![vec![1, 24, 4096, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(sdpa_tag));
+            unknowns.push(mk(idx, "cuDNN declined shape"));
+        }
+        for _ in 0..20 {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new("conv2d", vec![vec![1, 128, 128, 128]], vec![vec![1, 128, 128, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(conv_tag));
+            unknowns.push(mk(idx, "cuDNN conv declined"));
+        }
+        for (op_name, tag, r) in [
+            ("conv3d", "conv3d:n=1", "cause-c"),
+            ("conv3d", "conv3d:n=1", "cause-c"),
+            ("sdpa_causal", "sdpa:causal=1", "cause-d"),
+            ("conv2d_f16", "conv2d:dtype=f16", "cause-e"),
+        ] {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new(op_name, vec![vec![1]], vec![vec![1]], strassen::tensor::DType::Bf16).with_vendor_plan(tag));
             unknowns.push(mk(idx, r));
         }
 
-        let summary = summarize_plan_unknowns(&unknowns);
-        assert!(summary.starts_with("40x [vendor_workspace first_op=3] vendor plan `sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16` for op `sdpa` declined; 20x [vendor_workspace first_op=100] vendor plan `conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3` for op `conv2d` declined; 2x [vendor_workspace first_op=200] cause-c; 1x [vendor_workspace first_op=202] cause-d; 1x [vendor_workspace first_op=203] cause-e"), "unexpected summary: {summary}");
-        assert!(summary.ends_with("; ... (+2 more distinct cause(s))"), "unexpected suffix: {summary}");
+        let summary = summarize_plan_unknowns(&unknowns, Some(&tape));
+        assert_eq!(
+            summary,
+            format!(
+                "40x [vendor_workspace op_index=0 op=sdpa descriptor={sdpa_tag}] cuDNN declined shape; \
+                 20x [vendor_workspace op_index=40 op=conv2d descriptor={conv_tag}] cuDNN conv declined; \
+                 2x [vendor_workspace op_index=60 op=conv3d descriptor=conv3d:n=1] cause-c; \
+                 ... (+2 more distinct cause(s))"
+            )
+        );
 
         let err = DeviceAdmissionError {
             kind: AdmissionError::UnresolvedUnknowns { unknowns },
             gpu_id: Some(0),
             gpu_uuid: None,
         };
-        let frame = invoke_admission_error_to_frame(err, "req-unk-diag".into(), "qwen-image-2", 60, 0, Instant::now()).unwrap();
+        let frame = invoke_admission_error_to_frame_with_summary(
+            err,
+            Some(&summary),
+            "req-unk-diag".into(),
+            "qwen-image-2",
+            60,
+            0,
+            Instant::now(),
+        )
+        .unwrap();
         let outcome = frame.outcome.as_ref().expect("outcome");
         assert_eq!(outcome.code, "unresolved_plan_unknowns");
-        assert!(outcome.message.contains("66 unresolved unknown(s)") && outcome.message.contains("40x [vendor_workspace first_op=3]") && outcome.message.contains("20x [vendor_workspace first_op=100]"));
-        assert_eq!(frame.fields["unresolved_count"], json!(66));
+        assert!(outcome.message.contains("64 unresolved unknown(s)") && outcome.message.contains("op_index=0 op=sdpa") && outcome.message.contains(sdpa_tag) && outcome.message.contains("20x [vendor_workspace op_index=40 op=conv2d"));
+        assert_eq!(frame.fields["unresolved_count"], json!(64));
         assert_eq!(frame.fields["unresolved_summary"], json!(summary));
     }
 

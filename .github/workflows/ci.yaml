@@ -193,11 +193,11 @@ jobs:
         if: matrix.lib_only_packages != ''
         run: |
           set -euo pipefail
-          cargo test --locked ${{ matrix.lib_only_packages }} --lib
+          cargo test --locked --no-fail-fast ${{ matrix.lib_only_packages }} --lib
       - name: Run ${{ matrix.description }} unit & integration tests
         run: |
           set -euo pipefail
-          cargo test --locked --lib --tests ${{ matrix.packages }}
+          cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
       - name: Run strassen-kernels CUDA C-ABI loader & tamper unit tests (cc only, no nvcc)
         if: matrix.shard == 'core'
         run: |
@@ -236,7 +236,7 @@ jobs:
         if: matrix.shard == 'video-image'
         run: |
           set -euo pipefail
-          cargo test --locked -p qwen-lm --lib --tests --bin qwen-bench
+          cargo test --locked --no-fail-fast -p qwen-lm --lib --tests --bin qwen-bench
 
   check-macos:
     name: Cross-OS Rust workspace check (macOS arm64)
