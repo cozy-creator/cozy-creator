@@ -1967,7 +1967,9 @@ impl BackgroundPrewarmCoordinator {
             return;
         }
 
-        let declared = crate::plugin_host::DeclaredTransformer::selections(&bindings, "");
+        let Ok(declared) = crate::plugin_host::DeclaredTransformer::selections(&bindings, "") else {
+            return;
+        };
         // Open checkpoints and resolve primary DiT model + optional text encoder companion.
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
@@ -3825,7 +3827,10 @@ impl ExecutorSession {
             .iter()
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
-        let declared = crate::plugin_host::DeclaredTransformer::selections(&bindings, &construction_application);
+        let declared = match crate::plugin_host::DeclaredTransformer::selections(&bindings, &construction_application) {
+            Ok(declared) => declared,
+            Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+        };
         if bindings.is_empty() {
             if self.has_quantize_entrypoint_for(construction_interface.as_ref()) {
                 self.weightless_constructions.insert(
@@ -12508,6 +12513,45 @@ mod tests {
             ("generate.models.model", "transformer", &model),
         ]);
         assert!(reply.ok, "{}", reply.detail);
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_never_inspects_a_lone_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = dir.path().join("edit.cozytensors");
+        fs::write(&edit, build_synthetic_flux2_header_cbor()).unwrap();
+        let reply = load_declared_fixture("krea_2:app", &[
+            ("image.models.edit", "transformer", &edit),
+        ]);
+        assert_eq!(reply.code, "weight_validation_failed", "{}", reply.detail);
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_prewarm_never_detects_a_companion_as_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flux.cozytensors");
+        fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
+        for (app, binding_path, resolved) in [
+            ("flux_2:app", "generate.models.model", true),
+            ("krea_2:app", "image.models.vae", false),
+        ] {
+            let session = ExecutorSession::new(ServerConfig::default());
+            let coord = session.prewarm_coordinator();
+            let ctx = coord.ctx.lock().unwrap().clone();
+            let prewarm = executor_api::Prewarm {
+                construction: "probe".into(),
+                models: vec![Binding {
+                    application: app.into(),
+                    model_binding_path: binding_path.into(),
+                    snapshot: path.to_string_lossy().into_owned(),
+                    ..Binding::default()
+                }],
+                level: executor_api::Level::Ram,
+                ..Default::default()
+            };
+            coord.run_prewarm(0, prewarm, ctx, Arc::new(AtomicBool::new(false)));
+            assert_eq!(coord.is_resolved("probe"), resolved, "{binding_path}");
+        }
     }
 
     #[test]

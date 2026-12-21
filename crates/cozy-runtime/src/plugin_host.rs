@@ -487,23 +487,30 @@ impl DeclaredTransformer {
     pub(crate) fn selections(
         bindings: &[&executor_api::Binding],
         fallback_app: &str,
-    ) -> BTreeMap<usize, Self> {
-        bindings.iter().enumerate().filter_map(|(index, binding)| {
+    ) -> Result<BTreeMap<usize, Self>> {
+        let mut required_by = None;
+        let selections: BTreeMap<_, _> = bindings.iter().enumerate().filter_map(|(index, binding)| {
             let app = if binding.application.is_empty() { fallback_app } else { &binding.application };
             let spec = cozy_model_catalog::find_spec_by_application(app)?;
             let load = transformer_loader(TransformerSource::Package(spec))?;
             let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
             let entry = spec.entrypoint(function)?;
-            let direct = entry.slots.unwrap_or(spec.slots).iter().find(|s| s.name == name);
+            let direct_slots = entry.slots.unwrap_or(spec.slots);
+            let promoted_slots = entry.calls.iter()
+                .filter(|call| spec.matches_id(call.package))
+                .flat_map(|call| call.models);
+            if direct_slots.iter().chain(promoted_slots.clone())
+                .any(|slot| slot.primary_transformer_component().is_some())
+            {
+                required_by = Some((spec.id, entry.name));
+            }
+            let direct = direct_slots.iter().find(|s| s.name == name);
             let component = if let Some(slot) = direct {
                 slot.primary_transformer_component()?
             } else {
                 // Engine can promote a same-package child slot onto the parent.
                 // Accept only a role shared by all matching declarations.
-                let mut promoted = entry.calls.iter()
-                    .filter(|call| spec.matches_id(call.package))
-                    .flat_map(|call| call.models)
-                    .filter(|slot| slot.name == name);
+                let mut promoted = promoted_slots.filter(|slot| slot.name == name);
                 let first = promoted.next()?;
                 let component = first.primary_transformer_component()?;
                 if !promoted.all(|slot| slot.class == first.class
@@ -513,7 +520,15 @@ impl DeclaredTransformer {
                 component
             };
             Some((index, Self { spec, load, component }))
-        }).collect()
+        }).collect();
+        // A prewarm hint may carry only the companions of an on-demand
+        // network. Never run the legacy detector on those checkpoints.
+        if selections.is_empty() && let Some((package, function)) = required_by {
+            return Err(Error::Weights(format!(
+                "{package}/{function} requires a main checkpoint, only companions were supplied"
+            )));
+        }
+        Ok(selections)
     }
 
     /// The primary layout is resolved by the caller for admission. Validate
@@ -4535,8 +4550,8 @@ mod tests {
                 };
                 let mut companion = binding.clone();
                 companion.model_binding_path = format!("{}.models.turbo_lora", call.name);
-                assert!(DeclaredTransformer::selections(&[&companion], "").is_empty());
-                let selections = DeclaredTransformer::selections(&[&companion, &binding], "");
+                assert!(DeclaredTransformer::selections(&[&companion], "").is_err());
+                let selections = DeclaredTransformer::selections(&[&companion, &binding], "").unwrap();
                 assert_eq!(selections.len(), 1);
                 let direct = &selections[&1];
                 let mut components = header.components().to_vec();
