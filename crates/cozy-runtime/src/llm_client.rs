@@ -4493,15 +4493,19 @@ impl SharedLlmClientCache {
     ) {
         let (needs_load, will_release_old) =
             client_needs_gpu_load(cached_client.as_deref(), config);
-        // A TE the shared daemon still holds for another construction loads without new VRAM.
+        // Weights the daemon still holds for another construction (same fingerprint, no LoRA)
+        // load without new VRAM, so relief must not demote them or anything else.
         let needs_load = needs_load
-            && !config.model_snapshot.as_deref().is_some_and(|snap| {
-                self.has_loaded_text_encoder(
-                    snap,
-                    config.model_component.as_deref().unwrap_or(""),
-                    config.weights_fingerprint.as_deref(),
-                )
-            });
+            && !(config.lora_snapshot.is_none()
+                && config.weights_fingerprint.as_deref().is_some_and(|fp| {
+                    !fp.is_empty()
+                        && self
+                            .warm_resident_tes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|e| e.weights_fingerprint.as_deref() == Some(fp))
+                }));
         let cached_client_ref = cached_client.as_deref();
         let mmproj_loaded = cached_client_ref.is_some_and(|c| c.mmproj_loaded);
         if !needs_load && !(has_visual_inputs && !mmproj_loaded) {
