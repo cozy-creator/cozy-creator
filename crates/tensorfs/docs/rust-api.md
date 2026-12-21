@@ -48,7 +48,7 @@ available locally before returning. This does not unpack weights, load a GPU or 
 snapshot folder.
 
 Rust network operations use your runtime. With a lazy checkpoint, call `download` for
-the required selection before synchronous `read`, `asset` or `export_files` operations.
+the required selection before synchronous `read` or `asset` operations.
 Only the placement `source` fetches on its own, on the process runtime.
 
 A borrowed component follows Rust's ordinary borrow rules. Clone the `Component` if it
@@ -220,11 +220,7 @@ part, and `decode: true` an encoded tensor's logical bytes. An encoded tensor wi
 returns `Invalid` naming its roles; a role with `decode` is also `Invalid`.
 
 These direct configuration, file and tensor reads are the normal cozytensors integration
-path. `export_files(Some(directory))` is only a convenience for libraries that require
-filenames: it writes configuration and supporting files, never weights, and returns
-`PathBuf`. `export_files(None)` writes them to a folder the cache manages and evicts like its
-other entries. Native consumers, including our Runtime, do not need that step. The I/O calls
-return `Result`.
+path. The I/O calls return `Result`.
 Selections control exactly which component/tensor/part/asset bytes are fetched, including
 when other model data happens to be present in the cache.
 

@@ -27,66 +27,6 @@ pub(crate) mod metal_ggml;
 mod tokenizer_regex;
 mod v1;
 
-/// Transitional compatibility shim for untouched `plugin*.rs` / `strassen-model` callers.
-/// New code must use [`crate::diffusion`] or the owning model crate's schedule directly.
-#[deprecated(
-    note = "use `strassen::diffusion` (or the owning model crate's schedule) instead of `strassen::scheduler`"
-)]
-#[allow(deprecated)]
-pub mod scheduler {
-    pub use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum FlowScheduleKind {
-        Flux2Empirical { image_tokens: usize, turbo: bool },
-    }
-
-    pub fn build_schedule(kind: FlowScheduleKind, steps: usize) -> Vec<f64> {
-        const TURBO_SIGMAS: [f64; 8] = [
-            1.0, 0.6509, 0.4374, 0.2932, 0.1893, 0.1108, 0.0495, 0.00031,
-        ];
-        match kind {
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens,
-                turbo,
-            } => crate::toolkit::diffusion::TimestepSchedule::empirical_mu(
-                steps,
-                image_tokens,
-                turbo.then_some(&TURBO_SIGMAS[..]),
-            )
-            .into_sigmas(),
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub struct MossSnappedSchedule {
-        pub num_train_timesteps: usize,
-        pub shift: f64,
-        pub training_shift: f64,
-    }
-
-    impl Default for MossSnappedSchedule {
-        fn default() -> Self {
-            Self {
-                num_train_timesteps: 1000,
-                shift: 5.0,
-                training_shift: 1.0,
-            }
-        }
-    }
-
-    impl MossSnappedSchedule {
-        pub fn sigmas(&self, steps: usize) -> Vec<f64> {
-            crate::toolkit::diffusion::TimestepSchedule::snapped_grid(
-                steps,
-                self.num_train_timesteps,
-                self.shift,
-                self.training_shift,
-            )
-            .into_sigmas()
-        }
-    }
-}
 pub mod author;
 pub mod exec;
 pub mod toolkit;

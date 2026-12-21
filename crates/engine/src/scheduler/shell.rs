@@ -866,7 +866,7 @@ impl NodeScheduler {
         *self.wake.write().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_preemption_event_hook(&self, hook: PreemptionEventHook) {
         *self.preemption_hook.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }

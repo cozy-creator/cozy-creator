@@ -32,7 +32,7 @@ use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeTileConfig};

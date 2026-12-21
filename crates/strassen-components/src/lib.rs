@@ -34,12 +34,6 @@ pub mod hires;
 pub mod manifest;
 pub mod media;
 pub mod rope;
-/// Transitional compatibility shim for untouched `plugin.rs` callers (`flux-2`, `moss-image`).
-/// New code must use [`strassen::diffusion`] directly.
-#[deprecated(note = "use `strassen::diffusion` instead of `strassen_components::schedule`")]
-pub mod schedule {
-    pub use strassen::diffusion::truncate_schedule_for_denoise;
-}
 pub mod vae;
 pub mod vision;
 

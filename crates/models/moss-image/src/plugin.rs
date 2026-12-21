@@ -39,12 +39,12 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::RopeTable;
-use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::fixture::noise_start_latent_bf16;
 use strassen_components::rope::persist_rope;
-use strassen_components::schedule::truncate_schedule_for_denoise;
+use strassen::diffusion::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
@@ -76,7 +76,7 @@ use crate::{
     MOSS_CONTROL_NEGATIVE, MOSS_CONTROL_VISION_MAX_PIXELS, MOSS_DEFAULT_GUIDANCE,
     MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_MEGAPIXELS,
     MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MOSS_MAX_STEPS, MOSS_MAX_TEXT_TOKENS,
-    MOSS_PATCH_PX, MOSS_REFERENCE_EDGE, MossImageConfig, compile_layout_prompt,
+    MOSS_PATCH_PX, MOSS_REFERENCE_EDGE, MossImageConfig, MossSnappedSchedule, compile_layout_prompt,
     resolve_moss_edit_dimensions,
 };
 
