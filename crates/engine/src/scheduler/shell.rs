@@ -4786,4 +4786,36 @@ mod tests {
         assert!(w3.stderr_tail.is_empty() && !w3.to_string().contains(CANARY) && !w3.to_string().contains("PROJECT_BETA_LOAD_STDERR"));
         sched.stop();
     }
+
+    #[test]
+    fn oversized_host_ram_job_fails_immediately_through_scheduler_shell() {
+        let spawner = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 6 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(24 * GIB)), spawner).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(900),
+                priority: JobPriority::Interactive,
+                model_key: "qwen-32b-q8".into(),
+                allowed_widths: vec![1],
+                independent_borrower_path: true,
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: 37 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta { request_id: "pro46-oversized".into(), ..Default::default() },
+            JobAction::OnDispatch(Box::new(move |res| {
+                let _ = tx.send(res);
+            })),
+        );
+        let err = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("immediate failure reply")
+            .err()
+            .expect("must fail upfront");
+        assert!(err.contains("insufficient host RAM"), "unexpected error: {err}");
+        sched.stop();
+    }
 }
