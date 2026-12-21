@@ -34,7 +34,7 @@ use super::schema::{
 };
 use crate::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use crate::metrics::dinov2::NativeDinov2Scorer;
-use crate::metrics::edit_probe::{EditProbeConfig, probe_copy_paste_against_refs};
+use crate::metrics::edit_probe::verbatim_input_copy;
 use crate::metrics::face_id::NativeFaceIdScorer;
 use crate::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
@@ -388,14 +388,7 @@ pub fn score_record_if_needed(
             score.ms_ssim = Some(round4(cp.ms_ssim));
             score.psnr_db = Some(round2(cp.psnr_db));
             if check_copy_paste_guard {
-                let probe_hit = probe_copy_paste_against_refs(
-                    &ref_imgs,
-                    &out_img,
-                    &EditProbeConfig::default(),
-                )
-                .is_ok_and(|summary| summary.is_copy_paste);
-                let verbatim_copy =
-                    probe_hit || (cp.ssim_luma >= 0.96 && cp.frac_changed <= 0.03);
+                let verbatim_copy = verbatim_input_copy(&ref_imgs, &out_img);
                 score.copy_paste_detected = Some(verbatim_copy);
                 if verbatim_copy
                     && !score
@@ -2187,6 +2180,43 @@ mod tests {
             warm_times_s: vec![1.0],
             width: Some(32),
             worker_sha: None,
+        }
+    }
+
+    #[test]
+    fn cached_edits_keep_near_matches_diagnostic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        let mut rgb = vec![0; 100 * 100 * 3];
+        for (i, value) in rgb.iter_mut().enumerate() {
+            *value = (i % 128) as u8;
+        }
+        let store = |pixels: &[u8]| {
+            let png = strassen_media::encode_png_rgb(pixels, 100, 100).unwrap();
+            cache.put_blob_bytes(&png, "png").unwrap()
+        };
+        let (sha, blob) = store(&rgb);
+        let mut record = base_record("edited", "paint", "rc/0.30.0");
+        record.ref_sha256s.push(sha);
+        record.ref_paths.push(blob);
+        let case: PromptCase = serde_json::from_value(json!({
+            "id":"paint", "title":"local edit", "category":"edit",
+            "prompt":"Paint a white square", "ref_paths":record.ref_paths
+        })).unwrap();
+        for copied in [true, false] {
+            if !copied {
+                for y in 0..10 {
+                    rgb[y * 300..y * 300 + 30].fill(255);
+                }
+            }
+            let (sha, blob) = store(&rgb);
+            record.output_sha256 = Some(sha);
+            record.output_blob = Some(blob);
+            let (score, _) = score_record_if_needed(
+                &cache, &record, Some(&case), &BenchScorers::none(), true
+            ).unwrap().unwrap();
+            assert!(score.ssim.unwrap() > 0.97);
+            assert_eq!(score.copy_paste_detected, Some(copied));
         }
     }
 

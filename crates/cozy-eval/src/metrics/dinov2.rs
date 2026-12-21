@@ -84,9 +84,10 @@ pub fn dinov2_shortest_edge_resize_hw(
     } else {
         (src_height, src_width)
     };
-    let new_long =
-        (((shortest_edge as f64) * (long as f64) / (short as f64)).round() as usize)
-            .max(shortest_edge);
+    // Transformers 4.52.4 image_transforms.get_resize_output_image_size
+    // uses int(shortest_edge * long / short), before the BiT center crop.
+    let new_long = usize::try_from((shortest_edge as u128 * long as u128) / short as u128)
+        .map_err(|_| EvalError::Config("DINOv2 resize dimension overflow".into()))?;
     let (new_h, new_w) = if src_width <= src_height {
         (new_long, shortest_edge)
     } else {

@@ -950,7 +950,7 @@ pub fn extract_quoted_text(prompt: &str) -> Vec<String> {
             }
             if let Some(end) = found {
                 let trimmed = buf.trim();
-                if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                if !trimmed.is_empty() {
                     out.push(trimmed.to_owned());
                 }
                 i = end + 1;
@@ -1010,6 +1010,36 @@ fn ocr_token_matches(obs_tok: &str, exp_tok: &str) -> bool {
     false
 }
 
+/// Reserve each observed span once. Prefer longer phrases before their substrings,
+/// then earlier targets, preserving the original report order. A target beyond
+/// the bounded OCR window may not earn an exact hit from a truncated prefix.
+fn exact_ocr_spans(targets: &[String], words: &[&str]) -> Vec<bool> {
+    let mut order: Vec<_> = targets.iter().enumerate().collect();
+    order.sort_by_key(|(_, target)| std::cmp::Reverse(target.split_whitespace().count()));
+    let mut exact = vec![false; targets.len()];
+    let mut used = vec![false; words.len()];
+    for (i, target) in order {
+        let phrase = normalize_ocr_text(target);
+        let phrase = strip_outer_sentence_punct(&phrase);
+        let wanted: Vec<_> = phrase.split_whitespace().collect();
+        let n = wanted.len();
+        if n == 0 || n > words.len() || phrase.chars().count() > MAX_OCR_CHARS {
+            continue;
+        }
+        for (start, window) in words.windows(n).enumerate() {
+            let reservation = &mut used[start..start+n];
+            if !reservation.contains(&true) && window.iter().zip(&wanted)
+                .all(|(word, expected)| ocr_token_matches(word, expected))
+            {
+                reservation.fill(true);
+                exact[i] = true;
+                break;
+            }
+        }
+    }
+    exact
+}
+
 /// Score extracted OCR text against `expected_targets` using case-insensitive normalized
 /// Levenshtein similarity, word-boundary exact phrase match, and punctuation-aware multiset
 /// exact word accuracy.
@@ -1043,7 +1073,8 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
     let mut total_expected_words = 0usize;
     let mut matched_expected_words = 0usize;
 
-    for target in expected_targets {
+    let exact = exact_ocr_spans(expected_targets, &obs_words);
+    for (target, hit) in expected_targets.iter().zip(exact) {
         let exp_norm_raw = normalize_ocr_text(target);
         let exp_norm_stripped = strip_outer_sentence_punct(&exp_norm_raw).to_owned();
         let exp_norm: String = exp_norm_stripped.chars().take(MAX_OCR_CHARS).collect();
@@ -1072,31 +1103,7 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
             }
         }
 
-        if exp_norm.is_empty() {
-            per_target.push(OcrTargetScore {
-                expected: target.clone(),
-                best_match: String::new(),
-                edit_distance: 0,
-                normalized_levenshtein: 1.0,
-                exact_match: true,
-            });
-            sum_lev += 1.0;
-            exact_hits += 1;
-            continue;
-        }
-
-        // Exact match on word/token boundaries (contiguous token subsequence), so `"cat"` does
-        // NOT falsely match `"scattered"` while `"hello"` DOES match `"hello, world!"` and
-        // `"WHISPERING PINES RETREAT."` matches `"whispering pines retreat"`.
-        let obs_norm_stripped = strip_outer_sentence_punct(&obs_norm);
-        let word_boundary_match = !exp_words.is_empty()
-            && obs_words.len() >= exp_words.len()
-            && obs_words.windows(exp_words.len()).any(|win| {
-                win.iter()
-                    .zip(exp_words.iter())
-                    .all(|(&o, &e)| ocr_token_matches(o, e))
-            });
-        if obs_norm == exp_norm || obs_norm_stripped == exp_norm || word_boundary_match {
+        if hit {
             per_target.push(OcrTargetScore {
                 expected: target.clone(),
                 best_match: exp_norm.clone(),

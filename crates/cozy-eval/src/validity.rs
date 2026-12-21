@@ -231,6 +231,11 @@ pub struct ItemEvalScore {
 }
 
 impl ItemEvalScore {
+    fn eligible_for_preservation(&self, any_vlm_judged: bool) -> bool {
+        !self.failure_flags.contains(&FailureFlag::VerbatimCopy)
+            && passes_preservation_gate(self.vlm.as_ref(), any_vlm_judged)
+    }
+
     /// Populate deterministic hard failure flags from the item's measured signals and thresholds.
     pub fn compute_failure_flags(&mut self, thresholds: &GateThresholds) {
         let mut flags = BTreeSet::new();
@@ -255,7 +260,7 @@ impl ItemEvalScore {
             flags.insert(FailureFlag::JudgeError);
         }
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
-        if cp_vlm {
+        if cp_vlm || self.extra_metrics.get("verbatim_input_copy") == Some(&1.0) {
             flags.insert(FailureFlag::VerbatimCopy);
         }
         if self.is_human
@@ -497,7 +502,7 @@ pub fn aggregate_report(
                     &ok_items
                         .iter()
                         .filter(|r| {
-                            r.is_human && passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged)
+                            r.is_human && r.eligible_for_preservation(any_vlm_judged)
                         })
                         .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
                         .collect::<Vec<_>>(),
@@ -505,7 +510,7 @@ pub fn aggregate_report(
                 subject_sim: MetricStats::from_values(
                     &ok_items
                         .iter()
-                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                         .filter_map(|r| r.subject_sim)
                         .collect::<Vec<_>>(),
                 ),
@@ -518,14 +523,14 @@ pub fn aggregate_report(
                 clip_i_sim: MetricStats::from_values(
                     &ok_items
                         .iter()
-                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                         .filter_map(|r| r.clip_i_sim)
                         .collect::<Vec<_>>(),
                 ),
                 dinov2_i: MetricStats::from_values(
                     &ok_items
                         .iter()
-                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                         .filter_map(|r| r.dinov2_i)
                         .collect::<Vec<_>>(),
                 ),
@@ -628,14 +633,14 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         face_id: MetricStats::from_values(
             &ok_items
                 .iter()
-                .filter(|r| r.is_human && passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter(|r| r.is_human && r.eligible_for_preservation(any_vlm_judged))
                 .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
                 .collect::<Vec<_>>(),
         ),
         subject_sim: MetricStats::from_values(
             &ok_items
                 .iter()
-                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                 .filter_map(|r| r.subject_sim)
                 .collect::<Vec<_>>(),
         ),
@@ -648,14 +653,14 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         clip_i_sim: MetricStats::from_values(
             &ok_items
                 .iter()
-                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                 .filter_map(|r| r.clip_i_sim)
                 .collect::<Vec<_>>(),
         ),
         dinov2_i: MetricStats::from_values(
             &ok_items
                 .iter()
-                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                 .filter_map(|r| r.dinov2_i)
                 .collect::<Vec<_>>(),
         ),
@@ -679,7 +684,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
             MetricStats::from_values(
                 &ok_items
                     .iter()
-                    .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                    .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                     .filter_map(|r| r.copy_paste.as_ref().map(|c| c.ssim_luma))
                     .collect::<Vec<_>>(),
             )
@@ -695,7 +700,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
             MetricStats::from_values(
                 &ok_items
                     .iter()
-                    .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                    .filter(|r| r.eligible_for_preservation(any_vlm_judged))
                     .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
                     .collect::<Vec<_>>(),
             )
@@ -1526,7 +1531,14 @@ pub fn compare_reports(
                     _ => None,
                 }
             };
-        let vlm_overall = compare_opt_metric("vlm_overall", &base.vlm_overall, &cand.vlm_overall);
+        // The default rubric stores SC twice for old report readers.
+        // Keep its stricter configured tolerance without casting a second vote.
+        let alias = baseline.protocol.vlm_preset == "viescore" && candidate.protocol.vlm_preset == "viescore";
+        let vlm_overall = if alias {
+            None
+        } else {
+            compare_opt_metric("vlm_overall", &base.vlm_overall, &cand.vlm_overall)
+        };
         let vlm_sc = compare_opt_metric("vlm_sc", &base.vlm_sc, &cand.vlm_sc);
         let face_id = compare_opt_metric("face_id", &base.face_id, &cand.face_id);
         let _subject_sim = compare_opt_metric("subject_sim", &base.subject_sim, &cand.subject_sim);
@@ -1609,13 +1621,23 @@ pub fn compare_reports(
             }
         }
 
-        if let Some(ref d) = vlm_sc
-            && d.delta < -cfg.max_vlm_sc_drop
-        {
-            regressions.push(format!(
-                "{model}: VIEScore SC dropped {:.2} -> {:.2} ({:+.2})",
-                d.baseline, d.candidate, d.delta
-            ));
+        let sc_limit = if alias {
+            cfg.max_vlm_sc_drop.min(cfg.max_vlm_overall_drop)
+        } else {
+            cfg.max_vlm_sc_drop
+        };
+        if let Some(ref d) = vlm_sc {
+            if d.delta < -sc_limit {
+                regressions.push(format!(
+                    "{model}: VIEScore SC dropped {:.2} -> {:.2} ({:+.2})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if alias && d.delta > sc_limit {
+                improvements.push(format!(
+                    "{model}: VIEScore SC improved {:.2} -> {:.2} ({:+.2})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
         }
 
         if let Some(ref d) = face_id {
