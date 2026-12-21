@@ -2146,6 +2146,10 @@ impl GraphBuilder {
         id
     }
 
+    pub(crate) fn state_desc(&self, id: StateId) -> Option<&TensorDesc> {
+        self.states.get(id.index()).map(|state| &state.desc)
+    }
+
     /// Query the current version of a declared state.
     pub fn state_version(&self, state: StateId) -> Option<u64> {
         self.state_versions.get(&state).copied()

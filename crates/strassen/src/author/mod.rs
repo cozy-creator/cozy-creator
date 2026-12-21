@@ -19,7 +19,7 @@ pub mod pipeline;
 pub mod tiling;
 
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Value, WeightMeta,
+    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
 };
 pub use pipeline::compile_plan_for;
