@@ -2590,7 +2590,7 @@ mod tests {
         let bg_small_bytes = b"speculative carry_ahead object";
         std::fs::write(&bg_small, bg_small_bytes).unwrap();
         let bg_small_digest = sha256(bg_small_bytes);
-        let before_transferred = machine.identity.lifecycle.transferred_ms();
+        let before_transferred = machine.identity().lifecycle.transferred_ms();
         let bg_landed = machine
             .put_objects_with_background(
                 vec![(bg_small_digest, bg_small_bytes.len() as u64, bg_small)],
@@ -2600,7 +2600,7 @@ mod tests {
             .unwrap();
         assert_eq!(bg_landed.len(), 1);
         assert_eq!(
-            machine.identity.lifecycle.transferred_ms(),
+            machine.identity().lifecycle.transferred_ms(),
             before_transferred,
             "background put_objects must not advance lifecycle.transferred()"
         );
@@ -2620,7 +2620,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            machine.identity.lifecycle.transferred_ms(),
+            machine.identity().lifecycle.transferred_ms(),
             before_transferred,
             "background write_object must not advance lifecycle.transferred()"
         );
@@ -2637,7 +2637,7 @@ mod tests {
         assert_eq!(landed.len(), 1);
         assert_eq!(v1::held_bytes(&landed[0].ranges), small_bytes.len() as u64);
         assert!(
-            machine.identity.lifecycle.transferred_ms() > before_transferred,
+            machine.identity().lifecycle.transferred_ms() > before_transferred,
             "non-background put_objects must advance lifecycle.transferred()"
         );
 
