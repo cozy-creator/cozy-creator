@@ -156,28 +156,48 @@ impl ReadOnlyStore {
         Checkpoint::from_read_only(Objects::ReadOnly(self.inner.clone()), id, hdr, repo_files)
     }
 
+    fn wrap_view(&self, ck: cozytensors::store::Checkpoint, own: &[Vec<u8>]) -> Checkpoint {
+        let (id, hdr, repo_files) = ck.into_opened_parts();
+        let own_map: BTreeMap<String, Arc<[u8]>> =
+            own.iter().map(|b| (ObjectRef::of(b).sha256, Arc::from(b.as_slice()))).collect();
+        Checkpoint::from_read_only(
+            Objects::ReadOnlyMemory { store: self.inner.clone(), own: Arc::new(own_map) },
+            id,
+            hdr,
+            repo_files,
+        )
+    }
+
     pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
         Ok(self.wrap(self.inner.checkpoint(header)?))
+    }
+
+    pub fn checkpoint_unvalidated(&self, header: &ObjectRef) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.checkpoint_unvalidated(header)?))
     }
 
     pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
         Ok(self.wrap(self.inner.at_checkpoint(tree)?))
     }
 
+    pub fn at_checkpoint_unvalidated(&self, tree: &ObjectRef) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.at_checkpoint_unvalidated(tree)?))
+    }
+
     pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
         Ok(self.wrap(self.inner.checkpoint_by_digest(sha256)?))
     }
 
+    pub fn checkpoint_by_digest_unvalidated(&self, sha256: &str) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.checkpoint_by_digest_unvalidated(sha256)?))
+    }
+
     pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        let (id, hdr, repo_files) = self.inner.view(header, own)?.into_opened_parts();
-        let own_map: BTreeMap<String, Arc<[u8]>> =
-            own.iter().map(|b| (ObjectRef::of(b).sha256, Arc::from(b.as_slice()))).collect();
-        Ok(Checkpoint::from_read_only(
-            Objects::ReadOnlyMemory { store: self.inner.clone(), own: Arc::new(own_map) },
-            id,
-            hdr,
-            repo_files,
-        ))
+        Ok(self.wrap_view(self.inner.view(header, own)?, own))
+    }
+
+    pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
+        Ok(self.wrap_view(self.inner.view_unvalidated(header, own)?, own))
     }
 }
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use clap::Parser;
 use crate::allocator::{AccountingBackend, AllocatorBridge};
 use crate::engine::EngineConfig;
-use crate::loader::GgufMetadataPlan;
+use crate::loader::{open_checkpoint_by_id_read_only, GgufMetadataPlan};
 use crate::mmproj::{checkpoint_has_bundled_mmproj, checkpoint_has_vision_encoder};
 use crate::server::ExecutorServer;
 use tensorfs::store::{Checkpoint, ReadOnlyStore};
@@ -345,13 +345,7 @@ fn resolve_store_checkpoint(
 ) -> Result<(Checkpoint, String), String> {
     let store = ReadOnlyStore::open(store_dir).map_err(|e| format!("open store: {e}"))?;
     if let Some(hdr) = header_id {
-        let hex = hdr.strip_prefix("sha256:").unwrap_or(hdr);
-        if !tensorfs::format::is_digest(hex) {
-            return Err(format!("checkpoint id `{hdr}` is not a 64-hex sha256 digest"));
-        }
-        let ck = store
-            .checkpoint_by_digest(hex)
-            .map_err(|e| format!("open checkpoint `{hdr}`: {e}"))?;
+        let ck = open_checkpoint_by_id_read_only(&store, hdr)?;
         return Ok((ck, hdr.to_owned()));
     }
     if let Some(name) = model_ref {
@@ -361,9 +355,7 @@ fn resolve_store_checkpoint(
             .ok_or_else(|| format!("model ref `{name}` not found in {}", store_dir.display()))?;
         let root = latest_model_root(&model)
             .ok_or_else(|| format!("model ref `{name}` has no checkpoint roots"))?;
-        let ck = store
-            .checkpoint(root)
-            .map_err(|e| format!("open checkpoint {}: {e}", root.id()))?;
+        let ck = open_checkpoint_by_id_read_only(&store, &root.id())?;
         return Ok((ck, root.id()));
     }
     let refs = store
@@ -377,9 +369,7 @@ fn resolve_store_checkpoint(
     }
     match roots.as_slice() {
         [(_name, root)] => {
-            let ck = store
-                .checkpoint(root)
-                .map_err(|e| format!("open checkpoint {}: {e}", root.id()))?;
+            let ck = open_checkpoint_by_id_read_only(&store, &root.id())?;
             Ok((ck, root.id()))
         }
         [] => Err(format!(
@@ -807,5 +797,28 @@ mod tests {
                 .expect_err("stub build without --features llama must fail self-check");
             assert!(err.contains("--features llama"), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn resolve_store_checkpoint_accepts_q4_0_and_mxfp4_by_header_and_ref() {
+        use crate::loader::test_q4_0_mxfp4_fixture;
+        use tensorfs::format::Model;
+        use tensorfs::store::StoreWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut writer = StoreWriter::open_exclusive(dir.path()).expect("open writer");
+        writer
+            .complete_reconciliation(&std::collections::BTreeSet::new(), &std::collections::BTreeSet::new())
+            .expect("reconcile");
+        let (header_ref, _, tree_ref) = test_q4_0_mxfp4_fixture(&mut writer);
+
+        let mut model = Model::new("user/q4-mxfp4");
+        model.checkpoints.push(tree_ref);
+        writer.store().update_ref("user/q4-mxfp4", |_| Some(model)).expect("update ref");
+
+        let store_dir = dir.path().to_path_buf();
+        assert_eq!(resolve_store_checkpoint(&store_dir, Some(&header_ref.id()), None).unwrap().0.id(), &header_ref);
+        assert_eq!(resolve_store_checkpoint(&store_dir, None, Some("user/q4-mxfp4")).unwrap().0.id(), &header_ref);
+        assert_eq!(resolve_store_checkpoint(&store_dir, None, None).unwrap().0.id(), &header_ref);
     }
 }

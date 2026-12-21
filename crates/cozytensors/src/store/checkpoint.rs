@@ -1141,4 +1141,67 @@ mod tests {
         assert_eq!((online.read("enc", "w").unwrap(), online.asset("enc", "tok.json").unwrap()), (miss_chunk[..16].to_vec(), miss_tok));
         assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn readonly_store_unvalidated_accepts_llm_schemes_while_validated_refuses() {
+        use crate::format::{Encoding, Part};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("llm-store");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(store_root.join("format"), format!("{STORE_FORMAT_STR}\n")).unwrap();
+
+        let mut chunk = vec![0u8; 12288];
+        (chunk[8192], chunk[8193]) = (127, 127);
+        let chunk_ref = write_blob(&store_root, &chunk);
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "LlamaForCausalLM"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "q4.weight".into(), dtype: Dtype::F32, shape: vec![2, 32],
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "ggml.q4_0".into(),
+                                params: BTreeMap::from([("block_size".into(), FormatValue::Int(32))]),
+                            },
+                            parts: vec![Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 1, 18], chunk: 0, offset: 0, length: 36 }],
+                        },
+                    },
+                    Tensor {
+                        key: "mx.weight".into(), dtype: Dtype::F32, shape: vec![2, 32],
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "mxfp4".into(),
+                                params: BTreeMap::from([("block_size".into(), FormatValue::Int(32)), ("transposed".into(), FormatValue::Bool(false))]),
+                            },
+                            parts: vec![
+                                Part { role: "weight".into(), dtype: Dtype::F4, shape: vec![2, 32], chunk: 0, offset: 4096, length: 32 },
+                                Part { role: "scale".into(), dtype: Dtype::F8_E8M0, shape: vec![2, 1], chunk: 0, offset: 8192, length: 2 },
+                            ],
+                        },
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        ).unwrap();
+        let hdr_bytes = header.to_cbor().unwrap();
+        let hdr_ref = write_blob(&store_root, &hdr_bytes);
+        let tree_ref = write_blob(&store_root, &Tree::of("q4_0", hdr_ref.clone(), &BTreeMap::new()).unwrap().to_json().unwrap());
+
+        let ro = ReadOnlyStore::open(&store_root).unwrap();
+        for err in [ro.checkpoint(&hdr_ref), ro.open_canonical_checkpoint(&hdr_ref), ro.at_checkpoint(&tree_ref), ro.checkpoint_by_digest(&hdr_ref.sha256), ro.checkpoint_by_digest(&tree_ref.sha256), ro.view(&hdr_bytes, &[])] {
+            assert!(err.unwrap_err().to_string().contains("ggml.q4_0"));
+        }
+        for ck in [ro.checkpoint_unvalidated(&hdr_ref).unwrap(), ro.at_checkpoint_unvalidated(&tree_ref).unwrap(), ro.checkpoint_by_digest_unvalidated(&hdr_ref.sha256).unwrap(), ro.checkpoint_by_digest_unvalidated(&tree_ref.sha256).unwrap(), ro.view_unvalidated(&hdr_bytes, &[]).unwrap()] {
+            assert_eq!(ck.read("model", "mx.weight").unwrap().len(), 2 * 32 * 4);
+            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q4_0"));
+        }
+    }
 }
