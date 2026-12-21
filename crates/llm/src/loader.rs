@@ -13579,7 +13579,7 @@ mod tests {
     #[test]
     fn tensor_prefetcher_parallel_reads_match_direct_reads_byte_exact_and_recycle_buffers() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         // Create 12 distinct tensors across 2 chunks (mix of small and multi-KiB shapes).
         let mut chunk0 = Vec::new();
