@@ -239,7 +239,26 @@ async fn remote_machine_show_list_and_sse_do_not_block_on_local_startup_cl1437()
     api.machines.record_test_frame("charioce", frame);
     calcifer.machine_changed();
 
-    let updated = decoded(&tokio::time::timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap());
+    // `PROJECTS.said` is a process-global broadcast channel, so concurrent tests in this binary
+    // may emit global frames (`project.vault`, `project.gone`, `projects.changed`, `tools.changed`,
+    // `appearance`) onto our `Scope::All` stream ahead of `machine.updated`. Drain any such
+    // unrelated global frames within a single 2s deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let updated = loop {
+        let chunk = tokio::time::timeout_at(deadline, body.next())
+            .await
+            .expect("remote machine.updated must arrive within 2s while local is starting")
+            .expect("SSE stream ended before machine.updated")
+            .expect("SSE frame error");
+        let ev = decoded(&chunk);
+        if ev["type"].as_str() == Some("machine.updated") {
+            break ev;
+        }
+        match ev["type"].as_str() {
+            Some("project.vault" | "project.gone" | "projects.changed" | "tools.changed" | "appearance") => continue,
+            other => panic!("unexpected SSE frame while awaiting machine.updated: {other:?} ({ev})"),
+        }
+    };
     assert_eq!(updated["type"], "machine.updated");
     assert_eq!(updated["machine"]["name"], "charioce");
 

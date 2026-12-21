@@ -674,10 +674,13 @@ mod tests {
 
     fn run_isolated_fixture(fixture: &str) {
         let root = tempfile::tempdir().unwrap();
+        let home_dir = root.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", fixture, "--nocapture"])
             .env(RC_TEST_ROOT_ENV, root.path())
-            .env("TENSORFS_HOME", root.path().join("tensorfs"))
+            .env("HOME", &home_dir)
+            .env("USERPROFILE", &home_dir)
             .output()
             .unwrap();
         assert!(
@@ -710,6 +713,16 @@ mod tests {
         // path 100% offline.
         let fake_bin = b"fake-rc-cozy-binary-for-unit-test";
         let digest = crate::runs::files::hold(fake_bin).unwrap();
+        let expected_home = platform::durable::canonical(&root.join("home")).unwrap();
+        let stored_path = crate::runs::files::held(&digest)
+            .expect("fake RC binary must be held in isolated store");
+        assert!(
+            platform::durable::canonical(&stored_path)
+                .unwrap()
+                .starts_with(&expected_home),
+            "rc test fixture must isolate TensorFS store under tempdir (got {})",
+            stored_path.display()
+        );
         let digest_str = digest.to_string();
         let sha = digest_str.strip_prefix("sha256:").unwrap().to_owned();
         let rc_minor = open();
