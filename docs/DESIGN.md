@@ -123,6 +123,12 @@ Every Rust file allowed to write `unsafe` across the entire workspace falls into
 
 > *Implemented across `cr-402`, `cr-405`–`cr-410`, `cr-415`, `cr-416`, `cr-419`, `cr-420`.*
 
+### Measuring one linear operator (ev-032)
+
+The opt-in diagnostic `strassen_model::TapRecorder::capture_linear` marks the exact input and output of one recorded linear use as graph outputs before planning, runs the forward once, and returns its ordinary outputs plus the observed tensors. The caller provides resolved content identities and grants a raw payload budget up to 4 MiB. Only contiguous, single-rank float activations are supported. Retain exported safetensors and the trusted receipt within the owning project.
+
+`LinearCapture::replay` runs a candidate graph’s selected linear operation in isolation using its precision contract and the original input bytes. It measures absolute and relative L2, 99th percentile and maximum error. Only compare timings on uninstrumented runs. This library API does not enable collection by default, authorize a precision override or establish end-to-end quality.
+
 ### Target interface for new model authors · design only
 
 Use the [model authoring contract](https://github.com/cozy-creator/tracker/blob/master/design/strassen-model-authoring.md) for the next migration. Sections 2.1 onward describe existing machinery and evidence at their cited revisions. The two-function interface and generated bindings are planned. Design approval does not start the deferred execution pilot (D17 static planning, which replaces the D1 planning in §2.4 model by model) or change release gates.

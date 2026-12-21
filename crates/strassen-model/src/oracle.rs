@@ -16,6 +16,8 @@ use thiserror::Error;
 
 use crate::error::Result;
 
+pub mod linear;
+
 /// Maximum evenly-strided float samples retained in each [`TapSample::sketch`] for cosine/PSNR.
 pub const DEFAULT_TAP_SKETCH_LEN: usize = 256;
 
