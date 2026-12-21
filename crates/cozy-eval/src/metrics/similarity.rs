@@ -139,53 +139,77 @@ pub struct PairwiseDiversityReport {
     pub mode_collapse_suspected: bool,
 }
 
-/// Compute pairwise structural and color diversity across a slice of generated images.
-pub fn compute_set_diversity(images: &[&RgbImage]) -> Result<PairwiseDiversityReport> {
-    let n = images.len();
-    if n < 2 {
-        return Ok(PairwiseDiversityReport {
-            sample_count: n,
-            pair_count: 0,
-            mean_dhash_distance: 0.0,
-            mean_hist_distance: 0.0,
-            diversity_score: 0.0,
-            mode_collapse_suspected: false,
-        });
-    }
+/// Pairwise diversity in one pass with memory independent of the set size.
+/// Each differing pair adds one to a bit's ones × zeros product. For unit
+/// histograms u, ||Σu||² = N + 2 Σ_{i<j} cos(u_i, u_j).
+pub struct DiversityAccumulator {
+    count: usize,
+    pairs: usize,
+    ones: [usize; 64],
+    histogram_sum: [f64; 96],
+}
 
-    let mut hashes = Vec::with_capacity(n);
-    let mut hists = Vec::with_capacity(n);
-    for &img in images {
-        hashes.push(dhash_64(img)?);
-        hists.push(rgb_histogram(img, 32));
-    }
-
-    let mut dhash_dist_sum = 0.0;
-    let mut hist_dist_sum = 0.0;
-    let mut pairs = 0usize;
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let hd = f64::from((hashes[i] ^ hashes[j]).count_ones()) / 64.0;
-            let hist_sim = cosine_similarity_f64(&hists[i], &hists[j]).clamp(0.0, 1.0);
-            dhash_dist_sum += hd;
-            hist_dist_sum += 1.0 - hist_sim;
-            pairs += 1;
+impl Default for DiversityAccumulator {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            pairs: 0,
+            ones: [0; 64],
+            histogram_sum: [0.0; 96],
         }
     }
+}
 
-    let denom = pairs.max(1) as f64;
-    let mean_dhash_distance = dhash_dist_sum / denom;
-    let mean_hist_distance = hist_dist_sum / denom;
-    let diversity_score = 0.65 * mean_dhash_distance + 0.35 * mean_hist_distance;
+impl DiversityAccumulator {
+    pub fn observe(&mut self, image: &RgbImage) -> Result<()> {
+        let bits = dhash_64(image)?;
+        let hist = rgb_histogram(image, 32);
+        let norm = hist.iter().map(|v| v * v).sum::<f64>().sqrt();
+        self.pairs = self
+            .pairs
+            .checked_add(self.count)
+            .ok_or_else(|| crate::EvalError::Metric("too many diversity pairs".into()))?;
+        self.count += 1;
+        for (j, count) in self.ones.iter_mut().enumerate() {
+            *count += ((bits >> j) & 1) as usize;
+        }
+        for (sum, x) in self.histogram_sum.iter_mut().zip(hist) {
+            *sum += x / norm;
+        }
+        Ok(())
+    }
 
-    Ok(PairwiseDiversityReport {
-        sample_count: n,
-        pair_count: pairs,
-        mean_dhash_distance: round4(mean_dhash_distance),
-        mean_hist_distance: round4(mean_hist_distance),
-        diversity_score: round4(diversity_score),
-        mode_collapse_suspected: diversity_score < 0.12,
-    })
+    pub fn report(&self) -> PairwiseDiversityReport {
+        let n = self.count;
+        let pairs = self.pairs;
+        let denom = pairs.max(1) as f64;
+        let differing = self.ones.iter().map(|&k| (k * (n - k)) as f64).sum::<f64>();
+        let mean_dhash_distance = differing / (64.0 * denom);
+        let sum_sq = self.histogram_sum.iter().map(|x| x * x).sum::<f64>();
+        let mean_hist_distance = if pairs == 0 {
+            0.0
+        } else {
+            (1.0 - (sum_sq - n as f64) / (2.0 * denom)).clamp(0.0, 1.0)
+        };
+        let diversity_score = 0.65 * mean_dhash_distance + 0.35 * mean_hist_distance;
+        PairwiseDiversityReport {
+            sample_count: n,
+            pair_count: pairs,
+            mean_dhash_distance: round4(mean_dhash_distance),
+            mean_hist_distance: round4(mean_hist_distance),
+            diversity_score: round4(diversity_score),
+            mode_collapse_suspected: pairs > 0 && diversity_score < 0.12,
+        }
+    }
+}
+
+/// Compute pairwise structural and color diversity across a slice of generated images.
+pub fn compute_set_diversity(images: &[&RgbImage]) -> Result<PairwiseDiversityReport> {
+    let mut set = DiversityAccumulator::default();
+    for img in images {
+        set.observe(img)?;
+    }
+    Ok(set.report())
 }
 
 /// Zero-weight pure-Rust color histogram + perceptual hash subject similarity baseline.
@@ -249,4 +273,45 @@ impl Metric for ColorHistogramScorer {
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod diversity_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_matches_brute_force_after_each_image() {
+        let mut acc = DiversityAccumulator::default();
+        let mut images: Vec<RgbImage> = Vec::new();
+        let (mut hash, mut hist, mut pairs) = (0.0, 0.0, 0usize);
+        assert_eq!(acc.report().pair_count, 0);
+        assert!(!acc.report().mode_collapse_suspected);
+        for i in 0..35 {
+            let w = 17 + (i % 7);
+            let h = 29 + (i % 5);
+            let bytes = (0..w * h * 3)
+                .map(|k| ((i + 3) * k + (k % (i + 1))) as u8)
+                .collect();
+            let img = if i % 4 == 1 {
+                images[0].clone()
+            } else {
+                RgbImage::new(w, h, bytes).unwrap()
+            };
+            acc.observe(&img).unwrap();
+            for other in &images {
+                hash += 1.0 - perceptual_hash_similarity(&img, other).unwrap();
+                hist += 1.0 - rgb_histogram_similarity(&img, other, 32);
+                pairs += 1;
+            }
+            images.push(img);
+            let got = acc.report();
+            let denom = pairs.max(1) as f64;
+            let expected = 0.65 * (hash / denom) + 0.35 * (hist / denom);
+            assert_eq!((got.sample_count, got.pair_count), (images.len(), pairs));
+            assert_eq!(got.mean_dhash_distance, round4(hash / denom));
+            assert_eq!(got.mean_hist_distance, round4(hist / denom));
+            assert_eq!(got.diversity_score, round4(expected));
+            assert_eq!(got.mode_collapse_suspected, pairs > 0 && expected < 0.12);
+        }
+    }
 }
