@@ -46,8 +46,8 @@ pub use model::{
     patchify_cosmos_latents, unpatchify_cosmos_latents,
 };
 pub use pipeline::{
-    AnimaGenerateParams, AnimaInpaintInput, AnimaNoiseSource, AnimaOutput, AnimaParityTaps,
-    AnimaPipeline, AnimaSchedule, AnimaStartImage, AnimaVae, cfg_active_at_step,
+    AnimaGenerateParams, AnimaInpaintInput, AnimaOutput, AnimaParityTaps, AnimaPipeline,
+    AnimaSchedule, AnimaStartImage, AnimaVae, cfg_active_at_step,
 };
 pub use plugin::{
     AnimaPlugin, AnimaSession, anima_text_encode_request, build_anima_graph_key,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strassen::engine::Engine;
+use strassen::noise::Noise;
 use strassen::{QuantLane, SmArch};
 use strassen::DitArchitecture;
 use strassen::tokenizer::Tokenizer;
@@ -27,7 +28,7 @@ use crate::layout::{
 use crate::model::HiDreamO1Weights;
 use crate::pipeline::{HiDreamO1GenerateParams, HiDreamO1Pipeline};
 use crate::sampling::{
-    DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamRng, UniPCSampler, unipc_schedule,
+    DEV_TIMESTEPS, DevEulerSampler, FlashSampler, UniPCSampler, noise_stream, unipc_schedule,
 };
 use crate::vision::{fast_pos_embed_interpolate, preprocess_condition_images};
 
@@ -281,8 +282,8 @@ fn samplers_unipc_flash_and_dev_euler_behave_accurately() {
 
     // 3. Flash sampler reproducibility & final step (`following == 0.0 -> denoised == x0`).
     let flash = FlashSampler::dev_default();
-    let mut rng_a = HiDreamRng::from_seed(42);
-    let mut rng_b = HiDreamRng::from_seed(42);
+    let mut rng_a = noise_stream(42);
+    let mut rng_b = noise_stream(42);
     let sample = vec![1.0_f32; 64];
     let flow = vec![0.5_f32; 64];
     let out_a = flash.step(0, &flow, &sample, &mut rng_a).unwrap();
@@ -292,6 +293,19 @@ fn samplers_unipc_flash_and_dev_euler_behave_accurately() {
     let out_last = flash.step(last_idx, &flow, &sample, &mut rng_a).unwrap();
     let expected_x0 = 1.0 - 0.5 * flash.sigmas[last_idx];
     assert!((out_last[0] - expected_x0).abs() < 1e-5);
+
+    // 4. One `torch_cpu(seed + 1)` stream draws the initial noise, then each Flash step's noise.
+    let n = sample.len();
+    let mut torch = Noise::torch_cpu(43);
+    let (want_init, want_step) = (torch.randn_f32(n), torch.randn_f32(n));
+    let mut stream = noise_stream(42);
+    assert_eq!(stream.randn_f32(n), want_init);
+    let unclipped = FlashSampler::new(&[500, 250], 1.0, 0.0);
+    let out = unclipped.step(0, &flow, &sample, &mut stream).unwrap();
+    for (k, &got) in out.iter().enumerate() {
+        let denoised = sample[k] - flow[k] * 0.5;
+        assert_eq!(got, 0.25 * want_step[k] + 0.75 * denoised);
+    }
 }
 
 #[test]

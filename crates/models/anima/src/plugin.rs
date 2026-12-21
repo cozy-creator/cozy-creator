@@ -57,8 +57,8 @@ use crate::config::{
 };
 use crate::model::CosmosTransformer3DModel;
 use crate::pipeline::{
-    AnimaGenerateParams, AnimaInpaintInput, AnimaNoiseSource, AnimaParityTaps, AnimaPipeline,
-    AnimaStartImage, AnimaVae,
+    AnimaGenerateParams, AnimaInpaintInput, AnimaParityTaps, AnimaPipeline, AnimaStartImage,
+    AnimaVae,
 };
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -506,7 +506,6 @@ impl ModelSession for AnimaSession {
 /// Strassen v1 [`ModelPlugin`] implementation for `_/anima`.
 #[derive(Debug, Clone)]
 pub struct AnimaPlugin {
-    noise_source: AnimaNoiseSource,
     use_graphs: bool,
 }
 
@@ -519,15 +518,8 @@ impl Default for AnimaPlugin {
 impl AnimaPlugin {
     pub fn new() -> Self {
         Self {
-            noise_source: AnimaNoiseSource::DeterministicNormalLegacy,
             use_graphs: true,
         }
-    }
-
-    /// Select initial latent noise PRNG (`DeterministicNormalLegacy` default vs `TorchCpu` parity).
-    pub fn with_noise_source(mut self, source: AnimaNoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     /// Enable or disable per-step CUDA Graph capture/replay (defaults to `true`).
@@ -552,7 +544,6 @@ impl AnimaPlugin {
         let attn_backend = ctx.attention_backend();
         let yield_gate = ctx.yield_gate().cloned();
         let cancel_flag = Arc::clone(ctx.cancellation());
-        let noise_source = self.noise_source;
         let use_graphs = self.use_graphs;
         let ctx_loras = Arc::clone(ctx.loras());
 
@@ -570,7 +561,6 @@ impl AnimaPlugin {
             }
             sess.pipeline.set_attn_policy(attn_policy);
             sess.pipeline.set_yield_gate(yield_gate);
-            sess.pipeline.set_noise_source(noise_source);
             sess.pipeline.graphs_enabled = use_graphs;
 
             if !ctx_loras.is_empty() {

@@ -49,8 +49,7 @@ use crate::config::{
 use crate::layout::{NormalizedBox, PlacedReference};
 use crate::model::HiDreamO1Weights;
 use crate::pipeline::{
-    HiDreamNoiseSource, HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps,
-    build_branch_graph_key,
+    HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps, build_branch_graph_key,
 };
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -470,7 +469,6 @@ impl ModelSession for HiDreamO1Session {
 /// Strassen v1 [`ModelPlugin`] implementation for `_/hidream-o1`.
 #[derive(Debug, Clone)]
 pub struct HiDreamO1Plugin {
-    noise_source: HiDreamNoiseSource,
     use_graphs: bool,
 }
 
@@ -483,15 +481,8 @@ impl Default for HiDreamO1Plugin {
 impl HiDreamO1Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: HiDreamNoiseSource::HiDreamRngLegacy,
             use_graphs: true,
         }
-    }
-
-    /// Select initial noise PRNG (`HiDreamRngLegacy` default vs `TorchCpu` parity).
-    pub fn with_noise_source(mut self, source: HiDreamNoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     /// Enable or disable per-branch CUDA Graph capture/replay (defaults to `true`).
@@ -537,7 +528,6 @@ impl HiDreamO1Plugin {
         let attn_backend = ctx.attention_backend();
         let yield_gate = ctx.yield_gate().cloned();
         let cancel_flag = Arc::clone(ctx.cancellation());
-        let noise_source = self.noise_source;
 
         {
             let sess = ctx.session_as_mut::<HiDreamO1Session>()?;
@@ -554,7 +544,6 @@ impl HiDreamO1Plugin {
             sess.pipeline.set_attn_policy(attn_policy);
             sess.pipeline.set_yield_gate(yield_gate);
             sess.pipeline.set_cancel_token(Some(Arc::clone(&cancel_flag)));
-            sess.pipeline.set_noise_source(noise_source);
         }
 
         if cancel_flag.load(Ordering::Acquire) {

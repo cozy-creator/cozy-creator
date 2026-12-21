@@ -5,6 +5,7 @@ use strassen::graph::VmmBudget;
 use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::plan::DynamicBound;
 use strassen::nn::{Attention, RopeLayout, RopeTable};
+use strassen::noise::Noise;
 use strassen::tokenizer::Tokenizer;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -451,7 +452,7 @@ fn hybrid_segment_attention_matches_explicit_4d_mask_reference() {
         ]
     );
 
-    let mut rng = SeededRng::new(123);
+    let mut rng = Noise::torch_cpu(123);
     let q_vals = rng.randn_f32(seq * heads * d);
     let k_vals = rng.randn_f32(seq * kv_heads * d);
     let v_vals = rng.randn_f32(seq * kv_heads * d);

@@ -17,7 +17,6 @@ use strassen::graph::StepGraph;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
-use strassen_components::fixture::DeterministicNormalRng;
 use strassen_media::image::{
     RgbaImage, check_finite_rgb, f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
     rgba8_to_rgb8,
@@ -174,16 +173,6 @@ pub struct AnimaOutput {
     pub cancelled: bool,
 }
 
-/// Initial latent noise PRNG selection for Anima (`cr-402` / `cr-420`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AnimaNoiseSource {
-    /// Existing [`DeterministicNormalRng`] PRNG (default, preserving exact legacy parity).
-    #[default]
-    DeterministicNormalLegacy,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
-    TorchCpu,
-}
-
 /// Optional parity-oracle tap snapshots captured during [`AnimaPipeline::generate_with_taps`].
 #[derive(Debug, Clone, Default)]
 pub struct AnimaParityTaps {
@@ -204,7 +193,6 @@ pub struct AnimaPipeline {
     /// negative conditioning tensors match in shape/dtype and FBCache is disabled (default `true`).
     pub batched_cfg: bool,
     pub yield_gate: Option<Arc<StepYieldGate>>,
-    pub noise_source: AnimaNoiseSource,
 }
 
 impl AnimaPipeline {
@@ -222,7 +210,6 @@ impl AnimaPipeline {
             graphs_enabled: true,
             batched_cfg: true,
             yield_gate: None,
-            noise_source: AnimaNoiseSource::DeterministicNormalLegacy,
         }
     }
 
@@ -264,20 +251,6 @@ impl AnimaPipeline {
     /// Replace or clear the attached [`StepYieldGate`].
     pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
         self.yield_gate = gate;
-    }
-
-    /// Select initial latent noise PRNG (`DeterministicNormalLegacy` default vs `TorchCpu` parity).
-    pub fn set_noise_source(&mut self, source: AnimaNoiseSource) {
-        self.noise_source = source;
-    }
-
-    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
-        match self.noise_source {
-            AnimaNoiseSource::DeterministicNormalLegacy => {
-                DeterministicNormalRng::new(seed).next_gaussian_vec(len)
-            }
-            AnimaNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
-        }
     }
 
     /// Spatial pixel stride required by VAE + Cosmos patchify (`vae_scale_factor * patch_size`).
@@ -435,7 +408,7 @@ impl AnimaPipeline {
 
         // 3. Build schedule & initialize strict-FP32 latents (T2I, img2img, or feathered inpaint).
         let full_schedule = AnimaSchedule::new(params.steps, params.shift);
-        let noise_f32 = self.sample_latent_noise(params.seed, lat_numel);
+        let noise_f32 = Noise::torch_cpu(params.seed).randn_f32(lat_numel);
 
         struct InpaintLatentHeld {
             image_latents: Tensor,
@@ -1020,6 +993,7 @@ mod tests {
     use strassen::{QuantLane, SmArch};
     use strassen::models::{BlockGroupKind, DitArchitecture};
     use strassen::weights::WeightLoader;
+    use strassen_components::fixture::DeterministicNormalRng;
     use strassen_media::image::encode_webp_rgba;
 
     use super::*;

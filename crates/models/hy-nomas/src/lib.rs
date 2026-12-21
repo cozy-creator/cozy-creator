@@ -70,9 +70,8 @@ pub use kv_cache::{
     ArchivedSegment, HyNomasKvCache, KvCacheConfig, KvStorageDtype, temporal_context_frame_indices,
 };
 pub use pipeline::{
-    HyNomasCallback, HyNomasConditioning, HyNomasNoiseSource, HyNomasParityTaps, HyNomasPipeline,
-    HyNomasSession, HyNomasTurnParams, HyNomasTurnResult, HyNomasVideoDecoder,
-    encode_rgb_frames_to_mp4,
+    HyNomasCallback, HyNomasConditioning, HyNomasParityTaps, HyNomasPipeline, HyNomasSession,
+    HyNomasTurnParams, HyNomasTurnResult, HyNomasVideoDecoder, encode_rgb_frames_to_mp4,
 };
 pub use pixelumm::{
     PIXELUMM_DENOISING_STEPS, PIXELUMM_TUBE_DIM, PIXELUMM_TUBELET, PixelUmmConfig,

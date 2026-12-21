@@ -11,7 +11,7 @@
 //!   streamed decoder layers (`KvCacheOp::Extract` + `KvCacheOp::StaticPrefix`, `StepGraph`
 //!   capturable).
 //! - [`sampling`]: [`UniPCSampler`] (`bh2`, order 2, double-shifted sigmas), [`FlashSampler`]
-//!   (`s_noise = 7.5, clip = 2.5`), [`DevEulerSampler`], and [`HiDreamRng`] (`seed + 1`).
+//!   (`s_noise = 7.5, clip = 2.5`), [`DevEulerSampler`], and [`noise_stream`] (`seed + 1`).
 //! - [`layout`]: `[3.52, 4.0] MP` sizing, `keep_original_aspect`, top-5 layout box canvas
 //!   drawing, Qwen3-VL chat template, and `get_rope_index_fix_point`.
 //! - [`pipeline`]: End-to-end [`HiDreamO1Pipeline`] (`generate` & `generate_turbo`).
@@ -55,16 +55,16 @@ pub use layout::{
 };
 pub use model::{HiDreamDenoiseHeads, HiDreamEmbedTokens, HiDreamLayer, HiDreamO1Weights};
 pub use pipeline::{
-    HiDreamNoiseSource, HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline,
-    HiDreamParityTaps, build_branch_graph_key,
+    HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps,
+    build_branch_graph_key,
 };
 pub use plugin::{
     HiDreamGenerateTurboInputs, HiDreamGenerateTurboInputsFields, HiDreamO1Plugin,
     HiDreamO1Session, build_hidream_o1_graph_key,
 };
 pub use sampling::{
-    DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamRng, HiDreamSampler,
-    HiDreamSamplerRecipe, UniPCSampler, unipc_schedule,
+    DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamSampler, HiDreamSamplerRecipe,
+    UniPCSampler, noise_stream, unipc_schedule,
 };
 pub use vision::{
     Qwen3VlPatchMerger, Qwen3VlVision, Qwen3VlVisionBlock, VisionInputs, VisionOutputs,
