@@ -110,6 +110,7 @@ pub type BuiltinHandler =
 struct ServerPreLlmVramHost {
     siblings: Vec<(String, Arc<ConstructionWarmCache>)>,
     vram_authority: Arc<GpuMemoryAuthority>,
+    prewarm: Option<Arc<BackgroundPrewarmCoordinator>>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
 }
@@ -163,6 +164,24 @@ impl PreLlmVramHost for ServerPreLlmVramHost {
             let _ = crate::gpu_residency::trim_gpu_fast(device);
         }
         demoted
+    }
+
+    fn evict_idle_host_ram_siblings_until(&self, should_stop: &dyn Fn() -> bool) -> usize {
+        if should_stop() { return 0; }
+        let mut evicted = self.prewarm.as_ref().map_or(0, |p| p.clear_retained_except(None));
+        if should_stop() { return evicted; }
+        let mut candidates: Vec<(u64, &Arc<ConstructionWarmCache>)> = self.siblings.iter().filter_map(|(name, cache)| {
+            let dev = cache.cached_key()?.device;
+            let leased = cache.is_leased() || self.vram_authority.device(dev).is_some_and(|c| c.has_active_lease(name));
+            (!leased && cache.residency() == Some(WarmResidency::HostRam))
+                .then(|| (cache.last_used_seq().unwrap_or(0), cache))
+        }).collect();
+        candidates.sort_by_key(|(seq, _)| *seq);
+        for (_seq, cache) in candidates {
+            if should_stop() { break; }
+            if cache.demote_to_ram_or_evict(|_| false, |_| {}).is_changed() { evicted += 1; }
+        }
+        evicted
     }
 }
 
@@ -6720,6 +6739,7 @@ impl ExecutorSession {
                 invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(ServerPreLlmVramHost {
                     siblings: sibling_caches,
                     vram_authority: Arc::clone(&self.vram_authority),
+                    prewarm: Some(Arc::clone(&self.prewarm)),
                     shared_flux2_vae: self.shared_flux2_vae.clone(),
                 })));
                 let leases: Vec<_> = target_devs
@@ -19204,6 +19224,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 ("flux-gpu1".into(), Arc::clone(&other_gpu)),
             ],
             vram_authority: Arc::clone(&authority),
+            prewarm: None,
         };
         // Stop once oldest LRU (`minimax-h3`) is demoted; never touch active lease or GPU 1.
         assert_eq!(
@@ -19216,6 +19237,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(newer_img.residency(), Some(WarmResidency::HostRam));
         assert_eq!(active_leased.residency(), Some(WarmResidency::Gpu));
         assert_eq!(other_gpu.residency(), Some(WarmResidency::Gpu));
+        // Under low host/cgroup RAM, evict idle HostRam siblings in LRU order, skipping GPU/leased slots.
+        assert_eq!(host.evict_idle_host_ram_siblings_until(&|| older_h3.residency().is_none()), 1);
+        assert_eq!((older_h3.residency(), newer_img.residency()), (None, Some(WarmResidency::HostRam)));
+        assert_eq!(host.evict_idle_host_ram_siblings_until(&|| false), 1);
+        assert_eq!((newer_img.residency(), active_leased.residency(), other_gpu.residency()), (None, Some(WarmResidency::Gpu), Some(WarmResidency::Gpu)));
     }
 
     #[test]

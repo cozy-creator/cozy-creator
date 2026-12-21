@@ -1236,6 +1236,15 @@ impl BakedOverlayHostState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn drop_host_buf(&self) -> usize {
+        let prev = { let mut g = self.host_buf.lock().unwrap_or_else(|e| e.into_inner()); let p = g.take(); if p.is_some() { self.has_host_buf.store(false, Ordering::Release); } p };
+        match prev {
+            Some(BakedOverlayHostBuf::Pinned(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
+            Some(BakedOverlayHostBuf::Pageable(b)) => Arc::try_unwrap(b).map_or(0, |o| o.len()),
+            None => 0,
+        }
+    }
 }
 
 /// `varena::Source` backing a copy-on-write GPU-baked weight block (`BakedBlockOverlay`).
@@ -1431,6 +1440,18 @@ impl BakedBlockOverlay {
         self.host_state
             .set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
         self.region.set_evict_capture_needed(false);
+    }
+
+    pub(crate) fn mark_unbacked_evicted(&self) {
+        self.host_state.unbacked_evicted.store(true, Ordering::Release);
+        self.region.set_evict_capture_needed(false);
+    }
+    pub(crate) fn drop_host_buf_preserving_invariants(&self) -> usize {
+        let freed = self.host_state.drop_host_buf();
+        if !self.host_state.has_host_buf() {
+            if self.region.holds_contents() { self.region.set_evict_capture_needed(true); } else { self.mark_unbacked_evicted(); }
+        }
+        freed
     }
 
     pub(crate) fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
@@ -2859,8 +2880,15 @@ impl Engine {
     /// Batched D2H pinned capture (Trigger 2) runs ONLY for the evicted batch, stopping as soon as
     /// `remaining_shortfall(freed_so_far) == 0`. Returning `usize::MAX` performs a full single-batch
     /// reclaim of all regions owned by this engine (identical to [`Self::reclaim_own_vmm_weights`]).
-    pub fn reclaim_own_vmm_weights_deficit(
+    pub fn reclaim_own_vmm_weights_deficit(&self, remaining_shortfall: impl FnMut(usize) -> usize) -> usize {
+        self.reclaim_own_vmm_weights_deficit_with_host_capture(true, remaining_shortfall)
+    }
+
+    /// Deficit-sized VMM reclaim with explicit control over D2H pinned host capture (`false` skips
+    /// host copies on low-RAM containers before a `cozy-llama` load).
+    pub fn reclaim_own_vmm_weights_deficit_with_host_capture(
         &self,
+        #[allow(unused_variables)] allow_host_capture: bool,
         mut remaining_shortfall: impl FnMut(usize) -> usize,
     ) -> usize {
         let initial_shortfall = remaining_shortfall(0);
@@ -2979,6 +3007,12 @@ impl Engine {
                         batch_candidates.iter().map(|c| c.region_id).collect();
                     let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
                     for cand in batch_candidates {
+                        if !allow_host_capture {
+                            if let EvictableRegion::Baked(o) = &evictables[cand.index] && !o.has_host_buf() && !o.is_pinned_ready() {
+                                o.region.set_evict_capture_needed(false);
+                            }
+                            continue;
+                        }
                         match &evictables[cand.index] {
                             EvictableRegion::Base(bound) => {
                                 let Some(alloc_len) = bound.needs_pinned_host_capture() else {
@@ -3098,9 +3132,18 @@ impl Engine {
                         }
                     }
                     evicted_regions = evicted_regions.saturating_add(batch_ids.len());
-                    cuda.varena_device
+                    let released = cuda.varena_device
                         .reclaim_regions_on_stream(&batch_ids, true, cuda.compute_stream.as_u64())
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    if !allow_host_capture {
+                        for cand in batch_candidates {
+                            if let EvictableRegion::Baked(overlay) = &evictables[cand.index] && !overlay.has_host_buf() {
+                                if !overlay.region.holds_contents() { overlay.mark_unbacked_evicted(); }
+                                else { overlay.region.set_evict_capture_needed(true); }
+                            }
+                        }
+                    }
+                    released
                 },
             );
             if !full_reclaim && evicted_regions > 0 {
@@ -3114,6 +3157,25 @@ impl Engine {
                 );
             }
             return total_released;
+        }
+        0
+    }
+
+    /// Drop clean re-bakeable host-RAM buffers on this engine's `BakedBlockOverlay`s up to `target_bytes`.
+    pub fn release_baked_overlay_host_cache(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 { return 0; }
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let overlays: Vec<_> = cuda.baked_block_overlays.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+            if overlays.iter().any(|o| o.has_host_buf()) {
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                let _ = cuda.varena_upload.sync_copy_stream();
+            }
+            return overlays.into_iter().fold(0usize, |freed, o| {
+                if freed >= target_bytes || !o.has_host_buf() || o.is_pinned_ready() { freed }
+                else { freed.saturating_add(o.drop_host_buf_preserving_invariants()) }
+            });
         }
         0
     }

@@ -1237,6 +1237,14 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
     }
 }
 
+/// Live available host/cgroup RAM bytes matching `cozy-llama`'s `admit_llm_attempt` preflight
+/// (`host.room().min(admission(&host))`, clamped at `0`; `None` when telemetry is unreadable).
+#[cfg_attr(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
+pub(crate) fn available_host_ram_bytes() -> Option<u64> {
+    let host = varena::ledger::host::budget();
+    (host.total > 0).then(|| host.room().min(varena::ledger::host::admission(&host)).max(0) as u64)
+}
+
 /// Check whether `varena::host_cache` admission has room to hold demoted VMM weights.
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) fn pinned_host_backing_available_for_vmm(
