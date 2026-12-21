@@ -2361,7 +2361,7 @@ impl Mp4Reader {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
         if start_frame > 0 {
-            cmd.args(["-vsync", "0"]);
+            cmd.args(["-fps_mode", "passthrough"]);
         } else if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }

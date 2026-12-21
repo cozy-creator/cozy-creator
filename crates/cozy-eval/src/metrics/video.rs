@@ -1264,7 +1264,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         OsString::from("-an"),
     ];
     if use_vfr {
-        frame_args.push(OsString::from("-vsync"));
+        frame_args.push(OsString::from("-fps_mode"));
         frame_args.push(OsString::from("vfr"));
     }
     frame_args.extend([
