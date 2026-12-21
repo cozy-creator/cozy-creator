@@ -24,6 +24,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 #include <cuda_runtime.h>
@@ -49,6 +50,8 @@ struct LoaderState {
     std::mutex mu;
     LibHandle libs[4] = {nullptr, nullptr, nullptr, nullptr};
     int num_libs = 0;
+    LibHandle aux_libs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int num_aux_libs = 0;
     bool warned = false;
     bool graph_ready = false;
     size_t version = 0;
@@ -65,6 +68,17 @@ struct LoaderState {
             }
         }
         num_libs = 0;
+        for (int i = num_aux_libs - 1; i >= 0; --i) {
+            if (aux_libs[i] != nullptr) {
+#ifdef _WIN32
+                FreeLibrary(aux_libs[i]);
+#else
+                dlclose(aux_libs[i]);
+#endif
+                aux_libs[i] = nullptr;
+            }
+        }
+        num_aux_libs = 0;
         version = 0;
         graph_ready = false;
     }
@@ -114,6 +128,24 @@ struct LoaderState {
                         try_open((d + "\\cudnn_graph64_9.dll").c_str(), true);
                         try_open((d + "\\cudnn_ops64_9.dll").c_str(), true);
                         try_open((d + "\\cudnn_cnn64_9.dll").c_str(), true);
+                        // Opportunistically preload sibling NVRTC DLLs so `cudnn_graph64_9.dll`
+                        // resolves them on driver-only hosts even if `d` is not on `PATH`.
+                        auto preload_dir_pattern = [&](const char* pattern) {
+                            WIN32_FIND_DATAA fdata{};
+                            HANDLE hfind = FindFirstFileA((d + "\\" + pattern).c_str(), &fdata);
+                            if (hfind == INVALID_HANDLE_VALUE) return;
+                            do {
+                                if ((fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && num_aux_libs < 4) {
+                                    if (HMODULE h = LoadLibraryExA((d + "\\" + fdata.cFileName).c_str(), nullptr,
+                                                                   LOAD_WITH_ALTERED_SEARCH_PATH)) {
+                                        aux_libs[num_aux_libs++] = h;
+                                    }
+                                }
+                            } while (FindNextFileA(hfind, &fdata));
+                            FindClose(hfind);
+                        };
+                        preload_dir_pattern("nvrtc-builtins64_*.dll");
+                        preload_dir_pattern("nvrtc64_*.dll");
                     }
                 }
             }
@@ -139,6 +171,17 @@ struct LoaderState {
         if (dladdr(reinterpret_cast<const void*>(&LoaderState::anchor), &info) != 0 &&
             info.dli_fname && info.dli_fname[0]) {
             std::string p(info.dli_fname);
+            // `abi.rs` opens Linux sidecars via `/proc/self/fd/<fd>` (zero-TOCTOU); resolve the
+            // real on-disk sidecar path so sibling cuDNN + `$ORIGIN` NVRTC libraries are found
+            // on driver-only hosts even when `LD_LIBRARY_PATH` is unset.
+            if (p.rfind("/proc/self/fd/", 0) == 0) {
+                char resolved[4096];
+                const ssize_t n = readlink(p.c_str(), resolved, sizeof(resolved) - 1);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(resolved)) {
+                    resolved[n] = '\0';
+                    p.assign(resolved, static_cast<size_t>(n));
+                }
+            }
             if (auto s = p.find_last_of('/'); s != std::string::npos)
                 try_dir((s == 0 ? std::string("/") : p.substr(0, s)).c_str());
         }

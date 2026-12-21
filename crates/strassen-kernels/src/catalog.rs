@@ -687,6 +687,20 @@ pub const fn cudnn_library_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Ordered NVIDIA NVRTC runtime library candidates bundled beside cuDNN 9 for `is_windows`.
+pub const fn nvrtc_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["nvrtc64_130_0.dll", "nvrtc-builtins64_132.dll"]
+    } else {
+        &["libnvrtc.so.13", "libnvrtc-builtins.so.13.2", "libnvrtc.so"]
+    }
+}
+
+/// Ordered NVIDIA NVRTC runtime library candidates for the current target OS.
+pub const fn nvrtc_library_candidates() -> &'static [&'static str] {
+    nvrtc_library_candidates_for_os(cfg!(target_os = "windows"))
+}
+
 /// Ordered Windows search directories for CUDA / cuBLASLt / cuDNN runtime DLLs using explicit
 /// inputs (testable across OSes without mutating process environment variables):
 ///
@@ -1651,6 +1665,10 @@ mod tests {
             cudnn_library_candidates(),
             cudnn_library_candidates_for_os(cfg!(target_os = "windows"))
         );
+
+        assert_eq!(nvrtc_library_candidates_for_os(true), &["nvrtc64_130_0.dll", "nvrtc-builtins64_132.dll"]);
+        assert_eq!(nvrtc_library_candidates_for_os(false), &["libnvrtc.so.13", "libnvrtc-builtins.so.13.2", "libnvrtc.so"]);
+        assert_eq!(nvrtc_library_candidates(), nvrtc_library_candidates_for_os(cfg!(target_os = "windows")));
     }
 
     #[test]

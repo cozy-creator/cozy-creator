@@ -1677,31 +1677,54 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             }
         }
 
-        // 3. Workflow bundle guards: ship both precompiled & runtime-compiled cuDNN 9 engines
-        //    (required for Hopper FA3 / Blackwell FMHA SDPA), while keeping ~100 MiB NVRTC out.
+        // 3. Driver-only missing-NVRTC classification (`P1.7`): classify missing NVRTC / optional
+        //    cuDNN sublibraries as `Unsupported` (801, cached) AFTER checking OOM.
+        let oom_pos = cudnn_src.find("if (message_looks_like_oom(msg)) return PlanStatus::Oom;")
+            .expect("cudnn_fe.cpp must check OOM before missing-NVRTC classification");
+        let nvrtc_code_pos = cudnn_src.find("case fe::error_code_t::NVRTC_COMPILATION_FAILED:")
+            .expect("cudnn_fe.cpp must classify NVRTC_COMPILATION_FAILED as Unsupported");
+        let nvrtc_msg_pos = cudnn_src.find("if (message_indicates_missing_nvrtc_or_sublibrary(msg)")
+            .expect("cudnn_fe.cpp must classify missing NVRTC/sublibrary errors as Unsupported");
+        assert!(oom_pos < nvrtc_code_pos && oom_pos < nvrtc_msg_pos);
+        for pat in ["\"libnvrtc\"", "\"SUBLIBRARY_LOADING_FAILED\"", "\"SUBLIBRARY_UNAVAILABLE\"", "\"RUNTIME_PREREQUISITE_MISSING\""] {
+            assert!(cudnn_src.contains(pat), "cudnn_fe.cpp missing driver-only marker {pat}");
+        }
+
+        // 4. Trampoline sibling discovery: resolve Linux `/proc/self/fd/` & preload Windows NVRTC.
+        let trampoline_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/cudnn_dlopen_trampoline.cpp"))
+            .expect("failed to read csrc/shims/cudnn_dlopen_trampoline.cpp");
+        assert!(trampoline_src.contains("readlink(") && trampoline_src.contains("/proc/self/fd/"));
+        assert!(trampoline_src.contains("nvrtc-builtins64_*.dll") && trampoline_src.contains("nvrtc64_*.dll"));
+
+        // 5. Workflow bundle guards (`P1.7`): ship cuDNN runtime-compiled engines + CUDA 13.2
+        //    NVRTC in runtime archives while keeping per-SM sidecars free of NVRTC linkage.
         let build_llama = std::fs::read_to_string(repo_root.join(".github/workflows/_build-llama.yaml"))
             .expect("failed to read .github/workflows/_build-llama.yaml");
         assert!(
             build_llama.contains("libcudnn_engines_precompiled.so.9")
-                && build_llama.contains("cudnn_engines_precompiled64_9.dll"),
-            "_build-llama.yaml must ship precompiled cuDNN engine libraries"
-        );
-        assert!(
-            build_llama.contains("libcudnn_engines_runtime_compiled.so.9")
+                && build_llama.contains("cudnn_engines_precompiled64_9.dll")
+                && build_llama.contains("libcudnn_engines_runtime_compiled.so.9")
                 && build_llama.contains("cudnn_engines_runtime_compiled64_9.dll"),
-            "_build-llama.yaml must ship NVIDIA runtime-compiled cuDNN 9 engine libraries"
+            "_build-llama.yaml must ship precompiled & runtime-compiled cuDNN 9 engine libraries"
         );
         assert!(
-            build_llama.contains("nvrtc"),
-            "_build-llama.yaml must keep asserting NVRTC is not unnecessarily bundled"
+            build_llama.contains("libnvrtc.so.13")
+                && build_llama.contains("libnvrtc-builtins.so.13.2")
+                && build_llama.contains("nvrtc64_130_0.dll")
+                && build_llama.contains("nvrtc-builtins64_132.dll"),
+            "_build-llama.yaml must bundle CUDA NVRTC runtime libraries alongside cuDNN"
+        );
+        assert!(
+            !build_llama.contains("unexpected NVRTC library bundled")
+                && !build_llama.contains("Unexpected NVRTC DLL bundled"),
+            "_build-llama.yaml must not contain the obsolete NVRTC exclusion guard"
         );
 
-        let build_kernels =
-            std::fs::read_to_string(repo_root.join(".github/workflows/_build-kernels.yaml"))
-                .expect("failed to read .github/workflows/_build-kernels.yaml");
-        assert!(
-            build_kernels.contains("nvrtc"),
-            "_build-kernels.yaml must keep asserting NVRTC is not bundled or linked"
-        );
+        let build_kernels = std::fs::read_to_string(repo_root.join(".github/workflows/_build-kernels.yaml"))
+            .expect("failed to read .github/workflows/_build-kernels.yaml");
+        assert!(build_kernels.contains("nvrtc"), "_build-kernels.yaml must keep sidecars free of NVRTC");
+        let verify_sidecar = std::fs::read_to_string(manifest_dir.join("cmake/verify_sidecar.cmake"))
+            .expect("failed to read cmake/verify_sidecar.cmake");
+        assert!(verify_sidecar.contains("libnvrtc"), "verify_sidecar.cmake must keep forbidding libnvrtc linkage");
     }
 }
