@@ -6077,7 +6077,14 @@ impl ExecutorSession {
                 OnReleaseLlmAction::FullUnloadAll => {
                     for &dev in &target_devs {
                         let dev_llm = self.worker_state.llm_client_for_gpu(dev);
-                        dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
+                        if let Err(err) = dev_llm.release_idle_constructions(dev, &["*".to_owned()])
+                        {
+                            tracing::warn!(
+                                device = dev,
+                                error = %err,
+                                "cozy-llama Release failed; keeping its last reported residency"
+                            );
+                        }
                         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
                         {
                             let _ = dev_llm.reclaim_idle_if_above(
@@ -6098,7 +6105,13 @@ impl ExecutorSession {
                 OnReleaseLlmAction::UnloadUnshared(unshared_tes) => {
                     for &dev in &target_devs {
                         let dev_llm = self.worker_state.llm_client_for_gpu(dev);
-                        dev_llm.release_idle_constructions(dev, &unshared_tes);
+                        if let Err(err) = dev_llm.release_idle_constructions(dev, &unshared_tes) {
+                            tracing::warn!(
+                                device = dev,
+                                error = %err,
+                                "cozy-llama Release failed; keeping its last reported residency"
+                            );
+                        }
                         if let Some(ctx) = self.vram_authority.device(dev) {
                             if let Some(snap) = dev_llm.last_memory_snapshot() {
                                 ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());

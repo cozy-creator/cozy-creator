@@ -4183,44 +4183,68 @@ impl SharedLlmClientCache {
 
     /// Release `constructions` (or `"*"`) on any idle cached or detached shared `cozy-llama`
     /// daemon, dropping both GPU weights and `PinnedGgufHostCache` host RAM.
-    pub fn release_idle_constructions(&self, device: i32, constructions: &[String]) {
-        if constructions.is_empty() || self.in_flight.load(Ordering::Acquire) > 0 { return; }
+    ///
+    /// Residency is zeroed only from the daemon's confirming snapshot, or when a failed private
+    /// child is dropped (which ends it). A failed RPC to a shared daemon keeps the last snapshot
+    /// and the daemon target, since the daemon still holds its weights, and returns the error.
+    pub fn release_idle_constructions(&self, device: i32, constructions: &[String]) -> Result<()> {
+        if constructions.is_empty() || self.in_flight.load(Ordering::Acquire) > 0 {
+            return Ok(());
+        }
         let taken = {
             let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            if self.in_flight.load(Ordering::Acquire) > 0 { return; }
+            if self.in_flight.load(Ordering::Acquire) > 0 {
+                return Ok(());
+            }
             let t = g.take();
-            if t.is_some() { self.child_pid.store(0, Ordering::Release); }
+            if t.is_some() {
+                self.child_pid.store(0, Ordering::Release);
+            }
             t
         };
         if let Some(mut client) = taken {
-            let (pid, is_private) = (client.daemon_pid().unwrap_or(0), !client.is_shared_daemon());
-            if let Ok(snap) = client.release_constructions_with_snapshot(constructions) {
-                self.record_memory_snapshot(snap);
-                let drop_outside = {
-                    let mut r = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.in_flight.load(Ordering::Acquire) == 0 && r.is_none() {
-                        self.child_pid.store(pid, Ordering::Release);
-                        self.loaded_vram_bytes.store(client.loaded_vram_bytes(), Ordering::Release);
-                        *r = Some(client);
-                        None
-                    } else { Some(client) }
-                };
-                drop(drop_outside);
-            } else {
-                drop(client);
-                if is_private || self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
+            let pid = client.daemon_pid().unwrap_or(0);
+            match client.release_constructions_with_snapshot(constructions) {
+                Ok(snap) => {
+                    self.record_memory_snapshot(snap);
+                    let drop_outside = {
+                        let mut r = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.in_flight.load(Ordering::Acquire) == 0 && r.is_none() {
+                            self.child_pid.store(pid, Ordering::Release);
+                            self.loaded_vram_bytes
+                                .store(client.loaded_vram_bytes(), Ordering::Release);
+                            *r = Some(client);
+                            None
+                        } else {
+                            Some(client)
+                        }
+                    };
+                    drop(drop_outside);
+                }
+                Err(err) => {
+                    let is_private = !client.is_shared_daemon();
+                    Self::record_shared_daemon(&self.shared_daemon, Some(&client));
+                    drop(client);
+                    if is_private {
+                        self.record_memory_snapshot(None);
+                    }
+                    return Err(err);
+                }
             }
-            return;
+            return Ok(());
         }
-        if device >= 0 && let Some((ep, _)) = self.shared_daemon_target() && self.in_flight.load(Ordering::Acquire) == 0 {
-            if let Ok(snap) = CozyLlamaClient::release_endpoint_constructions_with_snapshot(&ep, &format!("cuda:{device}"), constructions) {
-                self.record_memory_snapshot(snap);
-            } else {
-                let mut g = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
-                if g.as_ref().is_some_and(|(p, _)| p == &ep) { *g = None; }
-                if self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
-            }
+        if device >= 0
+            && let Some((ep, _)) = self.shared_daemon_target()
+            && self.in_flight.load(Ordering::Acquire) == 0
+        {
+            let snap = CozyLlamaClient::release_endpoint_constructions_with_snapshot(
+                &ep,
+                &format!("cuda:{device}"),
+                constructions,
+            )?;
+            self.record_memory_snapshot(snap);
         }
+        Ok(())
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -10902,5 +10926,102 @@ mod tests {
         };
         assert_eq!(unloaded.authoritative_vram_bytes(), Some(0));
         assert_eq!(unloaded.verified_unloaded(512 * mib), Some(true));
+    }
+
+    /// A stub shared `cozy-llama` daemon on a real local socket: `Hello` and `Start` succeed and
+    /// report `memory`; `Release` drops the connection while `fail` is set, and otherwise
+    /// empties the residency (the reply comes from the following `Hello`).
+    #[cfg(unix)]
+    fn spawn_stub_shared_daemon(endpoint: &Path, memory: Arc<Mutex<Value>>, fail: Arc<AtomicBool>) {
+        let listener = platform::ipc::LocalListener::bind(endpoint).expect("bind stub daemon");
+        std::thread::spawn(move || {
+            while let Ok(mut stream) = listener.accept() {
+                while let Ok(Some(raw)) = read_frame(&mut stream) {
+                    let reply = match serde_json::from_slice::<Command>(&raw).expect("command") {
+                        Command::Hello => json!({
+                            "reply": "hello",
+                            "ok": true,
+                            "pid": std::process::id(),
+                            "memory": memory.lock().unwrap().clone(),
+                        }),
+                        Command::Start(_) => json!({"reply": "start", "ok": true}),
+                        Command::Release(_) if fail.load(Ordering::Acquire) => break,
+                        Command::Release(_) => {
+                            *memory.lock().unwrap() = json!({
+                                "loaded_constructions": 0,
+                                "vram_live_bytes": 0,
+                                "resident_vram_bytes": 0,
+                                "device": 0,
+                            });
+                            continue;
+                        }
+                        other => panic!("unexpected command {other:?}"),
+                    };
+                    if write_frame(&mut stream, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_release_to_shared_daemon_keeps_residency_until_a_confirmed_snapshot() {
+        let gib = 1024 * 1024 * 1024u64;
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("cozy-llama.sock");
+        let resident =
+            json!({"loaded_constructions": 3, "resident_vram_bytes": 12 * gib, "device": 0});
+        let held = LlmMemorySnapshot::from_frame_memory(resident.as_object()).unwrap();
+        let memory = Arc::new(Mutex::new(resident));
+        let fail = Arc::new(AtomicBool::new(true));
+        spawn_stub_shared_daemon(&endpoint, Arc::clone(&memory), Arc::clone(&fail));
+        let assert_still_held = |cache: &SharedLlmClientCache| {
+            assert_eq!(cache.last_memory_snapshot(), Some(held.clone()));
+            assert_eq!(cache.loaded_vram_bytes.load(Ordering::Acquire), 12 * gib);
+            assert_eq!(
+                cache.shared_daemon_target(),
+                Some((endpoint.clone(), std::process::id()))
+            );
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 12 * gib);
+        };
+
+        // 1. The cached client's Release fails: the daemon still holds its TEs.
+        let cache = SharedLlmClientCache::new();
+        let stream = connect_local_stream(&endpoint).unwrap();
+        let mut client = CozyLlamaClient::from_stream_with_devices(
+            stream,
+            "cuda:0",
+            "te-a",
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        );
+        client.endpoint_path = Some(endpoint.clone());
+        client.handshake_inner(None, None, None, None).unwrap();
+        cache.record_memory_snapshot(client.last_memory_snapshot().cloned());
+        *cache.slot.lock().unwrap() = Some(client);
+        assert!(
+            cache
+                .release_idle_constructions(0, &["te-a".to_owned()])
+                .is_err()
+        );
+        assert_still_held(&cache);
+
+        // 2. The detached retry fails too, and keeps the daemon target for the next one.
+        assert!(
+            cache
+                .release_idle_constructions(0, &["*".to_owned()])
+                .is_err()
+        );
+        assert_still_held(&cache);
+
+        // 3. Only the daemon's confirming snapshot zeroes the residency.
+        fail.store(false, Ordering::Release);
+        cache
+            .release_idle_constructions(0, &["*".to_owned()])
+            .unwrap();
+        assert_eq!(cache.loaded_vram_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 0);
     }
 }
