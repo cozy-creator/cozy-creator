@@ -151,14 +151,24 @@ export function cleanupScratchDir(projectDir: string, supportDir: string): void 
   }
 }
 
-/** Captures console errors, uncaught pageerrors, and unexpected HTTP 5xx responses on `page`. */
+/** Captures console errors, CSP violations, uncaught pageerrors, and unexpected HTTP 5xx responses on `page`. */
 export class PageHealthGuard {
   readonly consoleErrors: string[] = []
+  readonly cspViolations: string[] = []
   readonly pageErrors: string[] = []
   readonly http5xx: string[] = []
   private expectedNetworkStatuses = new Set<number>()
 
   constructor(private readonly page: Page) {
+    // Bridge DOM SecurityPolicyViolationEvents into console.error so CSP blocks (including
+    // blob:/worker-src/script-src/media-src refusals) always fail assertClean() synchronously.
+    void page.addInitScript(() => {
+      window.addEventListener("securitypolicyviolation", (ev) => {
+        console.error(
+          `[CSP violation] directive=${ev.effectiveDirective || ev.violatedDirective} blockedURI=${ev.blockedURI || "(inline)"}`,
+        )
+      })
+    })
     page.on("console", (msg) => {
       if (msg.type() === "error") {
         const text = msg.text()
@@ -167,6 +177,12 @@ export class PageHealthGuard {
         )
         if (!isExpectedNetwork) {
           this.consoleErrors.push(text)
+          if (
+            text.includes("[CSP violation]") ||
+            /Content Security Policy/i.test(text)
+          ) {
+            this.cspViolations.push(text)
+          }
         }
       }
     })
@@ -195,6 +211,9 @@ export class PageHealthGuard {
 
   assertClean(context: string): void {
     const problems: string[] = []
+    if (this.cspViolations.length) {
+      problems.push(`CSP violation (${this.cspViolations.length}):\n  ${this.cspViolations.join("\n  ")}`)
+    }
     if (this.consoleErrors.length) {
       problems.push(`console.error (${this.consoleErrors.length}):\n  ${this.consoleErrors.join("\n  ")}`)
     }
@@ -208,6 +227,16 @@ export class PageHealthGuard {
       throw new Error(`PageHealthGuard failed (${context}):\n${problems.join("\n")}`)
     }
   }
+}
+
+/** Resolve a durable evidence directory configurable via COZY_JOURNEY_ARTIFACTS or Playwright's --output dir. */
+export function resolveEvidenceDir(journeySlug: string, testInfo: TestInfo): string {
+  const configuredRoot = process.env.COZY_JOURNEY_ARTIFACTS?.trim()
+  const dir = configuredRoot
+    ? path.join(configuredRoot, "evidence", journeySlug)
+    : path.join(testInfo.outputDir, "evidence", journeySlug)
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
 }
 
 /** Numbered screenshot helper saving `step_01_<slug>.png`, `step_02_<slug>.png`, ... */
