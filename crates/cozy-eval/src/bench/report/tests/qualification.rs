@@ -211,6 +211,7 @@ fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
         ("blank", "blank"),
         ("edit", "copy"),
         ("copy", "edit"),
+        ("edit", "blank"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let cache = BenchCache::open(dir.path().join("cache")).unwrap();
@@ -275,7 +276,12 @@ fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
                     _ => assert_eq!(flags, &json!([])),
                 }
             }
-            assert!(entries[1]["ref_comparison"]["ssim"].as_f64().unwrap() >= EXACT_KERNEL_MIN_SSIM);
+            if (reference == "blank") == (candidate == "blank") {
+                assert!(entries[1]["ref_comparison"]["ssim"].as_f64().unwrap() >= EXACT_KERNEL_MIN_SSIM);
+            }
+            // An invalid candidate against a valid reference raises the drift alert.
+            let alerted = reference == "edit" && candidate != "edit";
+            assert_eq!(summary.kernel_alerts, usize::from(alerted), "{reference}/{candidate}");
             let winner = &row["winner_exact_kernel"];
             let expected = match (reference, candidate) {
                 ("edit", "edit") => json!("flash-attention"),
@@ -291,7 +297,7 @@ fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
 }
 
 #[test]
-fn ev027_hard_failures_disqualify_lossy_pairs_without_poisoning_the_structural_cache() {
+fn ev027_hard_failures_disqualify_lossy_pairs() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = BenchCache::open(tmp.path()).unwrap();
     let version = "0.30.0-rc.1";
@@ -315,14 +321,26 @@ fn ev027_hard_failures_disqualify_lossy_pairs_without_poisoning_the_structural_c
         viescore_sc: Some(8.0),
         ..Default::default()
     };
-    let mut invalid = valid.clone();
-    invalid.failure_flags.push("missing_face".into());
-    for (r, c) in [(&invalid, &valid), (&valid, &invalid)] {
-        let cmp = compare(r, c);
+    let mut faceless = valid.clone();
+    faceless.failure_flags.push("missing_face".into());
+    let mut blank = valid.clone();
+    blank.failure_flags.push("degenerate_signal".into());
+    // A candidate that lost the reference's face, or rendered blank, fails outright.
+    for c in [&faceless, &blank] {
+        let cmp = compare(&valid, c);
         assert_eq!(cmp.ssim, Some(1.0));
-        assert!(!cmp.meets_quality_floor);
-        assert!(cmp.incomplete_reason.unwrap().contains("invalid"));
+        assert!(cmp.candidate_invalid && !cmp.meets_quality_floor);
+        assert!(cmp.incomplete_reason.is_none());
     }
+    // A face the detector also missed in the reference is not the kernel's fault.
+    for c in [&faceless, &valid] {
+        let cmp = compare(&faceless, c);
+        assert!(!cmp.candidate_invalid && cmp.meets_quality_floor);
+    }
+    // A blank reference leaves nothing to compare against.
+    let cmp = compare(&blank, &valid);
+    assert!(!cmp.meets_quality_floor);
+    assert_eq!(cmp.incomplete_reason.as_deref(), Some("invalid reference output"));
     // The same media pair with diagnostic signals only remains eligible.
     let advisory = BenchEvalScore {
         copy_paste_detected: Some(true),

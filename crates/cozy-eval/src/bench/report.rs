@@ -795,6 +795,7 @@ pub fn compute_kernel_ref_comparison(
     };
 
     let is_lossy = cand_spec.is_some_and(|s| s.is_lossy);
+    let candidate_invalid = cand_eval.is_some_and(|c| invalid_candidate(c, ref_eval));
     let incomplete_reason = if !cand_rec.matches_kernel_reference(ref_rec)
         || cand_rec
             .kernel_setting
@@ -806,20 +807,22 @@ pub fn compute_kernel_ref_comparison(
         Some("unverified dispatch or incomparable runs")
     } else if ssim.is_none() {
         Some("no structural comparison")
-    } else if ref_eval.is_some_and(invalid_kernel_output) {
+    } else if ref_eval.is_some_and(hard_failure) {
         Some("invalid reference output")
-    } else if cand_eval.is_some_and(invalid_kernel_output) {
-        Some("invalid candidate output")
-    } else if is_lossy && viescore_o_delta.is_none() {
+    } else if is_lossy && viescore_o_delta.is_none() && !candidate_invalid {
         Some("structural only")
     } else {
         None
     }
     .map(str::to_owned);
-    let exact_drift_flagged =
-        incomplete_reason.is_none() && !is_lossy && ssim.is_some_and(|s| s < EXACT_KERNEL_MIN_SSIM);
+    // An invalid candidate against a valid reference is a failure, not missing evidence.
+    let candidate_invalid = incomplete_reason.is_none() && candidate_invalid;
+    let exact_drift_flagged = incomplete_reason.is_none()
+        && !is_lossy
+        && (candidate_invalid || ssim.is_some_and(|s| s < EXACT_KERNEL_MIN_SSIM));
     let meets_quality_floor = incomplete_reason.is_none()
         && is_lossy
+        && !candidate_invalid
         && ssim.is_some_and(|s| s >= LOSSY_QUALITY_FLOOR_SSIM)
         && viescore_o_delta.is_some_and(|d| d >= LOSSY_QUALITY_FLOOR_VIE_DELTA);
 
@@ -838,6 +841,7 @@ pub fn compute_kernel_ref_comparison(
         ocr_exact_delta,
         ocr_fuzzy_delta,
         exact_drift_flagged,
+        candidate_invalid,
         incomplete_reason,
         meets_quality_floor,
     };
@@ -851,6 +855,7 @@ pub fn compute_kernel_ref_comparison(
             ocr_exact_delta: None,
             ocr_fuzzy_delta: None,
             exact_drift_flagged: false,
+            candidate_invalid: false,
             incomplete_reason: Some("structural only".into()),
             meets_quality_floor: false,
             ..cmp.clone()
@@ -859,14 +864,21 @@ pub fn compute_kernel_ref_comparison(
     Ok(Some(cmp))
 }
 
-/// Only measured hard failures disqualify a render. The scorer emits `missing_face` only
-/// for identity cases with references and an enabled FaceID scorer. Motion heuristics and
-/// a VLM's copy suspicion remain diagnostics, even when surfaced as failure flags.
-fn invalid_kernel_output(score: &BenchEvalScore) -> bool {
-    score.verbatim_input_copy
-        || score.failure_flags.iter().any(|flag| {
-            matches!(flag.as_str(), "degenerate_signal" | "missing_face")
-        })
+/// A blank or verbatim-copied render never exercised the model, so nothing can be compared
+/// against it. Motion heuristics and a VLM's copy suspicion remain diagnostics.
+fn hard_failure(score: &BenchEvalScore) -> bool {
+    score.verbatim_input_copy || score.failure_flags.iter().any(|f| f == "degenerate_signal")
+}
+
+/// The scorer emits `missing_face` only for identity cases with references and FaceID.
+fn missing_face(score: &BenchEvalScore) -> bool {
+    score.failure_flags.iter().any(|f| f == "missing_face")
+}
+
+/// A candidate fails when it is blank, copied, or loses a face its reference kept. A face the
+/// detector also missed in the reference output is not the candidate kernel's fault.
+fn invalid_candidate(cand: &BenchEvalScore, reference: Option<&BenchEvalScore>) -> bool {
+    hard_failure(cand) || (missing_face(cand) && !reference.is_some_and(missing_face))
 }
 
 /// Generate the complete self-contained 5-tab HTML report bundle (`index.html`, `report-data.json`,
@@ -1371,11 +1383,17 @@ pub fn generate_report(
                     "case_id": rec.case_id,
                     "gpu_sku": gpu_id,
                     "cozy_version": rec.cozy_version.as_deref().unwrap_or("unknown"),
-                    "message": format!(
-                        "Exact kernel `{ks}` drifted vs cudnn9 reference (SSIM={:.4} < {:.3})",
-                        cmp.ssim.unwrap_or(0.0),
-                        EXACT_KERNEL_MIN_SSIM
-                    ),
+                    "message": if cmp.candidate_invalid {
+                        format!(
+                            "Exact kernel `{ks}` rendered an invalid output (blank, copied input or lost face) where the cudnn9 reference's was valid"
+                        )
+                    } else {
+                        format!(
+                            "Exact kernel `{ks}` drifted vs cudnn9 reference (SSIM={:.4} < {:.3})",
+                            cmp.ssim.unwrap_or(0.0),
+                            EXACT_KERNEL_MIN_SSIM
+                        )
+                    },
                 }));
             }
 
@@ -1402,7 +1420,7 @@ pub fn generate_report(
         // paired comparison of its own, so gate the entire group before ranking.
         let excluded = if cfg.skip_eval {
             Some("scoring skipped")
-        } else if ref_eval.is_some_and(invalid_kernel_output) {
+        } else if ref_eval.is_some_and(hard_failure) {
             Some("invalid reference output")
         } else {
             None
@@ -1423,7 +1441,8 @@ pub fn generate_report(
                                 && if lossy {
                                     c.meets_quality_floor
                                 } else {
-                                    c.ssim.is_some_and(|v| v >= EXACT_KERNEL_MIN_SSIM)
+                                    !c.exact_drift_flagged
+                                        && c.ssim.is_some_and(|v| v >= EXACT_KERNEL_MIN_SSIM)
                                 }
                         });
                     qualified.then_some((e.ranked_s?, &e.ks))
@@ -2133,7 +2152,7 @@ function renderArmCard(label, rec) {
     const kfNote = c.video_keyframes_compared ? ` <span class="sub">(${c.video_keyframes_compared}f)</span>` : '';
     return `<div>SSIM: <b style="color:var(--${ssimCls})">${fmtNum(c.ssim, 4)}</b>${kfNote}</div>
       <div class="sub">MS-SSIM: ${fmtNum(c.ms_ssim, 4)} · PSNR: ${c.psnr_db != null ? fmtNum(c.psnr_db, 1) + ' dB' : '—'}</div>
-      ${c.exact_drift_flagged ? `<span class="badge loss">EXACT DRIFT &lt; 0.995</span>` : ''}
+      ${c.candidate_invalid ? `<span class="badge loss">INVALID OUTPUT</span>` : c.exact_drift_flagged ? `<span class="badge loss">EXACT DRIFT &lt; 0.995</span>` : ''}
       ${entry.is_lossy ? `<span class="badge ${c.meets_quality_floor ? 'win' : 'loss'}">${c.meets_quality_floor ? 'FLOOR PASS' : 'FLOOR FAIL'}</span>` : ''}`;
   }
 

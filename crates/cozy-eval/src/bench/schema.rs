@@ -1671,9 +1671,13 @@ pub struct KernelRefComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_fuzzy_delta: Option<f64>,
     /// `true` if this is an exact kernel (`is_lossy == false`) whose SSIM vs `cudnn9` fell
-    /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`).
+    /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`), or whose output is invalid where the
+    /// reference's is valid.
     #[serde(default)]
     pub exact_drift_flagged: bool,
+    /// The candidate is blank, copies its input, or lost a face the reference kept.
+    #[serde(default)]
+    pub candidate_invalid: bool,
     /// Missing evidence or invalid outputs keep diagnostics visible without implying qualification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,

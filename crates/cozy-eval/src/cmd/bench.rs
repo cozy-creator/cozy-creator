@@ -1375,7 +1375,15 @@ impl KernelSweepArgs {
                         if let Some(od) = cmp.ocr_exact_delta {
                             quality_summary.push_str(&format!(" ocr_delta={:+.1}pp", od * 100.0));
                         }
-                        if cmp.exact_drift_flagged {
+                        if cmp.exact_drift_flagged && cmp.candidate_invalid {
+                            exact_drifts += 1;
+                            eprintln!(
+                                "warning: [kernel-sweep] EXACT DRIFT on {}/{} ({}): invalid output (blank, copied input or lost face) vs a valid {EXACT_REF_KERNEL_ID}",
+                                model.id,
+                                case.id,
+                                spec.id,
+                            );
+                        } else if cmp.exact_drift_flagged {
                             exact_drifts += 1;
                             eprintln!(
                                 "warning: [kernel-sweep] EXACT DRIFT on {}/{} ({}): SSIM={:.4} < {:.3} vs {EXACT_REF_KERNEL_ID}",
@@ -1394,7 +1402,11 @@ impl KernelSweepArgs {
                                 quality_summary.push_str(" floor=PASS");
                             } else {
                                 lossy_floor_fail += 1;
-                                quality_summary.push_str(" floor=FAIL");
+                                quality_summary.push_str(if cmp.candidate_invalid {
+                                    " floor=FAIL (invalid output)"
+                                } else {
+                                    " floor=FAIL"
+                                });
                             }
                         }
                     } else {
