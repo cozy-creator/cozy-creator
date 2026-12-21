@@ -6778,3 +6778,51 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
         m_stereo.max_silence_run_s
     );
 }
+
+// A deterministic embedding isolates coverage from feature extraction. Two
+// reference people and one detected output can have at most one matched pair.
+struct ConstantFaceEmbedding;
+impl face_detailer::FaceEmbedder for ConstantFaceEmbedding {
+    fn embed(&self, _: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+        Ok(vec![1.0, 0.0])
+    }
+}
+
+fn partial_group_scorer() -> FaceIdScorer<ScriptedDetector, ConstantFaceEmbedding> {
+    let a = make_face(36.0, 64.0, 44.0, 52.0, 0.98);
+    let b = make_face(92.0, 64.0, 44.0, 52.0, 0.96);
+    let detector = ScriptedDetector::new(vec![vec![a.clone(), b], vec![a]]);
+    FaceIdScorer::new(detector, ConstantFaceEmbedding)
+}
+
+#[test]
+fn required_identity_missing_in_group_counts_in_denominator() {
+    let image = gradient_image(128, 128, 0);
+    let result = partial_group_scorer().score_pair(&image, &image);
+    assert_eq!(result.matched_pairs.len(), 1);
+    assert_eq!(result.matched_pairs[0].cosine_similarity, 1.0);
+    assert_eq!(result.similarity, Some(0.5));
+    assert_eq!(result.status, FaceIdStatus::MissingFaceInOutput);
+}
+
+#[test]
+fn required_identity_missing_from_frame_reduces_coverage() {
+    let image = gradient_image(128, 128, 0);
+    let video = crate::metrics::video::compute_video_face_id_report(
+        std::slice::from_ref(&image),
+        Some(&image),
+        &partial_group_scorer(),
+    );
+    assert_eq!(video.face_detection_coverage, 0.5);
+    assert_eq!(video.coverage_weighted_similarity, Some(0.5));
+}
+
+#[test]
+fn required_identity_multi_ref_penalizes_incomplete_group_per_view() {
+    let image = gradient_image(128, 128, 0);
+    let refs = [image.clone(), image.clone()];
+    let result = partial_group_scorer().score_multi_ref(&refs, &image);
+    // Group view has one of two people and the other view has one of one.
+    assert_eq!(result.similarity, Some(0.75));
+    assert_eq!(result.status, FaceIdStatus::MissingFaceInOutput);
+}
