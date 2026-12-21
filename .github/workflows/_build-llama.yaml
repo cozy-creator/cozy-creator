@@ -160,7 +160,7 @@ jobs:
                   todo += [d["name"] for d in pkgs[n]["dependencies"] if d.get("path") and d["name"] in pkgs]
           print(" ".join(sorted(os.path.relpath(os.path.dirname(pkgs[n]["manifest_path"])) for n in seen)))')"
                   # shellcheck disable=SC2086
-                  if git diff --quiet "$prev_commit" HEAD -- $paths vendor Cargo.lock Cargo.toml rust-toolchain.toml; then
+                  if git diff --quiet "$prev_commit" HEAD -- $paths Cargo.lock Cargo.toml rust-toolchain.toml; then
                     needs_build="false"
                   fi
                 fi

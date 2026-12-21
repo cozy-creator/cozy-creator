@@ -146,7 +146,7 @@ for dirpath, _, filenames in os.walk(inc):
         os.chmod(d, mode)
         written += 1
 removed = 0
-for tree in ("crates", "vendor", "scripts", "e2e", "web"):
+for tree in ("crates", "scripts", "e2e", "web"):
     base = dst / tree
     if not base.is_dir():
         continue
@@ -400,7 +400,6 @@ if [[ $mode == watch ]]; then
         --watch Cargo.lock
         --watch rust-toolchain.toml
         --watch crates
-        --watch vendor
     )
     replay=("$root/scripts/dev-remote.sh" "$machine" --once --cozy "$cozy_bin")
     [[ -n $profile ]] && replay+=("--$profile")

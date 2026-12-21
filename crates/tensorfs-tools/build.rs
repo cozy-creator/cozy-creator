@@ -12,11 +12,8 @@ const ENCODE_IMPL_FILES: &[&str] = &[
     "src/format/encode/affine.rs",
     "src/format/encode/nvfp4.rs",
     "src/format/encode/svdq.rs",
-    "src/format/encode/svdq_fit.rs",
     "Cargo.toml",
     "../../Cargo.lock",
-    "../../vendor/faer/TENSORFS-PATCH.json",
-    "../../vendor/faer/src/linalg/svd/mod.rs",
     "src/format/encode/elem.rs",
     "../cozytensors/src/format/decode/elem.rs",
 ];

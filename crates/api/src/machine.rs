@@ -48,8 +48,7 @@ pub fn dev_source_file(name: &str) -> bool {
         | "crates/strassen-kernels/TOOLCHAIN-PINS.toml" | "crates/strassen-kernels/kernel-pins.toml"
         | "crates/strassen-kernels/CMakeLists.txt" | "crates/strassen-kernels/CMakePresets.json"
         | "crates/tensorfs-tools/keeps.json" | "crates/tensorfs/spec/selection.json"
-        | "scripts/ci/kernel-spill-allowlist.txt"
-        | "vendor/faer/TENSORFS-PATCH.json")
+        | "scripts/ci/kernel-spill-allowlist.txt")
     {
         return true;
     }
