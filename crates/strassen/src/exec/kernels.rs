@@ -737,6 +737,10 @@ mod tests {
         domain: Vec<String>,
         head_dims: Vec<i32>,
         takes_workspace: bool,
+        /// Source file under `crates/strassen-kernels/csrc/`.
+        unit: String,
+        /// C type of the first argument (the primary input pointer).
+        first_arg: Option<String>,
     }
 
     fn toml_list(line: &str) -> Vec<String> {
@@ -765,10 +769,17 @@ mod tests {
                     Some("name") => name = toml_list(line).pop(),
                     Some("sm") => e.sm = toml_list(line),
                     Some("domain") => e.domain = toml_list(line),
+                    Some("unit") => e.unit = toml_list(line).pop().unwrap_or_default(),
                     Some("head_dims") => {
                         e.head_dims = toml_list(line).iter().map(|d| d.parse().unwrap()).collect();
                     }
-                    _ => e.takes_workspace |= line.starts_with("[\"workspace_bytes\""),
+                    _ if line.starts_with("[\"") => {
+                        e.takes_workspace |= line.starts_with("[\"workspace_bytes\"");
+                        e.first_arg.get_or_insert_with(|| {
+                            toml_list(&format!("= {}", line.trim_end_matches(','))).remove(1)
+                        });
+                    }
+                    _ => {}
                 }
             }
             out.insert(name.expect("[[kernel]] without name"), e);
@@ -799,29 +810,65 @@ mod tests {
                     for &t in ExecTarget::ALL.iter().filter(|&&t| row.sm_mask.contains(t)) {
                         assert!(e.sm.iter().any(|s| s == t.as_str()), "'{id}' claims {t}");
                     }
+                    // `domain` names input dtypes (bf16/f16/f32) and/or the quantized format the
+                    // kernel computes in. A quantizing kernel must say so in its effects. When the
+                    // domain names no input dtype, the row declares exactly one, checked against
+                    // the typed first argument or, behind `*const c_void`, the kernel source.
+                    let has = |tag: &str| e.domain.iter().any(|d| d == tag);
+                    let quantizes: Vec<OperandQuant> = [
+                        ("int8", OperandQuant::Int8),
+                        ("fp8_e4m3", OperandQuant::Fp8),
+                        ("nvfp4_e2m1", OperandQuant::NvFp4),
+                    ]
+                    .into_iter()
+                    .filter(|(tag, _)| has(tag))
+                    .map(|(_, q)| q)
+                    .collect();
+                    let q = row.effects.operand_quant;
+                    assert!(
+                        quantizes.is_empty() || quantizes.contains(&q),
+                        "'{id}' computes in {quantizes:?}, row says {q:?}"
+                    );
                     let floats: Vec<DType> = [
                         ("bf16", DType::Bf16),
                         ("f16", DType::Fp16),
                         ("f32", DType::F32),
                     ]
                     .into_iter()
-                    .filter(|(tag, _)| e.domain.iter().any(|d| d == *tag))
+                    .filter(|(tag, _)| has(tag))
                     .map(|(_, dt)| dt)
                     .collect();
-                    for dt in dtypes.into_iter().filter(|&dt| row.activation.contains(dt)) {
-                        // An empty domain is dtype-generic (`cast`, `copy_strided`).
-                        assert!(
-                            e.domain.is_empty() || floats.contains(&dt),
-                            "'{id}' reads {dt}"
-                        );
-                    }
-                    let has = |tag: &str| e.domain.iter().any(|d| d == tag);
-                    if floats.is_empty() && !e.domain.is_empty() {
-                        assert_ne!(
-                            row.effects.operand_quant,
-                            OperandQuant::Full,
-                            "'{id}' quantizes"
-                        );
+                    let inputs: Vec<DType> = dtypes
+                        .into_iter()
+                        .filter(|&dt| row.activation.contains(dt))
+                        .collect();
+                    if !floats.is_empty() {
+                        let ok = inputs.iter().all(|dt| floats.contains(dt));
+                        assert!(ok, "'{id}' reads {inputs:?}, registry domain {floats:?}");
+                    } else if !e.domain.is_empty() {
+                        let [dt] = inputs[..] else {
+                            panic!("'{id}' must declare one input dtype, got {inputs:?}");
+                        };
+                        match (e.first_arg.as_deref(), dt) {
+                            (Some("*const c_void"), _) => {
+                                let c_type = match dt {
+                                    DType::Bf16 => "__nv_bfloat16",
+                                    DType::Fp16 => "__half",
+                                    other => panic!("'{id}': no C pointer check for {other}"),
+                                };
+                                let path = format!(
+                                    "{}/../strassen-kernels/csrc/{}",
+                                    env!("CARGO_MANIFEST_DIR"),
+                                    e.unit
+                                );
+                                let src = std::fs::read_to_string(&path)
+                                    .unwrap_or_else(|err| panic!("{path}: {err}"));
+                                let reads = src.contains(&format!("const {c_type}*"));
+                                assert!(reads, "'{id}': {path} never reads const {c_type}*");
+                            }
+                            (Some("*const i8"), DType::I8) | (Some("*const f32"), DType::F32) => {}
+                            (arg, _) => panic!("'{id}' first argument {arg:?} does not take {dt}"),
+                        }
                     }
                     if has("causal") {
                         assert_eq!(row.effects.sparsity, Sparsity::Causal, "'{id}' is causal");
