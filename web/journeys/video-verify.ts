@@ -127,6 +127,12 @@ export function assertRenderNdjsonClean(rawNdjson: string, nodeName: string): { 
   return { takeEvent: takeObj, events }
 }
 
+/**
+ * Verify that the prompt round-tripped cleanly from Calcifer's take metadata into the submitted run
+ * request without being dropped, swapped, or corrupted into single-letter token garbage (#5054).
+ * Note: semantic alignment of the actual rendered video pixels is enforced by `vlm-judge.ts` + its
+ * mandatory negative controls, not by this string round-trip check alone.
+ */
 export function assertPromptAlignment(params: {
   expectedPrompt: string; persistedPrompt: unknown; submittedPrompt: string | null; requiredAnchorGroups: string[][]
 }): PromptMatchResult {

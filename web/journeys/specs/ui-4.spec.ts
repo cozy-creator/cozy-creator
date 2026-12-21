@@ -10,6 +10,7 @@ import {
   assertRenderNdjsonClean, buildVideoShotYaml, captureLivePlaybackKeyframes, copyArtifactIfPresent,
   extractSeekedVideoKeyframes, type InspectReport, type NodesGetResponse, type RunRecord, verifyVideoPlaysForward,
 } from "../video-verify"
+import { runVlmVisualJudge } from "../vlm-judge"
 
 const SHOT_PROMPT =
   "Bright sunlit blue sky over turquoise ocean waves crashing continuously against a red-and-white coastal lighthouse on dark cliff rocks, smooth tracking shot, roaring surf audio"
@@ -33,8 +34,8 @@ function resolveSeed(): number {
   return parsed
 }
 
-test("@gpu UI-4: Video Content, Prompt-Match, Audio, Motion & Timeline Editor (cozy/edit cut)", async ({ page }, testInfo) => {
-  test.setTimeout(360_000)
+test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion & Timeline Editor (cozy/edit cut)", async ({ page }, testInfo) => {
+  test.setTimeout(480_000)
   const testStartedAtMs = Date.now()
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-4", testInfo)
@@ -145,11 +146,30 @@ test("@gpu UI-4: Video Content, Prompt-Match, Audio, Motion & Timeline Editor (c
     for (const kf of cutFrames.keyframes) await testInfo.attach(`cut_playback_${kf.label}`, { path: kf.pngPath, contentType: "image/png" })
     await shots.snap(page, "rendered_cut_playing")
 
-    // 5. Persist durable receipt for human/agent visual audit and assert zero CSP/console/page/5xx errors.
+    // 5. Mandatory VLM visual-content judge on rendered `shot.1` + `cut.1` keyframes with negative controls
+    //    (wrong-subject prompt on shot.1 AND wrong-subject synthetic checkerboard PNG on SHOT_PROMPT MUST FAIL).
+    const shotJudgeImages = [...(shotSheet ? [shotSheet] : []), ...shotFrames.keyframes.map((kf) => kf.pngPath)]
+    const cutJudgeImages = [...(cutSheet ? [cutSheet] : []), ...cutFrames.keyframes.map((kf) => kf.pngPath)]
+    const vlmVisualJudge = await runVlmVisualJudge({
+      machine: GPU_MACHINE, projectDir: proj.projectDir, evidenceDir, targetPrompt: SHOT_PROMPT,
+      shotImagePaths: shotJudgeImages, cutImagePaths: cutJudgeImages,
+      runCozyCli: (args, cwd) => runCozy(args, cwd), config: { seed },
+    })
+    await testInfo.attach("vlm_negative_control", { path: vlmVisualJudge.negative_control.negative_image_path, contentType: "image/png" })
+
+    // 6. Persist durable receipt for human/agent visual audit and assert zero CSP/console/page/5xx errors.
     const receiptPath = path.join(evidenceDir, "ui4-content-receipt.json")
     const receipt = {
-      schema: "cozy.ui4-content-receipt/1", recordedAt: new Date().toISOString(),
-      machine: GPU_MACHINE, videoTool: VIDEO_TOOL, seed, expectedPrompt: SHOT_PROMPT, promptMatch: shotProv.promptMatch,
+      schema: "cozy.ui4-content-receipt/2", recordedAt: new Date().toISOString(),
+      machine: GPU_MACHINE, videoTool: VIDEO_TOOL, seed, expectedPrompt: SHOT_PROMPT,
+      promptMatch: shotProv.promptMatch,
+      promptRoundTrip: {
+        ...shotProv.promptMatch,
+        scopeNote:
+          "Verifies Calcifer take + submitted run prompt round-trip integrity (anti-drop/anti-#5054 garbage); " +
+          "semantic alignment of rendered video pixels is enforced by vlmVisualJudge + negative_control.",
+      },
+      vlmVisualJudge,
       run: { id: shotRun.id, number: shotRun.number, target: shotRun.target, machine: shotRun.machine ?? null, execution_ms: shotRun.execution_ms ?? null, memoized: shotRun.memo?.memoized ?? false, warnings: shotRun.warnings ?? [], adjustments: shotRun.adjustments ?? [] },
       shot: { takeId: shotProv.takeId, sha256: shotProv.sha256, playback: shotPlayback, inspect: { frames: shotInspect.frames, duration_s: shotInspect.duration_s, motion: shotInspect.motion, audio: shotInspect.audio ? { ...shotInspect.audio, waveform: shotWave } : null, sheet: shotSheet }, keyframes: shotFrames.keyframes, deltas: shotFrames.deltas },
       cut: { takeId: cutProv.takeId, sha256: cutProv.sha256, expectedOutFrames: CUT_OUT_FRAMES, inspect: { frames: cutInspect.frames, duration_s: cutInspect.duration_s, motion: cutInspect.motion, audio: cutInspect.audio ? { ...cutInspect.audio, waveform: cutWave } : null, sheet: cutSheet }, keyframes: cutFrames.keyframes, deltas: cutFrames.deltas },
