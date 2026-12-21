@@ -736,6 +736,18 @@ impl MoeRoutingDevice {
     }
 }
 
+#[inline]
+fn refuse_cuda_host_fallback(ctx: &StepCtx, op: &str) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        return Err(Error::Unsupported(format!(
+            "CUDA nn::{op} requires GPU MoE kernels; refusing silent host-readback fallback"
+        )));
+    }
+    let _ = (ctx, op);
+    Ok(())
+}
+
 fn materialize_routing_device(ctx: &StepCtx, host: &MoeRouting) -> Result<MoeRoutingDevice> {
     let total_assignments = host.num_tokens * host.top_k;
     let topk_indices_i32: Vec<i32> = host.topk_indices.iter().map(|&v| v as i32).collect();
@@ -1007,11 +1019,8 @@ pub fn moe_route_topk_from_logits_device(
         return dry_run_routing_device(ctx, logits_f32, num_tokens, num_experts, top_k);
     }
 
-    // CPU / Metal reference path (CUDA always returns or errors above — never falls back here).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_route_topk_from_logits_device must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_route_topk_from_logits_device")?;
     let logits_host: Vec<f32> = if num_tokens == 0 {
         Vec::new()
     } else {
@@ -1095,11 +1104,8 @@ pub fn moe_route_topk_device(
         return dry_run_routing_device(ctx, hidden_states, num_tokens, num_experts, top_k);
     }
 
-    // CPU / Metal reference path (CUDA always returns or errors above — never falls back here).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_route_topk_device must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_route_topk_device")?;
     let host = moe_route_topk(ctx, hidden_states, gate_weight, top_k)?;
     materialize_routing_device(ctx, &host)
 }
@@ -1270,11 +1276,8 @@ pub fn moe_gather_rows_device(
 
     if ctx.record_dry_run_op("moe_gather_rows_device", &[&x_c, &routing.sorted_token_indices], &[&out], None) { return Ok(out); }
 
-    // CPU / Metal reference path (CUDA always returns or errors above — never falls back here).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_gather_rows_device must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_gather_rows_device")?;
     let idx_bytes = ctx.to_host_bytes(&routing.sorted_token_indices)?;
     let indices: Vec<usize> = idx_bytes
         .chunks_exact(4)
@@ -1385,12 +1388,8 @@ pub fn moe_grouped_gemm_bf16(
 
     if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
 
-    // CPU / Metal reference path (CUDA always executes on-device or returns Err above;
-    // never silently falls back to host offset readback).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_grouped_gemm_bf16 must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
     let b_vals = match biases_stacked {
@@ -1422,20 +1421,6 @@ pub fn moe_grouped_gemm_bf16(
     }
     ctx.engine().write_tensor_f32_cpu(&out, &y_vals)?;
     Ok(out)
-}
-
-/// Whether the active CUDA sidecar exports the full zero-D2H device-side MoE pipeline
-/// (`moe_topk_softmax`, `moe_permute`, `gather_rows_bf16`, `moe_grouped_gemm`, and `moe_combine`).
-#[inline]
-pub fn has_moe_device_grouped_gemm(ctx: &StepCtx) -> bool {
-    #[cfg(feature = "cuda")]
-    if ctx.engine().is_cuda()
-        && let Ok(cuda) = ctx.engine().cuda_inner()
-    {
-        return cuda.ops().has_moe_gpu_routing() && cuda.ops().has_moe_ops();
-    }
-    let _ = ctx;
-    false
 }
 
 /// Whether the active CUDA sidecar exports the fused SwiGLU MoE Grouped GEMM kernel
@@ -1576,12 +1561,8 @@ pub fn moe_grouped_gemm_swiglu_bf16(
 
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
-    // CPU / Metal reference path (CUDA always executes on-device or returns Err above;
-    // never silently falls back to host offset readback).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_grouped_gemm_swiglu_bf16 must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
     let b_vals = match biases_stacked {
@@ -1769,12 +1750,8 @@ pub fn moe_grouped_gemm_ptrs_bf16(
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
-    // CPU / Metal reference path (CUDA always executes on-device or returns Err above;
-    // never silently falls back to host offset readback).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_grouped_gemm_ptrs_bf16 must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -1979,12 +1956,8 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
-    // CPU / Metal reference path (CUDA always executes on-device or returns Err above;
-    // never silently falls back to host offset readback).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_grouped_gemm_swiglu_ptrs_bf16 must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -2112,12 +2085,8 @@ pub fn moe_combine_scatter_add_device(
         return Ok(out);
     }
 
-    // CPU / Metal reference path (CUDA always executes on-device or returns Err above;
-    // never silently falls back to host readback).
-    debug_assert!(
-        !ctx.engine().is_cuda(),
-        "CUDA nn::moe_combine_scatter_add_device must never reach host fallback"
-    );
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host readback).
+    refuse_cuda_host_fallback(ctx, "moe_combine_scatter_add_device")?;
     let exp_c = contiguous(ctx, expert_outputs)?;
     let exp_vals = ctx.to_host_f32(&exp_c)?;
     let inv_bytes = ctx.to_host_bytes(&routing.inv_pos)?;

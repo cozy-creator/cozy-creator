@@ -6,14 +6,12 @@
 
 use std::ops::Range;
 
-use strassen::nn::moe::{
-    has_moe_device_grouped_gemm, moe_for_each_token_chunk_from_logits, moe_router_logits_f32,
-};
+use strassen::nn::moe::{moe_for_each_token_chunk_from_logits, moe_router_logits_f32};
 use strassen::nn::{
     Attention, AttnSpec, KvCacheOp, Linear, MoeRouting, RMSNorm, RopeLayout, RopeTable,
     UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
-    moe_combine_scatter_add_device, moe_gather_rows_device, moe_grouped_gemm_ptrs_bf16,
-    moe_grouped_gemm_swiglu_ptrs_bf16,
+    has_moe_grouped_gemm_swiglu, moe_combine_scatter_add_device, moe_gather_rows_device,
+    moe_grouped_gemm_ptrs_bf16, moe_grouped_gemm_swiglu_ptrs_bf16,
 };
 use strassen::ctx::StepCtx;
 use strassen::tensor::{DType, Tensor};
@@ -747,7 +745,7 @@ impl HunyuanDecoderLayerDense {
                     })
                 });
 
-            if has_moe_device_grouped_gemm(rs)
+            if has_moe_grouped_gemm_swiglu(rs)
                 && all_experts_grouped_bf16
                 && self.try_forward_moe_grouped_bf16(
                     rs,
