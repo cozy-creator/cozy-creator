@@ -28,7 +28,7 @@ use crate::v1::engine::Engine;
 use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
 use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
-use crate::raw_weights::{align_up_256, ggml_part_row_tail_bytes, quant_lane_from_tensor};
+use crate::raw_weights::{align_up_256, ggml_part_row_tail_bytes, quant_lane_from_tensor, resolve_header_tensor};
 pub use crate::raw_weights::{PinnedHostReservation, GlobalPinnedHostBudget};
 pub use varena::ledger::host::budget as host_memory_budget;
 use crate::{Error, Result};
@@ -220,6 +220,23 @@ pub struct CheckpointSpec {
     pub unsupported_keys: BTreeMap<String, String>,
 }
 
+/// Enumerate physical keys and only those aliases that actually resolve back to them.
+/// Resolve precedence before lane/shape checks, so an unsupported shadowed alias
+/// cannot poison a usable exact key or rescue an unusable one.
+fn checkpoint_entries<'a>(
+    header: &'a Header,
+    comp: &'a tensorfs::format::Component,
+) -> impl Iterator<Item = (&'a tensorfs::format::Tensor, Option<String>)> {
+    let composed = comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET);
+    comp.tensors.iter().map(move |t| {
+        let alias = composed
+            .then(|| crate::raw_weights::strip_base_layer_alias_key(&t.key))
+            .flatten()
+            .filter(|key| resolve_header_tensor(header, &comp.name, key).is_some_and(|source| source.key == t.key));
+        (t, alias)
+    })
+}
+
 impl CheckpointSpec {
     /// Extract a `CheckpointSpec` from a parsed `tensorfs::format::Header` for `component`.
     pub fn from_header(header: &Header, component: impl Into<String>) -> Result<Self> {
@@ -230,24 +247,17 @@ impl CheckpointSpec {
                 "checkpoint header missing component {component:?} (available components: {available:?})"
             ))
         })?;
-        let is_composed_view = comp
-            .assets
-            .contains_key(crate::raw_weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         let mut available_keys = BTreeSet::new();
         let mut tensor_lanes = BTreeMap::new();
         let mut unsupported_keys = BTreeMap::new();
-        for t in &comp.tensors {
-            let alias = is_composed_view
-                .then(|| crate::raw_weights::strip_base_layer_alias_key(&t.key))
-                .flatten();
+        for (t, alias) in checkpoint_entries(header, comp) {
             match quant_lane_from_tensor(t) {
                 Ok(lane) => {
                     available_keys.insert(t.key.clone());
                     tensor_lanes.insert(t.key.clone(), lane);
                     if let Some(canonical) = alias {
-                        if available_keys.insert(canonical.clone()) {
-                            tensor_lanes.insert(canonical, lane);
-                        }
+                        available_keys.insert(canonical.clone());
+                        tensor_lanes.insert(canonical, lane);
                     }
                 }
                 Err(err) => {
@@ -995,13 +1005,11 @@ fn parse_dry_run_header_entries(header: &Header, component_filter: Option<&str>)
     let multi = component_filter.is_none() && comps.len() > 1;
     let (mut tensors, mut unsupported) = (BTreeMap::new(), BTreeMap::new());
     for comp in comps {
-        let composed = comp.assets.contains_key(crate::raw_weights::COMPOSED_ADAPTER_GRAPH_ASSET);
-        for t in &comp.tensors {
+        for (t, alias) in checkpoint_entries(header, comp) {
             let dims: Vec<usize> = t.shape.iter().map(|&d| usize::try_from(d).map_err(|_| Error::Weights(format!("tensor {:?} dim overflow", t.key)))).collect::<Result<_>>()?;
             let shape = DimVec::from_slice(&dims)?;
             let is_ggml = matches!(&t.body, Body::Encoded { encoding, .. } if encoding.scheme.starts_with("ggml."));
             let lane = if is_ggml { Ok(QuantLane::Bf16) } else { quant_lane_from_tensor(t) };
-            let alias = composed.then(|| crate::raw_weights::strip_base_layer_alias_key(&t.key)).flatten();
             let (stored_bytes, aligned_stored_bytes) = match &t.body {
                 Body::Data(loc) => (loc.length, align_up_256(loc.length)),
                 Body::Encoded { parts, .. } => {
@@ -2315,8 +2323,7 @@ impl WeightLoader {
                 live_checkpoint: Some(ck),
                 ..
             } = mode
-                && let Some(comp) = ck.header().component(&spec.component)
-                && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &weight.key)
+                && let Some(t_hdr) = resolve_header_tensor(ck.header(), &spec.component, &weight.key)
             {
                 let src_dtype = match t_hdr.dtype.name().to_ascii_uppercase().as_str() {
                     "BF16" => DType::Bf16,
@@ -2347,12 +2354,12 @@ impl WeightLoader {
                 live_checkpoint: Some(ck),
                 ..
             } = mode
-                && let Some(comp) = ck.header().component(&spec.component)
+                && ck.header().component(&spec.component).is_some()
             {
                 let plan: Vec<Option<(String, DType)>> = keys
                     .iter()
                     .map(|key| {
-                        let t_hdr = crate::raw_weights::resolve_component_tensor(comp, key)?;
+                        let t_hdr = resolve_header_tensor(ck.header(), &spec.component, key)?;
                         let src_dtype = match t_hdr.dtype.name().to_ascii_uppercase().as_str() {
                             "BF16" => DType::Bf16,
                             "F16" | "FP16" => DType::Fp16,
@@ -3157,13 +3164,13 @@ impl WeightLoader {
                         live_checkpoint: Some(ck),
                         ..
                     } => {
-                        let comp = ck.header().component(&spec.component).ok_or_else(|| {
+                        ck.header().component(&spec.component).ok_or_else(|| {
                             Error::Weights(format!(
                                 "checkpoint missing component {:?}",
                                 spec.component
                             ))
                         })?;
-                        let t_hdr = crate::raw_weights::resolve_component_tensor(comp, &entry.key)
+                        let t_hdr = resolve_header_tensor(ck.header(), &spec.component, &entry.key)
                             .ok_or_else(|| {
                                 Error::Weights(format!(
                                     "Metal weight {:?} missing from component {:?}",
@@ -3609,8 +3616,7 @@ fn try_pack_cuda_concat_group(
                     live_checkpoint: Some(ck),
                     ..
                 } = mode
-                    && let Some(comp) = ck.header().component(&spec.component)
-                    && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
+                    && let Some(t_hdr) = resolve_header_tensor(ck.header(), &spec.component, &e.key)
                 {
                     let Body::Encoded {
                         parts: enc_parts, ..
@@ -3718,8 +3724,7 @@ fn try_pack_cuda_concat_group(
                     live_checkpoint: Some(ck),
                     ..
                 } = mode
-                    && let Some(comp) = ck.header().component(&spec.component)
-                    && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
+                    && let Some(t_hdr) = resolve_header_tensor(ck.header(), &spec.component, &e.key)
                 {
                     match &t_hdr.body {
                         Body::Data(loc) => {
@@ -3858,8 +3863,7 @@ fn pack_cuda_single_entry(
         live_checkpoint: Some(ck),
         ..
     } = mode
-        && let Some(comp) = ck.header().component(&spec.component)
-        && let Some(t_hdr) = crate::raw_weights::resolve_component_tensor(comp, &e.key)
+        && let Some(t_hdr) = resolve_header_tensor(ck.header(), &spec.component, &e.key)
     {
         match &t_hdr.body {
             Body::Data(loc) => {
@@ -5502,6 +5506,100 @@ mod tests {
             err.to_string().contains("unsupported plain dtype F64"),
             "unexpected error: {err}"
         );
+    }
+
+    fn adapter_lookup_header(
+        exact: Option<CozyDtype>,
+        alias: CozyDtype,
+        alias_first: bool,
+        composed: bool,
+    ) -> Header {
+        use tensorfs::format::{Component, Location, Metadata, ObjectRef, Tensor as StoredTensor};
+
+        let mut component = Component { name: "transformer".into(), ..Default::default() };
+        if composed {
+            component.assets.insert(
+                COMPOSED_ADAPTER_GRAPH_ASSET.into(),
+                ObjectRef { sha256: "c".repeat(64), length: 4 },
+            );
+        }
+        let mut push = |key: &str, dtype: CozyDtype, shape: Vec<u64>| {
+            let offset = (component.tensors.len() as u64) * 4096;
+            let length = dtype.byte_len(&shape).unwrap();
+            component.tensors.push(StoredTensor {
+                key: key.into(), dtype, shape,
+                body: Body::Data(Location { chunk: 0, offset, length }),
+            });
+        };
+        push("proj.base_layer.weight", alias.clone(), vec![8, 4]);
+        push("proj.base_layer.bias", alias, vec![8]);
+        if let Some(dtype) = exact {
+            push("proj.weight", dtype.clone(), vec![4, 8]);
+            push("proj.bias", dtype, vec![4]);
+        }
+        if !alias_first {
+            component.tensors.reverse();
+        }
+        Header::new(
+            vec![ObjectRef { sha256: "b".repeat(64), length: 16384 }],
+            None, vec![component], Metadata::new(),
+        ).unwrap()
+    }
+
+    #[test]
+    fn adapter_lookup_exact_tensor_wins_independent_of_storage_order() {
+        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
+        for alias_first in [true, false] {
+            let header = adapter_lookup_header(Some(CozyDtype::BF16), CozyDtype::F16, alias_first, true);
+            let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
+            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
+            for (key, shape) in [("proj.weight", &[4, 8][..]), ("proj.bias", &[4][..])] {
+                let stored = resolve_component_tensor(header.component("transformer").unwrap(), key).unwrap();
+                assert_eq!(stored.key, key);
+                assert_eq!(resolve_header_tensor(&header, "transformer", key), Some(stored));
+                assert_eq!(spec.lane_for(key), QuantLane::Bf16);
+                let t = dry.dry_run_tensor(key).unwrap();
+                assert_eq!(t.shape.as_slice(), shape);
+                assert_eq!(t.lane, QuantLane::Bf16);
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_lookup_unsupported_error_belongs_only_to_the_selected_tensor() {
+        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
+        for (exact, alias) in [(CozyDtype::BF16, CozyDtype::F64), (CozyDtype::F64, CozyDtype::BF16)] {
+            let header = adapter_lookup_header(Some(exact.clone()), alias.clone(), true, true);
+            let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
+            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
+            for (key, dtype) in [("proj.weight", exact), ("proj.base_layer.weight", alias)] {
+                let usable = dtype == CozyDtype::BF16;
+                assert_eq!(spec.contains_key(key), usable, "{key}");
+                assert_eq!(spec.unsupported_keys.contains_key(key), !usable, "{key}");
+                assert_eq!(dry.dry_run_tensor(key).is_ok(), usable, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_lookup_fallback_requires_composed_view() {
+        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
+        for composed in [false, true] {
+            let header = adapter_lookup_header(None, CozyDtype::F16, true, composed);
+            let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
+            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
+            for key in ["proj.weight", "proj.bias"] {
+                assert_eq!(spec.contains_key(key), composed);
+                assert_eq!(dry.dry_run_tensor(key).is_ok(), composed);
+                let physical = resolve_header_tensor(&header, "transformer", key);
+                assert_eq!(physical, resolve_component_tensor(header.component("transformer").unwrap(), key));
+                assert_eq!(physical.is_some(), composed);
+                if composed {
+                    assert_eq!(physical.unwrap().key, base_layer_alias_key(key).unwrap());
+                    assert_eq!(spec.lane_for(key), QuantLane::Fp16);
+                }
+            }
+        }
     }
 
     #[test]

@@ -1399,30 +1399,13 @@ impl CheckpointResolver {
         arch: &dyn DitArchitecture,
     ) -> Result<ResolvedModelWeights> {
         let component_name = arch.component_name();
-        let component = header.component(component_name).ok_or_else(|| {
+        header.component(component_name).ok_or_else(|| {
             let available: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
             Error::Weights(format!(
                 "checkpoint missing component {component_name:?} required by {} (available components: {available:?})",
                 arch.variant_name()
             ))
         })?;
-
-        let is_composed_view = component
-            .assets
-            .contains_key(COMPOSED_ADAPTER_GRAPH_ASSET);
-        let by_key: BTreeMap<&str, &Tensor> = component
-            .tensors
-            .iter()
-            .map(|t| (t.key.as_str(), t))
-            .collect();
-        let mut alias_by_key: BTreeMap<String, &Tensor> = BTreeMap::new();
-        if is_composed_view {
-            for t in &component.tensors {
-                if let Some(canonical) = strip_base_layer_alias_key(&t.key) {
-                    alias_by_key.entry(canonical).or_insert(t);
-                }
-            }
-        }
 
         let expected = arch.expected_tensors();
         let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
@@ -1431,11 +1414,7 @@ impl CheckpointResolver {
         // Validate every expected tensor exists and matches shape + lane constraints.
         let mut validated: BTreeMap<String, BoundTensor> = BTreeMap::new();
         for exp in &expected {
-            let Some(tensor) = by_key
-                .get(exp.key.as_str())
-                .copied()
-                .or_else(|| alias_by_key.get(exp.key.as_str()).copied())
-            else {
+            let Some(tensor) = resolve_header_tensor(header, component_name, &exp.key) else {
                 if exp.optional {
                     continue;
                 }
@@ -1898,7 +1877,6 @@ impl DirectChunkPlan {
         }
 
         let header = checkpoint.header();
-        let comp_header = header.component(component);
         let mut raw_spans: Vec<DirectChunkSpan> = Vec::new();
         let mut pending_patches: Vec<PendingPatch<'_>> = Vec::new();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1937,7 +1915,7 @@ impl DirectChunkPlan {
                 if part.length == 0 {
                     continue;
                 }
-                let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+                let hdr_tensor = resolve_header_tensor(header, component, &tensor.key);
                 let physical_key = hdr_tensor
                     .map(|t| t.key.as_str())
                     .unwrap_or(tensor.key.as_str());
@@ -2765,21 +2743,44 @@ pub fn strip_base_layer_alias_key(key: &str) -> Option<String> {
     None
 }
 
-/// Look up `key` inside `comp`, falling back to `<path>.base_layer.{weight,bias}` when `comp` is
-/// a composed Cozy adapter view (`model_adapters.json`).
+/// Always take an exact physical key, including when its encoding is unsupported.
+/// Only an absent key can fall back to a composed view's base-layer alias.
+fn resolve_with_alias<'a>(
+    key: &str,
+    lookup: impl Fn(&str) -> Option<&'a Tensor>,
+    composed: impl FnOnce() -> bool,
+) -> Option<&'a Tensor> {
+    lookup(key).or_else(|| {
+        if !composed() {
+            return None;
+        }
+        lookup(&base_layer_alias_key(key)?)
+    })
+}
+
+/// Use the header's existing component and tensor index for checkpoint-backed lookups.
+pub(crate) fn resolve_header_tensor<'a>(
+    header: &'a Header,
+    component: &str,
+    key: &str,
+) -> Option<&'a Tensor> {
+    resolve_with_alias(
+        key,
+        |k| header.tensor(component, k),
+        || header.component(component).is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)),
+    )
+}
+
+/// Component-only lookup for callers without a header, with the same composed-view rules.
 pub fn resolve_component_tensor<'a>(
     comp: &'a tensorfs::format::Component,
     key: &str,
 ) -> Option<&'a tensorfs::format::Tensor> {
-    if let Some(t) = comp.tensors.iter().find(|t| t.key == key) {
-        return Some(t);
-    }
-    if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
-        && let Some(alias) = base_layer_alias_key(key)
-    {
-        return comp.tensors.iter().find(|t| t.key == alias);
-    }
-    None
+    resolve_with_alias(
+        key,
+        |k| comp.tensors.iter().find(|t| t.key == k),
+        || comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET),
+    )
 }
 
 /// Return the canonical base tensor key for `key` inside `comp`, stripping the composed PEFT
@@ -2849,8 +2850,7 @@ pub fn compute_region_content_sha256(
 
         let has_transformed = tensor.parts.iter().any(|p| is_transformed_role(&p.role));
         if has_transformed {
-            let comp_hdr = checkpoint.header().component(component)?;
-            let hdr_tensor = resolve_component_tensor(comp_hdr, &tensor.key)?;
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key)?;
             hasher.update(b"transformed\0");
             let src_dtype = hdr_tensor.dtype.name();
             hasher.update(&(src_dtype.len() as u32).to_le_bytes());
@@ -4697,8 +4697,6 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
     let mut disk_bytes_read = 0u64;
     let mut jobs: Vec<(usize, usize, RegionWriteJob<'_>)> = Vec::new();
 
-    let comp_header = checkpoint.header().component(component);
-
     for tensor in &layout.tensors {
         let single_role = if tensor.parts.len() == 1 {
             tensor.parts[0].role.as_str()
@@ -4720,7 +4718,7 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
                     tensor.key
                 )));
             }
-            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key);
             let physical_key = hdr_tensor
                 .map(|t| t.key.as_str())
                 .unwrap_or(tensor.key.as_str());
@@ -5056,8 +5054,6 @@ fn pack_checkpoint_region_bytes_with_workers(
     let mut direct_copies: Vec<DirectCopy<'_>> = Vec::new();
     let mut all_ranges: Vec<(usize, usize)> = Vec::new();
 
-    let comp_header = checkpoint.header().component(component);
-
     for tensor in &layout.tensors {
         let single_role = if tensor.parts.len() == 1 {
             tensor.parts[0].role.as_str()
@@ -5080,7 +5076,7 @@ fn pack_checkpoint_region_bytes_with_workers(
                     dst.len()
                 )));
             }
-            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let hdr_tensor = resolve_header_tensor(checkpoint.header(), component, &tensor.key);
             let physical_key = hdr_tensor
                 .map(|t| t.key.as_str())
                 .unwrap_or(tensor.key.as_str());
