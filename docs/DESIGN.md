@@ -119,9 +119,27 @@ Every Rust file allowed to write `unsafe` across the entire workspace falls into
 
 ---
 
-## 2. Strassen v1 Developer API, Single-Declaration Schemas & `ModelPlugin` Stack
+## 2. Strassen v1 model authoring and the current plugin stack
 
 > *Implemented across `cr-402`, `cr-405`–`cr-410`, `cr-415`, `cr-416`, `cr-419`, `cr-420`.*
+
+### Target interface for new model authors · design only
+
+Use the [model authoring contract](https://github.com/cozy-creator/tracker/blob/master/design/strassen-model-authoring.md) for the next migration. Sections 2.1 onward describe existing machinery and evidence at their cited revisions. The two-function interface and generated bindings are planned. Approval of this design leaves the execution pilot and release gates in place.
+
+The smallest model crate contains `Cargo.toml` and `src/lib.rs`. Its ordinary author writes a typed entrypoint for the public operation and a forward function for the network. A simple operation can inline the math into its entrypoint. Helpers, configuration types, explicit state, additional public operations and tests can grow with the actual model. No separate schema file, tensor inventory, author-written plugin, dry-run implementation, kernel list or training strategy is required.
+
+| Who owns it | One place to change the behavior |
+|---|---|
+| Model author | Named weight uses, tensor operations, true mathematical constraints, sampling, conditioning and typed input/output behavior |
+| Package tooling | Derive static input and output schemas and registration from those declarations. Project the lightweight catalog, CLI, Canvas and SDKs without linking model execution into metadata readers. Preserve public IDs, aliases, slots and independent package releases. |
+| TensorFS and conversion tools | Normalize external names once. Preserve logical tensor identity through packing and quantization. The caller supplies conversion policy independently. A saved adapter names the targets to apply. |
+| Strassen | Bind weights and validate dimensions and semantics. Record each concrete tensor stage from the same forward definition used for execution. Resolve kernels, workspace, layout and dependencies before launch. |
+| Engine and varena | Choose a feasible placement, own grants and device memory, drain on cancellation and confirm release before crediting reuse. |
+
+An entrypoint can run a host loop and call shared stages. Planning must never re-execute media reads, sample randomness, mutate a shared state cache or emit a result. Plan each reachable execution regime or enforce a checked bound with re-admission at a safe transition. Execute the selected list eagerly or by capture and replay of that list. Changing a layout, precision, adapter, state capacity or device must invalidate any incompatible binding.
+
+For the first Qwen Image slice, prove a change in one weight name or projection shape affects both planning and execution. Keep failure diagnostics, block residency sizes, timing limits and copy fences when [retiring the second block description](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-424-retire-shadow-block-graphs.md). Run an edit and a prefix-reuse control. Preserve existing paths for unmigrated models. See [cr-402](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-402-strassen-v2-core-and-model-plugin-api.md) and [cr-423](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-423-model-owned-catalog.md).
 
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 
@@ -131,7 +149,7 @@ Before Strassen v1, a single model parameter was duplicated across Rust parsers,
 2. **`crates/cozy-model-catalog` (`CATALOG` / `ALL_SPECS`):** The single ordered registry of all **27 built-in models** (`23` `RuntimeKind::Strassen` + `4` `RuntimeKind::NativeLlm`), supporting lookup by canonical ID (`_/flux-2`), short name, versioned ref, alias, or executor application entrypoint (`find_spec`, `find_spec_by_application`). All 9 native prompt rewriters are consolidated into `ModelSpec::prompting` + `prompt_compiler` (`cr-405` Wave 3).
 3. **`crates/cozy-codegen` + `crates/cozy-sdk` + `sdk/{python,typescript}`:** [`scripts/codegen.sh`](../scripts/codegen.sh) walks `ALL_SPECS` to generate typed Rust (`crates/cozy-model-catalog/src/targets.gen.rs`), TypeScript (`sdk/typescript`), and Python (`sdk/python`) client stubs. `crates/cozy-sdk` provides a dual-target Rust SDK compiling cleanly to both native hosts and `wasm32-wasip2` components (demonstrated in [`examples/hero-shot-workflow`](../examples/hero-shot-workflow/)).
 
-### 2.2 Acyclic `strassen-model` Plugin & Session Contract
+### 2.2 Current `strassen-model` plugin and session interface
 
 [`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. Every built-in model implements [`ModelPlugin`](../crates/strassen-model/src/plugin.rs) and (if it keeps GPU weights resident across invokes) [`ModelSession`](../crates/strassen-model/src/plugin.rs):
 
