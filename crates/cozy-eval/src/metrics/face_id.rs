@@ -43,8 +43,7 @@ pub enum FaceIdStatus {
     Scored,
     /// No face was detected in the reference image.
     MissingFaceInRef,
-    /// No face was detected in the generated candidate output (hard identity failure on human
-    /// portrait prompts).
+    /// At least one required face was missing, even if other people matched.
     MissingFaceInOutput,
     /// Detector or embedder reported an error.
     Error(String),
@@ -61,7 +60,7 @@ pub struct MatchedFacePair {
 /// Structured output of [`FaceIdScorer::score_pair`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceIdScore {
-    /// Primary cosine similarity in `[-1.0, 1.0]` (`None` when a face is missing or errored).
+    /// Mean over reference faces, including zero for unmatched people. Absent if none scored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f64>,
     /// Number of faces detected in the reference image.
@@ -73,6 +72,14 @@ pub struct FaceIdScore {
     /// Multi-face bipartite match details when multiple faces are present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_pairs: Vec<MatchedFacePair>,
+}
+
+fn match_status(matched: usize, required: usize) -> FaceIdStatus {
+    if matched < required {
+        FaceIdStatus::MissingFaceInOutput
+    } else {
+        FaceIdStatus::Scored
+    }
 }
 
 /// Select the primary (largest bounding-box area, breaking ties by confidence score) face.
@@ -202,7 +209,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
     ///
     /// - Single-face images score the primary (largest) face directly.
     /// - Multi-face images run optimal bipartite Hungarian matching via
-    ///   [`face_detailer::match_faces_with_embeddings`] and return the mean matched similarity
+    ///   [`face_detailer::match_faces_with_embeddings`] and average over all reference faces
     ///   (falling back to the primary face pair if no pair exceeds the matcher floor).
     pub fn score_pair(&self, reference: &RgbImage, output: &RgbImage) -> FaceIdScore {
         let (ref_faces, ref_embs) = match self.extract_face_embeddings(reference) {
@@ -374,7 +381,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             .iter()
             .map(|p| p.cosine_similarity)
             .sum::<f64>()
-            / (matched_pairs.len().max(1) as f64);
+            / ref_faces.len() as f64;
         if !mean_sim.is_finite() {
             return FaceIdScore {
                 similarity: None,
@@ -389,7 +396,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             similarity: Some((mean_sim * 10_000.0).round() / 10_000.0),
             ref_faces_detected: ref_faces.len(),
             out_faces_detected: out_faces.len(),
-            status: FaceIdStatus::Scored,
+            status: match_status(matched_pairs.len(), ref_faces.len()),
             matched_pairs,
         }
     }
@@ -437,7 +444,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             }
         }
 
-        if refs_with_faces.is_empty() {
+        if first_err.is_some() || refs_with_faces.is_empty() {
             return FaceIdScore {
                 similarity: None,
                 ref_faces_detected: 0,
@@ -557,7 +564,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
                             });
                         }
                         if count > 0 {
-                            per_ref_sims.push((sum / (count as f64) * 10_000.0).round() / 10_000.0);
+                            per_ref_sims.push((sum / ref_faces.len() as f64 * 10_000.0).round() / 10_000.0);
                         }
                     }
                     Ok(_) => {
@@ -575,7 +582,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
                         }
                         if let Some((best_o, best_sim)) = best {
                             let rounded = (best_sim * 10_000.0).round() / 10_000.0;
-                            per_ref_sims.push(rounded);
+                            per_ref_sims.push(rounded / ref_faces.len() as f64);
                             matched_pairs.push(MatchedFacePair {
                                 ref_index: *ref_idx,
                                 out_index: best_o,
@@ -614,7 +621,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             similarity: Some((mean_sim * 10_000.0).round() / 10_000.0),
             ref_faces_detected: total_ref_faces,
             out_faces_detected: out_faces.len(),
-            status: FaceIdStatus::Scored,
+            status: match_status(matched_pairs.len(), total_ref_faces),
             matched_pairs,
         }
     }
