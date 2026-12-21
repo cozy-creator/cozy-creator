@@ -1988,7 +1988,7 @@ impl BackgroundPrewarmCoordinator {
             }
             if let Some(selection) = &declared {
                 if selection.index == idx {
-                    let Ok(resolved) = selection.resolve(ck.header()) else { return; };
+                    let Ok(resolved) = selection.resolve(ck.header(), &binding.components) else { return; };
                     primary = Some((ck, resolved));
                 }
             } else if primary.is_none() && let Ok(resolved) = resolve_checkpoint(ck.header()) {
@@ -4032,7 +4032,7 @@ impl ExecutorSession {
                 .is_some_and(|(_, m)| m.family() == "llm");
             if let Some(selection) = &declared {
                 if selection.index == idx {
-                    match selection.resolve(ck.header()) {
+                    match selection.resolve(ck.header(), &binding.components) {
                         Ok(model) => primary = Some((Arc::clone(&ck), model)),
                         Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
                     }
@@ -12034,7 +12034,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.cozytensors");
         fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
-        for (application, expected_ok) in [("flux_2:app", true), ("flux_3_klein:app", false)] {
+        for (application, component, expected_ok) in [
+            ("flux_2:app", "transformer", true),
+            ("flux_3_klein:app", "transformer", false),
+            ("flux_2:app", "vae", false),
+            ("flux_3_klein:app", "vae", false),
+        ] {
             let mut session = ExecutorSession::new(ServerConfig::default());
             let Command::Start(mut start) = sample_start_command() else { unreachable!() };
             start.application = application.into();
@@ -12044,9 +12049,9 @@ mod tests {
             binding.application = application.into();
             binding.model_parameter_name = "model".into();
             binding.model_binding_path = "generate.models.model".into();
-            binding.components = vec!["transformer".into()];
+            binding.components = vec![component.into()];
             let reply = session.handle_command(Command::Load(load)).unwrap();
-            assert_eq!(reply.ok, expected_ok, "declared {application}, supplied Flux 2 weights");
+            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Flux 2 weights");
             assert_eq!(session.constructions.contains_key("c1"), expected_ok);
         }
     }

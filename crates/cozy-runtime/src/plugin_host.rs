@@ -481,6 +481,7 @@ pub(crate) struct DeclaredTransformer {
     pub(crate) index: usize,
     spec: &'static ModelSpec,
     load: TransformerLoader,
+    component: &'static str,
 }
 
 impl DeclaredTransformer {
@@ -492,25 +493,39 @@ impl DeclaredTransformer {
             let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
             let entry = spec.entrypoint(function)?;
             let slot = entry.slots.unwrap_or(spec.slots).iter().find(|s| s.name == name)?;
-            if slot.kind != cozy_plugin_spec::SlotKind::Checkpoint || slot.weights
-                || !slot.components.contains(&"transformer")
-                || !binding.components.iter().any(|c| c == "transformer")
-            {
+            if slot.kind != cozy_plugin_spec::SlotKind::Checkpoint || slot.weights {
                 return None;
             }
-            Some(Self { index, spec, load })
+            // The package declares the primary role. An explicit component subset is a
+            // constraint on that role, never a reason to fall back to inspecting other code.
+            let component = if slot.components.contains(&"transformer")
+                || (slot.components.is_empty() && slot.component_use.iter()
+                    .any(|(_, names)| names.contains(&"transformer")))
+            {
+                "transformer"
+            } else if name == "model" && slot.components == ["model"] {
+                "model"
+            } else {
+                return None;
+            };
+            Some(Self { index, spec, load, component })
         })
     }
 
-    pub(crate) fn resolve(&self, header: &Header) -> Result<ResolvedCheckpoint> {
-        let component = header.component("transformer").ok_or_else(|| {
-            Error::Weights(format!("{} requires component transformer", self.spec.id))
+    pub(crate) fn resolve(&self, header: &Header, components: &[String]) -> Result<ResolvedCheckpoint> {
+        if !components.is_empty() && !components.iter().any(|c| c == self.component) {
+            return Err(Error::Weights(format!(
+                "{} requires component {} but the binding selected {:?}", self.spec.id, self.component, components
+            )));
+        }
+        let component = header.component(self.component).ok_or_else(|| {
+            Error::Weights(format!("{} requires component {}", self.spec.id, self.component))
         })?;
         let model = (self.load)(component)?;
         if model.family() != self.spec.family || model.component_name() != component.name {
             return Err(Error::Config(format!(
-                "package {} requires {} transformer, resolved {} {}",
-                self.spec.id, self.spec.family, model.family(), model.component_name()
+                "package {} requires {} {}, resolved {} {}",
+                self.spec.id, self.spec.family, self.component, model.family(), model.component_name()
             )));
         }
         // CheckpointResolver validates the complete weight contract before any GPU work.
@@ -4464,18 +4479,19 @@ mod tests {
 
             // Resolve actual built-in calls without consulting a foreign class or a tensor
             // fingerprint. A relabeled source should keep its requested implementation.
-            if matches!(expected_family, "flux3-klein" | "flux2" | "krea2" | "moss-image" | "fibo-2" | "ideogram-4-6") {
+            if matches!(expected_family, "flux3-klein" | "flux2" | "krea2" | "moss-image" | "fibo-2" | "ideogram-4-6"
+                | "anima" | "hunyuan-image-3" | "hidream-o1") {
                 let spec = cozy_model_catalog::ALL_SPECS.iter()
                     .find(|spec| spec.family == expected_family).unwrap();
                 let call = spec.entrypoints.iter().find(|ep| {
                     ep.slots.unwrap_or(spec.slots).iter().any(|s| s.name == "model"
                         && s.kind == cozy_plugin_spec::SlotKind::Checkpoint
-                        && s.components.contains(&"transformer"))
+                        && !s.weights)
                 }).expect("primary model slot");
                 let binding = executor_api::Binding {
                     application: spec.application.into(),
                     model_binding_path: format!("{}.models.model", call.name),
-                    components: vec!["transformer".into()],
+                    components: vec![model.component_name().into()],
                     ..Default::default()
                 };
                 let mut companion = binding.clone();
@@ -4491,7 +4507,8 @@ mod tests {
                     ClassRef::default()
                 };
                 let plain = Header::new(header.chunks.clone(), None, components, Metadata::new()).unwrap();
-                let native = direct.resolve(&plain).unwrap();
+                assert!(direct.resolve(&plain, &["vae".into()]).is_err());
+                let native = direct.resolve(&plain, &binding.components).unwrap();
                 assert_eq!(native.family(), expected_family);
                 assert_eq!(native.variant_name(), resolved.variant_name());
                 CheckpointResolver::resolve(&plain, native.as_dit().unwrap()).unwrap();
