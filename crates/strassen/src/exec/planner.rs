@@ -1047,13 +1047,14 @@ pub fn plan_residency_ladder(
     let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
 
     // Helper closure to build and push a candidate tier if feasible under `cap` AND strictly
-    // lower in `peak_total_vram_bytes` than every previously emitted rung.
+    // lower in `peak_total_vram_bytes` than every previously emitted rung. Returns
+    // `Ok(Some(peak_total))` when pushed, or `Ok(None)` when skipped.
     let mut try_push_tier = |mode: ResidencyMode,
                              pinned_prefix: usize,
                              ring_slots: usize,
                              tier_arena: &ArenaLayout,
                              tiles: Option<&[RowTile]>|
-     -> Result<bool, PlanError> {
+     -> Result<Option<u64>, PlanError> {
         let mode_key = match mode {
             ResidencyMode::FullResident => (0, 0, 0),
             ResidencyMode::PartialResidentPin {
@@ -1065,7 +1066,7 @@ pub fn plan_residency_ladder(
             ResidencyMode::ActivationStriped { stripes } => (4, stripes, ring_slots),
         };
         if !seen_modes.insert(mode_key) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let max_tail_vmm = block_vmm_bytes
@@ -1088,14 +1089,14 @@ pub fn plan_residency_ladder(
             effective_ring_slots,
         )?;
         if peak_total > cap {
-            return Ok(false);
+            return Ok(None);
         }
         // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
         // be emitted as a lower-memory retry below an earlier tier!
         if let Some(prev) = plans.last()
             && peak_total >= prev.peak_total_vram_bytes
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let compiled = build_compiled_plan(
@@ -1114,11 +1115,11 @@ pub fn plan_residency_ladder(
             tiles,
         )?;
         plans.push(compiled);
-        Ok(true)
+        Ok(Some(peak_total))
     };
 
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
-    let full_resident_fit = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?;
+    let full_resident_peak = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?;
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
     // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
@@ -1126,14 +1127,10 @@ pub fn plan_residency_ladder(
     if num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
         let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
-        if full_resident_fit {
+        if let Some(full_peak) = full_resident_peak {
             // FullResident already fits; emit a strictly smaller step-down rung so runtime OOM
             // under external pressure steps down cleanly without LRU thrashing.
             if num_blocks >= 4 {
-                let full_peak = plans
-                    .last()
-                    .map(|p| p.peak_total_vram_bytes)
-                    .unwrap_or(cap);
                 let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
                 let mut pushed_partial = false;
                 if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
@@ -1146,7 +1143,8 @@ pub fn plan_residency_ladder(
                         2,
                         arena,
                         None,
-                    )?;
+                    )?
+                    .is_some();
                 }
                 if !pushed_partial && full_peak > base_fixed_unstriped {
                     // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,

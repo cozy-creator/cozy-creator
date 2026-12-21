@@ -353,11 +353,11 @@ pub fn execute_plan<B: ExecBackend>(
                     context: format!("TileOutputWrite({val_id})"),
                     detail: "host output range overflows usize".to_owned(),
                 })?;
+                let dst_len = dst_buf.len();
                 let dst = dst_buf.get_mut(start..end).ok_or_else(|| ExecError::Backend {
                     context: format!("TileOutputWrite({val_id})"),
                     detail: format!(
-                        "host range {start}..{end} out of bounds (len={})",
-                        dst_buf.len()
+                        "host range {start}..{end} out of bounds (len={dst_len})"
                     ),
                 })?;
                 dst.copy_from_slice(&chunk);
