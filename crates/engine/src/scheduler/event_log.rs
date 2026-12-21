@@ -43,6 +43,91 @@ fn db_io(e: rusqlite::Error) -> io::Error { io::Error::other(format!("scheduler 
 fn json_io(e: serde_json::Error) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("scheduler WAL json error: {e}")) }
 fn unix_now_ms() -> u64 { jiff::Timestamp::now().as_millisecond().max(0) as u64 }
 
+/// Redact any freeform failure/stderr/reason text into a closed vocabulary of non-sensitive
+/// static reason codes before persisting into the global `scheduler-wal.sqlite3` (`P1-15`).
+/// Never copies arbitrary input substrings so private-project text can never leak to disk.
+fn redact_reason_code(raw: &str, default_code: &'static str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let code = if lower.contains("evict_idle") {
+        "evict_idle"
+    } else if lower.contains("foreground_demand") {
+        "foreground_demand"
+    } else if lower.contains("cancel") {
+        "canceled"
+    } else if lower.contains("host_out_of_memory") || lower.contains("host oom") {
+        "host_out_of_memory"
+    } else if lower.contains("out_of_memory") || lower.contains("out of memory") || lower.contains("oom") {
+        "out_of_memory"
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("foreign") {
+        "foreign_memory_pressure"
+    } else if lower.contains("xid") || lower.contains("nvml") || lower.contains("ecc") {
+        "gpu_hardware_fault"
+    } else if lower.contains("spawn") {
+        "worker_spawn_failed"
+    } else if lower.contains("sigkill") || lower.contains("segfault") || lower.contains("exited") || lower.contains("shut down") {
+        "worker_exited"
+    } else if lower.contains("prepare") {
+        "prepare_failed"
+    } else if lower.contains("dropped") {
+        "caller_dropped"
+    } else if lower.contains("mid_step") || lower.contains("not_yieldable") || lower.contains("busy") || lower.contains("disarm") {
+        "not_yieldable"
+    } else {
+        default_code
+    };
+    code.to_owned()
+}
+
+fn redact_event_for_wal(ev: &Event) -> Event {
+    let mut out = ev.clone();
+    match &mut out {
+        Event::JobFinished { ok, detail, .. } => {
+            *detail = if *ok { String::new() } else { redact_reason_code(detail, "job_failed") };
+        }
+        Event::PlanFailed { reason, .. } => {
+            *reason = redact_reason_code(reason, "plan_failed");
+        }
+        Event::CancelJob { reason, .. } => {
+            *reason = redact_reason_code(reason, "canceled");
+        }
+        Event::WorkerExited { reason, .. } => {
+            *reason = redact_reason_code(reason, "worker_exited");
+        }
+        Event::GpuFault { reason, .. } => {
+            *reason = redact_reason_code(reason, "gpu_fault");
+        }
+        Event::NcclInitFailed { detail, .. } => {
+            *detail = redact_reason_code(detail, "nccl_init_failed");
+        }
+        Event::NcclCommInvalidated { reason, .. } => {
+            *reason = redact_reason_code(reason, "nccl_comm_invalidated");
+        }
+        Event::AckNotYieldable { reason, .. } => {
+            *reason = redact_reason_code(reason, "not_yieldable");
+        }
+        _ => {}
+    }
+    out
+}
+
+/// For events whose reason string is persisted inside `Core` state (`GpuState::Out`, `RunningJob.canceling`),
+/// apply the redacted event so snapshots (`snapshots.core_json`) and `Core::state_hash()` never retain
+/// freeform private text and replay matches bit-for-bit. For events whose detail/reason is only echoed
+/// into emitted `Command`s (`JobFinished`, `PlanFailed`, `Nccl*`, `AckNotYieldable`), preserve the raw
+/// string in the returned commands while keeping `Core::state_hash()` identical to the redacted WAL event.
+fn event_for_core_apply(raw: Event, wal_ev: &Event) -> Event {
+    match raw {
+        Event::CancelJob { .. } | Event::WorkerExited { .. } | Event::GpuFault { .. } => wal_ev.clone(),
+        other => other,
+    }
+}
+
 fn resolve_boot(ev: &Event, active_boot_id: u64) -> io::Result<(u64, Option<BootBoundary>)> {
     match ev {
         Event::BootTopology { topology, host_budget_limit_bytes, .. } => {
@@ -112,12 +197,14 @@ impl SchedulerEventLog {
                 return Err(io::Error::other("injected scheduler WAL write failure"));
             }
         }
-        let event_json = serde_json::to_string(&event).map_err(json_io)?;
+        let wal_event = redact_event_for_wal(&event);
+        let event_json = serde_json::to_string(&wal_event).map_err(json_io)?;
+        let core_event = event_for_core_apply(event, &wal_event);
         let (max_events, snap_int) = (self.max_events, self.snapshot_interval);
         match &mut self.backend {
             Backend::Memory { boots, records, snapshots, active_boot_id, next_seq, since_snap } => {
-                let (boot_id, new_boot) = resolve_boot(&event, *active_boot_id)?;
-                let (cmds, post_hash, seq) = (core.apply(tick, event), core.state_hash(), *next_seq);
+                let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
+                let (cmds, post_hash, seq) = (core.apply(tick, core_event), core.state_hash(), *next_seq);
                 if let Some(b) = new_boot { boots.push_back(b); *active_boot_id = boot_id; *since_snap = 0; }
                 records.push_back(EventRecord { seq, boot_id, tick_ms: tick.0, event_json, post_state_hash: post_hash });
                 (*next_seq, *since_snap) = (seq.saturating_add(1), *since_snap + 1);
@@ -140,9 +227,9 @@ impl SchedulerEventLog {
                 Ok(cmds)
             }
             Backend::Sqlite { conn, active_boot_id, next_seq, since_snap } => {
-                let (boot_id, new_boot) = resolve_boot(&event, *active_boot_id)?;
+                let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
                 let mut next_core = core.clone();
-                let (cmds, post_hash, seq) = (next_core.apply(tick, event), next_core.state_hash(), *next_seq);
+                let (cmds, post_hash, seq) = (next_core.apply(tick, core_event), next_core.state_hash(), *next_seq);
                 let mut next_since = if new_boot.is_some() { 1 } else { *since_snap + 1 };
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_io)?;
                 if let Some(ref b) = new_boot {
@@ -335,5 +422,95 @@ mod tests {
         let before = c.state_hash();
         assert!(mem.apply_and_record(&mut c, Tick(1), Event::SubmitJob(job_spec(9))).is_err());
         assert_eq!(c.state_hash(), before);
+    }
+
+    #[test]
+    fn wal_redacts_private_project_failure_text_while_preserving_replay_determinism() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(SCHEDULER_WAL_FILE);
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2).unwrap());
+
+        let sentinels = [
+            "SECRET_PRIVATE_PROMPT_ALPHA_991",
+            "SECRET_STDERR_PATH_BETA_882",
+            "SECRET_CANCEL_NOTE_GAMMA_773",
+            "SECRET_FAULT_DETAIL_DELTA_664",
+            "SECRET_EXIT_TRACE_EPSILON_555",
+            "SECRET_NCCL_ERR_ZETA_446",
+        ];
+
+        log.apply_and_record(&mut core, Tick(0), boot_ev(1)).unwrap();
+        log.apply_and_record(&mut core, Tick(1), reg_ev(0)).unwrap();
+
+        // 1. JobFinished with private-project failure text: WAL redacts it, while caller FailJob keeps detail!
+        log.apply_and_record(&mut core, Tick(2), Event::SubmitJob(job_spec(1))).unwrap();
+        let fail_cmds = log.apply_and_record(&mut core, Tick(3), Event::JobFinished {
+            job_id: JobId(1),
+            ok: false,
+            detail: format!("executor stderr: failed rendering {}", sentinels[0]),
+        }).unwrap();
+        assert!(fail_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(1), reason } if reason.contains(sentinels[0]))));
+
+        // 2. PlanFailed with private path/error text.
+        log.apply_and_record(&mut core, Tick(4), Event::PlanFailed {
+            job_id: JobId(99),
+            reason: format!("plan error in /private/{}", sentinels[1]),
+        }).unwrap();
+
+        // 3. CancelJob on a running job (stored in Core::running.canceling -> hits snapshots.core_json!).
+        log.apply_and_record(&mut core, Tick(5), Event::SubmitJob(job_spec(2))).unwrap();
+        log.apply_and_record(&mut core, Tick(6), Event::CancelJob {
+            job_id: JobId(2),
+            reason: format!("user canceled {}", sentinels[2]),
+        }).unwrap();
+        log.apply_and_record(&mut core, Tick(7), Event::JobFinished {
+            job_id: JobId(2),
+            ok: false,
+            detail: format!("canceled with stderr {}", sentinels[0]),
+        }).unwrap();
+
+        // 4. GpuFault and WorkerExited (stored in GpuState::Out -> hits snapshots.core_json!).
+        log.apply_and_record(&mut core, Tick(8), Event::GpuFault {
+            gpu: gpu(0),
+            reason: format!("nvml xid during {}", sentinels[3]),
+        }).unwrap();
+        log.apply_and_record(&mut core, Tick(9), Event::GpuRecovered { gpu: gpu(0) }).unwrap();
+        log.apply_and_record(&mut core, Tick(10), Event::WorkerExited {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            reason: format!("sigkill trace {}", sentinels[4]),
+        }).unwrap();
+        log.apply_and_record(&mut core, Tick(11), Event::WorkerRegistered {
+            gpu: gpu(0), worker_incarnation: 2, step_yield: true, nccl_version: 22300, can_serve_concurrent_borrower: false,
+        }).unwrap();
+        log.apply_and_record(&mut core, Tick(12), Event::NcclInitFailed {
+            comm_id: 1, comm_generation: 1, gang_gpus: vec![gpu(0)], gpu: gpu(0), worker_incarnation: 2,
+            detail: format!("nccl err {}", sentinels[5]),
+        }).unwrap();
+
+        // Replay must remain 100% deterministic with exact state_hash equality!
+        let report = log.replay(None).unwrap();
+        assert_eq!(
+            (report.boot_id, report.hash_matches, report.final_state_hash, report.expected_state_hash, report.mismatches.len()),
+            (1, true, core.state_hash(), core.state_hash(), 0)
+        );
+        drop(log);
+
+        // Scan raw bytes of scheduler-wal.sqlite3 AND any -wal/-shm sidecar files on disk.
+        let mut scanned_files = 0usize;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() { continue; }
+            scanned_files += 1;
+            let raw = std::fs::read(&path).unwrap();
+            for s in sentinels {
+                assert!(
+                    !raw.windows(s.len()).any(|w| w == s.as_bytes()),
+                    "private sentinel {s:?} leaked into WAL file {}",
+                    path.display()
+                );
+            }
+        }
+        assert!(scanned_files >= 1, "expected scheduler-wal.sqlite3 on disk");
     }
 }

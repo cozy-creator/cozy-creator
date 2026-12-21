@@ -8555,7 +8555,8 @@ if __name__ == "__main__":
         let llm_huge = pool.build_job_spec(&engine, &accept("r-llm-oom", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 100 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
         assert!(llm_huge.independent_borrower_path && llm_huge.per_rank_host_ram_bytes == 125 * GIB);
 
-        // Drive all specs built by production `build_job_spec` through `Core` on 4 GPUs / 128 GiB host budget!
+        // Drive all specs built by production `build_job_spec` through `Core`:
+        // 1) Owner decision (2026-12-20): a 4-GPU gang is NEVER preempted by any interactive request.
         let mut core = Core::new();
         let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
         let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
@@ -8567,37 +8568,65 @@ if __name__ == "__main__":
         for g in &gids { let _ = core.apply(Tick(12), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gids.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }); }
         let _ = core.apply(Tick(13), Event::JobProgress { job_id: gang_spec.id, gpu: gids[0].clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
 
-        // (a) Unsupported same-worker Strassen borrower queues safely without preempting.
+        // All 1-GPU requests — including an independently serviceable interactive LLM — MUST queue behind a 4-GPU gang!
         assert!(core.apply(Tick(14), Event::SubmitJob(same_int.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
-        // (c) Ordinary non-interactive job queues without preempting.
-        assert!(core.apply(Tick(15), Event::SubmitJob(normal_w1)).is_empty() && !core.is_job_suspended(gang_spec.id));
-        // (d) Genuine host RAM exhaustion (125 GiB + 8 GiB committed > 128 GiB) refuses preemption cleanly.
+        assert!(core.apply(Tick(15), Event::SubmitJob(normal_w1.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
         assert!(core.apply(Tick(16), Event::SubmitJob(llm_huge.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
-        // (b) Independently serviceable interactive LLM preempts 4-GPU gang, completes BEFORE RestoreLender, restores all 4 ranks!
-        let sus = core.apply(Tick(17), Event::SubmitJob(llm_small.clone()));
-        assert_eq!(sus.iter().filter(|x| matches!(x, Command::SuspendGang { .. })).count(), 4);
-        let st_by_gpu: BTreeMap<_, _> = sus.iter().filter_map(|x| match x { Command::SuspendGang { stamp, gpu, .. } => Some((gpu.clone(), *stamp)), _ => None }).collect();
-        let y: Vec<_> = gids.iter().flat_map(|g| core.apply(Tick(18), Event::GangStepStopped { stamp: st_by_gpu[g], gpu: g.clone(), step_idx: 3, collectives_drained: true })).collect();
-        assert!(matches!(y.as_slice(), [Command::YieldLenderVram { gpu: g, .. }] if *g == gids[3]));
-        let d = core.apply(Tick(19), Event::AckYielded { stamp: st_by_gpu[&gids[3]], gpu: gids[3].clone(), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
-        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu: g, .. } if *job_id == llm_small.id && *g == gids[3])));
-        let rest = core.apply(Tick(20), Event::JobFinished { job_id: llm_small.id, ok: true, detail: String::new() });
-        assert!(rest.iter().any(|x| matches!(x, Command::RestoreLender { job_id, .. } if *job_id == gang_spec.id)));
-        let res = core.apply(Tick(21), Event::LenderRestored { stamp: st_by_gpu[&gids[3]], gpu: gids[3].clone(), ok: true, registration_valid: true });
-        assert_eq!(res.iter().filter(|x| matches!(x, Command::ResumeGang { job_id, step_idx: 3, .. } if *job_id == gang_spec.id)).count(), 4);
-        for g in &gids { let _ = core.apply(Tick(22), Event::GangResumed { stamp: st_by_gpu[g], gpu: g.clone(), step_idx: 3 }); }
-        assert!(!core.is_job_suspended(gang_spec.id));
+        assert!(core.apply(Tick(17), Event::SubmitJob(llm_small.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
+        for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, None); }
+        // When the 4-GPU gang finishes, queued interactive jobs drain in FIFO/host-budget order without deadlock:
+        // `same_int` (Tick 14, 2 GiB) + `llm_huge` (Tick 16, 125 GiB) fit first (127 <= 128 GiB), then `llm_small`
+        // dispatches as soon as `llm_huge` finishes!
+        let after_gang = core.apply(Tick(18), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
+        assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
+        assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == llm_huge.id)));
+        let after_huge = core.apply(Tick(19), Event::JobFinished { job_id: llm_huge.id, ok: true, detail: String::new() });
+        assert!(after_huge.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == llm_small.id)));
+        let _ = core.apply(Tick(20), Event::JobFinished { job_id: same_int.id, ok: true, detail: String::new() });
+        let _ = core.apply(Tick(21), Event::JobFinished { job_id: llm_small.id, ok: true, detail: String::new() });
+        let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let idle_cmds = core.apply(Tick(22), Event::SubmitJob(idle_norm.clone()));
+        assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+
+        // 2) Single-GPU node with production `build_job_spec` (`B1` + `P1-5` + Owner decision 2026-12-20):
+        //    same-worker Strassen borrower queues safely, live host-RAM exhaustion blocks, and an
+        //    independently serviceable interactive LLM preempts the 1-GPU render and restores it cleanly!
+        let mut s_core = Core::new();
+        let g0 = gids[0].clone();
+        let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
+        let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
+        let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        single_victim.per_rank_host_ram_bytes = 128 * GIB;
+        single_victim.per_rank_host_ram_credit_bytes = 128 * GIB;
+        let _ = s_core.apply(Tick(10), Event::SubmitJob(single_victim.clone()));
+        let _ = s_core.apply(Tick(11), Event::JobProgress { job_id: single_victim.id, gpu: g0.clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
+        assert_eq!(s_core.gpu_status_overlays()[&g0].tier2_yield_eta_ms, Some(500));
+        // (a) Unsupported same-worker Strassen borrower queues safely without preempting.
+        assert!(s_core.apply(Tick(12), Event::SubmitJob(same_int.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (b) Ordinary non-interactive job queues without preempting.
+        assert!(s_core.apply(Tick(13), Event::SubmitJob(normal_w1)).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (c) Live reported host RAM exhaustion (120 GiB) blocks a 10 GiB interactive LLM.
+        let _ = s_core.apply(Tick(14), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 120 * GIB, ..Default::default() } });
+        assert!(s_core.apply(Tick(15), Event::SubmitJob(llm_small.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (d) Once live host RAM drops to 2 GiB, `llm_small` preempts the 1-GPU victim (even with 128 GiB reservation!), completes BEFORE RestoreLender, and restores!
+        let sus = s_core.apply(Tick(16), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() } });
+        assert_eq!(sus.iter().filter(|x| matches!(x, Command::SuspendGang { .. })).count(), 1);
+        let st = match sus.iter().find(|x| matches!(x, Command::SuspendGang { .. })).unwrap() { Command::SuspendGang { stamp, .. } => *stamp, _ => unreachable!() };
+        let y = s_core.apply(Tick(17), Event::GangStepStopped { stamp: st, gpu: g0.clone(), step_idx: 3, collectives_drained: true });
+        assert!(matches!(y.as_slice(), [Command::YieldLenderVram { gpu: g, .. }] if *g == g0));
+        let d = s_core.apply(Tick(18), Event::AckYielded { stamp: st, gpu: g0.clone(), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
+        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu: g, .. } if *job_id == llm_small.id && *g == g0)));
+        let rest = s_core.apply(Tick(19), Event::JobFinished { job_id: llm_small.id, ok: true, detail: String::new() });
+        assert!(!rest.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
+        assert!(rest.iter().any(|x| matches!(x, Command::RestoreLender { job_id, host_ram_credit_bytes, .. } if *job_id == single_victim.id && *host_ram_credit_bytes == 128 * GIB)));
+        let res = s_core.apply(Tick(20), Event::LenderRestored { stamp: st, gpu: g0.clone(), ok: true, registration_valid: true });
+        assert_eq!(res.iter().filter(|x| matches!(x, Command::ResumeGang { job_id, step_idx: 3, .. } if *job_id == single_victim.id)).count(), 1);
+        let _ = s_core.apply(Tick(21), Event::GangResumed { stamp: st, gpu: g0, step_idx: 3 });
+        assert!(!s_core.is_job_suspended(single_victim.id));
+
         // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
         let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width), (&[2][..], true));
-        // When 4-GPU gang finishes, queued `same_int` drains without ever having deadlocked, and
-        // once `llm_huge` completes, ordinary non-interactive jobs take free GPUs without preempting.
-        let after_gang = core.apply(Tick(23), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
-        assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
-        let _ = core.apply(Tick(24), Event::JobFinished { job_id: llm_huge.id, ok: true, detail: String::new() });
-        let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        let idle_cmds = core.apply(Tick(25), Event::SubmitJob(idle_norm.clone()));
-        assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
         pool.stop().expect("stop pool");
     }
 
