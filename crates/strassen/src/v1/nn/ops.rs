@@ -6450,6 +6450,59 @@ pub fn dilated_causal_conv1d_silu_f32(
     Ok(())
 }
 
+/// Release ephemeral scratch buffers and deficit-reclaim idle evictable VMM weight pages
+/// (keeping early `LoopPrefix` blocks warm in VRAM when headroom allows) so a downstream stage
+/// (such as 3D Video VAE decode) sees up to `target_bytes` of free VRAM before planning its
+/// tiling/chunking granularity. Returns live effective free VRAM bytes (`None` on CPU).
+pub fn prepare_free_vram_for_stage(ctx: &StepCtx, target_bytes: u64) -> Option<u64> {
+    let engine = ctx.engine();
+    if !engine.is_cuda() {
+        return None;
+    }
+    engine.release_ephemeral_buffers();
+    let effective_free = || -> Option<u64> {
+        let (used, total) = engine.mem_info()?;
+        let raw_free = total.saturating_sub(used);
+        let budget = engine.vram_budget_bytes();
+        if budget > 0 && budget < total {
+            Some(raw_free.min(budget.saturating_sub(used.min(budget))))
+        } else {
+            Some(raw_free)
+        }
+    };
+    if let Some(free_before) = effective_free()
+        && free_before < target_bytes
+    {
+        let shortfall = usize::try_from(target_bytes - free_before).unwrap_or(usize::MAX);
+        let _ = engine.reclaim_own_vmm_weights_up_to(shortfall);
+    }
+    effective_free()
+}
+
+/// Resolve a lane-aware [`crate::v1::adapter::AttentionPolicy`] from the declarative
+/// [`crate::v1::adapter::AttentionTable`] for `(workload, profile, arch, dominant_lane)`,
+/// applying `quant_policy` and any optional caller-pinned `explicit_backend`.
+pub fn resolve_attention_policy_for_lane(
+    workload: crate::v1::adapter::ModelWorkload,
+    profile: crate::v1::adapter::InferenceProfile,
+    arch: crate::kernels::SmArch,
+    quant_policy: &crate::v1::adapter::QuantPolicy,
+    dominant_lane: crate::kernels::QuantLane,
+    explicit_backend: Option<crate::v1::adapter::AttentionBackend>,
+) -> Result<crate::v1::adapter::AttentionPolicy> {
+    let effective_lane = quant_policy.resolve_lane("", dominant_lane, arch);
+    let mut policy = crate::v1::adapter::AttentionPolicy::from_table_for_lane(
+        workload,
+        profile,
+        arch,
+        effective_lane,
+    );
+    if let Some(backend) = explicit_backend {
+        policy = policy.with_validated_backend(backend, arch)?;
+    }
+    Ok(policy)
+}
+
 #[cfg(test)]
 mod qwen4_ple_conv_tests {
     use super::*;

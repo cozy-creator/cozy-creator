@@ -1830,19 +1830,14 @@ impl Ltx25Plugin {
         engine: &Engine,
         dit_dominant_lane: QuantLane,
     ) -> Result<AttentionPolicy> {
-        let dit_lane = ctx
-            .quant_policy()
-            .resolve_lane("", dit_dominant_lane, engine.arch());
-        let mut policy = AttentionPolicy::from_table_for_lane(
+        Ok(strassen::nn::ops::resolve_attention_policy_for_lane(
             ModelWorkload::ImageDit,
             ctx.profile(),
             engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            policy = policy.with_validated_backend(backend, engine.arch())?;
-        }
-        Ok(policy)
+            ctx.quant_policy(),
+            dit_dominant_lane,
+            ctx.attention_backend(),
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3661,17 +3656,21 @@ mod tests {
     }
 
     #[test]
-    fn attention_policy_from_table_for_lane_enables_int8_mma_on_sm89_and_sm120() {
+    fn attention_policy_lane_resolution_enables_int8_mma_on_sm89_and_sm120() {
         use strassen::SmArch;
         use strassen::adapter::{AttentionBackend, InferenceProfile};
 
+        let qp = QuantPolicy::auto();
         for arch in [SmArch::Sm89, SmArch::Sm120] {
-            let int8_pol = AttentionPolicy::from_table_for_lane(
+            let int8_pol = strassen::nn::ops::resolve_attention_policy_for_lane(
                 ModelWorkload::ImageDit,
                 InferenceProfile::Quality,
                 arch,
+                &qp,
                 QuantLane::Int8ConvRot,
-            );
+                None,
+            )
+            .unwrap();
             assert_eq!(
                 int8_pol.backend,
                 AttentionBackend::Int8Mma,

@@ -3067,8 +3067,7 @@ impl AutoencoderKLLTX2Video {
     }
 
     /// Reclaim idle ephemeral scratch and any deficit of evictable DiT `StreamTail` VMM weight
-    /// pages needed so the VAE sees full available VRAM headroom before picking the initial
-    /// [`Ltx25DecodeLevel`].
+    /// pages via Strassen's platform VRAM helper before picking the initial [`Ltx25DecodeLevel`].
     fn prepare_vram_and_select_level(
         &self,
         ctx: &StepCtx,
@@ -3077,31 +3076,10 @@ impl AutoencoderKLLTX2Video {
         w: usize,
         dtype: DType,
     ) -> Ltx25DecodeLevel {
-        let engine = ctx.engine();
-        if !engine.is_cuda() {
-            return self.select_decode_level_for_free_vram(f, h, w, dtype, None);
-        }
-        engine.release_ephemeral_buffers();
-        let effective_free = || -> Option<u64> {
-            let (used, total) = engine.mem_info()?;
-            let raw_free = total.saturating_sub(used);
-            let budget = engine.vram_budget_bytes();
-            if budget > 0 && budget < total {
-                Some(raw_free.min(budget.saturating_sub(used.min(budget))))
-            } else {
-                Some(raw_free)
-            }
-        };
-        if let Some(free_before) = effective_free() {
-            let full_need = self.estimate_untiled_decode_vram_bytes(f, h, w, dtype) as u64;
-            // Reserve 1 GiB headroom for VAE decoder weights (~800 MiB) + cuDNN plans.
-            let target_free = full_need.saturating_add(1024 * 1024 * 1024);
-            if free_before < target_free {
-                let shortfall = usize::try_from(target_free - free_before).unwrap_or(usize::MAX);
-                let _ = engine.reclaim_own_vmm_weights_up_to(shortfall);
-            }
-        }
-        let free_after = effective_free();
+        let full_need = self.estimate_untiled_decode_vram_bytes(f, h, w, dtype) as u64;
+        // Reserve 1 GiB headroom for VAE decoder weights (~800 MiB) + cuDNN plans.
+        let target_free = full_need.saturating_add(1024 * 1024 * 1024);
+        let free_after = strassen::nn::ops::prepare_free_vram_for_stage(ctx, target_free);
         self.select_decode_level_for_free_vram(f, h, w, dtype, free_after)
     }
 
