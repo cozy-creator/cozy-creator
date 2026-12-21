@@ -6,11 +6,14 @@
 
 use std::ops::Range;
 
+use strassen::nn::moe::{
+    has_moe_device_grouped_gemm, moe_for_each_token_chunk_from_logits, moe_router_logits_f32,
+};
 use strassen::nn::{
     Attention, AttnSpec, KvCacheOp, Linear, MoeRouting, RMSNorm, RopeLayout, RopeTable,
     UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
-    has_moe_grouped_gemm_swiglu, moe_combine_scatter_add, moe_gather_rows,
-    moe_grouped_gemm_ptrs_bf16, moe_grouped_gemm_swiglu_ptrs_bf16, moe_route_topk,
+    moe_combine_scatter_add_device, moe_gather_rows_device, moe_grouped_gemm_ptrs_bf16,
+    moe_grouped_gemm_swiglu_ptrs_bf16,
 };
 use strassen::ctx::StepCtx;
 use strassen::tensor::{DType, Tensor};
@@ -25,6 +28,11 @@ pub const HUNYUAN_ROPE_NTK_ALPHA: f64 = 1.0;
 
 /// NTK-by-parts high-frequency ramp upper bound (`beta`) for HunyuanImage 3.0's 2D RoPE.
 pub const HUNYUAN_ROPE_NTK_BETA: f64 = 8.0;
+
+/// Token chunk size bounding per-layer MoE activation scratch (`[chunk * K, D]`,
+/// `[chunk * K, inter_dim]`) so 1 MP and 4 MP stay inside the 6 GiB VMM budget while
+/// full-sequence FP32 router logits are computed once across all `num_tokens`.
+const MOE_TOKEN_CHUNK: usize = 1024;
 
 /// Number of upcoming active experts prefetched asynchronously ahead of execution.
 const EXPERT_PREFETCH_LOOKAHEAD: usize = 4;
@@ -406,13 +414,18 @@ pub struct RoutingStats {
 
 impl RoutingStats {
     pub fn record(&mut self, layer_idx: usize, routing: &MoeRouting) {
+        let active = routing.counts.iter().filter(|&&c| c > 0).count();
+        self.record_layer(layer_idx, routing.num_tokens * routing.top_k, active);
+    }
+
+    /// Record per-layer routing telemetry without requiring host-side router readback.
+    pub fn record_layer(&mut self, layer_idx: usize, routed_tokens: usize, active_experts: usize) {
         if layer_idx == 0 {
             self.forwards += 1;
         }
-        let active = routing.counts.iter().filter(|&&c| c > 0).count();
-        self.total_expert_invocations += active;
-        self.total_routed_tokens += routing.num_tokens * routing.top_k;
-        self.per_layer_active_counts.push(active);
+        self.total_expert_invocations += active_experts;
+        self.total_routed_tokens += routed_tokens;
+        self.per_layer_active_counts.push(active_experts);
     }
 
     pub fn mean_active_experts_per_layer(&self) -> f64 {
@@ -660,12 +673,28 @@ impl HunyuanDecoderLayerDense {
     }
 
     /// Execute `shared_mlp` + sparse top-k routed `ExpertBank` MoE for this layer.
+    ///
+    /// Routes strictly via Strassen's device-side router (`moe_router_logits_f32` once across
+    /// the full sequence + per-chunk `moe_route_topk_from_logits_device`, zero host-readback
+    /// `moe_route_topk` calls) and executes the grouped BF16 SwiGLU hot path 100% on-device
+    /// with zero device-to-host copies per MoE layer.
     fn forward_moe(
         &self,
         ctx: &StepCtx,
         x: &Tensor,
         experts: &ExpertBank<HunyuanExpert>,
-        mut stats: Option<&mut RoutingStats>,
+        stats: Option<&mut RoutingStats>,
+    ) -> Result<Tensor> {
+        self.forward_moe_with_chunk(ctx, x, experts, stats, MOE_TOKEN_CHUNK)
+    }
+
+    fn forward_moe_with_chunk(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        experts: &ExpertBank<HunyuanExpert>,
+        stats: Option<&mut RoutingStats>,
+        max_chunk_tokens: usize,
     ) -> Result<Tensor> {
         let (b, s, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
         let num_tokens = b * s;
@@ -685,137 +714,176 @@ impl HunyuanDecoderLayerDense {
                 .saturating_mul(2),
         });
 
-        let mut out = ctx.scoped_out([b, s, d], x.dtype(), |s_ctx, dst| {
+        let out = ctx.scoped_out([b, s, d], x.dtype(), |s_ctx, dst| {
             let shared = self.shared_mlp.forward(s_ctx, x)?;
             copy_into(s_ctx, &shared, dst)
         })?;
-        let x_flat = x.view([num_tokens, d]).or_else(|_| contiguous(ctx, x)?.view([num_tokens, d]))?;
-
-        const MOE_TOKEN_CHUNK: usize = 1024;
-        if num_tokens <= MOE_TOKEN_CHUNK {
-            if let Some(routed) = self.forward_moe_chunk(ctx, &x_flat, experts, stats)? {
-                let routed_3d = routed.view([b, s, d])?;
-                add_in_place(ctx, &mut out, &routed_3d)?;
-            }
+        if num_tokens == 0 {
             return Ok(out);
         }
 
+        let x_flat = x
+            .view([num_tokens, d])
+            .or_else(|_| contiguous(ctx, x)?.view([num_tokens, d]))?;
         let out_flat = out.view([num_tokens, d])?;
-        ctx.chunked(num_tokens, MOE_TOKEN_CHUNK, |cs, range| {
-            let x_sub = x_flat.narrow(0, range.start, range.len())?;
-            let st = if range.start == 0 { stats.as_deref_mut() } else { None };
-            if let Some(routed) = self.forward_moe_chunk(cs, &x_sub, experts, st)? {
-                let mut dst = out_flat.narrow(0, range.start, range.len())?;
-                add_in_place(cs, &mut dst, &routed)?;
+
+        // Scope full-sequence router logits `[T, E]` (FP32) so they are freed immediately when
+        // this MoE layer finishes, while computing the router GEMM ONCE at full `M = num_tokens`
+        // so token chunking never changes cuBLASLt algorithm selection or near-tie top-k routing.
+        ctx.scope(|rs| {
+            let logits_full = moe_router_logits_f32(rs, &x_flat, &self.gate_wg)?;
+
+            // Hot path: fuse all BF16 experts' `gate_and_up_proj + SwiGLU` (`gate_first = false`
+            // for Hunyuan-Image-3's `[up | gate]` layout) + `down_proj` into persistent grouped
+            // GEMM launches using device-resident `MoeRoutingDevice` — ZERO D2H readback and
+            // ONE layer-level pin across all chunks.
+            let all_experts_grouped_bf16 = x_flat.dtype() == DType::Bf16
+                && (0..num_experts).all(|exp_id| {
+                    experts.get(self.layer_idx, exp_id).is_some_and(|exp| {
+                        exp.gate_and_up_proj.is_unquantized_bf16_no_lora(rs)
+                            && exp.down_proj.is_unquantized_bf16_no_lora(rs)
+                            && exp.gate_and_up_proj.bias.is_none()
+                            && exp.down_proj.bias.is_none()
+                    })
+                });
+
+            if has_moe_device_grouped_gemm(rs)
+                && all_experts_grouped_bf16
+                && self.try_forward_moe_grouped_bf16(
+                    rs,
+                    &x_flat,
+                    &logits_full,
+                    &out_flat,
+                    experts,
+                    num_experts,
+                    max_chunk_tokens,
+                )?
+            {
+                if let Some(st) = stats {
+                    st.record_layer(
+                        self.layer_idx,
+                        num_tokens * self.moe_topk,
+                        max_active_experts,
+                    );
+                }
+                return Ok(());
+            }
+
+            // Streamed / quantized / tight-VRAM / CPU / DryRun fallback: routing, gather, and
+            // combine still run through the device-side MoE ops; only the compact `(E + 1) * 4`
+            // expert offset schedule drives `ExpertBank::with_expert` streaming.
+            let mut seen_active = vec![false; num_experts];
+            moe_for_each_token_chunk_from_logits(
+                rs,
+                &x_flat,
+                &logits_full,
+                self.moe_topk,
+                max_chunk_tokens,
+                |cs, range, x_sub, routing| {
+                    let schedule = routing.active_expert_schedule(cs)?;
+                    if schedule.is_empty() {
+                        return Ok(());
+                    }
+                    let active_ids: Vec<usize> = schedule.iter().map(|&(e, _, _)| e).collect();
+                    for &exp_id in &active_ids {
+                        seen_active[exp_id] = true;
+                    }
+                    let initial_prefetch = active_ids.len().min(EXPERT_PREFETCH_LOOKAHEAD);
+                    let _ = experts.prefetch(cs, self.layer_idx, &active_ids[..initial_prefetch]);
+
+                    let selected = moe_gather_rows_device(cs, x_sub, routing)?;
+                    let total_tokens = routing.num_tokens * routing.top_k;
+                    let all_exp_out = cs.alloc([total_tokens, d], selected.dtype())?;
+                    for (pos_in_active, &(exp_id, start, count)) in schedule.iter().enumerate() {
+                        if let Some(&ahead_id) =
+                            active_ids.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD)
+                        {
+                            let _ = experts.prefetch(cs, self.layer_idx, &[ahead_id]);
+                        }
+                        let x_exp = selected.narrow(0, start, count)?;
+                        let mut dst = all_exp_out.narrow(0, start, count)?;
+                        cs.scope(|es| {
+                            let y_exp = experts.with_expert(es, self.layer_idx, exp_id, |exp| {
+                                exp.forward(es, &x_exp)
+                            })?;
+                            copy_into(es, &y_exp, &mut dst)
+                        })?;
+                    }
+                    let routed = moe_combine_scatter_add_device(cs, &all_exp_out, routing)?;
+                    let mut dst = out_flat.narrow(0, range.start, range.len())?;
+                    add_in_place(cs, &mut dst, &routed)
+                },
+            )?;
+            if let Some(st) = stats {
+                let active_count = seen_active.iter().filter(|&&b| b).count();
+                st.record_layer(self.layer_idx, num_tokens * self.moe_topk, active_count);
             }
             Ok(())
         })?;
         Ok(out)
     }
 
-    fn forward_moe_chunk(
+    /// Execute routed MoE FFN 100% device-side with persistent BF16 grouped GEMMs
+    /// (`moe_grouped_gemm_swiglu_ptrs_bf16` + `moe_grouped_gemm_ptrs_bf16`) and zero D2H copies.
+    ///
+    /// Returns `Ok(true)` when all experts in `self.layer_idx` pinned simultaneously and ran, or
+    /// `Ok(false)` when VRAM cannot pin the full layer bank simultaneously.
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_moe_grouped_bf16(
         &self,
         ctx: &StepCtx,
         x_flat: &Tensor,
+        logits_full: &Tensor,
+        out_flat: &Tensor,
         experts: &ExpertBank<HunyuanExpert>,
-        stats: Option<&mut RoutingStats>,
-    ) -> Result<Option<Tensor>> {
+        num_experts: usize,
+        max_chunk_tokens: usize,
+    ) -> Result<bool> {
         let d = x_flat.dim(1)?;
-        let routing = moe_route_topk(ctx, x_flat, &self.gate_wg, self.moe_topk)?;
-        if let Some(st) = stats {
-            st.record(self.layer_idx, &routing);
-        }
-
-        let active = routing.active_experts();
-        if active.is_empty() {
-            return Ok(None);
-        }
-
-        // Prefetch initial lookahead window of active experts into free VRAM.
-        let initial_prefetch = active.len().min(EXPERT_PREFETCH_LOOKAHEAD);
-        let _ = experts.prefetch(ctx, self.layer_idx, &active[..initial_prefetch]);
-
-        let selected = moe_gather_rows(ctx, x_flat, &routing.sorted_token_indices)?;
-
-        // Fast path: fuse all active BF16 experts' `gate_and_up_proj + SwiGLU` into ONE persistent
-        // Tensor Core launch (`strassen_moe_grouped_gemm_swiglu_bf16`, `gate_first = false` for
-        // Hunyuan-Image-3's `[up | gate]` layout) followed by ONE `strassen_moe_grouped_gemm_bf16`
-        // launch for `down_proj`, eliminating the `[total_tokens, 2*inter_dim]` HBM round-trip and
-        // per-expert kernel launch overhead whenever all active experts fit pinned in VRAM.
-        let can_use_grouped_swiglu = has_moe_grouped_gemm_swiglu(ctx)
-            && selected.dtype() == DType::Bf16
-            && active.iter().all(|&exp_id| {
-                experts.get(self.layer_idx, exp_id).is_some_and(|exp| {
-                    exp.gate_and_up_proj.is_unquantized_bf16_no_lora(ctx)
-                        && exp.down_proj.is_unquantized_bf16_no_lora(ctx)
-                        && exp.gate_and_up_proj.bias.is_none()
-                        && exp.down_proj.bias.is_none()
-                })
-            });
-
-        let grouped_exp_out = if can_use_grouped_swiglu {
-            experts.try_with_experts_pinned(ctx, self.layer_idx, &active, |pinned| {
-                let total_tokens = routing.num_tokens * routing.top_k;
-                let mut offsets_i32 = Vec::with_capacity(routing.num_experts + 1);
-                for &off in &routing.offsets {
-                    offsets_i32.push(i32::try_from(off).map_err(|_| {
-                        Error::Config(format!("MoE expert offset {off} overflows i32"))
-                    })?);
-                }
-                offsets_i32.push(i32::try_from(total_tokens).map_err(|_| {
-                    Error::Config(format!("MoE total_tokens {total_tokens} overflows i32"))
-                })?);
-                let expert_offsets = ctx.from_host_i32(&offsets_i32, [routing.num_experts + 1])?;
-
-                let mut gate_up_ws: Vec<Option<&WeightTensor>> = vec![None; routing.num_experts];
-                let mut down_ws: Vec<Option<&WeightTensor>> = vec![None; routing.num_experts];
+        let all_expert_ids: Vec<usize> = (0..num_experts).collect();
+        let ran =
+            experts.try_with_experts_pinned(ctx, self.layer_idx, &all_expert_ids, |pinned| {
+                let mut gate_up_ws: Vec<Option<&WeightTensor>> = vec![None; num_experts];
+                let mut down_ws: Vec<Option<&WeightTensor>> = vec![None; num_experts];
                 for &(exp_id, exp) in pinned {
                     gate_up_ws[exp_id] = Some(&exp.gate_and_up_proj.weight);
                     down_ws[exp_id] = Some(&exp.down_proj.weight);
                 }
                 let inter_dim = pinned[0].1.down_proj.in_features;
 
-                // Hunyuan-Image-3 `gate_and_up_proj` is `[up | gate]` => `gate_first = false`.
-                let swiglu_out = moe_grouped_gemm_swiglu_ptrs_bf16(
+                moe_for_each_token_chunk_from_logits(
                     ctx,
-                    &selected,
-                    &gate_up_ws,
-                    None,
-                    &expert_offsets,
-                    inter_dim,
-                    false,
-                )?;
-                moe_grouped_gemm_ptrs_bf16(ctx, &swiglu_out, &down_ws, None, &expert_offsets, d)
-            })?
-        } else {
-            None
-        };
-
-        let all_exp_out = match grouped_exp_out {
-            Some(out) => out,
-            None => {
-                let total_tokens = routing.num_tokens * routing.top_k;
-                let all_out = ctx.alloc([total_tokens, d], selected.dtype())?;
-                for (pos_in_active, &exp_id) in active.iter().enumerate() {
-                    if let Some(&ahead_id) = active.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD) {
-                        let _ = experts.prefetch(ctx, self.layer_idx, &[ahead_id]);
-                    }
-                    let start = routing.offsets[exp_id];
-                    let count = routing.counts[exp_id];
-                    let x_exp = selected.narrow(0, start, count)?;
-                    let mut dst = all_out.narrow(0, start, count)?;
-                    ctx.scope(|es| {
-                        let y_exp = experts.with_expert(es, self.layer_idx, exp_id, |exp| {
-                            exp.forward(es, &x_exp)
-                        })?;
-                        copy_into(es, &y_exp, &mut dst)
-                    })?;
-                }
-                all_out
-            }
-        };
-
-        Ok(Some(moe_combine_scatter_add(ctx, &all_exp_out, &routing)?))
+                    x_flat,
+                    logits_full,
+                    self.moe_topk,
+                    max_chunk_tokens,
+                    |cs, range, x_sub, routing| {
+                        let selected = moe_gather_rows_device(cs, x_sub, routing)?;
+                        // Hunyuan-Image-3 `gate_and_up_proj` is `[up | gate]` => `gate_first = false`.
+                        let swiglu_out = moe_grouped_gemm_swiglu_ptrs_bf16(
+                            cs,
+                            &selected,
+                            &gate_up_ws,
+                            None,
+                            &routing.expert_offsets,
+                            inter_dim,
+                            false,
+                        )?;
+                        let exp_out = moe_grouped_gemm_ptrs_bf16(
+                            cs,
+                            &swiglu_out,
+                            &down_ws,
+                            None,
+                            &routing.expert_offsets,
+                            d,
+                        )?;
+                        let routed = moe_combine_scatter_add_device(cs, &exp_out, routing)?;
+                        let mut dst = out_flat.narrow(0, range.start, range.len())?;
+                        add_in_place(cs, &mut dst, &routed)
+                    },
+                )
+            })?;
+        Ok(ran.is_some())
     }
 }
 
@@ -1090,5 +1158,114 @@ impl HunyuanImage3Transformer {
     #[allow(dead_code)]
     fn _keep_kv_cache_import() {
         let _ = std::mem::size_of::<KvCacheOp<'static>>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::engine::Engine;
+    use strassen::{QuantLane, SmArch};
+
+    use super::*;
+
+    #[test]
+    fn forward_moe_device_router_grouped_and_chunked_match_streamed_reference() {
+        let mut cfg = HunyuanImage3Config::tiny(true);
+        cfg.num_hidden_layers = 1;
+        cfg.hidden_size = 16;
+        cfg.intermediate_size = 8;
+        cfg.moe_intermediate_size = 8;
+        cfg.num_experts = 8;
+        cfg.moe_topk = 2;
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
+        let transformer = HunyuanImage3Transformer::load(&wl, &cfg).unwrap();
+        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
+
+        let (b, s, d) = (1usize, 7usize, cfg.hidden_size);
+        let x_vals: Vec<f32> = (0..b * s * d).map(|i| ((i as f32) * 0.23).sin() * 0.5).collect();
+        let x = ctx.from_host_f32_as_bf16(&x_vals, [b, s, d]).unwrap();
+
+        transformer
+            .decoder_dense
+            .with_pinned(&ctx, |dense| {
+                let layer = &dense.layers[0];
+
+                // 1. Streamed device-routed path: unchunked vs chunked (chunk=3 -> 3+3+1) must be
+                //    bit-identical and record routing stats across ALL chunks.
+                let mut stats_full = RoutingStats::default();
+                let out_full = layer.forward_moe_with_chunk(
+                    &ctx,
+                    &x,
+                    &transformer.experts,
+                    Some(&mut stats_full),
+                    64,
+                )?;
+                let mut stats_chunk = RoutingStats::default();
+                let out_chunk = layer.forward_moe_with_chunk(
+                    &ctx,
+                    &x,
+                    &transformer.experts,
+                    Some(&mut stats_chunk),
+                    3,
+                )?;
+
+                let full_v = ctx.to_host_f32(&out_full)?;
+                let chunk_v = ctx.to_host_f32(&out_chunk)?;
+                assert_eq!(
+                    chunk_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    full_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "chunked and unchunked forward_moe outputs must be bit-identical"
+                );
+                assert_eq!(stats_chunk.forwards, 1);
+                assert_eq!(stats_chunk.total_routed_tokens, s * cfg.moe_topk);
+                assert_eq!(
+                    stats_chunk.total_expert_invocations,
+                    stats_full.total_expert_invocations
+                );
+
+                // 2. Direct zero-D2H grouped BF16 SwiGLU pipeline (used on CUDA hot path) matches
+                //    both chunked vs unchunked bit-for-bit and agrees with streamed BF16 reference.
+                let x_flat = x.view([b * s, d])?;
+                let logits = moe_router_logits_f32(&ctx, &x_flat, &layer.gate_wg)?;
+                let run_grouped = |chunk: usize| -> Result<Vec<f32>> {
+                    let out = ctx.scoped_out([b, s, d], DType::Bf16, |sc, dst| {
+                        let shared = layer.shared_mlp.forward(sc, &x)?;
+                        copy_into(sc, &shared, dst)
+                    })?;
+                    let out_flat = out.view([b * s, d])?;
+                    assert!(layer.try_forward_moe_grouped_bf16(
+                        &ctx,
+                        &x_flat,
+                        &logits,
+                        &out_flat,
+                        &transformer.experts,
+                        cfg.num_experts,
+                        chunk,
+                    )?);
+                    ctx.to_host_f32(&out)
+                };
+                let grp_full = run_grouped(64)?;
+                let grp_chunk = run_grouped(3)?;
+                assert_eq!(
+                    grp_chunk.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    grp_full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "grouped device MoE chunked vs unchunked must be bit-identical"
+                );
+                let max_diff = full_v
+                    .iter()
+                    .zip(grp_full.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 2e-2,
+                    "grouped BF16 SwiGLU vs streamed BF16 MoE max_diff={max_diff}"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }
