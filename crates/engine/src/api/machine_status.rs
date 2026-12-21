@@ -5,7 +5,7 @@ use super::{auth::VerifiedActor, http::blocking, v1, MachineIdentity};
 use crate::runs::Runs;
 use api::error::Error;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use futures_util::Stream;
@@ -34,10 +34,23 @@ fn idle(frame: &v1::StatusFrame) -> bool {
         && frame.node.stuck.is_empty()
 }
 
+enum WatchTarget {
+    Strong(Arc<MachineIdentity>, Arc<Runs>),
+    Weak(Weak<MachineIdentity>, Weak<Runs>),
+}
+
+impl WatchTarget {
+    fn upgrade(&self) -> Option<(Arc<MachineIdentity>, Arc<Runs>)> {
+        match self {
+            Self::Strong(identity, runs) => Some((identity.clone(), runs.clone())),
+            Self::Weak(identity, runs) => Some((identity.upgrade()?, runs.upgrade()?)),
+        }
+    }
+}
+
 /// A Status stream's place: what it last sent, and what it waits on.
 struct Watching {
-    identity: Arc<MachineIdentity>,
-    runs: Arc<Runs>,
+    target: WatchTarget,
     actor: VerifiedActor,
     private: Option<api::machine::LocalPrivateStorage>,
     vault_scope: Option<String>,
@@ -60,9 +73,25 @@ pub(crate) fn watch(
     runs: Arc<Runs>,
     actor: VerifiedActor,
 ) -> impl Stream<Item = Result<v1::StatusFrame, Error>> + Send {
+    watch_with(WatchTarget::Strong(identity, runs), actor)
+}
+
+/// As [`watch`], holding only weak references between frames so an in-process status watcher
+/// never keeps `Store` / `OwnerLock` alive past `InProcessHost::shutdown`.
+pub(crate) fn watch_weak(
+    identity: Weak<MachineIdentity>,
+    runs: Weak<Runs>,
+    actor: VerifiedActor,
+) -> impl Stream<Item = Result<v1::StatusFrame, Error>> + Send {
+    watch_with(WatchTarget::Weak(identity, runs), actor)
+}
+
+fn watch_with(
+    target: WatchTarget,
+    actor: VerifiedActor,
+) -> impl Stream<Item = Result<v1::StatusFrame, Error>> + Send {
     let watching = Watching {
-        identity,
-        runs,
+        target,
         actor,
         private: crate::private_io::current(),
         vault_scope: crate::sealed_vault::current_scope(),
@@ -87,9 +116,12 @@ pub(crate) fn watch(
             watching.looked = true;
             // Seen before the read: a change while it reads is read again.
             watching.changes.borrow_and_update();
-            let looked = look(&watching).await;
-            if watching.identity.authority.keys.owns(&watching.actor.public_key) {
-                let (logs, seen) = (watching.identity.logs.clone(), watching.machine_log_seen);
+            let Some((identity, runs)) = watching.target.upgrade() else {
+                return None;
+            };
+            let looked = look(&identity, &runs, &watching).await;
+            if identity.authority.keys.owns(&watching.actor.public_key) {
+                let (logs, seen) = (identity.logs.clone(), watching.machine_log_seen);
                 if let Ok((seen, read)) = tokio::task::spawn_blocking(move || machine_log(&logs, seen)).await {
                     watching.machine_log_seen = seen;
                     if let Some(read) = read {
@@ -97,6 +129,7 @@ pub(crate) fn watch(
                     }
                 }
             }
+            drop((identity, runs));
             match looked.map(|next| v1::StatusFrame { machine_log: watching.machine_log.clone(), ..next }) {
                 Ok(next) if watching.last.as_ref().is_some_and(|last| !changed(last, &next)) => {}
                 Ok(next) => {
@@ -143,10 +176,14 @@ fn machine_log(dir: &std::path::Path, seen: Option<LogStamp>) -> (Option<LogStam
 }
 
 /// One read of the whole picture.
-async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
+async fn look(
+    identity: &Arc<MachineIdentity>,
+    runs: &Arc<Runs>,
+    watching: &Watching,
+) -> Result<v1::StatusFrame, Error> {
     let (identity, runs, read, actor) = (
-        watching.identity.clone(),
-        watching.runs.clone(),
+        identity.clone(),
+        runs.clone(),
         watching.read.clone(),
         watching.actor,
     );

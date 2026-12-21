@@ -171,17 +171,33 @@ pub(crate) async fn serve(
     serve_http(listener, identity, runs).await
 }
 
+/// Owns a spawned `cozy/1` WebRTC listener task and its [`super::cozy1::Media`] state so
+/// in-process shutdown can synchronously drop `MachineIdentity` + `Runs` (and thus `Store` /
+/// `OwnerLock`) without waiting for Tokio to poll the aborted listener task.
+pub(crate) struct WebRtcHandle {
+    abort: tokio::task::AbortHandle,
+    media: Arc<super::cozy1::Media>,
+}
+
+impl WebRtcHandle {
+    pub(crate) fn close(self) {
+        self.media.close();
+        self.abort.abort();
+    }
+}
+
 /// Spawns the `cozy/1` direct WebRTC player listener for `identity` and `runs` on the current
-/// Tokio runtime, returning its [`tokio::task::AbortHandle`] for clean shutdown.
+/// Tokio runtime, returning a [`WebRtcHandle`] for clean synchronous teardown.
 pub(crate) fn spawn_webrtc(
     identity: Arc<MachineIdentity>,
     runs: Arc<crate::runs::Runs>,
     listener: std::net::TcpListener,
-) -> std::io::Result<tokio::task::AbortHandle> {
+) -> std::io::Result<WebRtcHandle> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let media = super::cozy1::Media::new(identity, runs)?;
-    Ok(tokio::spawn(super::cozy1::serve(media, listener)).abort_handle())
+    let abort = tokio::spawn(super::cozy1::serve(media.clone(), listener)).abort_handle();
+    Ok(WebRtcHandle { abort, media })
 }
 
 fn http_builders() -> (

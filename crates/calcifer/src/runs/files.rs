@@ -256,7 +256,16 @@ fn whole(length: u64) -> Ranges {
 pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
     if let Some(w) = shared_writer() {
         let store = w.lock().unwrap_or_else(|e| e.into_inner()).store().clone();
-        return held_in(&store, digest);
+        if let Some(path) = held_in(&store, digest) {
+            return Some(path);
+        }
+        let default_root = tensorfs::home::resolve(None).ok()?;
+        let same_root = platform::durable::canonical(&default_root)
+            .map_or_else(|_| store.root() == default_root.as_path(), |canon| store.root() == canon.as_path());
+        if !same_root {
+            return read_only_held(&default_root, digest);
+        }
+        return None;
     }
     read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
 }

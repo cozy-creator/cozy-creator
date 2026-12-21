@@ -100,8 +100,9 @@ fn held_put_drains_fragmented_body_and_preserves_keepalive() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", FIXTURE, "--nocapture"])
-        .env("COZY_HELD_PUT_WIRE_FIXTURE", "1")
-        .env("TENSORFS_HOME", home.path())
+        .env("COZY_HELD_PUT_WIRE_FIXTURE", home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .output()
         .unwrap();
     print!("{}", String::from_utf8_lossy(&output.stdout));
@@ -115,20 +116,16 @@ fn held_put_drains_fragmented_body_and_preserves_keepalive() {
 
 #[tokio::test]
 async fn held_put_wire_fixture() {
-    if std::env::var_os("COZY_HELD_PUT_WIRE_FIXTURE").is_none() {
+    let Some(fixture_home) = std::env::var_os("COZY_HELD_PUT_WIRE_FIXTURE") else {
         return;
-    }
+    };
+    let expected_home = platform::durable::canonical(Path::new(&fixture_home)).unwrap();
     let bytes = vec![71u8; 4 * 1024 * 1024];
     let digest = hold(&bytes).unwrap();
     let path = held(&digest).unwrap();
     // TensorFS deliberately touches mtime on reuse; payload identity is the file ID and bytes.
     let before = platform::durable::FileId::at(&path).unwrap();
-    assert!(
-        store()
-            .unwrap()
-            .root()
-            .starts_with(std::env::var_os("TENSORFS_HOME").unwrap())
-    );
+    assert!(store().unwrap().root().starts_with(&expected_home));
     let (first, observed) = tokio::sync::oneshot::channel();
     let first = Arc::new(Mutex::new(Some(first)));
     let app = Router::new().route(

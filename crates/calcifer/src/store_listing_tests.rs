@@ -34,7 +34,7 @@ fn locked(number: i64, field: &str, root: &Path) -> Vec<u8> {
 fn predicate() -> String {
     let prefix = hex::encode(vault::PAYLOAD_PREFIX);
     let length = vault::PAYLOAD_PREFIX.len();
-    format!("(substr(CAST(target AS BLOB),1,{length})=X'{prefix}' OR substr(spec,1,{length})=X'{prefix}')")
+    format!("substr(CAST(target AS BLOB),1,{length})=X'{prefix}'")
 }
 
 fn plan(store: &Store, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Vec<String> {

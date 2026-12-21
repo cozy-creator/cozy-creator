@@ -52,8 +52,7 @@ const MAX_WINDOW: usize = 16 << 20;
 
 /// One machine's cozy/1 listener state.
 pub(super) struct Media {
-    identity: Arc<MachineIdentity>,
-    runs: Arc<Runs>,
+    target: Mutex<Option<(Arc<MachineIdentity>, Arc<Runs>)>>,
     cert: DtlsCert,
     crypto: Arc<CryptoProvider>,
     admitted: Mutex<Admitted>,
@@ -80,12 +79,30 @@ impl Media {
     pub(super) fn new(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> io::Result<Arc<Self>> {
         let cert = identity.webrtc_dtls_cert()?.clone();
         Ok(Arc::new(Self {
-            identity,
-            runs,
+            target: Mutex::new(Some((identity, runs))),
             cert,
             crypto: Arc::new(str0m::crypto::from_feature_flags()),
             admitted: Mutex::default(),
         }))
+    }
+
+    pub(super) fn close(&self) {
+        let tasks: Vec<tokio::task::AbortHandle> = {
+            let mut admitted = self.admitted.lock().unwrap_or_else(|e| e.into_inner());
+            admitted
+                .seats
+                .drain(..)
+                .filter_map(|seat| seat.task.get().cloned())
+                .collect()
+        };
+        for task in tasks {
+            task.abort();
+        }
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn target(&self) -> Option<(Arc<MachineIdentity>, Arc<Runs>)> {
+        self.target.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Admission> {
@@ -338,7 +355,10 @@ async fn session(
         };
         if let (Some((grant, actor)), true) = (&cozy.grant, authority.is_none()) {
             admission.authenticate(&grant.key);
-            let keys = media.identity.authority.keys.clone();
+            let Some((identity, _)) = media.target() else {
+                return Ok(());
+            };
+            let keys = identity.authority.keys.clone();
             let granted = StreamAuthority::new(keys, *actor, Some(grant.expires));
             ended = Some(Box::pin(granted.clone().ended()));
             authority = Some(granted);
@@ -586,8 +606,10 @@ impl Cozy {
             .remote_dtls_fingerprint()
             .map(spelled)
             .unwrap_or_default();
-        let authority = &self.media.identity.authority;
-        let verified = authority.verify(token, unix_now(), &binding);
+        let Some((identity, _)) = self.media.target() else {
+            return self.bye("unavailable", "the machine stopped");
+        };
+        let verified = identity.authority.verify(token, unix_now(), &binding);
         match verified {
             // A workspace is granted with its run alone (cl-1066).
             Ok((grant, _)) if !grant.scope.is_empty() && grant.run.is_empty() => {
@@ -694,7 +716,10 @@ impl Cozy {
             after,
             etag: request["etag"].as_str().unwrap_or_default().into(),
         };
-        let (runs, work) = (self.media.runs.clone(), self.work.clone());
+        let Some((_, runs)) = self.media.target() else {
+            return self.out.push_back(error(Some(&id), "unavailable", "the machine stopped"));
+        };
+        let work = self.work.clone();
         // Off the session: opening an output may wait on the journal.
         let task = tokio::spawn(serve_in(get, runs, actor, (grant.scope, grant.generation), target, work));
         self.streams.push(Stream {
@@ -819,7 +844,9 @@ impl Cozy {
                 self.sent += n as u64;
                 self.pace.written += frame.len() as u64;
                 // An output read, as one over HTTP is: someone watching a film holds the rental for as long as it moves.
-                self.media.identity.lifecycle.transferred();
+                if let Some((identity, _)) = self.media.target() {
+                    identity.lifecycle.transferred();
+                }
                 if *from == *to {
                     stream.items.pop_front();
                 }
