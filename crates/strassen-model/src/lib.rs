@@ -17,8 +17,6 @@ pub mod ctx;
 pub mod denoise;
 pub mod error;
 pub mod geometry;
-pub mod image_pipeline;
-pub mod layout;
 pub mod media;
 pub mod oracle;
 pub mod output;
@@ -33,7 +31,6 @@ pub mod vae_window;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
-pub use crate::layout::{LAYOUT_CANVAS_SCALE, NormalizedBox, split_layout_table, validate_boxes, with_layout_table};
 pub use crate::pdd::{
     AdalnPrunedHostTables, BoundPddOutputHeadBank, PddOutputHeadBank, PddPlan,
     chunked_lora_accumulate_f32, format_f32_hex, parse_f32_hex, pdd_euler_step_f32_in_place, pdd_head_plan,
@@ -56,11 +53,6 @@ pub use crate::ctx::{
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
-pub use crate::image_pipeline::{
-    CfgMode, DecodedOutputImage, ImageDiffusionModel, ImagePipeline, ImagePipelineSession,
-    ImagePlan, LoadCtx, PluginRequest, STEP_VERIFIER_RESOURCE_KEY, StagedAssets,
-    blend_cfg_host_f32,
-};
 pub use crate::vae::{
     FluxVaeAdapter, ImageVae, LatentNorm, QwenImageVaeAdapter, SdxlAutoencoderKlAdapter,
     VaeExecutionHelper, VaeHandle, VaeTileStep, tensor_neg1_1_to_rgb_image,
