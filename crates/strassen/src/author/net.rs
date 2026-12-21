@@ -341,6 +341,28 @@ impl<'p> Value<'p> {
     }
 }
 
+/// A state declaration belongs to one recording, just like a tensor value.
+/// A submodule can read it. A second recording cannot use its numeric index.
+///
+/// ```compile_fail,E0521
+/// use strassen::author::{MemoryWeightResolver, Net};
+/// use strassen::{DType, exec::{StateKind, TensorDesc}};
+/// let desc = TensorDesc::contiguous(vec![1], DType::F32);
+/// let mut saved = None;
+/// let _ = Net::record(&[("x", desc.clone())], &MemoryWeightResolver::new(), |net, xs| {
+///     saved = Some(net.declare_state("prefix", StateKind::PrefixReuse, desc.clone()));
+///     Ok(xs[0])
+/// });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct State<'p> {
+    id: StateId,
+    _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
+}
+
+#[cfg(test)]
+mod state_tests;
+
 struct RecordInner {
     builder: GraphBuilder,
     value_descs: Vec<TensorDesc>,
@@ -368,6 +390,7 @@ trait RecordSink {
     fn block_enter(&self, name: String) -> BlockId;
     fn block_exit(&self, block: BlockId);
     fn declare_state(&self, name: String, kind: StateKind, desc: TensorDesc) -> StateId;
+    fn state_desc(&self, state: StateId) -> AuthorResult<TensorDesc>;
     fn state_version(&self, state: StateId) -> AuthorResult<u64>;
     #[allow(clippy::too_many_arguments)]
     fn push_op(
@@ -429,6 +452,11 @@ impl RecordSink for RecordState<'_> {
             .borrow_mut()
             .builder
             .declare_state(name, kind, desc)
+    }
+
+    fn state_desc(&self, state: StateId) -> AuthorResult<TensorDesc> {
+        self.inner.borrow().builder.state_desc(state).cloned()
+            .ok_or(AuthorError::Graph(GraphError::UnknownState(state)))
     }
 
     fn state_version(&self, state: StateId) -> AuthorResult<u64> {
@@ -702,19 +730,19 @@ impl<'p> Net<'p> {
         name: impl Into<String>,
         kind: StateKind,
         desc: TensorDesc,
-    ) -> StateId {
-        self.sink.declare_state(name.into(), kind, desc)
+    ) -> State<'p> {
+        State { id: self.sink.declare_state(name.into(), kind, desc), _invariant: PhantomData }
     }
 
-    /// Inspect the current version of a declared [`StateId`].
-    pub fn state_version(&self, state: StateId) -> AuthorResult<u64> {
-        self.sink.state_version(state)
+    /// Inspect the current version of a declared [`State`].
+    pub fn state_version(&self, state: State<'p>) -> AuthorResult<u64> {
+        self.sink.state_version(state.id)
     }
 
     /// Capture an explicit [`StateUse`] token for reading `state` at its current version.
-    pub fn state_in(&self, state: StateId) -> AuthorResult<StateUse> {
-        let version = self.sink.state_version(state)?;
-        Ok(StateUse { state, version })
+    pub fn state_in(&self, state: State<'p>) -> AuthorResult<StateUse> {
+        let version = self.state_version(state)?;
+        Ok(StateUse { state: state.id, version })
     }
 
     /// Record an explicit state commit node advancing `state`'s version after producing `value`.
@@ -722,10 +750,18 @@ impl<'p> Net<'p> {
         &self,
         name: &str,
         value: Value<'p>,
-        state: StateId,
+        state: State<'p>,
     ) -> AuthorResult<(Value<'p>, StateUse)> {
+        let state = state.id;
         let desc = self.desc(value)?;
         let op_name = self.scoped_op_name(name);
+        let expected = self.sink.state_desc(state)?;
+        if expected != desc {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("state {state} expects {expected:?}, got {desc:?}"),
+            });
+        }
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
@@ -1204,8 +1240,8 @@ impl<'p> Net<'p> {
         k: Value<'p>,
         v: Value<'p>,
         params: AttentionParams,
-        state_reads: &[StateId],
-        state_updates: &[StateId],
+        state_reads: &[State<'p>],
+        state_updates: &[State<'p>],
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
         let k_desc = self.desc(k)?;
@@ -1246,8 +1282,8 @@ impl<'p> Net<'p> {
             vec![q.id, k.id, v.id],
             vec![(format!("{op_name}.out"), q_desc)],
             prec,
-            state_reads,
-            state_updates,
+            &state_reads.iter().map(|s| s.id).collect::<Vec<_>>(),
+            &state_updates.iter().map(|s| s.id).collect::<Vec<_>>(),
         );
         Ok(self.wrap_val(outs[0]))
     }
