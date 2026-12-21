@@ -26,8 +26,8 @@ use strassen::diffusion::{FlowMatchShift, TimestepSchedule, f32_to_bf16_bits, im
 use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
-    OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, StepDownAttempt,
-    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding,
+    OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, ValId, WeightByteSource,
+    WeightEncoding,
 };
 use strassen::noise::Noise;
 use strassen::{DType, DenoiseGeometry};
@@ -581,7 +581,7 @@ impl Flux3KleinSession {
             input_map.insert(val_id, bytes);
         }
         let output_ids = graph.outputs.clone();
-        let (exec_out, receipt) = execute_plan_with_stepdown(&mut self.backend, graph, ladder, &input_map)
+        let (exec_out, receipt) = OomStepDownRunner::run(graph, ladder, &mut self.backend, &input_map)
             .map_err(map_exec_err)?;
         self.last_residency_modes.push(receipt.winning_mode);
         self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
@@ -697,50 +697,6 @@ impl ModelSession for Flux3KleinSession {
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
-}
-
-fn execute_plan_with_stepdown(
-    backend: &mut CudaExecBackend,
-    graph: &OpGraph,
-    ladder: &PlanLadder,
-    inputs: &BTreeMap<ValId, Vec<u8>>,
-) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
-    if backend.config().enable_cuda_graphs
-        && backend.engine().is_cuda()
-        && let Some(primary) = ladder.plans.first()
-        && primary.residency_mode == ResidencyMode::FullResident
-    {
-        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
-            Ok(out) => {
-                return Ok((out, StepDownReceipt {
-                    winning_tier_index: 0,
-                    winning_mode: primary.residency_mode,
-                    step_downs: 0,
-                    attempts: vec![StepDownAttempt {
-                        tier_index: 0,
-                        residency_mode: primary.residency_mode,
-                        peak_total_vram_bytes: primary.peak_total_vram_bytes,
-                        outcome: StepDownOutcome::Succeeded,
-                    }],
-                }));
-            }
-            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
-                backend.drain_and_release_ephemeral();
-                let remaining = PlanLadder {
-                    graph_fingerprint: ladder.graph_fingerprint,
-                    min_floor_bytes: ladder.min_floor_bytes,
-                    effective_cap_bytes: ladder.effective_cap_bytes,
-                    plans: ladder.plans[1..].to_vec(),
-                };
-                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
-                receipt.winning_tier_index += 1;
-                receipt.step_downs += 1;
-                return Ok((out, receipt));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    OomStepDownRunner::run(graph, ladder, backend, inputs)
 }
 
 // ============================================================================

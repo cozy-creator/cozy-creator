@@ -3049,7 +3049,7 @@ mod tier_tests {
     }
 
     #[test]
-    fn graph_oom_preserves_tier_indices_and_reuses_the_same_borrowed_input() {
+    fn graph_launch_oom_preserves_tier_indices_and_reuses_the_same_borrowed_input() {
         let (graph, ladder, mut probe) = fixture();
         probe.failure = Some(oom());
         let data = [1.0_f32, -0.5].map(f32::to_le_bytes);
@@ -3082,6 +3082,7 @@ mod tier_tests {
             assert_eq!(probe.nodes, graph.nodes.len());
             assert_eq!(probe.reads.get(), 1);
             assert_eq!(receipt.attempts.len(), 1);
+            assert_eq!((receipt.winning_tier_index, receipt.step_downs), (0, 0));
         }
     }
 

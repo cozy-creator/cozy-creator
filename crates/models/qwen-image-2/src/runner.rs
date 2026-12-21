@@ -24,10 +24,9 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::engine::Engine;
 use strassen::exec::{
-    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError,
     GraphFingerprint, HardwareBudget, LiveBackendConfig, LiveBackendStats, OomStepDownRunner,
-    OpGraph, OpKind, PlanLadder, ResidencyMode, StateKind, StepDownAttempt, StepDownOutcome,
-    StepDownReceipt, TensorDesc, ValId, WeightByteSource, WeightEncoding,
+    OpGraph, OpKind, PlanLadder, ResidencyMode, StateKind, TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::model::RunCallbacks;
 use strassen::models::BlockGroupKind;
@@ -1406,7 +1405,8 @@ impl QwenImage2Pipeline {
                 }
 
                 let (p_out, p_rec) =
-                    self.execute_graph_with_step_down(&prefix_graph, &ladder, &p_inputs, false)?;
+                    OomStepDownRunner::run(&prefix_graph, &ladder, &mut self.backend, &p_inputs)
+                        .map_err(map_exec_err)?;
                 check_cancelled()?;
                 prefix_computations += 1;
                 residency_modes.push(p_rec.winning_mode);
@@ -1468,7 +1468,8 @@ impl QwenImage2Pipeline {
             }
 
             let (s_out, s_rec) =
-                self.execute_graph_with_step_down(step_graph, &step_ladder, &s_inputs, true)?;
+                OomStepDownRunner::run(step_graph, &step_ladder, &mut self.backend, &s_inputs)
+                    .map_err(map_exec_err)?;
             check_cancelled()?;
             residency_modes.push(s_rec.winning_mode);
             step_downs_total += s_rec.step_downs;
@@ -1544,59 +1545,6 @@ impl QwenImage2Pipeline {
             .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
         self.plan_cache.insert(key, ladder.clone());
         Ok((ladder, false))
-    }
-
-    fn execute_graph_with_step_down(
-        &mut self,
-        graph: &OpGraph,
-        ladder: &PlanLadder,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
-        allow_graph_capture: bool,
-    ) -> strassen::Result<(ExecOutput, StepDownReceipt)> {
-        if allow_graph_capture
-            && self.backend.config().enable_cuda_graphs
-            && self.backend.engine().is_cuda()
-            && let Some(primary) = ladder.primary()
-            && primary.residency_mode == ResidencyMode::FullResident
-        {
-            return match self.backend.execute_plan_with_graph_capture(graph, primary, inputs) {
-                Ok(out) => Ok((
-                    out,
-                    StepDownReceipt {
-                        winning_tier_index: 0,
-                        winning_mode: primary.residency_mode,
-                        step_downs: 0,
-                        attempts: vec![StepDownAttempt {
-                            tier_index: 0,
-                            residency_mode: primary.residency_mode,
-                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
-                            outcome: StepDownOutcome::Succeeded,
-                        }],
-                    },
-                )),
-                Err(oom @ ExecError::OutOfMemory { .. }) => {
-                    self.backend.drain_and_release_ephemeral();
-                    if ladder.plans.len() <= 1 {
-                        return Err(map_exec_err(oom));
-                    }
-                    let remaining = PlanLadder {
-                        plans: ladder.plans[1..].to_vec(),
-                        ..ladder.clone()
-                    };
-                    let (out, mut sub) =
-                        OomStepDownRunner::run(graph, &remaining, &mut self.backend, inputs)
-                            .map_err(map_exec_err)?;
-                    sub.winning_tier_index += 1;
-                    sub.step_downs += 1;
-                    Ok((out, sub))
-                }
-                Err(other) => {
-                    self.backend.drain_and_release_ephemeral();
-                    Err(map_exec_err(other))
-                }
-            };
-        }
-        OomStepDownRunner::run(graph, ladder, &mut self.backend, inputs).map_err(map_exec_err)
     }
 
     fn lookup_prefix_cache(&mut self, key: &PrefixCacheKey) -> Option<CachedPrefixKv> {
