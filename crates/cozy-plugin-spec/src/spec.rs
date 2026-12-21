@@ -112,6 +112,22 @@ pub struct SlotSpec {
 }
 
 impl SlotSpec {
+    /// Primary network selected by a native transformer loader. A checkpoint
+    /// used only as an applied adapter can carry the same component name.
+    pub fn primary_transformer_component(&self) -> Option<&'static str> {
+        if self.kind != SlotKind::Checkpoint || self.weights {
+            return None;
+        }
+        let used = |component: &str| {
+            self.component_use.iter().any(|(role, names)| {
+                *role != "applied" && names.contains(&component)
+            })
+        };
+        ["transformer", "model"].into_iter().find(|&component| {
+            (self.components.is_empty() || self.components.contains(&component)) && used(component)
+        })
+    }
+
     /// Default empty slot template for struct-update syntax (`SlotSpec { name: ..., ..SlotSpec::EMPTY }`).
     pub const EMPTY: Self = Self {
         name: "",
