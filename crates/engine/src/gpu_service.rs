@@ -5017,6 +5017,9 @@ impl Pool {
 
         let rank_identities = grant.rank_identities();
         let weightless_load = load_lease_digests.is_empty();
+        let primary_stderr_from = (!primary_root.as_os_str().is_empty())
+            .then(|| fs::metadata(primary_root.join("stderr.log")).map_or(0, |m| m.len()))
+            .unwrap_or(0);
         let payload = GangInvokePayload {
             request_id: id.to_owned(),
             construction: plan.construction.clone(),
@@ -5067,9 +5070,12 @@ impl Pool {
             }
         };
         let stderr_tail = || {
+            if primary_root.as_os_str().is_empty() {
+                return String::new();
+            }
             crate::process::tail_from(
                 &primary_root.join("stderr.log"),
-                0,
+                primary_stderr_from,
                 crate::triage::MAX_STDERR,
             )
         };
@@ -5083,14 +5089,13 @@ impl Pool {
             } else {
                 &reply.terminal
             };
-            keep_lifecycle_triage(
-                engine,
-                id,
-                primary_pid,
-                &reply.code,
-                &reply.detail,
-                &stderr_tail(),
-                "",
+            keep_outcome_triage(
+                engine, id, primary_pid,
+                &device_executor::Outcome {
+                    terminal: terminal.into(), origin: reply.origin.clone(),
+                    code: reply.code.clone(), message: reply.detail.clone(), traceback: reply.traceback.clone(),
+                },
+                &stderr_tail(), "",
             );
             engine.finish(
                 id,
@@ -5200,15 +5205,7 @@ impl Pool {
                         }));
                     }
                 }
-                keep_lifecycle_triage(
-                    engine,
-                    id,
-                    primary_pid,
-                    &outcome.code,
-                    &outcome.message,
-                    &stderr_tail(),
-                    "",
-                );
+                keep_outcome_triage(engine, id, primary_pid, outcome, &stderr_tail(), "");
                 let msg = outcome.message.clone();
                 engine.finish(
                     id,
@@ -5386,6 +5383,7 @@ impl Pool {
             self.terminate_standalone(worker);
             return;
         }
+        worker.executor.begin_request();
         worker.used = Instant::now();
         if worker.degree == 0 {
             self.deviceless.lock().unwrap().push(worker);
@@ -5544,6 +5542,7 @@ impl Pool {
         load_only: bool,
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
+        worker.executor.begin_request();
         let _live = self.live(worker.executor.birth.pid, &plan.construction);
         let gpus = if degree > 0 {
             self.lane(start, 1)?
@@ -6993,12 +6992,7 @@ fn map_permanent_worker_error(werr: &crate::scheduler::shell::WorkerCallError) -
     }
     if let (true, Some(ended)) = (werr.channel_lost, &werr.ended) {
         let mapped = with_end(io::Error::new(io::ErrorKind::UnexpectedEof, werr.message.clone()), ended, &stderr_tail, None);
-        if refused(&mapped).is_some() { return (mapped, "executor_ended", stderr_tail); }
-        let detail = match stderr_tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-            Some(line) => format!("{mapped} ({})", crate::triage::ends(line, 240)),
-            None => mapped.to_string(),
-        };
-        return (io::Error::other(detail), "executor_ended", stderr_tail);
+        return (mapped, "executor_ended", stderr_tail);
     }
     (io::Error::other(werr.to_string()), "executor_ended", stderr_tail)
 }
@@ -7307,13 +7301,11 @@ fn keep_lifecycle_triage(engine: &Engine, id: &str, pid: u32, code: &str, reason
     );
 }
 
-pub(crate) fn keep_triage(
-    engine: &Engine,
-    id: &str,
-    executor: &DeviceExecutor,
-    outcome: &device_executor::Outcome,
-    fault: &str,
-) {
+pub(crate) fn keep_triage(engine: &Engine, id: &str, executor: &DeviceExecutor, outcome: &device_executor::Outcome, fault: &str) {
+    keep_outcome_triage(engine, id, executor.birth.pid, outcome, &executor.stderr_tail(), fault);
+}
+
+fn keep_outcome_triage(engine: &Engine, id: &str, pid: u32, outcome: &device_executor::Outcome, stderr_tail: &str, fault: &str) {
     let record = engine.get(id).ok();
     let request = record
         .as_ref()
@@ -7329,8 +7321,8 @@ pub(crate) fn keep_triage(
             code: &outcome.code,
             message: &outcome.message,
             traceback: &outcome.traceback,
-            executor_pid: executor.birth.pid,
-            stderr_tail: &executor.stderr_tail(),
+            executor_pid: pid,
+            stderr_tail,
             fault,
         },
     );
@@ -9099,6 +9091,120 @@ if __name__ == "__main__":
         let r_retry_ok = submit("run-retry-h3", "c-h3");
         assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
         assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, live_inc + 2);
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b2_two_projects_same_permanent_worker_isolate_failure_detail_and_triage_stderr() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerCallError, WorkerRpcPhase, WorkerSpawner};
+        use std::{io::Write as _, os::unix::process::ExitStatusExt, sync::atomic::AtomicU64};
+
+        const ALPHA_CANARY: &str = "PROJECT_ALPHA_SECRET_CANARY_LINE_12345";
+        const BETA_STDERR: &str = "PROJECT_BETA_OWN_STDERR_LINE_67890";
+
+        struct TwoProjectSpawner { inc: AtomicU64, root: PathBuf }
+        impl WorkerSpawner for TwoProjectSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
+            fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                let (engine_stream, mut peer_read) = platform::ipc::pair()?;
+                let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
+                let worker_root = self.root.join(format!("w-{inc}"));
+                fs::create_dir_all(&worker_root)?;
+                let (stderr_path, gpu_str) = (worker_root.join("stderr.log"), gpu.0.clone());
+                fs::write(&stderr_path, b"")?;
+                std::thread::spawn(move || {
+                    let mut reader = crate::seam::FrameReader::default();
+                    let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
+                    let append = |line: &str| { if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&stderr_path) { let _ = writeln!(f, "{line}"); } };
+                    while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                        let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
+                        match cmd {
+                            executor_api::Command::Hello => { let _ = send(&executor_api::Frame { reply: "hello".into(), ok: true, quiescent: true, hello: executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu_str.clone(), worker_incarnation: inc, ..Default::default() }, ..Default::default() }); }
+                            executor_api::Command::Start(_) => { let _ = send(&executor_api::Frame { reply: "start".into(), ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Load(_) => { let _ = send(&executor_api::Frame { reply: "load".into(), ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::PrepareRequest(p) if p.construction == "c-klein-noisy-prep" => {
+                                append(BETA_STDERR);
+                                let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, terminal: "refused".into(), origin: "runtime".into(), code: "prepare_refused".into(), detail: "klein prepare refused".into(), ..Default::default() });
+                            }
+                            executor_api::Command::PrepareRequest(p) => { let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Invoke(inv) if inv.construction == "c-qwen-alpha" => {
+                                append(ALPHA_CANARY);
+                                let body = br#"{"outputs":{}}"#;
+                                let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
+                            }
+                            executor_api::Command::Invoke(inv) if inv.construction == "c-klein-silent-refusal" => {
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new() }), ..Default::default() });
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(Some(SpawnedWorker::new(executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() }, engine_stream, writer, None, None, worker_root, None, None)))
+            }
+        }
+
+        let (dir, iface) = (tempfile::tempdir().unwrap(), serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]}));
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-b2-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::new(TwoProjectSpawner { inc: AtomicU64::new(0), root: dir.path().join("workers") }) as Arc<dyn WorkerSpawner>)).unwrap();
+        let (engine, bin, gens_dir) = (Engine::open(&dir.path().join("exec"), store).unwrap(), dir.path().join("stub-runtime"), dir.path().join("gens"));
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "44444444444444444444444444444444", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let (catalog, deadline) = (crate::catalog::Catalog::new(&gens_dir).unwrap(), Instant::now() + std::time::Duration::from_secs(4));
+        let held = catalog.resolve("44444444444444444444444444444444").unwrap();
+        while Instant::now() < deadline && !pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        let submit = |actor: &str, id: &str, construction: &str| {
+            let rec = engine.accept_runs(actor, vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let mut plan = Plan { id: format!("p-{construction}"), construction: construction.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            let rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
+            let spec = pool.build_job_spec(&engine, &rec, &held, &plan);
+            pool.submit_gpu_run(&engine, &rec, catalog.resolve("44444444444444444444444444444444").unwrap(), plan, spec, None).unwrap();
+            let dl = Instant::now() + std::time::Duration::from_secs(5);
+            while Instant::now() < dl {
+                let r = engine.get(&rec.id).unwrap();
+                if r.state.terminal() { return r; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            engine.get(&rec.id).unwrap()
+        };
+
+        assert_eq!(submit("project-alpha", "run-alpha", "c-qwen-alpha").state, State::Completed);
+        assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, 1);
+
+        // Project B silent refusal on same inc 1: zero canary in failure, triage, or Reason.detail.
+        let r_b1 = submit("project-beta", "run-beta-silent", "c-klein-silent-refusal");
+        let f_b1_raw = r_b1.failure.as_deref().expect("b1 failure");
+        let f_b1: serde_json::Value = serde_json::from_str(f_b1_raw).unwrap();
+        assert_eq!((r_b1.state, f_b1["code"].as_str(), f_b1["message"].as_str()), (State::Failed, Some("unresolved_plan_unknowns"), Some("klein admission refused: 2 unknowns")));
+        assert!(!f_b1_raw.contains(ALPHA_CANARY) && pool.scheduler().gpu_occupancy()[0].worker_incarnation == 1);
+        let (_, tr_b1) = engine.triage(&r_b1.id).unwrap().expect("triage b1");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&tr_b1).unwrap()["executor"]["stderr_tail"].as_str(), Some(""));
+        assert_eq!(crate::triage::detail(&tr_b1), None);
+
+        // Project B noisy prepare_request refusal on same inc 1: operator triage slices to B only; user detail omits stderr.
+        let r_b2 = submit("project-beta", "run-beta-noisy", "c-klein-noisy-prep");
+        let f_b2_raw = r_b2.failure.as_deref().expect("b2 failure");
+        let f_b2: serde_json::Value = serde_json::from_str(f_b2_raw).unwrap();
+        assert_eq!((r_b2.state, f_b2["code"].as_str(), f_b2["message"].as_str()), (State::Failed, Some("prepare_refused"), Some("klein prepare refused")));
+        assert!(!f_b2_raw.contains(ALPHA_CANARY) && !f_b2_raw.contains(BETA_STDERR));
+        let (_, tr_b2) = engine.triage(&r_b2.id).unwrap().expect("triage b2");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&tr_b2).unwrap()["executor"]["stderr_tail"].as_str(), Some(BETA_STDERR));
+        assert_eq!(crate::triage::detail(&tr_b2), None);
+
+        // map_permanent_worker_error keeps raw stderr strictly in the operator triage return value.
+        let werr = WorkerCallError {
+            pid: Some(99), phase: WorkerRpcPhase::Invoke, reused_worker: true, channel_lost: true, refusal_code: None,
+            ended: Some(crate::process::Reaped { status: std::process::ExitStatus::from_raw(1 << 8), stragglers: 0, oom_killed: false }),
+            stderr_tail: format!("{ALPHA_CANARY}\n{BETA_STDERR}"), exit_unproven: None, stalled: None,
+            message: "rank 0 worker closed during `invoke`".into(),
+        };
+        let (mapped, _, op_stderr) = map_permanent_worker_error(&werr);
+        assert!(!mapped.to_string().contains(ALPHA_CANARY) && !mapped.to_string().contains(BETA_STDERR) && op_stderr.contains(BETA_STDERR));
         pool.stop().expect("stop pool");
     }
 

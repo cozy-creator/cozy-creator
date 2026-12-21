@@ -1287,22 +1287,27 @@ impl DeviceExecutor {
     pub(crate) fn root_path(&self) -> &Path {
         &self.root
     }
-    /// A request begins: an executor serves many submitters, so a failure quotes only the
+    /// A request begins: an executor serves many submitters, so operator triage quotes only the
     /// stderr written from here on.
     pub(crate) fn begin_request(&mut self) {
-        self.log_from = fs::metadata(self.root.join("stderr.log")).map_or(0, |m| m.len());
+        self.log_from = if self.root.as_os_str().is_empty() {
+            0
+        } else {
+            fs::metadata(self.root.join("stderr.log")).map_or(0, |m| m.len())
+        };
         self.call_log = None;
     }
     /// The call it serves runs in `scratch` (`Invoke.scratch`), its output there.
     pub(crate) fn scratch_call(&mut self, scratch: &Path) {
         self.call_log = Some(scratch.join("stderr.log"));
     }
-    /// The end of the stderr of the request it serves (its whole life before the first), as
-    /// much as its triage bundle keeps.
+    /// The end of the stderr of the request it serves (written at or after `self.log_from`), as
+    /// much as its operator-only triage bundle keeps. Never rewinds before `self.log_from`.
     pub(crate) fn stderr_tail(&self) -> String {
         match &self.call_log {
-            Some(log) => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
-            None => crate::process::tail_from(&self.root.join("stderr.log"), self.log_from, crate::triage::MAX_STDERR),
+            Some(log) if log.exists() => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
+            _ if self.root.as_os_str().is_empty() => String::new(),
+            _ => crate::process::tail_from(&self.root.join("stderr.log"), self.log_from, crate::triage::MAX_STDERR),
         }
     }
 
@@ -1733,15 +1738,9 @@ impl DeviceExecutor {
         let ended = ending.end();
         let stderr_path = root.join("stderr.log");
         let stderr_tail = match &call_log {
-            Some(log) => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
-            None => {
-                let tail = crate::process::tail_from(&stderr_path, log_from, crate::triage::MAX_STDERR);
-                if tail.is_empty() && log_from > 0 {
-                    crate::process::tail_from(&stderr_path, 0, crate::triage::MAX_STDERR)
-                } else {
-                    tail
-                }
-            }
+            Some(log) if log.exists() => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
+            _ if root.as_os_str().is_empty() => String::new(),
+            _ => crate::process::tail_from(&stderr_path, log_from, crate::triage::MAX_STDERR),
         };
         if ended.is_ok() {
             if let Some(dir) = ephemeral.filter(|p| !p.as_os_str().is_empty()) {
@@ -2761,5 +2760,40 @@ mod tests {
             .expect_err("incarnation 0 must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("worker_incarnation"));
+    }
+
+    #[test]
+    fn begin_request_slices_stderr_tail_and_clears_call_log_without_rewind() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (stderr_path, scratch_a, scratch_b) = (dir.path().join("stderr.log"), dir.path().join("sa"), dir.path().join("sb"));
+        fs::create_dir_all(&scratch_a).unwrap();
+        fs::create_dir_all(&scratch_b).unwrap();
+
+        let (mut executor, _peer) = test_executor_for_exchange("req-alpha");
+        executor.root = dir.path().to_path_buf();
+        executor.begin_request();
+        fs::write(&stderr_path, "PROJECT_ALPHA_SECRET_CANARY_LINE_12345\n").unwrap();
+        fs::write(scratch_a.join("stderr.log"), "PROJECT_ALPHA_SCRATCH_CANARY\n").unwrap();
+        executor.scratch_call(&scratch_a);
+        assert_eq!(executor.stderr_tail(), "PROJECT_ALPHA_SCRATCH_CANARY");
+
+        // Request B begins on the same standalone worker: resets call_log and slices past A.
+        executor.begin_request();
+        assert_eq!(executor.stderr_tail(), "");
+        executor.scratch_call(&scratch_b);
+        assert_eq!(executor.stderr_tail(), "");
+        writeln!(fs::OpenOptions::new().append(true).open(&stderr_path).unwrap(), "PROJECT_BETA_OWN_STDERR_LINE").unwrap();
+        assert_eq!(executor.stderr_tail(), "PROJECT_BETA_OWN_STDERR_LINE");
+
+        #[cfg(unix)]
+        {
+            let child = std::process::Command::new("sleep").arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let (mut ex_term, _peer_term) = child_executor_for_liveness_test(child, "req-c", false);
+            ex_term.root = dir.path().to_path_buf();
+            let offset = fs::metadata(&stderr_path).unwrap().len();
+            let (ended, tail_c) = ex_term.terminate_with_stderr(offset);
+            assert!(ended.is_ok() && tail_c.is_empty(), "terminate_with_stderr must never rewind: {ended:?} {tail_c:?}");
+        }
     }
 }
