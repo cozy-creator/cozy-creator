@@ -9406,7 +9406,7 @@ mod tests {
         // the 16 MiB payload file to disk — proves `compute_region_content_sha256` keys purely
         // from TensorFS header chunk digests with ZERO payload disk I/O!
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let absent_sha = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
         let chunk_ref = ObjectRef {
             sha256: absent_sha.to_owned(),
@@ -9539,7 +9539,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let block_bytes = 5 * 1024 * 1024usize; // 5 MiB (> 4 MiB parallel threshold!)
 
         let mut expected_blocks: Vec<Vec<u8>> = Vec::new();
