@@ -757,17 +757,26 @@ pub fn eval_m07() -> MutationCaseResult {
             }
             let mut_a = validate_j6b_preemption(&disabled_prio);
 
-            // Mutation M07b: interactive label set, but long background video job was NEVER paused/preempted.
-            let mut no_pause = baseline_obs;
+            // Mutation M07b: interactive label set, but single-GPU background job was NEVER paused.
+            let mut no_pause = baseline_obs.clone();
             no_pause.bg_job_paused_or_preempted = false;
+            no_pause.bg_job_released = false;
+            no_pause.bg_job_resumed = false;
             no_pause.preemption_events = 0;
             let mut_b = validate_j6b_preemption(&no_pause);
+
+            // Mutation M07c (#5151): multi-GPU gang illegally paused/preempted for interactive LLM.
+            let mut gang_preempted = baseline_obs;
+            gang_preempted.gpu_count = 2;
+            gang_preempted.bg_gpu_width = 2;
+            let mut_c = validate_j6b_preemption(&gang_preempted);
 
             (
                 baseline,
                 vec![
                     ("effective_priority_downgraded", mut_a),
                     ("background_job_not_paused", mut_b),
+                    ("multi_gpu_gang_illegally_preempted", mut_c),
                 ],
             )
         },
@@ -798,7 +807,8 @@ pub fn eval_m08() -> MutationCaseResult {
 fn sample_j6b_baseline() -> J6bPreemptionObservation {
     J6bPreemptionObservation {
         target_machine: "pod-blackwell-contended".into(),
-        gpu_count: 2,
+        gpu_count: 1,
+        bg_gpu_width: 1,
         bg_job_id: "run-j6b-bg-1".into(),
         interactive_burst_started_utc: Some("2026-12-19T12:00:00Z".into()),
         bg_denoise_step_before_burst: 3,

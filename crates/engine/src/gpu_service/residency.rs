@@ -241,6 +241,14 @@ impl Pool {
             );
         }
         drop(levels);
+        for c in &existing_constructions {
+            match by_construction.get(c) {
+                Some((ResidencyTier::Gpu | ResidencyTier::Ram, _, _)) => {
+                    self.ensure_resident_vram(gpu_ordinal, None, c, 0);
+                }
+                _ => self.remove_resident_vram_on(gpu_ordinal, None, c),
+            }
+        }
 
         // Update warm-model identity alone without fabricating or clobbering real VRAM/host
         // telemetry reported by permanent workers (`B4b`).

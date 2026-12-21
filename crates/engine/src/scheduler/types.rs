@@ -92,7 +92,13 @@ pub struct JobSpec {
     pub priority: JobPriority, pub enqueued_at: Tick, pub model_key: String,
     pub allowed_widths: Vec<u32>, pub estimated_one_gpu_ms: Option<u64>,
     pub workload_tokens: usize, pub cold_load_ms: u64,
-    pub per_rank_vram_bytes: u64, pub per_rank_host_ram_bytes: u64,
+    pub per_rank_vram_bytes: u64,
+    /// Uncapped (or explicitly launch-enforced) per-rank VRAM demand required for Tier-1
+    /// concurrent co-residency on a busy GPU (`#5158`). When `0`, falls back to
+    /// `per_rank_vram_bytes`; when larger, a down-clamped exclusive placement estimate MUST NOT
+    /// authorize Tier-1 concurrency.
+    #[serde(default)] pub concurrent_vram_bytes: u64,
+    pub per_rank_host_ram_bytes: u64,
     #[serde(default)] pub per_rank_host_ram_credit_bytes: u64,
     pub shared_slab_key: Option<String>, pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>, pub is_gang_capable: bool,
@@ -103,6 +109,12 @@ impl JobSpec {
     /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
     pub fn effective_host_ram_credit_bytes(&self) -> u64 {
         self.per_rank_host_ram_credit_bytes.max(self.per_rank_host_ram_bytes)
+    }
+
+    /// Effective per-rank VRAM demand required before Tier-1 concurrent co-residency may admit
+    /// this job onto an already-busy GPU (`#5158`). Never lower than `per_rank_vram_bytes`.
+    pub fn effective_concurrent_vram_bytes(&self) -> u64 {
+        self.concurrent_vram_bytes.max(self.per_rank_vram_bytes)
     }
 }
 

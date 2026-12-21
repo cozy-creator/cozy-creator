@@ -5,13 +5,14 @@
 //!   `--gpu-memory-limit 6GiB`, runs a heavy DiT generation + interleaved 35B MoE LLM call + second
 //!   DiT take ALL THE WAY through VAE decode, and verifies real execution + measured peak & transient
 //!   VRAM telemetry (`<= cap_bytes`, zero OOM counters) + varena fill integrity + non-blank media.
-//! - **J6b (`M07`, `M08`, `M09`, `M14`):** Verifies multi-GPU topology (`>= 2` GPUs), launches a
-//!   detached background video render (`--action-id j6b_bg`), polls live run/machine status until the
-//!   video job has **actually entered denoising (`step >= 1`)**, fires 3 concurrent foreground
+//! - **J6b (`M07`, `M08`, `M09`, `M14`):** Aligns with single-GPU-only preemption (`#5151`,
+//!   Owner decision 2026-12-20): launches a detached background video render (`--action-id j6b_bg`),
+//!   polls live run status until it enters denoising (`step >= 1`), fires 3 concurrent foreground
 //!   **interactive priority** calls (`cozy route` -> `POST /v1/prompts/route` ->
 //!   `RequestPriority::Interactive`), asserts target contended machine placement (`M08`), elevated
-//!   interactive effective priority + background pause/preemption (`M07`), SLA compliance, durable
-//!   single-take idempotency (`M14`), and multi-GPU nonzero-rank fault isolation (`M09`).
+//!   interactive effective priority (`M07`), single-GPU pause -> interactive -> resume on 1-GPU
+//!   targets vs. uninterrupted non-preempted execution on multi-GPU gangs, durable single-take
+//!   idempotency (`M14`), and multi-GPU nonzero-rank fault isolation (`M09`).
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -63,14 +64,19 @@ pub struct InteractiveRequestTrace {
     pub routed_model: Option<String>,
 }
 
-/// Full observation of `J6b` multi-GPU interactive preemption over a live background video render
-/// (`M07`, `M08`).
+/// Full observation of `J6b` interactive contention over a live background video render
+/// (`M07`, `M08`, `#5151`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct J6bPreemptionObservation {
-    /// Target contended multi-GPU machine where background video was running.
+    /// Target contended machine where background video was running.
     pub target_machine: String,
     pub gpu_count: usize,
-    /// Identifier of the background video job/run being preempted (`M07`).
+    /// Number of GPUs occupied by the background video job (`1` for a single-GPU job eligible for
+    /// Tier-2 preemption; `>= 2` for a multi-GPU gang that MUST NEVER be suspended, `#5151`).
+    /// Defaults to `gpu_count` when omitted/zero.
+    #[serde(default)]
+    pub bg_gpu_width: usize,
+    /// Identifier of the background video job/run being observed (`M07`).
     #[serde(default)]
     pub bg_job_id: String,
     /// RFC3339 UTC timestamp recorded immediately before the interactive burst started.
@@ -299,17 +305,14 @@ pub fn validate_j6a_vram_suite(
     Ok(max_measured_peak_bytes)
 }
 
-/// Validate `J6b` interactive priority elevation (`M07`), correlated post-burst background job
-/// pause/release/resume (`M07`), observed target contended machine placement (`M08`), and latency
-/// SLA. Fails closed whenever observed placement, effective priority, burst timing, or correlated
-/// background lifecycle evidence is missing.
+/// Validate `J6b` interactive priority (`M07`), target machine placement (`M08`), and
+/// single-GPU-only preemption (`#5151`, Owner decision 2026-12-20): 1-GPU targets require pause ->
+/// release -> resume + SLA; multi-GPU gangs (`bg_gpu_width >= 2`) MUST NOT be paused/suspended.
 pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), JourneyError> {
-    if obs.gpu_count < 2 {
-        return Err(JourneyError::Assertion(format!(
-            "J6b multi-GPU interactive preemption requires >= 2 GPUs on `{}`, found {}",
-            obs.target_machine, obs.gpu_count
-        )));
+    if obs.gpu_count == 0 {
+        return Err(JourneyError::Assertion(format!("J6b requires >= 1 GPU on `{}`, found 0", obs.target_machine)));
     }
+    let bg_width = if obs.bg_gpu_width > 0 { obs.bg_gpu_width } else { obs.gpu_count };
     if obs.bg_denoise_step_before_burst < 1 {
         return Err(JourneyError::Assertion(format!(
             "J6b background video render on `{}` had not entered denoising (step={} < 1) before interactive burst",
@@ -367,8 +370,7 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
         max_call_ms = max_call_ms.max(req.latency_ms);
     }
 
-    // M07: require a concrete background job id, a valid burst start timestamp, and correlated
-    // post-burst pause -> release -> resume evidence for that exact background job.
+    // M07: require a concrete background job id and a valid burst start timestamp.
     if obs.bg_job_id.trim().is_empty() {
         return Err(JourneyError::Assertion(format!(
             "J6b background correlation missing (M07): background video job id on `{}` is empty (cannot correlate preemption events)",
@@ -387,19 +389,31 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
             obs.target_machine
         )));
     }
-    if !obs.bg_job_paused_or_preempted
-        || !obs.bg_job_released
-        || !obs.bg_job_resumed
-        || obs.preemption_events == 0
-    {
+
+    let any_preempt = obs.bg_job_paused_or_preempted || obs.bg_job_released || obs.bg_job_resumed || obs.preemption_events > 0;
+    let complete_preempt = obs.bg_job_paused_or_preempted && obs.bg_job_released && obs.bg_job_resumed && obs.preemption_events > 0;
+
+    if bg_width >= 2 {
+        // Owner decision (2026-12-20) / #5151: multi-GPU gangs are NEVER suspended for 1-GPU interactive work.
+        if any_preempt {
+            return Err(JourneyError::Assertion(format!(
+                "J6b multi-GPU gang preemption violation (M07 / #5151): {bg_width}-GPU gang `{}` on `{}` MUST NOT be paused (paused={}, released={}, resumed={}, events={})",
+                obs.bg_job_id, obs.target_machine, obs.bg_job_paused_or_preempted, obs.bg_job_released, obs.bg_job_resumed, obs.preemption_events
+            )));
+        }
+        if bg_width < obs.gpu_count && (obs.interactive_burst_ms > obs.interactive_sla_ms || max_call_ms > obs.interactive_sla_ms) {
+            return Err(JourneyError::Assertion(format!(
+                "J6b free-GPU interactive SLA exceeded: burst={}ms, max_call={}ms, SLA={}ms",
+                obs.interactive_burst_ms, max_call_ms, obs.interactive_sla_ms
+            )));
+        }
+        return Ok(());
+    }
+
+    if (obs.gpu_count == 1 && !complete_preempt) || (any_preempt && !complete_preempt) {
         return Err(JourneyError::Assertion(format!(
-            "J6b preemption regression (M07): background video job `{}` on `{}` lacked correlated post-burst pause/release/resume proof (paused={}, released={}, resumed={}, preemption_events={})",
-            obs.bg_job_id,
-            obs.target_machine,
-            obs.bg_job_paused_or_preempted,
-            obs.bg_job_released,
-            obs.bg_job_resumed,
-            obs.preemption_events
+            "J6b preemption regression (M07): single-GPU job `{}` on `{}` lacked correlated pause/release/resume proof (paused={}, released={}, resumed={}, events={})",
+            obs.bg_job_id, obs.target_machine, obs.bg_job_paused_or_preempted, obs.bg_job_released, obs.bg_job_resumed, obs.preemption_events
         )));
     }
 
@@ -848,9 +862,20 @@ pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPre
         })
         .collect();
 
+    let bg_gpu_width = input
+        .bg_denoise
+        .get("gpu_width")
+        .or_else(|| input.bg_denoise.get("width"))
+        .or_else(|| input.bg_denoise.get("gpus"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+        .map(|w| w as usize)
+        .unwrap_or(input.gpu_count);
+
     J6bPreemptionObservation {
         target_machine: input.target_machine.to_owned(),
         gpu_count: input.gpu_count,
+        bg_gpu_width,
         bg_job_id,
         interactive_burst_started_utc,
         bg_denoise_step_before_burst: bg_step,
@@ -1104,9 +1129,10 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &scratch.path,
     )?;
 
-    // Verify target machine actually has >= 2 GPUs for multi-GPU gang preemption (xs-277).
+    // Inspect GPU count: 1-GPU targets verify single-GPU pause -> interactive -> resume; multi-GPU
+    // gang targets verify the gang is NEVER suspended/paused for an interactive request (`#5151`).
     let machine_info = runner.run_json(
-        "verify multi-GPU topology for J6b",
+        "verify GPU topology for J6b",
         &["machine", "show", &machine, "--json"],
         &scratch.path,
     )?;
@@ -1114,9 +1140,9 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         .pointer("/status/gpus")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    if gpu_count < 2 {
+    if gpu_count == 0 {
         return Err(JourneyError::Assertion(format!(
-            "J6b multi-GPU interactive preemption requires >= 2 GPUs on `{machine}`, found {gpu_count} (rent with `--gpus 2` or `--gpus 4`)"
+            "J6b interactive contention check requires >= 1 GPU on `{machine}`, found 0"
         )));
     }
 
@@ -1372,13 +1398,11 @@ impl DenoiseWatch {
             && matches!(progress.own_stage(), "denoise" | "denoising")
             && progress.completed >= 1 && progress.total >= 2 && progress.unit.is_empty()
         {
-            return Ok(Some(json!({
-                "source": "run.progress",
-                "run_id": id,
-                "stage": progress.stage,
-                "step": progress.completed,
-                "steps": progress.total,
-            })));
+            let mut out = json!({ "source": "run.progress", "run_id": id, "stage": progress.stage, "step": progress.completed, "steps": progress.total });
+            let width = run.get("gpus").or_else(|| run.get("width")).and_then(Value::as_u64)
+                .or_else(|| run.pointer("/placement/gpus").and_then(Value::as_array).map(|a| a.len() as u64));
+            if let Some(w) = width.filter(|&w| w > 0) { out["gpu_width"] = json!(w); }
+            return Ok(Some(out));
         }
         Ok(None)
     }
@@ -1488,7 +1512,7 @@ mod tests {
         // 1. No evidence + missing placement/priority -> MUST fail closed with empty observed fields.
         let obs_none = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &json!({ "step": 1, "run_id": "new" }),
             route_results: &[
                 ("request1", &bare_response, 15),
@@ -1509,7 +1533,7 @@ mod tests {
         // 2. Unrelated old log text `old job=unrelated ack_yielded` -> MUST fail closed.
         let obs_unrelated = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &json!({
                 "step": 1,
                 "run_id": "new",
@@ -1530,11 +1554,11 @@ mod tests {
         assert!(validate_j6b_preemption(&obs_unrelated).is_err());
 
         // Even WITH valid observed placement & effective_priority, `old job=unrelated ack_yielded`
-        // MUST still fail closed!
+        // MUST still fail closed on a 1-GPU target!
         let valid_resp = observed_route_response("test-pod", "interactive");
         let obs_unrelated_only = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &json!({
                 "step": 1,
                 "run_id": "new",
@@ -1560,7 +1584,7 @@ mod tests {
         bare_response["machine"] = json!("other");
         let obs_wrong_machine = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &json!({ "step": 1, "run_id": "new" }),
             route_results: &[
                 ("request1", &bare_response, 15),
@@ -1590,7 +1614,7 @@ mod tests {
         );
         let obs_no_prio = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &json!({
                 "step": 2,
                 "run_id": "new",
@@ -1624,7 +1648,7 @@ mod tests {
         // 1. ETA-only / uncorrelated GPU booleans in `machine_show` -> MUST fail closed.
         let obs_eta_only = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[("request1", &valid_resp, 15)],
             interactive_burst_ms: 25,
@@ -1650,7 +1674,7 @@ mod tests {
         );
         let obs_stale = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[("request1", &valid_resp, 15)],
             interactive_burst_ms: 25,
@@ -1668,7 +1692,7 @@ mod tests {
         );
         let obs_no_resume = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[("request1", &valid_resp, 15)],
             interactive_burst_ms: 25,
@@ -1689,7 +1713,7 @@ mod tests {
         );
         let obs_bad_order = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[("request1", &valid_resp, 15)],
             interactive_burst_ms: 25,
@@ -1716,9 +1740,10 @@ mod tests {
             "2026-12-19T12:00:11.000Z INFO run_id=bg-video-42 event=gang_resumed step=3\n",
         );
 
+        // 1-GPU target: single-GPU background render pauses -> interactive completes -> resumes.
         let obs = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[
                 ("request1", &valid_resp, 150),
@@ -1730,19 +1755,19 @@ mod tests {
             machine_show: &json!({}),
             machine_logs: logs,
         });
-        assert_eq!(obs.bg_job_id, "bg-video-42");
+        assert_eq!((obs.bg_job_id.as_str(), obs.bg_gpu_width), ("bg-video-42", 1));
         assert!(obs.bg_job_paused_or_preempted);
         assert!(obs.bg_job_released);
         assert!(obs.bg_job_resumed);
         assert_eq!(obs.preemption_events, 3);
         assert_eq!(obs.interactive_requests[0].executed_machine, "test-pod");
         assert_eq!(obs.interactive_requests[0].effective_priority, "interactive");
-        validate_j6b_preemption(&obs).expect("correlated post-burst pause/release/resume must pass");
+        validate_j6b_preemption(&obs).expect("1-GPU correlated post-burst pause/release/resume must pass");
 
-        // Also verify structured `machine_show` `/status/preemption_events` path passes.
+        // Also verify structured `machine_show` `/status/preemption_events` path passes on 1-GPU.
         let obs_structured = extract_j6b_preemption_observation(&J6bExtractInput {
             target_machine: "test-pod",
-            gpu_count: 2,
+            gpu_count: 1,
             bg_denoise: &bg_denoise,
             route_results: &[("request1", &valid_resp, 150)],
             interactive_burst_ms: 150,
@@ -1760,6 +1785,26 @@ mod tests {
         });
         assert_eq!(obs_structured.preemption_events, 3);
         validate_j6b_preemption(&obs_structured)
-            .expect("structured post-burst pause/release/resume must pass");
+            .expect("structured 1-GPU post-burst pause/release/resume must pass");
+    }
+
+    #[test]
+    fn j6b_multi_gpu_gang_must_not_be_preempted_and_completes_uninterrupted() {
+        let valid_resp = observed_route_response("gang-pod", "interactive");
+        let bg = json!({ "step": 3, "run_id": "bg-gang-99", "gpu_width": 2, "burst_started_utc": "2026-12-20T12:00:10Z" });
+        let mk = |gpu_count, ms, logs| extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "gang-pod", gpu_count, bg_denoise: &bg, route_results: &[("r1", &valid_resp, ms)],
+            interactive_burst_ms: ms, interactive_sla_ms: 10_000, machine_show: &json!({}), machine_logs: logs,
+        });
+        // 1. Saturated 2-GPU gang: 0 preemption events, interactive waits cleanly without interrupting gang.
+        let sat = mk(2, 45_000, "");
+        assert_eq!((sat.bg_gpu_width, sat.preemption_events), (2, 0));
+        validate_j6b_preemption(&sat).expect("saturated multi-GPU gang must pass uninterrupted");
+        // 2. 2-GPU gang on 4-GPU node: interactive uses free GPU within SLA, 0 preemption events.
+        validate_j6b_preemption(&mk(4, 250, "")).expect("free-GPU interactive alongside 2-GPU gang must pass");
+        // 3. Multi-GPU gang illegally paused/preempted -> MUST fail loudly (`#5151`).
+        let illegal_logs = "2026-12-20T12:00:10.100Z INFO run_id=bg-gang-99 event=gang_step_stopped step=3\n2026-12-20T12:00:10.250Z INFO run_id=bg-gang-99 event=ack_yielded\n2026-12-20T12:00:11.000Z INFO run_id=bg-gang-99 event=gang_resumed step=3\n";
+        let err = validate_j6b_preemption(&mk(2, 250, illegal_logs)).unwrap_err().to_string();
+        assert!(err.contains("multi-GPU gang preemption violation"), "got: {err}");
     }
 }
