@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter_cache;
 mod cancel;
 pub mod check;
 pub mod cuda_backend;
@@ -15,6 +16,11 @@ pub mod graph;
 pub mod kernels;
 pub mod planner;
 
+pub use adapter_cache::{
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, CachedLoraWeightSource,
+    DEFAULT_BAKED_WEIGHT_CACHE_BYTES, DenseLoraGpuBakeHook, DenseWeightSpec,
+    EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
+};
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{

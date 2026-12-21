@@ -38,8 +38,10 @@ pub use author::{
     run_tiled_2d,
 };
 pub use exec::{
-    CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
-    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, CachedLoraWeightSource, CompiledPlan,
+    CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, ExecTarget,
+    GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
+    OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
@@ -69,8 +71,8 @@ pub use crate::yield_gate::{
 /// Convenient prelude of core `strassen` types and traits.
 pub mod prelude {
     pub use crate::adapter::{
-        AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
-        SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
+        AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraEpochDigest,
+        LoraSet, QuantPolicy, SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
     };
     pub use crate::chunking::{ChunkBudget, StripePlan};
     pub use crate::ctx::{Scope, StepCtx};
