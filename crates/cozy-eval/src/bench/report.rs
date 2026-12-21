@@ -417,6 +417,15 @@ pub fn score_record_if_needed(
         c.expect_scene_change || (0..ref_imgs.len()).any(|i| c.is_edit_reference(i))
     });
     if !ref_imgs.is_empty() {
+        // A byte-identical copy of any input, whatever its role, never exercised the model.
+        let verbatim_copy = verbatim_input_copy(&ref_imgs, &out_img);
+        score.verbatim_input_copy = verbatim_copy;
+        if check_copy_paste_guard || verbatim_copy {
+            score.copy_paste_detected = Some(verbatim_copy);
+        }
+        if verbatim_copy {
+            score.failure_flags.push("copy_paste_detected".to_owned());
+        }
         let cp_cfg = CopyPasteConfig::default();
         let mut worst_cp: Option<CopyPasteReport> = None;
         for r_img in &ref_imgs {
@@ -438,19 +447,6 @@ pub fn score_record_if_needed(
             score.ssim = Some(round4(cp.ssim_luma));
             score.ms_ssim = Some(round4(cp.ms_ssim));
             score.psnr_db = Some(round2(cp.psnr_db));
-            if check_copy_paste_guard {
-                let verbatim_copy = verbatim_input_copy(&ref_imgs, &out_img);
-                score.verbatim_input_copy = verbatim_copy;
-                score.copy_paste_detected = Some(verbatim_copy);
-                if verbatim_copy
-                    && !score
-                        .failure_flags
-                        .iter()
-                        .any(|f| f == "copy_paste_detected")
-                {
-                    score.failure_flags.push("copy_paste_detected".to_owned());
-                }
-            }
         }
         let is_human = case.is_some_and(|c| c.is_human);
         if is_human
@@ -630,7 +626,8 @@ pub fn score_record_if_needed(
 /// `(gpu_sku, model, case_id)` to compute Wang-2004 SSIM, 5-scale MS-SSIM, PSNR dB, and (when
 /// eval scores are available) VIEScore SC/PQ/O + OCR deltas.
 ///
-/// - Image comparisons without both scores retain structural diagnostics only.
+/// - Image comparisons without both scores retain structural diagnostics only, except exact drift
+///   below the SSIM floor, which needs no score.
 /// - Exact kernels flag drift for invalid candidates or `SSIM < EXACT_KERNEL_MIN_SSIM` (`0.995`).
 /// - For lossy kernels (`is_lossy == true`), evaluates [`KernelRefComparison::meets_quality_floor`]
 ///   (`SSIM >= 0.85` and `VIEScore O delta >= -0.3` with both required).
@@ -809,7 +806,11 @@ pub fn compute_kernel_ref_comparison(
         Some("no structural comparison")
     } else if ref_eval.is_some_and(hard_failure) {
         Some("invalid reference output")
-    } else if !ref_rec.media_kind.eq_ignore_ascii_case("video") && (ref_eval.is_none() || cand_eval.is_none()) {
+    } else if !ref_rec.media_kind.eq_ignore_ascii_case("video")
+        && (ref_eval.is_none() || cand_eval.is_none())
+        // Exact drift below the SSIM floor needs no score.
+        && (is_lossy || ssim.is_some_and(|s| s >= EXACT_KERNEL_MIN_SSIM))
+    {
         Some("missing image score")
     } else if is_lossy && viescore_o_delta.is_none() && !candidate_invalid {
         Some("structural only")

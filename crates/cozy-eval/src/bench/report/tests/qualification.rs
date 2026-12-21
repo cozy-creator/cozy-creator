@@ -360,48 +360,64 @@ fn ev027_hard_failures_disqualify_lossy_pairs() {
 }
 
 #[test]
-fn ev027_skip_eval_is_timing_only() {
+fn ev027_skip_eval_awards_nothing_but_alerts_exact_drift() {
     let tmp = tempfile::tempdir().unwrap();
-    let cache = BenchCache::open(tmp.path()).unwrap();
+    let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
     let version = "0.30.0-rc.1";
-    for kernel in ["cudnn", "flash-attention"] {
-        cache.put_record(&kernel_record(&cache, kernel, version)).unwrap();
-    }
+    cache.put_record(&kernel_record(&cache, "cudnn", version)).unwrap();
+    // A blank exact render drifts structurally, and that needs no score.
+    let mut drifted = kernel_record(&cache, "flash-attention", version);
+    let blank = strassen_media::encode_png_rgb(&[0; 32 * 32 * 3], 32, 32).unwrap();
+    let (sha, path) = cache.put_blob_bytes(&blank, "png").unwrap();
+    drifted.output_sha256 = Some(sha);
+    drifted.output_blob = Some(path);
+    cache.put_record(&drifted).unwrap();
     let cfg = BenchReportConfig {
         current_version: Some(version.into()),
         skip_eval: true,
         ..BenchReportConfig::default()
     };
-    let report = generate_report(&cache, tmp.path(), &cfg, &BenchScorers::none()).unwrap();
-    let doc: Value = serde_json::from_slice(&fs::read(report.data_json).unwrap()).unwrap();
-    let row = &doc["kernel_rows"][0];
-    assert!(row["winner_exact_kernel"].is_null());
-    assert!(row["entries"][0]["ranked_s"].is_number());
-    assert_eq!(row["entries"][0]["group_exclusion"], "scoring skipped");
+    for pass in 1..=2 {
+        let out = tmp.path().join(format!("pass-{pass}"));
+        let report = generate_report(&cache, &out, &cfg, &BenchScorers::none()).unwrap();
+        assert_eq!(report.kernel_alerts, 1, "pass {pass}");
+        let doc: Value = serde_json::from_slice(&fs::read(report.data_json).unwrap()).unwrap();
+        assert!(doc["kernel_alerts"][0]["message"].as_str().unwrap().contains("drifted"));
+        let row = &doc["kernel_rows"][0];
+        assert!(row["winner_exact_kernel"].is_null());
+        assert!(row["entries"][0]["ranked_s"].is_number());
+        assert_eq!(row["entries"][0]["group_exclusion"], "scoring skipped");
+        assert_eq!(row["entries"][1]["ref_comparison"]["exact_drift_flagged"], true);
+    }
 }
 
 #[test]
-fn ev027_edit_role_controls_awards_fresh_and_cached() {
+fn ev027_verbatim_copy_of_any_input_role_cannot_win_fresh_and_cached() {
     use crate::bench::{runners::build_cozy_bench_payload, schema::find_model_spec};
 
     let dir = tempfile::tempdir().unwrap();
     let cache = BenchCache::open(dir.path().join("cache")).unwrap();
     let version = "0.30.0-rc.2";
     let model = find_model_spec("flux-2").unwrap();
-    // Both kernels copy the second input. Change only its role, reusing the same cache.
     let (a, first) = cache.put_blob_bytes(&make_test_png(55), "png").unwrap();
-    let (b, second) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
-    for (role, wire_role, winner) in [
-        ("ref", "reference", json!("flash-attention")),
-        ("EDIT", "edit", Value::Null),
-    ] {
+    let copy = make_test_png(17);
+    let (b, second) = cache.put_blob_bytes(&copy, "png").unwrap();
+    // cudnn renders a small genuine change within the exact SSIM floor. The faster
+    // flash-attention returns the second input verbatim. Change only that input's role.
+    let (_, _, mut pixels) = decode_image_file_rgb(&cache.blob_abs_path(&second)).unwrap();
+    pixels[0..3].fill(32);
+    let edited = strassen_media::encode_png_rgb(&pixels, 32, 32).unwrap();
+    for (role, wire_role) in [("ref", "reference"), ("EDIT", "edit")] {
         let case: PromptCase = serde_json::from_value(json!({
             "id":"case", "title":"role check", "category":"multi_ref", "prompt":"synthetic prompt",
             "ref_paths":[first, second], "ref_roles":["ref", role]
         }))
         .unwrap();
-        for (id, seconds) in [("cudnn", 1.0), ("flash-attention", 0.25)] {
+        for (id, seconds, output) in [("cudnn", 1.0, &edited), ("flash-attention", 0.25, &copy)] {
             let mut rec = kernel_record(&cache, id, version);
+            let (sha, path) = cache.put_blob_bytes(output, "png").unwrap();
+            rec.output_sha256 = Some(sha);
+            rec.output_blob = Some(path);
             rec.ref_paths = vec![first.clone(), second.clone()];
             rec.ref_sha256s = vec![a.clone(), b.clone()];
             rec.metadata.insert("edit_roles".into(), json!([false, wire_role == "edit"]));
@@ -430,7 +446,12 @@ fn ev027_edit_role_controls_awards_fresh_and_cached() {
             assert_eq!(summary.evals_computed == 0, pass == 2);
             let doc: Value = serde_json::from_slice(&fs::read(summary.data_json).unwrap()).unwrap();
             let row = &doc["kernel_rows"][0];
-            assert_eq!(row["winner_exact_kernel"], winner, "{role} pass {pass}");
+            // The copy is invalid against a valid reference: flagged, alerted, never awarded.
+            assert_eq!(row["winner_exact_kernel"], "cudnn", "{role} pass {pass}");
+            assert_eq!(summary.kernel_alerts, 1, "{role} pass {pass}");
+            let eval = |i: usize| row["entries"][i]["record"]["eval"]["failure_flags"].clone();
+            assert_eq!((eval(0), eval(1)), (json!([]), json!(["copy_paste_detected"])));
+            assert_eq!(row["entries"][1]["ref_comparison"]["candidate_invalid"], true);
             assert!(row["entries"][1]["ranked_s"].is_number());
         }
     }
@@ -472,7 +493,7 @@ fn ev027_render_cache_tracks_edit_roles_and_selection() {
 }
 
 #[test]
-fn ev027_missing_image_scores_cannot_establish_drift_or_failure() {
+fn ev027_missing_image_scores_keep_structural_exact_drift() {
     let dir = tempfile::tempdir().unwrap();
     let cache = BenchCache::open(dir.path()).unwrap();
     let version = "0.30.0-rc.2";
@@ -482,17 +503,31 @@ fn ev027_missing_image_scores_cannot_establish_drift_or_failure() {
         failure_flags: vec!["missing_face".into()],
         ..Default::default()
     };
+    let blank = strassen_media::encode_png_rgb(&[0; 32 * 32 * 3], 32, 32).unwrap();
+    let (blank_sha, blank_path) = cache.put_blob_bytes(&blank, "png").unwrap();
     for id in ["flash-attention", "int8-mma"] {
-        let candidate = kernel_record(&cache, id, version);
-        for (r, c) in [(None, Some(&faceless)), (Some(&valid), None), (None, None)] {
-            let cmp = compute_kernel_ref_comparison(
-                &cache, &reference, &candidate, find_kernel_setting(id), r, c, false,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(cmp.ssim, Some(1.0));
-            assert!(cmp.incomplete_reason.is_some(), "{id} {cmp:?}");
-            assert!(!cmp.candidate_invalid && !cmp.exact_drift_flagged && !cmp.meets_quality_floor);
+        for blank_output in [false, true] {
+            let mut candidate = kernel_record(&cache, id, version);
+            if blank_output {
+                candidate.output_sha256 = Some(blank_sha.clone());
+                candidate.output_blob = Some(blank_path.clone());
+            }
+            // An exact kernel below the SSIM floor drifted whatever the scores say. A missing
+            // score never makes the candidate invalid. The first call measures SSIM, the rest
+            // read the structural cache.
+            let drift = blank_output && id == "flash-attention";
+            for (r, c) in [(None, Some(&faceless)), (Some(&valid), None), (None, None)] {
+                let cmp = compute_kernel_ref_comparison(
+                    &cache, &reference, &candidate, find_kernel_setting(id), r, c, false,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(cmp.ssim == Some(1.0), !blank_output);
+                assert!(cmp.ssim.unwrap() < EXACT_KERNEL_MIN_SSIM || !blank_output);
+                assert_eq!(cmp.exact_drift_flagged, drift, "{id} {cmp:?}");
+                assert_eq!(cmp.incomplete_reason.is_none(), drift, "{id} {cmp:?}");
+                assert!(!cmp.candidate_invalid && !cmp.meets_quality_floor);
+            }
         }
     }
 }
