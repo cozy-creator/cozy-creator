@@ -5709,7 +5709,6 @@ impl Drop for CublasLt {
 const CUDA_ERROR_MEMORY_ALLOCATION: CuResult = 2;
 /// CUDA error code returned by `cudnn_fe.cpp` when a shape/config is deterministically unsupported
 /// by cuDNN (the ONLY status eligible for an explicitly qualified fallback).
-const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 
 /// Stream-fenced per-call `varena::PersistentPool` scratch buffer used when an eager cuDNN
 /// SDPA / Conv2d / Conv3d call needs more workspace or layout-transpose scratch than the
