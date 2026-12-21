@@ -31,11 +31,12 @@ pub mod author;
 pub mod exec;
 pub mod toolkit;
 pub use author::{
-    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
-    CheckpointWeightStore, CompiledForward, ComputeHost, DiffusionRunConfig, ExecReceipt,
-    HostTensor, LocalComputeHost, MemoryWeightResolver, NdRopeTables, Net, Request, RequestSpec,
-    TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot, run_diffusion_loop,
-    run_tiled_2d,
+    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
+    CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
+    ComputeHost, DiffusionRunConfig, ExecReceipt, HostTensor, LocalComputeHost,
+    MemoryWeightResolver, NdRopeTables, Net, Operation, PendingChild, PermitReleaseGuard, Request,
+    RequestSpec, TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot,
+    run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
@@ -76,6 +77,7 @@ pub mod prelude {
         AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraEpochDigest,
         LoraSet, QuantPolicy, SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
     };
+    pub use crate::author::{CancelToken, Child, Children, Operation};
     pub use crate::chunking::{ChunkBudget, StripePlan};
     pub use crate::ctx::{Scope, StepCtx};
     pub use crate::custom_kernel::{

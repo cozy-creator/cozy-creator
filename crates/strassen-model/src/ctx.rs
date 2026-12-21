@@ -9,13 +9,17 @@ mod image_collection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedInputs, VideoArtifact};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
+use strassen::author::{
+    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, PermitReleaseGuard,
+    spawn_via_dispatcher,
+};
 use strassen::engine::ProcessGroup;
 use strassen::{Engine, StepCtx, StepYieldGate};
 
@@ -320,6 +324,10 @@ pub struct RunCtx<'a> {
     tap_recorder: TapRecorder,
     yield_gate: Option<Arc<StepYieldGate>>,
     cancel: Arc<AtomicBool>,
+    cancel_token: CancelToken,
+    child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    next_child_index: AtomicU64,
     session: Option<&'a mut dyn ModelSession>,
     local_session: Option<Box<dyn ModelSession>>,
     profile: InferenceProfile,
@@ -353,6 +361,7 @@ impl<'a> RunCtx<'a> {
         yield_gate: Option<Arc<StepYieldGate>>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
+        let cancel_token = CancelToken::from_flag(Arc::clone(&cancel));
         Self {
             engine,
             step_ctx,
@@ -363,6 +372,10 @@ impl<'a> RunCtx<'a> {
             tap_recorder,
             yield_gate,
             cancel,
+            cancel_token,
+            child_dispatcher: None,
+            wait_permit: None,
+            next_child_index: AtomicU64::new(0),
             session: None,
             local_session: None,
             profile: InferenceProfile::Quality,
@@ -460,6 +473,30 @@ impl<'a> RunCtx<'a> {
     pub fn with_invoke_meta(mut self, meta: InvokeMeta) -> Self {
         self.invoke_meta = meta;
         self
+    }
+
+    /// Attach an asynchronous [`ChildDispatcher`] wired to `Engine::calls` (`cr-434` §8).
+    pub fn with_child_dispatcher(mut self, dispatcher: Arc<dyn ChildDispatcher>) -> Self {
+        self.child_dispatcher = Some(dispatcher); self
+    }
+    /// Attach a parent [`ChildWaitPermit`] hook released while awaiting pending children.
+    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self {
+        self.wait_permit = Some(permit); self
+    }
+    #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
+    #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
+    /// Release the parent worker's exclusive GPU/compute permit before parking on a child wait.
+    pub fn suspend_for_child_wait(&self) -> PermitReleaseGuard {
+        self.wait_permit
+            .as_deref()
+            .map(|p| p.suspend_for_child_wait())
+            .or_else(|| self.child_dispatcher.as_deref().and_then(|d| d.wait_permit()).map(|p| p.suspend_for_child_wait()))
+            .unwrap_or_else(PermitReleaseGuard::noop)
+    }
+    /// Eagerly enqueue a typed child operation via the wired [`ChildDispatcher`] (`cr-434` §8).
+    pub fn spawn<I: Serialize, O: DeserializeOwned + 'a>(&mut self, op: Operation<I, O>, args: I) -> Child<'a, O> {
+        let idx = self.next_child_index.fetch_add(1, Ordering::Relaxed);
+        spawn_via_dispatcher(idx, op, args, &self.cancel_token, self.child_dispatcher.as_deref(), self.wait_permit.clone())
     }
 
     /// Optional host-owned VRAM reliever for pre-decode headroom guards & OOM retries.
@@ -950,10 +987,16 @@ impl<'a> RunCtx<'a> {
         &self.cancel
     }
 
+    /// Hierarchical cancellation token for deriving child-scoped tokens (downward only).
+    #[inline]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
+    }
+
     /// Returns `true` when cancellation has been requested.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
+        self.cancel_token.is_cancelled()
     }
 }
 
@@ -967,6 +1010,8 @@ pub struct LocalRunHarness {
     pub tap_recorder: TapRecorder,
     pub yield_gate: Option<Arc<StepYieldGate>>,
     pub cancel: Arc<AtomicBool>,
+    pub child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    pub wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     pub session: Option<Box<dyn ModelSession>>,
     pub ulysses: Option<UlyssesContext>,
     pub profile: InferenceProfile,
@@ -990,6 +1035,8 @@ impl LocalRunHarness {
             tap_recorder: TapRecorder::disabled(),
             yield_gate: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            child_dispatcher: None,
+            wait_permit: None,
             session: None,
             ulysses: None,
             profile: InferenceProfile::Quality,
@@ -1011,6 +1058,9 @@ impl LocalRunHarness {
         self.yield_gate = Some(gate);
         self
     }
+
+    pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.child_dispatcher = Some(d); self }
+    pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
 
     pub fn with_taps_enabled(mut self) -> Self {
         self.tap_recorder = TapRecorder::enabled();
@@ -1047,6 +1097,12 @@ impl LocalRunHarness {
             Arc::clone(&self.cancel),
         )
         .with_policies(self.profile, self.attention_backend, QuantPolicy::auto());
+        if let Some(ref dispatcher) = self.child_dispatcher {
+            ctx = ctx.with_child_dispatcher(Arc::clone(dispatcher));
+        }
+        if let Some(ref permit) = self.wait_permit {
+            ctx = ctx.with_wait_permit(Arc::clone(permit));
+        }
         if let Some(ref ulysses) = self.ulysses {
             ctx = ctx.with_ulysses(ulysses.clone());
         }

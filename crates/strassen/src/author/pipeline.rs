@@ -1,5 +1,5 @@
 //! Reusable platform execution pipelines (`run_tiled_2d`, `run_diffusion_loop`, and the
-//! single-machine-first `Request` / `ComputeHost` `compute` + `spawn_child` seam) deleting ~80%
+//! single-machine-first `Request` / `ComputeHost` `compute` + async `spawn` seam) deleting ~80%
 //! of duplicated `plugin.rs`, `runner.rs`, and `tiling.rs` boilerplate across model crates
 //! (`strassen::author::pipeline`).
 //!
@@ -11,8 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::author::child::{
+    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, spawn_via_dispatcher,
+};
 use crate::author::net::{AuthorError, AuthorResult, Net, Value, WeightResolver, WeightSlot};
 use crate::author::tiling::{
     TileGrid2d, accumulate_tile_nchw_f32, extract_tile_nchw_f32, feather_weights_2d,
@@ -842,7 +846,7 @@ mod diffusion_tests {
 }
 
 // ============================================================================
-// Single-Machine-First `Request` / `ComputeHost` Seam (`compute` + `spawn_child`)
+// Single-Machine-First `Request` / `ComputeHost` Seam (`compute` + async `spawn`)
 // ============================================================================
 
 /// Strongly-typed public operation identifier (e.g. `OperationId::new("klein", "generate")`).
@@ -865,32 +869,45 @@ pub struct RequestSpec {
     pub operation: OperationId,
     pub hw_budget: HardwareBudget,
     pub cancel: Arc<AtomicBool>,
+    cancel_token: CancelToken,
 }
 
 impl RequestSpec {
     pub fn new(request_id: u64, operation: OperationId, hw_budget: HardwareBudget) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_token = CancelToken::from_flag(Arc::clone(&cancel));
         Self {
             request_id,
             operation,
             hw_budget,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
+            cancel_token,
         }
     }
 
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel_token = CancelToken::from_flag(Arc::clone(&cancel));
         self.cancel = cancel;
         self
     }
 
-    /// Derive a child [`RequestSpec`] sharing the root cancellation token and budget ceiling.
+    /// Derive a child [`RequestSpec`] with a child-derived cancellation token (downward only:
+    /// child sees `parent.is_cancelled() || self.is_cancelled()`, never mutating parent).
     pub fn child(&self, child_request_id: u64, operation: OperationId) -> Self {
+        let cancel_token = self.cancel_token.child();
         Self {
             request_id: child_request_id,
             operation,
             hw_budget: self.hw_budget,
-            cancel: Arc::clone(&self.cancel),
+            cancel: cancel_token.local_flag(),
+            cancel_token,
         }
     }
+
+    /// Hierarchical cancellation token for this request.
+    #[inline] pub fn cancel_token(&self) -> CancelToken { self.cancel_token.clone() }
+    /// Returns `true` if this request or any ancestor has been cancelled.
+    #[inline] pub fn is_cancelled(&self) -> bool { self.cancel_token.is_cancelled() }
 }
 
 /// Output of one admitted `r.compute(...)` tensor calculation.
@@ -900,63 +917,6 @@ pub struct ComputeOutcome {
     pub step_down: StepDownReceipt,
     pub graph_fingerprint: GraphFingerprint,
     pub cache_hit: bool,
-}
-
-/// Must-use eager handle returned synchronously by [`Request::spawn_child`] (`07-authoring-contract.md`).
-///
-/// Dropping an unjoined `ChildHandle` cancels its child token cleanly so no orphan work detaches.
-#[must_use = "ChildHandle must be joined (or explicitly cancelled) so child work cannot orphan"]
-pub struct ChildHandle<O> {
-    child_request_id: u64,
-    operation: OperationId,
-    cancel: Arc<AtomicBool>,
-    outcome: Option<AuthorResult<O>>,
-}
-
-impl<O> ChildHandle<O> {
-    /// Construct a handle holding an already-resolved eager single-machine child outcome.
-    pub fn resolved(
-        child_request_id: u64,
-        operation: OperationId,
-        cancel: Arc<AtomicBool>,
-        outcome: AuthorResult<O>,
-    ) -> Self {
-        Self {
-            child_request_id,
-            operation,
-            cancel,
-            outcome: Some(outcome),
-        }
-    }
-
-    #[inline]
-    pub const fn request_id(&self) -> u64 {
-        self.child_request_id
-    }
-
-    #[inline]
-    pub const fn operation(&self) -> OperationId {
-        self.operation
-    }
-
-    /// Propagate cancellation to this child request.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-
-    /// Consume the handle and return the child's typed result.
-    pub fn join(mut self) -> AuthorResult<O> {
-        self.outcome.take().unwrap_or(Err(AuthorError::Cancelled))
-    }
-}
-
-impl<O> Drop for ChildHandle<O> {
-    fn drop(&mut self) {
-        if self.outcome.is_some() {
-            // Unjoined handle dropped: mark child cancelled to guarantee zero orphaned work.
-            self.cancel.store(true, Ordering::Release);
-        }
-    }
 }
 
 /// Host execution boundary isolating models from `cozy-runtime`, `varena`, `StepGraph`, and
@@ -975,9 +935,14 @@ pub trait ComputeHost {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<ComputeOutcome>;
+
+    /// Optional nonblocking child-operation dispatcher wired to `Engine::calls`.
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> { None }
+    /// Optional parent wait-permit hook released while awaiting pending children.
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> { None }
 }
 
-/// Ergonomic request handle passed into thin-model entrypoints (`r.compute(...)` & `r.spawn_child(...)`).
+/// Ergonomic request handle passed into thin-model entrypoints (`r.compute(...)` & `r.spawn(...)`).
 pub struct Request<'a, H: ComputeHost> {
     host: &'a mut H,
 }
@@ -996,7 +961,7 @@ impl<'a, H: ComputeHost> Request<'a, H> {
 
     /// Check cooperative cancellation.
     pub fn check_cancelled(&self) -> AuthorResult<()> {
-        if self.host.request_spec().cancel.load(Ordering::Acquire) {
+        if self.host.request_spec().is_cancelled() {
             Err(AuthorError::Cancelled)
         } else {
             Ok(())
@@ -1037,26 +1002,11 @@ impl<'a, H: ComputeHost> Request<'a, H> {
         self.host.run_graph(&graph, &map)
     }
 
-    /// Eagerly spawn a typed child operation under the current request tree (`r.spawn_child(...)`),
-    /// returning a must-use [`ChildHandle`] without leaking internal runtime or GPU handles.
-    pub fn spawn_child<I, O, F>(
-        &mut self,
-        operation: OperationId,
-        args: I,
-        entrypoint: F,
-    ) -> ChildHandle<O>
-    where
-        F: FnOnce(&RequestSpec, I) -> AuthorResult<O>,
-    {
-        let child_id = self.host.next_child_id();
-        let child_spec = self.host.request_spec().child(child_id, operation);
-        let cancel = Arc::clone(&child_spec.cancel);
-        let outcome = if cancel.load(Ordering::Acquire) {
-            Err(AuthorError::Cancelled)
-        } else {
-            entrypoint(&child_spec, args)
-        };
-        ChildHandle::resolved(child_id, operation, cancel, outcome)
+    /// Eagerly enqueue a typed child operation (`cr-434` §8), returning immediately without running inline.
+    pub fn spawn<I: Serialize, O: DeserializeOwned + 'a>(&mut self, op: Operation<I, O>, args: I) -> Child<'a, O> {
+        let id = self.host.next_child_id();
+        let cancel = self.host.request_spec().cancel_token();
+        spawn_via_dispatcher(id, op, args, &cancel, self.host.child_dispatcher(), self.host.wait_permit())
     }
 }
 
@@ -1067,6 +1017,8 @@ pub struct LocalComputeHost<B: ExecBackend> {
     backend: B,
     plan_cache: BTreeMap<GraphFingerprint, PlanLadder>,
     next_child_seq: u64,
+    dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
 }
 
 impl<B: ExecBackend> LocalComputeHost<B> {
@@ -1077,8 +1029,13 @@ impl<B: ExecBackend> LocalComputeHost<B> {
             backend,
             plan_cache: BTreeMap::new(),
             next_child_seq: 1,
+            dispatcher: None,
+            wait_permit: None,
         }
     }
+
+    pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.dispatcher = Some(d); self }
+    pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
 
     /// Borrow the underlying backend (e.g., to inspect [`crate::exec::LiveBackendStats`]).
     #[inline]
@@ -1119,7 +1076,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<ComputeOutcome> {
-        if self.spec.cancel.load(Ordering::Acquire) {
+        if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
@@ -1136,6 +1093,9 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
             cache_hit,
         })
     }
+
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> { self.dispatcher.as_deref() }
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> { self.wait_permit.clone() }
 }
 
 // ============================================================================

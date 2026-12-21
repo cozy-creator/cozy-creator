@@ -62,6 +62,12 @@ pub enum AuthorError {
     Exec(#[from] ExecError),
     #[error("request cancelled")]
     Cancelled,
+    #[error("child dispatch queue full (capacity {capacity})")]
+    ChildQueueFull { capacity: usize },
+    #[error("child dispatch error ({code}): {detail}")]
+    ChildDispatch { code: String, detail: String },
+    #[error("child serialization error: {0}")]
+    ChildSerialization(String),
     #[error("strassen error: {0}")]
     Strassen(#[from] crate::Error),
 }
