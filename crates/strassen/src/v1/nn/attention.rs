@@ -1809,6 +1809,7 @@ impl Attention {
             let o_stride = out_target.strides()[1] as i64;
 
             if spec.causal {
+                ensure_causal_sdpa_batch_stride_ok("BF16", b, s_q, s_k, q, &k_mha, &v_mha, &out_target)?;
                 let out_va = cuda.resolve_va(&out_target)?;
                 let q_va = cuda.resolve_va(q)?;
                 let k_va = cuda.resolve_va(&k_mha)?;
@@ -2823,6 +2824,7 @@ impl Attention {
 
             match effective_kernel {
                 SdpaKernelChoice::CudnnSdpaCausal => {
+                    ensure_causal_sdpa_batch_stride_ok("FP16", b, s_q, s_k, q, &k_mha, &v_mha, &out_target)?;
                     cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
                         cuda.resolve_va(q)?,
                         cuda.resolve_va(&k_mha)?,
@@ -3385,6 +3387,39 @@ pub(crate) fn effective_policy_tokens(spec: &AttnSpec<'_>, s_q: usize, s_k: usiz
     let eff_q = spec.global_seq_len.unwrap_or(s_q);
     let eff_k = spec.global_kv_seq_len.unwrap_or(s_k);
     eff_q.min(eff_k)
+}
+
+/// Guard against non-contiguous batch strides when dispatching `flash_attention_d128_causal`
+/// or `cudnn_sdpa_causal_*` (whose C ABI indexes batch `b` via `b * seq * seq_stride`).
+/// Allows `b == 1` (including Qwen's sequence-narrowed prefix slices) and packed-QKV views
+/// (`strides[0] == seq * strides[1]`), while refusing `b > 1` sequence-narrowed or broadcasted
+/// views that would otherwise silently mis-index batch `b >= 1`.
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+fn causal_sdpa_batch_stride_ok(
+    b: usize, s_q: usize, s_k: usize,
+    q_strides: &[usize], k_strides: &[usize], v_strides: &[usize], o_strides: &[usize],
+) -> bool {
+    b == 1
+        || (s_q.checked_mul(q_strides[1]) == Some(q_strides[0])
+            && s_k.checked_mul(k_strides[1]) == Some(k_strides[0])
+            && s_k.checked_mul(v_strides[1]) == Some(v_strides[0])
+            && s_q.checked_mul(o_strides[1]) == Some(o_strides[0]))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn ensure_causal_sdpa_batch_stride_ok(
+    dtype_label: &'static str, b: usize, s_q: usize, s_k: usize,
+    q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor,
+) -> Result<()> {
+    if causal_sdpa_batch_stride_ok(b, s_q, s_k, q.strides(), k.strides(), v.strides(), out.strides()) {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "CUDA causal {dtype_label} SDPA requires batch-contiguous strides for B={b} > 1 (q={:?}, k={:?}, v={:?}, out={:?}); call contiguous(ctx) first",
+        q.strides(), k.strides(), v.strides(), out.strides()
+    )))
 }
 
 /// Whether `Attention::forward_cuda_into` should auto-route single-head `d > 256` attention
@@ -4261,5 +4296,199 @@ mod gqa_tests {
             assert!(dist_tape.ops.iter().any(|o| o.op_name == op), "missing {op}");
         }
         assert!(dist_tape.collective_bytes_per_rank.iter().all(|&b| b > 0));
+    }
+
+    #[test]
+    fn causal_sdpa_batch_stride_guard_accepts_packed_qkv_and_refuses_noncontiguous_batch() {
+        let (h, d) = (4usize, 128usize);
+        let hd = h * d;
+        // b = 1 allows sequence-narrowed views (Qwen prefix segment slicing).
+        assert!(causal_sdpa_batch_stride_ok(1, 64, 192, &[1024 * hd, hd, d, 1], &[1024 * hd, hd, d, 1], &[1024 * hd, hd, d, 1], &[64 * hd, hd, d, 1]));
+        // b = 2 accepts contiguous and packed-QKV (batch_stride == S * seq_stride).
+        let q_packed = [64 * 3 * hd, 3 * hd, d, 1];
+        let kv_contig = [128 * hd, hd, d, 1];
+        let o_contig = [64 * hd, hd, d, 1];
+        assert!(causal_sdpa_batch_stride_ok(2, 64, 128, &q_packed, &kv_contig, &kv_contig, &o_contig));
+        // b = 2 refuses sequence-narrowed non-contiguous batch stride and zero-broadcasted batch stride.
+        assert!(!causal_sdpa_batch_stride_ok(2, 64, 128, &[128 * hd, hd, d, 1], &kv_contig, &kv_contig, &o_contig));
+        assert!(!causal_sdpa_batch_stride_ok(2, 64, 128, &q_packed, &[0, hd, d, 1], &kv_contig, &o_contig));
+    }
+
+    #[cfg(feature = "cuda")]
+    fn make_deterministic_bf16_f32(len: usize, seed: u64) -> Vec<f32> {
+        use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..len).map(|_| {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            bf16_bits_to_f32(f32_to_bf16_bits((((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 1.4))
+        }).collect()
+    }
+
+    /// Exact F32-accumulated BF16 bottom-right causal SDPA reference matching
+    /// `qwen_image_2::block_causal_sdpa_segment_bf16(..., start=sk-sq, end=sk, key_end=sk, is_causal=true)`
+    /// extended across batch `0..b`.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn block_causal_sdpa_reference_bf16(
+        q_f32: &[f32], k_f32: &[f32], v_f32: &[f32], b: usize, sq: usize, sk: usize, heads: usize, head_dim: usize,
+    ) -> Vec<f32> {
+        use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+        assert!(sq <= sk, "block_causal_sdpa_reference_bf16 requires sq <= sk");
+        let (start, stride, scale) = (sk - sq, heads * head_dim, 1.0_f32 / (head_dim as f32).sqrt());
+        let (mut out, mut scores, mut acc) = (vec![0.0_f32; b * sq * stride], vec![f32::NEG_INFINITY; sk], vec![0.0_f32; head_dim]);
+        for bi in 0..b {
+            let (q_b, k_b, v_b) = (&q_f32[bi * sq * stride..], &k_f32[bi * sk * stride..], &v_f32[bi * sk * stride..]);
+            let o_b = &mut out[bi * sq * stride..(bi + 1) * sq * stride];
+            for q_rel in 0..sq {
+                let k_limit = (start + q_rel + 1).min(sk);
+                for h in 0..heads {
+                    let qr = &q_b[q_rel * stride + h * head_dim..][..head_dim];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (kp, slot) in scores.iter_mut().enumerate().take(k_limit) {
+                        let kr = &k_b[kp * stride + h * head_dim..][..head_dim];
+                        let s: f32 = qr.iter().zip(kr).map(|(a, x)| a * x).sum::<f32>() * scale;
+                        *slot = s;
+                        max_s = max_s.max(s);
+                    }
+                    acc.fill(0.0);
+                    if max_s.is_finite() {
+                        let mut denom = 0.0_f32;
+                        for s in scores.iter_mut().take(k_limit) {
+                            *s = if s.is_finite() { let e = (*s - max_s).exp(); denom += e; e } else { 0.0 };
+                        }
+                        let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                        for (kp, &p) in scores.iter().enumerate().take(k_limit) {
+                            if p == 0.0 { continue; }
+                            let vr = &v_b[kp * stride + h * head_dim..][..head_dim];
+                            for (a, &v) in acc.iter_mut().zip(vr) { *a += (p * inv) * v; }
+                        }
+                    }
+                    for (d_slot, &val) in o_b[q_rel * stride + h * head_dim..][..head_dim].iter_mut().zip(acc.iter()) {
+                        *d_slot = bf16_bits_to_f32(f32_to_bf16_bits(val));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_flash_causal_test_ctx(scratch_bytes: usize) -> StepCtx {
+        use std::sync::Arc;
+        use crate::v1::adapter::AttentionPolicy;
+        use crate::v1::engine::{Engine, EngineConfig};
+        let engine = Engine::cuda(EngineConfig::default()).expect("live CUDA GPU + sidecar required");
+        let policy = AttentionPolicy::auto().with_backend(AttentionBackend::FlashAttention).with_exact_backend(AttentionBackend::FlashAttention);
+        StepCtx::with_engine(Arc::clone(&engine), scratch_bytes).expect("StepCtx::with_engine").with_attn_policy(policy)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_parity_against_block_causal_reference() {
+        let (ctx, d) = (cuda_flash_causal_test_ctx(64 * 1024 * 1024), 128usize);
+        let check_parity = |label: &str, got: &[f32], expected: &[f32]| {
+            let (mut max_abs, mut sq_err, mut sq_ref) = (0.0_f32, 0.0_f64, 0.0_f64);
+            for (&g, &r) in got.iter().zip(expected.iter()) {
+                assert!(g.is_finite(), "{label}: non-finite output {g}");
+                let diff = (g - r).abs();
+                max_abs = max_abs.max(diff);
+                sq_err += f64::from(diff) * f64::from(diff);
+                sq_ref += f64::from(r) * f64::from(r);
+            }
+            let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt() as f32;
+            assert!(max_abs <= 2e-2 && rel_l2 < 1e-2, "{label}: max_abs_diff={max_abs}, rel_l2={rel_l2}");
+        };
+        for (i, &(b, sq, sk, h)) in [(1usize, 64usize, 64usize, 4usize), (1, 37, 37, 4), (1, 64, 192, 4), (1, 45, 113, 4), (1, 1, 97, 4), (2, 64, 64, 4), (2, 73, 137, 4)].iter().enumerate() {
+            ctx.begin_step();
+            let seed = 0x5194_0000_u64 + (i as u64) * 16;
+            let (qf, kf, vf) = (make_deterministic_bf16_f32(b * sq * h * d, seed), make_deterministic_bf16_f32(b * sk * h * d, seed + 1), make_deterministic_bf16_f32(b * sk * h * d, seed + 2));
+            let (q, k, v) = (ctx.from_host_f32_as_bf16(&qf, [b, sq, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&kf, [b, sk, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vf, [b, sk, h, d]).unwrap());
+            let scope = crate::v1::telemetry::enter_scope();
+            let out = Attention::new(h, d).forward(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true)).unwrap();
+            assert_eq!((scope.snapshot().attn_fa2_causal_d128, scope.snapshot().attn_cudnn9_causal), (1, 0), "({b},{sq},{sk},{h}) must run flash_attention_d128_causal");
+            drop(scope);
+            check_parity(&format!("({b},{sq},{sk},{h})"), &ctx.to_host_f32(&out).unwrap(), &block_causal_sdpa_reference_bf16(&qf, &kf, &vf, b, sq, sk, h, d));
+        }
+        // Packed-QKV strided layout (`b=2`, `seq_stride = 3*H*D`, `batch_stride = S*seq_stride`).
+        ctx.begin_step();
+        let (b, s, h) = (2usize, 64usize, 4usize);
+        let qkv_f = make_deterministic_bf16_f32(b * s * (3 * h) * d, 0x5194_9999);
+        let qkv = ctx.from_host_f32_as_bf16(&qkv_f, [b, s, 3 * h, d]).unwrap();
+        let (qv, kv, vv) = (qkv.narrow(2, 0, h).unwrap(), qkv.narrow(2, h, h).unwrap(), qkv.narrow(2, 2 * h, h).unwrap());
+        let scope = crate::v1::telemetry::enter_scope();
+        let out_s = Attention::new(h, d).forward(&ctx, &qv, &kv, &vv, AttnSpec::new().with_causal(true)).unwrap();
+        assert_eq!(scope.snapshot().attn_fa2_causal_d128, 1);
+        drop(scope);
+        let slice = |off: usize| -> Vec<f32> {
+            let mut buf = Vec::with_capacity(b * s * h * d);
+            for bi in 0..b { for si in 0..s { let p = ((bi * s + si) * (3 * h) + off) * d; buf.extend_from_slice(&qkv_f[p..p + h * d]); } }
+            buf
+        };
+        check_parity("packed-QKV b=2", &ctx.to_host_f32(&out_s).unwrap(), &block_causal_sdpa_reference_bf16(&slice(0), &slice(h), &slice(2 * h), b, s, s, h, d));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_refuses_sq_gt_sk_and_noncontiguous_batch() {
+        let ctx = cuda_flash_causal_test_ctx(32 * 1024 * 1024);
+        ctx.begin_step();
+        let (h, d, sq_bad, sk_bad) = (4usize, 128usize, 65usize, 64usize);
+        let (q_bad, k_bad, v_bad) = (ctx.from_host_f32_as_bf16(&vec![0.25_f32; sq_bad * h * d], [1, sq_bad, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; sk_bad * h * d], [1, sk_bad, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; sk_bad * h * d], [1, sk_bad, h, d]).unwrap());
+        let out_sent = ctx.from_host_f32_as_bf16(&vec![1.0_f32; sq_bad * h * d], [1, sq_bad, h, d]).unwrap();
+        assert!(matches!(Attention::new(h, d).forward(&ctx, &q_bad, &k_bad, &v_bad, AttnSpec::new().with_causal(true)), Err(Error::Unsupported(_))));
+
+        ctx.engine().bind_current_thread_context().unwrap();
+        let cuda = ctx.engine().cuda_inner().unwrap();
+        let (q_va, k_va, v_va, out_va) = (cuda.resolve_va(&q_bad).unwrap(), cuda.resolve_va(&k_bad).unwrap(), cuda.resolve_va(&v_bad).unwrap(), cuda.resolve_va(&out_sent).unwrap());
+        let (st, sc) = ((h * d) as i64, 1.0_f32 / (d as f32).sqrt());
+        assert!(matches!(cuda.ops().flash_sdpa_d128_causal(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, cuda.compute_stream()), Err(Error::Unsupported(_))));
+        assert!(matches!(cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, Some(cuda.cublas_workspace()), cuda.compute_stream()), Err(Error::Unsupported(_))));
+        let raw_rc = cuda.ops().raw_flash_sdpa_d128_causal_rc(q_va, k_va, v_va, out_va, 1, h as i32, sq_bad as i32, sk_bad as i32, d as i32, st, st, st, st, sc, cuda.compute_stream()).unwrap();
+        assert_eq!(raw_rc, 801, "flash_attention_d128_causal must return cudaErrorNotSupported (801) for sq > sk");
+        assert!(ctx.to_host_f32(&out_sent).unwrap().iter().all(|&x| (x - 1.0).abs() < 1e-3), "refused sq > sk must not zero output");
+
+        let (q_full, k_full, v_full) = (ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vec![0.25_f32; 2 * 128 * h * d], [2, 128, h, d]).unwrap());
+        let q_nc = q_full.narrow(1, 0, 64).unwrap();
+        assert!(matches!(Attention::new(h, d).forward(&ctx, &q_nc, &k_full, &v_full, AttnSpec::new().with_causal(true)), Err(Error::Unsupported(_))));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires live CUDA GPU and compiled strassen-kernels sidecar"]
+    fn cuda_flash_attention_d128_causal_graph_capture_replay_bit_exact() {
+        use crate::v1::graph::{GraphKey, GraphRunOutcome, StepGraph, geometry_hash};
+        let mut ctx = cuda_flash_causal_test_ctx(64 * 1024 * 1024);
+        let (b, sq, sk, h, d) = (2usize, 73usize, 137usize, 4usize, 128usize);
+        let (q, k, v) = (ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sq * h * d, 0xCA05_0001), [b, sq, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sk * h * d, 0xCA05_0002), [b, sk, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&make_deterministic_bf16_f32(b * sk * h * d, 0xCA05_0003), [b, sk, h, d]).unwrap());
+        let (mut out_eager, mut out_graph, attn) = (ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), Attention::new(h, d));
+
+        ctx.begin_step();
+        let s_eager = crate::v1::telemetry::enter_scope();
+        attn.forward_into(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_eager).unwrap();
+        assert_eq!((s_eager.snapshot().attn_fa2_causal_d128, s_eager.snapshot().attn_cudnn9_causal), (1, 0));
+        drop(s_eager);
+        let (eager_bytes, eager_f32) = (ctx.to_host_bytes(&out_eager).unwrap(), ctx.to_host_f32(&out_eager).unwrap());
+        let zeros = vec![0u8; eager_bytes.len()];
+
+        let (mut graph, key) = (StepGraph::new(true), GraphKey::new(0, 0, geometry_hash(&[b, sq, sk, h, d])));
+        ctx.begin_step();
+        assert_eq!(graph.run(&mut ctx, key, |c| attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph)).unwrap(), GraphRunOutcome::Warmup);
+        ctx.upload_bf16_into(&mut out_graph, &zeros).unwrap();
+        ctx.begin_step();
+        let s_cap = crate::v1::telemetry::enter_scope();
+        assert_eq!(graph.run(&mut ctx, key, |c| { assert!(c.is_capturing()); attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph) }).unwrap(), GraphRunOutcome::Captured);
+        assert_eq!((s_cap.snapshot().attn_fa2_causal_d128, s_cap.snapshot().attn_cudnn9_causal), (1, 0));
+        drop(s_cap);
+        ctx.upload_bf16_into(&mut out_graph, &zeros).unwrap();
+        ctx.begin_step();
+        assert_eq!(graph.run(&mut ctx, key, |_| panic!("captured graph must replay without re-running closure")).unwrap(), GraphRunOutcome::Replayed);
+
+        let (replay_bytes, replay_f32) = (ctx.to_host_bytes(&out_graph).unwrap(), ctx.to_host_f32(&out_graph).unwrap());
+        let graph_max_abs_diff = eager_f32.iter().zip(replay_f32.iter()).map(|(a, x)| (a - x).abs()).fold(0.0_f32, f32::max);
+        assert_eq!(graph_max_abs_diff, 0.0, "expected bit-exact graph replay (got {graph_max_abs_diff})");
+        assert_eq!(replay_bytes, eager_bytes, "graph replay BF16 bytes must match eager bit-for-bit");
+        graph.clear_and_destroy(ctx.engine());
     }
 }

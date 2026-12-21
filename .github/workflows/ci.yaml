@@ -211,17 +211,22 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p strassen-kernels --features cuda --lib
-      - name: Run strassen CUDA cuDNN launch-status classification unit tests (no nvcc/GPU)
+      - name: Run strassen CUDA cuDNN & causal FA2 FFI unit tests (no nvcc/GPU)
         if: matrix.shard == 'strassen-calcifer'
         run: |
           set -euo pipefail
-          t="internal::cuda_ffi::perf_fuse_ffi_tests::cudnn_sdpa_status_classification_only_falls_back_on_not_supported"
-          out=$(cargo test --locked -p strassen --features cuda --lib -- --exact "$t")
+          tests=(
+            "internal::cuda_ffi::perf_fuse_ffi_tests::cudnn_sdpa_status_classification_only_falls_back_on_not_supported"
+            "internal::cuda_ffi::perf_fuse_ffi_tests::causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims"
+          )
+          out=$(cargo test --locked -p strassen --features cuda --lib -- --exact "${tests[@]}")
           printf '%s\n' "$out"
-          grep -Fq "test ${t} ... ok" <<< "$out" || {
-            echo "::error::expected CUDA-gated strassen unit test did not execute: ${t}"
-            exit 1
-          }
+          for t in "${tests[@]}"; do
+            grep -Fq "test ${t} ... ok" <<< "$out" || {
+              echo "::error::expected CUDA-gated strassen unit test did not execute: ${t}"
+              exit 1
+            }
+          done
       - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
         if: matrix.shard == 'runtime-image'
         run: |

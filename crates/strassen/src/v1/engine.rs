@@ -2559,17 +2559,6 @@ impl Engine {
         false
     }
 
-    /// Whether this engine can execute bottom-right causal BF16 `head_dim == 128` SDPA natively
-    /// on device (cuDNN 9 causal SDPA or `flash_attention_d128_causal` on CUDA; native on CPU/Metal).
-    pub fn has_sdpa_causal_d128(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = self.bind_current_thread_context();
-            return cuda.ops.cudnn_sdpa_causal_available() || cuda.ops.has_flash_sdpa_d128_causal();
-        }
-        true
-    }
-
     /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::toolkit::plan::select_cuda_sdpa_kernel`].
     #[cfg(feature = "cuda")]
     pub(crate) fn cuda_sdpa_caps(&self) -> crate::toolkit::plan::CudaSdpaCaps {
