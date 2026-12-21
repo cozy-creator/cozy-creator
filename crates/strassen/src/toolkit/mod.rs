@@ -1,8 +1,7 @@
 //! Model-agnostic Strassen v1 developer toolkit (`strassen::toolkit`).
 //!
 //! Strictly `#![forbid(unsafe_code)]` with ZERO hardcoded Cozy model names:
-//! - [`noise`]: Exact PyTorch CPU `MT19937` + Box-Muller `torch.randn` (`Noise::torch_cpu`),
-//!   and Philox4x32-10 (`Noise::philox`).
+//! - [`noise`]: Exact PyTorch CPU `MT19937` + Box-Muller `torch.randn` (`Noise::torch_cpu`).
 //! - [`diffusion`]: Model-agnostic immutable [`diffusion::TimestepSchedule`], unified schedule
 //!   specs ([`diffusion::SigmaScheduleSpec`] / [`diffusion::SchedulerSpec`]), unified solvers
 //!   ([`diffusion::SolverKind`] / [`diffusion::DiffusionSolver`], `FlowMatchEuler`, `FlowMatchShift`,

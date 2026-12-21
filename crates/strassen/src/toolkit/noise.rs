@@ -1,4 +1,4 @@
-//! Deterministic PRNGs matching PyTorch CPU (`MT19937` + ATen Box-Muller) and Philox4x32-10
+//! Strassen's one noise generator, bit-exact with PyTorch CPU (`MT19937` + ATen Box-Muller)
 //! (`strassen::toolkit::noise`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero global mutable RNG state, and zero hardcoded model
@@ -222,165 +222,30 @@ impl TorchCpuRng {
     }
 }
 
-/// Counter-based Philox4x32-10 PRNG + Box-Muller Gaussian sampler (CUDA-style counter RNG).
+/// Strassen's noise generator (`strassen::noise::Noise`), PyTorch's CPU generator.
 #[derive(Debug, Clone)]
-pub struct Philox4x32Rng {
-    seed: u64,
-    counter: u64,
-    subsequence: u64,
-}
-
-impl Philox4x32Rng {
-    const M0: u32 = 0xD251_1F53;
-    const M1: u32 = 0xCD9E_8D57;
-    const W0: u32 = 0x9E37_79B9;
-    const W1: u32 = 0xBB67_AE85;
-
-    pub const fn new(seed: u64) -> Self {
-        Self {
-            seed,
-            counter: 0,
-            subsequence: 0,
-        }
-    }
-
-    pub const fn with_subsequence(seed: u64, subsequence: u64) -> Self {
-        Self {
-            seed,
-            counter: 0,
-            subsequence,
-        }
-    }
-
-    #[inline]
-    fn round(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
-        let p0 = u64::from(Self::M0) * u64::from(ctr[0]);
-        let p1 = u64::from(Self::M1) * u64::from(ctr[2]);
-        let lo0 = p0 as u32;
-        let hi0 = (p0 >> 32) as u32;
-        let lo1 = p1 as u32;
-        let hi1 = (p1 >> 32) as u32;
-        [hi1 ^ ctr[1] ^ key[0], lo1, hi0 ^ ctr[3] ^ key[1], lo0]
-    }
-
-    /// Evaluate 10 rounds of Philox4x32 at `(counter, subsequence)`.
-    pub fn next_block_u32(&mut self) -> [u32; 4] {
-        let mut ctr = [
-            (self.counter & 0xffff_ffff) as u32,
-            (self.counter >> 32) as u32,
-            (self.subsequence & 0xffff_ffff) as u32,
-            (self.subsequence >> 32) as u32,
-        ];
-        let mut key = [(self.seed & 0xffff_ffff) as u32, (self.seed >> 32) as u32];
-        for _ in 0..10 {
-            ctr = Self::round(ctr, key);
-            key[0] = key[0].wrapping_add(Self::W0);
-            key[1] = key[1].wrapping_add(Self::W1);
-        }
-        self.counter = self.counter.wrapping_add(1);
-        ctr
-    }
-
-    /// Generate `count` i.i.d. `N(0, 1)` FP32 samples via Philox4x32-10 + Box-Muller.
-    pub fn randn_f32(&mut self, count: usize) -> Vec<f32> {
-        // Maps uint32 to (0, 1] matching curand_uniform (`(x + 0.5) * 2^-32`).
-        const INV_2_32: f64 = 1.0_f64 / 4_294_967_296.0_f64;
-        let mut out = Vec::with_capacity(count);
-        while out.len() < count {
-            let block = self.next_block_u32();
-            for pair in 0..2 {
-                let u1 = (f64::from(block[pair * 2]) + 0.5) * INV_2_32;
-                let u2 = (f64::from(block[pair * 2 + 1]) + 0.5) * INV_2_32;
-                let r = (-2.0_f64 * u1.ln()).sqrt();
-                let theta = std::f64::consts::TAU * u2;
-                if out.len() < count {
-                    out.push((r * theta.cos()) as f32);
-                }
-                if out.len() < count {
-                    out.push((r * theta.sin()) as f32);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// SplitMix64's output function, used to derive child stream seeds.
-#[inline]
-const fn mix64(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-#[derive(Debug, Clone)]
-enum NoiseBackend {
-    TorchCpu(TorchCpuRng),
-    Philox(Philox4x32Rng),
-}
-
-/// Unified, zero-global-state Strassen noise generator (`strassen::noise::Noise`).
-#[derive(Debug, Clone)]
-pub struct Noise {
-    seed: u64,
-    backend: NoiseBackend,
-}
+pub struct Noise(TorchCpuRng);
 
 impl Noise {
     /// Construct an exact PyTorch CPU `torch.Generator("cpu").manual_seed(seed)` generator.
     pub fn torch_cpu(seed: u64) -> Self {
-        Self {
-            seed,
-            backend: NoiseBackend::TorchCpu(TorchCpuRng::manual_seed(seed)),
-        }
-    }
-
-    /// Construct a counter-based Philox4x32-10 generator seeded at `seed`.
-    pub fn philox(seed: u64) -> Self {
-        Self {
-            seed,
-            backend: NoiseBackend::Philox(Philox4x32Rng::new(seed)),
-        }
+        Self(TorchCpuRng::manual_seed(seed))
     }
 
     /// Seed that initialized this generator.
     #[inline]
     pub const fn seed(&self) -> u64 {
-        self.seed
-    }
-
-    /// Derive a deterministic, domain-separated child generator for `(domain, step)` without
-    /// mutating the parent stream.
-    pub fn stream(&self, domain: &str, step: u64) -> Self {
-        let mut h = mix64(self.seed ^ step.rotate_left(17));
-        for &b in domain.as_bytes() {
-            h = mix64(h ^ u64::from(b));
-        }
-        match &self.backend {
-            NoiseBackend::TorchCpu(_) => Self::torch_cpu(h),
-            NoiseBackend::Philox(_) => Self {
-                seed: h,
-                backend: NoiseBackend::Philox(Philox4x32Rng::with_subsequence(h, step)),
-            },
-        }
+        self.0.seed()
     }
 
     /// Generate `count` standard-normal `N(0, 1)` FP32 values.
     pub fn randn_f32(&mut self, count: usize) -> Vec<f32> {
-        match &mut self.backend {
-            NoiseBackend::TorchCpu(rng) => rng.randn_f32(count),
-            NoiseBackend::Philox(rng) => rng.randn_f32(count),
-        }
+        self.0.randn_f32(count)
     }
 
-    /// Generate `count` standard-normal `N(0, 1)` FP64 values (exact PyTorch CPU `float64` path
-    /// when backed by [`Self::torch_cpu`]).
+    /// Generate `count` standard-normal `N(0, 1)` FP64 values (PyTorch CPU `float64` path).
     pub fn randn_f64(&mut self, count: usize) -> Vec<f64> {
-        match &mut self.backend {
-            NoiseBackend::TorchCpu(rng) => rng.randn_f64(count),
-            _ => self.randn_f32(count).into_iter().map(f64::from).collect(),
-        }
+        self.0.randn_f64(count)
     }
 
     /// Materialize a standard-normal [`Tensor`] directly on `ctx` in `dtype` (`F32`, `Bf16`, or
@@ -486,22 +351,6 @@ mod tests {
             / (samples.len() as f64);
         assert!(mean.abs() < 0.03, "mean out of range: {mean}");
         assert!((var - 1.0).abs() < 0.05, "variance out of range: {var}");
-    }
-
-    #[test]
-    fn philox_and_child_streams_are_deterministic_and_distinct() {
-        let p1 = Noise::philox(123).randn_f32(64);
-        let p2 = Noise::philox(123).randn_f32(64);
-        assert_eq!(p1, p2);
-        assert_ne!(p1, Noise::philox(124).randn_f32(64));
-
-        let parent = Noise::torch_cpu(99);
-        let c_a = parent.stream("latent", 0).randn_f32(16);
-        let c_b = parent.stream("latent", 1).randn_f32(16);
-        let c_c = parent.stream("ancestral", 0).randn_f32(16);
-        assert_ne!(c_a, c_b);
-        assert_ne!(c_a, c_c);
-        assert_eq!(c_a, parent.stream("latent", 0).randn_f32(16));
     }
 
     #[test]
