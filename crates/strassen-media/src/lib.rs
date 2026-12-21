@@ -140,7 +140,6 @@ pub use resize::{
 };
 pub use tiling::{
     CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, TileGridPlan,
-    TilePlan, UniformTileAxisPlan, UniformTileGridPlan, blend_temporal_windows,
-    centered_linear_ramp_weight, compute_tile_ranges, linear_blend_weights, open_linear_ramp_2d,
-    plan_uniform_tiles, plan_uniform_tiles_2d, split_tiles_aligned, temporal_blend_weights,
+    TilePlan, blend_temporal_windows, centered_linear_ramp_weight, compute_tile_ranges,
+    linear_blend_weights, split_tiles_aligned, temporal_blend_weights,
 };
