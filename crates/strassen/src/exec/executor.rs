@@ -54,6 +54,12 @@ pub enum ExecError {
     },
     #[error("backend execution error at {context}: {detail}")]
     Backend { context: String, detail: String },
+    #[error("kernel '{kernel_id}' refused node '{node}' before launch: {detail}")]
+    KernelRefused {
+        node: String,
+        kernel_id: String,
+        detail: String,
+    },
     #[error("all {attempted} plan ladder tier(s) exhausted after OOM; last error: {last_error}")]
     LadderExhausted {
         attempted: usize,
