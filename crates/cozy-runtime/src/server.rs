@@ -2218,6 +2218,30 @@ fn resolve_binding_app_and_interface(
     (application, package_interface)
 }
 
+/// Why weights can't load under their package (`cr-425`): its `family` names a registered plugin
+/// and the checkpoint resolves to another. Families compare through the registry, so companion
+/// packages (Orbit on `minimax-h3`, RMBG 3 on `fibo-2`) bind their host's weights; a package
+/// without a registered family keeps detection.
+fn foreign_weights_detail(
+    registry: &crate::plugin_host::PluginRegistry,
+    interface: Option<&Value>,
+    weights: &ResolvedCheckpoint,
+) -> Option<String> {
+    let declared = interface?.get("family")?.as_str()?;
+    let plugin = registry.resolve(declared)?.plugin_spec().id;
+    if registry
+        .resolve(weights.family())
+        .is_some_and(|p| p.plugin_spec().id == plugin)
+    {
+        return None;
+    }
+    Some(format!(
+        "This package runs `{declared}` models, but its checkpoint is a `{}` model ({}). Choose a `{declared}` checkpoint.",
+        weights.family(),
+        weights.variant_name()
+    ))
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -4173,6 +4197,13 @@ impl ExecutorSession {
                 Err(e) => return refusal("load", "unsupported_architecture", &e.to_string()),
             }
         }
+        if let Some(detail) = foreign_weights_detail(
+            self.plugin_host.registry(),
+            construction_interface.as_ref(),
+            &model,
+        ) {
+            return refusal("load", "weight_validation_failed", &detail);
+        }
 
         let load_tel = strassen::telemetry::enter_scope();
         let load_primary_dev = first_device_ordinal(&load.devices).or_else(|| first_device_ordinal(&self.devices)).unwrap_or(0);
@@ -4291,11 +4322,9 @@ impl ExecutorSession {
 
         let variant = model.variant_name().to_owned();
         let family = model.family();
+        // A declared family was validated on entry and holds the weights to its plugin above.
         if let Some(ref doc) = construction_interface
-            && doc
-                .get("family")
-                .and_then(Value::as_str)
-                .is_none_or(|f| f == family)
+            && doc.get("family").and_then(Value::as_str).is_none()
             && self.plugin_host.registry().contains(family)
             && let Err(detail) = self
                 .plugin_host
@@ -13120,6 +13149,135 @@ mod tests {
             tensorfs::format::Header::new(vec![chunk], None, vec![comp], tensorfs::format::Metadata::new())
                 .unwrap();
         header.to_cbor().unwrap()
+    }
+
+    /// cr-425: Load holds a package's weights to the plugin its `family` names. Both refusals
+    /// loaded before, when the manifest check was skipped whenever the detected family differed.
+    #[test]
+    fn load_refuses_weights_detected_as_another_builtin_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let flux2 = dir.path().join("flux2.cozytensors");
+        let qwen = dir.path().join("qwen-image-2.cozytensors");
+        let h3 = dir.path().join("minimax-h3.cozytensors");
+        fs::write(&flux2, build_synthetic_flux2_header_cbor()).unwrap();
+        fs::write(
+            &qwen,
+            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
+        )
+        .unwrap();
+        fs::write(
+            &h3,
+            build_header_cbor_for_dit(&minimax_h3::MinimaxH3Model::fl2va()),
+        )
+        .unwrap();
+        for (application, weights, accepted) in [
+            ("qwen_image_2:app", &flux2, false),
+            // Without its text connector, P-H3 Image's trunk stays `minimax-h3`.
+            ("p_h3_image:app", &h3, false),
+            ("qwen_image_2:app", &qwen, true),
+            // Orbit names `minimax-h3`, whose plugin serves it.
+            ("orbit:app", &h3, true),
+        ] {
+            let mut session = ExecutorSession::new(ServerConfig::default());
+            let Command::Start(mut start) = sample_start_command() else {
+                unreachable!()
+            };
+            start.application = application.into();
+            start.gpu_memory_limit = Some(24 << 30);
+            assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+            let reply = session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "c1".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![Binding {
+                        application: application.into(),
+                        snapshot: weights.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap();
+            let case = format!("{application} with {}", weights.display());
+            assert_eq!(
+                reply.ok, accepted,
+                "{case}: {} {}",
+                reply.code, reply.detail
+            );
+            assert_eq!(session.constructions.contains_key("c1"), accepted, "{case}");
+            if !accepted {
+                assert_eq!(reply.code, "weight_validation_failed", "{case}");
+            }
+        }
+    }
+
+    /// cr-425: each built-in accepts the family its default checkpoints resolve to and refuses every
+    /// other. Orbit's calls run the shared H3 trunk, RMBG 3 is a Fibo 2 transformer, both Kandinsky
+    /// 6 models resolve `kandinsky-6`, and P-H3 Image's checkpoint carries the text connector that
+    /// upgrades its trunk.
+    #[test]
+    fn every_builtin_accepts_only_its_own_detected_family() {
+        const DETECTED: &[(&str, &str)] = &[
+            ("anima:app", "anima"),
+            ("birefnet:app", "bi-ref-net"),
+            ("face_identity:app", "face-identity"),
+            ("fibo_2:app", "fibo-2"),
+            ("flux_2:app", "flux2"),
+            ("flux_3_klein:app", "flux3-klein"),
+            ("hidream_o1:app", "hidream-o1"),
+            ("hunyuan_image_3:app", "hunyuan-image-3"),
+            ("hy_nomas:app", "hy-nomas"),
+            ("ideogram_4_6:app", "ideogram-4-6"),
+            ("kandinsky_6:app", "kandinsky-6"),
+            ("krea_2:app", "krea2"),
+            ("ltx_2_5:app", "ltx25"),
+            ("h3:app", "minimax-h3"),
+            ("minimax_h3_image:app", "minimax-h3-image"),
+            ("moss_image:app", "moss-image"),
+            ("orbit:app", "minimax-h3"),
+            ("p_h3_image:app", "p-h3-image"),
+            ("qwen_image_2:app", "qwen-image-2"),
+            ("relayvsr:app", "relay-vsr"),
+            ("rmbg_3:app", "fibo-2"),
+            ("sdxl:app", "sdxl"),
+            ("upscale_models:app", "upscale-dat2"),
+            ("qwen3:app", "llm"),
+            ("qwen3_5:app", "llm"),
+            ("qwen3_6:app", "llm"),
+            ("qwen4:app", "llm"),
+        ];
+        let registry = crate::plugin_host::PluginRegistry::default_builtin();
+        for builtin in api::builtins::all() {
+            assert!(
+                DETECTED.iter().any(|&(app, _)| app == builtin.application),
+                "{} needs the family its default checkpoints resolve to",
+                builtin.application
+            );
+        }
+        for &(application, own) in DETECTED {
+            let doc = api::builtins::find_by_application(application)
+                .expect(application)
+                .interface_value();
+            for &(_, family) in DETECTED {
+                let weights = ResolvedCheckpoint::non_dit(family, family, "model");
+                let refused = foreign_weights_detail(&registry, Some(&doc), &weights).is_some();
+                assert_eq!(
+                    refused,
+                    family != own,
+                    "{application} with {family} weights"
+                );
+            }
+        }
+        // Unidentified imports keep detection.
+        let flux2 = ResolvedCheckpoint::non_dit("flux2", "flux2", "model");
+        for doc in [
+            json!({"format": "cozy.package/1"}),
+            json!({"family": "acme-net"}),
+        ] {
+            assert!(foreign_weights_detail(&registry, Some(&doc), &flux2).is_none());
+        }
     }
 
     fn build_header_cbor_for_manifest(

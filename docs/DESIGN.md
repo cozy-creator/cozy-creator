@@ -277,6 +277,8 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 
 *(Note: `SteppeH3VideoPlugin` is additionally registered on `PluginHost` for Steppe H3 video execution, bringing total live `ModelPlugin` registrations to 23 alongside `Fibo2Plugin`'s companion `rmbg-3` spec.)*
 
+**Weights run under their package's plugin (`cr-425`):** `Load` refuses with `weight_validation_failed`, before planning or any allocation, when the package's `family` names a registered plugin and its checkpoint resolves to another. Families compare through the registry, so `_/orbit` (`minimax-h3`) and `_/rmbg-3` (`fibo-2`) bind their host plugin's weights; P-H3 Image is checked after its H3 trunk is upgraded; packages without a registered family keep detection.
+
 ---
 
 ## 3. Two-Tier Kernel ABI, Precision Isolation & Digest-Pinned Delivery
