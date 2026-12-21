@@ -9710,8 +9710,8 @@ if __name__ == "__main__":
         let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
         crate::published::publish_native_generation(&gens, "88888888888888888888888888888888", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
         let catalog = crate::catalog::Catalog::new(&gens).unwrap();
-        let wait_pred = |mut pred: Box<dyn FnMut() -> bool>| { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); };
-        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().len() == 2 && pool.scheduler().gpu_occupancy().iter().all(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some())));
+        fn wait_pred(mut pred: impl FnMut() -> bool) { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); }
+        wait_pred(|| pool.scheduler().gpu_occupancy().len() == 2 && pool.scheduler().gpu_occupancy().iter().all(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some()));
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
@@ -9722,16 +9722,16 @@ if __name__ == "__main__":
             spec.preferred_gpus = vec![target_gpu.clone()];
             pool.submit_gpu_run(&engine, &rec, held, plan, spec, None).unwrap();
             let rid = rec.id.clone();
-            wait_pred(Box::new(move || engine.get(&rid).unwrap().state == State::Completed));
-            wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().iter().all(|o| !o.busy)));
+            wait_pred(|| engine.get(&rid).unwrap().state == State::Completed);
+            wait_pred(|| pool.scheduler().gpu_occupancy().iter().all(|o| !o.busy));
         };
 
         // (a) A -> B -> A stays warm on GPU 0 when both fit (0 evictions, 0 cold reload of A).
         run_on("r-a1", "model-a", &ba.sha256, 2 * GIB, &g0);
-        wait_pred(Box::new(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.telemetry_reported && ov.nvml_free_bytes == 12 * GIB)));
+        wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.telemetry_reported && ov.nvml_free_bytes == 12 * GIB));
         sp.nvml_free.lock().unwrap().insert(g0.clone(), 9 * GIB);
         run_on("r-b1", "model-b", &bb.sha256, 3 * GIB, &g0);
-        wait_pred(Box::new(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 9 * GIB)));
+        wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 9 * GIB));
         run_on("r-a2", "model-a", &ba.sha256, 2 * GIB, &g0);
         assert!(sp.released.lock().unwrap().is_empty(), "A->B->A fitting on GPU 0 must perform 0 evictions");
         assert_eq!(*sp.loads.lock().unwrap(), vec![(g0.clone(), "model-a".into()), (g0.clone(), "model-b".into())]);
@@ -9739,7 +9739,7 @@ if __name__ == "__main__":
 
         // (b) Unrelated warm resident on GPU 1 stays untouched when GPU 0 needs space (LRU evicts only model-b).
         run_on("r-g1", "model-gpu1", &bg1.sha256, 3 * GIB, &g1);
-        wait_pred(Box::new(|| pool.scheduler().gpu_status_overlays().get(&g1).is_some_and(|ov| ov.warm_models.iter().any(|m| m == "model-gpu1"))));
+        wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g1).is_some_and(|ov| ov.warm_models.iter().any(|m| m == "model-gpu1")));
         let inc0 = pool.scheduler().gpu_occupancy()[0].worker_incarnation;
         pool.scheduler().residency_report(g0.clone(), inc0, executor_api::GpuResidency {
             gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 5 * GIB,
@@ -9748,7 +9748,7 @@ if __name__ == "__main__":
                 executor_api::ResidentModel { construction: "model-b".into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() },
             ], ..Default::default()
         });
-        wait_pred(Box::new(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB)));
+        wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB));
         sp.nvml_free.lock().unwrap().insert(g0.clone(), 8 * GIB);
         run_on("r-c1", "model-c", &bc.sha256, 4 * GIB, &g0);
         let rels = sp.released.lock().unwrap().clone();
@@ -9792,8 +9792,8 @@ if __name__ == "__main__":
         let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
         crate::published::publish_native_generation(&gens, "99999999999999999999999999999999", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
         let catalog = crate::catalog::Catalog::new(&gens).unwrap();
-        let wait_pred = |mut pred: Box<dyn FnMut() -> bool>| { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); };
-        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_pid.is_some())));
+        fn wait_pred(mut pred: impl FnMut() -> bool) { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); }
+        wait_pred(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_pid.is_some()));
         let run_scoped = |scope: &str, req_id: &str| crate::sealed_vault::within_scope(scope.into(), || {
             let held = catalog.resolve("99999999999999999999999999999999").unwrap();
             let rec = engine.accept_runs("shared-user", vec![crate::journal::Accepting { id: req_id, digest: &format!("sha256:{req_id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
@@ -9804,8 +9804,8 @@ if __name__ == "__main__":
             let sid = spec.scope_id;
             pool.submit_gpu_run(&engine, &rec, held, plan, spec, None).unwrap();
             let (rid, scope_s) = (rec.id.clone(), scope.to_owned());
-            wait_pred(Box::new(move || crate::sealed_vault::within_scope(scope_s.clone(), || engine.get(&rid).unwrap().state == State::Completed)));
-            wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().iter().all(|o| !o.busy)));
+            wait_pred(|| crate::sealed_vault::within_scope(scope_s.clone(), || engine.get(&rid).unwrap().state == State::Completed));
+            wait_pred(|| pool.scheduler().gpu_occupancy().iter().all(|o| !o.busy));
             sid
         });
         let (s_a1, s_b, s_a2) = (run_scoped("project:a21-alpha", "req-a1"), run_scoped("project:a21-beta", "req-b1"), run_scoped("project:a21-alpha", "req-a2"));
