@@ -2986,6 +2986,16 @@ impl WeightLoader {
             }
         }
 
+        let pinned_shared_bytes: u64 = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .iter()
+            .filter(|g| g.kind == BlockGroupKind::PinnedShared && !g.stage_only)
+            .map(|g| g.aligned_bytes)
+            .fold(0u64, u64::saturating_add);
+
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let engine_opt = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3028,6 +3038,7 @@ impl WeightLoader {
             experts_per_layer,
             experts,
             manifests,
+            pinned_shared_bytes,
             total_runs: AtomicU64::new(0),
             #[cfg(feature = "cuda")]
             cuda_bank,
@@ -4728,6 +4739,28 @@ impl Drop for CudaExpertBankState {
 #[cfg(feature = "cuda")]
 const EXPERT_PREFETCH_MIN_FREE_MARGIN_BYTES: usize = 128 * 1024 * 1024;
 
+/// Max scratch headroom reserve kept free when admitting a multi-expert pin (capped at 1/8 budget).
+const EXPERT_BANK_PIN_HEADROOM_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Pure admission decision for simultaneously pinning `requested_experts` in [`ExpertBank`].
+/// Admits only outside capture when already all-resident, or when `admitted_max_active` (if any)
+/// covers `requested_experts` and `requested_bytes` fits inside `headroom_bytes - reserve`.
+#[inline]
+fn admit_expert_bank_pin(
+    is_capturing: bool,
+    requested_experts: usize,
+    all_resident: bool,
+    admitted_max_active: Option<usize>,
+    requested_bytes: u64,
+    headroom_bytes: u64,
+    budget_basis_bytes: u64,
+) -> bool {
+    if is_capturing || requested_experts == 0 { return false; }
+    if all_resident { return true; }
+    if admitted_max_active.is_some_and(|max_active| requested_experts > max_active) { return false; }
+    requested_bytes <= headroom_bytes.saturating_sub((budget_basis_bytes / 8).min(EXPERT_BANK_PIN_HEADROOM_RESERVE_BYTES))
+}
+
 /// Dynamic per-expert `varena` weight bank for sparse Mixture-of-Experts models (e.g. 32 layers ×
 /// 64 experts = 2,048 individual `varena::Region`s for Hunyuan-Image-3).
 ///
@@ -4738,6 +4771,7 @@ pub struct ExpertBank<E> {
     experts_per_layer: usize,
     experts: Vec<E>,
     manifests: Vec<BlockGroupManifest>,
+    pinned_shared_bytes: u64,
     total_runs: AtomicU64,
     #[cfg(feature = "cuda")]
     cuda_bank: Option<CudaExpertBankState>,
@@ -4805,6 +4839,70 @@ impl<E> ExpertBank<E> {
     #[inline]
     pub fn total_runs(&self) -> u64 {
         self.total_runs.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn expert_bytes_at(&self, idx: usize) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(ref bank) = self.cuda_bank
+            && let Some(vr) = bank.regions[idx].varena_region()
+        {
+            return vr.rounded_bytes() as u64;
+        }
+        self.manifests[idx].aligned_bytes
+    }
+
+    fn are_flat_indices_resident(&self, ctx: &StepCtx, indices: impl IntoIterator<Item = usize>) -> Result<bool> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref bank) = self.cuda_bank {
+            let cuda = bank.engine.cuda_inner()?;
+            let mut any = false;
+            for idx in indices {
+                any = true;
+                if !cuda.is_group_region_resident(&self.manifests[idx].name, &bank.regions[idx], ctx.loras()) { return Ok(false); }
+            }
+            return Ok(any);
+        }
+        let _ = (ctx, indices);
+        Ok(false)
+    }
+
+    /// Total aligned byte footprint of all experts in `layer`.
+    pub fn layer_bytes(&self, layer: usize) -> Result<u64> {
+        if layer >= self.layers { return Err(Error::Config(format!("ExpertBank layer {layer} out of bounds for {}", self.layers))); }
+        let base = layer * self.experts_per_layer;
+        Ok((0..self.experts_per_layer).fold(0u64, |acc, e| acc.saturating_add(self.expert_bytes_at(base + e))))
+    }
+
+    fn pin_budget_headroom(&self, ctx: &StepCtx) -> Result<(u64, u64)> {
+        let ctx_budget = ctx.vram_budget_bytes();
+        #[cfg(feature = "cuda")]
+        if let Some(ref bank) = self.cuda_bank {
+            let stats = bank.engine.cuda_inner()?.varena_device().stats();
+            let evictable = stats.weight_resident_bytes.saturating_sub(stats.pinned_bytes) as u64;
+            let live_headroom = (stats.free_bytes as u64).saturating_add(evictable);
+            let non_evictable = (stats.pinned_bytes as u64).max(self.pinned_shared_bytes)
+                .saturating_add(stats.scratch_mapped_bytes as u64)
+                .saturating_add(stats.persistent_mapped_bytes as u64);
+            return Ok((live_headroom.min(ctx_budget.saturating_sub(non_evictable)), (stats.usable_capacity_bytes as u64).min(ctx_budget)));
+        }
+        let committed = self.pinned_shared_bytes
+            .saturating_add(ctx.engine().ephemeral_vram_bytes())
+            .saturating_add(ctx.engine().observed_engine_persistent_bytes());
+        Ok((ctx_budget.saturating_sub(committed), ctx_budget))
+    }
+
+    /// Whether simultaneously pinning all experts in `layer` is admitted: `true` only outside
+    /// capture when already all-resident OR (`max_active_experts >= experts_per_layer` and the
+    /// full layer bank fits within remaining weight-residency VRAM headroom).
+    pub fn can_pin_full_layer_bank(&self, ctx: &StepCtx, layer: usize, max_active_experts: usize) -> Result<bool> {
+        if layer >= self.layers { return Err(Error::Config(format!("ExpertBank layer {layer} out of bounds for {}", self.layers))); }
+        if self.experts_per_layer == 0 || ctx.is_capturing() { return Ok(false); }
+        let base = layer * self.experts_per_layer;
+        if self.are_flat_indices_resident(ctx, base..base + self.experts_per_layer)? { return Ok(true); }
+        if max_active_experts < self.experts_per_layer { return Ok(false); }
+        let (headroom, basis) = self.pin_budget_headroom(ctx)?;
+        Ok(admit_expert_bank_pin(false, self.experts_per_layer, false, Some(max_active_experts), self.layer_bytes(layer)?, headroom, basis))
     }
 
     /// Opportunistically prefetch the specified `expert_ids` in `layer` into free VRAM ahead of
@@ -4920,8 +5018,26 @@ impl<E> ExpertBank<E> {
             return Ok(None);
         }
         let mut indices = Vec::with_capacity(expert_ids.len());
+        let mut seen = vec![false; self.experts_per_layer];
+        let mut unique_count = 0usize;
+        let mut requested_bytes = 0u64;
         for &expert in expert_ids {
-            indices.push((expert, self.flat_index(layer, expert)?));
+            let idx = self.flat_index(layer, expert)?;
+            indices.push((expert, idx));
+            if !seen[expert] {
+                seen[expert] = true;
+                unique_count += 1;
+                requested_bytes = requested_bytes.saturating_add(self.expert_bytes_at(idx));
+            }
+        }
+
+        // Pre-flight guard before acquiring any VMM pin: reject immediately when not resident and
+        // combined footprint exceeds remaining VRAM residency headroom (no partial-pin thrash).
+        if !self.are_flat_indices_resident(ctx, indices.iter().map(|&(_, idx)| idx))? {
+            let (headroom, basis) = self.pin_budget_headroom(ctx)?;
+            if !admit_expert_bank_pin(false, unique_count, false, None, requested_bytes, headroom, basis) {
+                return Ok(None);
+            }
         }
 
         #[cfg(feature = "cuda")]
@@ -5675,6 +5791,38 @@ mod tests {
             .with_pinned(&stage_ctx, |l| Ok(l.weight.key.clone()))
             .unwrap();
         assert_eq!(k, "vae.proj.weight");
+    }
+
+    #[test]
+    fn expert_bank_full_layer_pin_respects_vram_budget_and_admission() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let full_bank = 64 * 72 * MIB; // 4,608 MiB canonical Hunyuan-Image-3 layer
+        assert!(!admit_expert_bank_pin(false, 64, false, Some(64), full_bank, 2560 * MIB, 6 * GIB));
+        assert!(!admit_expert_bank_pin(false, 64, false, Some(8), full_bank, 18 * GIB, 24 * GIB));
+        assert!(admit_expert_bank_pin(false, 64, false, Some(64), full_bank, 18 * GIB, 24 * GIB));
+        assert!(admit_expert_bank_pin(false, 64, true, Some(8), full_bank, 0, 6 * GIB));
+        assert!(!admit_expert_bank_pin(true, 64, true, Some(64), full_bank, 18 * GIB, 24 * GIB));
+
+        let tight_engine = Engine::cpu_with_vram_budget(SmArch::Sm89, 32 * 1024);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&tight_engine), QuantLane::Bf16, 11);
+        let _dense = loader.pinned_group("dense", |g| g.linear("proj", 32, 32)).unwrap();
+        let bank = loader
+            .expert_bank(1, 8, |l, e| format!("l{l}_e{e}"), |l, e, wl| wl.pp(format!("l.{l}.e.{e}")).linear("w", 64, 64))
+            .unwrap();
+        let full_ids: Vec<usize> = (0..8).collect();
+        assert_eq!(bank.layer_bytes(0).unwrap(), 64 * 1024);
+
+        let tight_ctx = StepCtx::with_engine(tight_engine, 8 * 1024).unwrap();
+        assert!(!bank.can_pin_full_layer_bank(&tight_ctx, 0, 8).unwrap());
+        assert!(bank.try_with_experts_pinned(&tight_ctx, 0, &full_ids, |_| Ok(1usize)).unwrap().is_none());
+        assert_eq!(bank.total_runs(), 0);
+
+        let ample_ctx = tight_ctx.with_vram_budget_bytes(8 * MIB);
+        assert!(!bank.can_pin_full_layer_bank(&ample_ctx, 0, 2).unwrap());
+        assert!(bank.can_pin_full_layer_bank(&ample_ctx, 0, 8).unwrap());
+        assert_eq!(bank.try_with_experts_pinned(&ample_ctx, 0, &full_ids, |p| Ok(p.len())).unwrap(), Some(8));
+        assert_eq!(bank.total_runs(), 8);
     }
 
     #[test]
