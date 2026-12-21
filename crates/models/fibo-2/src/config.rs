@@ -1,17 +1,21 @@
 //! Bria Fibo 2.0 (`BriaFibo2Transformer2DModel`) configuration, checkpoint inspection,
-//! 783-tensor bijective manifest verification, quantization lane helpers, and
-//! [`DitArchitecture`] implementation.
+//! 783-tensor bijective manifest verification, quantization lane rules, resolution-aware
+//! schedules, native two-stage hires plans, 128-token bucketing helpers, and [`DitArchitecture`].
+
+#![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::diffusion::linear_seq_shift;
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
+use strassen_components::hires::{hiflow_anchor_weight, inverse_exp_shift_schedule};
 use strassen_components::manifest::ComponentInspector;
-use strassen::diffusion::linear_seq_shift;
+use strassen_components::vae::autoencoder_kl::DecodedFlux2Image;
 use tensorfs::format::Component;
 
-use crate::model::BriaFibo2Transformer2DModel;
+use crate::caption::BriaFibo2ImageProcessor;
+use crate::model::derive_manifest_from_author_forward;
 
 /// Canonical tensor count of `BriaFibo2Transformer2DModel` (`crates/tensorfs-tools/families/fibo-2.json`).
 pub const FIBO2_EXPECTED_TRANSFORMER_TENSORS: usize = 783;
@@ -122,9 +126,6 @@ pub const FIBO2_MAX_SIDE: u32 = 8192;
 pub const FIBO2_MIN_MEGAPIXELS: f64 = 0.25;
 
 /// Pass-1 native training area cap in binary megapixels (`1.0 MP`, `1024×1024`).
-///
-/// Requests exceeding [`FIBO2_HIRES_TRIGGER_PIXELS`] (`1.25 MiP`) automatically route through the
-/// native training-free two-stage hires pipeline (1 MP Pass 1 -> Lanczos-3 -> 2–4 MP Pass 2).
 pub const FIBO2_NATIVE_MAX_MEGAPIXELS: f64 = 1.0;
 
 /// Pixel-area threshold (`1.25 MiP = 1_310_720` px) above which Fibo 2.0 automatically routes
@@ -162,9 +163,6 @@ pub const FIBO2_SCHEDULER_BASE_SHIFT: f64 = 0.5;
 pub const FIBO2_SCHEDULER_MAX_SHIFT: f64 = 1.15;
 
 /// Unique sorted 0-based Qwen3-VL-4B decoder layer indices (`l_out-{k}`) tapped for Fibo 2.0.
-///
-/// Corresponds to HuggingFace 1-based `hidden_states` indices
-/// `[5, 7, 9, 11, 13, 16, 18, 20, 22, 24, 27, 29, 31, 33, 35]`.
 pub const FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES: [usize; 15] =
     [4, 6, 8, 10, 12, 15, 17, 19, 21, 23, 26, 28, 30, 32, 34];
 
@@ -177,10 +175,6 @@ pub const FIBO2_TEXT_LAYER_DIM: usize = 2560;
 
 /// Six 3-layer bundles assembled from [`FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES`] after per-layer
 /// float32 unit-RMSNorm (`eps = 1e-6`), expressed as 0-based `l_out` indices.
-///
-/// Bundle 0 feeds `perceiver`; bundles 1..=5 feed `layers.{6, 14, 22, 30, 38}` respectively.
-/// Matches Diffusers `TEXT_ENCODER_OUT_LAYERS = ((9,20,31), (5,16,27), (7,18,29), (9,20,31),
-/// (11,22,33), (13,24,35))` (`l_out = hf_idx - 1`).
 pub const FIBO2_TEXT_BUNDLES_LAYER_OUT: [[usize; 3]; 6] = [
     [8, 19, 30],
     [4, 15, 26],
@@ -189,6 +183,29 @@ pub const FIBO2_TEXT_BUNDLES_LAYER_OUT: [[usize; 3]; 6] = [
     [10, 21, 32],
     [12, 23, 34],
 ];
+
+/// Seed salt XOR'd with `params.seed` to draw independent Pass-2 hires refinement noise.
+pub const FIBO2_HIRES_PASS2_SEED_SALT: u64 = 0x4849_5245_5302;
+
+/// Fixed token-length bucket granularity (`128` tokens) for exact-masked Fibo 2.0 text
+/// cross-injection bundles (`layers.{6, 14, 22, 30, 38}`).
+pub const FIBO2_TEXT_TOKEN_BUCKET_STEP: usize = 128;
+
+/// Round `text_len` up to the next multiple of [`FIBO2_TEXT_TOKEN_BUCKET_STEP`] (`128`), clamping
+/// inputs within `1..=FIBO2_MAX_TEXT_TOKENS` to `FIBO2_MAX_TEXT_TOKENS` (`0` passes through as `0`).
+pub fn bucket_fibo2_text_len(text_len: usize) -> usize {
+    if text_len == 0 {
+        return 0;
+    }
+    let rounded = text_len
+        .div_ceil(FIBO2_TEXT_TOKEN_BUCKET_STEP)
+        .saturating_mul(FIBO2_TEXT_TOKEN_BUCKET_STEP);
+    if text_len <= FIBO2_MAX_TEXT_TOKENS {
+        rounded.min(FIBO2_MAX_TEXT_TOKENS)
+    } else {
+        rounded
+    }
+}
 
 /// Fibo 2.0 checkpoint variant (`Dev`, `EditTurbo`, or `Custom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -202,7 +219,7 @@ pub enum Fibo2Variant {
     Custom,
 }
 
-/// Complete architectural configuration for [`BriaFibo2Transformer2DModel`].
+/// Complete architectural configuration for `BriaFibo2Transformer2DModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fibo2Config {
     pub variant: Fibo2Variant,
@@ -239,6 +256,36 @@ impl Fibo2Config {
     /// Canonical production Fibo 2.0 Edit Turbo configuration (783 tensors).
     pub fn edit_turbo() -> Self {
         Self::canonical(Fibo2Variant::EditTurbo)
+    }
+
+    /// Tiny synthetic configuration exercising `perceiver`, `noise_refiner`, sparse injection
+    /// blocks, and non-injection blocks for fast deterministic unit tests.
+    pub fn tiny_test() -> Self {
+        Self {
+            variant: Fibo2Variant::Custom,
+            in_channels: 4,
+            patch_size: 2,
+            dim: 32,
+            n_layers: 6,
+            n_refiner_layers: 2,
+            n_heads: 2,
+            norm_eps: 1e-5,
+            cap_feat_dim: 24,
+            ffn_hidden_dim: 64,
+            adaln_embed_dim: 16,
+            timestep_mid_dim: 32,
+            injection_layer_ids: vec![1, 2, 3, 4, 5],
+            perceiver_num_layers: 2,
+            min_num_gist_tokens: 4,
+            max_num_gist_tokens: 8,
+            gist_step: 2,
+            gist_min_text_len: 4,
+            gist_max_text_len: 32,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: [4, 6, 6],
+            axes_lens: [64, 32, 32],
+        }
     }
 
     fn canonical(variant: Fibo2Variant) -> Self {
@@ -402,9 +449,8 @@ impl Fibo2Config {
         } else {
             cfg.ffn_hidden_dim = ((cfg.dim * 8) / 3) / 64 * 64;
         }
-        if let Some((mid, freq)) = insp.shape_2d("t_embedder.mlp.0.weight") {
+        if let Some((mid, _freq)) = insp.shape_2d("t_embedder.mlp.0.weight") {
             cfg.timestep_mid_dim = mid;
-            let _ = freq;
         }
         if let Some((adaln_out, _)) = insp.shape_2d("t_embedder.mlp.2.weight") {
             cfg.adaln_embed_dim = adaln_out;
@@ -518,12 +564,6 @@ pub fn looks_like_fibo2_component(component: &Component) -> bool {
 }
 
 /// Per-tensor quantization lane assignment matching `packages/fibo-2/fibo_2/quantize.py`.
-///
-/// - In `int8.convrot` / `fp8.rowwise`: attention `to_{q,k,v}`, `to_out.0`, and FFN `w1`/`w3`
-///   across `layers`, `noise_refiner`, and `perceiver` are quantized; `w2` (`9536` cols, not a
-///   multiple of ConvRot 256), `adaLN_modulation`, embedders, and `final_layer` remain BF16.
-/// - In `nvfp4`: `layers.*.feed_forward.w2.weight` is also quantized in NVFP4; `noise_refiner`
-///   and `perceiver` `w2` remain BF16 while their attention + `w1`/`w3` follow `int8.convrot`.
 pub fn fibo2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     if !key.ends_with(".weight") {
         return QuantLane::Bf16;
@@ -557,12 +597,6 @@ pub fn fibo2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
 }
 
 /// Resolution-aware exponential shift `mu` for Fibo 2.0's `FlowMatchEulerDiscreteScheduler`.
-///
-/// - For `image_seq_len <= 4096` (≤1 MP): exact existing linear shift
-///   `linear_seq_shift(seq, 256, 4096, 0.5, 1.15)` (zero regression on native 1 MP).
-/// - For `image_seq_len > 4096` (>1 MP): Esser log-SNR scaling
-///   `1.15 + 0.5 * ln(seq / 4096.0)` so 2 MP (`8100`) -> `~1.491` and 4 MP (`16384`) -> `~1.843`
-///   instead of unbounded linear extrapolation (`3.23`, `exp(mu) = 25.28`).
 pub fn fibo2_resolution_mu(image_seq_len: usize) -> f64 {
     if image_seq_len <= FIBO2_SCHEDULER_MAX_IMAGE_SEQ_LEN {
         linear_seq_shift(
@@ -599,6 +633,281 @@ pub fn fibo2_sigmas_with_terminal(steps: usize, image_seq_len: usize) -> Vec<f64
     sigmas
 }
 
+/// HiFlow-Lite low-frequency velocity anchor and high-frequency acceleration parameters for
+/// Fibo 2.0 Pass-2 high-resolution refinement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fibo2HiFlowConfig {
+    pub t_start: f64,
+    pub t_end: f64,
+    pub lambda0: f64,
+    pub beta_hf: f64,
+    pub beta_hf_t_min: f64,
+    pub beta_hf_t_max: f64,
+}
+
+impl Fibo2HiFlowConfig {
+    /// Evaluate `(lambda, beta_hf)` at rectified-flow timestep `sigma`.
+    #[inline]
+    pub fn weights_at(&self, sigma: f64) -> (f64, f64) {
+        let lambda = hiflow_anchor_weight(sigma, self.t_start, self.t_end, self.lambda0);
+        let beta_hf = if self.beta_hf > 0.0
+            && (self.beta_hf_t_min..=self.beta_hf_t_max).contains(&sigma)
+        {
+            self.beta_hf
+        } else {
+            0.0
+        };
+        (lambda, beta_hf)
+    }
+}
+
+/// Computed Pass-2 high-resolution refinement plan (schedule, guidance, and HiFlow-Lite config).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fibo2HiresPass2Plan {
+    pub t_start: f64,
+    pub refine_steps: usize,
+    pub guidance_scale: f32,
+    pub mu: f64,
+    pub sigmas: Vec<f64>,
+    pub hiflow: Fibo2HiFlowConfig,
+}
+
+/// Compute Pass-1 native 1 MP dimensions preserving `(target_width, target_height)` aspect ratio.
+pub fn fibo2_hires_base_size(target_width: u32, target_height: u32) -> (u32, u32) {
+    let aspect = f64::from(target_width.max(1)) / f64::from(target_height.max(1));
+    let area = (FIBO2_NATIVE_MAX_MEGAPIXELS * 1_048_576.0).round() as u32;
+    BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
+}
+
+/// Build the Pass-2 refinement plan for a `(target_width, target_height)` hires generation.
+pub fn fibo2_hires_pass2_plan(
+    target_width: u32,
+    target_height: u32,
+    turbo: bool,
+    guidance_scale: f32,
+) -> Fibo2HiresPass2Plan {
+    let rows = (target_height / FIBO2_PIXEL_STRIDE).max(1) as usize;
+    let cols = (target_width / FIBO2_PIXEL_STRIDE).max(1) as usize;
+    let img_tokens = rows * cols;
+    let mu = fibo2_resolution_mu(img_tokens);
+    let target_mp = (f64::from(target_width) * f64::from(target_height)) / 1_048_576.0;
+
+    if turbo {
+        let t_start = 0.50;
+        let refine_steps = 2;
+        let sigmas = inverse_exp_shift_schedule(t_start, mu, refine_steps);
+        Fibo2HiresPass2Plan {
+            t_start,
+            refine_steps,
+            guidance_scale: 1.0,
+            mu,
+            sigmas,
+            hiflow: Fibo2HiFlowConfig {
+                t_start,
+                t_end: 0.12,
+                lambda0: 0.25,
+                beta_hf: 0.0,
+                beta_hf_t_min: 0.0,
+                beta_hf_t_max: 0.0,
+            },
+        }
+    } else {
+        let (t_start, refine_steps) = if target_mp <= 2.5 {
+            (0.40, 10)
+        } else {
+            (0.38, 12)
+        };
+        let sigmas = inverse_exp_shift_schedule(t_start, mu, refine_steps);
+        Fibo2HiresPass2Plan {
+            t_start,
+            refine_steps,
+            guidance_scale: guidance_scale.min(4.5),
+            mu,
+            sigmas,
+            hiflow: Fibo2HiFlowConfig {
+                t_start,
+                t_end: 0.12,
+                lambda0: 0.30,
+                beta_hf: 0.05,
+                beta_hf_t_min: 0.10,
+                beta_hf_t_max: 0.35,
+            },
+        }
+    }
+}
+
+/// Strict-FP32 CFG blend + FlowMatch Euler step:
+/// - Non-CFG (`pred_uncond == None`): `latents_f32[i] += dt * pred_cond[i]`
+/// - CFG (`pred_uncond == Some(u)`): `latents_f32[i] += dt * (u[i] + guidance * (c[i] - u[i]))`.
+pub fn fibo2_cfg_euler_step_f32(
+    latents_f32: &mut [f32],
+    pred_cond: &[f32],
+    pred_uncond: Option<&[f32]>,
+    guidance_scale: f32,
+    dt: f32,
+) -> Result<()> {
+    if latents_f32.len() != pred_cond.len() {
+        return Err(Error::Config(format!(
+            "fibo2_cfg_euler_step_f32: latents len ({}) != pred_cond len ({})",
+            latents_f32.len(),
+            pred_cond.len()
+        )));
+    }
+    if let Some(pu) = pred_uncond {
+        if pu.len() != latents_f32.len() {
+            return Err(Error::Config(format!(
+                "fibo2_cfg_euler_step_f32: pred_uncond len ({}) != latents len ({})",
+                pu.len(),
+                latents_f32.len()
+            )));
+        }
+        for ((x, &vc), &vu) in latents_f32.iter_mut().zip(pred_cond).zip(pu) {
+            let v = vu + guidance_scale * (vc - vu);
+            *x += dt * v;
+        }
+    } else {
+        for (x, &vc) in latents_f32.iter_mut().zip(pred_cond) {
+            *x += dt * vc;
+        }
+    }
+    Ok(())
+}
+
+/// Generation parameters for Fibo 2.0 denoising runs.
+#[derive(Debug, Clone)]
+pub struct Fibo2GenerateParams {
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub guidance_scale: f32,
+    pub seed: u64,
+    /// Noise threshold `t <= text_images_max_noise_level` for enabling T2I `text_render` images
+    /// (default `0.9`, matching Diffusers `BriaFibo2Pipeline.text_images_max_noise_level`).
+    pub text_images_max_noise_level: f64,
+}
+
+impl Fibo2GenerateParams {
+    pub fn dev(width: u32, height: u32, seed: u64) -> Self {
+        Self {
+            width,
+            height,
+            steps: FIBO2_DEV_DEFAULT_STEPS,
+            guidance_scale: FIBO2_DEV_DEFAULT_GUIDANCE,
+            seed,
+            text_images_max_noise_level: FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL,
+        }
+    }
+
+    pub fn edit_turbo(width: u32, height: u32, seed: u64) -> Self {
+        Self {
+            width,
+            height,
+            steps: FIBO2_TURBO_DEFAULT_STEPS,
+            guidance_scale: FIBO2_TURBO_DEFAULT_GUIDANCE,
+            seed,
+            text_images_max_noise_level: FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL,
+        }
+    }
+}
+
+/// Packed BF16 latent tokens for one edit reference image (`[rows * cols, patch_channels]`).
+#[derive(Debug, Clone)]
+pub struct Fibo2ContextLatent {
+    pub tokens_bf16: Vec<u8>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Six-bundle text conditioning (`[6, seq_len, cap_feat_dim]` tightly packed BF16).
+#[derive(Debug, Clone)]
+pub struct Fibo2TextBundles {
+    /// Tightly-packed BF16 bytes for 6 bundles, each `[seq_len, cap_feat_dim]`.
+    pub bundles_bf16: [Vec<u8>; 6],
+    pub seq_len: usize,
+    pub cap_feat_dim: usize,
+}
+
+impl Fibo2TextBundles {
+    pub fn validate(&self) -> Result<()> {
+        if self.seq_len == 0 || self.cap_feat_dim == 0 {
+            return Err(Error::Config(
+                "Fibo2TextBundles seq_len and cap_feat_dim must be non-zero".into(),
+            ));
+        }
+        let expected = self.seq_len * self.cap_feat_dim * 2;
+        for (i, b) in self.bundles_bf16.iter().enumerate() {
+            if b.len() != expected {
+                return Err(Error::Config(format!(
+                    "Fibo2TextBundles bundle[{i}] byte length {} != expected {expected} ([{}, {}] BF16)",
+                    b.len(),
+                    self.seq_len,
+                    self.cap_feat_dim
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Complete conditioning bundle passed to Fibo 2.0 denoising.
+#[derive(Debug, Clone)]
+pub struct Fibo2DenoiseConditioning {
+    /// Primary prompt bundles (with edit images & text images if any).
+    pub prompt: Fibo2TextBundles,
+    /// Optional base T2I prompt bundles without `text_render` images (used while
+    /// `sigma > text_images_max_noise_level`).
+    pub base: Option<Fibo2TextBundles>,
+    /// Optional negative prompt bundles (required when `guidance_scale > 1.0`).
+    pub negative: Option<Fibo2TextBundles>,
+    /// Optional encoded edit reference image latents (0..=5).
+    pub context_latents: Vec<Fibo2ContextLatent>,
+}
+
+/// Output of Fibo 2.0 denoising: final denoised FP32 packed latent tokens.
+#[derive(Debug, Clone)]
+pub struct Fibo2DenoiseOutput {
+    /// Final denoised packed tokens `[rows * cols, patch_channels]` in FP32.
+    pub latents_f32: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+    pub steps_executed: usize,
+    pub cancelled: bool,
+}
+
+/// Generated Fibo 2.0 pixels, optionally paired with PNG bytes.
+#[derive(Debug, Clone)]
+pub struct Fibo2GenerateOutput {
+    pub image: DecodedFlux2Image,
+    pub png_bytes: Vec<u8>,
+    pub steps_executed: usize,
+    pub cancelled: bool,
+}
+
+impl Fibo2GenerateOutput {
+    pub(crate) fn cancelled(params: &Fibo2GenerateParams, steps_executed: usize) -> Self {
+        Self {
+            image: DecodedFlux2Image {
+                rgba8: Vec::new(),
+                width: params.width,
+                height: params.height,
+                stats: strassen_media::image::PixelIntegrityStats {
+                    width: params.width,
+                    height: params.height,
+                    elements: 0,
+                    non_finite: 0,
+                    min: 0.0,
+                    max: 0.0,
+                    mean: 0.0,
+                    std: 0.0,
+                },
+            },
+            png_bytes: Vec::new(),
+            steps_executed,
+            cancelled: true,
+        }
+    }
+}
+
 /// Parse a `crates/tensorfs-tools/families/fibo-2.json` family manifest and verify bijective
 /// tensor-key + shape equality against `model.expected_tensors()`.
 pub fn verify_manifest_bijection(
@@ -616,7 +925,8 @@ pub fn verify_manifest_bijection(
     .map_err(|e| e.to_string())
 }
 
-/// [`DitArchitecture`] implementation for Bria Fibo 2.0 (`ModelFamily::Fibo2`).
+/// [`DitArchitecture`] implementation for Bria Fibo 2.0 (`ModelFamily::Fibo2`), deriving both
+/// `expected_tensors` and `block_groups` directly from the `strassen::author` forward graph.
 #[derive(Debug, Clone)]
 pub struct Fibo2Model {
     pub config: Fibo2Config,
@@ -643,15 +953,6 @@ impl Fibo2Model {
     pub fn from_component(component: &Component) -> Result<Self> {
         Self::new(Fibo2Config::from_component(component)?)
     }
-
-    /// Single-source-of-truth [`WeightManifest`] generated by running
-    /// [`BriaFibo2Transformer2DModel::load`] over `WeightLoader::manifest()`.
-    pub fn weight_manifest(&self) -> WeightManifest {
-        let w = WeightLoader::manifest();
-        let _ = BriaFibo2Transformer2DModel::load(&self.config, &w)
-            .expect("valid Fibo2Config manifest load");
-        w.finish_manifest()
-    }
 }
 
 impl DitArchitecture for Fibo2Model {
@@ -675,10 +976,14 @@ impl DitArchitecture for Fibo2Model {
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weight_manifest().to_expected_tensors()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("valid Fibo2Config author manifest")
+            .0
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.weight_manifest().to_block_group_specs()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("valid Fibo2Config author manifest")
+            .1
     }
 }
