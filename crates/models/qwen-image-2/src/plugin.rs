@@ -267,7 +267,7 @@ pub fn qwen_image_2_text_encode_request(
 }
 
 // ============================================================================
-// Adapter Slots & O(1) Adapter Stack Cache
+// Adapter slots and stack composition
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,28 +277,27 @@ enum QwenImage2AdapterKind {
     ComposedView,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ActiveQwen2AdapterKey {
     slot_name: String,
     sha256: String,
-    kind: &'static str,
-}
-
-#[derive(Debug, Clone)]
-struct QwenImage2AdapterSlot {
-    slot_name: String,
     kind: QwenImage2AdapterKind,
-    checkpoint: Arc<Checkpoint>,
-    sha256: String,
 }
 
-#[inline]
-fn is_builtin_turbo_slot(slot_name: &str) -> bool {
-    slot_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(slot_name)
-        == "turbo_lora"
+struct QwenImage2AdapterSlot<'a> {
+    slot_name: &'a str,
+    kind: QwenImage2AdapterKind,
+    checkpoint: &'a Checkpoint,
+}
+
+impl QwenImage2AdapterSlot<'_> {
+    fn key(&self) -> ActiveQwen2AdapterKey {
+        ActiveQwen2AdapterKey {
+            slot_name: self.slot_name.to_owned(),
+            sha256: self.checkpoint.id().sha256.clone(),
+            kind: self.kind,
+        }
+    }
 }
 
 fn is_optional_companion_slot_name(slot_name: &str) -> bool {
@@ -317,108 +316,67 @@ fn is_optional_companion_slot_name(slot_name: &str) -> bool {
     )
 }
 
-fn extract_qwen_image_2_adapter_slots(
-    primary_checkpoint: Option<&Arc<Checkpoint>>,
+/// Select and order the bindings once. The loader and warm cache consume this same list.
+fn extract_qwen_image_2_adapter_slots<'a>(
+    primary: Option<&'a Checkpoint>,
     primary_sha: &str,
-    slots: &[AdapterCheckpointSlot],
+    slots: &'a [AdapterCheckpointSlot],
     turbo: bool,
-) -> Vec<QwenImage2AdapterSlot> {
+) -> Vec<QwenImage2AdapterSlot<'a>> {
     let mut out = Vec::new();
-    if let Some(primary) = primary_checkpoint
-        && primary
+    if let Some(checkpoint) = primary
+        && checkpoint
             .header()
             .component("transformer")
             .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
     {
         out.push(QwenImage2AdapterSlot {
-            slot_name: "__composed_view__".to_owned(),
+            slot_name: "__composed_view__",
             kind: QwenImage2AdapterKind::ComposedView,
-            checkpoint: Arc::clone(primary),
-            sha256: primary.id().sha256.clone(),
+            checkpoint,
         });
     }
-    for slot in slots {
-        if !turbo && is_builtin_turbo_slot(&slot.slot_name) {
+    for AdapterCheckpointSlot { slot_name, checkpoint } in slots {
+        if (!turbo && slot_name.rsplit('.').next() == Some("turbo_lora"))
+            || checkpoint.id().sha256 == primary_sha
+        {
             continue;
         }
-        let ck = &slot.checkpoint;
-        if ck.id().sha256 == primary_sha {
-            continue;
-        }
-        let Some(tf) = ck.header().component("transformer") else {
+        let Some(tf) = checkpoint.header().component("transformer") else {
             continue;
         };
-        let has_pdd_heads = tf
-            .tensors
-            .iter()
-            .any(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY);
-        let has_pdd_config = tf.assets.contains_key("pdd_config.json")
-            || tf.assets.contains_key("transformer/pdd_config.json");
-        let kind = if has_pdd_heads || has_pdd_config {
+        let kind = if tf.assets.contains_key("pdd_config.json")
+            || tf.assets.contains_key("transformer/pdd_config.json")
+            || tf.tensors.iter().any(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY)
+        {
             QwenImage2AdapterKind::FunAccPdd
-        } else if !is_optional_companion_slot_name(&slot.slot_name)
+        } else if !is_optional_companion_slot_name(slot_name)
             && tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
         {
             QwenImage2AdapterKind::StandardLora
         } else {
             continue;
         };
-        out.push(QwenImage2AdapterSlot {
-            slot_name: slot.slot_name.clone(),
-            kind,
-            checkpoint: Arc::clone(ck),
-            sha256: ck.id().sha256.clone(),
-        });
+        out.push(QwenImage2AdapterSlot { slot_name, kind, checkpoint });
     }
     out.sort_by(|a, b| {
         a.slot_name
-            .cmp(&b.slot_name)
-            .then_with(|| a.sha256.cmp(&b.sha256))
+            .cmp(b.slot_name)
+            .then_with(|| a.checkpoint.id().sha256.cmp(&b.checkpoint.id().sha256))
     });
     out
 }
 
-fn qwen_image_2_adapter_keys(
-    adapter_slots: &[QwenImage2AdapterSlot],
-    turbo: bool,
-) -> Vec<ActiveQwen2AdapterKey> {
-    adapter_slots
-        .iter()
-        .filter_map(|slot| match slot.kind {
-            QwenImage2AdapterKind::ComposedView => Some(ActiveQwen2AdapterKey {
-                slot_name: slot.slot_name.clone(),
-                sha256: slot.sha256.clone(),
-                kind: "composed_view",
-            }),
-            QwenImage2AdapterKind::FunAccPdd if !turbo && is_builtin_turbo_slot(&slot.slot_name) => {
-                None
-            }
-            QwenImage2AdapterKind::FunAccPdd => Some(ActiveQwen2AdapterKey {
-                slot_name: slot.slot_name.clone(),
-                sha256: slot.sha256.clone(),
-                kind: "fun_acc_pdd",
-            }),
-            QwenImage2AdapterKind::StandardLora => Some(ActiveQwen2AdapterKey {
-                slot_name: slot.slot_name.clone(),
-                sha256: slot.sha256.clone(),
-                kind: "standard_lora",
-            }),
-        })
-        .collect()
-}
-
-fn load_qwen_image_2_adapter_stack(
-    adapter_slots: &[QwenImage2AdapterSlot],
-    turbo: bool,
-) -> Result<Qwen2AdapterStack> {
+fn load_qwen_image_2_adapter_stack(slots: &[QwenImage2AdapterSlot<'_>]) -> Result<Qwen2AdapterStack> {
     let mut adapters = Qwen2AdapterStack::empty();
-    for slot in adapter_slots {
+    for slot in slots {
+        let name = slot.slot_name;
+        let sha = &slot.checkpoint.id().sha256;
         match slot.kind {
             QwenImage2AdapterKind::ComposedView => {
-                let composed = load_composed_view_adapters(&slot.checkpoint).map_err(|e| {
+                let composed = load_composed_view_adapters(slot.checkpoint).map_err(|e| {
                     ModelError::Weights(format!(
-                        "failed to load Qwen-Image 2.1 composed adapter view ({}): {e}",
-                        slot.sha256
+                        "failed to load Qwen-Image 2.1 composed adapter view ({sha}): {e}"
                     ))
                 })?;
                 if let Some(overlay) = composed.turbo_lora {
@@ -427,35 +385,22 @@ fn load_qwen_image_2_adapter_stack(
                 if let Some(restore) = composed.restore_lora {
                     adapters.restore_lora = Some(restore);
                 }
-                for caller in composed.caller_loras {
-                    adapters.push_caller_lora(caller);
-                }
+                adapters.caller_loras.extend(composed.caller_loras);
             }
             QwenImage2AdapterKind::FunAccPdd => {
-                if !turbo && is_builtin_turbo_slot(&slot.slot_name) {
-                    continue;
-                }
-                let mut overlay =
-                    FunAccPddOverlay::from_checkpoint(&slot.checkpoint, 1.0).map_err(|e| {
-                        ModelError::Weights(format!(
-                            "failed to load Qwen-Image 2.1 Fun Acc PDD slot {:?} ({}): {e}",
-                            slot.slot_name, slot.sha256
-                        ))
-                    })?;
-                overlay.lora.name = format!("{}:{}", slot.slot_name, slot.sha256);
+                let mut overlay = FunAccPddOverlay::from_checkpoint(slot.checkpoint, 1.0)
+                    .map_err(|e| ModelError::Weights(format!(
+                        "failed to load Qwen-Image 2.1 Fun Acc PDD slot {name:?} ({sha}): {e}"
+                    )))?;
+                overlay.lora.name = format!("{name}:{sha}");
                 adapters.set_fun_acc(overlay);
             }
             QwenImage2AdapterKind::StandardLora => {
-                let adapter_name = format!("{}:{}", slot.slot_name, slot.sha256);
-                let adapter =
-                    load_qwen2_lora_from_checkpoint(&slot.checkpoint, adapter_name, 1.0).map_err(
-                        |e| {
-                            ModelError::Weights(format!(
-                                "failed to load Qwen-Image 2.1 LoRA slot {:?} ({}): {e}",
-                                slot.slot_name, slot.sha256
-                            ))
-                        },
-                    )?;
+                let adapter = load_qwen2_lora_from_checkpoint(
+                    slot.checkpoint, format!("{name}:{sha}"), 1.0,
+                ).map_err(|e| ModelError::Weights(format!(
+                    "failed to load Qwen-Image 2.1 LoRA slot {name:?} ({sha}): {e}"
+                )))?;
                 adapters.push_caller_lora(adapter);
             }
         }
@@ -463,45 +408,10 @@ fn load_qwen_image_2_adapter_stack(
     Ok(adapters)
 }
 
-struct Qwen2AdapterStackCache(
-    strassen_model::AdapterStackCache<Vec<ActiveQwen2AdapterKey>, (Qwen2AdapterStack, Arc<LoraSet>)>,
-);
-
-impl Qwen2AdapterStackCache {
-    fn swap_on_pipeline<F>(
-        &mut self,
-        pipeline: &mut QwenImage2Pipeline,
-        active_key: &mut Vec<ActiveQwen2AdapterKey>,
-        requested_key: &[ActiveQwen2AdapterKey],
-        load_fn: F,
-    ) -> Result<bool>
-    where
-        F: FnOnce() -> Result<Qwen2AdapterStack>,
-    {
-        if active_key.as_slice() == requested_key {
-            return Ok(true);
-        }
-        // Resolve the next stack before changing the currently usable pipeline.
-        let requested = requested_key.to_vec();
-        let cached = self.0.take(&requested);
-        let hit = cached.is_some();
-        let (stack, loras) = match cached {
-            Some(pair) => pair,
-            None => {
-                let stack = load_fn()?;
-                let loras = stack.compose_lora_set();
-                (stack, loras)
-            }
-        };
-        let previous = pipeline.take_adapter_state();
-        let old_key = std::mem::replace(active_key, requested);
-        if !old_key.is_empty() || !previous.0.is_empty() {
-            self.0.stash(old_key, previous);
-        }
-        pipeline.set_adapter_state(stack, loras);
-        Ok(hit)
-    }
-}
+type Qwen2AdapterStackCache = strassen_model::AdapterStackCache<
+    Vec<ActiveQwen2AdapterKey>,
+    (Qwen2AdapterStack, Arc<LoraSet>),
+>;
 
 // ============================================================================
 // Prompt Label Alignment Helpers
@@ -1143,41 +1053,73 @@ impl QwenImage2Session {
             primary_checkpoint,
             primary_sha256: primary_sha256.into(),
             active_adapters: Vec::new(),
-            adapter_cache: Qwen2AdapterStackCache(strassen_model::AdapterStackCache::new(4)),
+            adapter_cache: Qwen2AdapterStackCache::new(4),
             engine,
         }
     }
 
     fn sync_adapters(&mut self, weights: &WeightSlots, turbo: bool) -> Result<()> {
-        let bound_slots_arc = weights.resource::<Vec<AdapterCheckpointSlot>>(ADAPTER_SLOTS_RESOURCE_KEY);
-        let bound_slots = bound_slots_arc
-            .as_deref()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let primary_ckpt = self
+        let bound = weights.resource::<Vec<AdapterCheckpointSlot>>(ADAPTER_SLOTS_RESOURCE_KEY);
+        let primary = self
             .primary_checkpoint
             .as_ref()
-            .or_else(|| weights.checkpoint("transformer"));
-        let adapter_slots =
-            extract_qwen_image_2_adapter_slots(primary_ckpt, &self.primary_sha256, bound_slots, turbo);
-        let requested_keys = qwen_image_2_adapter_keys(&adapter_slots, turbo);
-        if self.active_adapters != requested_keys {
-            let t_swap = std::time::Instant::now();
-            let cache_hit = self.adapter_cache.swap_on_pipeline(
-                &mut self.pipeline,
-                &mut self.active_adapters,
-                &requested_keys,
-                || load_qwen_image_2_adapter_stack(&adapter_slots, turbo),
-            )?;
-            tracing::info!(
-                adapters = requested_keys.len(),
-                turbo,
-                cache_hit,
-                swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                "Qwen-Image 2.1 hot-swapped runtime adapter stack on warm session (0 base weight reload)"
-            );
-        }
+            .or_else(|| weights.checkpoint("transformer"))
+            .cloned();
+        let slots = extract_qwen_image_2_adapter_slots(
+            primary.as_deref(),
+            &self.primary_sha256,
+            bound.as_deref().map_or(&[], Vec::as_slice),
+            turbo,
+        );
+        let keys = slots.iter().map(QwenImage2AdapterSlot::key).collect();
+        self.swap_adapters(keys, turbo, || load_qwen_image_2_adapter_stack(&slots))?;
         Ok(())
+    }
+
+    fn swap_adapters(
+        &mut self,
+        keys: Vec<ActiveQwen2AdapterKey>,
+        turbo: bool,
+        load: impl FnOnce() -> Result<Qwen2AdapterStack>,
+    ) -> Result<bool> {
+        // A base request and a turbo request can resolve to identical slots. Check the
+        // requested mode on active hits as well as cached and newly loaded replacements.
+        let validate = |stack: &Qwen2AdapterStack| {
+            if turbo && stack.pdd_plan().is_none() {
+                return Err(ModelError::InvalidInput(
+                    "Qwen-Image 2.1 `turbo: true` requires a bound Fun Acc PDD turbo adapter (`turbo_lora`), but none is loaded; bind `turbo_lora` or set `turbo: false` to run the 40-step base model".into(),
+                ));
+            }
+            Ok(())
+        };
+        if self.active_adapters == keys {
+            validate(self.pipeline.adapters())?;
+            return Ok(true);
+        }
+        let t_swap = std::time::Instant::now();
+        let cache_hit = self.adapter_cache.swap_checked(
+            &mut self.active_adapters,
+            keys,
+            || {
+                let stack = load()?;
+                let loras = stack.compose_lora_set();
+                Ok((stack, loras))
+            },
+            |(stack, _)| validate(stack),
+            |old_key, (stack, loras)| {
+                let previous = self.pipeline.take_adapter_state();
+                self.pipeline.set_adapter_state(stack, loras);
+                (!old_key.is_empty() || !previous.0.is_empty()).then_some(previous)
+            },
+        )?;
+        tracing::info!(
+            adapters = self.active_adapters.len(),
+            turbo,
+            cache_hit,
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Qwen-Image 2.1 hot-swapped runtime adapter stack on warm session (0 base weight reload)"
+        );
+        Ok(cache_hit)
     }
 }
 
@@ -1237,8 +1179,8 @@ impl QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
-        // Hot-swap Fun Acc PDD, Restore LoRA, composed views, and caller LoRAs in O(1).
-        let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas) = {
+        // Resolve adapters before decoding media or selecting the denoising schedule.
+        let (cfg, dit_dominant_lane, vae_scale, pdd_sigmas) = {
             let weights = ctx.weights().clone();
             let sess = ctx.ensure_session::<QwenImage2Session>(self)?;
             sess.sync_adapters(&weights, req.turbo)?;
@@ -1250,17 +1192,9 @@ impl QwenImage2Plugin {
                     .vae()
                     .map(|v| v.config.spatial_scale_factor())
                     .unwrap_or(QWEN2_VAE_SCALE_FACTOR),
-                pdd_plan.is_some(),
                 pdd_plan.map(|p| p.sigmas.clone()),
             )
         };
-
-        // Fail loudly BEFORE decoding/encoding any media if `turbo: true` lacks a PDD adapter.
-        if req.turbo && !has_pdd {
-            return Err(ModelError::InvalidInput(
-                "Qwen-Image 2.1 `turbo: true` requires a bound Fun Acc PDD turbo adapter (`turbo_lora`), but none is loaded; bind `turbo_lora` or set `turbo: false` to run the 40-step base model".into(),
-            ));
-        }
 
         let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
 
@@ -2048,6 +1982,100 @@ mod plugin_tests {
     }
 
     #[test]
+    fn turbo_without_pdd_does_not_displace_the_working_stack() {
+        let mut session = adapter_fixture();
+        let overlay = FunAccPddOverlay::synthetic(session.pipeline.config(), 2, 2.0, 0.75, 13).unwrap();
+        session.pipeline.set_adapters(Qwen2AdapterStack::empty().with_turbo(overlay));
+        session.active_adapters.push(ActiveQwen2AdapterKey {
+            slot_name: "turbo_lora".into(),
+            sha256: "working".into(),
+            kind: QwenImage2AdapterKind::FunAccPdd,
+        });
+        let result = session.sync_adapters(&WeightSlots::new(), true);
+        assert!(session.pipeline.adapters().pdd_plan().is_some(), "missing PDD displaced the active turbo stack");
+        assert_eq!(session.active_adapters[0].sha256, "working");
+        assert!(matches!(result, Err(ModelError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn adapter_sync_orders_bound_slots_and_checks_pdd_before_reusing_base() {
+        use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Metadata, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let checkpoint = |pdd| {
+            let tensor = |name: &str, shape: Vec<u64>, offset| Tensor {
+                key: name.to_owned(),
+                dtype: Dtype::F32,
+                body: Body::Data(Location { chunk: 0, offset, length: 4 * shape.iter().product::<u64>() }),
+                shape,
+            };
+            let mut comp = Component {
+                name: "transformer".into(),
+                class: ClassRef::new("peft", "1", "Adapter"),
+                tensors: vec![
+                    tensor("transformer_blocks.0.attn.to_q.lora_A.weight", vec![1, 32], 0),
+                    tensor("transformer_blocks.0.attn.to_q.lora_B.weight", vec![32, 1], 4096),
+                ],
+                ..Default::default()
+            };
+            if pdd {
+                comp.tensors.push(tensor("proj_out.heads", vec![4, 8, 32], 8192));
+                let plan = br#"{"pdd_num_steps":4,"pdd_sigmas":[1.0,0.9,0.7,0.4,0.0]}"#;
+                comp.assets.insert("pdd_config.json".into(), store.put_bytes(plan).unwrap());
+            }
+            let chunk = store.put_bytes(&vec![0; if pdd { 12288 } else { 4224 }]).unwrap();
+            let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+            let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap())
+        };
+        let standard = checkpoint(false);
+        let pdd = checkpoint(true);
+        let bindings = |with_turbo| {
+            let mut slots = ["z", "helpers.upscaler", "a"].map(|name| AdapterCheckpointSlot {
+                slot_name: name.into(),
+                checkpoint: Arc::clone(&standard),
+            }).to_vec();
+            if with_turbo {
+                slots.push(AdapterCheckpointSlot {
+                    slot_name: "model.turbo_lora".into(),
+                    checkpoint: Arc::clone(&pdd),
+                });
+            }
+            let mut weights = WeightSlots::new();
+            weights.insert_resource(ADAPTER_SLOTS_RESOURCE_KEY, Arc::new(slots));
+            weights
+        };
+        let mut session = adapter_fixture();
+        let all = bindings(true);
+        let base = bindings(false);
+        session.sync_adapters(&all, false).unwrap();
+        let (stack, original) = session.pipeline.take_adapter_state();
+        let names = |set: &LoraSet| set.adapters().iter()
+            .map(|a| a.name.split(':').next().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&original), ["a", "z"]);
+        session.pipeline.set_adapter_state(stack, Arc::clone(&original));
+
+        // The base key is active. With no PDD available a turbo request must fail even on a hit.
+        assert!(matches!(session.sync_adapters(&base, true), Err(ModelError::InvalidInput(_))));
+        session.sync_adapters(&all, true).unwrap();
+        let (stack, turbo) = session.pipeline.take_adapter_state();
+        assert_eq!(names(&turbo), ["model.turbo_lora", "a", "z"]);
+        assert_eq!(stack.pdd_plan().unwrap().steps, 4);
+        session.pipeline.set_adapter_state(stack, Arc::clone(&turbo));
+
+        // The base key is now cached. Rejection must preserve both composed sets.
+        assert!(matches!(session.sync_adapters(&base, true), Err(ModelError::InvalidInput(_))));
+        let (stack, active) = session.pipeline.take_adapter_state();
+        assert!(Arc::ptr_eq(&active, &turbo));
+        session.pipeline.set_adapter_state(stack, active);
+        session.sync_adapters(&all, false).unwrap();
+        let (stack, restored) = session.pipeline.take_adapter_state();
+        assert!(stack.pdd_plan().is_none());
+        assert!(Arc::ptr_eq(&restored, &original));
+    }
+
+    #[test]
     fn adapter_replacement_failure_keeps_active_state_and_cached_restore() {
         use strassen::adapter::{LoraAdapter, LoraFormat};
         let mut session = adapter_fixture();
@@ -2055,7 +2083,7 @@ mod plugin_tests {
             vec![ActiveQwen2AdapterKey {
                 slot_name: "user".into(),
                 sha256: sha.into(),
-                kind: "standard_lora",
+                kind: QwenImage2AdapterKind::StandardLora,
             }]
         };
         let stack = |name: &str| {
@@ -2066,34 +2094,18 @@ mod plugin_tests {
                 Vec::new(),
             ))
         };
-        let active = &mut session.active_adapters;
-        let pipeline = &mut session.pipeline;
-        let cache = &mut session.adapter_cache;
-        assert!(
-            !cache
-                .swap_on_pipeline(pipeline, active, &key("a"), || Ok(stack("a")))
-                .unwrap()
-        );
-        let failure = cache.swap_on_pipeline(pipeline, active, &key("b"), || {
+        assert!(!session.swap_adapters(key("a"), false, || Ok(stack("a"))).unwrap());
+        assert!(session.swap_adapters(key("a"), false, || panic!("reloaded active adapter")).unwrap());
+        let failure = session.swap_adapters(key("b"), false, || {
             Err(ModelError::Weights("unreadable replacement".into()))
         });
         assert!(matches!(failure, Err(ModelError::Weights(_))));
-        assert_eq!(*active, key("a"));
-        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
-        assert!(
-            !cache
-                .swap_on_pipeline(pipeline, active, &key("b"), || Ok(stack("b")))
-                .unwrap()
-        );
-        assert!(
-            cache
-                .swap_on_pipeline(pipeline, active, &key("a"), || panic!(
-                    "lost cached adapter"
-                ))
-                .unwrap()
-        );
-        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
-        assert_eq!(pipeline.adapters().caller_loras[0].strength, -0.5);
+        assert_eq!(session.active_adapters, key("a"));
+        assert_eq!(session.pipeline.adapters().caller_loras[0].name, "a");
+        assert!(!session.swap_adapters(key("b"), false, || Ok(stack("b"))).unwrap());
+        assert!(session.swap_adapters(key("a"), false, || panic!("lost cached adapter")).unwrap());
+        assert_eq!(session.pipeline.adapters().caller_loras[0].name, "a");
+        assert_eq!(session.pipeline.adapters().caller_loras[0].strength, -0.5);
     }
 
     #[test]

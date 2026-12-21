@@ -43,18 +43,47 @@ impl<K: Eq, V> AdapterStackCache<K, V> {
         key: K,
         load: impl FnOnce() -> std::result::Result<V, E>,
     ) -> std::result::Result<bool, E> {
-        if active.0 == key {
+        self.swap_checked(
+            &mut active.0,
+            key,
+            load,
+            |_| Ok(()),
+            |_, next| Some(std::mem::replace(&mut active.1, next)),
+        )
+    }
+
+    /// Validate replacements, including cached candidates, before changing either the
+    /// session or eviction order. An unchanged key is a no-op. The caller checks any
+    /// request-specific requirements on its already active state separately.
+    ///
+    /// Installation is infallible and returns the previous value to cache, or `None`
+    /// when replacing an empty initial state. Returns whether loading was avoided.
+    pub fn swap_checked<E>(
+        &mut self,
+        active_key: &mut K,
+        key: K,
+        load: impl FnOnce() -> std::result::Result<V, E>,
+        validate: impl FnOnce(&V) -> std::result::Result<(), E>,
+        install: impl FnOnce(&K, V) -> Option<V>,
+    ) -> std::result::Result<bool, E> {
+        if *active_key == key {
             return Ok(true);
         }
-        let cached = self.take(&key);
-        let hit = cached.is_some();
-        let next = match cached {
-            Some(v) => v,
-            None => load()?,
+        let cached = self.entries.iter().position(|(k, _)| *k == key);
+        let next = if let Some(index) = cached {
+            validate(&self.entries[index].1)?;
+            self.entries.remove(index).1
+        } else {
+            let next = load()?;
+            validate(&next)?;
+            next
         };
-        let (prev, old) = std::mem::replace(active, (key, next));
-        self.stash(prev, old);
-        Ok(hit)
+        let previous = install(active_key, next);
+        let previous_key = std::mem::replace(active_key, key);
+        if let Some(old) = previous {
+            self.stash(previous_key, old);
+        }
+        Ok(cached.is_some())
     }
 }
 
@@ -251,6 +280,27 @@ mod tests {
         cache.stash("c", 3);
         assert_eq!(cache.take(&"b"), None);
         assert_eq!(cache.take(&"c"), Some(3));
+    }
+
+    #[test]
+    fn rejected_cached_candidate_keeps_its_position_and_never_installs() {
+        let mut cache = AdapterStackCache::new(2);
+        cache.stash("oldest", 1);
+        cache.stash("newest", 2);
+        let mut active_key = "active";
+        let err = cache.swap_checked(
+            &mut active_key,
+            "oldest",
+            || panic!("must use cached candidate"),
+            |&next| Err(next),
+            |_, _| panic!("invalid replacement must not install"),
+        );
+        assert_eq!(err, Err(1));
+        assert_eq!(active_key, "active");
+        assert_eq!(cache.entries, [("oldest", 1), ("newest", 2)]);
+        cache.stash("third", 3);
+        assert_eq!(cache.take(&"oldest"), None);
+        assert_eq!(cache.take(&"newest"), Some(2));
     }
 
     #[test]
