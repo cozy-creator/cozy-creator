@@ -74,40 +74,21 @@ pub(crate) fn masked(text: &str) -> String {
     out + rest
 }
 
-/// What travels with a failed run (`Reason.detail`, and a failed child's answer to its caller): its
-/// raising traceback, else the end of its executor's stderr with repeats collapsed, secrets masked.
+/// What travels with a failed run (`Reason.detail`, and a failed child's answer to its caller):
+/// only the failing request's own structured traceback (`terminal.traceback`), secrets masked.
+/// Shared worker `executor.stderr_tail` is strictly operator-only and never enters user-facing
+/// failure details (`cl-1443`).
 pub(crate) fn detail(bundle: &[u8]) -> Option<String> {
     const TRACEBACK_LINES: usize = 30;
-    const STDERR_LINES: usize = 12;
     const DETAIL_BYTES: usize = 8 << 10;
     let bundle: serde_json::Value = serde_json::from_slice(bundle).ok()?;
-    let text = |field: &serde_json::Value| field.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
-    let (lines, most) = match text(&bundle["terminal"]["traceback"]) {
-        Some(traceback) => (traceback.lines().map(str::to_owned).collect(), TRACEBACK_LINES),
-        None => (collapsed(&text(&bundle["executor"]["stderr_tail"])?), STDERR_LINES),
-    };
-    let lines: Vec<String> = lines;
-    let tail = lines[lines.len().saturating_sub(most)..].join("\n");
+    let traceback = bundle["terminal"]["traceback"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
+    let lines: Vec<&str> = traceback.lines().collect();
+    let tail = lines[lines.len().saturating_sub(TRACEBACK_LINES)..].join("\n");
     Some(masked(capped(&tail, DETAIL_BYTES)))
-}
-
-/// `text`'s lines, each once where it last came, with how many times, its digits aside: a CUDA
-/// assert writes one line per GPU thread, then all of it again.
-fn collapsed(text: &str) -> Vec<String> {
-    let mut lines: Vec<(&str, u32)> = vec![];
-    let mut seen = std::collections::HashMap::new();
-    for line in text.lines().rev() {
-        let key: String = line.chars().filter(|c| !c.is_ascii_digit()).collect();
-        let at = *seen.entry(key).or_insert_with(|| {
-            lines.push((line, 0));
-            lines.len() - 1
-        });
-        lines[at].1 += 1;
-    }
-    lines.into_iter().rev().map(|(line, times)| match times {
-        1 => line.to_owned(),
-        times => format!("{line} (x{times})"),
-    }).collect()
 }
 
 fn capped(text: &str, limit: usize) -> &str {
@@ -206,4 +187,28 @@ pub(crate) fn read(root: &Path, triage: &TriageRef) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_returns_only_request_traceback_never_operator_stderr_tail() {
+        let canary = "PROJECT_ALPHA_SECRET_CANARY_LINE_12345";
+        let mk = |req, tb| build(&Facts {
+            request_id: req, attempt: 1, terminal: "failed", origin: "runtime",
+            code: "err", message: "project b failed", traceback: tb,
+            executor_pid: 42, stderr_tail: canary, fault: "",
+        }, None).expect("build triage").1;
+
+        let no_tb = mk("req-b1", "");
+        assert_eq!(detail(&no_tb), None, "Reason.detail must never fall back to shared stderr_tail");
+        let parsed: serde_json::Value = serde_json::from_slice(&no_tb).expect("json");
+        assert_eq!(parsed["executor"]["stderr_tail"].as_str(), Some(canary));
+
+        let with_tb = mk("req-b2", "Traceback:\n  line 1: https://user:secret@host/path");
+        let rendered = detail(&with_tb).expect("traceback detail");
+        assert!(rendered.contains("https://***@host/path") && !rendered.contains("secret") && !rendered.contains(canary));
+    }
 }

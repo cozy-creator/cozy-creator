@@ -137,9 +137,6 @@ impl std::fmt::Display for WorkerCallError {
         write!(f, "{}", self.message)?;
         if let Some(ended) = &self.ended { write!(f, " (exit: {})", ended.status)?; }
         else if let Some(u) = &self.exit_unproven { write!(f, " (exit unproven: {u})")?; }
-        if let Some(line) = self.stderr_tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-            write!(f, ": {}", crate::triage::ends(line, 240))?;
-        }
         Ok(())
     }
 }
@@ -2591,9 +2588,13 @@ fn execute_gang_job(
 
 fn read_worker_stderr_tail(root_path: &PathBuf, from: u64) -> String {
     if root_path.as_os_str().is_empty() { return String::new(); }
-    let path = root_path.join("stderr.log");
-    let tail = crate::process::tail_from(&path, from, crate::triage::MAX_STDERR);
-    if tail.is_empty() && from > 0 { crate::process::tail_from(&path, 0, crate::triage::MAX_STDERR) } else { tail }
+    crate::process::tail_from(&root_path.join("stderr.log"), from, crate::triage::MAX_STDERR)
+}
+
+fn advance_worker_stderr_from(r: &DispatchedRank) {
+    if r.root_path.as_os_str().is_empty() { return; }
+    let len = std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len());
+    r.client.stderr_from.store(len, Ordering::Release);
 }
 
 fn build_worker_call_error(
@@ -2684,7 +2685,9 @@ fn run_single_rank(
         r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !reply.ok {
             *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return Err(refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply));
+            let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
+            advance_worker_stderr_from(r);
+            return Err(err);
         }
         *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
         last_reply = reply;
@@ -2713,7 +2716,11 @@ fn run_single_rank(
                     let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
                     let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
                 }
-                return Err(refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply));
+                let err = refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply);
+                if !load_poisoned {
+                    advance_worker_stderr_from(r);
+                }
+                return Err(err);
             }
             loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
             resident_lease_id = attempt.commit();
@@ -2730,6 +2737,7 @@ fn run_single_rank(
                 traceback: String::new(),
             });
         }
+        advance_worker_stderr_from(r);
         return Ok(last_reply);
     }
     let prep = r
@@ -2743,6 +2751,8 @@ fn run_single_rank(
                 incarnation: r.client.incarnation,
                 reason: "CUDA context poisoned on prepare_request".into(),
             });
+        } else {
+            advance_worker_stderr_from(r);
         }
         return Ok(prep);
     }
@@ -2786,6 +2796,8 @@ fn run_single_rank(
                 "worker unsettled or CUDA-poisoned after invoke".into()
             },
         });
+    } else {
+        advance_worker_stderr_from(r);
     }
     Ok(reply)
 }
@@ -4689,5 +4701,89 @@ mod tests {
             assert_eq!(lease_counts(&writer), (0, 0), "KillWorker on hung unload must release unloading lease");
             sev.stop();
         }
+    }
+
+    #[test]
+    fn b2_stderr_slicing_never_rewinds_and_worker_call_error_display_omits_stderr() {
+        use std::io::Write as _;
+        const CANARY: &str = "PROJECT_ALPHA_SECRET_CANARY_LINE_12345";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let stderr_path = root.join("stderr.log");
+        std::fs::write(&stderr_path, format!("{CANARY}\n")).unwrap();
+        let after_alpha = std::fs::metadata(&stderr_path).unwrap().len();
+        assert_eq!(read_worker_stderr_tail(&root, 0), CANARY);
+        assert_eq!(read_worker_stderr_tail(&root, after_alpha), "");
+        assert_eq!(read_worker_stderr_tail(&root, after_alpha + 512), "");
+        writeln!(std::fs::OpenOptions::new().append(true).open(&stderr_path).unwrap(), "PROJECT_BETA_OWN_LINE").unwrap();
+        assert_eq!(read_worker_stderr_tail(&root, after_alpha), "PROJECT_BETA_OWN_LINE");
+
+        let werr = WorkerCallError {
+            pid: Some(1234), phase: WorkerRpcPhase::Load, reused_worker: true, channel_lost: false,
+            refusal_code: Some("load_refused".into()), ended: None,
+            stderr_tail: format!("{CANARY}\nPROJECT_BETA_OWN_LINE"), exit_unproven: Some("timed out".into()),
+            stalled: None, message: "rank 0 load failed: load_refused project_b_structured_error".into(),
+        };
+        let rendered = werr.to_string();
+        assert!(rendered.contains("project_b_structured_error") && rendered.contains("exit unproven: timed out"));
+        assert!(!rendered.contains(CANARY) && !rendered.contains("PROJECT_BETA_OWN_LINE"));
+
+        struct StderrSpawner { inc: AtomicU64, root: PathBuf }
+        impl WorkerSpawner for StderrSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                let (engine_stream, mut peer_read) = platform::ipc::pair()?;
+                let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
+                let worker_root = self.root.join(format!("w-{inc}"));
+                std::fs::create_dir_all(&worker_root)?;
+                let stderr_file = worker_root.join("stderr.log");
+                std::fs::write(&stderr_file, b"")?;
+                std::thread::spawn(move || {
+                    let mut reader = seam::FrameReader::default();
+                    let mut send = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut peer_write, &b).is_ok());
+                    let append = |line: &str| { if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&stderr_file) { let _ = writeln!(f, "{line}"); } };
+                    while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                        let Ok(cmd) = WireCommand::decode(&raw) else { continue };
+                        match cmd {
+                            WireCommand::Hello => { let _ = send(&Frame { reply: "hello".into(), ok: true, quiescent: true, ..Frame::default() }); }
+                            WireCommand::Start(_) => { let _ = send(&Frame { reply: "start".into(), ok: true, quiescent: true, ..Frame::default() }); }
+                            WireCommand::Load(l) => match l.construction.as_str() {
+                                "c-alpha" => { append(CANARY); let _ = send(&Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }); }
+                                "c-beta-silent" => { let _ = send(&Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "beta_silent_load_refused".into(), ..Frame::default() }); }
+                                "c-beta-noisy" => { append("PROJECT_BETA_LOAD_STDERR"); let _ = send(&Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "beta_noisy_load_refused".into(), ..Frame::default() }); }
+                                "c-beta-eof" => { let _ = peer_write.shutdown(std::net::Shutdown::Both); break; }
+                                _ => { let _ = send(&Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }); }
+                            },
+                            WireCommand::PrepareRequest(p) => { let _ = send(&Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() }); }
+                            WireCommand::Invoke(inv) => { let _ = send(&Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), ..Frame::default() }); }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(Some(SpawnedWorker::new(
+                    Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Hello::default() },
+                    engine_stream, writer, Some(22_000 + inc as u32), None, worker_root, None, None,
+                )))
+            }
+        }
+
+        let g0 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }];
+        let sched = NodeScheduler::boot(g0, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), Arc::new(StderrSpawner { inc: AtomicU64::new(0), root: dir.path().join("workers") }) as Arc<dyn WorkerSpawner>).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        assert!(submit_c2_job(&sched, 1, 1, vec![], make_gang_payload("req-alpha", "c-alpha"), false).expect("alpha").ok);
+        let run_err = |id, req, c| submit_c2_job(&sched, id, 1, vec![], make_gang_payload(req, c), false).expect_err("must fail");
+        let e1 = run_err(2, "req-b1", "c-beta-silent");
+        let w1 = e1.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("werr1");
+        assert!(w1.stderr_tail.is_empty() && !w1.to_string().contains(CANARY) && w1.message.contains("beta_silent_load_refused"));
+        let e2 = run_err(3, "req-b2", "c-beta-noisy");
+        let w2 = e2.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("werr2");
+        assert_eq!(w2.stderr_tail, "PROJECT_BETA_LOAD_STDERR");
+        assert!(!w2.to_string().contains("PROJECT_BETA_LOAD_STDERR") && !w2.to_string().contains(CANARY));
+        let e3 = run_err(4, "req-b3", "c-beta-eof");
+        let w3 = e3.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("werr3");
+        assert!(w3.stderr_tail.is_empty() && !w3.to_string().contains(CANARY) && !w3.to_string().contains("PROJECT_BETA_LOAD_STDERR"));
+        sched.stop();
     }
 }

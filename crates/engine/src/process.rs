@@ -110,7 +110,15 @@ pub(crate) fn tail_from(path: &std::path::Path, from: u64, limit: u64) -> String
     };
     use std::io::{Read, Seek};
     let length = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let _ = file.seek(io::SeekFrom::Start(length.saturating_sub(limit).max(from)));
+    if length <= from {
+        return String::new();
+    }
+    if file
+        .seek(io::SeekFrom::Start(length.saturating_sub(limit).max(from)))
+        .is_err()
+    {
+        return String::new();
+    }
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).trim().to_string()
