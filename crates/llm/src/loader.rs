@@ -175,6 +175,8 @@ pub enum LoadError {
     },
     #[error("tensor `{0}` not found in load plan")]
     MissingTensor(String),
+    #[error("prefetch worker panicked reading tensor `{tensor}`: {message}")]
+    PrefetchWorkerPanicked { tensor: String, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, LoadError>;
@@ -7026,9 +7028,22 @@ impl TensorPrefetcher {
             };
 
             let t_read = std::time::Instant::now();
-            let res = plan
-                .read_tensor_bytes_with_lora(ck, lora, &name, &mut buf[..nbytes])
-                .map(|()| buf);
+            // A panic here must still clear `in_progress` and wake the consumer, or
+            // `take_or_claim` waits forever and `Load` never replies.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plan.read_tensor_bytes_with_lora(ck, lora, &name, &mut buf[..nbytes])
+            }))
+            .unwrap_or_else(|payload| {
+                Err(LoadError::PrefetchWorkerPanicked {
+                    tensor: name.clone(),
+                    message: payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "non-string panic payload".to_owned()),
+                })
+            })
+            .map(|()| buf);
             let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.disk_to_host_ns
                 .fetch_add(read_ns, std::sync::atomic::Ordering::Relaxed);
@@ -13700,5 +13715,93 @@ mod tests {
         assert_eq!(compute_prefetch_budget_bytes(512 * 1024 * 1024), 0);
         assert_eq!(compute_prefetch_budget_bytes(0), 0);
         assert_eq!(compute_prefetch_budget_bytes(i64::MAX), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tensor_prefetcher_worker_panic_surfaces_as_typed_load_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::shared(dir.path()).expect("open store");
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        for idx in 0..4usize {
+            chunk.resize(chunk.len().next_multiple_of(4096), 0);
+            let offset = chunk.len() as u64;
+            chunk.extend(std::iter::repeat_n(idx as u8, 16_384));
+            tensors.push(Tensor {
+                key: format!("blk.{idx}.attn_norm.weight"),
+                dtype: Dtype::F32,
+                shape: vec![4096],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: 16_384,
+                }),
+            });
+        }
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            serde_json::json!({"type": "STRING", "value": "qwen3"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(gguf_kv));
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).expect("checkpoint");
+        let mut plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder")).expect("plan");
+        // Corrupt one entry so the real read path panics in the worker (`info.ne[0]` on an empty
+        // shape inside the Q/K row permutation).
+        let poisoned = plan.tensors[2].llama_name.clone();
+        plan.tensors[2].ne.clear();
+        plan.tensors[2].permute_heads = Some(2);
+
+        // Before the fix the consumer waited on `ready_cv` forever; the watchdog turns that hang
+        // into a test failure instead of a stuck CI job.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let expected = poisoned.clone();
+        std::thread::spawn(move || {
+            let prefetcher = TensorPrefetcher::new(2, 1024 * 1024);
+            let outcome = prefetcher.run_scoped(&ck, &plan, None, || {
+                // Let the workers claim every tensor so none is taken back for a direct read.
+                while !prefetcher.state.lock().unwrap().queue.is_empty() {
+                    std::thread::yield_now();
+                }
+                let mut poisoned_err = None;
+                for t in &plan.tensors {
+                    match prefetcher.take_or_claim(&plan, &t.llama_name) {
+                        Some(Ok(buf)) => prefetcher.recycle_buf(buf),
+                        Some(Err(err)) => {
+                            assert_eq!(t.llama_name, expected, "unexpected error: {err}");
+                            poisoned_err = Some(err);
+                        }
+                        None => panic!("{} was not prefetched", t.llama_name),
+                    }
+                }
+                poisoned_err
+            });
+            let _ = tx.send(outcome);
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("consumer hung or panicked after a prefetch worker panic")
+            .expect("poisoned tensor must surface an error");
+        assert!(
+            matches!(&err, LoadError::PrefetchWorkerPanicked { tensor, .. } if *tensor == poisoned),
+            "{err}"
+        );
     }
 }
