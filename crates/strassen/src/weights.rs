@@ -347,6 +347,16 @@ impl PinnedSlabRegistry {
     pub fn evict_all(&self, exclude_owner: Option<&str>) -> usize {
         self.evict_to_fit(usize::MAX, exclude_owner)
     }
+
+    /// Evict pinned slabs matching any owner in `owners` while sparing any in `exclude_owners`.
+    pub fn evict_matching_owners_excluding(&self, owners: &[&str], exclude_owners: &[&str]) -> usize {
+        if owners.is_empty() { return 0; }
+        self.live_entries().into_iter().filter(|e| {
+            e.pinned_bytes() > 0
+                && owners.iter().any(|o| e.matches_exclude(o))
+                && !exclude_owners.iter().any(|ex| e.matches_exclude(ex))
+        }).fold(0usize, |freed, e| freed.saturating_add(e.evict_pinned()))
+    }
 }
 
 #[inline]
@@ -392,6 +402,14 @@ pub fn evict_pinned_host_slabs_to_fit_excluding_any(
     exclude_owners: &[&str],
 ) -> usize {
     global_pinned_slab_registry().evict_to_fit_excluding_any(target_free_bytes, exclude_owners)
+}
+
+/// Evict pinned host-RAM slabs matching any prefix in `owners` while sparing `exclude_owners`.
+pub fn evict_pinned_host_slabs_for_owners_excluding(owners: &[&str], exclude_owners: &[&str]) -> usize {
+    let freed = global_pinned_slab_registry().evict_matching_owners_excluding(owners, exclude_owners);
+    #[cfg(feature = "cuda")]
+    if freed > 0 { varena_bind::prune_shared_pinned_host_weight_cache_if_init(); }
+    freed
 }
 
 /// Evict ALL demoted/streamed pinned host-RAM slabs globally, degrading cleanly to
@@ -3314,6 +3332,12 @@ pub mod varena_bind {
     /// returning exact bytes released back to the OS and [`super::GlobalPinnedHostBudget`].
     pub fn clear_shared_pinned_host_weight_cache() -> usize {
         global_shared_pinned_host_weight_cache().clear()
+    }
+
+    pub(super) fn prune_shared_pinned_host_weight_cache_if_init() {
+        if let Some(cache) = GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE.get() {
+            let _ = cache.prune_empty_unreferenced();
+        }
     }
 
     /// Shared handle between [`BoundBlockRegion`] and [`DirectChunkSource`] allowing both
@@ -7586,6 +7610,23 @@ mod tests {
         assert_eq!(reg.evict_to_fit_excluding_any(6 * mib, &["cccc3333"]), 6 * mib);
         assert!(!slot_b.is_present());
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn evict_matching_owners_excluding_drops_failed_owner_and_preserves_siblings() {
+        let mib = 1024usize * 1024;
+        let (budget, reg) = (GlobalPinnedHostBudget::with_limit(20 * mib), PinnedSlabRegistry::new());
+        let mk = |sha: &str, bytes: usize| {
+            let s = Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(direct_pinned_owner_tag(sha, "transformer", "denoise"), bytes));
+            reg.register(Arc::downgrade(&s) as Weak<dyn EvictablePinnedEntry>);
+            s.set(Arc::new(budget.try_reserve(bytes).unwrap()));
+            s
+        };
+        let (slot_failed, slot_sibling) = (mk("aaaa1111", 6 * mib), mk("bbbb2222", 5 * mib));
+        assert_eq!(reg.evict_matching_owners_excluding(&["aaaa1111"], &["bbbb2222"]), 6 * mib);
+        assert!(!slot_failed.is_present() && slot_sibling.is_present() && budget.used_bytes() == 5 * mib);
+        assert_eq!(reg.evict_matching_owners_excluding(&["bbbb2222"], &["bbbb2222"]), 0);
+        assert!(slot_sibling.is_present());
     }
 
     #[test]

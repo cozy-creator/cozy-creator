@@ -58,12 +58,10 @@ use crate::model_need::{
 use crate::worker_state::WorkerState;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
     DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
-    ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile,
-    query_physical_gpu_uuid,
+    LlmSidecarResidency, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
+    RegimeWeightProfile, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -5338,28 +5336,10 @@ impl ExecutorSession {
             .fold(0u64, u64::saturating_add);
         let mut exclude_owners: Vec<&str> = Vec::new();
         if let Some(ex) = exclude {
-            exclude_owners.push(ex);
             if let Some(loaded) = self.constructions.get(ex) {
-                exclude_owners.push(loaded.primary_checkpoint.id().sha256.as_str());
-                for opt_ck in [
-                    &loaded.vae_checkpoint,
-                    &loaded.audio_vae_checkpoint,
-                    &loaded.pdd8_checkpoint,
-                    &loaded.regenerate_lora_checkpoint,
-                    &loaded.connectors_checkpoint,
-                    &loaded.text_connector_checkpoint,
-                    &loaded.flash_vsr_checkpoint,
-                    &loaded.latent_upsampler_checkpoint,
-                    &loaded.vocoder_checkpoint,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    exclude_owners.push(opt_ck.id().sha256.as_str());
-                }
-                for slot in loaded.slots.values() {
-                    exclude_owners.push(slot.checkpoint.id().sha256.as_str());
-                }
+                collect_construction_pinned_owners(ex, loaded, &mut exclude_owners);
+            } else {
+                exclude_owners.push(ex);
             }
         }
         if retained > budget || budget == 0 {
@@ -5455,6 +5435,83 @@ impl ExecutorSession {
         }
         if let Some(client) = self.llm_client_cache.take() {
             drop(client);
+        }
+    }
+
+    /// Immediately release GPU and host-RAM residency when an `Invoke` settles as `failed` or
+    /// `canceled` (`P1.2`), keeping the lightweight `LoadedConstruction` header loaded (`Cold`)
+    /// so Engine's `loaded` set stays in sync with zero lingering VRAM, pinned slabs, or idle TE.
+    fn release_residency_on_failed_or_cancelled_settle(&mut self, construction: &str, active_devices: &[i32]) {
+        self.prewarm.release(construction);
+        let Some(loaded) = self.constructions.get(construction) else { return; };
+        let te_key = |c: &LoadedConstruction| c.text_encoder_binding.as_ref().map(|(s, _, comp)| {
+            llm_construction_name(s, Some(comp.as_str()), c.text_encoder_weights_fingerprint.as_deref())
+        });
+        let (mut target_ref, mut sibling_ref) = (Vec::new(), Vec::new());
+        collect_construction_pinned_owners(construction, loaded, &mut target_ref);
+        let target_owners: Vec<String> = target_ref.into_iter().map(str::to_owned).collect();
+        let (te_construction, mut te_shared) = (te_key(loaded), false);
+        for (other_name, other) in &self.constructions {
+            if other_name == construction || !other.warm_runner.is_occupied() { continue; }
+            collect_construction_pinned_owners(other_name, other, &mut sibling_ref);
+            te_shared |= te_construction.is_some() && te_key(other) == te_construction;
+        }
+        let sibling_owners: Vec<String> = sibling_ref.into_iter().map(str::to_owned).collect();
+        let unshared_te = te_construction.filter(|_| !te_shared);
+
+        let session_devs = parse_all_cuda_devices(&self.devices);
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        let engine_devs: Vec<i32> = loaded.warm_runner.resident_engines().iter().map(|e| e.device_ordinal()).collect();
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        let engine_devs: Vec<i32> = Vec::new();
+        let mut target_devs = construction_target_devices(&engine_devs, loaded.warm_runner.cached_key().map(|k| k.device), &session_devs);
+        for d in active_devices.iter().copied().chain(
+            self.vram_authority.device_contexts().into_iter().filter(|c| c.model(construction).is_some()).map(|c| c.gpu_id()),
+        ) { if !target_devs.contains(&d) { target_devs.push(d); } }
+        let peak = loaded.default_peak_vram_bytes();
+        // Drop runner first so VMM WeightRegions unmap & SharedPinnedSlot Arcs become sole owners.
+        let evicted_runner_dev = loaded.warm_runner.clear();
+        if let Some(dev) = evicted_runner_dev && !target_devs.contains(&dev) { target_devs.push(dev); }
+
+        let target_refs: Vec<&str> = target_owners.iter().map(String::as_str).collect();
+        let sibling_refs: Vec<&str> = sibling_owners.iter().map(String::as_str).collect();
+        let freed_pinned = if sibling_refs.is_empty() {
+            strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[])
+        } else {
+            strassen::internal::weights::evict_pinned_host_slabs_for_owners_excluding(&target_refs, &sibling_refs)
+        };
+        let poisoned = self.is_cuda_poisoned();
+        for &dev in &target_devs {
+            let other_gpu = self.constructions.iter().any(|(n, c)| {
+                n != construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
+                    && c.warm_runner.cached_key().is_none_or(|k| k.device == dev)
+            });
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            if !poisoned {
+                if !other_gpu { let _ = self.shared_flux2_vae.clear_device(dev); reclaim_gpu_idle(dev); }
+                else { let _ = crate::gpu_residency::reclaim_after_eviction(dev); }
+            }
+            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
+            if !poisoned {
+                if !other_gpu {
+                    dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
+                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                    { let _ = dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false); }
+                } else if let Some(ref te) = unshared_te {
+                    dev_llm.release_idle_constructions(dev, std::slice::from_ref(te));
+                }
+            }
+            if let Some(ctx) = self.vram_authority.device(dev) {
+                ctx.set_model_residency(construction, ModelResidencyTier::Cold, 0, peak, 0, 0);
+                if let Some(snap) = dev_llm.last_memory_snapshot() { ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight()); }
+                else { ctx.update_llm_residency(LlmSidecarResidency::default()); }
+            }
+        }
+        if !poisoned && !self.has_active_gpu_construction() { self.evict_idle_llm_client_if_quiescent(); }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if !target_devs.is_empty() { self.sync_vram_authority_for_devices(&target_devs); }
+        if evicted_runner_dev.is_some() || freed_pinned > 0 {
+            tracing::info!(construction = %construction, devices = ?target_devs, evicted_runner = evicted_runner_dev.is_some(), freed_pinned_host_mib = freed_pinned >> 20, "released GPU and host residency on failed/cancelled invoke settle");
         }
     }
 
@@ -5976,6 +6033,12 @@ impl ExecutorSession {
 
         let mut res = self.on_invoke_inner(invoke, writer);
         self.preview_deadlines.remove(&request_id);
+        drop(_yield_guard);
+        if let Ok(ref frame) = res
+            && invoke_settled_failed_or_cancelled(frame)
+        {
+            self.release_residency_on_failed_or_cancelled_settle(&construction, &active_devices);
+        }
 
         if let Ok(ref mut frame) = res {
             let dispatch_delta = telemetry_scope.snapshot();
@@ -7517,6 +7580,26 @@ impl ExecutorSession {
         self.prepare_and_admit_dry_run_tape_for_rank(tape, profile, target_devs, target_devs.len().max(1), 0, construction, request_id)
             .map(|(p, r, g, reg, _)| (p, r, g, reg)).map_err(|(e, _, _)| e)
     }
+}
+
+fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConstruction, out: &mut Vec<&'a str>) {
+    out.push(name);
+    out.push(loaded.primary_checkpoint.id().sha256.as_str());
+    for opt_ck in [
+        &loaded.vae_checkpoint, &loaded.audio_vae_checkpoint, &loaded.pdd8_checkpoint,
+        &loaded.regenerate_lora_checkpoint, &loaded.connectors_checkpoint, &loaded.text_connector_checkpoint,
+        &loaded.flash_vsr_checkpoint, &loaded.latent_upsampler_checkpoint, &loaded.vocoder_checkpoint,
+    ].into_iter().flatten() {
+        out.push(opt_ck.id().sha256.as_str());
+    }
+    for slot in loaded.slots.values() {
+        out.push(slot.checkpoint.id().sha256.as_str());
+    }
+}
+
+fn invoke_settled_failed_or_cancelled(frame: &Frame) -> bool {
+    !frame.poisoned.is_empty()
+        || frame.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
 }
 
 fn execution_regime_name(regime: varena::ExecutionRegime) -> &'static str {
@@ -19938,5 +20021,103 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(warm_f.execution["gpus"][0]["attention"]["kernels"][0]["compile_ms"].as_f64(), Some(0.0));
         assert!((conv_f.execution["gpus"][0]["kernels"][0]["compile_ms"].as_f64().unwrap() - 8.5).abs() < 1e-6);
         strassen::engine::set_default_cudnn_cache_dir(None);
+    }
+
+    #[test]
+    fn invoke_settled_failed_or_cancelled_classifies_terminal_outcomes() {
+        let mk = |t: &str| Frame {
+            reply: "invoke".into(), ok: true, quiescent: true,
+            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+            ..Frame::default()
+        };
+        assert!(invoke_settled_failed_or_cancelled(&mk("failed")) && invoke_settled_failed_or_cancelled(&mk("canceled")));
+        assert!(invoke_settled_failed_or_cancelled(&Frame { poisoned: "sticky cuda fault".into(), ..Frame::default() }));
+        assert!(!invoke_settled_failed_or_cancelled(&mk("succeeded")) && !invoke_settled_failed_or_cancelled(&mk("completed")) && !invoke_settled_failed_or_cancelled(&mk("refused")));
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn failed_and_cancelled_invoke_release_gpu_and_host_residency_at_settle_and_admit_next_run() {
+        use crate::warm_cache::WarmRunnerKey;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        struct FixedWsResolver(u64);
+        impl WorkspaceResolver for FixedWsResolver {
+            fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Resolved(self.0) }
+        }
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (dir.path().join("a.cozytensors"), dir.path().join("b.cozytensors"));
+        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB))
+            .with_test_workspace_resolver(Arc::new(FixedWsResolver(256 * MIB)));
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        (start.application, start.gpu_memory_limit) = ("minimax-h3".into(), None);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+            let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
+            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+        }
+        let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
+        assert_ne!(sha_a, sha_b);
+        let key_a = WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
+        session.constructions["model-a"].warm_runner.insert(key_a.clone(), ());
+        let gpu0 = session.vram_authority.get_or_create_device(0, 24 * GIB);
+        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 21 * GIB, 21 * GIB, 16 * GIB, 1);
+        assert!(gpu0.snapshot().accounted_free_vram_bytes < 4 * GIB);
+        let slab_bytes = 8 * (MIB as usize);
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes);
+        let reg_slab = |sha: &str, b: &strassen::internal::weights::GlobalPinnedHostBudget| {
+            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
+            strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
+            s.set(Arc::new(b.try_reserve(slab_bytes).expect("fill host budget")));
+            s
+        };
+        let slot_a = reg_slab(&sha_a, &host_budget);
+        assert!(host_budget.try_reserve(slab_bytes).is_none());
+
+        // 1. Failed run releases warm runner, GPU authority, pinned host slabs & emits Cold report at settle.
+        assert!(session.handle_command(make_test_prepare("req-a-fail", "model-a", "generate", json!({"prompt": "storm", "duration_s": 5, "turbo": false}))).unwrap().ok);
+        let Command::Invoke(mut inv_fail) = sample_invoke_command("req-a-fail", &dir.path().join("s1")) else { unreachable!() };
+        (inv_fail.construction, inv_fail.entrypoint, inv_fail.target_devices, inv_fail.display_limit) = ("model-a".into(), "generate".into(), vec![0], vec![512 * MIB]);
+        let mut wire = Vec::new();
+        let reply = session.handle_command_with_writer(Command::Invoke(inv_fail), &mut wire).unwrap().unwrap();
+        assert_eq!(reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("failed"));
+        assert!(session.constructions["model-a"].warm_runner.residency().is_none() && !slot_a.is_present() && host_budget.used_bytes() == 0);
+        assert_eq!((gpu0.snapshot().gpu_model_count, gpu0.snapshot().model_weight_vram_bytes, gpu0.snapshot().host_ram_models_bytes), (0, 0, 0));
+        assert!(reply.resident_models.as_deref().unwrap_or(&[]).iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold));
+        let (mut rdr, mut saw_cold) = (Cursor::new(wire), false);
+        while let Some(raw) = read_frame(&mut rdr).unwrap() {
+            let f: Frame = serde_json::from_slice(&raw).unwrap();
+            if f.event == Some(Event::ResidencyReport) { saw_cold |= f.gpu_residency[0].resident_models.iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold); }
+        }
+        assert!(saw_cold);
+
+        // Second run immediately claims freed host RAM + 20 GiB GPU VRAM and succeeds admission.
+        let _run_b_host = host_budget.try_reserve(slab_bytes).expect("second run must claim freed host RAM");
+        session.apply_invoke_display_limit(&[], &[0]);
+        assert!(gpu0.snapshot().accounted_free_vram_bytes >= 20 * GIB);
+        let _admitted = session.vram_authority.admit_and_reserve_plan(&[0], &unit_plan(4 * GIB, 16 * GIB), "req-b", &BTreeSet::from(["model-b".to_owned()]), &[]).expect("second run must succeed");
+        drop((_admitted, _run_b_host));
+
+        // 2. Cancelled run (`hunyuan_cancel`) releases its own residency while sparing healthy siblings.
+        session.constructions["model-a"].warm_runner.insert(key_a, ());
+        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
+        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 2);
+        gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 3);
+        let host_budget2 = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
+        slot_a.set(Arc::new(host_budget2.try_reserve(slab_bytes).unwrap()));
+        let slot_b = reg_slab(&sha_b, &host_budget2);
+        assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel", "duration_s": 5, "turbo": false}))).unwrap().ok);
+        assert!(session.handle_command(Command::Cancel(Cancel { request_id: "req-a-cancel".into() })).is_none());
+        let Command::Invoke(mut inv_cancel) = sample_invoke_command("req-a-cancel", &dir.path().join("s2")) else { unreachable!() };
+        (inv_cancel.construction, inv_cancel.entrypoint, inv_cancel.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
+        let cancel_reply = session.handle_command(Command::Invoke(inv_cancel)).unwrap();
+        assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
+        assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (None, Some(WarmResidency::Gpu)));
+        assert!(!slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 1 && gpu0.snapshot().model_weight_vram_bytes == 8 * GIB);
     }
 }

@@ -2335,6 +2335,22 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         Ok(())
     }
 
+    /// Synchronously release `constructions` (or `"*"`) via `Command::Release` + `Command::Hello`,
+    /// dropping both GPU weights and `PinnedGgufHostCache` host RAM.
+    pub fn release_constructions_with_snapshot(&mut self, constructions: &[String]) -> Result<Option<LlmMemorySnapshot>> {
+        if !self.started || constructions.is_empty() { return Ok(self.last_memory_snapshot.clone()); }
+        write_frame(&mut self.stream, &Command::Release(Release { constructions: constructions.to_vec() }))
+            .map_err(|e| Error::TextEncoder(format!("failed to send cozy-llama Release: {e}")))?;
+        let snapshot = self.query_memory_snapshot()?;
+        if constructions.iter().any(|c| c == "*" || c == &self.construction) {
+            (self.loaded, self.mmproj_loaded, self.loaded_vram_bytes) = (false, false, 0);
+            (self.loaded_snapshot, self.loaded_store, self.loaded_component) = (None, None, None);
+            (self.loaded_lora_snapshot, self.loaded_lora_store, self.loaded_lora_component) = (None, None, None);
+            self.loaded_weights_fingerprint = None;
+        }
+        Ok(snapshot)
+    }
+
     /// Synchronously demote a single loaded construction from GPU VRAM to host RAM via
     /// `Command::Map(Level::Ram)` before loading a replacement model on a single-slot daemon.
     ///
@@ -2516,6 +2532,15 @@ impl CozyLlamaClient<LocalStream> {
         client.endpoint_path = Some(endpoint.to_path_buf());
         client.handshake_inner(None, None, None, None)?;
         client.unload_to_ram_with_snapshot()
+    }
+
+    /// Connect to a shared `cozy-llama` IPC endpoint and release `constructions` (GPU + host RAM).
+    pub fn release_endpoint_constructions_with_snapshot(endpoint: &Path, devices: &str, constructions: &[String]) -> Result<Option<LlmMemorySnapshot>> {
+        let stream = connect_local_stream(endpoint).map_err(Error::Io)?;
+        let mut client = Self::from_stream_with_devices(stream, devices.to_owned(), String::new(), DEFAULT_LLM_MAX_OUTPUT_BYTES, None);
+        client.endpoint_path = Some(endpoint.to_path_buf());
+        client.handshake_inner(None, None, None, None)?;
+        client.release_constructions_with_snapshot(constructions)
     }
 
     /// Non-spawning probe for an already-running shared `cozy-llama` daemon listening at
@@ -3839,7 +3864,7 @@ impl SharedLlmClientCache {
             let vram = snap.authoritative_vram_bytes().unwrap_or(0);
             self.loaded_vram_bytes.store(vram, Ordering::Release);
             let rss = snap.authoritative_host_ram_bytes();
-            if rss > 0 {
+            if rss > 0 || snap.loaded_constructions == 0 {
                 self.live_host_ram_bytes.store(rss, Ordering::Release);
             }
             let mut tes = self
@@ -3855,6 +3880,7 @@ impl SharedLlmClientCache {
             vram
         } else {
             self.loaded_vram_bytes.store(0, Ordering::Release);
+            self.live_host_ram_bytes.store(0, Ordering::Release);
             self.warm_resident_tes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4150,6 +4176,48 @@ impl SharedLlmClientCache {
             && let Some(pid) = c.daemon_pid()
         {
             *shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = Some((ep.to_path_buf(), pid));
+        }
+    }
+
+    /// Release `constructions` (or `"*"`) on any idle cached or detached shared `cozy-llama`
+    /// daemon, dropping both GPU weights and `PinnedGgufHostCache` host RAM.
+    pub fn release_idle_constructions(&self, device: i32, constructions: &[String]) {
+        if constructions.is_empty() || self.in_flight.load(Ordering::Acquire) > 0 { return; }
+        let taken = {
+            let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_flight.load(Ordering::Acquire) > 0 { return; }
+            let t = g.take();
+            if t.is_some() { self.child_pid.store(0, Ordering::Release); }
+            t
+        };
+        if let Some(mut client) = taken {
+            let (pid, is_private) = (client.daemon_pid().unwrap_or(0), !client.is_shared_daemon());
+            if let Ok(snap) = client.release_constructions_with_snapshot(constructions) {
+                self.record_memory_snapshot(snap);
+                let drop_outside = {
+                    let mut r = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.in_flight.load(Ordering::Acquire) == 0 && r.is_none() {
+                        self.child_pid.store(pid, Ordering::Release);
+                        self.loaded_vram_bytes.store(client.loaded_vram_bytes(), Ordering::Release);
+                        *r = Some(client);
+                        None
+                    } else { Some(client) }
+                };
+                drop(drop_outside);
+            } else {
+                drop(client);
+                if is_private || self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
+            }
+            return;
+        }
+        if device >= 0 && let Some((ep, _)) = self.shared_daemon_target() && self.in_flight.load(Ordering::Acquire) == 0 {
+            if let Ok(snap) = CozyLlamaClient::release_endpoint_constructions_with_snapshot(&ep, &format!("cuda:{device}"), constructions) {
+                self.record_memory_snapshot(snap);
+            } else {
+                let mut g = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_ref().is_some_and(|(p, _)| p == &ep) { *g = None; }
+                if self.in_flight.load(Ordering::Acquire) == 0 { self.record_memory_snapshot(None); }
+            }
         }
     }
 

@@ -3069,8 +3069,10 @@ impl Pool {
             }
         }
         drop(models);
-        for (ord, pid) in resident_ordinals {
-            self.note_resident_vram(ord, Some(pid), construction, vram_bytes);
+        if vram_bytes > 0 {
+            for (ord, pid) in resident_ordinals {
+                self.note_resident_vram(ord, Some(pid), construction, vram_bytes);
+            }
         }
     }
 
@@ -5279,14 +5281,21 @@ impl Pool {
         let reply = grant.execute_gang_with_stderr_end(payload);
         drop(_permanent_gpu_guard);
         engine.set_liveness(id, None);
+        let reply_settled_failed_or_canceled = reply.as_ref().is_ok_and(|(f, _)| {
+            !f.poisoned.is_empty()
+                || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
+        });
         self.sync_permanent_rank_models(
             &rank_identities,
             &ordinals,
             &plan.construction,
             &manifests,
-            plan_gpu_bytes(&plan),
+            if reply_settled_failed_or_canceled { 0 } else { plan_gpu_bytes(&plan) },
             weightless_load && reply.is_ok(),
         );
+        if reply_settled_failed_or_canceled {
+            for &ord in &ordinals { self.remove_resident_vram_on(ord as usize, None, &plan.construction); }
+        }
         // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
         let (reply, primary_stderr_end) = match reply {
             Ok(pair) => pair,
@@ -5378,6 +5387,26 @@ impl Pool {
                 &m,
                 snapshot,
             );
+            if ordinals.len() > 1 && !snapshot.iter().any(|r| {
+                r.construction == plan.construction
+                    && matches!(r.tier, executor_api::ResidencyTier::Gpu | executor_api::ResidencyTier::Ram)
+            }) {
+                for &ord in &ordinals { self.remove_resident_vram_on(ord as usize, None, &plan.construction); }
+            }
+        } else if reply_settled_failed_or_canceled {
+            let key = ConstructionLaneKey::new(&plan.construction, start_ord);
+            {
+                let mut levels = self.levels.lock().unwrap();
+                if levels.get(&key).is_some_and(|e| e.owner == birth) { levels.remove(&key); }
+            }
+            for (gpu, inc, _) in &rank_identities {
+                if *inc > 0 {
+                    let rem = self.scheduler.gpu_status_overlays().get(gpu)
+                        .map(|ov| ov.warm_models.iter().filter(|m| m.as_str() != plan.construction.as_str()).cloned().collect())
+                        .unwrap_or_default();
+                    self.scheduler.update_warm_models(gpu.clone(), *inc, rem);
+                }
+            }
         }
         self.note_decisions(id, primary_pid, &lane_str, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
@@ -5622,14 +5651,18 @@ impl Pool {
             cancel.disable();
         }
         let birth = worker.executor.birth.clone();
+        let succeeded = res.as_ref().is_ok_and(Option::is_some);
         let can_keep = res.is_ok()
             && !uses_custom_gpu
-            && (degree == 0 || is_llm)
+            && (degree == 0 || (is_llm && succeeded))
             && worker.executor.is_alive()
             && !self.stopped.load(Ordering::Acquire);
         match res {
             Ok(mut post) => {
                 self.return_or_end_standalone(worker, is_llm && !uses_custom_gpu, !can_keep);
+                if !can_keep && degree > 0 {
+                    self.refresh_nvml_free_after_standalone_evict(start);
+                }
                 if let Some(g) = grant {
                     g.finish(true, "");
                 }
