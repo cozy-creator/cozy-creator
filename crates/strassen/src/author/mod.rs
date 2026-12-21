@@ -17,13 +17,14 @@
 #![forbid(unsafe_code)]
 
 pub mod child;
+pub mod facade;
+pub mod host_tensor;
 pub mod net;
 pub mod pipeline;
 pub mod rope;
 pub mod sampler;
-pub mod tiling;
-pub mod host_tensor;
 pub mod session;
+pub mod tiling;
 pub mod weights;
 
 pub use child::{
