@@ -66,7 +66,7 @@ use strassen_model::{
     Result, RunCtx, SlotPool, TextEncodeRequest, WeightSlots,
 };
 
-use crate::runner::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
+use crate::embed::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
 use crate::{
     EncodedReferences, FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE, FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
     FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS,

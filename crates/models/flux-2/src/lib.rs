@@ -11,9 +11,9 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod embed;
 pub mod plugin;
 pub mod reference;
-pub mod runner;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1559,10 +1559,10 @@ impl Flux2Transformer {
         ctx.begin_step();
 
         // 1. Pinned shared prefix: time/guidance embedders, shared AdaLN modulations, input projs.
-        let t_bytes = runner::timestep_sinusoidal_bf16(timestep, td);
+        let t_bytes = embed::timestep_sinusoidal_bf16(timestep, td);
         ctx.upload_bf16_into(&mut state.t_sin, &t_bytes)?;
         if let (Some(g), Some(g_sin)) = (guidance, state.g_sin.as_mut()) {
-            let g_bytes = runner::timestep_sinusoidal_bf16(g, td);
+            let g_bytes = embed::timestep_sinusoidal_bf16(g, td);
             ctx.upload_bf16_into(g_sin, &g_bytes)?;
         }
 
@@ -1832,10 +1832,10 @@ impl Flux2Transformer {
         ctx.begin_step();
 
         // 1. Pinned shared prefix: time/guidance embedders, shared AdaLN modulations, input projs.
-        let t_bytes = runner::timestep_sinusoidal_bf16(timestep, td);
+        let t_bytes = embed::timestep_sinusoidal_bf16(timestep, td);
         ctx.upload_bf16_into(&mut t_sin, &t_bytes)?;
         if let (Some(g), Some(g_slot)) = (guidance, g_sin.as_mut()) {
-            let g_bytes = runner::timestep_sinusoidal_bf16(g, td);
+            let g_bytes = embed::timestep_sinusoidal_bf16(g, td);
             ctx.upload_bf16_into(g_slot, &g_bytes)?;
         }
 
@@ -2774,6 +2774,38 @@ mod tests {
                 entry.quantizable,
                 "FLUX.2 {key} must accept quantized checkpoints (e.g. flux-2-dev@0.1.0 Int8ConvRot)"
             );
+        }
+    }
+
+    #[test]
+    fn synthetic_bf16_weights_pack_all_variants_cleanly() {
+        use strassen::weights::CheckpointResolver;
+        for (config, expected_blocks, expected_tensors) in [
+            (Flux2Config::klein_4b(), 25, 9 + 5 * 16 + 20 * 4),
+            (Flux2Config::klein_9b(), 32, 9 + 8 * 16 + 24 * 4),
+            (Flux2Config::dev(), 56, 331),
+        ] {
+            let weights = CheckpointResolver::synthetic_bf16(&Flux2Model::new(config)).unwrap();
+            assert_eq!(weights.blocks.len(), expected_blocks);
+            assert_eq!(weights.total_tensors, expected_tensors);
+            assert_eq!(weights.pinned.aligned_bytes % 256, 0);
+            for b in &weights.blocks {
+                assert_eq!(b.aligned_bytes % 256, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_int8_convrot_cuts_stored_weight_bytes_by_nearly_half() {
+        use strassen::weights::CheckpointResolver;
+        let model = Flux2Model::klein_4b();
+        let bf16 = CheckpointResolver::synthetic_bf16(&model).unwrap();
+        let int8 = CheckpointResolver::synthetic_int8_convrot(&model).unwrap();
+        assert_eq!(int8.blocks.len(), 25);
+        assert_eq!(int8.dominant_lane, strassen::QuantLane::Int8ConvRot);
+        assert!(int8.total_stored_bytes * 2 < bf16.total_stored_bytes * 11 / 10);
+        for b in &int8.blocks {
+            assert_eq!(b.aligned_bytes % 256, 0);
         }
     }
 }
