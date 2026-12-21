@@ -252,7 +252,7 @@ pub struct VideoFaceIdReport {
     pub missed_face_frames: usize,
     /// Number of keyframes with more detected faces than the expected reference face count.
     pub extra_face_frames: usize,
-    /// Fraction of sampled keyframes with a detected, scored face (`detected_frames / sampled_frames`).
+    /// Fraction of expected face observations matched across sampled frames.
     pub face_detection_coverage: f64,
     /// Mean cosine similarity across keyframes where a face was detected (`None` if 0 detected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -592,11 +592,13 @@ pub fn compute_video_face_id_report<D: FaceDetector, E: FaceEmbedder>(
     let mut per_frame_sims = Vec::with_capacity(targets.len());
     let mut per_frame_face_counts = Vec::with_capacity(targets.len());
     let mut expected_faces: Option<usize> = None;
+    let mut matched_faces = 0usize;
     for frame in targets {
         let score = scorer.score_pair(anchor, frame);
         if expected_faces.is_none() && score.ref_faces_detected > 0 {
             expected_faces = Some(score.ref_faces_detected);
         }
+        matched_faces += score.matched_pairs.len();
         per_frame_face_counts.push(score.out_faces_detected);
         per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
     }
@@ -605,6 +607,7 @@ pub fn compute_video_face_id_report<D: FaceDetector, E: FaceEmbedder>(
         per_frame_sims,
         per_frame_face_counts,
         expected_faces.unwrap_or(1),
+        matched_faces,
         motion_amplitude,
         is_static_video,
     )
@@ -633,11 +636,13 @@ pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
     let mut per_frame_sims = Vec::with_capacity(frames.len());
     let mut per_frame_face_counts = Vec::with_capacity(frames.len());
     let mut expected_faces: Option<usize> = None;
+    let mut matched_faces = 0usize;
     for frame in frames {
         let score = scorer.score_multi_ref(anchor_refs, frame);
         if expected_faces.is_none() && score.ref_faces_detected > 0 {
             expected_faces = Some(score.ref_faces_detected);
         }
+        matched_faces += score.matched_pairs.len();
         per_frame_face_counts.push(score.out_faces_detected);
         per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
     }
@@ -646,6 +651,7 @@ pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
         per_frame_sims,
         per_frame_face_counts,
         expected_faces.unwrap_or(1),
+        matched_faces,
         motion_amplitude,
         is_static_video,
     )
@@ -675,6 +681,7 @@ fn finalize_video_face_id_report(
     per_frame_similarities: Vec<Option<f64>>,
     per_frame_face_counts: Vec<usize>,
     expected_faces: usize,
+    matched_faces: usize,
     motion_amplitude: f64,
     is_static_video: bool,
 ) -> VideoFaceIdReport {
@@ -696,7 +703,9 @@ fn finalize_video_face_id_report(
         .iter()
         .filter(|&&count| count > expected)
         .count();
-    let coverage = (detected_frames as f64) / (sampled_frames as f64);
+    // Per-frame similarity already includes zero for unmatched reference faces.
+    // Coverage is reported separately so a partial group is never penalized twice.
+    let coverage = matched_faces as f64 / (expected as f64 * sampled_frames as f64);
     let mean_detected_similarity = if detected_frames > 0 {
         Some(round4(detected_sum / (detected_frames as f64)))
     } else {

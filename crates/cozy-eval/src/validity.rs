@@ -261,6 +261,9 @@ impl ItemEvalScore {
         if self.is_human
             && let Some(ref fid) = self.face_id
         {
+            if matches!(fid.status, FaceIdStatus::Error(_)) {
+                flags.insert(FailureFlag::JudgeError);
+            }
             if fid.status == FaceIdStatus::MissingFaceInOutput {
                 flags.insert(FailureFlag::MissingFace);
             }

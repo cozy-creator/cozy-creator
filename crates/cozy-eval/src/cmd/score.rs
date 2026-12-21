@@ -767,7 +767,7 @@ impl ScoreArgs {
             protocol.vlm_preset = parsed_vlm_preset.as_str().to_owned();
         }
         protocol.face_id_backend = if face_scorer.is_some() {
-            "native-strassen-yunet-arcface".to_owned()
+            "native-strassen-yunet-arcface-coverage-v2".to_owned()
         } else {
             "disabled".to_owned()
         };
