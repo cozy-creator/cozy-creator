@@ -2388,6 +2388,25 @@ impl PluginHost {
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
+            let step_verify_mode = run_ctx.policies().step_verification_mode;
+            let mut mode_engines = lease.session.engines();
+            if !mode_engines.iter().any(|e| Arc::ptr_eq(e, &primary_engine)) {
+                mode_engines.push(Arc::clone(&primary_engine));
+            }
+            for eng in &mode_engines {
+                eng.set_step_verification_mode(step_verify_mode);
+            }
+            struct StepVerificationModeGuard(Vec<Arc<Engine>>);
+            impl Drop for StepVerificationModeGuard {
+                fn drop(&mut self) {
+                    for eng in &self.0 {
+                        eng.set_step_verification_mode(
+                            strassen::plan::StepVerificationMode::ObserveOnly,
+                        );
+                    }
+                }
+            }
+            let _step_verify_mode_guard = StepVerificationModeGuard(mode_engines);
 
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
@@ -2404,6 +2423,7 @@ impl PluginHost {
                     {
                         existing.set_cancel(Arc::clone(&cancel_token));
                         existing.set_loras(Arc::clone(&lease.active_loras));
+                        existing.set_step_verification_mode(step_verify_mode);
                         existing.begin_step();
                         existing
                     }
@@ -2412,7 +2432,8 @@ impl PluginHost {
                         16 * 1024 * 1024,
                     )?
                     .with_cancel(Arc::clone(&cancel_token))
-                    .with_loras(Arc::clone(&lease.active_loras)),
+                    .with_loras(Arc::clone(&lease.active_loras))
+                    .with_step_verification_mode(step_verify_mode),
                 };
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
@@ -2468,6 +2489,9 @@ impl PluginHost {
                     && !returned_step_ctx.is_capturing()
                     && !returned_step_ctx.scratch().is_frozen()
                 {
+                    returned_step_ctx.set_step_verification_mode(
+                        strassen::plan::StepVerificationMode::ObserveOnly,
+                    );
                     match returned_step_ctx.release_idle_run_leases() {
                         Ok(()) => {
                             lease.step_ctx = Some(returned_step_ctx);

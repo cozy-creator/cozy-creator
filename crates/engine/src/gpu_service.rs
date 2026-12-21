@@ -4581,20 +4581,34 @@ impl Pool {
         spec: JobSpec, mut grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
         let active_job_id = Arc::new(std::sync::atomic::AtomicU64::new(grant.job_id.0));
-        for attempt in 0..=1u8 {
-            match self.execute_permanent_gang_once(engine, id, &held, &plan, grant, calls, &active_job_id, attempt) {
+        let max_busy_retries = self.gpu_ids.len().clamp(1, 4) as u8;
+        let (mut pre_invoke_retries, mut device_busy_retries) = (0u8, 0u8);
+        let mut seen_busy = BTreeSet::new();
+        loop {
+            let can_retry_busy = device_busy_retries < max_busy_retries;
+            match self.execute_permanent_gang_once(engine, id, &held, &plan, grant, calls, &active_job_id, pre_invoke_retries, can_retry_busy, &seen_busy) {
                 Ok(out) => return Ok(out),
                 Err(err) => {
-                    let Some(w) = err.get_ref().and_then(|i| i.downcast_ref::<RetryPreInvoke>()).map(|r| r.width) else {
-                        return Err(err);
-                    };
-                    if attempt > 0 || engine.get(id).is_ok_and(|r| r.cancel_actor.is_some() || r.pending_completion.is_some()) {
-                        return Err(err);
-                    }
-                    tracing::warn!(run_id = id, "reused permanent worker dropped before invoke ({err}); resubmitting once onto fresh incarnation");
+                    let retry_plan = if let Some(r) = err.get_ref().and_then(|i| i.downcast_ref::<RetryPreInvoke>()) {
+                        if pre_invoke_retries > 0 { return Err(err); }
+                        pre_invoke_retries += 1;
+                        let mut rs = spec.clone();
+                        rs.allowed_widths = vec![r.width];
+                        Some((rs, "reused permanent worker dropped before invoke; resubmitting once onto fresh incarnation"))
+                    } else if let Some(b) = err.get_ref().and_then(|i| i.downcast_ref::<RetryDeviceBusy>()) {
+                        if device_busy_retries >= max_busy_retries { return Err(err); }
+                        device_busy_retries += 1;
+                        seen_busy.extend(b.busy_gpus.iter().cloned());
+                        let mut rs = spec.clone();
+                        if !b.preferred_gpus.is_empty() { rs.preferred_gpus = b.preferred_gpus.clone(); }
+                        rs.per_rank_vram_bytes = rs.per_rank_vram_bytes.max(b.per_rank_vram_bytes);
+                        Some((rs, "worker reported quiescent device_busy; requeuing in NodeScheduler"))
+                    } else { None };
+                    let Some((mut retry_spec, log_msg)) = retry_plan else { return Err(err); };
+                    if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some() || r.pending_completion.is_some()) { return Err(err); }
+                    tracing::warn!(run_id = id, "{log_msg} ({err})");
                     if !engine.redeliver(id)? { return Ok(None); }
-                    let mut retry_spec = spec.clone();
-                    (retry_spec.id, retry_spec.allowed_widths, retry_spec.enqueued_at) = (self.host_budget.alloc_job_id(), vec![w], crate::scheduler::Tick(0));
+                    (retry_spec.id, retry_spec.enqueued_at) = (self.host_budget.alloc_job_id(), crate::scheduler::Tick(0));
                     active_job_id.store(retry_spec.id.0, Ordering::Release);
                     let (record, scope) = (engine.get(id)?, engine.current_vault_scope());
                     let meta = JobMeta { root_key: Some(RootKey::new(scope.clone(), record.root_seq())), run_key: Some(RunKey::new(scope, id)), request_id: id.to_owned() };
@@ -4605,24 +4619,25 @@ impl Pool {
                     }
                     match rx.recv() {
                         Ok(Ok(fresh)) => grant = fresh,
-                        Ok(Err(reason)) => return Err(io::Error::other(format!("{err}; retry on respawned worker failed: {reason}"))),
-                        Err(_) => return Err(io::Error::other(format!("{err}; scheduler stopped while waiting for worker respawn"))),
+                        Ok(Err(reason)) => return Err(io::Error::other(format!("{err}; requeued retry failed: {reason}"))),
+                        Err(_) => return Err(io::Error::other(format!("{err}; scheduler stopped while waiting for retry grant"))),
                     }
                 }
             }
         }
-        unreachable!()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn execute_permanent_gang_once(
         self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, plan: &Plan,
         grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>,
-        active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8,
+        active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8, can_retry_device_busy: bool,
+        prior_busy: &BTreeSet<PhysicalGpuId>,
     ) -> io::Result<Option<Postprocess>> {
         let job_id = grant.job_id;
         active_job_id.store(job_id.0, Ordering::Release);
         let width = grant.width();
+        let gang_gpus = grant.gang_gpus.clone();
         let start_ord = grant.primary_ordinal() as usize;
         let ordinals = grant.ordered_physical_ranks.clone();
         let primary_pid = grant.primary_pid().unwrap_or_else(std::process::id);
@@ -4827,6 +4842,7 @@ impl Pool {
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: record.invocation.verify_plan,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -5162,6 +5178,28 @@ impl Pool {
                 Ok(None)
             }
             _ => {
+                if can_retry_device_busy
+                    && outcome.terminal == "refused"
+                    && outcome.code == "device_busy"
+                    && !engine.get(id).is_ok_and(|r| r.cancel_actor.is_some())
+                {
+                    let req_vram = reply.fields.get("required_vram_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    let totals: BTreeMap<_, _> = self.gpu_ids.iter().enumerate().map(|(ord, gid)| {
+                        let raw = self.devices.get(ord).and_then(|d| memory::row(&d.entry, &self.config.inventory)).map_or(0, |r| r.memory_bytes);
+                        let eff = self.config.gpu_memory_limit.filter(|&l| l > 0).map_or(raw, |c| if raw > 0 { raw.min(c) } else { c });
+                        (gid.clone(), eff)
+                    }).collect();
+                    let mut all_busy: Vec<PhysicalGpuId> = prior_busy.iter().cloned().collect();
+                    all_busy.extend(gang_gpus.iter().cloned());
+                    if let Some((preferred_gpus, per_rank_vram_bytes)) = plan_device_busy_requeue(
+                        &self.scheduler.gpu_occupancy(), &self.scheduler.gpu_status_overlays(),
+                        &all_busy, job_id, req_vram, &totals,
+                    ) {
+                        return Err(io::Error::other(RetryDeviceBusy {
+                            detail: outcome.message.clone(), preferred_gpus, per_rank_vram_bytes, busy_gpus: gang_gpus,
+                        }));
+                    }
+                }
                 keep_lifecycle_triage(
                     engine,
                     id,
@@ -5858,6 +5896,7 @@ impl Pool {
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
+            verify_plan: record.invocation.verify_plan,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6072,6 +6111,7 @@ impl Pool {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
+                    verify_plan: false,
                 },
                 slab_lease: None,
                 load_only: true,
@@ -6917,6 +6957,31 @@ impl std::fmt::Display for RetryPreInvoke {
 }
 impl std::error::Error for RetryPreInvoke {}
 
+#[derive(Debug)]
+struct RetryDeviceBusy { detail: String, preferred_gpus: Vec<PhysicalGpuId>, per_rank_vram_bytes: u64, busy_gpus: Vec<PhysicalGpuId> }
+impl std::fmt::Display for RetryDeviceBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.detail) }
+}
+impl std::error::Error for RetryDeviceBusy {}
+
+/// Decide whether a quiescent `device_busy` refusal can make progress by requeuing into
+/// `NodeScheduler`, returning `(preferred_gpus, per_rank_vram_bytes)`. Never enqueues into an
+/// unwakeable wait on a sole idle GPU with zero other active Cozy work.
+fn plan_device_busy_requeue(
+    occ: &[crate::scheduler::shell::GpuOccupancy],
+    overlays: &BTreeMap<PhysicalGpuId, crate::scheduler::types::GpuStatusOverlay>,
+    busy_gpus: &[PhysicalGpuId], active_job_id: JobId, required_vram_bytes: u64,
+    device_totals: &BTreeMap<PhysicalGpuId, u64>,
+) -> Option<(Vec<PhysicalGpuId>, u64)> {
+    let busy_set: BTreeSet<&PhysicalGpuId> = busy_gpus.iter().collect();
+    let alt: Vec<PhysicalGpuId> = occ.iter().filter(|o| !o.out_of_service && !busy_set.contains(&o.gpu)).map(|o| o.gpu.clone()).collect();
+    let other_active = occ.iter().any(|o| !o.out_of_service && o.busy && o.job_id != Some(active_job_id));
+    if alt.is_empty() && !other_active { return None; }
+    let total_fits = required_vram_bytes > 0 && occ.iter().any(|o| !o.out_of_service && device_totals.get(&o.gpu).copied().unwrap_or(0) >= required_vram_bytes);
+    let alt_fits = alt.iter().any(|g| overlays.get(g).is_none_or(|ov| !ov.telemetry_reported || ov.nvml_free_bytes.saturating_add(ov.varena_reclaimable_bytes) >= required_vram_bytes));
+    Some((alt, if total_fits && (other_active || alt_fits) { required_vram_bytes } else { 0 }))
+}
+
 fn map_permanent_worker_error(werr: &crate::scheduler::shell::WorkerCallError) -> (io::Error, &'static str, String) {
     let stderr_tail = werr.stderr_tail.clone();
     if let Some(s) = &werr.stalled {
@@ -7362,8 +7427,12 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
     let kernels: Vec<&serde_json::Value> = (reply.observations.as_array().into_iter().flatten())
         .filter(|row| row["name"].as_str().is_some_and(kept))
         .collect();
-    serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
-        "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()})
+    let mut out = serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
+        "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()});
+    if let Some(mismatches) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mismatches) {
+        out["plan_verification_mismatches"] = serde_json::json!(mismatches);
+    }
+    out
 }
 
 pub(crate) fn command_ok(frame: Frame) -> io::Result<Frame> {
@@ -9281,6 +9350,44 @@ if __name__ == "__main__":
 
         pool48.stop().expect("stop pool48");
         pool6.stop().expect("stop pool6");
+    }
+
+    #[test]
+    fn device_busy_requeue_plans_alternate_gpu_or_active_wait_and_never_deadlocks_sole_idle_gpu() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let g0 = PhysicalGpuId::new("GPU-busy-0");
+        let g1 = PhysicalGpuId::new("GPU-free-1");
+        let totals = BTreeMap::from([(g0.clone(), 32 * GIB), (g1.clone(), 32 * GIB)]);
+        let occ_2gpu = vec![
+            crate::scheduler::shell::GpuOccupancy { gpu: g0.clone(), ordinal: 0, ..Default::default() },
+            crate::scheduler::shell::GpuOccupancy { gpu: g1.clone(), ordinal: 1, ..Default::default() },
+        ];
+        let overlays_2gpu = BTreeMap::from([
+            (g0.clone(), crate::scheduler::types::GpuStatusOverlay { gpu: g0.clone(), nvml_free_bytes: 8 * GIB, telemetry_reported: true, ..Default::default() }),
+            (g1.clone(), crate::scheduler::types::GpuStatusOverlay { gpu: g1.clone(), nvml_free_bytes: 28 * GIB, telemetry_reported: true, ..Default::default() }),
+        ]);
+
+        // 1. Multi-GPU node with free alternate GPU -> requeues preferring GPU-1 with required_vram_bytes.
+        let plan = plan_device_busy_requeue(&occ_2gpu, &overlays_2gpu, &[g0.clone()], JobId(1), 20 * GIB, &totals)
+            .expect("multi-GPU busy refusal must requeue onto alternate GPU");
+        assert_eq!(plan, (vec![g1.clone()], 20 * GIB));
+
+        // 2. Sole GPU with another active Cozy job -> requeues waiting for that job to release VRAM.
+        let occ_1gpu_active = vec![crate::scheduler::shell::GpuOccupancy {
+            gpu: g0.clone(), ordinal: 0, busy: true, job_id: Some(JobId(99)), ..Default::default()
+        }];
+        let plan_active = plan_device_busy_requeue(&occ_1gpu_active, &overlays_2gpu, &[g0.clone()], JobId(1), 20 * GIB, &totals)
+            .expect("sole GPU with active Cozy work must requeue behind active job");
+        assert_eq!(plan_active, (Vec::new(), 20 * GIB));
+
+        // 3. Sole idle GPU with zero other active Cozy work (external process holds VRAM) -> must not hang.
+        let occ_1gpu_idle = vec![crate::scheduler::shell::GpuOccupancy {
+            gpu: g0.clone(), ordinal: 0, busy: false, job_id: None, ..Default::default()
+        }];
+        assert_eq!(
+            plan_device_busy_requeue(&occ_1gpu_idle, &overlays_2gpu, &[g0.clone()], JobId(1), 20 * GIB, &totals),
+            None
+        );
     }
 
 }

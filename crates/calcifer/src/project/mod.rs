@@ -3304,7 +3304,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance });
+            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan });
             continue;
         }
         if asset.hollow {
@@ -3328,6 +3328,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance,
+            verify_plan: asked.verify_plan,
         };
         takes.extend((0..n).map(take));
     }
@@ -3451,7 +3452,7 @@ async fn retry(
             || held.versions.iter().any(|version| version.is_failed() && version.run == Some(row.number))
     }).map(|held| held.name.clone());
     if let Some(made) = made {
-        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false };
+        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6606,7 +6607,8 @@ impl Walk {
             }
             version.pickup = pickup;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target };
+            let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, verify_plan: take_verify_plan };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -6820,6 +6822,7 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
+            verify_plan: pending.verify_plan,
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.

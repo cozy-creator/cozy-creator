@@ -1056,7 +1056,7 @@ fn flux3_klein_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_all
     let cpu_wl = WeightLoader::synthetic_on(cpu_eng, QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0);
     let mut dit = Flux3Transformer2DModel::load(cfg.clone(), &cpu_wl).unwrap();
 
-    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
     dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
         .expect("real CPU forward_velocity");
     let report = cpu_ctx
@@ -1068,7 +1068,7 @@ fn flux3_klein_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_all
 
     // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
     let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
     dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
         .unwrap();
     cpu_ctx
@@ -1080,7 +1080,7 @@ fn flux3_klein_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_all
     assert!(err.observed_bytes > err.planned_bytes);
 
     // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
-    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
     dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
         .unwrap();
     let extra_in = cpu_ctx.alloc_persistent([1, 4], DType::Bf16).unwrap();

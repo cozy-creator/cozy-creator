@@ -207,6 +207,9 @@ pub struct ServerConfig {
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
     /// zero multi-lane sharing, and fail-closed `wasm_module` requirement.
     pub isolated_custom_gpu_kernel_worker: bool,
+    /// Enable strict live `StepVerifier` mode (`--verify-plan`) for every invoke served by this
+    /// session (may also be requested per-invoke via `Invoke::verify_plan`).
+    pub verify_plan: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -226,6 +229,7 @@ impl std::fmt::Debug for ServerConfig {
                 "isolated_custom_gpu_kernel_worker",
                 &self.isolated_custom_gpu_kernel_worker,
             )
+            .field("verify_plan", &self.verify_plan)
             .finish_non_exhaustive()
     }
 }
@@ -251,6 +255,7 @@ impl Default for ServerConfig {
             wasm_sandbox: WasmSandboxConfig::default(),
             builtin_handler: None,
             isolated_custom_gpu_kernel_worker: false,
+            verify_plan: false,
         }
     }
 }
@@ -6697,6 +6702,12 @@ impl ExecutorSession {
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.effective_llm_client_config();
+        let step_verification_mode = if self.config.verify_plan || invoke.verify_plan {
+            strassen::plan::StepVerificationMode::Strict
+        } else {
+            strassen::plan::StepVerificationMode::ObserveOnly
+        };
+        let plan_mismatches_before = strassen::plan::step_verifier_mismatch_count();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -6830,6 +6841,7 @@ impl ExecutorSession {
             profile: effective_profile,
             attention_backend: effective_attention_backend,
             quant_policy,
+            step_verification_mode,
         };
         let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
         struct NcclInvokeGuard {
@@ -6953,6 +6965,14 @@ impl ExecutorSession {
             &adjustments,
         ))
         })();
+        let plan_verification_mismatches = strassen::plan::step_verifier_mismatch_count()
+            .saturating_sub(plan_mismatches_before);
+        if let Ok(ref mut frame) = result {
+            frame
+                .metrics
+                .get_or_insert_with(Metrics::default)
+                .plan_verification_mismatches = Some(plan_verification_mismatches);
+        }
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame)
         {
@@ -7348,35 +7368,9 @@ impl ExecutorSession {
                 }).collect();
                 Ok((plan, reservation, gang_guard, regimes, full_plan))
             }
-            Err(err) if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) => {
-                // Walk the regime ladder (`FullResident -> DoubleBuffered -> SingleBlock ->
-                // TiledFallback`) before refusing `ImpossibleRequest` (`d1-tape-verifier.md` N5).
-                let fallback_regimes: Vec<varena::RegimeDecision> = target_devs.iter().enumerate().map(|(r, &dev)| {
-                    self.vram_authority.get_or_create_device(dev, 0)
-                        .select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
-                }).collect();
-                if fallback_regimes.iter().all(|d| d.fits && d.required_bytes > 0) {
-                    let mut stepped_totals = Vec::with_capacity(plan.per_rank_total_bytes.len());
-                    let mut shrank = false;
-                    for (r, &orig) in plan.per_rank_total_bytes.iter().enumerate() {
-                        let req = strassen::plan::round_up_vmm_page(fallback_regimes[r].required_bytes as u64);
-                        if req < orig { shrank = true; }
-                        stepped_totals.push(orig.min(req));
-                    }
-                    if shrank {
-                        let stepped_plan = DevicePrepPlan { per_rank_total_bytes: stepped_totals, ..plan.clone() };
-                        if let Ok((reservation, gang_guard)) = self.admit_plan_with_busy_retry(&stepped_plan, target_devs, construction, request_id, &protected) {
-                            tracing::info!(
-                                construction = %construction, request_id = %request_id,
-                                regimes = ?fallback_regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
-                                "DevicePrepPlan stepped down regime ladder to fit device VRAM"
-                            );
-                            return Ok((stepped_plan, reservation, gang_guard, fallback_regimes, full_plan));
-                        }
-                    }
-                }
-                Err((err, full_plan, plan))
-            }
+            // Never admit with an under-reserved `TiledFallback` guess (`GEMINI-NEXT-2.md` §3.2):
+            // return `ImpossibleRequest` honestly so `on_invoke_inner`'s genuine tighter-budget
+            // re-dry-run ladder can build and reserve a real lower-memory plan (or refuse OOM).
             Err(err) => Err((err, full_plan, plan)),
         }
     }
@@ -7412,6 +7406,15 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
     if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) {
         return invoke_error_to_frame(map_strassen_invoke_err(Error::OutOfMemory(err.to_string())), request_id, variant_name, block_count, verified_peak, t0);
     }
+    let fields = match &err.kind {
+        AdmissionError::DeviceBusy { required_bytes, usable_bytes, total_bytes, .. } => json!({
+            "retryable": true,
+            "required_vram_bytes": required_bytes,
+            "usable_vram_bytes": usable_bytes,
+            "total_vram_bytes": total_bytes,
+        }),
+        _ => Value::Null,
+    };
     Ok(Frame {
         reply: "invoke".into(),
         ok: true,
@@ -7419,6 +7422,7 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
         quiescent: true,
         outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: err.error_code().into(), message: err.to_string(), traceback: String::new() }),
         metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), peak_vram_bytes: Some(verified_peak as i64), ..Default::default() }),
+        fields,
         ..Frame::default()
     })
 }
@@ -8505,7 +8509,7 @@ fn plan_required_free_vram_bytes(
             } else {
                 dynamic_peak
             };
-            (w, w.saturating_add(tiled))
+            (w, w.saturating_add(tiled).max(rank0_floor))
         }
     };
     let raw = if incoming_already_on_gpu {
@@ -11789,6 +11793,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         }))
     }
 
@@ -12359,6 +12364,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         }))
     }
 
@@ -14184,6 +14190,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14683,6 +14690,7 @@ mod tests {
                 host_ram_credit_bytes: None,
                 nccl_bootstrap: None,
                 store_leases: Vec::new(),
+                verify_plan: false,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -15528,6 +15536,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         };
 
         // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
@@ -15846,6 +15855,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -19396,10 +19406,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             );
         }
 
-        // 3. Regime ladder on ImpossibleRequest: untiled tape exceeds 6 GiB usable capacity,
-        //    yet TiledFallback fits cleanly -> admitted with TiledFallback; genuinely impossible
-        //    request (even TiledFallback > usable) is still refused with ImpossibleRequest!
-        let mut big_tape = DryRunTape::new("regime-ladder");
+        // 3. No under-reserving TiledFallback regime step-down (`GEMINI-NEXT-2.md` §3.2): when an
+        //    untiled tape exceeds 6 GiB usable capacity, `prepare_and_admit_dry_run_tape` MUST
+        //    refuse with `ImpossibleRequest` instead of fabricating a smaller `TiledFallback`
+        //    reservation (letting `on_invoke_inner`'s genuine tighter-budget re-dry ladder run).
+        let mut big_tape = DryRunTape::new("no-under-reserving-tiled-fallback");
         big_tape.set_persistent_bytes(1 * GIB);
         big_tape.record_op(TapeOp::new("attn", vec![], vec![vec![1, 1024, 1024, 3072]], strassen::tensor::DType::Bf16));
         big_tape.record_transfer("blocks.0", 512 * MIB, 0, 0);
@@ -19411,13 +19422,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         };
         let mut ladder_sess = ExecutorSession::new(ServerConfig::default());
         ladder_sess.vram_authority.get_or_create_device(40, 6 * GIB);
-        let (stepped_plan, stepped_res, _guard, regimes) = ladder_sess
-            .prepare_and_admit_dry_run_tape(&big_tape, tiled_profile, &[40], "c1", "req-tiled-ok")
-            .expect("runnable TiledFallback job must walk regime ladder instead of refusing OOM");
-        assert_eq!(regimes[0].regime, varena::ExecutionRegime::TiledFallback);
-        assert!(regimes[0].fits);
-        assert!(stepped_res.reserved_bytes_per_rank[0] <= 3 * GIB);
-        assert_eq!(stepped_plan.per_rank_total_bytes[0], stepped_res.reserved_bytes_per_rank[0]);
+        let err_tiled = ladder_sess
+            .prepare_and_admit_dry_run_tape(&big_tape, tiled_profile, &[40], "c1", "req-no-fake-tiled")
+            .err()
+            .expect("must NOT under-reserve via TiledFallback guess when untiled tape exceeds usable VRAM");
+        assert!(matches!(err_tiled.kind, AdmissionError::ImpossibleRequest { .. }));
 
         let impossible_profile = RegimeWeightProfile {
             total_weight_bytes: 20 * GIB,
@@ -19430,5 +19439,31 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             .err()
             .expect("truly impossible job must still be refused");
         assert!(matches!(err.kind, AdmissionError::ImpossibleRequest { .. }));
+
+        // 4. `DeviceBusy` refusal frame carries structured retryable VRAM fields for NodeScheduler queueing (§3.5).
+        let busy_frame = invoke_admission_error_to_frame(
+            DeviceAdmissionError {
+                kind: AdmissionError::DeviceBusy {
+                    rank: 0,
+                    required_bytes: 20 * GIB,
+                    usable_bytes: 12 * GIB,
+                    total_bytes: 32 * GIB,
+                },
+                gpu_id: Some(0),
+                gpu_uuid: None,
+            },
+            "req-busy-meta".into(),
+            "h3",
+            50,
+            20 * GIB,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(busy_frame.ok && busy_frame.quiescent);
+        assert_eq!(busy_frame.outcome.as_ref().map(|o| o.code.as_str()), Some("device_busy"));
+        assert_eq!(busy_frame.fields.get("retryable").and_then(Value::as_bool), Some(true));
+        assert_eq!(busy_frame.fields.get("required_vram_bytes").and_then(Value::as_u64), Some(20 * GIB));
+        assert_eq!(busy_frame.fields.get("usable_vram_bytes").and_then(Value::as_u64), Some(12 * GIB));
+        assert_eq!(busy_frame.fields.get("total_vram_bytes").and_then(Value::as_u64), Some(32 * GIB));
     }
 }

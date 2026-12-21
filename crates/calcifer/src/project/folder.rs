@@ -412,6 +412,9 @@ pub(crate) struct Pending {
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
+    /// Strict live StepVerifier qualification mode (`--verify-plan`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_plan: bool,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -795,6 +798,9 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// Strict live StepVerifier qualification mode (`cozy render --verify-plan`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_plan: bool,
 }
 
 impl Lock {

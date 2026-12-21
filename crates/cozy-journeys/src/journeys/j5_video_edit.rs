@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     harness::{
         CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex,
-        verify_graph_parity_evidence,
+        verify_graph_parity_evidence, verify_plan_evidence,
     },
     journeys::{require_gpu_machine, resolve_take_details},
     media::{VideoMetrics, VideoVerifyOptions, verify_image, verify_mp4},
@@ -190,11 +190,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
 
     // 1. Render real video+audio take and inspect full clip + non-silent audio track.
-    runner.run_ok(
-        "render shot.1",
-        &["render", "shot", "--on", &machine, "--json"],
-        &scratch.path,
-    )?;
+    let mut shot_render_args = vec!["render", "shot", "--on", &machine, "--json"];
+    if config.verify_plan {
+        shot_render_args.push("--verify-plan");
+    }
+    runner.run_ok("render shot.1", &shot_render_args, &scratch.path)?;
     let shot1 = resolve_take_details(runner, &scratch.path, "shot", 1)?;
     let shot_metrics = verify_mp4(
         &shot1.path,
@@ -288,11 +288,19 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &run_numbers,
         config.verify_graph,
     )?;
+    let plan_verification = verify_plan_evidence(
+        runner,
+        &scratch.path,
+        &machine,
+        &run_numbers,
+        config.verify_plan,
+    )?;
 
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
         "verify_graph": graph_parity,
+        "verify_plan": plan_verification,
         "shot_sha256": shot1.sha256,
         "shot_metrics": shot_metrics,
         "inspect_frames": inspected.get("frames"),

@@ -2929,11 +2929,7 @@ impl MinimaxH3Pipeline {
             ref2va_graph_cache_misses: 0,
             last_step_verifications: Vec::new(),
             step_verifier_override: None,
-            step_verification_mode: if cfg!(test) {
-                StepVerificationMode::Strict
-            } else {
-                StepVerificationMode::ObserveOnly
-            },
+            step_verification_mode: StepVerificationMode::ObserveOnly,
         }
     }
 
@@ -2950,10 +2946,12 @@ impl MinimaxH3Pipeline {
     }
 
     /// Effective [`StepVerificationMode`] combining pipeline policy and any explicit `Strict`
-    /// override propagated via `StepCtx`.
+    /// override propagated via `StepCtx` or `Engine` (e.g. typed `--verify-plan`).
     #[inline]
     fn effective_step_verification_mode(&self, ctx: &StepCtx) -> StepVerificationMode {
-        if ctx.step_verification_mode() == StepVerificationMode::Strict {
+        if ctx.step_verification_mode() == StepVerificationMode::Strict
+            || self.engine.step_verification_mode() == StepVerificationMode::Strict
+        {
             StepVerificationMode::Strict
         } else {
             self.step_verification_mode
@@ -3015,6 +3013,32 @@ impl MinimaxH3Pipeline {
                 Ok(())
             }
             Err(failure) => Err(failure.into()),
+        }
+    }
+
+    fn attach_built_step_verifier(
+        &self,
+        ctx: &StepCtx,
+        step_idx: usize,
+        built: strassen::Result<StepVerifier>,
+    ) -> strassen::Result<bool> {
+        let mode = self.effective_step_verification_mode(ctx);
+        match built {
+            Ok(verifier) => {
+                ctx.attach_step_verifier(verifier);
+                Ok(true)
+            }
+            Err(err) if mode == StepVerificationMode::ObserveOnly => {
+                let total_mismatches = strassen::plan::record_step_verifier_mismatch();
+                tracing::warn!(
+                    step_idx,
+                    error = %err,
+                    total_mismatches,
+                    "MiniMax-H3 live StepVerifier build failed in ObserveOnly mode; continuing run"
+                );
+                Ok(false)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -4076,8 +4100,8 @@ impl MinimaxH3Pipeline {
             };
             let should_verify = (step_idx == 0 || step_idx == schedule.sol_dense_steps)
                 && (!graph_already_captured || self.step_verifier_override.is_some());
-            if should_verify {
-                let verifier = self.build_denoise_step_verifier(
+            let verifier_attached = if should_verify {
+                let built = self.build_denoise_step_verifier(
                     &ctx,
                     geom,
                     shard,
@@ -4096,9 +4120,11 @@ impl MinimaxH3Pipeline {
                     video_lat.is_some(),
                     v_dt != 0.0,
                     a_dt != 0.0,
-                )?;
-                ctx.attach_step_verifier(verifier);
-            }
+                );
+                self.attach_built_step_verifier(&ctx, step_idx, built)?
+            } else {
+                false
+            };
 
             // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + local
             //      modality packing into `packed_hidden[0..s_r]`.
@@ -4310,7 +4336,7 @@ impl MinimaxH3Pipeline {
                     ctx.scratch().cursor()
                 )));
             }
-            if should_verify {
+            if verifier_attached {
                 self.finish_live_step_verification(&ctx, step_idx)?;
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
@@ -4986,8 +5012,8 @@ impl MinimaxH3Pipeline {
                 let should_verify =
                     (step_idx == 0 || step_idx == schedule.sol_dense_steps || step_rebuilt)
                         && (!graph_already_captured || self.step_verifier_override.is_some());
-                if should_verify {
-                    let verifier = self.build_ref2va_step_verifier(
+                let verifier_attached = if should_verify {
+                    let built = self.build_ref2va_step_verifier(
                         &ctx,
                         &stage,
                         segments_ref,
@@ -5006,9 +5032,11 @@ impl MinimaxH3Pipeline {
                         target_audio.is_some(),
                         v_dt != 0.0,
                         a_dt != 0.0,
-                    )?;
-                    ctx.attach_step_verifier(verifier);
-                }
+                    );
+                    self.attach_built_step_verifier(&ctx, step_idx, built)?
+                } else {
+                    false
+                };
 
                 // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + pack
                 //      text, locked cond video/audio, and live target video/audio into
@@ -5273,7 +5301,7 @@ impl MinimaxH3Pipeline {
                         ctx.scratch().cursor()
                     )));
                 }
-                if should_verify {
+                if verifier_attached {
                     self.finish_live_step_verification(&ctx, step_idx)?;
                 }
                 per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
@@ -7762,9 +7790,29 @@ mod tests {
         let p_in = deterministic_bf16_vec(3, geom.text_tokens * cfg.text_dim as usize, 0.2);
         let mut cb = NoopCallbacks::new();
 
-        // 1. Warm pipeline request #1 (8 steps) advances cached_ctx lifetime step counter >= 8 (> sol_dense_steps=4).
+        // 1. Default pipeline mode is ObserveOnly (no `cfg!(test)` branch); Engine::set_step_verification_mode
+        //    propagates Strict mode cleanly across production and test binaries alike.
         let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false)
             .with_activation_striping(None);
+        let probe_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        assert_eq!(pipe.effective_step_verification_mode(&probe_ctx), StepVerificationMode::ObserveOnly);
+
+        // Verifier build failure in ObserveOnly logs + bumps mismatch counter without aborting;
+        // in Strict mode it fails loudly.
+        let before_build_err = step_verifier_mismatch_count();
+        assert!(!pipe
+            .attach_built_step_verifier(&probe_ctx, 0, Err(strassen::Error::Config("simulated build err".into())))
+            .expect("ObserveOnly verifier build failure must not abort user render"));
+        assert!(!probe_ctx.has_step_verifier());
+        assert!(step_verifier_mismatch_count() > before_build_err);
+
+        engine.set_step_verification_mode(StepVerificationMode::Strict);
+        assert_eq!(pipe.effective_step_verification_mode(&probe_ctx), StepVerificationMode::Strict);
+        assert!(pipe
+            .attach_built_step_verifier(&probe_ctx, 0, Err(strassen::Error::Config("simulated build err".into())))
+            .is_err());
+
+        // Warm pipeline request #1 (8 steps) advances cached_ctx lifetime step counter >= 8 (> sol_dense_steps=4).
         pipe.denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
             .expect("request #1 must pass Strict verification");
         assert_eq!(pipe.last_step_verifications().len(), 2);
@@ -7796,15 +7844,15 @@ mod tests {
         let bad_plan = DevicePrepPlan::prepare(&bad_tape, &MapWorkspaceResolver::new(), 1);
 
         pipe.set_step_verifier_override(Some((bad_tape.clone(), bad_plan.clone())));
-        pipe.set_step_verification_mode(StepVerificationMode::Strict);
         let err = pipe
             .denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
-            .expect_err("warm request #2 schedule step 0 must hard-fail Strict op mismatch");
+            .expect_err("warm request #2 schedule step 0 must hard-fail Strict op mismatch via Engine mode");
         assert!(err.to_string().contains("step verification failed"), "unexpected err: {err}");
 
         // 3. Same mismatch in ObserveOnly mode (production default): completes the render,
         //    bumps mismatch counter, and records the mismatch in `last_step_verifications()`!
         let before = step_verifier_mismatch_count();
+        engine.set_step_verification_mode(StepVerificationMode::ObserveOnly);
         pipe.set_step_verification_mode(StepVerificationMode::ObserveOnly);
         pipe.denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
             .expect("ObserveOnly must log & record mismatch without aborting user render");

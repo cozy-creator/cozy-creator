@@ -2052,6 +2052,7 @@ mod tests {
             final_norm_eps: 1e-6,
         };
         let engine = Engine::cpu(SmArch::Sm89);
+        engine.set_step_verification_mode(strassen::plan::StepVerificationMode::Strict);
         let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
         let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
         let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false)

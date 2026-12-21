@@ -2885,7 +2885,7 @@ mod tests {
             ctx.begin_step();
             assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), exp);
         }
-        ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         ctx.begin_step();
         assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), GraphRunOutcome::Eager);
         assert!(ctx.finish_step_verification().is_ok());

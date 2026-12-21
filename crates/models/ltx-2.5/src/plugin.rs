@@ -3867,7 +3867,7 @@ mod tests {
             .with_vram_budget(u64::MAX, 0);
         let mut cpu_dit = Ltx25Weights::load(&tiny_dit, &cpu_wl).unwrap();
 
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&dit_tape, &dit_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&dit_tape, &dit_plan));
         cpu_dit.forward_single_step(&mut cpu_ctx, &grid, 4, DType::Bf16).unwrap();
         let report = cpu_ctx
             .finish_step_verification()
@@ -3877,7 +3877,7 @@ mod tests {
         assert!(report.observed_bytes <= report.planned_bytes);
 
         // Negative anti-cheat test: extra undeclared op MUST fail StepVerifier!
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&dit_tape, &dit_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&dit_tape, &dit_plan));
         cpu_dit.forward_single_step(&mut cpu_ctx, &grid, 4, DType::Bf16).unwrap();
         let extra = cpu_ctx.alloc_persistent([1, 4], DType::Bf16).unwrap();
         let _ = strassen::nn::silu(&cpu_ctx, &extra).unwrap();

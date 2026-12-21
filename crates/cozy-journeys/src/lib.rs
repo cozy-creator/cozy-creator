@@ -102,6 +102,12 @@ pub struct Cli {
     #[arg(long)]
     pub verify_graph: bool,
 
+    /// Enable strict live `StepVerifier` qualification mode (`--verify-plan`) on GPU journeys
+    /// (J3/J5); passes `--verify-plan` to `cozy render` and fails closed whenever any run reports
+    /// `plan_verification_mismatches > 0` or omits plan-verification telemetry.
+    #[arg(long = "verify-plan")]
+    pub verify_plan: bool,
+
     /// Image generation tool for J3/J4/J6a (default: `flux.3-klein/image`).
     #[arg(long, default_value = "flux.3-klein/image")]
     pub image_tool: String,
@@ -198,6 +204,7 @@ pub async fn cli_main() -> ExitCode {
         machine: cli.on,
         artifacts_dir: artifacts_dir.clone(),
         verify_graph: cli.verify_graph,
+        verify_plan: cli.verify_plan,
         image_tool: cli.image_tool,
         edit_tool: cli.edit_tool,
         upscale_tool: cli.upscale_tool,

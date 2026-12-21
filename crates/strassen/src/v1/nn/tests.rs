@@ -3481,7 +3481,7 @@ fn dry_run_sibling_linear_quant_cache_scratch_scoped_out_and_step_verifier_parit
             let dry_ctx = run_siblings(Arc::clone(&dry_eng), lane, use_forward_into, None);
             let tape = dry_eng.finish_dry_run_tape().unwrap();
             let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-            let live_ctx = run_siblings(Engine::cpu(SmArch::Sm120), lane, use_forward_into, Some(StepVerifier::new(&tape, &plan)));
+            let live_ctx = run_siblings(Engine::cpu(SmArch::Sm120), lane, use_forward_into, Some(StepVerifier::strict(&tape, &plan)));
             assert_eq!(
                 dry_ctx.scratch().high_water_bytes(),
                 live_ctx.scratch().high_water_bytes(),

@@ -2877,7 +2877,7 @@ mod tests {
         let mut state = SdxlStepState::allocate(&cpu_ctx, &cfg, 2, 4, 4, 3).unwrap();
         let sample = cpu_ctx.alloc_persistent([2, cfg.in_channels as usize, 4, 4], DType::Bf16).unwrap();
 
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         cpu_ctx.begin_step();
         let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).expect("real CPU SDXL forward");
         let report = cpu_ctx
@@ -2889,7 +2889,7 @@ mod tests {
 
         // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
         let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         cpu_ctx.begin_step();
         let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
         cpu_ctx
@@ -2901,7 +2901,7 @@ mod tests {
         assert!(err.observed_bytes > err.planned_bytes);
 
         // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         cpu_ctx.begin_step();
         let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
         let _ = nn::silu(&cpu_ctx, &sample).unwrap();

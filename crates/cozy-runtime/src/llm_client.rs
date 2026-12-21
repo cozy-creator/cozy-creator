@@ -5079,6 +5079,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         })))?;
 
         if !invoke_reply.ok {
@@ -5314,6 +5315,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         })))?;
 
         if !invoke_reply.ok {

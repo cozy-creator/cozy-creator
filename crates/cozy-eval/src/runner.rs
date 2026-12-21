@@ -77,6 +77,9 @@ pub struct RunnerConfig {
     pub overwrite: bool,
     /// Build payloads and CLI invocations without executing `cozy run`.
     pub dry_run: bool,
+    /// Enable strict live StepVerifier qualification mode (`--verify-plan`) and fail whenever
+    /// `plan_verification_mismatches > 0` or verification telemetry is absent.
+    pub verify_plan: bool,
     /// Extra `--model slot=ref` overrides applied to every executed target.
     pub extra_model_overrides: BTreeMap<String, String>,
     /// Extra `--lora <spec>` overrides applied to every executed target.
@@ -97,6 +100,7 @@ impl Default for RunnerConfig {
             timeout_secs: 600,
             overwrite: false,
             dry_run: false,
+            verify_plan: false,
             extra_model_overrides: BTreeMap::new(),
             extra_lora_overrides: Vec::new(),
         }
@@ -156,6 +160,8 @@ pub struct RunRecord {
     pub stdout_tail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stderr_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_verification_mismatches: Option<u64>,
 }
 
 /// Aggregate run log written to `<results_dir>/run_log.json`.
@@ -880,7 +886,7 @@ pub fn run_one(
         let abs_req_path = std::path::absolute(&req_path)?;
         let fake_export =
             std::env::temp_dir().join(format!("cozy_eval_export_{}_{}", target.label, item.id));
-        let cmd = build_cozy_command(
+        let mut cmd = build_cozy_command(
             &resolved_bin,
             &target.model,
             &abs_req_path,
@@ -890,6 +896,10 @@ pub fn run_one(
             &cfg.extra_model_overrides,
             &cfg.extra_lora_overrides,
         );
+        if cfg.verify_plan {
+            cmd.push("--verify-plan".to_owned());
+            cmd.push("--json".to_owned());
+        }
         return Ok(RunRecord {
             model: target.label.clone(),
             target: target.model.target.clone(),
@@ -909,11 +919,12 @@ pub fn run_one(
             request: Some(payload),
             stdout_tail: String::new(),
             stderr_tail: String::new(),
+            plan_verification_mismatches: None,
         });
     }
 
     let key = render_key(target, item, cfg, &payload)?;
-    if !cfg.overwrite && out_media.is_file()
+    if !cfg.overwrite && !cfg.verify_plan && out_media.is_file()
         && let Some(mut previous) = crate::render_cache::load::<RunRecord>(&meta_path, &out_media, &key, false)?
         && previous.status == RunStatus::Ok
         && if is_video { is_valid_video_file(&out_media) } else { is_valid_image_file(&out_media) }
@@ -934,7 +945,7 @@ pub fn run_one(
     let tmp_export = tempfile::Builder::new()
         .prefix(&format!("cozy_eval_{}_", target.label))
         .tempdir()?;
-    let cmd = build_cozy_command(
+    let mut cmd = build_cozy_command(
         &resolved_bin,
         &target.model,
         &abs_req_path,
@@ -944,38 +955,65 @@ pub fn run_one(
         &cfg.extra_model_overrides,
         &cfg.extra_lora_overrides,
     );
+    if cfg.verify_plan {
+        cmd.push("--verify-plan".to_owned());
+        cmd.push("--json".to_owned());
+    }
 
     let t0 = Instant::now();
-    let (exit_code, stdout, stderr, timed_out) =
+    let (exit_code, stdout, mut stderr, timed_out) =
         run_command_with_timeout(&cmd, &cfg.project_dir, Duration::from_secs(cfg.timeout_secs))?;
     let elapsed_s = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
 
     let mut status = RunStatus::Ok;
     let mut output_size = None;
+    let mut plan_verification_mismatches = None;
     if timed_out {
         status = RunStatus::Timeout;
     } else if exit_code != Some(0) {
         status = RunStatus::Failed;
-    } else if is_video {
-        if let Some(exported) = find_exported_video(tmp_export.path()) {
-            fs::copy(&exported, &out_media)?;
-            if !is_valid_video_file(&out_media) {
-                status = RunStatus::NoOutputVideo;
-            } else {
-                output_size = probe_video_file(&out_media, 10)
-                    .ok()
-                    .flatten()
-                    .map(|p| [p.width, p.height]);
-            }
-        } else {
-            status = RunStatus::NoOutputVideo;
-        }
-    } else if let Some(exported) = find_exported_image(tmp_export.path()) {
-        let (w, h, rgb) = decode_image_file_rgb(&exported)?;
-        write_image_rgb(&out_media, &rgb, w, h)?;
-        output_size = Some([w, h]);
     } else {
-        status = RunStatus::NoOutputImage;
+        if cfg.verify_plan {
+            match inspect_plan_verification_mismatches(&resolved_bin, &cfg.project_dir, &stdout) {
+                Ok(0) => {
+                    plan_verification_mismatches = Some(0);
+                }
+                Ok(n) => {
+                    plan_verification_mismatches = Some(n);
+                    status = RunStatus::Failed;
+                    stderr.push_str(&format!(
+                        "\n--verify-plan failed: plan_verification_mismatches={n}\n"
+                    ));
+                }
+                Err(why) => {
+                    status = RunStatus::Failed;
+                    stderr.push_str(&format!("\n--verify-plan failed: {why}\n"));
+                }
+            }
+        }
+        if status == RunStatus::Ok {
+            if is_video {
+                if let Some(exported) = find_exported_video(tmp_export.path()) {
+                    fs::copy(&exported, &out_media)?;
+                    if !is_valid_video_file(&out_media) {
+                        status = RunStatus::NoOutputVideo;
+                    } else {
+                        output_size = probe_video_file(&out_media, 10)
+                            .ok()
+                            .flatten()
+                            .map(|p| [p.width, p.height]);
+                    }
+                } else {
+                    status = RunStatus::NoOutputVideo;
+                }
+            } else if let Some(exported) = find_exported_image(tmp_export.path()) {
+                let (w, h, rgb) = decode_image_file_rgb(&exported)?;
+                write_image_rgb(&out_media, &rgb, w, h)?;
+                output_size = Some([w, h]);
+            } else {
+                status = RunStatus::NoOutputImage;
+            }
+        }
     }
 
     let out_str = out_media.to_string_lossy().into_owned();
@@ -998,6 +1036,7 @@ pub fn run_one(
         request: Some(payload),
         stdout_tail: tail_string(&stdout, 2000),
         stderr_tail: tail_string(&stderr, 2000),
+        plan_verification_mismatches,
     };
     crate::render_cache::save(&meta_path, &out_media, &key, &record, status == RunStatus::Ok)?;
     Ok(record)
@@ -1064,4 +1103,18 @@ pub fn run_suite(
     }
 
     Ok(log)
+}
+
+fn inspect_plan_verification_mismatches(cozy_bin: &str, project_dir: &Path, stdout: &str) -> std::result::Result<u64, String> {
+    let run_id = stdout.lines().rev().find_map(|line| {
+        let ev: Value = serde_json::from_str(line).ok()?;
+        (ev.get("type").and_then(Value::as_str) == Some("run.completed"))
+            .then(|| ev.pointer("/run/id").and_then(Value::as_str).map(str::to_owned)).flatten()
+    }).ok_or_else(|| "cozy run --json did not emit run.completed with run.id".to_owned())?;
+    let out = Command::new(cozy_bin).current_dir(project_dir).args(["run", "show", &run_id, "--full", "--json"]).output()
+        .map_err(|e| format!("failed to run `cozy run show {run_id}`: {e}"))?;
+    if !out.status.success() { return Err(format!("`cozy run show {run_id}` exited {:?}", out.status.code())); }
+    let show: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid JSON from `cozy run show {run_id}`: {e}"))?;
+    show.pointer("/measurements/plan_verification_mismatches").and_then(Value::as_u64)
+        .ok_or_else(|| format!("run {run_id} did not emit measurements.plan_verification_mismatches"))
 }

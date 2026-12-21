@@ -64,6 +64,10 @@ pub(crate) struct RunArgs {
     /// Print exact commands and payloads without executing `cozy run`.
     #[arg(long)]
     dry_run: bool,
+    /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`); fails if
+    /// any run reports `plan_verification_mismatches > 0` or omits verification telemetry.
+    #[arg(long = "verify-plan")]
+    verify_plan: bool,
 }
 
 impl RunArgs {
@@ -114,6 +118,7 @@ impl RunArgs {
             timeout_secs: self.timeout,
             overwrite: self.overwrite,
             dry_run: self.dry_run,
+            verify_plan: self.verify_plan,
             extra_model_overrides: extra_overrides,
             extra_lora_overrides: self.lora_overrides,
         };
@@ -144,6 +149,9 @@ impl RunArgs {
                 log.failed,
                 self.results_dir.join("run_log.json").display()
             );
+        }
+        if self.verify_plan && !self.dry_run && log.failed > 0 {
+            return Ok(ExitCode::FAILURE);
         }
         Ok(ExitCode::SUCCESS)
     }

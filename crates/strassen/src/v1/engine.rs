@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -31,7 +31,9 @@ use crate::v1::adapter::{
     LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
 };
-use crate::toolkit::plan::{DryRunTape, DynamicBound, ScratchArenaEvent, TapeOp};
+use crate::toolkit::plan::{
+    DryRunTape, DynamicBound, ScratchArenaEvent, StepVerificationMode, TapeOp,
+};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
@@ -625,6 +627,7 @@ pub struct EngineConfig {
     pub shared_gpu: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
+    pub step_verification_mode: StepVerificationMode,
 }
 
 impl Default for EngineConfig {
@@ -637,6 +640,7 @@ impl Default for EngineConfig {
             shared_gpu: false,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
+            step_verification_mode: StepVerificationMode::ObserveOnly,
         }
     }
 }
@@ -687,6 +691,11 @@ impl EngineConfig {
 
     pub fn with_max_graph_slots(mut self, slots: usize) -> Self {
         self.max_graph_slots = slots;
+        self
+    }
+
+    pub fn with_step_verification_mode(mut self, mode: StepVerificationMode) -> Self {
+        self.step_verification_mode = mode;
         self
     }
 }
@@ -1778,11 +1787,21 @@ pub struct Engine {
     /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
     /// by [`choose_lora_execution_mode`] instead of a hardcoded `20`.
     planned_denoise_steps: AtomicUsize,
+    /// Live [`StepVerificationMode`] propagated to all `StepCtx`s and model pipelines backed by
+    /// this [`Engine`] (`0` = `ObserveOnly`, `1` = `Strict`, wired from typed `--verify-plan`).
+    step_verification_mode: AtomicU8,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
 
 impl Engine {
+    fn encode_step_verification_mode(mode: StepVerificationMode) -> u8 {
+        match mode {
+            StepVerificationMode::ObserveOnly => 0,
+            StepVerificationMode::Strict => 1,
+        }
+    }
+
     fn new_host_backend(arch: SmArch, vram_budget_bytes: u64, backend: EngineBackend) -> Arc<Self> {
         Arc::new(Self {
             arch,
@@ -1793,6 +1812,7 @@ impl Engine {
             scratch_slab_epoch: AtomicU64::new(0),
             engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
+            step_verification_mode: AtomicU8::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
         })
@@ -2013,6 +2033,9 @@ impl Engine {
                 scratch_slab_epoch: AtomicU64::new(0),
                 engine_persistent_alloc_bytes: AtomicU64::new(0),
                 planned_denoise_steps: AtomicUsize::new(0),
+                step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
+                    config.step_verification_mode,
+                )),
                 weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                     lora_cache: Mutex::new(HashMap::new()),
@@ -2085,6 +2108,9 @@ impl Engine {
             scratch_slab_epoch: AtomicU64::new(0),
             engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
+            step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
+                config.step_verification_mode,
+            )),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -2109,6 +2135,23 @@ impl Engine {
     #[inline]
     pub fn sm_count(&self) -> i32 {
         self.sm_count
+    }
+
+    /// Active live [`StepVerificationMode`] configured on this [`Engine`].
+    #[inline]
+    pub fn step_verification_mode(&self) -> StepVerificationMode {
+        match self.step_verification_mode.load(Ordering::Acquire) {
+            1 => StepVerificationMode::Strict,
+            _ => StepVerificationMode::ObserveOnly,
+        }
+    }
+
+    /// Update live [`StepVerificationMode`] on this [`Engine`] (inherited by all attached
+    /// `StepCtx`s and warm model pipelines without rebuilding graphs or caches).
+    #[inline]
+    pub fn set_step_verification_mode(&self, mode: StepVerificationMode) {
+        self.step_verification_mode
+            .store(Self::encode_step_verification_mode(mode), Ordering::Release);
     }
 
     #[inline]

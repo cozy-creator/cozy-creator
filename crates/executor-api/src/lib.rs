@@ -767,6 +767,10 @@ pub struct Invoke {
     /// (`Invoke.sources`) mapped during this invocation (`tfs-315`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub store_leases: Vec<String>,
+    /// Strict live `StepVerifier` qualification mode (`--verify-plan`): fail the invocation on any
+    /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verify_plan: bool,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -1197,6 +1201,8 @@ pub struct Metrics {
     pub started_unix: Option<f64>,
     pub gpu_count: Option<u32>,
     pub shape_cell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_verification_mismatches: Option<u64>,
 }
 
 /// A load reply's `facts`: its timings and the device and host memory after it.

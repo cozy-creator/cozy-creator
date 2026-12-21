@@ -1302,7 +1302,7 @@ mod tests {
         let noise = cpu_ctx.alloc_persistent([1, cfg.wan.in_channels, 2, 2], DType::Bf16).unwrap();
         let lr = cpu_ctx.alloc_persistent([1, 3, 8, 8], DType::Bf16).unwrap().with_layout(Layout::Nchw);
 
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&single_tape, &single_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&single_tape, &single_plan));
         let mut ring = wan.new_ring().unwrap();
         let kf = wan.keyframe(&mut cpu_ctx, &up, &noise, &mut ring).unwrap();
         let cond = flash.condition(&mut cpu_ctx, &kf).unwrap();
@@ -1314,7 +1314,7 @@ mod tests {
         assert!(report.observed_bytes <= report.planned_bytes);
 
         // Negative anti-cheat test: extra undeclared op MUST fail StepVerifier!
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&single_tape, &single_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&single_tape, &single_plan));
         let mut ring2 = wan.new_ring().unwrap();
         let kf2 = wan.keyframe(&mut cpu_ctx, &up, &noise, &mut ring2).unwrap();
         let cond2 = flash.condition(&mut cpu_ctx, &kf2).unwrap();

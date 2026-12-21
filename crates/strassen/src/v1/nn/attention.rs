@@ -4124,7 +4124,7 @@ mod gqa_tests {
         let live = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1 << 20).unwrap();
         live.begin_step();
         let (ql, kl, vl) = (live.alloc_persistent([1, 64, 8, 16], DType::Bf16).unwrap(), live.alloc_persistent([1, 64, 8, 16], DType::Bf16).unwrap(), live.alloc_persistent([1, 64, 8, 16], DType::Bf16).unwrap());
-        live.attach_step_verifier(StepVerifier::new(&tight_tape, &prep));
+        live.attach_step_verifier(StepVerifier::strict(&tight_tape, &prep));
         let _ = attn.forward_projected_streamed_with_budget(&live, &ql, &kl, &vl, AttnSpec::new(), tight, None).unwrap();
         assert!(live.finish_step_verification().is_ok());
 

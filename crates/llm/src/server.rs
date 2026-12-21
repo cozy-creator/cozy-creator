@@ -8819,6 +8819,7 @@ mod tests {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
+                    verify_plan: false,
                 })),
             )
             .expect("send invoke");
@@ -8909,6 +8910,7 @@ mod tests {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
+                    verify_plan: false,
                 })),
             )
             .expect("send invoke 2");
@@ -9508,6 +9510,7 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
+            verify_plan: false,
         };
         let make_output = |text: &str| GenerationOutput {
             text: text.to_owned(),

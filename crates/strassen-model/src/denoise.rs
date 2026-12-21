@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use strassen::diffusion::TimestepSchedule;
 use strassen::plan::{
-    DevicePrepPlan, DryRunTape, DynamicBound, StepVerificationReport, StepVerifier,
+    DevicePrepPlan, DryRunTape, DynamicBound, StepVerificationMode, StepVerificationReport,
+    StepVerifier,
 };
 use strassen::{DType, StepCtx, Tensor};
 
@@ -178,6 +179,8 @@ pub struct StepVerifierSchedule {
     pub default_plan: DevicePrepPlan,
     pub rank: usize,
     pub transition_steps: BTreeMap<usize, Option<(DryRunTape, DevicePrepPlan)>>,
+    /// Explicit enforcement mode override; `None` inherits [`strassen::StepCtx::step_verification_mode`].
+    pub mode: Option<StepVerificationMode>,
 }
 
 impl StepVerifierSchedule {
@@ -204,7 +207,14 @@ impl StepVerifierSchedule {
             default_plan: plan,
             rank,
             transition_steps,
+            mode: None,
         }
+    }
+
+    /// Override the [`StepVerificationMode`] for verifiers built from this schedule.
+    pub fn with_mode(mut self, mode: StepVerificationMode) -> Self {
+        self.mode = Some(mode);
+        self
     }
 
     /// Also verify `step_index` against `(default_tape, default_plan)`.
@@ -225,23 +235,38 @@ impl StepVerifierSchedule {
         self
     }
 
-    fn verifier_for_step(&self, step_index: usize) -> Option<StepVerifier> {
+    fn verifier_for_step(
+        &self,
+        step_index: usize,
+        ctx_mode: StepVerificationMode,
+    ) -> Option<StepVerifier> {
+        let eff_mode = match (self.mode, ctx_mode) {
+            (_, StepVerificationMode::Strict) | (Some(StepVerificationMode::Strict), _) => {
+                StepVerificationMode::Strict
+            }
+            (Some(m), _) => m,
+            (None, m) => m,
+        };
         if let Some(override_pair) = self.transition_steps.get(&step_index) {
             return match override_pair {
-                Some((tape, plan)) => Some(StepVerifier::for_rank(tape, plan, self.rank)),
-                None => Some(StepVerifier::for_rank(
-                    &self.default_tape,
-                    &self.default_plan,
-                    self.rank,
-                )),
+                Some((tape, plan)) => Some(
+                    StepVerifier::for_rank(tape, plan, self.rank)
+                        .with_mode(eff_mode)
+                        .with_schedule_step(step_index as u64),
+                ),
+                None => Some(
+                    StepVerifier::for_rank(&self.default_tape, &self.default_plan, self.rank)
+                        .with_mode(eff_mode)
+                        .with_schedule_step(step_index as u64),
+                ),
             };
         }
         if step_index == 0 {
-            return Some(StepVerifier::for_rank(
-                &self.default_tape,
-                &self.default_plan,
-                self.rank,
-            ));
+            return Some(
+                StepVerifier::for_rank(&self.default_tape, &self.default_plan, self.rank)
+                    .with_mode(eff_mode)
+                    .with_schedule_step(step_index as u64),
+            );
         }
         None
     }
@@ -431,7 +456,7 @@ impl DenoiseLoop {
             let verifier_attached = if let Some(verifier) = self
                 .verifier
                 .as_ref()
-                .and_then(|sched| sched.verifier_for_step(step_index))
+                .and_then(|sched| sched.verifier_for_step(step_index, ctx.step_ctx().step_verification_mode()))
             {
                 ctx.step_ctx().attach_step_verifier(verifier);
                 true
@@ -638,6 +663,7 @@ mod tests {
 
         // 2. Real CPU DenoiseLoop over 3 steps (step 0 dense + step 2 regime transition) PASSES.
         let engine = Engine::cpu(SmArch::Sm89);
+        engine.set_step_verification_mode(StepVerificationMode::Strict);
         let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 7);
         let lin = wl.linear("proj", 32, 32).unwrap();
         let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));

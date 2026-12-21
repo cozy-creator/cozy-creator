@@ -25,6 +25,8 @@ pub(crate) struct Call<'a> {
     pub attention_kernel: &'a str,
     /// Dev-only `--attention-capture`; empty: none.
     pub attention_capture: &'a str,
+    /// Strict live StepVerifier qualification mode (`--verify-plan`).
+    pub verify_plan: bool,
 }
 
 /// Where the machine finds the function's code.
@@ -66,6 +68,7 @@ impl Call<'_> {
             weights_destination: bound.destination.clone().unwrap_or_default(),
             attention_kernel: self.attention_kernel.to_owned(),
             attention_capture: self.attention_capture.to_owned(),
+            verify_plan: self.verify_plan,
             gpus: self.gpus,
             lane: self.lane.clone(),
             ..Default::default()

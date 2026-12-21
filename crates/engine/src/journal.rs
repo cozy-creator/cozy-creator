@@ -69,6 +69,9 @@ pub(crate) struct Invocation {
     /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
     #[serde(default, skip_serializing_if = "api::machine::RequestPriority::is_default")]
     pub priority: api::machine::RequestPriority,
+    /// Strict live StepVerifier qualification mode (`--verify-plan`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_plan: bool,
 }
 
 /// One file input: the declared field path, its exact bytes (sha256 and length, held in the
