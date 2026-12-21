@@ -1,5 +1,7 @@
-//! Strassen's one noise generator, bit-exact with PyTorch CPU (`MT19937` + ATen Box-Muller)
-//! (`strassen::toolkit::noise`).
+//! Strassen's one noise generator (`strassen::toolkit::noise`): a port of PyTorch's CPU generator
+//! (`MT19937` + ATen Box-Muller). Bit-for-bit parity is tested only on `torch.randn(5)` at seeds
+//! 0 and 42, which use the scalar path; the 16-wide block and tail paths for 16 or more values are
+//! tested for determinism and moments, not against PyTorch output.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero global mutable RNG state, and zero hardcoded model
 //! names.
@@ -222,12 +224,12 @@ impl TorchCpuRng {
     }
 }
 
-/// Strassen's noise generator (`strassen::noise::Noise`), PyTorch's CPU generator.
+/// Strassen's noise generator (`strassen::noise::Noise`), a port of PyTorch's CPU generator.
 #[derive(Debug, Clone)]
 pub struct Noise(TorchCpuRng);
 
 impl Noise {
-    /// Construct an exact PyTorch CPU `torch.Generator("cpu").manual_seed(seed)` generator.
+    /// Construct the port of `torch.Generator("cpu").manual_seed(seed)`.
     pub fn torch_cpu(seed: u64) -> Self {
         Self(TorchCpuRng::manual_seed(seed))
     }
