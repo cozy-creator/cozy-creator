@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::verify_schedule;
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan};
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan, gelu_erf};
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
@@ -4747,11 +4747,7 @@ impl LiveExecBackend {
                         }
                         ElementwiseOp::Sigmoid => exec_sigmoid_f64(f64::from(a)) as f32,
                         ElementwiseOp::TwoSigmoid => (2.0 * exec_sigmoid_f64(f64::from(a))) as f32,
-                        ElementwiseOp::GeluErf => {
-                            let xf = f64::from(a);
-                            (0.5 * xf * (1.0 + exec_erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2)))
-                                as f32
-                        }
+                        ElementwiseOp::GeluErf => gelu_erf(a),
                     };
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, v)?;
                 }
@@ -5657,35 +5653,6 @@ impl LiveExecBackend {
                 Ok(())
             }
         }
-    }
-}
-
-fn exec_erf_f64(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    if ax == 0.0 {
-        return 0.0;
-    }
-    if ax <= 2.5 {
-        let x2 = ax * ax;
-        let mut term = ax;
-        let mut sum = ax;
-        for n in 1..=50 {
-            term *= -x2 / (n as f64);
-            let add = term / ((2 * n + 1) as f64);
-            sum += add;
-            if add.abs() < 1e-17 * sum.abs() {
-                break;
-            }
-        }
-        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
-    } else {
-        let mut cf = 0.0_f64;
-        for k in (1..=48).rev() {
-            cf = (0.5 * (k as f64)) / (ax + cf);
-        }
-        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
-        sign * (1.0 - erfc)
     }
 }
 
