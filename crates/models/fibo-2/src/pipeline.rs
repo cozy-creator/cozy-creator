@@ -12,7 +12,8 @@ use strassen::graph::{GraphStats, StepGraph};
 use strassen::nn::{self, RopeTable};
 use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result, StepYieldGate};
-use strassen_components::fixture::{DeterministicNormalRng, bf16_bytes_to_f32, f32_to_bf16_bytes};
+use strassen::noise::Noise;
+use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
 use strassen_components::hires::{
     hiflow_anchor_weight, hiflow_guide_velocity_host_f32, inverse_exp_shift_schedule,
 };
@@ -1999,7 +2000,7 @@ impl Fibo2Pipeline {
         let plan =
             fibo2_hires_pass2_plan(params.width, params.height, turbo, params.guidance_scale);
         let pass2_seed = params.seed ^ FIBO2_HIRES_PASS2_SEED_SALT;
-        let eps = DeterministicNormalRng::new(pass2_seed).next_gaussian_vec(x_0_hi.len());
+        let eps = Noise::torch_cpu(pass2_seed).randn_f32(x_0_hi.len());
         let keep = (1.0 - plan.t_start) as f32;
         let add = plan.t_start as f32;
         let pass2_init_f32: Vec<f32> = x_0_hi

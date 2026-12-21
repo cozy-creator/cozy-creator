@@ -335,19 +335,6 @@ pub fn assemble_fibo2_bundles_from_15_layers_f32(
 // Normalized Internal Request & 4-Entry Text Bundle LRU Cache
 // ============================================================================
 
-/// Noise PRNG selection for Fibo 2.0 initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Fibo2NoiseSource {
-    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star`, reproducing Cozy 0.28 /
-    /// `54bf79feb5` saved seeds bit-for-bit).
-    #[default]
-    Xorshift64Star,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
-    SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
-}
-
 #[derive(Debug, Clone)]
 struct NormalizedFibo2Request {
     entrypoint: String,
@@ -847,35 +834,16 @@ impl ModelSession for Fibo2Session {
 }
 
 /// Strassen v1 [`ModelPlugin`] implementation for `_/fibo-2` (and companion `_/rmbg-3`).
-#[derive(Debug, Clone)]
-pub struct Fibo2Plugin {
-    noise_source: Fibo2NoiseSource,
-}
-
-impl Default for Fibo2Plugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct Fibo2Plugin;
 
 impl Fibo2Plugin {
     pub fn new() -> Self {
-        Self {
-            noise_source: Fibo2NoiseSource::Xorshift64Star,
-        }
+        Self
     }
 
-    pub fn with_noise_source(mut self, source: Fibo2NoiseSource) -> Self {
-        self.noise_source = source;
-        self
-    }
-
-    fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
-        match self.noise_source {
-            Fibo2NoiseSource::Xorshift64Star => Noise::xorshift64star(seed).randn_f32(count),
-            Fibo2NoiseSource::SplitMix64 => Noise::splitmix64(seed).randn_f32(count),
-            Fibo2NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
-        }
+    fn sample_noise_f32(seed: u64, count: usize) -> Vec<f32> {
+        Noise::torch_cpu(seed).randn_f32(count)
     }
 
     fn encode_fibo2_bundles(
@@ -1196,7 +1164,7 @@ impl Fibo2Plugin {
                 return Err(ModelError::Cancelled);
             }
             let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-            let init_noise = self.sample_noise_f32(img_seed, pass1_rows * pass1_cols * patch_c);
+            let init_noise = Self::sample_noise_f32(img_seed, pass1_rows * pass1_cols * patch_c);
             let gen_params = Fibo2GenerateParams {
                 width: effective_w,
                 height: effective_h,
@@ -1643,12 +1611,12 @@ mod plugin_tests {
         let mean_sq = slice0.iter().map(|v| v * v).sum::<f32>() / (layer_dim as f32);
         assert!((mean_sq - 1.0).abs() < 0.02, "expected unit RMS, got {mean_sq}");
 
-        // 5. Default seed is deterministic `42` and default noise matches 54bf79feb5 bit-for-bit.
+        // 5. Default seed is `42`; initial noise is `torch_cpu(seed)`.
         assert_eq!(prep.features["seed"], json!(42));
         assert_eq!(
-            plugin.sample_noise_f32(42, 32),
-            strassen::noise::legacy_xorshift64star_gaussian_f32(42, 32),
-            "Fibo 2.0 default noise must match 54bf79feb5 bit-for-bit"
+            Fibo2Plugin::sample_noise_f32(42, 32),
+            Noise::torch_cpu(42).randn_f32(32),
+            "Fibo 2.0 initial noise must be torch_cpu(seed)"
         );
     }
 

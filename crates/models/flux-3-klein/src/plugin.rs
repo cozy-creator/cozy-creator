@@ -79,17 +79,6 @@ pub type Flux3GenerateInputsFields = GenerateInputFields;
 // Normalized Internal Request & Qwen3-VL Text Encode Builder
 // ============================================================================
 
-/// Noise PRNG selection for FLUX.3 Klein initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Flux3NoiseSource {
-    /// Legacy SplitMix64 + Box-Muller (`Noise::splitmix64`, reproducing Cozy 0.28 / `54bf79feb5`
-    /// `DeterministicNormalRng` saved seeds bit-for-bit).
-    #[default]
-    SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, upstream parity mode).
-    TorchCpu,
-}
-
 #[derive(Debug, Clone)]
 struct PreparedReference {
     key: String,
@@ -572,7 +561,6 @@ impl ModelSession for Flux3KleinSession {
 /// Strassen v1 [`ModelPlugin`] implementation for `_/flux.3-klein`.
 #[derive(Debug, Clone)]
 pub struct Flux3KleinPlugin {
-    noise_source: Flux3NoiseSource,
     alpha: f64,
     use_graphs: bool,
 }
@@ -586,17 +574,9 @@ impl Default for Flux3KleinPlugin {
 impl Flux3KleinPlugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Flux3NoiseSource::SplitMix64,
             alpha: FLUX3_ALPHA,
             use_graphs: true,
         }
-    }
-
-    /// Select initial latent noise PRNG (`SplitMix64` default for Cozy 0.28 / `54bf79feb5`
-    /// saved-seed continuity, `TorchCpu` for upstream PyTorch parity).
-    pub fn with_noise_source(mut self, source: Flux3NoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     /// Override the rational flow-matching shift `alpha` (defaults to `16.0`).
@@ -611,15 +591,11 @@ impl Flux3KleinPlugin {
         self
     }
 
-    fn sample_initial_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
-        let raw = match self.noise_source {
-            Flux3NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
-            Flux3NoiseSource::SplitMix64 => {
-                Noise::splitmix64(seed ^ 0x464c_5558_3300_0001).randn_f32(count)
-            }
-        };
+    fn sample_initial_noise_f32(seed: u64, count: usize) -> Vec<f32> {
         // Exact upstream `klein.py`: `noise.to(torch.bfloat16).float()`
-        raw.into_iter()
+        Noise::torch_cpu(seed)
+            .randn_f32(count)
+            .into_iter()
             .map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
             .collect()
     }
@@ -975,7 +951,7 @@ impl Flux3KleinPlugin {
                 }
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
                 let noise_f32 =
-                    self.sample_initial_noise_f32(img_seed, img_tokens * dit_cfg.in_channels);
+                    Self::sample_initial_noise_f32(img_seed, img_tokens * dit_cfg.in_channels);
                 let init_f32 = if let Some(ref start_f32) = start_latent_f32 {
                     let mut blended = vec![0.0_f32; noise_f32.len()];
                     img2img_init(start_f32, &noise_f32, schedule.sigmas()[0], &mut blended)?;
@@ -1526,18 +1502,16 @@ mod warm_va_safety_tests {
     }
 
     #[test]
-    fn flux3_upscale_plans_conditioning_tokens_prunes_stale_slots_and_keeps_54bf79feb5_rng() {
+    fn flux3_upscale_plans_conditioning_tokens_prunes_stale_slots_and_draws_torch_cpu_noise() {
         use cozy_plugin_spec::ResolvedStagedMedia;
 
         let plugin = Flux3KleinPlugin::new();
-        let want: Vec<f32> = strassen::noise::legacy_deterministic_normal_f32(
-            42 ^ 0x464c_5558_3300_0001,
-            32,
-        )
-        .into_iter()
-        .map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
-        .collect();
-        assert_eq!(plugin.sample_initial_noise_f32(42, 32), want);
+        let want: Vec<f32> = Noise::torch_cpu(42)
+            .randn_f32(32)
+            .into_iter()
+            .map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
+            .collect();
+        assert_eq!(Flux3KleinPlugin::sample_initial_noise_f32(42, 32), want);
 
         let mut prep = plugin
             .prepare("upscale", json!({"image": {"file": "up0"}, "megapixels": 2}), &PrepareMeta::default())

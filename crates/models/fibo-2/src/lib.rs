@@ -68,7 +68,7 @@ pub use pipeline::{
     fibo2_hires_pass2_plan,
 };
 pub use plugin::{
-    Fibo2NoiseSource, Fibo2Plugin, Fibo2Session,
+    Fibo2Plugin, Fibo2Session,
     RMBG3_GUIDANCE, RMBG3_INSTRUCTION, RMBG3_STEPS, Rmbg3OutputMode, apply_rmbg3_matte_to_rgba8,
     assemble_fibo2_bundles_from_15_layers_f32, default_guidance, default_steps,
     fibo2_text_encode_request, is_rmbg3_request, resolve_fibo2_edit_dimensions, rmbg3_prompt_json,

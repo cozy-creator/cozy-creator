@@ -38,11 +38,9 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::{RopeLayout, RopeTable};
-use strassen::noise::Noise;
 use strassen::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::fixture::f32_to_bf16_bytes;
 use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     Flux2Vae, SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
@@ -74,7 +72,7 @@ use crate::{
     FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS,
     FLUX2_UPSCALE_DEFAULT_DENOISE, Flux2Config, Flux2Model, Flux2StepLayout, Flux2Transformer,
     Flux2Variant, MAX_REFERENCES, MAX_SIDE, MIN_SIDE, SLOT_LATENT_X, SLOT_REF_LATENTS,
-    SLOT_TEXT_EMBEDS, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe,
+    SLOT_TEXT_EMBEDS, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe, gaussian_latent_bf16,
     noise_start_latent_bf16,
 };
 
@@ -87,8 +85,6 @@ const FLUX2_VAE_MIN_FREE_VRAM: u64 = 2 * 1024 * 1024 * 1024;
 const FLUX2_MAX_STEPS: i64 = 100;
 /// Diffusers' exact FLUX.2 `[dev]` Mistral-Small-3.2 system message.
 pub const FLUX2_DEV_SYSTEM_MESSAGE: &str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
-/// Seed XOR salt matching legacy FLUX.2 latent noise derivation.
-const FLUX2_NOISE_SEED_SALT: u64 = 0x464c_5558_3200_0001;
 
 // Keep the public type names tied to the catalog contracts.
 pub type Flux2GenerateInputs = GenerateInput;
@@ -97,19 +93,6 @@ pub type Flux2GenerateTurboInputs = GenerateTurboInput;
 // ============================================================================
 // FLUX.2 Recipe, Sampling & Text-Encode Helpers
 // ============================================================================
-
-/// Noise PRNG selection for FLUX.2 initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Flux2NoiseSource {
-    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `FLUX2_NOISE_SEED_SALT`,
-    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
-    #[default]
-    Xorshift64Star,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
-    SplitMix64,
-}
 
 /// Default guidance scale for FLUX.2 variants via the authors' recipe table (`cm-003`):
 /// - `[klein]` (`4b` / `9b`): `1.0`
@@ -792,40 +775,12 @@ impl ModelSession for Flux2Session {
 // ============================================================================
 
 /// Complete Strassen v1 [`ModelPlugin`] for **FLUX.2** (`_/flux-2`: Dev, Klein 9B, Klein 4B).
-#[derive(Debug, Clone)]
-pub struct Flux2Plugin {
-    noise_source: Flux2NoiseSource,
-}
-
-impl Default for Flux2Plugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct Flux2Plugin;
 
 impl Flux2Plugin {
-    /// Construct the canonical FLUX.2 plugin (`Flux2NoiseSource::Xorshift64Star` default for
-    /// Cozy 0.28 / `54bf79feb5` saved-seed continuity).
     pub const fn new() -> Self {
-        Self {
-            noise_source: Flux2NoiseSource::Xorshift64Star,
-        }
-    }
-
-    /// Select an explicit initial-latent PRNG source (`Xorshift64Star`, `TorchCpu`, or `SplitMix64`).
-    pub const fn with_noise_source(mut self, source: Flux2NoiseSource) -> Self {
-        self.noise_source = source;
-        self
-    }
-
-    fn sample_latent_noise_bf16(&self, seed: u64, elems: usize) -> Vec<u8> {
-        let mut noise = match self.noise_source {
-            Flux2NoiseSource::Xorshift64Star => Noise::xorshift64star(seed ^ FLUX2_NOISE_SEED_SALT),
-            Flux2NoiseSource::TorchCpu => Noise::torch_cpu(seed),
-            Flux2NoiseSource::SplitMix64 => Noise::splitmix64(seed ^ FLUX2_NOISE_SEED_SALT),
-        };
-        let vals = noise.randn_f32(elems);
-        f32_to_bf16_bytes(&vals)
+        Self
     }
 
     fn build_rope_for_geometry(
@@ -1227,8 +1182,7 @@ impl Flux2Plugin {
                     return Err(ModelError::Cancelled);
                 }
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_bf16 =
-                    self.sample_latent_noise_bf16(img_seed, img_tokens * in_channels);
+                let noise_bf16 = gaussian_latent_bf16(img_seed, img_tokens * in_channels);
                 let init_bf16 = match (start_latent_bf16.as_deref(), active_denoise) {
                     (Some(start_bf16), Some(d)) => {
                         noise_start_latent_bf16(start_bf16, &noise_bf16, d)
@@ -1681,9 +1635,10 @@ mod tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
     use serde_json::json;
     use strassen::engine::Engine;
+    use strassen::noise::Noise;
     use strassen::weights::WeightLoader;
     use strassen::{QuantLane, SmArch, StepYieldGate};
-    use strassen_components::fixture::bf16_bytes_to_f32;
+    use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
     use strassen_model::{
         ACTIVE_LORA_SLOTS_RESOURCE_KEY, LocalRunHarness, ModelPlugin, PrepareMeta,
         TextEncodeOutput, TextEncodeRequest, TextEncoderService, compare_against_oracle,
@@ -2095,26 +2050,15 @@ mod tests {
     }
 
     #[test]
-    fn text_encode_requests_512_pad_multiple_and_default_noise_matches_54bf79feb5() {
+    fn text_encode_requests_512_pad_multiple_and_initial_noise_is_torch_cpu() {
         for variant in [Flux2Variant::Dev, Flux2Variant::Klein9B, Flux2Variant::Klein4B] {
             let te = flux2_text_encode_request("a red fox", variant, None);
             assert_eq!(te.max_tokens, DEFAULT_TEXT_TOKEN_BUDGET as usize);
             assert_eq!(te.pad_multiple, Some(DEFAULT_TEXT_TOKEN_BUDGET as usize));
         }
 
-        let plugin = Flux2Plugin::new();
-        let got = plugin.sample_latent_noise_bf16(42, 32);
-        let want = f32_to_bf16_bytes(
-            &strassen::noise::legacy_xorshift64star_gaussian_f32(
-                42 ^ FLUX2_NOISE_SEED_SALT,
-                32,
-            ),
-        );
-        assert_eq!(got, want, "FLUX.2 default noise must reproduce 54bf79feb5 bit-for-bit");
-
-        let torch_plugin = Flux2Plugin::new().with_noise_source(Flux2NoiseSource::TorchCpu);
         assert_eq!(
-            torch_plugin.sample_latent_noise_bf16(42, 32),
+            gaussian_latent_bf16(42, 32),
             f32_to_bf16_bytes(&Noise::torch_cpu(42).randn_f32(32)),
         );
     }
