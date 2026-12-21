@@ -4,7 +4,7 @@
 //! All multi-GPU execution runs under Option B (one worker process per GPU, `ProcessGroup::from_rank_comm`
 //! over `NcclProcessRankComm`, scheduled exclusively by `Engine::NodeScheduler`). This module is
 //! strictly the single-source-of-truth capability registry deriving compiled-in parallel degrees
-//! from `cozy_model_catalog::ALL_SPECS`, `PluginRegistry`, and the startup NCCL probe.
+//! from the runtime's own `PluginRegistry` and the startup NCCL probe (cr-426).
 
 use std::sync::OnceLock;
 
@@ -14,9 +14,8 @@ use crate::plugin_host::PluginRegistry;
 
 /// Wired multi-GPU Ulysses `(family, entrypoints)` pairs.
 ///
-/// Supported parallelism degrees for each wired family are derived strictly from the single
-/// authoritative catalog [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees` (which
-/// [`strassen_model::ModelPlugin::parallel_degrees`] inherits verbatim without diverging).
+/// Supported parallelism degrees for each wired family are the registered plugin's
+/// [`strassen_model::ModelPlugin::parallel_degrees`], which its package declaration supplies.
 const ULYSSES_WIRED_FAMILIES: &[(&str, &[&str])] = &[
     (
         "minimax-h3",
@@ -44,16 +43,9 @@ fn supported_degrees_for_wired_family(family: &str, nccl_revoke_ready: bool) -> 
     if !nccl_revoke_ready {
         return vec![1];
     }
-    let norm = normalize_parallel_family(family);
-    let raw_degrees: &'static [usize] = cozy_model_catalog::ALL_SPECS
-        .iter()
-        .find(|spec| normalize_parallel_family(spec.family) == norm)
-        .map(|spec| spec.parallel_degrees)
-        .or_else(|| {
-            builtin_plugin_registry()
-                .resolve(family)
-                .map(|plugin| plugin.parallel_degrees())
-        })
+    let raw_degrees: &'static [usize] = builtin_plugin_registry()
+        .resolve(family)
+        .map(|plugin| plugin.parallel_degrees())
         .unwrap_or(&[1]);
     let mut degrees: Vec<u32> = raw_degrees
         .iter()
@@ -110,9 +102,9 @@ pub fn nccl_multi_gpu_ready() -> bool {
 /// Return the truthful, compiled-in multi-GPU [`ParallelCapability`] list advertised in `Hello`.
 ///
 /// - Strictly returns an empty list when compiled without `--features cuda` (fail closed).
-/// - Under `--features cuda`, derives per-family degrees from [`PluginRegistry`] /
-///   [`cozy_model_catalog::ALL_SPECS`] (restricted to families with wired Ulysses multi-rank
-///   support) and advertises degrees `> 1` ONLY when the cached startup NCCL probe reports
+/// - Under `--features cuda`, derives per-family degrees from [`PluginRegistry`] (restricted
+///   to families with wired Ulysses multi-rank support) and advertises degrees `> 1` ONLY when
+///   the cached startup NCCL probe reports
 ///   `libnccl.so.2` loaded AND `has_comm_revoke() == true`; otherwise advertises only `[1]`.
 pub fn compiled_parallel_capabilities() -> Vec<ParallelCapability> {
     parallel_capabilities_for_probe(cfg!(feature = "cuda"), nccl_multi_gpu_ready())
