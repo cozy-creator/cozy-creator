@@ -5520,13 +5520,8 @@ impl ExecutorSession {
         let evicted_runner_dev = loaded.warm_runner.clear();
         if let Some(dev) = evicted_runner_dev && !target_devs.contains(&dev) { target_devs.push(dev); }
 
-        let target_refs: Vec<&str> = target_owners.iter().map(String::as_str).collect();
-        let sibling_refs: Vec<&str> = sibling_owners.iter().map(String::as_str).collect();
-        let freed_pinned = if sibling_refs.is_empty() {
-            strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[])
-        } else {
-            strassen::internal::weights::evict_pinned_host_slabs_for_owners_excluding(&target_refs, &sibling_refs)
-        };
+        let freed_pinned =
+            reclaim_pinned_host_slabs_for_release(&target_owners, &sibling_owners, self.is_cuda_poisoned());
         let poisoned = self.is_cuda_poisoned();
         for &dev in &target_devs {
             let other_gpu = self.constructions.iter().any(|(n, c)| {
@@ -5817,10 +5812,18 @@ impl ExecutorSession {
             })
         };
         let mut removed_tes: Vec<String> = Vec::new();
+        let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
+                let mut owner_refs = Vec::new();
+                collect_construction_pinned_owners(name, &loaded, &mut owner_refs);
+                for o in owner_refs {
+                    if !removed_owners.iter().any(|existing| existing == o) {
+                        removed_owners.push(o.to_owned());
+                    }
+                }
                 if let Some(te) = te_key(&loaded)
                     && !removed_tes.contains(&te)
                 {
@@ -5848,12 +5851,40 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain_excluding_construction(name);
         }
+        let poisoned = self.is_cuda_poisoned();
+        // Release pinned host-RAM weight slabs (`cuMemHostAlloc` / `SharedPinnedHostWeightCache`)
+        // owned by the released constructions (`cl-1443`): dropping only the warm runner leaves
+        // `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` holding 20–30 GiB of `/dev/zero (deleted)`
+        // shmem across `Command::Release`, starving subsequent standalone `cozy-llama` processes
+        // on 64 GiB pods.
+        let mut sibling_owners: Vec<String> = Vec::new();
+        for (other_name, other) in &self.constructions {
+            if !other.warm_runner.is_occupied() {
+                continue;
+            }
+            let mut refs = Vec::new();
+            collect_construction_pinned_owners(other_name, other, &mut refs);
+            for o in refs {
+                if !sibling_owners.iter().any(|existing| existing == o) {
+                    sibling_owners.push(o.to_owned());
+                }
+            }
+        }
+        let freed_pinned_host =
+            reclaim_pinned_host_slabs_for_release(&removed_owners, &sibling_owners, poisoned);
+        if freed_pinned_host > 0 {
+            tracing::info!(
+                constructions = ?constructions,
+                freed_pinned_host_mib = freed_pinned_host >> 20,
+                remaining_occupied = !sibling_owners.is_empty(),
+                "released pinned host weight slabs on Command::Release"
+            );
+        }
         let target_devs: Vec<i32> = if session_devs.is_empty() {
             vec![first_device_ordinal(&self.devices).unwrap_or(0)]
         } else {
             session_devs.clone()
         };
-        let poisoned = self.is_cuda_poisoned();
         let has_active_gpu = self.has_active_gpu_construction();
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !poisoned && !has_active_gpu {
@@ -7720,6 +7751,40 @@ fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConst
     }
     for slot in loaded.slots.values() {
         out.push(slot.checkpoint.id().sha256.as_str());
+    }
+}
+
+/// Evict pinned host-RAM weight slabs owned by released constructions while sparing any remaining
+/// occupied sibling construction (`cl-1443`). When zero occupied constructions remain (and the
+/// CUDA context is not poisoned), also clears `GLOBAL_SHARED_PINNED_HOST_WEIGHT_CACHE` so no
+/// `cuMemHostAlloc` mappings linger across `Command::Release` behind incoming standalone LLMs.
+fn reclaim_pinned_host_slabs_for_release(
+    removed_owners: &[String],
+    sibling_owners: &[String],
+    poisoned: bool,
+) -> usize {
+    if poisoned {
+        return 0;
+    }
+    if sibling_owners.is_empty() {
+        let mut freed =
+            strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]);
+        #[cfg(feature = "cuda")]
+        {
+            freed = freed.saturating_add(
+                strassen::internal::weights::varena_bind::clear_shared_pinned_host_weight_cache(),
+            );
+        }
+        freed
+    } else if removed_owners.is_empty() {
+        0
+    } else {
+        let target_refs: Vec<&str> = removed_owners.iter().map(String::as_str).collect();
+        let sibling_refs: Vec<&str> = sibling_owners.iter().map(String::as_str).collect();
+        strassen::internal::weights::evict_pinned_host_slabs_for_owners_excluding(
+            &target_refs,
+            &sibling_refs,
+        )
     }
 }
 
@@ -20511,5 +20576,73 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
         assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (None, Some(WarmResidency::Gpu)));
         assert!(!slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 1 && gpu0.snapshot().model_weight_vram_bytes == 8 * GIB);
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn on_release_evicts_pinned_host_slabs_for_released_constructions() {
+        use crate::warm_cache::WarmRunnerKey;
+        const MIB: usize = 1024 * 1024;
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (dir.path().join("rel-a.cozytensors"), dir.path().join("rel-b.cozytensors"));
+        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "minimax-h3".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+            let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
+            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+        }
+        let (sha_a, sha_b) = (
+            session.constructions["model-a"].primary_checkpoint.id().sha256.clone(),
+            session.constructions["model-b"].primary_checkpoint.id().sha256.clone(),
+        );
+        assert_ne!(sha_a, sha_b);
+        session.constructions["model-a"].warm_runner.insert(
+            WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto()),
+            (),
+        );
+        session.constructions["model-b"].warm_runner.insert(
+            WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()),
+            (),
+        );
+
+        let slab_bytes = 8 * MIB;
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
+        let reg_slab = |sha: &str| {
+            let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(
+                strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"),
+                slab_bytes,
+            ));
+            strassen::internal::weights::global_pinned_slab_registry().register(
+                Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>,
+            );
+            s.set(Arc::new(host_budget.try_reserve(slab_bytes).expect("fill host budget")));
+            s
+        };
+        let slot_a = reg_slab(&sha_a);
+        let slot_b = reg_slab(&sha_b);
+        assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
+
+        // 1. Partial `Command::Release(["model-a"])` evicts model-a's pinned host slabs while
+        //    sparing occupied sibling model-b (failing-before regression for `akeno` 25.1 GiB leak).
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-a".into()],
+        }));
+        assert!(!slot_a.is_present(), "Command::Release must evict released construction's pinned host slabs");
+        assert!(slot_b.is_present(), "Command::Release must spare remaining occupied sibling's pinned host slabs");
+        assert_eq!(host_budget.used_bytes(), slab_bytes);
+
+        // 2. Final `Command::Release(["model-b"])` leaves zero occupied constructions and must
+        //    reclaim all remaining pinned host slabs back to 0 so standalone LLMs fit in cgroup RAM.
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-b".into()],
+        }));
+        assert!(!slot_b.is_present(), "final Command::Release must evict last construction's pinned host slabs");
+        assert_eq!(host_budget.used_bytes(), 0, "host budget must drop to 0 once zero constructions remain");
     }
 }
