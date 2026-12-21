@@ -149,7 +149,7 @@ Before Strassen v1, a single model parameter was duplicated across Rust parsers,
 2. **`crates/cozy-model-catalog` (`CATALOG` / `ALL_SPECS`):** The single ordered registry of all **27 built-in models** (`23` `RuntimeKind::Strassen` + `4` `RuntimeKind::NativeLlm`), supporting lookup by canonical ID (`_/flux-2`), short name, versioned ref, alias, or executor application entrypoint (`find_spec`, `find_spec_by_application`). All 9 native prompt rewriters are consolidated into `ModelSpec::prompting` + `prompt_compiler` (`cr-405` Wave 3).
 3. **`crates/cozy-codegen` + `crates/cozy-sdk` + `sdk/{python,typescript}`:** [`scripts/codegen.sh`](../scripts/codegen.sh) walks `ALL_SPECS` to generate typed Rust (`crates/cozy-model-catalog/src/targets.gen.rs`), TypeScript (`sdk/typescript`), and Python (`sdk/python`) client stubs. `crates/cozy-sdk` provides a dual-target Rust SDK compiling cleanly to both native hosts and `wasm32-wasip2` components (demonstrated in [`examples/hero-shot-workflow`](../examples/hero-shot-workflow/)).
 
-### 2.2 Current `strassen-model` plugin and session interface
+### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
 [`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. Every built-in model implements [`ModelPlugin`](../crates/strassen-model/src/plugin.rs) and (if it keeps GPU weights resident across invokes) [`ModelSession`](../crates/strassen-model/src/plugin.rs):
 
@@ -422,6 +422,14 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 > *Implemented across `tfs-315`, `tfs-316` in [`crates/cozytensors`](../crates/cozytensors/), [`crates/tensorfs`](../crates/tensorfs/), and [`crates/tensorfs-tools`](../crates/tensorfs-tools/).*
 
 ### 5.1 Three-Crate Modular Split
+
+#### Resolving a native package and its checkpoint
+
+Keep public package identity, the chosen callable, stored weights and binary identity separate. The typed public schema is normalized once for binding and description. An explicit native selection names a permitted implementation. Use the current catalog and its slot declarations for unambiguous native transformer bindings. A mismatched primary weight set must refuse before execution. Preserve special handling for shared trunks and separately supplied companion models until each role has its own binding test. Raw checkpoint inspection and unidentified imports still need recognition logic. Never use a foreign class string or an arbitrary repository URL as authority to load executable code.
+
+For a composed adapter view, resolve the exact canonical tensor first. Use a base-layer alias only where the composition declares that convention. Read shape, encoding, payload and planning data from the same physical key. Record incomplete or ambiguous target coverage. Two explicitly different adapter identities cannot supply opposite factors of a single update. External format names and configuration are useful for import and faithful export. Keep model semantics such as RoPE, normalization and tokenizer choices even when the original framework is absent.
+
+The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
 | Crate | Safety & Dependency Contract | Owned Surface |
 |---|---|---|
