@@ -1332,7 +1332,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mk_ck = |comp_names: &[&str]| -> Arc<Checkpoint> {
             let comps = comp_names
                 .iter()

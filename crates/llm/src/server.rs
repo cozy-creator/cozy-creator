@@ -5171,7 +5171,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0xABu8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -5438,7 +5438,7 @@ mod tests {
         use crate::engine::GenerationStats;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x5Au8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -5779,7 +5779,7 @@ mod tests {
         use crate::vision::{DEFAULT_MEDIA_MARKER, TOKEN_TAG_TEXT, TOKEN_TAG_VISION};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x3Cu8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -6289,7 +6289,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -6512,7 +6512,7 @@ mod tests {
     fn lru_eviction_and_map_ram_unload_keep_shared_server_bounded() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
         let snap_b = write_minimal_q8_checkpoint(&store, 0x22);
 
@@ -6601,7 +6601,7 @@ mod tests {
             })
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x33);
         let snap_b = write_minimal_q8_checkpoint(&store, 0x44);
 
@@ -6724,7 +6724,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         let write_variant = |seed_byte: u8, chat_tpl: &str, tok_cfg_tag: &str| -> String {
             let chunk_ref = store.put_bytes(&vec![seed_byte; 34]).expect("put chunk");
@@ -6885,7 +6885,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -7098,7 +7098,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::<u8>::new();
         let mut tensors = Vec::new();
@@ -7450,7 +7450,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x5Au8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
         let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
@@ -7819,7 +7819,7 @@ mod tests {
     fn map_level_ram_retains_pinned_host_cache_while_unloading_engine_and_release_drops_it() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
@@ -7978,7 +7978,7 @@ mod tests {
     fn pinned_host_cache_zero_budget_degrades_seamlessly_on_load() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap = write_minimal_q8_checkpoint(&store, 0x22);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
@@ -8453,7 +8453,7 @@ mod tests {
 
         let root_dir = tempfile::tempdir().expect("root tempdir");
         let store_dir = tempfile::tempdir().expect("store tempdir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -8914,7 +8914,7 @@ mod tests {
     #[test]
     fn serve_shared_client_ipc_eof_cancels_active_invoke_and_encode_hs_returns_canceled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap = write_minimal_q8_checkpoint(&store, 0x55);
 
         let endpoint = dir.path().join("shared-cancel-llama.ipc");
@@ -9212,7 +9212,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_qwen32b = write_minimal_q8_checkpoint(&store, 0xA1);
         let snap_h3_pe = write_minimal_q8_checkpoint(&store, 0xA2);
         let snap_qwen_img21 = write_minimal_q8_checkpoint(&store, 0xA3);
@@ -9336,7 +9336,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xB1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xB2);
         let snap_c = write_minimal_q8_checkpoint(&store, 0xB3);
@@ -9420,7 +9420,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xC1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xC2);
 
@@ -9474,7 +9474,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xD2);
 
@@ -9573,7 +9573,7 @@ mod tests {
         use executor_api::{Binding, Frame};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
@@ -10109,7 +10109,7 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         let make_ck = |comp_name: &str, cfg: Config| -> Checkpoint {
             let header = Header::new(

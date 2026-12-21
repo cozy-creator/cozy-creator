@@ -3768,7 +3768,7 @@ mod tests {
         use crate::native_executor::NativeExecutor;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::storage::Store::open(&dir.path().join("store")).unwrap());
+        let store = Arc::new(crate::storage::Store::shared(&dir.path().join("store")).unwrap());
         let engine = crate::execution::Engine::open(&dir.path().join("engine"), store).unwrap();
         let objects = crate::objects::Objects::new(engine);
 
@@ -4495,7 +4495,7 @@ mod tests {
     #[test]
     fn plan_supports_multi_gpu_group_gates_malformed_entries_and_machine_row_separates_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let service = Service::open(
             &dir.path().join("service"),
             &dir.path().join("gens"),

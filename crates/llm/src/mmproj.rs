@@ -3877,7 +3877,7 @@ mod tests {
         include_fp8_weight: bool,
     ) -> (tempfile::TempDir, Checkpoint) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut cb = ChunkBuilder::new();
 
         // 5D patch_embed.proj.weight: [out=4, in=3, t=2, kh=2, kw=2]
@@ -4303,7 +4303,7 @@ mod tests {
     #[test]
     fn gemma4v_synthesizes_planar_rgb_patches_position_tables_and_clamp_scalars() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let (cb, config) = gemma4v_fixture();
         let component = Component {
             name: "model".into(),
@@ -4380,7 +4380,7 @@ mod tests {
     #[test]
     fn synthesizes_pixtral_mmproj_with_img_break_row_and_qk_permute() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut cb = ChunkBuilder::new();
 
         cb.push_bf16("vision_tower.patch_conv.weight", vec![4, 3, 2, 2], &[0.5; 48]);
@@ -4491,7 +4491,7 @@ mod tests {
     #[test]
     fn cleans_up_temp_file_atomically_on_error_and_refuses_symlinks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut cb = ChunkBuilder::new();
 
         // Valid header & plan metadata, EXCEPT the last tensor uses an unsupported vision dtype
@@ -4586,7 +4586,7 @@ mod tests {
     #[test]
     fn non_vision_checkpoint_is_not_detected_as_vision_encoder() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut cb = ChunkBuilder::new();
         cb.push_f32("model.embed_tokens.weight", vec![8, 4], &[0.1; 32]);
         let chunk_ref = store.put_bytes(&cb.buf).unwrap();
@@ -4620,7 +4620,7 @@ mod tests {
 
         // Build a matching LoRA checkpoint targeting `visual.blocks.0.attn.qkv` ([3*d, d] = [12, 4]).
         let lora_dir = tempfile::tempdir().unwrap();
-        let lora_store = Store::open(lora_dir.path()).unwrap();
+        let lora_store = Store::shared(lora_dir.path()).unwrap();
         let mut lcb = ChunkBuilder::new();
         // r = 2, alpha = 0.5 -> scale = 0.25. A = ones([2, 4]), B = ones([12, 2]) => delta = 0.25 * 2 = +0.5 everywhere!
         lcb.push_f32(
@@ -4709,7 +4709,7 @@ mod tests {
         let base_comp = base_ck.component("text_encoder").unwrap();
 
         let view_dir = tempfile::tempdir().unwrap();
-        let view_store = Store::open(view_dir.path()).unwrap();
+        let view_store = Store::shared(view_dir.path()).unwrap();
         let mut cb = ChunkBuilder::new();
 
         for t in &base_comp.tensors {
@@ -4908,7 +4908,7 @@ mod tests {
         fake_mmproj.resize(32, 0);
 
         let store_dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(store_dir.path()).unwrap();
         let mmproj_ref = store.put_bytes(&fake_mmproj).unwrap();
 
         let mut assets = BTreeMap::new();
@@ -5005,7 +5005,7 @@ mod tests {
         assert_ne!(expected_permuted, raw_bytes, "permutation must change row order");
 
         let store_dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(store_dir.path()).unwrap();
         let chunk_ref = store.put_bytes(&raw_bytes).unwrap();
 
         let meta_json = serde_json::json!({
@@ -5094,7 +5094,7 @@ mod tests {
             .collect();
 
         let store_dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(store_dir.path()).unwrap();
         let chunk_ref = store.put_bytes(&raw_bytes).unwrap();
 
         // Simulate `cozy model upload <mmproj.gguf> ... --base <ckpt>:mmproj`:
@@ -5330,7 +5330,7 @@ mod tests {
         chunk3.extend_from_slice(&[0xBBu8; 24]); // 40 bytes total
 
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
         let c0 = store.put_bytes(&chunk0).unwrap();
         let c1 = store.put_bytes(&chunk1).unwrap();
         let c2 = store.put_bytes(&chunk2).unwrap();
@@ -5394,7 +5394,7 @@ mod tests {
         );
 
         let lora_dir = tempfile::tempdir().unwrap();
-        let lora_store = Store::open(lora_dir.path()).unwrap();
+        let lora_store = Store::shared(lora_dir.path()).unwrap();
         let mut lcb = ChunkBuilder::new();
         for blk in 0..4 {
             let a_qkv: Vec<f32> = (0..(2 * 4)).map(|i| ((i + blk) as f32) * 0.125).collect();
@@ -5500,7 +5500,7 @@ mod tests {
     #[test]
     fn load_preprocessor_config_matches_processor_subdirectory_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let preproc_json = serde_json::json!({
             "min_pixels": 65536,
             "max_pixels": 16777216,

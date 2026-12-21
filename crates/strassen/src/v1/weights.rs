@@ -5659,7 +5659,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let raw_f32 = vec![0u8; 2048 * 24 * 4];
         let raw_bf16 = vec![0u8; 2048 * 24 * 2];
         let mut chunk = Vec::with_capacity(raw_f32.len() + raw_bf16.len() + 4096);
@@ -6012,7 +6012,7 @@ mod tests {
         // 1. Live checkpoint with Int8ConvRot, Fp8Rowwise, and Bf16 concat groups verifying zero
         //    inter-member 256B gaps AND 100% DirectChunkPlan compatibility.
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         // Use non-256-aligned row byte sizes (out=12, in=16 -> 192 B weight, 48 B scale, 384 B bf16)
         // to prove there is ZERO 256-byte gap inserted between members!
         let mut chunk = vec![0u8; 64 * 1024];
@@ -6701,7 +6701,7 @@ mod tests {
         use tensorfs::store::{ObjectFetcher, Store};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let attn_bytes = vec![0x11u8; 4096];
         let adaln_bytes = vec![0x22u8; 4096];

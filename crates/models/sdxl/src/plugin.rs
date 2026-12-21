@@ -3815,7 +3815,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         type CompSpec<'a> = (&'a str, &'a str, Vec<(&'a str, Vec<u64>)>);
         let make_ck = |comps: Vec<CompSpec<'_>>| -> Arc<Checkpoint> {
             let max_bytes = comps
@@ -4102,7 +4102,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let make_ckpt_with_sched =
             |cfg_pred: Option<&str>, asset_pred: Option<&str>| -> Arc<Checkpoint> {

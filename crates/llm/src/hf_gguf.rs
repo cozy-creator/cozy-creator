@@ -2353,7 +2353,7 @@ mod tests {
     #[test]
     fn synthesizes_minimax_h3_qwen3vl_pruned_prenorm_plan_and_preserves_mmproj() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -2640,7 +2640,7 @@ mod tests {
     #[test]
     fn qwen3_infers_present_layer_count_reads_tokenizer_json_and_keeps_real_output_norm() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -2741,7 +2741,7 @@ mod tests {
         // 1. Qwen3.5 with Gated DeltaNet SSM params and `\p{M}` pre-tokenizer detection.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::shared(dir.path()).unwrap();
             let mut chunk = Vec::new();
             let mut tensors = Vec::new();
             push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
@@ -2821,7 +2821,7 @@ mod tests {
         // 2. Mistral3 with Q/K row permutation resolved from synthesized head counts.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::shared(dir.path()).unwrap();
             let mut chunk = Vec::new();
             let mut tensors = Vec::new();
             push_plain_bf16(&mut chunk, &mut tensors, "language_model.model.embed_tokens.weight", vec![8, 32], 0.5);
@@ -2893,7 +2893,7 @@ mod tests {
         // 3. Gemma4 with SWA mask, dual head dims, and gemma4 tokenizer model.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::shared(dir.path()).unwrap();
             let mut chunk = Vec::new();
             let mut tensors = Vec::new();
             push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
@@ -2984,7 +2984,7 @@ mod tests {
     #[test]
     fn refuses_unsupported_hf_arch_missing_tokenizer_and_zero_retained_layers() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let chunk_ref = store.put_bytes(&[0u8; 4096]).unwrap();
 
         // 1. Unsupported HF architecture without `config["gguf"]`.
@@ -3063,7 +3063,7 @@ mod tests {
     #[test]
     fn promotes_1d_bf16_and_f16_norms_to_f32_while_leaving_2d_bf16_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -3220,7 +3220,7 @@ mod tests {
     #[test]
     fn refuses_overflowing_token_ids_huge_vocab_excess_layers_zero_dims_and_malformed_json() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let chunk_ref = store.put_bytes(&[0u8; 4096]).unwrap();
 
         let make_qwen3_ck = |cfg_overrides: Vec<(&str, Json)>, assets: BTreeMap<String, tensorfs::format::ObjectRef>| {
@@ -3375,7 +3375,7 @@ mod tests {
     fn discovers_tokenizer_assets_from_sibling_processor_and_tokenizer_config_components() {
         for sibling_name in ["processor", "tokenizer_config"] {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::shared(dir.path()).unwrap();
             let mut chunk = Vec::new();
             let mut tensors = Vec::new();
             push_plain_bf16(&mut chunk, &mut tensors, "model.embed_tokens.weight", vec![8, 16], 0.5);
@@ -3447,7 +3447,7 @@ mod tests {
     #[test]
     fn gemma4_synthesizes_proportional_rope_freqs_matching_llama_cpp() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
         push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
@@ -3544,7 +3544,7 @@ mod tests {
         use tensorfs::format::ObjectRef;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
@@ -3666,7 +3666,7 @@ mod tests {
     #[test]
     fn synthesizes_qwen25vl_kandinsky6_and_hynomas_text_plans_with_qkv_bias_and_hidden_targets() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         // 1. Kandinsky 6.0 layout: `Qwen2_5_VLForConditionalGeneration` (`model_type = "qwen2_5_vl"`),
         //    `model.embed_tokens.weight`, `model.layers.{i}.self_attn.{q,k,v}_proj.{weight,bias}`,
@@ -3903,7 +3903,7 @@ mod tests {
     #[test]
     fn think_and_close_think_stay_user_defined_even_when_marked_special() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
@@ -4004,7 +4004,7 @@ mod tests {
     #[test]
     fn synthesizes_qwen35moe_metadata_without_intermediate_size_and_emits_moe_and_ssm_kvs() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -4143,7 +4143,7 @@ mod tests {
     #[test]
     fn synthesizes_gemma4_e2b_ple_double_wide_mlp_audio_skip_and_byte_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 

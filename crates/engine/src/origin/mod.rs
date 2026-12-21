@@ -737,7 +737,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
         let blobs = tmp.path().join("blobs");
         std::fs::create_dir_all(&blobs).unwrap();
 

@@ -101,7 +101,7 @@ fn build_tiny_plate_lora_safetensors(dim: usize, rank: usize, scale_val: f32) ->
 }
 
 fn tiny_h3_plate_checkpoints(dir: &Path, dim: usize) -> (Checkpoint, Checkpoint) {
-    let store = Store::open(dir).unwrap();
+    let store = Store::shared(dir).unwrap();
     let mut bytes = Vec::new();
     let mut tensor = |key: &str, rows: usize, cols: usize, period: usize| {
         let offset = bytes
@@ -936,7 +936,7 @@ fn minimax_h3_plate_edit_probes_24fps_frame_count_during_prepare() {
 #[test]
 fn minimax_h3_plugin_warm_session_key_and_validate_before_load_invariants() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("store")).unwrap();
+    let store = Store::shared(dir.path().join("store")).unwrap();
     let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
         let obj = store.put_bytes(tag).unwrap();
         let comps: Vec<Component> = comp_names

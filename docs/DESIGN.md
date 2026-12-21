@@ -443,6 +443,8 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 | **[`crates/tensorfs`](../crates/tensorfs/)** | `#![deny(unsafe_code)]` (audited `mmap` boundaries in `fetch/mod.rs` & `store/mod.rs`) | Single-writer daemon store (`StoreWriter`), content-addressed blob fetch & Hugging Face remote ingest, durable `WorkerLeaseRecord` registry, and zero-copy read-only worker opening. |
 | **[`crates/tensorfs-tools`](../crates/tensorfs-tools/)** | Offline CLI & conversion toolkit | Offline checkpoint import, `conform`, quantization (`int8.convrot`, FP8, NVFP4, W4A8), repacking, GGUF name mapping, and export. |
 
+A store has one writer process, enforced by the OS `<root>/owner.lock`: another process gets `StoreBusy`. Within that process, `Store::shared(root)` returns the handle already open for that canonical root (the daemon's `StoreWriter` store or an earlier `Store::shared`) and opens one otherwise; a second `StoreWriter` is refused. Readers open `ReadOnlyStore` and take no lock.
+
 ### 5.2 Closed Canonical `ExecLayout` at Ingest (`exec_layout.rs`)
 
 Runtime model loading never performs ad-hoc weight transposition, nibble reordering, or heuristic format guessing. Both `StoreWriter` publish and read-only open boundaries invoke `ExecLayout::validate_header(header)`, accepting **only** the closed exhaustive set of canonical GPU execution layouts:

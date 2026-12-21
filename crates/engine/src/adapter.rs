@@ -734,7 +734,7 @@ mod pdd_compose_tests {
     #[test]
     fn compose_preserves_pdd_heads_and_config_for_lora_overlay() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let w_bytes = vec![0u8; 4 * 4 * 2];
         let a_bytes = vec![0u8; 2 * 4 * 2];

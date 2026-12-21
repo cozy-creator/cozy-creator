@@ -8953,7 +8953,7 @@ mod tests {
 
     fn make_ggml_fixture_checkpoint() -> (tempfile::TempDir, Checkpoint) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         // Chunk layout (4 KiB aligned offsets per cozytensors/1):
         // - offset 0:    `blk.0.attn_q.weight` (ggml.q8_0, logical shape [2, 32] -> 2 blocks * 34 B = 68 B)
@@ -9550,7 +9550,7 @@ mod tests {
     #[test]
     fn fp8_rowwise_2d_weight_transcodes_on_the_fly_to_q8_0_with_qk_permutation() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut chunk = Vec::new();
 
         // 1. Standard 2D [4, 64] linear weight encoded with TensorFS's real `fp8.rowwise` encoder.
@@ -9720,7 +9720,7 @@ mod tests {
     #[test]
     fn fp8_encoded_non_multiple_of_32_and_1d_fallback_to_logical_dtype() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut chunk = Vec::new();
 
         // 1. 2D `fp8.rowwise` with ne[0] = 20 (not divisible by 32) -> must fall back to BF16.
@@ -9820,7 +9820,7 @@ mod tests {
     #[test]
     fn int8_rowwise_transcodes_to_q8_0_and_unknown_or_malformed_schemes_fail_loudly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mut chunk = Vec::new();
 
         // Synthetic 2D [2, 32] `int8.rowwise` tensor with exact integer codes and row scales.
@@ -9963,7 +9963,7 @@ mod tests {
     #[test]
     fn fp8_rowwise_fused_q8_0_is_bit_identical_to_generic_decode_and_pack() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let align = tensorfs::format::ALIGN as usize;
 
         // Exercise both single-threaded (<4096 blocks) and multi-threaded (>=4096 blocks) paths,
@@ -10095,7 +10095,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let align = tensorfs::format::ALIGN as usize;
 
         enum CaseKind {
@@ -10258,7 +10258,7 @@ mod tests {
     #[test]
     fn fused_fp8_blockwise_and_qwen35_v_reorder_match_reference_bit_for_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut chunk = Vec::<u8>::new();
         let mut tensors = Vec::<Tensor>::new();
@@ -10441,7 +10441,7 @@ mod tests {
     #[test]
     fn qwen35_hf_transforms_ssm_conv1d_2d_f32_ssm_a_neg_exp_and_zero_centered_norms_not_ssm_norm() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut chunk = Vec::<u8>::new();
         let mut tensors = Vec::<Tensor>::new();
@@ -10689,7 +10689,7 @@ mod tests {
     #[test]
     fn qwen35_hf_reorders_all_8_linear_attention_v_head_tensors_and_guards_q8_0_fast_path() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         // Asymmetric head counts: num_k_heads = 2, num_v_heads = 6 (num_v_per_k = 3)
         // so transpose(1, 0, 2) is NOT an involution (`[0, 3, 1, 4, 2, 5]` vs inverse `[0, 2, 4, 1, 3, 5]`).
@@ -11180,7 +11180,7 @@ mod tests {
     #[test]
     fn missing_chunk_during_read_tensor_bytes_reports_tensor_and_object_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let missing_sha = "3764057e9d42925dcc58097f7e564fadc5fbb1c7123ad92d097a4e310092b93a";
         let missing_obj = ObjectRef {
@@ -11223,7 +11223,7 @@ mod tests {
     #[test]
     fn read_tensor_bytes_with_lora_bakes_bf16_delta_and_leaves_unmatched_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut base_chunk = Vec::new();
         let push_bf16 = |buf: &mut Vec<u8>, vals: &[f32]| -> Location {
@@ -11365,7 +11365,7 @@ mod tests {
     #[test]
     fn read_tensor_bytes_baked_lora_matches_reference_for_direct_fp8_and_convrot_with_permute() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let push_aligned = |buf: &mut Vec<u8>, bytes: &[u8]| -> Location {
             let align = 4096usize;
@@ -11834,7 +11834,7 @@ mod tests {
         use tensorfs::format::Encoding;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -12162,7 +12162,7 @@ mod tests {
         c3.extend_from_slice(&[0xDDu8; 11]);
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let r0 = store.put_bytes(&c0).unwrap();
         let r1 = store.put_bytes(&c1).unwrap();
         let r2 = store.put_bytes(&c2).unwrap();
@@ -12282,7 +12282,7 @@ mod tests {
         use tensorfs::format::Encoding;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -12693,7 +12693,7 @@ mod tests {
                               extra_tensors: Vec<(&str, Dtype, Vec<u64>, bool)>|
          -> Result<GgufMetadataPlan> {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::shared(dir.path()).unwrap();
             let mut chunk = Vec::new();
             let mut tensors = Vec::new();
 
@@ -12899,7 +12899,7 @@ mod tests {
     #[test]
     fn promote_to_f32_falls_back_to_decode_for_ggml_encoded_tensors() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("store");
+        let store = Store::shared(dir.path()).expect("store");
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 
@@ -13275,7 +13275,7 @@ mod tests {
         // 4. End-to-end `GgufMetadataPlan` + `read_tensor_bytes` via `TensorReadMode::Direct`
         //    on native `ggml.q8_0` Qwen3.5 `in_proj_qkv.weight` (Rows) and `out_proj.weight` (Cols).
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("store");
+        let store = Store::shared(dir.path()).expect("store");
         let mut chunk = Vec::new();
         let mut tensors = Vec::new();
 

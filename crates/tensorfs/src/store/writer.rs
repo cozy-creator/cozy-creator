@@ -255,6 +255,8 @@ impl StoreWriter {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(platform("resolve", &root))?;
+        // Held across taking `owner.lock` and registering, so `Store::shared` here finds this store.
+        let mut open = super::open_stores();
         let owner_lock = Arc::new(OwnerLock::acquire(&real, options.take_over_holder.as_deref())?);
         let persisted = if options.zero_trace { BTreeMap::new() } else {
             let dir = real.join(LEASES_DIR);
@@ -264,6 +266,8 @@ impl StoreWriter {
         let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
         let reconciling = Arc::new(AtomicBool::new(true));
         let store = Store::open_with_gate(&real, Arc::clone(&gate), reconciling, Arc::clone(&owner_lock))?;
+        open.insert(real, super::Shared::of(&store));
+        drop(open);
         Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Arc::new(Mutex::new(Vec::new())), _owner_lock: owner_lock })
     }
 
@@ -448,10 +452,10 @@ mod tests {
         assert!(!dir.path().join("holds").exists(), "single-writer store must never create holds/");
         let err = StoreWriter::open_exclusive(dir.path()).unwrap_err();
         assert!(matches!(err, Error::StoreBusy { .. }) && err.to_string().contains("STORE_BUSY") && err.refusal().code == Code::STORE_BUSY);
-        #[allow(deprecated)]
-        let legacy_err = Store::open(dir.path()).unwrap_err();
-        assert!(matches!(legacy_err, Error::StoreBusy { .. }));
-        drop(w1);
+        // In this process a second open shares the writer's handle instead of taking another.
+        let shared = Store::shared(dir.path()).unwrap();
+        assert!(Arc::ptr_eq(&shared._owner_lock, &w1.store()._owner_lock));
+        drop((w1, shared));
         assert_eq!(StoreWriter::open_exclusive(dir.path()).unwrap().state(), WriterState::Reconciling);
     }
 
@@ -615,15 +619,14 @@ mod tests {
         drop(w_a);
 
         // Because `store_clone` can still mutate the store, OS exclusive `owner.lock` MUST stay
-        // held and any second StoreWriter / legacy Store::open MUST fail with StoreBusy.
+        // held: a second StoreWriter fails with StoreBusy, and `Store::shared` shares the clone.
         let err = StoreWriter::open_exclusive(dir.path()).unwrap_err();
         assert!(
             matches!(err, Error::StoreBusy { .. }),
             "second StoreWriter must fail with StoreBusy while writable Store clone is alive, got {err:?}"
         );
-        #[allow(deprecated)]
-        let legacy_err = Store::open(dir.path()).unwrap_err();
-        assert!(matches!(legacy_err, Error::StoreBusy { .. }));
+        let shared = Store::shared(dir.path()).unwrap();
+        assert!(Arc::ptr_eq(&shared.gc_lock, &store_clone.gc_lock));
 
         // Retained clone stays the sole writer; ReadOnlyStore can still read concurrently.
         let obj = store_clone.put_bytes(b"written-via-retained-clone").unwrap();
@@ -633,9 +636,48 @@ mod tests {
         );
 
         // Once the last writable handle drops, owner.lock is released and writer B succeeds.
-        drop(store_clone);
+        drop((store_clone, shared));
         let w_b = StoreWriter::open_exclusive(dir.path()).unwrap();
         assert_eq!(w_b.store().read(&obj).unwrap(), b"written-via-retained-clone");
+    }
+
+    #[test]
+    fn a_second_open_in_this_process_shares_the_handle_and_other_processes_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::shared(dir.path()).unwrap();
+        // Keyed by canonical root: another spelling of the same directory shares too.
+        let b = Store::shared(dir.path().join(".")).unwrap();
+        assert!(Arc::ptr_eq(&a._owner_lock, &b._owner_lock) && Arc::ptr_eq(&a.gc_lock, &b.gc_lock));
+        let obj = a.put_bytes(b"one handle").unwrap();
+        assert_eq!(b.read(&obj).unwrap(), b"one handle");
+        // A second lock holder, even in this process, is refused.
+        assert!(matches!(StoreWriter::open_exclusive(dir.path()), Err(Error::StoreBusy { .. })));
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::BufRead as _;
+            use std::process::{Command, Stdio};
+            let lock = dir.path().join(OWNER_LOCK);
+            let other_process_takes_it =
+                || Command::new("flock").arg("-n").arg(&lock).arg("true").status().unwrap().success();
+            assert!(!other_process_takes_it(), "another process must be refused while this one holds the store");
+            drop((a, b));
+            assert!(other_process_takes_it(), "the last handle dropping releases owner.lock");
+            let mut holder = Command::new("flock")
+                .arg("-n")
+                .arg(&lock)
+                .args(["sh", "-c", "echo held; cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut said).unwrap();
+            assert_eq!(said.trim(), "held");
+            assert!(matches!(Store::shared(dir.path()), Err(Error::StoreBusy { .. })));
+            drop(holder.stdin.take());
+            assert!(holder.wait().unwrap().success());
+            assert_eq!(Store::shared(dir.path()).unwrap().read(&obj).unwrap(), b"one handle");
+        }
     }
 
     #[test]

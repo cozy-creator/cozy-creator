@@ -1872,7 +1872,7 @@ mod tests {
         use crate::published::publish_native_generation;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(tensorfs::store::Store::open(dir.path().join("store")).unwrap());
+        let store = std::sync::Arc::new(tensorfs::store::Store::shared(dir.path().join("store")).unwrap());
         let gpu_cfg: crate::gpu_service::GpuConfig =
             serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
         let pool = crate::gpu_service::Pool::new(&dir.path().join("pool"), gpu_cfg, store)
