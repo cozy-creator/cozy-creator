@@ -18,7 +18,7 @@ use std::time::Instant;
 use strassen::DType;
 use strassen::author::{
     AuthorError, AuthorResult, MemoryWeightResolver, WeightMeta, WeightResolver, WeightSlot,
-    decode_f32_slice, encode_f32_slice,
+    compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
 use strassen::diffusion::{CfgArgs, bf16_bits_to_f32, cfg_blend_slice_f32, f32_to_bf16_bits};
 use strassen::engine::Engine;
@@ -26,7 +26,6 @@ use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, ExecOutput, GraphFingerprint, HardwareBudget,
     LiveBackendConfig, LiveBackendStats, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, ValId, WeightByteSource,
-    compile_plan_ladder,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::yield_gate::StepYieldGate;
@@ -869,7 +868,7 @@ impl HiDreamO1Pipeline {
                 .map_err(map_author_err)?;
         let mut vis_budget = *hw_budget;
         vis_budget.steps = 1;
-        let ladder = compile_plan_ladder(&vis_graph, self.vision_backend.target(), &vis_budget)
+        let ladder = compile_plan_for(&vis_graph, &self.vision_backend, &vis_budget)
             .map_err(|e| Error::Schedule(e.to_string()))?;
 
         let inputs = BTreeMap::from([
@@ -1354,7 +1353,7 @@ impl HiDreamO1Pipeline {
         if let Some(ladder) = self.plan_cache.get(&key) {
             return Ok((ladder.clone(), true));
         }
-        let ladder = compile_plan_ladder(graph, self.backend.target(), hw_budget)
+        let ladder = compile_plan_for(graph, &self.backend, hw_budget)
             .map_err(|e| Error::Schedule(e.to_string()))?;
         self.plan_cache.insert(key, ladder.clone());
         Ok((ladder, false))

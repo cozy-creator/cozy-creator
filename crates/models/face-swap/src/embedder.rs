@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use strassen::author::{
     AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
     Net, OperationId, Request, RequestSpec, Value, WeightMeta, WeightResolver, WeightSlot,
-    decode_f32_slice, encode_f32_slice,
+    compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
 use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendStats, LiveExecBackend,
-    OomStepDownRunner, OpKind, TensorDesc, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    OomStepDownRunner, OpKind, TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::tensor::{DType, Layout};
 use strassen::weights::{WeightLoader, WeightManifest};
@@ -889,7 +889,7 @@ impl ArcFaceResNet {
             })
             .map_err(map_author_err)?;
             let budget = hardware_budget_for_engine(guard.backend().engine(), vram_cap);
-            let ladder = compile_plan_ladder(&graph, guard.backend().target(), &budget)
+            let ladder = compile_plan_for(&graph, guard.backend(), &budget)
                 .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
             let mut map = BTreeMap::new();
             map.insert(graph.inputs[0], in_bytes);
