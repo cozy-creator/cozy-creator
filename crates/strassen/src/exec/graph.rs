@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::tensor::{DType, Layout};
 
 /// Scoped value handle local to one [`OpGraph`].
@@ -174,6 +175,8 @@ pub enum GraphError {
     },
     #[error("empty precision intersection on field '{field}': no kernel can satisfy both constraints")]
     EmptyPrecisionIntersection { field: &'static str },
+    #[error("invalid Ulysses rank config: rank={rank} for world_size={world_size}")]
+    InvalidUlyssesRank { rank: usize, world_size: usize },
     #[error("deferred graph builder errors ({count}): {summary}")]
     DeferredErrors { count: usize, summary: String },
 }
@@ -1503,6 +1506,9 @@ pub struct OpNode {
     pub state_in: Vec<StateUse>,
     pub state_out: Vec<StateUse>,
     pub block: Option<BlockId>,
+    /// Opt-in runtime-owned Ulysses Sequence Parallelism flag (default `false`).
+    #[serde(default)]
+    pub sequence_parallel: bool,
 }
 
 /// Deterministic 256-bit structural fingerprint of a concrete [`OpGraph`] for plan caching.
@@ -1961,11 +1967,34 @@ pub struct OpGraph {
     pub pinned_weight_bytes: u64,
     /// True when every compute op in the graph supports activation striping.
     pub is_stripeable: bool,
+    /// Runtime-owned Ulysses rank topology (`world_size == 1` by default, zero-cost no-op).
+    #[serde(default)]
+    pub ulysses_rank: UlyssesRankConfig,
     /// Canonical deterministic structural fingerprint for plan caching.
     pub fingerprint: GraphFingerprint,
 }
 
 impl OpGraph {
+    /// Clone this graph bound to `rank_cfg` and recompute its structural fingerprint.
+    pub fn with_ulysses_rank(&self, rank_cfg: UlyssesRankConfig) -> Result<Self, GraphError> {
+        if rank_cfg.world_size == 0 || rank_cfg.rank >= rank_cfg.world_size {
+            return Err(GraphError::InvalidUlyssesRank {
+                rank: rank_cfg.rank,
+                world_size: rank_cfg.world_size,
+            });
+        }
+        let mut cloned = self.clone();
+        cloned.ulysses_rank = rank_cfg;
+        cloned.fingerprint = cloned.compute_fingerprint();
+        Ok(cloned)
+    }
+
+    /// Returns `true` when any [`OpKind::Attention`] node opts into Ulysses sequence parallelism.
+    pub fn has_sequence_parallel_attention(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.sequence_parallel && matches!(n.op, OpKind::Attention(_)))
+    }
     /// One physical transfer per value, in first-return order.
     pub(crate) fn unique_outputs(&self) -> impl Iterator<Item = ValId> + '_ {
         let mut seen = BTreeSet::new();
@@ -1993,6 +2022,8 @@ impl OpGraph {
     pub fn compute_fingerprint(&self) -> GraphFingerprint {
         let mut h = CanonicalHasher::new();
         h.write_str("strassen.exec.op_graph.v1");
+        h.write_usize(self.ulysses_rank.rank);
+        h.write_usize(self.ulysses_rank.world_size);
 
         h.write_usize(self.values.len());
         for v in &self.values {
@@ -2054,6 +2085,7 @@ impl OpGraph {
                 }
                 None => h.write_u8(0),
             }
+            h.write_u8(u8::from(node.sequence_parallel));
         }
 
         h.finish()
@@ -2083,6 +2115,7 @@ pub struct GraphBuilder {
     blocks: Vec<BlockSummary>,
     open_blocks: Vec<OpenBlock>,
     pinned_weights: BTreeMap<(String, String), WeightRef>,
+    ulysses_rank: UlyssesRankConfig,
     errors: Vec<String>,
 }
 
@@ -2090,6 +2123,30 @@ impl GraphBuilder {
     /// Create an empty graph builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the runtime-owned Ulysses rank topology for the graph being recorded.
+    pub fn set_ulysses_rank(&mut self, rank_cfg: UlyssesRankConfig) {
+        if rank_cfg.world_size == 0 || rank_cfg.rank >= rank_cfg.world_size {
+            self.record_error(
+                GraphError::InvalidUlyssesRank {
+                    rank: rank_cfg.rank,
+                    world_size: rank_cfg.world_size,
+                }
+                .to_string(),
+            );
+            return;
+        }
+        self.ulysses_rank = rank_cfg;
+    }
+
+    /// Toggle runtime-owned Ulysses sequence parallelism on a previously recorded node.
+    pub fn set_node_sequence_parallel(&mut self, node_id: NodeId, enabled: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.sequence_parallel = enabled;
+        } else {
+            self.record_error(format!("unknown node {node_id} for set_node_sequence_parallel"));
+        }
     }
 
     fn record_error(&mut self, msg: impl Into<String>) {
@@ -2181,6 +2238,7 @@ impl GraphBuilder {
             state_in: Vec::new(),
             state_out: Vec::new(),
             block: Some(id),
+            sequence_parallel: false,
         });
         self.open_blocks.push(OpenBlock {
             id,
@@ -2219,6 +2277,7 @@ impl GraphBuilder {
             state_in: Vec::new(),
             state_out: Vec::new(),
             block: Some(block),
+            sequence_parallel: false,
         });
         let mut weight_bytes: u64 = 0;
         let weights: Vec<WeightRef> = open.weights.into_values().collect();
@@ -2327,6 +2386,7 @@ impl GraphBuilder {
             state_in,
             state_out,
             block,
+            sequence_parallel: false,
         });
         outputs
     }
@@ -2466,6 +2526,27 @@ impl GraphBuilder {
         outs[0]
     }
 
+    /// Record an [`OpKind::Attention`] node (`q, k, v -> out`) opted into runtime-owned Ulysses
+    /// Sequence Parallelism (`sequence_parallel = true`; zero-cost no-op when `world_size == 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sequence_parallel(
+        &mut self,
+        name: impl Into<String>,
+        q: ValId,
+        k: ValId,
+        v: ValId,
+        params: AttentionParams,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> ValId {
+        let out = self.attention(name, q, k, v, params, precision, state_reads, state_updates);
+        if let Some(last) = self.nodes.last_mut() {
+            last.sequence_parallel = true;
+        }
+        out
+    }
+
     /// Record an explicit [`OpKind::WeightH2D`] transfer into a staging/ring slot.
     pub fn weight_h2d(
         &mut self,
@@ -2538,6 +2619,7 @@ impl GraphBuilder {
             pinned_weights,
             pinned_weight_bytes,
             is_stripeable,
+            ulysses_rank: self.ulysses_rank,
             fingerprint: GraphFingerprint([0; 4]),
         };
         graph.fingerprint = graph.compute_fingerprint();

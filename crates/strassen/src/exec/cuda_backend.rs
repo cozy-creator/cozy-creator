@@ -39,9 +39,12 @@ use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef, VmmHandleRole,
 };
+use crate::exec::ulysses::UlyssesRankConfig;
+#[cfg(feature = "cuda")]
+use crate::exec::ulysses::UlyssesShardPlan;
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
-use crate::v1::engine::Engine;
+use crate::v1::engine::{Engine, ProcessGroup};
 use crate::Error;
 
 #[cfg(feature = "cuda")]
@@ -287,6 +290,7 @@ impl DeviceMemView for ArenaSliceMemView {
 /// and (under `--features cuda`) live CUDA GPUs.
 pub struct LiveExecBackend {
     engine: Arc<Engine>,
+    dist: Option<Arc<ProcessGroup>>,
     config: LiveBackendConfig,
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
@@ -317,6 +321,7 @@ impl LiveExecBackend {
         let cuda_state = engine.is_cuda().then(CudaExecState::new);
         Self {
             engine,
+            dist: None,
             config,
             stats: LiveBackendStats::default(),
             host_weights: BTreeMap::new(),
@@ -338,6 +343,27 @@ impl LiveExecBackend {
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
+    }
+
+    /// Bind a multi-GPU Ulysses [`ProcessGroup`] to this backend.
+    pub fn with_process_group(mut self, dist: Arc<ProcessGroup>) -> Self {
+        self.dist = Some(dist);
+        self
+    }
+
+    /// Update or clear the bound multi-GPU Ulysses [`ProcessGroup`].
+    pub fn set_process_group(&mut self, dist: Option<Arc<ProcessGroup>>) {
+        self.dist = dist;
+    }
+
+    #[inline]
+    pub fn process_group(&self) -> Option<&Arc<ProcessGroup>> {
+        self.dist.as_ref()
+    }
+
+    #[inline]
+    pub fn ulysses_rank_config(&self) -> UlyssesRankConfig {
+        self.dist.as_deref().map_or_else(UlyssesRankConfig::single, UlyssesRankConfig::from_process_group)
     }
 
     /// Read backend runtime configuration.
@@ -470,8 +496,11 @@ impl LiveExecBackend {
         plan: &CompiledPlan,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<ExecOutput, ExecError> {
+        let has_distributed_ulysses =
+            graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention();
         let eligible = self.config.enable_cuda_graphs
             && self.engine.is_cuda()
+            && !has_distributed_ulysses
             && plan.residency_mode == ResidencyMode::FullResident
             && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
             && !plan
@@ -1091,6 +1120,26 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
+        if graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention() {
+            let actual = self.ulysses_rank_config();
+            if actual != graph.ulysses_rank {
+                return Err(ExecError::Backend {
+                    context: "prepare(ulysses)".to_owned(),
+                    detail: format!(
+                        "graph requires Ulysses rank {}/{} but backend ProcessGroup is {}/{}",
+                        graph.ulysses_rank.rank, graph.ulysses_rank.world_size, actual.rank, actual.world_size
+                    ),
+                });
+            }
+            let req = plan.ulysses_plan.as_ref().map_or(0, |up| up.comm_scratch_vmm_bytes);
+            let res = plan.vmm_reservations.iter().find(|r| r.role == VmmHandleRole::UlyssesCommScratch).map_or(0, |r| r.aligned_bytes);
+            if req > res {
+                return Err(ExecError::Backend {
+                    context: "ulysses comm scratch reservation".to_owned(),
+                    detail: format!("Ulysses SP needs {req} B; reservation is {res} B"),
+                });
+            }
+        }
 
         self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
         self.stats.pinned_bytes_uploaded_last_run = 0;
@@ -1608,6 +1657,9 @@ impl ExecBackend for LiveExecBackend {
                 state.pinned.clear();
             }
         }
+        if let Some(pg) = &self.dist {
+            pg.clear_workspaces();
+        }
         self.cpu_arena.clear();
         self.cpu_staged.clear();
         self.cpu_pinned.clear();
@@ -1734,14 +1786,14 @@ impl LiveExecBackend {
             }
             ("cudnn_sdpa_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
-                let q_stride = i64::from(as_i32(p.heads * p.head_dim)?);
-                let kv_stride = i64::from(as_i32(p.kv_heads * p.head_dim)?);
+                let (eh, ekh, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
+                let (q_stride, kv_stride) = (i64::from(as_i32(eh * p.head_dim)?), i64::from(as_i32(ekh * p.head_dim)?));
                 cuda.ops().cudnn_sdpa_plan_workspace_bytes(
                     q.dtype == DType::Fp16,
                     as_i32(q.shape[0])?,
-                    as_i32(p.heads)?,
-                    as_i32(q.shape[1])?,
-                    as_i32(k.shape[1])?,
+                    as_i32(eh)?,
+                    as_i32(esq)?,
+                    as_i32(esk)?,
                     as_i32(p.head_dim)?,
                     q_stride,
                     kv_stride,
@@ -1752,12 +1804,13 @@ impl LiveExecBackend {
             }
             ("attention_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
+                let (eh, _, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
                 cuda.ops()
                     .attn_workspace_bytes(
                         as_i32(q.shape[0])?,
-                        as_i32(p.heads)?,
-                        as_i32(q.shape[1])?,
-                        as_i32(k.shape[1])?,
+                        as_i32(eh)?,
+                        as_i32(esq)?,
+                        as_i32(esk)?,
                         as_i32(p.head_dim)?,
                         crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE,
                     )
@@ -1980,6 +2033,17 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err("prepare_cuda_event", 0, e))?;
                     state.events.insert(ev_id, ev);
                 }
+            }
+        }
+
+        // 5. Pre-warm ProcessGroup Ulysses NCCL workspaces before Ready so Running allocates 0 bytes.
+        if let (Some(pg), Some(up)) = (self.dist.as_ref(), plan.ulysses_plan.as_ref())
+            && pg.is_distributed()
+        {
+            for c in &up.collectives {
+                let sp = &c.shard_plan;
+                pg.prepare_ulysses_workspace(&self.engine, sp.padded_seq_len, sp.padded_kv_seq_len, sp.heads, sp.head_dim)
+                    .map_err(|e| map_strassen_err("prepare_cuda_ulysses_workspace", c.comm_scratch_bytes, e))?;
             }
         }
 
@@ -2359,8 +2423,6 @@ impl LiveExecBackend {
                 let seq_k = k_desc.shape[1] as i32;
                 let heads = params.heads as i32;
                 let head_dim = params.head_dim as i32;
-                let q_stride = (params.heads * params.head_dim) as i64;
-                let kv_stride = (params.kv_heads * params.head_dim) as i64;
                 let scale = params
                     .scale
                     .map_or_else(|| 1.0_f32 / (params.head_dim as f32).sqrt(), |s| s.to_f32());
@@ -2369,111 +2431,79 @@ impl LiveExecBackend {
                 let k_ptr = ptr_of(&input_slices[1].1)?;
                 let v_ptr = ptr_of(&input_slices[2].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-
-                let res = match kernel_id {
-                    "flash_attention_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
-                        q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
-                        q_stride, kv_stride, kv_stride, q_stride, scale, stream,
-                    ),
-                    "flash_attention_bf16" => cuda.ops().flash_sdpa_bf16(
-                        q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
-                        q_stride, kv_stride, kv_stride, q_stride, scale, stream,
-                    ),
-                    "attention_int8_mma" => {
-                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "attention_int8_mma requires workspace slice".to_owned(),
-                        })?;
-                        let ws_ptr = ptr_of(ws)?;
-                        cuda.ops().attn_int8_dense_bf16(
-                            q_ptr, k_ptr, v_ptr, out_ptr, None, ws_ptr, ws.len as usize, batch,
-                            heads, seq_q, seq_k, head_dim, q_stride, kv_stride, kv_stride,
-                            q_stride, scale, None, None, stream,
-                        )
-                    }
-                    "cudnn_sdpa_causal_bf16" | "cudnn_sdpa_causal_f16" => {
-                        match q_desc.dtype {
-                            DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
-                                q_ptr,
-                                k_ptr,
-                                v_ptr,
-                                out_ptr,
-                                batch,
-                                heads,
-                                seq_q,
-                                seq_k,
-                                head_dim,
-                                q_stride,
-                                kv_stride,
-                                kv_stride,
-                                q_stride,
-                                scale,
-                                Some(cuda.cublas_workspace()),
-                                stream,
-                            ),
-                            DType::Bf16 => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
-                                q_ptr,
-                                k_ptr,
-                                v_ptr,
-                                out_ptr,
-                                batch,
-                                heads,
-                                seq_q,
-                                seq_k,
-                                head_dim,
-                                q_stride,
-                                kv_stride,
-                                kv_stride,
-                                q_stride,
-                                scale,
-                                Some(cuda.cublas_workspace()),
-                                stream,
-                            ),
-                            dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
+                let ws_arg = match workspace_slice {
+                    Some(ws) => Some((ptr_of(ws)?, ws.len as usize)),
+                    None => None,
+                };
+                let run_sdpa = |q_p, k_p, v_p, o_p, b: i32, h: i32, h_kv: i32, sq: i32, sk: i32| {
+                    let (qs, kvs) = ((h as i64) * (head_dim as i64), (h_kv as i64) * (head_dim as i64));
+                    match kernel_id {
+                        "flash_attention_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
+                            q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, stream,
+                        ),
+                        "flash_attention_bf16" => cuda.ops().flash_sdpa_bf16(
+                            q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, stream,
+                        ),
+                        "attention_int8_mma" => {
+                            let (wp, wl) = ws_arg.ok_or_else(|| {
+                                Error::Config("attention_int8_mma requires workspace slice".into())
+                            })?;
+                            cuda.ops().attn_int8_dense_bf16(
+                                q_p, k_p, v_p, o_p, None, wp, wl, b, h, sq, sk, head_dim,
+                                qs, kvs, kvs, qs, scale, None, None, stream,
+                            )
                         }
+                        "cudnn_sdpa_causal_bf16" | "cudnn_sdpa_causal_f16" => {
+                            let ws = Some(cuda.cublas_workspace());
+                            match q_desc.dtype {
+                                DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
+                                    q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, ws, stream,
+                                ),
+                                DType::Bf16 => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
+                                    q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, ws, stream,
+                                ),
+                                dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
+                            }
+                        }
+                        "cudnn_sdpa_bf16" | "cudnn_sdpa_f16" => {
+                            let ws = Some(cuda.cublas_workspace());
+                            match q_desc.dtype {
+                                DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
+                                    q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, ws, stream,
+                                ),
+                                DType::Bf16 => cuda.ops().cudnn_sdpa_bf16_with_workspace(
+                                    q_p, k_p, v_p, o_p, b, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale, ws, stream,
+                                ),
+                                dt => Err(Error::Unsupported(format!("cuDNN SDPA on {dt}"))),
+                            }
+                        }
+                        other => Err(Error::Unsupported(format!("CUDA attention kernel '{other}'"))),
                     }
-                    "cudnn_sdpa_bf16" | "cudnn_sdpa_f16" => match q_desc.dtype {
-                        DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
-                            q_ptr,
-                            k_ptr,
-                            v_ptr,
-                            out_ptr,
-                            batch,
-                            heads,
-                            seq_q,
-                            seq_k,
-                            head_dim,
-                            q_stride,
-                            kv_stride,
-                            kv_stride,
-                            q_stride,
-                            scale,
-                            Some(cuda.cublas_workspace()),
-                            stream,
-                        ),
-                        DType::Bf16 => cuda.ops().cudnn_sdpa_bf16_with_workspace(
-                            q_ptr,
-                            k_ptr,
-                            v_ptr,
-                            out_ptr,
-                            batch,
-                            heads,
-                            seq_q,
-                            seq_k,
-                            head_dim,
-                            q_stride,
-                            kv_stride,
-                            kv_stride,
-                            q_stride,
-                            scale,
-                            Some(cuda.cublas_workspace()),
-                            stream,
-                        ),
-                        dt => Err(Error::Unsupported(format!("cuDNN SDPA on {dt}"))),
-                    },
-                    other => Err(Error::Unsupported(format!(
-                        "CUDA attention kernel '{other}'"
-                    ))),
+                };
+                let res = if node.sequence_parallel
+                    && let Some(pg) = self.dist.as_deref().filter(|pg| pg.is_distributed())
+                {
+                    if q_desc.shape[0] != 1 || q_desc.dtype.byte_size() != 2 || params.kv_heads != params.heads {
+                        Err(Error::Unsupported(format!(
+                            "CUDA Ulysses attention requires batch=1, BF16/FP16, and kv_heads==heads (got B={}, {}, H={}/{})",
+                            q_desc.shape[0], q_desc.dtype, params.heads, params.kv_heads
+                        )))
+                    } else {
+                        UlyssesShardPlan::from_local_attention(
+                            UlyssesRankConfig::from_process_group(pg),
+                            q_desc.shape[1], k_desc.shape[1], params.heads, params.kv_heads, params.head_dim,
+                        )
+                        .map_err(|e| Error::Config(e.to_string()))
+                        .and_then(|shard| {
+                            let (g_sq, g_sk) = (shard.padded_seq_len, shard.padded_kv_seq_len);
+                            pg.ulysses_cross_sdpa_with_local(
+                                &self.engine, q_ptr, k_ptr, v_ptr, out_ptr, g_sq, g_sk, params.heads, params.head_dim,
+                                |q_h, k_h, v_h, o_h, h_l| run_sdpa(q_h, k_h, v_h, o_h, 1, h_l as i32, h_l as i32, g_sq as i32, g_sk as i32),
+                            )
+                        })
+                    }
+                } else {
+                    run_sdpa(q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, params.kv_heads as i32, seq_q, seq_k)
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
@@ -3755,6 +3785,24 @@ fn dtype_to_cast_code(dtype: DType) -> Result<i32, ExecError> {
 }
 
 #[cfg(feature = "cuda")]
+fn effective_attn_dims(
+    graph: &OpGraph,
+    node: &OpNode,
+    p: &crate::exec::graph::AttentionParams,
+    q: &TensorDesc,
+    k: &TensorDesc,
+) -> Result<(usize, usize, usize, usize), PlanError> {
+    if node.sequence_parallel && graph.ulysses_rank.is_distributed() {
+        let sp = UlyssesShardPlan::from_local_attention(
+            graph.ulysses_rank, q.shape[1], k.shape[1], p.heads, p.kv_heads, p.head_dim,
+        )?;
+        Ok((sp.local_head_count, sp.local_kv_head_count, sp.padded_seq_len, sp.padded_kv_seq_len))
+    } else {
+        Ok((p.heads, p.kv_heads, q.shape[1], k.shape[1]))
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cuda_linear(
     cuda: &CudaEngineInner,
@@ -4220,6 +4268,17 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::Attention(params) => {
+                if node.sequence_parallel
+                    && let Some(pg) = self.dist.as_deref().filter(|pg| pg.is_distributed())
+                {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "Ulysses sequence-parallel attention with world_size={} requires a CUDA NCCL Engine",
+                            pg.world_size()
+                        ),
+                    });
+                }
                 let q_desc = input_descs[0];
                 let k_desc = input_descs[1];
                 let v_desc = input_descs[2];

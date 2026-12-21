@@ -13,6 +13,7 @@ pub mod executor;
 pub mod graph;
 pub mod kernels;
 pub mod planner;
+pub mod ulysses;
 
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{
@@ -42,4 +43,8 @@ pub use planner::{
     VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
     allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
     plan_residency_ladder, round_vmm_window,
+};
+pub use ulysses::{
+    MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
+    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesShardPlan, plan_graph_ulysses,
 };
