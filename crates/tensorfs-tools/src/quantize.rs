@@ -13,6 +13,9 @@ use crate::format::{
 };
 use crate::session::{Checkpoint, Component, QuantizeTensor};
 
+mod report;
+pub use report::write_report;
+
 /// Default tensor key globs excluded whenever quantizing with any `ggml.*` scheme so vision/audio
 /// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
 /// gates (required in F32 by `llama.cpp`) stay plain BF16/F32.

@@ -39,7 +39,7 @@ const VERBS: &[&str] = &[
     "table extract <src-ref> --component <c> --include <glob>... --out <path.safetensors> [--meta-key <key> --meta-out <path.json>] [--lane <lane>]  selectively download matching tensors into a verified .safetensors side-file",
     "table attach <repo-dir> --id <id> --component <c> --kind <k> --file <path> [--meta <path>] [--replaces <glob>]... [--schedule-fingerprint <fp>] [--table-path <repo-path>] [--meta-path <repo-path>]",
     "table attach <src-ref> <dst-ref> --id <id> --component <c> --kind <k> --file <path> [--meta <path>] [--replaces <glob>]... [--schedule-fingerprint <fp>] [--table-path <repo-path>] [--meta-path <repo-path>] [--lane <lane>]",
-    "quantize <ref> [--scheme <int8.convrot|fp8.rowwise|nvfp4|w4a8.convrot|ggml.q8_0|ggml.q4_k|ggml.q5_k|ggml.q6_k>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
+    "quantize <ref> [--scheme <int8.convrot|fp8.rowwise|nvfp4|w4a8.convrot|ggml.q8_0|ggml.q4_k|ggml.q5_k|ggml.q6_k|ggml.q5_0|ggml.q5_1>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>] [--report <new.json>]",
     "ceiling [<path>] [--gpu <n>]              measure what reads from <path>'s volume (and to GPU n) reach",
     "conform endpoint <url> [--write] [--token-env <VAR>]",
     "dev ckpt [--name local/<name>] [--blocks <n>] [--scale <n>] [--plain] [--no-configs]",
@@ -70,7 +70,7 @@ const SWITCHES: &[&str] = &["help", "json", "safetensors", "decode", "gguf", "pl
 const VALUED: &[&str] = &[
     "store", "endpoint", "name", "converter", "lane", "source-variant", "blocks", "scale",
     "token-env", "dir", "gpu", "scheme", "component", "include", "exclude", "upload", "dest",
-    "max-buffer-mib", "max-relative-frobenius", "resume", "id", "kind", "file", "meta",
+    "max-buffer-mib", "max-relative-frobenius", "report", "resume", "id", "kind", "file", "meta",
     "replaces", "schedule-fingerprint", "table-path", "meta-path", "out", "meta-key", "meta-out",
 ];
 
