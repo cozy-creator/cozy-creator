@@ -1966,9 +1966,7 @@ impl Publisher {
         let mut granted = Granted::default();
         for slot in slots {
             let skipped_param = (slot["on_demand"].as_bool() == Some(true))
-                .then(|| {
-                    api::interface::slot_param(&slot)
-                })
+                .then(|| api::interface::slot_param(&slot))
                 .flatten()
                 .filter(|param| skipped_on_demand.contains(*param));
             if let Some(param) = skipped_param {

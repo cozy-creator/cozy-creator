@@ -47,6 +47,7 @@ fn contradictory_fields_and_slots_are_invalid() {
         json!({"name":"generate","fields":[],"request":{"fields":fields}}),
         json!({"name":"generate","models":[{"slot":"aux","path":"generate.models.other","class":"Klein"}]}),
         json!({"name":"generate","models":[{"slot":"aux","path":"other.models.aux","class":"Klein"}]}),
+        json!({"name":"generate","models":[{"path":"generate.models.other.models.aux"}]}),
         json!({"name":"generate","calls":[{"function":"child","package":"demo","models":[{"slot":"aux","path":"child.models.other"}]}]}),
         json!({"name":"generate","models":[{"slot":"aux"},{"path":"generate.models.aux"}]}),
         json!({"name":"generate","request":{"fields":"unexpected"}}),

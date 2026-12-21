@@ -179,10 +179,8 @@ pub fn normalized_function(entry: &Value) -> Result<Cow<'_, Value>, String> {
         if !nested.is_null() && flat != nested {
             return Err(invalid("fields and request.fields disagree"));
         }
-        let object = view.to_mut();
-        object["request"]["fields"] = object["fields"].take();
-        if let Some(object) = object.as_object_mut() {
-            object.remove("fields");
+        if let Some(fields) = view.to_mut().as_object_mut().and_then(|object| object.remove("fields")) {
+            view.to_mut()["request"]["fields"] = fields;
         }
     }
     let fields = &view["request"]["fields"];
@@ -242,7 +240,8 @@ pub fn normalize_functions(document: &mut Value) -> Result<(), String> {
 
 fn slot_names(slot: &Value) -> Result<(Option<&str>, &str), String> {
     let string = |key: &str| match slot.get(key) {
-        Some(Value::String(value)) if !value.is_empty() && value.trim() == value => Ok(Some(value.as_str())),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if value.trim() == value => Ok(Some(value.as_str())),
         None | Some(Value::Null) => Ok(None),
         _ => Err(format!("invalid model slot {key}")),
     };
@@ -255,9 +254,9 @@ fn slot_names(slot: &Value) -> Result<(Option<&str>, &str), String> {
     let short = short.or(legacy);
     let param = match path {
         Some(p) => {
-            let (_, param) = p.rsplit_once(".models.").filter(|(owner, _)| !owner.is_empty())
+            let (_, param) = p.split_once(".models.").filter(|(owner, _)| !owner.is_empty())
                 .ok_or_else(|| format!("invalid model path {p:?}"))?;
-            if short.is_some_and(|s| s != param) {
+            if let Some(short) = short && short != param {
                 return Err(format!("model slot {short:?} disagrees with path {p:?}"));
             }
             param
@@ -285,7 +284,7 @@ pub fn full_slot_path<'a>(function: &str, slot: &'a Value) -> Result<Cow<'a, str
     checked_slot(function, slot).map(|(path, _)| path)
 }
 
-/// A model slot's path (`<entrypoint>.models.<param>`) or short `slot` name (`cozy.package/1`).
+/// The spelling on the wire. Use [`full_slot_path`] for binding with an owning function.
 pub fn slot_path(slot: &Value) -> Option<&str> {
     slot_names(slot).ok().map(|(path, name)| path.unwrap_or(name))
 }
@@ -354,7 +353,6 @@ impl Slot {
         slot.param = param.to_string();
         Ok(slot)
     }
-
 }
 
 /// A member written as `null` reads as absent: a Go writer spells an empty list that way.

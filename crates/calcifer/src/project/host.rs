@@ -12,7 +12,7 @@ use api::{
     calcifer::{MachineState, On, OutputItem, Run, Status as RunStatus, SubmitRun},
     error::{Error, Kind},
     ids::{Digest, RunId},
-    interface::{self, Call, Interface, Slot},
+    interface::{Call, Interface, Slot},
     names::shown,
     calcifer::tool,
 };
@@ -199,23 +199,25 @@ impl Renderer {
         document: &Value,
     ) -> Result<Self, Error> {
         let unknown = || format!("{package}@{release} has no function called {function}.");
-        let entry = (interface::entrypoints(document).find(|entry| interface::name(entry) == Some(function)))
-            .ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", unknown()).next(format!("cozy package install {}", shown(package))))?;
         let invalid = |why: String| Error::validation("package_interface_invalid", why);
-        let entry = interface::normalized_function(entry).map_err(invalid)?;
-        let fields = entry["request"]["fields"].as_array();
+        let interface = Interface::parse(document).map_err(invalid)?;
+        if let Some((_, why)) = interface.unavailable.into_iter().find(|(name, _)| name == function) {
+            return Err(invalid(why));
+        }
+        let entry = interface.callables.into_iter().find(|entry| entry.name == function)
+            .ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", unknown()).next(format!("cozy package install {}", shown(package))))?;
         // A list with no room for anything is not taken.
-        let accepts = (fields.into_iter().flatten())
-            .filter(|field| field["constraints"]["max_length"].as_u64() != Some(0))
-            .filter_map(|field| field["name"].as_str().map(str::to_owned))
+        let accepts = entry.request.fields.into_iter()
+            .filter(|field| field.constraints.max_length != Some(0))
+            .map(|field| field.name)
             .collect();
         Ok(Self {
             package: package.into(),
             function: function.into(),
             release,
             accepts,
-            slots: interface::models(&entry).iter().map(Slot::read).collect::<Result<_, _>>().map_err(invalid)?,
-            calls: Interface::parse(document).map_err(invalid)?.callables.into_iter().find(|callable| callable.name == function).map(|callable| callable.calls).unwrap_or_default(),
+            slots: entry.models,
+            calls: entry.calls,
             digest: String::new(),
             builtin_override: None,
             builtin_card: None,
