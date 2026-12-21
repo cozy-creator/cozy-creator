@@ -5,9 +5,9 @@
 //
 // Zero link-time `libcudnn` dependency (symbols resolved lazily via `cudnn_dlopen_trampoline.cpp`),
 // zero `cudaMalloc`, zero hidden per-device fallback workspace (strictly caller-owned workspace
-// & scratch), zero runtime-compiled engines (`RUNTIME_COMPILATION` deselected + post-build verified),
-// total workspace cap (`engine workspace + fe_workspace_size`), bounded LRU plan cache, and 100%
-// CUDA Graph capture safety.
+// & scratch), disallowed numeric notes deselected + post-build verified, total workspace cap
+// (`engine workspace + fe_workspace_size`), bounded LRU plan cache (compiling once at prepare/warm
+// time rather than on the inference critical path), and 100% CUDA Graph capture safety.
 
 #include <cuda_runtime.h>
 
@@ -99,13 +99,6 @@ public:
     }
 };
 
-inline const std::vector<fe::BehaviorNote_t>& denied_behavior_notes() {
-    static const std::vector<fe::BehaviorNote_t> kNotes = {
-        fe::BehaviorNote_t::RUNTIME_COMPILATION,
-    };
-    return kNotes;
-}
-
 inline const std::vector<fe::NumericalNote_t>& denied_numeric_notes() {
     static const std::vector<fe::NumericalNote_t> kNotes = {
         fe::NumericalNote_t::DOWN_CONVERT_INPUTS,
@@ -118,11 +111,6 @@ inline const std::vector<fe::NumericalNote_t>& denied_numeric_notes() {
         fe::NumericalNote_t::WINOGRAD_TILE_13x13,
     };
     return kNotes;
-}
-
-inline bool is_denied_behavior_note(fe::BehaviorNote_t note) {
-    const auto& denied = denied_behavior_notes();
-    return std::find(denied.begin(), denied.end(), note) != denied.end();
 }
 
 inline bool is_denied_numeric_note(fe::NumericalNote_t note) {
@@ -351,7 +339,7 @@ inline PlanStatus classify_check_support_error(fe::error_object err) {
         err.get_code() == fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED) {
         // `check_support()` on cuDNN 9.2+ only inspects deselected note filters, shared memory,
         // and workspace caps (`plans.h:check_support_at_index`); non-OOM rejection means no
-        // eligible precompiled engine satisfies the policy and total workspace cap.
+        // eligible engine satisfies the policy and total workspace cap.
         return PlanStatus::Unsupported;
     }
     return base;
@@ -384,10 +372,12 @@ PlanStatus finalize_fe_graph(
     if (auto err = graph.build_operation_graph(handle); err.is_bad()) return classify_fe_error(err);
     if (auto err = graph.create_execution_plans(modes); err.is_bad()) return classify_fe_error(err);
 
-    // Owner decision (2026-12-20): never allow runtime-compiled cuDNN engines (no JIT/NVRTC).
     // cudnn-frontend note filters mutate existing `engine_configs`, so they MUST run strictly
     // AFTER `create_execution_plans(...)` and BEFORE `check_support()`.
-    graph.deselect_behavior_notes({fe::BehaviorNote_t::RUNTIME_COMPILATION});
+    // Runtime-compiled cuDNN engines (e.g., Hopper FA3 / Blackwell FMHA via NVIDIA's
+    // `libcudnn_engines_runtime_compiled`) are permitted and cached in `PlanCache` so plan
+    // build/compile happens once at prepare/warm time rather than on the inference critical path
+    // (Owner decision 2026-12-20).
     graph.deselect_numeric_notes(denied_numeric_notes());
 
     // Cap TOTAL workspace (`engine workspace + fe_workspace_size`): `deselect_workspace_greater_than`
@@ -408,19 +398,6 @@ PlanStatus finalize_fe_graph(
     // `deselect_*` returns `*this` without error propagation.
     if (!graph.selected_plan_is_valid()) {
         return PlanStatus::Unsupported;
-    }
-    std::vector<fe::BehaviorNote_t> selected_behavior_notes;
-    if (auto err = graph.get_behavior_notes(selected_behavior_notes); err.is_bad()) {
-        return classify_fe_error(err);
-    }
-    for (fe::BehaviorNote_t note : selected_behavior_notes) {
-        if (is_denied_behavior_note(note)) {
-            std::fprintf(
-                stderr,
-                "[strassen_cudnn_fe] refusing execution plan with forbidden behavior note (%d)\n",
-                static_cast<int>(note));
-            return PlanStatus::Unsupported;
-        }
     }
     std::vector<fe::NumericalNote_t> selected_num_notes;
     if (!graph.selected_numeric_notes(selected_num_notes)) {
