@@ -1,29 +1,46 @@
-//! Built-in Cozy model specification modules.
+//! The complete ordered list of built-in packages. Each module supplies a
+//! typed SPEC. A model crate can back several packages with independent paths.
+//! Unlisted files never become public by accident.
+macro_rules! packages {
+    ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {
+        $($(#[$attr])* pub mod $name;)+
 
-pub mod anima;
-pub mod birefnet;
-pub mod face_identity;
-pub mod fibo_2;
-pub mod flux_2;
-pub mod flux_3_klein;
-pub mod hidream_o1;
-pub mod hunyuan_image_3;
-pub mod hy_nomas;
-pub mod ideogram_4_6;
-pub mod kandinsky_6;
-pub mod krea_2;
-pub mod ltx_2_5;
-pub mod minimax_h3;
-pub mod minimax_h3_image;
-pub mod moss_image;
-pub mod orbit;
-pub mod p_h3_image;
-pub mod qwen_image_2;
-pub mod relayvsr;
-pub mod rmbg_3;
-pub mod sdxl;
-pub mod upscale_models;
-pub mod qwen3;
-pub mod qwen3_5;
-pub mod qwen3_6;
-pub mod qwen4;
+        /// Ordered registry for all built-in packages.
+        pub const CATALOG: &[&crate::ModelSpec] = &[$(&$name::SPEC),+];
+
+        const _: () = {
+            $(let _ = crate::checked($name::SPEC);)+
+        };
+    };
+}
+
+packages! {
+    anima,
+    birefnet,
+    face_identity,
+    fibo_2,
+    flux_2,
+    #[path = "../packages/flux_3_klein.rs"]
+    flux_3_klein,
+    hidream_o1,
+    hunyuan_image_3,
+    hy_nomas,
+    ideogram_4_6,
+    kandinsky_6,
+    krea_2,
+    ltx_2_5,
+    minimax_h3,
+    minimax_h3_image,
+    moss_image,
+    orbit,
+    p_h3_image,
+    qwen_image_2,
+    relayvsr,
+    rmbg_3,
+    sdxl,
+    upscale_models,
+    qwen3,
+    qwen3_5,
+    qwen3_6,
+    qwen4,
+}

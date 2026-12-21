@@ -75,7 +75,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 
 | # | Subsystem | Single Authority | Non-Negotiable Invariant & CI Guard |
 |---|---|---|---|
-| **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Every built-in model declares its `#[derive(ModelInputs)]` schema and `ModelSpec` once in Rust; zero hand-maintained `crates/api/builtins/*.json` (`check-strassen-invariants.sh`). |
+| **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Each package declares typed Rust inputs once. The generated catalog exports static `ModelSpec` values without GPU dependencies. |
 | **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`ModelPlugin`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` trait with zero `cozy-runtime` dependency; all 23 diffusion/video/vision models live on `ModelPlugin`; zero `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`. |
 | **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`kernels.toml` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 241 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)`; 5 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
@@ -156,6 +156,12 @@ Before Strassen v1, a single model parameter was duplicated across Rust parsers,
 1. **`crates/cozy-plugin-spec` + `crates/cozy-inputs-derive`:** Each model declares its request struct using `#[derive(ModelInputs)]` (`#[cozy(entrypoint = "generate", default = ..., range(1..=50), alias = "...")]`), its output type (`ModelOutput`), its `PromptingSpec`, and a static `ModelSpec`. Because this crate pulls in zero GPU/CUDA/network dependencies, `api`, `cli`, `calcifer`, `engine`, `cozy-runtime`, and `cozy-eval` project `cozy.package/1` manifests directly in-process.
 2. **`crates/cozy-model-catalog` (`CATALOG` / `ALL_SPECS`):** The single ordered registry of all **27 built-in models** (`23` `RuntimeKind::Strassen` + `4` `RuntimeKind::NativeLlm`), supporting lookup by canonical ID (`_/flux-2`), short name, versioned ref, alias, or executor application entrypoint (`find_spec`, `find_spec_by_application`). All 9 native prompt rewriters are consolidated into `ModelSpec::prompting` + `prompt_compiler` (`cr-405` Wave 3).
 3. **`crates/cozy-codegen` + `crates/cozy-sdk` + `sdk/{python,typescript}`:** [`scripts/codegen.sh`](../scripts/codegen.sh) walks `ALL_SPECS` to generate typed Rust (`crates/cozy-model-catalog/src/targets.gen.rs`), TypeScript (`sdk/typescript`), and Python (`sdk/python`) client stubs. `crates/cozy-sdk` provides a dual-target Rust SDK compiling cleanly to both native hosts and `wasm32-wasip2` components (demonstrated in [`examples/hero-shot-workflow`](../examples/hero-shot-workflow/)).
+
+#### Catalog assembly (cr-423)
+
+The [ordered package list](../crates/cozy-model-catalog/src/models/mod.rs) declares each public module once and emits the checked registry. Public package identity is independent of the Cargo crate name. Several packages can share an implementation, as H3 and the Qwen LLMs do. Adding an unrelated file cannot publish a package.
+
+The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) imports [typed inputs and metadata](../crates/models/flux-3-klein/src/catalog.rs) and supplies its conversion recipes. Both are required Rust sources under `crates/`. A missing input fails compilation. Models without conversions need no recipe. No model library, directory scan or custom build step is required to read the catalog.
 
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
