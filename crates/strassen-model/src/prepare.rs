@@ -46,7 +46,55 @@ pub trait NormalizedModelPlugin: ModelPlugin {
 
 impl<P: ModelPlugin + ?Sized> NormalizedModelPlugin for P {}
 
+/// Image properties shared by the admission request and its feature map.
+/// Model-specific axes can be appended to the prepared features.
+pub struct ImagePreparation<'a> {
+    pub geometry: strassen::DenoiseGeometry,
+    pub aspect_ratio: Option<&'a str>,
+    pub steps: usize,
+    pub seed: u64,
+    pub count: u32,
+    pub turbo: bool,
+    pub references: usize,
+    pub format: cozy_plugin_spec::ImageFormat,
+}
+
+impl ImagePreparation<'_> {
+    pub fn prepare(
+        self,
+        meta: &crate::PrepareMeta,
+        entrypoint: &str,
+        request: impl Send + 'static,
+    ) -> PreparedInvocation {
+        let mut prepared = PreparedInvocation::new(entrypoint, request);
+        prepared.turbo = self.turbo;
+        prepared.set_image_geometry(self.geometry);
+        let features = &mut prepared.features;
+        features.insert("steps".into(), self.steps.into());
+        features.insert("seed".into(), self.seed.into());
+        features.insert("num_images".into(), self.count.into());
+        features.insert("turbo".into(), self.turbo.into());
+        features.insert("block_count".into(), meta.block_count.into());
+        features.insert("reference_count".into(), self.references.into());
+        features.insert("output_format".into(), self.format.as_str().into());
+        if let Some(ratio) = self.aspect_ratio {
+            features.insert("aspect_ratio".into(), ratio.into());
+        }
+        if let Some(mode) = &meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        prepared
+    }
+}
+
 impl PreparedInvocation {
+    /// Staging can reveal a new aspect ratio. Keep both consumers in sync.
+    pub fn set_image_geometry(&mut self, geometry: strassen::DenoiseGeometry) {
+        self.features.insert("width".into(), geometry.width.into());
+        self.features.insert("height".into(), geometry.height.into());
+        self.geometry = Some(geometry);
+    }
+
     pub fn new(entrypoint: impl Into<String>, request: impl Send + 'static) -> Self {
         Self {
             entrypoint: entrypoint.into(),

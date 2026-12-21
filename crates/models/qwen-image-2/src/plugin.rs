@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -19,10 +18,10 @@ use cozy_model_catalog::models::qwen_image_2::{
     ImageInputFields, SPEC as QWEN_IMAGE_2_SPEC, UpscaleInput, UpscaleInputFields,
 };
 use cozy_plugin_spec::{
-    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, StagedInputs, StagedMedia,
+    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
+    StagedInputs, StagedMedia,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, parse_lora_key};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
@@ -33,7 +32,6 @@ use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::media::SourceImage;
-use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     prepare_edit_frame_rgba8, resolve_inherited_canvas_aspect,
@@ -44,7 +42,7 @@ use strassen_media::image::composite_rgba8_over_white;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 use strassen_model::NormalizedModelPlugin;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
-use strassen_model::media::decode_staged_image_rgba;
+use strassen_model::media::{decode_staged_image_rgba, probe_staged_image_dims};
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, RunProgressSink,
@@ -664,22 +662,19 @@ fn shift_qwen_image_2_upscale_ref_labels(prompt: &str, extra_refs: usize) -> Str
 
 #[derive(Debug, Clone)]
 struct NormalizedQwenImage2Request {
-    entrypoint: String,
-    prompt_text: String,
+    prompt: String,
     width: u32,
     height: u32,
     aspect_ratio: Option<String>,
-    megapixels: Option<f64>,
+    megapixels: f64,
     explicit_dimensions: bool,
     steps: usize,
     seed: u64,
     num_images: u32,
     turbo: bool,
     upscale: bool,
-    upscale_source_prepended: bool,
     references: Vec<StagedMedia>,
     has_edit_target: bool,
-    promoted_edit_from_index: Option<usize>,
     edit_frame: Option<EditFrame>,
     transparent: bool,
     output_format: ImageFormat,
@@ -687,25 +682,27 @@ struct NormalizedQwenImage2Request {
 }
 
 impl NormalizedQwenImage2Request {
-    fn effective_prompt(&self) -> String {
-        let prompt_ref_count = self
-            .references
-            .len()
-            .saturating_sub(usize::from(self.upscale_source_prepended));
-        let renumbered = match self.promoted_edit_from_index {
-            Some(orig_idx) => renumber_qwen_image_2_promoted_edit_labels(
-                &self.prompt_text,
-                orig_idx,
-                prompt_ref_count,
-            ),
-            None => self.prompt_text.clone(),
-        };
-        let aligned = if self.upscale_source_prepended && self.references.len() > 1 {
-            shift_qwen_image_2_upscale_ref_labels(&renumbered, self.references.len() - 1)
-        } else {
-            renumbered
-        };
-        wrap_qwen_image_2_transparent_prompt(&aligned, self.transparent)
+    // Prepare can run before referenced files arrive. Reprice after staging with
+    // the exact same sizing rules used by the VLM and VAE at execution.
+    fn geometry(&self) -> Result<DenoiseGeometry> {
+        let first = self.references.first().and_then(probe_staged_image_dims);
+        let (w, h) = self.resolve_effective_dimensions(first)?;
+        let mut tokens = 0u32;
+        for (i, media) in self.references.iter().enumerate() {
+            let dims = if i == 0 { first } else { probe_staged_image_dims(media) };
+            let (src_w, src_h) = dims.unwrap_or((w, h));
+            let (rw, rh) = if dims.is_none() && !self.uses_canvas_for_reference(i) {
+                (1024, 1024)
+            } else {
+                self.resolve_reference_encode_dimensions(i, src_w, src_h, w, h)?
+            };
+            let rows = (rh / QWEN2_VAE_SCALE_FACTOR).max(1);
+            let cols = (rw / QWEN2_VAE_SCALE_FACTOR).max(1);
+            tokens = tokens.saturating_add(rows.saturating_mul(cols));
+        }
+        Ok(DenoiseGeometry::image(w, h)
+            .with_text_tokens(estimate_qwen2_text_tokens(&self.prompt))
+            .with_reference_tokens(tokens))
     }
 
     fn resolve_effective_dimensions(&self, src_dims: Option<(u32, u32)>) -> Result<(u32, u32)> {
@@ -715,10 +712,13 @@ impl NormalizedQwenImage2Request {
             if self.upscale { None } else { self.edit_frame },
             src_dims,
         ) {
-            let target_mp = self.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
-            return resolve_qwen_image_2_size(fw, fh, target_mp).map_err(ModelError::InvalidInput);
+            return resolve_qwen_image_2_size(fw, fh, self.megapixels).map_err(ModelError::InvalidInput);
         }
         Ok((self.width, self.height))
+    }
+
+    fn uses_canvas_for_reference(&self, i: usize) -> bool {
+        i == 0 && (self.upscale || self.has_edit_target || self.edit_frame.is_some())
     }
 
     fn resolve_reference_encode_dimensions(
@@ -734,7 +734,7 @@ impl NormalizedQwenImage2Request {
                 "Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}"
             )));
         }
-        if idx == 0 && (self.upscale || self.has_edit_target || self.edit_frame.is_some()) {
+        if self.uses_canvas_for_reference(idx) {
             if canvas_w == 0 || canvas_h == 0 {
                 return Err(ModelError::InvalidInput(format!(
                     "Qwen-Image 2.1 canvas has zero dimension: {canvas_w}x{canvas_h}"
@@ -769,234 +769,96 @@ impl NormalizedQwenImage2Request {
     }
 }
 
-struct CommonQwen2Fields {
-    prompt: PromptInput,
-    aspect_ratio: Option<AspectRatio>,
-    megapixels: Option<f64>,
+#[derive(Default)]
+struct RenderOptions {
     width: Option<u32>,
     height: Option<u32>,
-    seed: Option<u64>,
-    steps: Option<i64>,
     turbo: bool,
-    upscale: bool,
-    upscale_image: Option<StagedMedia>,
-    edit_frame: Option<cozy_model_catalog::shared::EditFrame>,
-    transparent: bool,
+    steps: Option<i64>,
+    source: Option<StagedMedia>,
 }
 
 fn normalize_qwen2(
-    entrypoint: &str,
-    fields: CommonQwen2Fields,
+    fields: GenerateInputFields,
+    options: RenderOptions,
 ) -> Result<NormalizedQwenImage2Request> {
-    let CommonQwen2Fields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        width: explicit_w,
-        height: explicit_h,
-        seed,
-        steps: raw_steps,
-        turbo,
-        upscale,
-        upscale_image,
-        edit_frame: edit_frame_raw,
-        transparent,
-    } = fields;
-
-    strassen_model::geometry::validate_megapixels(megapixels)?;
-
-    let (prompt_text, mut references, edit) =
+    let GenerateInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent } = fields;
+    let RenderOptions { width, height, turbo, steps, source } = options;
+    strassen_model::geometry::validate_megapixels(Some(megapixels))?;
+    let (mut prompt, mut references, edit) =
         strassen_model::media::take_edit_references(prompt, "Qwen-Image 2.1", QWEN2_MAX_REFERENCES)?;
-    let has_edit_ref = edit.is_some();
-    let promoted_edit_from_index = edit.filter(|&i| i > 0);
-
-    let mut upscale_source_prepended = false;
-    if upscale && let Some(img) = upscale_image {
+    if let Some(index) = edit.filter(|&i| i != 0) {
+        prompt = renumber_qwen_image_2_promoted_edit_labels(&prompt, index, references.len());
+    }
+    let upscale = source.is_some();
+    if let Some(image) = source {
         if references.len() > QWEN2_UPSCALE_MAX_EXTRA_REFERENCES {
             return Err(ModelError::InvalidInput(format!(
                 "qwen-image-2/upscale accepts at most {QWEN2_UPSCALE_MAX_EXTRA_REFERENCES} extra reference images in addition to `image` (got {} total)",
                 references.len() + 1
             )));
         }
-        references.insert(
-            0,
-            img,
-        );
-        upscale_source_prepended = true;
+        prompt = shift_qwen_image_2_upscale_ref_labels(&prompt, references.len());
+        references.insert(0, image);
     }
-
-    let has_edit_target = !upscale && has_edit_ref;
-    let edit_frame = strassen_model::geometry::validated_edit_frame(
-        edit_frame_raw.map(|f| [f.x, f.y, f.w, f.h]),
-    )?;
-    let eff_turbo = entrypoint.contains("turbo") || turbo;
-    let explicit_dimensions =
-        explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
-
-    let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
+    let edit_frame = strassen_model::geometry::validated_edit_frame(edit_frame.map(|f| [f.x, f.y, f.w, f.h]))?;
+    let explicit_dimensions = width.is_some() || height.is_some() || aspect_ratio.is_some();
     let (rw, rh) = strassen_model::geometry::aspect_pair_u32(aspect_ratio.as_ref());
-    let target_mp = megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
-    let (ar_w, ar_h) =
-        resolve_qwen_image_2_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
-
+    let canvas = resolve_qwen_image_2_size(rw, rh, megapixels).map_err(ModelError::InvalidInput)?;
     let ((width, height), adjustments) = strassen_model::geometry::resolve_image_overrides(
-        (explicit_w, explicit_h),
-        (ar_w, ar_h),
-        SizeRule::new(QWEN2_SIZE_MULTIPLE, 64, 4096),
+        (width, height), canvas, SizeRule::new(QWEN2_SIZE_MULTIPLE, 64, 4096),
     )?;
-    let steps = strassen_model::prepare::positive_steps(raw_steps, default_steps(eff_turbo))?;
-
-    let seed = seed.unwrap_or(42);
-
     Ok(NormalizedQwenImage2Request {
-        entrypoint: entrypoint.to_owned(),
-        prompt_text,
-        width,
-        height,
-        aspect_ratio: aspect_ratio_str,
-        megapixels: if upscale {
-            Some(megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS))
-        } else {
-            megapixels
-        },
-        explicit_dimensions,
-        steps,
-        seed,
+        prompt: wrap_qwen_image_2_transparent_prompt(&prompt, transparent),
+        width, height, explicit_dimensions, megapixels,
+        aspect_ratio: aspect_ratio.map(|a| a.as_str().to_owned()),
+        steps: strassen_model::prepare::positive_steps(steps, default_steps(turbo))?,
+        seed: seed.unwrap_or(42),
         num_images: 1,
-        turbo: eff_turbo,
-        upscale,
-        upscale_source_prepended,
-        references,
-        has_edit_target,
-        promoted_edit_from_index,
-        edit_frame,
-        transparent,
+        turbo, upscale, references,
+        has_edit_target: !upscale && edit.is_some(),
+        edit_frame, transparent,
         output_format: ImageFormat::Webp,
         adjustments,
     })
 }
 
-fn consume_generate_inputs(
-    inputs: GenerateInput,
-    width: Option<u32>,
-    height: Option<u32>,
-    explicit_mp_present: bool,
-) -> Result<NormalizedQwenImage2Request> {
-    let GenerateInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        edit_frame,
-        transparent,
-    } = inputs.into_fields();
-    normalize_qwen2(
-        "generate",
-        CommonQwen2Fields {
-            prompt,
-            aspect_ratio,
-            megapixels: explicit_mp_present.then_some(megapixels),
-            width,
-            height,
-            seed,
-            steps: None,
-            turbo: false,
-            upscale: false,
-            upscale_image: None,
-            edit_frame,
-            transparent,
-        },
-    )
-}
-
-fn consume_generate_turbo_inputs(
-    inputs: GenerateTurboInput,
-    steps: Option<i64>,
-    explicit_mp_present: bool,
-) -> Result<NormalizedQwenImage2Request> {
-    let GenerateTurboInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        edit_frame,
-        transparent,
-    } = inputs.into_fields();
-    normalize_qwen2(
-        "generate_turbo",
-        CommonQwen2Fields {
-            prompt,
-            aspect_ratio,
-            megapixels: explicit_mp_present.then_some(megapixels),
-            width: None,
-            height: None,
-            seed,
-            steps,
-            turbo: true,
-            upscale: false,
-            upscale_image: None,
-            edit_frame,
-            transparent,
-        },
-    )
-}
-
-fn consume_image_inputs(
-    inputs: ImageInput,
-    explicit_mp_present: bool,
-) -> Result<NormalizedQwenImage2Request> {
-    let ImageInputFields {
-        prompt,
-        turbo,
-        aspect_ratio,
-        megapixels,
-        seed,
-        edit_frame,
-        transparent,
-    } = inputs.into_fields();
-    normalize_qwen2(
-        "image",
-        CommonQwen2Fields {
-            prompt,
-            aspect_ratio,
-            megapixels: explicit_mp_present.then_some(megapixels),
-            width: None,
-            height: None,
-            seed,
-            steps: None,
-            turbo,
-            upscale: false,
-            upscale_image: None,
-            edit_frame,
-            transparent,
-        },
-    )
-}
-
-fn consume_upscale_inputs(inputs: UpscaleInput) -> Result<NormalizedQwenImage2Request> {
-    let UpscaleInputFields {
-        image,
-        prompt,
-        megapixels,
-        seed,
-    } = inputs.into_fields();
-    normalize_qwen2(
-        "upscale",
-        CommonQwen2Fields {
-            prompt,
-            aspect_ratio: None,
-            megapixels: Some(megapixels),
-            width: None,
-            height: None,
-            seed,
-            steps: None,
-            turbo: true,
-            upscale: true,
-            upscale_image: Some(image),
-            edit_frame: None,
-            transparent: false,
-        },
-    )
+// The wire schemas own defaults and validation. Turn their exhaustive field
+// views into the generation request once, before resolving any staged files.
+fn parse_request(ep: &str, mut wire: Value) -> Result<NormalizedQwenImage2Request> {
+    use strassen_model::prepare::take_wire_field;
+    let mut options = RenderOptions::default();
+    let fields = match ep {
+        "generate" => {
+            options.width = take_wire_field(&mut wire, "generate", "width", &[])?;
+            options.height = take_wire_field(&mut wire, "generate", "height", &[])?;
+            GenerateInput::from_wire_value(wire)?.into_fields()
+        }
+        "generate_turbo" => {
+            options.turbo = true;
+            options.steps = take_wire_field(&mut wire, "generate_turbo", "steps", &[])?;
+            let GenerateTurboInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent }
+                = GenerateTurboInput::from_wire_value(wire)?.into_fields();
+            GenerateInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent }
+        }
+        "image" => {
+            let ImageInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent, turbo }
+                = ImageInput::from_wire_value(wire)?.into_fields();
+            options.turbo = turbo;
+            GenerateInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent }
+        }
+        "upscale" => {
+            let UpscaleInputFields { image, prompt, megapixels, seed } =
+                UpscaleInput::from_wire_value(wire)?.into_fields();
+            options.source = Some(image);
+            options.turbo = true;
+            GenerateInputFields { prompt, aspect_ratio: None, megapixels, seed, edit_frame: None, transparent: false }
+        }
+        other => return Err(ModelError::InvalidInput(format!(
+            "plugin {} does not support entrypoint {other:?}", QWEN_IMAGE_2_SPEC.id
+        ))),
+    };
+    normalize_qwen2(fields, options)
 }
 
 // ============================================================================
@@ -1387,7 +1249,7 @@ impl QwenImage2Plugin {
 
         // 2. Encode the prompt via Qwen3-VL `qwen_image_2` mode (`pre_final_norm = true`,
         //    `return_image_pad_mask = true`).
-        let effective_prompt = req.effective_prompt();
+        let effective_prompt = req.prompt;
         let expected_ctx_dim = cfg.context_in_dim as usize;
         let text_out = ctx
             .text_encoder()
@@ -1749,120 +1611,35 @@ impl ModelPlugin for QwenImage2Plugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let ep_name = match entrypoint {
-            "" | "generate" => "generate",
-            "generate_turbo" => "generate_turbo",
-            "image" => "image",
-            "upscale" => "upscale",
-            other => {
-                return Err(ModelError::InvalidInput(format!(
-                    "plugin `{}` does not support entrypoint `{other}`",
-                    QWEN_IMAGE_2_SPEC.id
-                )));
-            }
-        };
-        let mut normalized_payload = self.normalize_request(ep_name, payload)?;
+        let ep = if entrypoint.is_empty() { "generate" } else { entrypoint };
+        let mut req = parse_request(ep, self.normalize_request(ep, payload)?)?;
+        let geometry = req.geometry()?;
+        let text_pre_encode = req.references.is_empty()
+            .then(|| qwen_image_2_text_encode_request(req.prompt.clone(), Vec::new(), 0, None));
 
-        let explicit_mp_present = !normalized_payload["megapixels"].is_null();
-
-        let req = match ep_name {
-            "generate" => {
-                let width = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
-                let height = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
-                let inputs = GenerateInput::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(inputs, width, height, explicit_mp_present)?
-            }
-            "generate_turbo" => {
-                let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized_payload, "generate_turbo", "steps", &[],
-                )?;
-                let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(inputs, steps, explicit_mp_present)?
-            }
-            "image" => {
-                let inputs = ImageInput::from_wire_value(normalized_payload)?;
-                consume_image_inputs(inputs, explicit_mp_present)?
-            }
-            "upscale" => {
-                let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(inputs)?
-            }
-            _ => unreachable!(),
-        };
-
-        // Plan memory using Qwen-Image 2.1's actual resolved dimensions, per-picture reference
-        // tokens, and estimated prompt tokens.
-        let mut ref_tokens = 0u32;
-        for (idx, _r) in req.references.iter().enumerate() {
-            let (tw, th) = if idx == 0
-                && (req.upscale || req.has_edit_target || req.edit_frame.is_some())
-            {
-                if u64::from(req.width).saturating_mul(u64::from(req.height)) <= QWEN2_MAX_PIXELS {
-                    (req.width, req.height)
-                } else {
-                    resolve_qwen_image_2_size(req.width, req.height, 16.0)
-                        .unwrap_or((req.width, req.height))
-                }
-            } else {
-                (1024, 1024)
-            };
-            let pic_tokens = (tw / QWEN2_VAE_SCALE_FACTOR)
-                .max(1)
-                .saturating_mul((th / QWEN2_VAE_SCALE_FACTOR).max(1));
-            ref_tokens = ref_tokens.saturating_add(pic_tokens);
-        }
-        let effective_prompt = req.effective_prompt();
-        let geometry = DenoiseGeometry::image(req.width, req.height)
-            .with_text_tokens(estimate_qwen2_text_tokens(&effective_prompt))
-            .with_reference_tokens(ref_tokens);
-
-        let text_pre_encode = if req.references.is_empty() {
-            Some(qwen_image_2_text_encode_request(
-                effective_prompt,
-                Vec::new(),
-                0,
-                None,
-            ))
-        } else {
-            None
-        };
-
-        let mut features = BTreeMap::new();
-        features.insert("width".into(), Value::from(req.width));
-        features.insert("height".into(), Value::from(req.height));
-        features.insert("steps".into(), Value::from(req.steps));
-        features.insert("seed".into(), Value::from(req.seed));
-        features.insert("num_images".into(), Value::from(req.num_images));
-        features.insert("turbo".into(), Value::from(req.turbo));
-        features.insert("block_count".into(), Value::from(meta.block_count));
-        if let Some(ref ar) = req.aspect_ratio {
-            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
-        }
-        if let Some(ref mode) = meta.residency_mode {
-            features.insert("residency_mode".into(), mode.clone());
-        }
-        features.insert(
-            "output_format".into(),
-            Value::from(req.output_format.as_str()),
-        );
-        features.insert("reference_count".into(), Value::from(req.references.len()));
-        if req.has_edit_target && req.edit_frame.is_some_and(|f| f.has_outpaint()) {
-            features.insert("edit_preserve".into(), Value::from(true));
-        }
-        if req.transparent {
-            features.insert("transparent".into(), Value::from(true));
-        }
-
+        let preserve = req.has_edit_target && req.edit_frame.is_some_and(|f| f.has_outpaint());
+        let transparent = req.transparent;
         let adjustments = req.adjustments.clone();
-        let turbo = req.turbo;
-        Ok(PreparedInvocation {
-            features,
-            geometry: Some(geometry),
-            adjustments,
-            text_pre_encode,
-            turbo,
-            ..PreparedInvocation::new(req.entrypoint.clone(), req)
-        })
+        let aspect_ratio = req.aspect_ratio.take();
+        let mut prepared = strassen_model::prepare::ImagePreparation {
+            geometry,
+            aspect_ratio: aspect_ratio.as_deref(),
+            steps: req.steps,
+            seed: req.seed,
+            count: req.num_images,
+            turbo: req.turbo,
+            references: req.references.len(),
+            format: req.output_format,
+        }.prepare(meta, ep, req);
+        prepared.adjustments = adjustments;
+        prepared.text_pre_encode = text_pre_encode;
+        if preserve {
+            prepared.features.insert("edit_preserve".into(), true.into());
+        }
+        if transparent {
+            prepared.features.insert("transparent".into(), true.into());
+        }
+        Ok(prepared)
     }
 
     fn resolve_staged_prepared(
@@ -1870,7 +1647,11 @@ impl ModelPlugin for QwenImage2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        prepared.request_mut::<NormalizedQwenImage2Request>()?.resolve_staged(staged)
+        let req = prepared.request_mut::<NormalizedQwenImage2Request>()?;
+        req.resolve_staged(staged)?;
+        let geometry = req.geometry()?;
+        prepared.set_image_geometry(geometry);
+        Ok(())
     }
 
     fn run_prepared(
@@ -1882,7 +1663,7 @@ impl ModelPlugin for QwenImage2Plugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let mut req = consume_generate_inputs(inputs, None, None, false)?;
+        let mut req = normalize_qwen2(inputs.into_fields(), RenderOptions::default())?;
         req.resolve_staged(ctx.staged_inputs())?;
         self.execute_normalized(ctx, req)
     }
@@ -1890,7 +1671,39 @@ impl ModelPlugin for QwenImage2Plugin {
 
 #[cfg(test)]
 mod plugin_tests {
+    use serde_json::json;
+    use std::collections::BTreeMap;
     use super::*;
+
+    #[test]
+    fn staged_upscale_prices_the_same_geometry_as_the_encoder() {
+        let plugin = QwenImage2Plugin::new();
+        let mut prepared = plugin.prepare("upscale", json!({
+            "image": "source", "megapixels": 2.0,
+            "prompt": {"text": "restore <image1>", "references": [{"file":"detail"}]}
+        }), &PrepareMeta::default()).unwrap();
+        let mut staged = StagedInputs::new();
+        for (id, w, h) in [("source", 1024, 512), ("detail", 1500, 2000)] {
+            let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(
+                id, MediaKind::Image, Default::default(),
+            );
+            item.width = Some(w);
+            item.height = Some(h);
+            staged.insert(item);
+        }
+        plugin.resolve_staged_prepared(&mut prepared, &staged).unwrap();
+        let shape = prepared.geometry.unwrap();
+        assert_eq!((shape.width, shape.height), (2048, 1024));
+        // Native 16 px latent stride, primary canvas + independently fitted detail.
+        assert_eq!(shape.reference_tokens, 128 * 64 + 56 * 74);
+        assert_eq!(prepared.features["width"], 2048);
+        assert_eq!(prepared.features["height"], 1024);
+        assert!(prepared.text_pre_encode.is_none());
+        let req = prepared.into_request::<NormalizedQwenImage2Request>().unwrap();
+        assert_eq!(req.references[0].id(), "source");
+        assert_eq!(req.references[1].id(), "detail");
+        assert_eq!(req.prompt, "restore <image2>");
+    }
 
     #[test]
     fn qwen_image_2_plugin_prepare_enforces_contracts_and_label_renumbering() {
