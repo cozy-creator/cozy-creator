@@ -2108,22 +2108,18 @@ impl LiveExecBackend {
                 let out_ptr = ptr_of(&output_slices[0].1)?;
 
                 let res = match kernel_id {
-                    "strassen_flash_attn_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
+                    "flash_attention_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
                         q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
                         q_stride, kv_stride, kv_stride, q_stride, scale, stream,
                     ),
-                    "strassen_flash_attn_d128" => cuda.ops().flash_sdpa_bf16(
+                    "flash_attention_bf16" => cuda.ops().flash_sdpa_bf16(
                         q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
                         q_stride, kv_stride, kv_stride, q_stride, scale, stream,
                     ),
-                    "strassen_flash_attn_dense_fp16acc" => cuda.ops().flash_sdpa_bf16_fp16acc(
-                        q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
-                        q_stride, kv_stride, kv_stride, q_stride, scale, stream,
-                    ),
-                    "strassen_attn_int8_mma" => {
+                    "attention_int8_mma" => {
                         let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: "strassen_attn_int8_mma requires workspace slice".to_owned(),
+                            detail: "attention_int8_mma requires workspace slice".to_owned(),
                         })?;
                         let ws_ptr = ptr_of(ws)?;
                         cuda.ops().attn_int8_dense_bf16(
@@ -2132,7 +2128,7 @@ impl LiveExecBackend {
                             q_stride, scale, None, None, stream,
                         )
                     }
-                    "cudnn_sdpa_fa3_hopper_causal" | "cudnn_sdpa_causal_prepared" => {
+                    "cudnn_sdpa_causal_bf16" | "cudnn_sdpa_causal_f16" => {
                         match q_desc.dtype {
                             DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
                                 q_ptr,
@@ -2173,7 +2169,7 @@ impl LiveExecBackend {
                             dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
                         }
                     }
-                    "cudnn_sdpa_fa3_hopper" | "cudnn_sdpa_dense_prepared" => match q_desc.dtype {
+                    "cudnn_sdpa_bf16" | "cudnn_sdpa_f16" => match q_desc.dtype {
                         DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
                             q_ptr,
                             k_ptr,

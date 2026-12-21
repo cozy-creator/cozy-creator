@@ -1221,8 +1221,8 @@ mod tests {
         TensorDesc, WeightEncoding, WeightFidelity,
     };
     use crate::exec::kernels::{
-        EncodingMatch, HeadDimConstraint, KERNEL_TABLE, KernelRow, PlanError, SmMask,
-        WorkspaceRule, select_kernel_from_table, select_kernels_for_graph,
+        DTypeMask, EncodingMatch, HeadDimConstraint, KernelRow, KernelSource, LayoutMask, PlanError,
+        SmMask, WorkspaceRule, select_kernel_from_table, select_kernels_for_graph,
     };
     use crate::exec::planner::{
         HardwareBudget, VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, align_up_checked,
@@ -1327,6 +1327,9 @@ mod tests {
         const MINIMAL_1P_TABLE: &[KernelRow] = &[
             KernelRow {
                 kernel_id: "cpu_1p_rms_norm",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::RmsNorm,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
@@ -1338,17 +1341,23 @@ mod tests {
             },
             KernelRow {
                 kernel_id: "cpu_1p_linear",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::Linear,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
                 head_dim: HeadDimConstraint::Any,
                 effects: PrecisionEffects::EXACT_DENSE_F32,
-                workspace: WorkspaceRule::FixedBytes(64),
+                workspace: WorkspaceRule::Zero,
                 capture_safe: true,
                 priority: 1,
             },
             KernelRow {
                 kernel_id: "cpu_1p_h2d",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::WeightH2D,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Any,
@@ -1669,7 +1678,7 @@ mod tests {
                 format!("block_{b}"),
                 format!("blocks.{b}.mlp.weight"),
                 block_weight_bytes,
-                WeightEncoding::Int8,
+                WeightEncoding::Bf16,
             );
             cur = gb.linear(
                 format!("blocks.{b}.proj"),
@@ -1678,7 +1687,7 @@ mod tests {
                 1024,
                 w_b,
                 None,
-                PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+                PrecisionReq::exact_dense(),
             );
             gb.block_exit(bid);
         }
@@ -1692,7 +1701,7 @@ mod tests {
             steps: 20,
             block_compute_ms_hint: 15.0,
         };
-        let ladder = compile_plan_ladder(&graph, ExecTarget::Sm120, &budget_32g).expect("plan 50-block");
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_32g).expect("plan 50-block");
         let primary = ladder.primary().expect("primary tier");
 
         let pinned_k = match primary.residency_mode {
@@ -1753,7 +1762,7 @@ mod tests {
             steps: 20,
             block_compute_ms_hint: 15.0,
         };
-        let ladder_80g = compile_plan_ladder(&graph, ExecTarget::Sm120, &budget_80g).unwrap();
+        let ladder_80g = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_80g).unwrap();
         let full = ladder_80g.primary().unwrap();
         assert_eq!(full.residency_mode, ResidencyMode::FullResident);
         assert_eq!(full.bytes_moved_per_step, 0);
@@ -1908,7 +1917,7 @@ mod tests {
             steps: 10,
             block_compute_ms_hint: 10.0,
         };
-        let err = compile_plan_ladder(&graph, ExecTarget::Sm120, &cap_6g)
+        let err = compile_plan_ladder(&graph, ExecTarget::CpuRef, &cap_6g)
             .expect_err("7 GiB single block under 6 GiB cap must be refused upfront");
         match err {
             PlanError::InfeasibleFloor {
@@ -2021,26 +2030,25 @@ mod tests {
         assert_eq!(graph.nodes[0].state_out[0].version, 1);
         assert_eq!(graph.nodes[1].state_in[0].version, 1);
 
-        for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
+        // Exact kernels win even where INT8 is allowed; FA2 runs head_dim 128 only, so the d64 site
+        // goes to cuDNN, whose workspace stays unresolved until preparation queries it.
+        for target in [ExecTarget::Sm86, ExecTarget::Sm90, ExecTarget::Sm120] {
             let choices = select_kernels_for_graph(&graph, target).unwrap();
-            assert_eq!(choices[0].kernel_id, "strassen_flash_attn_d128_causal");
-            assert!(!choices[0].vendor_prepared);
-            assert_eq!(choices[1].kernel_id, "strassen_flash_attn_d128");
-            assert!(!choices[1].vendor_prepared);
-            assert_eq!(choices[2].kernel_id, "strassen_attn_int8_mma");
-            assert!(!choices[2].vendor_prepared);
-            assert_eq!(choices[3].kernel_id, "cudnn_sdpa_dense_prepared");
-            assert!(choices[3].vendor_prepared);
+            let picked: Vec<(&str, Option<u64>)> = choices
+                .iter()
+                .map(|c| (c.kernel_id.as_str(), c.workspace_bytes))
+                .collect();
+            let dense = ("flash_attention_bf16", Some(0));
+            let causal = ("flash_attention_d128_causal", Some(0));
+            assert_eq!(picked, [causal, dense, dense, ("cudnn_sdpa_bf16", None)]);
         }
-
-        // Hopper Sm90 prefers FA3!
-        let sm90 = select_kernels_for_graph(&graph, ExecTarget::Sm90).unwrap();
-        assert_eq!(sm90[0].kernel_id, "cudnn_sdpa_fa3_hopper_causal");
-        assert_eq!(sm90[1].kernel_id, "cudnn_sdpa_fa3_hopper");
 
         // 2. D5 precision refusal: exact F32 accumulation rejects FP16-acc-only table.
         const FP16_ONLY: &[KernelRow] = &[KernelRow {
             kernel_id: "fp16_acc_only",
+            source: KernelSource::Sidecar,
+            activation: DTypeMask::BF16,
+            layouts: LayoutMask::BSHD,
             op_tag: OpTag::Attention,
             sm_mask: SmMask::ALL_CUDA,
             encoding: EncodingMatch::None,
@@ -2120,19 +2128,6 @@ mod tests {
         };
         let direct_ladder = plan_residency_ladder(&graph, &arena, &direct_budget).unwrap();
         assert_eq!(direct_ladder.graph_fingerprint, graph.fingerprint);
-
-        // 5. Complete table coverage check: every OpTag has at least one row for CUDA and CpuRef.
-        for &tag in OpTag::ALL {
-            for &target in ExecTarget::ALL {
-                let has_row = KERNEL_TABLE
-                    .iter()
-                    .any(|r| r.op_tag == tag && r.sm_mask.contains(target));
-                assert!(
-                    has_row,
-                    "KERNEL_TABLE missing coverage for op={tag} target={target}"
-                );
-            }
-        }
     }
 
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):

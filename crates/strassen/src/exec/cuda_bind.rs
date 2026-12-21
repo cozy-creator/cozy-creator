@@ -22,52 +22,44 @@ const DENSE: &[DType] = &[DType::Bf16, DType::Fp16, DType::F32];
 const ANY: &[DType] = &[];
 
 /// Op and activation dtypes each CUDA kernel id runs: one entry per CUDA `KERNEL_TABLE` row the
-/// backend implements. Every other id (quantized GEMMs, int8 conv, block-sparse attention) is
-/// refused.
-fn kernel_domain(kernel_id: &str) -> Option<(OpTag, &'static [DType])> {
+/// backend implements (`kernels.toml` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
+/// id (block-sparse attention, the unbound `cuda_backend::` vision ops) is refused.
+fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
     Some(match kernel_id {
-        "strassen_rms_norm_cuda"
-        | "strassen_rms_norm_bf16_cuda"
-        | "strassen_rms_norm_f16_cuda"
-        | "strassen_rms_norm_f32_cuda" => (OpTag::RmsNorm, DENSE),
-        "strassen_layer_norm_cuda"
-        | "strassen_layer_norm_bf16_cuda"
-        | "strassen_layer_norm_f16_cuda"
-        | "strassen_layer_norm_f32_cuda" => (OpTag::LayerNorm, DENSE),
-        "strassen_group_norm_cuda"
-        | "strassen_group_norm_bf16_cuda"
-        | "strassen_group_norm_f16_cuda" => (OpTag::GroupNorm, HALF),
-        "cublaslt_linear_bf16" => (OpTag::Linear, BF16),
-        "cublaslt_linear_f16" => (OpTag::Linear, FP16),
-        "cublaslt_linear_f32" => (OpTag::Linear, F32),
-        "strassen_modulate_linear_bf16" => (OpTag::ModulateLinear, BF16),
-        "strassen_modulate_linear_f16" => (OpTag::ModulateLinear, FP16),
-        "strassen_flash_attn_d128_causal"
-        | "strassen_flash_attn_d128"
-        | "strassen_flash_attn_dense_fp16acc"
-        | "strassen_attn_int8_mma" => (OpTag::Attention, BF16),
-        "cudnn_sdpa_fa3_hopper"
-        | "cudnn_sdpa_dense_prepared"
-        | "cudnn_sdpa_fa3_hopper_causal"
-        | "cudnn_sdpa_causal_prepared" => (OpTag::Attention, HALF),
-        "strassen_rope_cuda" => (OpTag::RoPE, BF16),
-        "strassen_qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
-        "strassen_silu_mul_cuda" => (OpTag::SiluMul, DENSE),
+        "rms_norm_bf16" => (OpTag::RmsNorm, BF16),
+        "rms_norm_f16" => (OpTag::RmsNorm, FP16),
+        "rms_norm_f32" => (OpTag::RmsNorm, F32),
+        "layer_norm_bf16" => (OpTag::LayerNorm, BF16),
+        "layer_norm_f16" => (OpTag::LayerNorm, FP16),
+        "layer_norm_f32" => (OpTag::LayerNorm, F32),
+        "group_norm_bf16" => (OpTag::GroupNorm, BF16),
+        "group_norm_f16" => (OpTag::GroupNorm, FP16),
+        "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
+        "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
+        "cublaslt_matmul_f32" => (OpTag::Linear, F32),
+        "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, HALF),
+        "flash_attention_bf16"
+        | "flash_attention_d128_causal"
+        | "attention_int8_mma"
+        | "cudnn_sdpa_bf16"
+        | "cudnn_sdpa_causal_bf16" => (OpTag::Attention, BF16),
+        "cudnn_sdpa_f16" | "cudnn_sdpa_causal_f16" => (OpTag::Attention, FP16),
+        "cuda_backend::rope" => (OpTag::RoPE, BF16),
+        "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
+        "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
         "cudnn_conv2d_bf16" => (OpTag::Conv2d, BF16),
         "cudnn_conv2d_f16" => (OpTag::Conv2d, FP16),
-        "cudnn_conv2d_f32" => (OpTag::Conv2d, F32),
-        "strassen_conv3d_bf16" => (OpTag::Conv3d, BF16),
-        "strassen_conv3d_f16" => (OpTag::Conv3d, FP16),
-        "strassen_conv3d_f32" => (OpTag::Conv3d, F32),
-        "strassen_elementwise_cuda" => (OpTag::Elementwise, DENSE),
-        "strassen_cast_cuda" => (OpTag::Cast, DENSE),
-        "strassen_reshape_cuda" => (OpTag::Reshape, ANY),
-        "strassen_slice_cuda" => (OpTag::Slice, ANY),
-        "strassen_concat_cuda" => (OpTag::Concat, ANY),
-        "nccl_all_to_all" => (OpTag::AllToAll, ANY),
-        "cuda_async_weight_h2d" => (OpTag::WeightH2D, ANY),
-        "marker_block_enter" => (OpTag::BlockEnter, ANY),
-        "marker_block_exit" => (OpTag::BlockExit, ANY),
+        "cuda_backend::conv2d_f32" => (OpTag::Conv2d, F32),
+        "conv3d_bf16" => (OpTag::Conv3d, BF16),
+        "conv3d_f16" => (OpTag::Conv3d, FP16),
+        "conv3d_f32" => (OpTag::Conv3d, F32),
+        "cuda_backend::elementwise" => (OpTag::Elementwise, DENSE),
+        "cast" => (OpTag::Cast, DENSE),
+        "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
+        "cuda_backend::concat" => (OpTag::Concat, ANY),
+        "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
+        "block_enter" => (OpTag::BlockEnter, ANY),
+        "block_exit" => (OpTag::BlockExit, ANY),
         _ => return None,
     })
 }
@@ -119,7 +111,7 @@ fn bind_node(
     has_workspace: bool,
 ) -> Result<(), String> {
     let (tag, dtypes) =
-        kernel_domain(kernel_id).ok_or("kernel id is not implemented by the CUDA backend")?;
+        kernel_domain(kernel_id, node.op.tag()).ok_or("kernel id is not implemented by the CUDA backend")?;
     ensure(tag == node.op.tag(), || {
         format!("kernel runs {tag}, node is {}", node.op.tag())
     })?;
@@ -344,12 +336,12 @@ fn check_operands(
                 || format!("mask {:?} does not match this kernel", p.mask),
             )?;
             ensure(
-                !kernel_id.starts_with("strassen_flash_attn_d128") || hd == 128,
+                !kernel_id.starts_with("flash_attention") || hd == 128,
                 || format!("head_dim {hd} != 128"),
             )?;
             // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
             ensure(
-                kernel_id != "strassen_attn_int8_mma"
+                kernel_id != "attention_int8_mma"
                     || (has_workspace && matches!(hd, 64 | 128 | 256)),
                 || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
             )
@@ -525,10 +517,10 @@ mod tests {
     use super::*;
     use crate::author::{AuthorResult, BiasMode, MemoryWeightResolver, Net, Value};
     use crate::exec::graph::AttentionParams;
-    use crate::exec::kernels::ExecTarget;
-    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+    use crate::exec::kernels::{ExecTarget, PlanError};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
 
-    fn bind_on_sm120(graph: &OpGraph) -> Result<(), ExecError> {
+    fn plan_on_sm120(graph: &OpGraph) -> Result<CompiledPlan, PlanError> {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
@@ -536,8 +528,22 @@ mod tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let ladder = compile_plan_ladder(graph, ExecTarget::Sm120, &budget).unwrap();
-        bind_cuda_plan(graph, ladder.primary().unwrap())
+        // The real workspace queries need a GPU; any resolved size exercises binding.
+        let ladder =
+            compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))?;
+        Ok(ladder.primary().expect("tier 0").clone())
+    }
+
+    fn bind_on_sm120(graph: &OpGraph) -> Result<(), ExecError> {
+        bind_cuda_plan(graph, &plan_on_sm120(graph).expect("plans on sm_120"))
+    }
+
+    /// Refused at kernel selection: no `KERNEL_TABLE` row runs it.
+    fn plan_refusal(graph: &OpGraph) -> String {
+        match plan_on_sm120(graph) {
+            Err(PlanError::KernelSelectionRefused { detail, .. }) => detail,
+            other => panic!("expected KernelSelectionRefused, got {other:?}"),
+        }
     }
 
     fn refusal(graph: &OpGraph) -> String {
@@ -579,7 +585,7 @@ mod tests {
             net.conv2d("conv", x[0], 4, [3, 3], [1, 1], [1, 1])
         })
         .unwrap();
-        assert!(refusal(&g).contains("NCHW"));
+        assert!(plan_refusal(&g).contains("Nhwc"));
 
         let g = Net::record(&[("x", bf16(&[1, 4, 8, 8]))], &r, |net, x| {
             net.conv2d_grouped("g", x[0], 4, [3, 3], [1, 1], [1, 1], 2, BiasMode::None)
@@ -599,7 +605,7 @@ mod tests {
             net.linear("q4", x[0], 16)
         })
         .unwrap();
-        assert!(refusal(&g).contains("not implemented"));
+        assert!(plan_refusal(&g).contains("NvFp4"));
 
         let qkv = |v: TensorDesc| {
             [
@@ -626,7 +632,7 @@ mod tests {
             |net, x| attention(net, x, 2),
         )
         .unwrap();
-        assert!(refusal(&g).contains("f32"));
+        assert!(plan_refusal(&g).contains("F32"));
     }
 
     /// Positive control: a BF16 DiT block (norm, projections, QK-norm + RoPE, attention, SwiGLU,
