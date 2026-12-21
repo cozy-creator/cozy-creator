@@ -19,8 +19,7 @@ pub mod wan_vsr;
 mod tests;
 
 pub use plugin::{
-    RelayVsrPlugin, RelayVsrSession, build_relayvsr_dry_run_tape, build_relayvsr_graph_key,
-    resolve_relayvsr_flash_component,
+    RelayVsrPlugin, RelayVsrSession, build_relayvsr_graph_key, resolve_relayvsr_flash_component,
 };
 
 pub use attention::{SpatialWindow, local_attention, window_attention};

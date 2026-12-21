@@ -396,7 +396,6 @@ impl RopeTable {
                 let qkv_src = if inner_packed {
                     qkv.clone()
                 } else {
-                    let _suppress = ctx.suppress_verified_ops();
                     contiguous(ctx, qkv)?
                 };
                 let qkv_seq_stride = if is_2d {
@@ -443,16 +442,7 @@ impl RopeTable {
                     eps,
                     cuda.compute_stream(),
                 )?;
-                let axis = if is_2d { 1 } else { 2 };
-                let (q_dim, kv_dim) = (heads_q * head_dim, heads_kv * head_dim);
-                if !qkv.narrow(axis, 0, q_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&q_out]); }
-                if !qkv.narrow(axis, q_dim, kv_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&k_out]); }
-                if !qkv.narrow(axis, q_dim + kv_dim, kv_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&v_out]); }
-                if norm_mode == 2 {
-                    ctx.record_verified_op("rms_norm", &[&q_out]);
-                    ctx.record_verified_op("rms_norm", &[&k_out]);
-                }
-                ctx.record_verified_op("rope", &[&q_out, &k_out]);
+                ctx.note_op_writes(&[&q_out, &k_out, &v_out]);
                 return Ok((q_out, k_out, v_out));
             }
         }
@@ -871,10 +861,10 @@ impl RopeTable {
         if rot_seq == 0 {
             return Ok(());
         }
-        let _verify = match k.as_deref() {
-            Some(kt) => ctx.enter_verified_op("rope", &[q, kt]),
-            None => ctx.enter_verified_op("rope", &[q]),
-        };
+        match k.as_deref() {
+            Some(kt) => ctx.note_op_writes(&[q, kt]),
+            None => ctx.note_op_writes(&[q]),
+        }
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
@@ -1007,11 +997,6 @@ impl RopeTable {
             return Ok(());
         }
 
-        if ctx.engine().is_dry_run() {
-            let outs: &[&Tensor] = match k { Some(kt) => &[q, kt], None => &[q] };
-            ctx.record_dry_run_op("rope", outs, outs, None);
-            return Ok(());
-        }
 
         let cos_vals = ctx.engine().read_tensor_f32_cpu(&self.cos)?;
         let sin_vals = ctx.engine().read_tensor_f32_cpu(&self.sin)?;
@@ -1135,10 +1120,10 @@ impl RopeTable {
             .map(|n| n.eps)
             .or_else(|| norm_k.map(|n| n.eps))
             .unwrap_or(1e-6);
-        let _verify = match k.as_deref() {
-            Some(kt) => ctx.enter_verified_op("rope", &[q, kt]),
-            None => ctx.enter_verified_op("rope", &[q]),
-        };
+        match k.as_deref() {
+            Some(kt) => ctx.note_op_writes(&[q, kt]),
+            None => ctx.note_op_writes(&[q]),
+        }
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
@@ -1321,11 +1306,6 @@ impl RopeTable {
             return Ok(());
         }
 
-        if ctx.engine().is_dry_run() {
-            let outs: &[&Tensor] = match k { Some(kt) => &[q, kt], None => &[q] };
-            ctx.record_dry_run_op("rope", outs, outs, None);
-            return Ok(());
-        }
 
         // CPU exact FP32 reference path
         let cos_vals = ctx.engine().read_tensor_f32_cpu(&self.cos)?;

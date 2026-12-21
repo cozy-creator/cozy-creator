@@ -2,11 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use strassen::engine::Engine;
-use strassen::{QuantLane, SmArch};
-use strassen::graph::VmmBudget;
-use strassen::weights::CheckpointResolver;
-use strassen::plan::DynamicBound;
-use strassen::{DenoiseGeometry, DitArchitecture};
+use strassen::{DitArchitecture, QuantLane, SmArch};
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::ctx::StepCtx;
 use strassen::graph::StepGraph;
@@ -23,10 +19,9 @@ use crate::config::{
     HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_EXPECTED_DCAE_V_DECODER_TENSORS,
     HY_NOMAS_EXPECTED_DCAE_V_ENCODER_TENSORS, HY_NOMAS_EXPECTED_DCAE_V_TENSORS,
     HY_NOMAS_EXPECTED_DIT_TENSORS, HY_NOMAS_EXPECTED_PIXELUMM_TENSORS, HY_NOMAS_FLOW_SHIFT,
-    HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION,
-    HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HyNomasActionSpan,
-    HyNomasConfig, HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest,
-    build_hy_nomas_step_tape, estimate_hy_nomas_memory_breakdown,
+    HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA,
+    HyNomasActionSpan, HyNomasConfig, HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest,
+    estimate_hy_nomas_memory_breakdown,
     estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_distilled_sigmas,
     hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, hy_nomas_persistent_kv_gpu_bytes,
     hy_nomas_persistent_kv_host_bytes, looks_like_hy_nomas_component, plan_hy_nomas_kv_admission,
@@ -214,7 +209,7 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     assert_eq!(our_px.len(), HY_NOMAS_EXPECTED_PIXELUMM_TENSORS);
     assert_eq!(our_px, fam_px, "PixelUMM manifest must match hy-nomas.json 476/476");
 
-    // 4. Distilled 8-step Euler schedule (`shift = 5.0`) + block_graph_spec.
+    // 4. Distilled 8-step Euler schedule (`shift = 5.0`).
     let sigmas = hy_nomas_distilled_sigmas(8, HY_NOMAS_FLOW_SHIFT);
     assert_eq!(sigmas.len(), 9);
     assert!((sigmas[0] - 1.0).abs() < 1e-6);
@@ -222,11 +217,6 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     assert!((sigmas[4] - 0.8333333).abs() < 1e-4);
     assert!((sigmas[7] - 0.4166667).abs() < 1e-4);
     assert_eq!(sigmas[8], 0.0);
-
-    let geom = DenoiseGeometry::video(1280, 704, 120);
-    let spec = model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
-    assert_eq!(spec.name, "double_blocks.0");
-    assert!(spec.region_bytes > 0);
 }
 
 #[test]
@@ -1214,80 +1204,6 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
         }
     );
     assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn hy_nomas_default_video_activation_estimate_fits_16gib_vmm_budget() {
-    let gib = 1024u64 * 1024 * 1024;
-    let cap_16gib = 16 * gib;
-
-    let model = HyNomasModel::canonical();
-    let cfg = &model.config;
-    let geom = DenoiseGeometry::video(
-        HY_NOMAS_DEFAULT_WIDTH,
-        HY_NOMAS_DEFAULT_HEIGHT,
-        HY_NOMAS_DEFAULT_FRAMES,
-    );
-
-    // 1. KvGrowthBound prices K/V per single active layer (NOT ×54 layers simultaneously).
-    let tape = build_hy_nomas_step_tape(
-        cfg,
-        geom.batch,
-        geom.frames,
-        geom.height,
-        geom.width,
-        geom.text_tokens,
-    );
-    let lat_h = (geom.height / HY_NOMAS_SPATIAL_COMPRESSION) as usize;
-    let lat_w = (geom.width / HY_NOMAS_SPATIAL_COMPRESSION) as usize;
-    let lat_t = (geom.frames / HY_NOMAS_TEMPORAL_COMPRESSION) as usize;
-    let total_tokens = lat_t * lat_h * lat_w + (geom.text_tokens as usize);
-    let hist_tokens = cfg.past_frames * lat_h * lat_w;
-    let single_layer_kv_bpt = (cfg.num_heads as u64) * (cfg.head_dim as u64) * 4;
-    match tape.ops.iter().find_map(|op| op.dynamic_bound.as_ref()) {
-        Some(DynamicBound::KvGrowthBound {
-            initial_tokens,
-            max_tokens,
-            bytes_per_token,
-        }) => {
-            assert_eq!(*initial_tokens, total_tokens);
-            assert_eq!(*max_tokens, hist_tokens + total_tokens);
-            assert_eq!(*bytes_per_token, single_layer_kv_bpt);
-        }
-        other => panic!("expected DynamicBound::KvGrowthBound, got {other:?}"),
-    }
-
-    // 2. Default 1280x704x120 separates 1-layer scratch (~1.35 GiB, NOT 17.5 GiB) from the
-    //    honest persistent 54-layer BF16 Float KV cache (18*22*40*16*128*4*54 = 7,007,109,120 B =
-    //    6.526 GiB), totaling ~7.88 GiB and fitting 16 GiB VmmBudget with honest stream headroom.
-    let expected_54_layer_bf16_kv: u64 = 18 * 22 * 40 * 16 * 128 * 4 * 54;
-    assert_eq!(expected_54_layer_bf16_kv, 7_007_109_120);
-    let tape = <crate::HyNomasPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-        &crate::HyNomasPlugin::new(),
-        SmArch::Sm89,
-        1,
-        0,
-        &geom,
-        &strassen_model::WeightSlots::new(),
-    )
-    .expect("hy-nomas dry-run tape");
-    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
-    assert!(
-        act_bytes >= expected_54_layer_bf16_kv + gib
-            && act_bytes <= expected_54_layer_bf16_kv + 2560 * 1024 * 1024,
-        "default 1280x704x120 estimate ({act_bytes} B = {:.3} GiB) must equal ~1.35 GiB 1-layer scratch + 6.526 GiB 54-layer persistent Float KV",
-        act_bytes as f64 / gib as f64
-    );
-    let weights = CheckpointResolver::synthetic_bf16(&model).unwrap();
-    let max_block_bytes = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
-    let budget = VmmBudget::new(cap_16gib, weights.pinned.aligned_bytes, act_bytes)
-        .expect("default 1280x704x120 Hy-Nomas must fit 16 GiB VmmBudget");
-    assert!(budget.stream_window_bytes >= max_block_bytes);
 }
 
 #[test]

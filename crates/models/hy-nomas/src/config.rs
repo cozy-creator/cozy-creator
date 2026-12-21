@@ -3,12 +3,8 @@
 //! and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
-use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
@@ -790,33 +786,6 @@ pub fn estimate_hy_nomas_resident_weight_floor_bytes(
     (dit_pinned.saturating_add(one_block * 2).saturating_add(cuda_base), dec_weights.saturating_add(cuda_base))
 }
 
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running [`HyNomasDiT::dry_run_step`] on
-/// `Engine::dry_run`, declaring `DynamicBound::KvGrowthBound` and persistent N-layer KV tensors.
-pub fn build_hy_nomas_step_tape_for_kv(
-    cfg: &HyNomasConfig,
-    req: &HyNomasTurnMemoryRequest,
-) -> DryRunTape {
-    strassen_model::record_dry_run_tape("hy-nomas", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = WeightLoader::synthetic_on(
-            std::sync::Arc::clone(ctx.engine()),
-            QuantLane::Bf16,
-            0,
-        )
-        .with_vram_budget(u64::MAX, 0);
-        Ok(HyNomasDiT::dry_run_step(cfg, ctx, req, &loader)?)
-    })
-    .expect("HyNomasDiT Engine::dry_run step")
-}
-
-/// Stage-1 [`DryRunTape`] for a canonical subsequent-turn Hy-Nomas step under default BF16 Float KV.
-pub fn build_hy_nomas_step_tape(cfg: &HyNomasConfig, batch: u32, frames: u32, height: u32, width: u32, text_tokens: u32) -> DryRunTape {
-    build_hy_nomas_step_tape_for_kv(cfg, &HyNomasTurnMemoryRequest {
-        batch, frames, height, width, text_tokens, committed_history_frames: cfg.past_frames,
-        retained_text_tokens: 0, commit_text_head_tokens: 0, kv_storage: KvStorageDtype::Float,
-        decoder: cfg.decoder_kind, active_dtype: DType::Bf16, update_kv_cache: true,
-    })
-}
-
 /// Phase-by-phase [`HyNomasMemoryBreakdown`] separating 1-layer scratch, persistent N-layer KV, and decoder overlap.
 pub fn estimate_hy_nomas_memory_breakdown(cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest) -> HyNomasMemoryBreakdown {
     let lat_t = ((req.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
@@ -829,13 +798,42 @@ pub fn estimate_hy_nomas_memory_breakdown(cfg: &HyNomasConfig, req: &HyNomasTurn
     let persistent_kv_host_bytes = hy_nomas_persistent_kv_host_bytes(cfg, req.batch, pre_f, req.height, req.width, req.retained_text_tokens, req.kv_storage);
     let post_commit_persistent_kv_host_bytes = hy_nomas_persistent_kv_host_bytes(cfg, req.batch, post_f, req.height, req.width, post_t, req.kv_storage);
 
+    let b = req.batch.max(1) as u64;
+    let lat_h = ((req.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    let lat_w = ((req.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    let img_tokens = (lat_t as u64).saturating_mul(lat_h).saturating_mul(lat_w);
+    let txt_tokens = (req.text_tokens as u64).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS as u64);
+    let total_tokens = img_tokens.saturating_add(txt_tokens);
+    let elem = dtype_elem_bytes(req.active_dtype);
+    let bytes_per_kv_token = b
+        .saturating_mul(cfg.num_heads as u64)
+        .saturating_mul(cfg.head_dim as u64)
+        .saturating_mul(2)
+        .saturating_mul(elem);
+
     let pre_hist = hy_nomas_hist_tokens(pre_f, req.height, req.width, req.retained_text_tokens);
     let single_layer_kv_staging_bytes = if matches!(req.kv_storage, KvStorageDtype::Int8) {
-        pre_hist.saturating_mul((req.batch.max(1) as u64) * (cfg.num_heads as u64) * (cfg.head_dim as u64) * 2 * dtype_elem_bytes(req.active_dtype))
+        pre_hist.saturating_mul(bytes_per_kv_token)
     } else { 0 };
 
-    let plan = DevicePrepPlan::prepare(&build_hy_nomas_step_tape_for_kv(cfg, req), &OfflineUnknownResolver, 1);
-    let single_layer_scratch_bytes = plan.activation_peak_bytes.saturating_add(plan.dynamic_bound_peak_bytes).saturating_add(hy_nomas_non_kv_persistent_bytes(cfg, req));
+    let d = cfg.hidden_size as u64;
+    let ff = cfg.mlp_hidden_size as u64;
+    let cam_d = cfg.camera_attention_dim as u64;
+    let block_act_bytes = b
+        .saturating_mul(total_tokens)
+        .saturating_mul((4 * d).saturating_add(ff))
+        .saturating_mul(elem)
+        .saturating_add(
+            b.saturating_mul(img_tokens)
+                .saturating_mul(cam_d.saturating_add(d))
+                .saturating_mul(elem),
+        );
+    let active_kv_bytes = pre_hist
+        .saturating_add(total_tokens)
+        .saturating_mul(bytes_per_kv_token);
+    let single_layer_scratch_bytes = block_act_bytes
+        .saturating_add(active_kv_bytes)
+        .saturating_add(hy_nomas_non_kv_persistent_bytes(cfg, req));
     let denoise_peak_gpu_bytes = single_layer_scratch_bytes.saturating_add(single_layer_kv_staging_bytes).saturating_add(persistent_kv_gpu_bytes);
     let decoder_working_bytes = hy_nomas_decoder_working_bytes(req.decoder, req.batch, req.frames, req.height, req.width, req.active_dtype);
     HyNomasMemoryBreakdown {
@@ -950,92 +948,5 @@ impl DitArchitecture for HyNomasModel {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let lat_h = (geom.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as usize;
-        let lat_w = (geom.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as usize;
-        let lat_t = (geom.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1) as usize;
-        let seq_len = lat_t * lat_h * lat_w + (geom.text_tokens as usize);
-        let d = self.config.hidden_size;
-        let ff = self.config.mlp_hidden_size;
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim;
-        let cam_d = self.config.camera_attention_dim;
-        let block_name = format!("double_blocks.{block_index}");
-        let action_name = format!("action_modules.{block_index}");
-        let blk_lane = hy_nomas_tensor_lane(lane, &format!("{block_name}.img_mlp.fc1.weight"));
-        let fused_norm = !matches!(blk_lane, QuantLane::Bf16 | QuantLane::Fp16);
-
-        let lin = |label: &str, key: String, inf: usize, outf: usize, l: QuantLane| {
-            BlockKernelOp::Linear {
-                label: label.into(),
-                weight_key: key,
-                in_features: inf,
-                out_features: outf,
-                lane: l,
-            }
-        };
-
-        let attn_prefix = if self.config.flat_attn_keys {
-            block_name.clone()
-        } else {
-            format!("{block_name}.attn")
-        };
-
-        let ops = vec![
-            BlockKernelOp::ModulatedNorm {
-                label: "img_norm1_adaln".into(),
-                hidden_dim: d,
-                fused_with_quant: fused_norm,
-            },
-            lin("img_attn_q", format!("{attn_prefix}.img_attn_q.weight"), d, d, blk_lane),
-            lin("img_attn_k", format!("{attn_prefix}.img_attn_k.weight"), d, d, blk_lane),
-            lin("img_attn_v", format!("{attn_prefix}.img_attn_v.weight"), d, d, blk_lane),
-            lin("txt_attn_q", format!("{attn_prefix}.txt_attn_q.weight"), d, d, blk_lane),
-            lin("txt_attn_k", format!("{attn_prefix}.txt_attn_k.weight"), d, d, blk_lane),
-            lin("txt_attn_v", format!("{attn_prefix}.txt_attn_v.weight"), d, d, blk_lane),
-            BlockKernelOp::QkRmsNormRope {
-                label: "img_qk_rms_rope3d".into(),
-                heads,
-                head_dim,
-                interleaved: true,
-            },
-            BlockKernelOp::Attention {
-                label: "joint_kv_sdpa".into(),
-                heads,
-                head_dim,
-                seq_len,
-            },
-            lin("img_attn_proj", format!("{attn_prefix}.img_attn_proj.weight"), d, d, blk_lane),
-            lin("txt_attn_proj", format!("{attn_prefix}.txt_attn_proj.weight"), d, d, blk_lane),
-            lin("img_mlp_fc1", format!("{block_name}.img_mlp.fc1.weight"), d, ff, blk_lane),
-            lin("img_mlp_fc2", format!("{block_name}.img_mlp.fc2.weight"), ff, d, blk_lane),
-            lin("txt_mlp_fc1", format!("{block_name}.txt_mlp.fc1.weight"), d, ff, blk_lane),
-            lin("txt_mlp_fc2", format!("{block_name}.txt_mlp.fc2.weight"), ff, d, blk_lane),
-            lin("action_img_q", format!("{action_name}.img_attn_q.weight"), d, cam_d, QuantLane::Bf16),
-            lin("action_proj_kb", format!("{action_name}.proj_keyboard.weight"), cam_d, d, QuantLane::Bf16),
-        ];
-
-        let double_elems = (8 * d * d + 4 * d * ff + 12 * d * d) as u64;
-        let bpe = match blk_lane {
-            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Nvfp4 => 1,
-            _ => 2,
-        };
-        let action_bytes = (2 * d * cam_d + 2 * cam_d * self.config.camera_embed_dim) as u64 * 2;
-        let region_bytes = double_elems * bpe + action_bytes;
-
-        BlockGraphSpec {
-            block_index,
-            name: block_name,
-            region_bytes,
-            estimated_ms: 4.5,
-            ops,
-        }
     }
 }

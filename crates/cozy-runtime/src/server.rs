@@ -59,9 +59,8 @@ use crate::worker_state::WorkerState;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 use crate::gpu_residency::{
-    DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
-    LlmSidecarResidency, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
-    RegimeWeightProfile, query_physical_gpu_uuid,
+    GpuDeviceResidency, LlmMemorySource, LlmSidecarResidency, ModelResidencyTier,
+    NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -73,26 +72,10 @@ use cozy_wasm_host::{
     MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
     WasmError, WasmHostEvent, WasmSandboxConfig,
 };
-use strassen::internal::graph::{
-    BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
-    verify_schedule,
-};
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
-#[cfg(any(test, feature = "cuda"))]
-use strassen::plan::CudaFallbackWorkspaceResolver;
-#[cfg(feature = "cuda")]
-use strassen::plan::CudaWorkspaceResolver;
-#[cfg(any(test, all(feature = "metal", not(feature = "cuda"))))]
-use strassen::plan::MetalWorkspaceResolver;
-#[cfg(test)]
-use strassen::plan::TapeOp;
-use strassen::plan::{
-    AdmissionError, AdmissionReservation, DevicePrepPlan, DryRunTape, OfflineUnknownResolver,
-    PlanUnknown, WorkspaceResolver,
-};
 use strassen::{Error, Result};
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
@@ -182,9 +165,6 @@ impl PreLlmVramHost for ServerPreLlmVramHost {
         evicted
     }
 }
-
-#[derive(Default)]
-struct LoadPrewarmEngineCell(#[cfg(feature = "cuda")] std::cell::OnceCell<Option<Arc<strassen::engine::Engine>>>);
 
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Clone)]
@@ -339,10 +319,7 @@ struct LoadedSlot {
 
 struct DitLoadedPlan {
     weights: ResolvedModelWeights,
-    default_schedule: BlockStreamSchedule,
-    verification: ScheduleVerification,
-    default_activation_bytes: u64,
-    default_tiled_activation_bytes: u64,
+    regime: varena::ExecutionRegime,
 }
 
 struct LoadedConstruction {
@@ -628,39 +605,7 @@ impl LoadedConstruction {
         companion_bytes
     }
 
-    /// Companion GPU checkpoints that remain resident DURING DiT denoising, excluding
-    /// post-denoise decoders/upsamplers (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`, etc.)
-    /// that execute only after DiT plans deactivate/reclaim (`d1-tape-verifier.md` N5).
-    fn denoise_companion_gpu_weight_bytes(&self) -> u64 {
-        let primary_sha = self.primary_checkpoint.id().sha256.as_str();
-        let mut seen = BTreeSet::new();
-        seen.insert(primary_sha);
-        let mut companion_bytes = 0u64;
-        for (slot_name, slot) in &self.slots {
-            if self.is_excluded_from_base_gpu_weight_bytes(slot_name)
-                || is_post_denoise_companion_slot(slot_name)
-            {
-                continue;
-            }
-            if seen.insert(slot.checkpoint.id().sha256.as_str()) {
-                for obj in slot.checkpoint.header().objects() {
-                    companion_bytes = companion_bytes.saturating_add(obj.length);
-                }
-            }
-        }
-        companion_bytes
-    }
-
-    fn dry_run_weight_slots_excluding(&self, unbound: &BTreeMap<String, (String, String)>) -> strassen_model::WeightSlots {
-        build_dry_run_weight_slots(
-            &self.primary_checkpoint, self.model.component_name(), self.vae_checkpoint.as_ref(),
-            self.audio_vae_checkpoint.as_ref(), self.pdd8_checkpoint.as_ref(), self.regenerate_lora_checkpoint.as_ref(),
-            self.connectors_checkpoint.as_ref(), self.text_connector_checkpoint.as_ref(), self.flash_vsr_checkpoint.as_ref(),
-            self.latent_upsampler_checkpoint.as_ref(), self.vocoder_checkpoint.as_ref(), &self.slots, Some(unbound),
-        )
-    }
-
-    /// Verified load-time peak VRAM demand for idle residency reporting (`verify_schedule` peak
+    /// Estimated load-time peak VRAM demand for idle residency reporting (primary stored weights
     /// plus base companion GPU checkpoints, falling back to `estimated_gpu_weight_bytes()` for
     /// non-DiT models).
     #[cfg_attr(
@@ -692,13 +637,13 @@ impl LoadedConstruction {
     fn verified_peak_vram(&self) -> u64 {
         self.dit_plan
             .as_ref()
-            .map_or(0, |p| p.verification.peak_total_vram_bytes)
+            .map_or(0, |p| p.weights.total_stored_bytes)
     }
 
     fn residency_mode_value(&self) -> Option<Value> {
         self.dit_plan
             .as_ref()
-            .and_then(|p| serde_json::to_value(p.default_schedule.mode).ok())
+            .map(|p| Value::String(execution_regime_name(p.regime).to_owned()))
     }
 
     /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
@@ -723,7 +668,7 @@ impl LoadedConstruction {
             total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes),
             pinned_weight_bytes: plan.weights.pinned.aligned_bytes,
             max_block_bytes: max_block,
-            tiled_activation_bytes: plan.default_tiled_activation_bytes,
+            tiled_activation_bytes: 0,
         }
     }
 }
@@ -737,6 +682,7 @@ impl Drop for LoadedConstruction {
 struct PreparedPluginEntry {
     construction: String,
     call: crate::plugin_host::PreparedPluginCall,
+    #[allow(dead_code)]
     geometry: Option<DenoiseGeometry>,
     adjustments: Vec<Value>,
     variant_name: Option<String>,
@@ -4174,104 +4120,40 @@ impl ExecutorSession {
             }
         }
 
-        let load_tel = strassen::telemetry::enter_scope();
-        let load_primary_dev = first_device_ordinal(&load.devices).or_else(|| first_device_ordinal(&self.devices)).unwrap_or(0);
-        let load_cuda_eng = LoadPrewarmEngineCell::default();
+        let load_usable = first_device_ordinal(&load.devices)
+            .or_else(|| first_device_ordinal(&self.devices))
+            .and_then(|dev| self.vram_authority.device(dev))
+            .map(|ctx| ctx.snapshot().usable_capacity_bytes)
+            .filter(|&u| u > 0)
+            .unwrap_or_else(|| {
+                self.vram_budget_bytes
+                    .saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES)
+            });
         let header = primary_checkpoint.header();
         let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
             let weights = match CheckpointResolver::resolve(header, arch) {
                 Ok(w) => w,
                 Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
             };
-
-            let dry_run_slots = build_dry_run_weight_slots(
-                &primary_checkpoint,
-                arch.component_name(),
-                vae_checkpoint.as_ref(),
-                audio_vae_checkpoint.as_ref(),
-                pdd8_checkpoint.as_ref(),
-                regenerate_lora_checkpoint.as_ref(),
-                connectors_checkpoint.as_ref(),
-                text_connector_checkpoint.as_ref(),
-                flash_vsr_checkpoint.as_ref(),
-                latent_upsampler_checkpoint.as_ref(),
-                vocoder_checkpoint.as_ref(),
-                &slots,
-                None,
-            );
-            let family = model.family();
-            let load_dry_run_opts = strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(self.vram_budget_bytes);
-            let dry_run_act_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<u64, (&'static str, String)> {
-                let tape = self.build_dry_run_tape_for_slots(family, geom, &dry_run_slots, 1, 0, None, &load_dry_run_opts)
-                    .map_err(|detail| ("dry_run_plan_failed", detail))?;
-                let resolver = self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng);
-                Ok(DevicePrepPlan::prepare(&tape, resolver.as_ref(), 1).working_activation_bytes())
+            let max_block = weights
+                .blocks
+                .iter()
+                .map(|b| b.aligned_bytes)
+                .max()
+                .unwrap_or(0);
+            let dit_profile = RegimeWeightProfile {
+                total_weight_bytes: weights.total_stored_bytes,
+                pinned_weight_bytes: weights.pinned.aligned_bytes,
+                max_block_bytes: max_block,
+                tiled_activation_bytes: 0,
             };
-            let plan_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
-                (BlockStreamSchedule, ScheduleVerification, u64),
-                (&'static str, String),
-            > {
-                let act_bytes = dry_run_act_for_geom(geom)?;
-                let budget = VmmBudget::new(
-                    self.vram_budget_bytes,
-                    weights.pinned.aligned_bytes,
-                    act_bytes,
-                )
-                .map_err(|e| ("insufficient_vram_budget", e.to_string()))?;
-                let specs: Vec<_> = weights
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, b)| {
-                        let mut spec = arch.block_graph_spec(idx, geom, b.dominant_lane);
-                        spec.region_bytes = b.aligned_bytes;
-                        spec
-                    })
-                    .collect();
-                let schedule = build_block_stream_schedule(&specs, &budget)
-                    .map_err(|e| ("schedule_failed", e.to_string()))?;
-                let verification = verify_schedule(&schedule, &specs, &budget)
-                    .map_err(|e| ("schedule_verification_failed", e.to_string()))?;
-                Ok((schedule, verification, act_bytes))
-            };
-            let default_geom = default_denoise_geometry_for_family(model.family());
-            let (schedule, verification, act_bytes, planned_geom) =
-                match plan_for_geom(&default_geom) {
-                    Ok((s, v, a)) => (s, v, a, default_geom),
-                    Err((code, detail)) => {
-                        // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB where 4 MP / 2 MP activations
-                        // leave insufficient stream window for even one block): fall back to 1 MP
-                        // load-time verification for >1 MP image models while live invoke dry-run
-                        // tapes still budget exact per-request geometry.
-                        if let Some(fallback_geom) = fallback_1mp_image_geometry(&default_geom) {
-                            match plan_for_geom(&fallback_geom) {
-                                Ok((s, v, a)) => (s, v, a, fallback_geom),
-                                Err((fb_code, fb_detail)) => {
-                                    return refusal("load", fb_code, &fb_detail);
-                                }
-                            }
-                        } else {
-                            return refusal("load", code, &detail);
-                        }
-                    }
-                };
-            let default_tiled_activation_bytes =
-                if let Some(fb_geom) = fallback_1mp_image_geometry(&planned_geom) {
-                    dry_run_act_for_geom(&fb_geom)
-                        .unwrap_or(act_bytes / 4)
-                        .min(act_bytes)
-                } else {
-                    act_bytes / 4
-                };
+            let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
             let total_bytes = weights.total_stored_bytes;
             let lane = weights.dominant_lane;
             (
                 Some(DitLoadedPlan {
                     weights,
-                    default_schedule: schedule,
-                    verification,
-                    default_activation_bytes: act_bytes,
-                    default_tiled_activation_bytes,
+                    regime: dit_regime.regime,
                 }),
                 total_bytes,
                 lane,
@@ -4347,36 +4229,16 @@ impl ExecutorSession {
         // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
         let loaded_ref = &self.constructions[&load.construction];
         let load_profile = loaded_ref.regime_weight_profile();
-        let load_peak_act = loaded_ref
-            .dit_plan
-            .as_ref()
-            .map_or(0, |p| p.default_activation_bytes);
-        let load_usable = first_device_ordinal(&self.devices)
-            .and_then(|dev| self.vram_authority.device(dev))
-            .map(|ctx| ctx.snapshot().usable_capacity_bytes)
-            .filter(|&u| u > 0)
-            .unwrap_or_else(|| self.vram_budget_bytes.saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES));
-        let load_regime = varena::select_regime(load_profile.to_regime_input(load_usable, load_peak_act));
+        let load_regime = varena::select_regime(load_profile.to_regime_input(load_usable, 0));
         tracing::info!(construction = %load.construction, family, regime = execution_regime_name(load_regime.regime), fits = load_regime.fits, "varena::select_regime evaluated load");
 
-        // Pre-warm cuDNN plans for non-DiT models whose default dry-run tape carries vendor ops (`P1.6`).
-        if loaded_ref.dit_plan.is_none() && self.plugin_host.registry().contains(family)
-            && let Ok(tape) = self.build_dry_run_tape_for_slots(family, &default_denoise_geometry_for_family(family), &loaded_ref.dry_run_weight_slots_excluding(&BTreeMap::new()), 1, 0, None, &strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(self.vram_budget_bytes))
-        {
-            let _ = DevicePrepPlan::prepare(&tape, self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng).as_ref(), 1);
-        }
-        let load_dispatch = load_tel.snapshot();
-        let (cudnn_warm_ms, prepare_ms) = (load_dispatch.cudnn_compile_ms(), t0.elapsed().as_secs_f64() * 1000.0);
-        let mut stages = vec![("resolve_cozytensors_and_vmm_plan".into(), prepare_ms)];
-        if load_dispatch.cudnn_compiles + load_dispatch.cudnn_disk_hits + load_dispatch.cudnn_cache_hits > 0 {
-            stages.push(("prewarm_cudnn_plans".into(), cudnn_warm_ms));
-            tracing::info!(construction = %load.construction, family, cudnn_compile_ms = format_args!("{cudnn_warm_ms:.2}"), compiles = load_dispatch.cudnn_compiles, disk_hits = load_dispatch.cudnn_disk_hits, cache_hits = load_dispatch.cudnn_cache_hits, "pre-warmed cuDNN plans at model load");
-        }
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stages = vec![("resolve_cozytensors".into(), prepare_ms)];
         let facts = LoadFacts {
             cuda_init_ms: Some(0.0),
             prepare_ms: Some(prepare_ms),
             stages,
-            warm_ms: Some(cudnn_warm_ms),
+            warm_ms: Some(0.0),
             filled_bytes: Some(stored_bytes),
             device_free_bytes: Some(self.vram_budget_bytes as i64),
             device_total_bytes: Some(self.vram_budget_bytes as i64),
@@ -5522,81 +5384,37 @@ impl ExecutorSession {
         }
     }
 
-    /// Immediately release GPU and host-RAM residency when an `Invoke` settles as `failed` or
-    /// `canceled` (`P1.2`), keeping the lightweight `LoadedConstruction` header loaded (`Cold`)
-    /// so Engine's `loaded` set stays in sync with zero lingering VRAM, pinned slabs, or idle TE.
-    fn release_residency_on_failed_or_cancelled_settle(&mut self, construction: &str, active_devices: &[i32]) {
-        self.prewarm.release(construction);
-        let Some(loaded) = self.constructions.get(construction) else { return; };
-        let te_key = |c: &LoadedConstruction| c.text_encoder_binding.as_ref().map(|(s, _, comp)| {
-            llm_construction_name(s, Some(comp.as_str()), c.text_encoder_weights_fingerprint.as_deref())
-        });
-        let (mut target_ref, mut sibling_ref) = (Vec::new(), Vec::new());
-        collect_construction_pinned_owners(construction, loaded, &mut target_ref);
-        let target_owners: Vec<String> = target_ref.into_iter().map(str::to_owned).collect();
-        let (te_construction, mut te_shared) = (te_key(loaded), false);
-        for (other_name, other) in &self.constructions {
-            if other_name == construction || !other.warm_runner.is_occupied() { continue; }
-            collect_construction_pinned_owners(other_name, other, &mut sibling_ref);
-            te_shared |= te_construction.is_some() && te_key(other) == te_construction;
-        }
-        let sibling_owners: Vec<String> = sibling_ref.into_iter().map(str::to_owned).collect();
-        let unshared_te = te_construction.filter(|_| !te_shared);
-
-        let session_devs = parse_all_cuda_devices(&self.devices);
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let engine_devs: Vec<i32> = loaded.warm_runner.resident_engines().iter().map(|e| e.device_ordinal()).collect();
-        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-        let engine_devs: Vec<i32> = Vec::new();
-        let mut target_devs = construction_target_devices(&engine_devs, loaded.warm_runner.cached_key().map(|k| k.device), &session_devs);
-        for d in active_devices.iter().copied().chain(
-            self.vram_authority.device_contexts().into_iter().filter(|c| c.model(construction).is_some()).map(|c| c.gpu_id()),
-        ) { if !target_devs.contains(&d) { target_devs.push(d); } }
-        let peak = loaded.default_peak_vram_bytes();
-        // Drop runner first so VMM WeightRegions unmap & SharedPinnedSlot Arcs become sole owners.
-        let evicted_runner_dev = loaded.warm_runner.clear();
-        if let Some(dev) = evicted_runner_dev && !target_devs.contains(&dev) { target_devs.push(dev); }
-
+    /// Release ephemeral request-scoped scratch/buffers when an `Invoke` settles as `failed` or
+    /// `canceled` while preserving warm cached model weights and pinned host weight slabs as
+    /// reclaimable cache (Owner decision 2026-12-21, tracker master `2eb14e403`).
+    fn release_ephemeral_state_on_failed_or_cancelled_settle(
+        &mut self,
+        construction: &str,
+        active_devices: &[i32],
+    ) {
         let poisoned = self.is_cuda_poisoned();
         if !poisoned {
             self.prewarm.drain_cancelled();
         }
-        // Clear `shared_flux2_vae` and retire GPU idle/async fences BEFORE evicting pinned host
-        // slabs so `SharedPinnedSlot::evict_pinned()` observes `is_sole_owner() == true`.
-        for &dev in &target_devs {
-            let other_gpu = self.constructions.iter().any(|(n, c)| {
-                n != construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
-                    && c.warm_runner.cached_key().is_none_or(|k| k.device == dev)
-            });
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !poisoned {
-                if !other_gpu { let _ = self.shared_flux2_vae.clear_device(dev); reclaim_gpu_idle(dev); }
-                else { let _ = crate::gpu_residency::reclaim_after_eviction(dev); }
-            }
-            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
-            if !poisoned {
-                if !other_gpu {
-                    dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
-                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                    { let _ = dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false); }
-                } else if let Some(ref te) = unshared_te {
-                    dev_llm.release_idle_constructions(dev, std::slice::from_ref(te));
-                }
-            }
-            if let Some(ctx) = self.vram_authority.device(dev) {
-                ctx.set_model_residency(construction, ModelResidencyTier::Cold, 0, peak, 0, 0);
-                if let Some(snap) = dev_llm.last_memory_snapshot() { ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight()); }
-                else { ctx.update_llm_residency(LlmSidecarResidency::default()); }
-            }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if !poisoned
+            && let Some(loaded) = self.constructions.get(construction)
+        {
+            let _ = loaded.warm_runner.with_runner_mut(WarmRunner::release_scratch);
         }
-        let freed_pinned =
-            reclaim_pinned_host_slabs_for_release(&target_owners, &sibling_owners, poisoned);
-        if !poisoned && !self.has_active_gpu_construction() { self.evict_idle_llm_client_if_quiescent(); }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        let _ = construction;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        if !target_devs.is_empty() { self.sync_vram_authority_for_devices(&target_devs); }
-        if evicted_runner_dev.is_some() || freed_pinned > 0 {
-            tracing::info!(construction = %construction, devices = ?target_devs, evicted_runner = evicted_runner_dev.is_some(), freed_pinned_host_mib = freed_pinned >> 20, "released GPU and host residency on failed/cancelled invoke settle");
+        if !poisoned {
+            for &dev in active_devices {
+                let _ = crate::gpu_residency::trim_gpu_fast(dev);
+            }
+            if !active_devices.is_empty() {
+                self.sync_vram_authority_for_devices(active_devices);
+            }
         }
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        let _ = active_devices;
     }
 
     /// Single-authority pre-invoke VRAM relief: delegates Strassen weight/scratch reclamation to
@@ -5608,7 +5426,6 @@ impl ExecutorSession {
         &mut self,
         incoming_name: &str,
         devs: &[i32],
-        plan: &DevicePrepPlan,
         regime: varena::ExecutionRegime,
     ) -> varena::Result<(u64, u64, Vec<Arc<strassen::engine::Engine>>)> {
         let Some(&dev) = devs.first() else {
@@ -5688,16 +5505,16 @@ impl ExecutorSession {
         };
         let incoming_weights_still_resident =
             incoming_already_on_gpu && (!incoming_uses_vmm || incoming_resident_weight_bytes > 0);
-        let active_required = plan_required_free_vram_bytes(
-            plan,
+        let active_required = regime_required_free_vram_bytes(
             profile,
             regime,
+            0,
             incoming_resident_weight_bytes,
             incoming_already_on_gpu,
             total_vram,
         );
         let cold_plan_peak =
-            plan_required_free_vram_bytes(plan, profile, regime, 0, false, total_vram);
+            regime_required_free_vram_bytes(profile, regime, 0, 0, false, total_vram);
         let post_te_required_headroom =
             post_te_required_headroom_bytes(cold_plan_peak, weight_bytes, total_vram);
         tracing::debug!(
@@ -5706,7 +5523,7 @@ impl ExecutorSession {
             regime = execution_regime_name(regime),
             active_required_mib = active_required >> 20,
             cold_plan_peak_mib = cold_plan_peak >> 20,
-            "DevicePrepPlan-derived pre-invoke VRAM relief target"
+            "varena regime-derived pre-invoke VRAM relief target"
         );
         let preserve_matching_te = incoming.text_encoder_binding.as_ref().is_some_and(
             |(snap, _store, comp)| {
@@ -6232,7 +6049,7 @@ impl ExecutorSession {
         if let Ok(ref frame) = res
             && invoke_settled_failed_or_cancelled(frame)
         {
-            self.release_residency_on_failed_or_cancelled_settle(&construction, &active_devices);
+            self.release_ephemeral_state_on_failed_or_cancelled_settle(&construction, &active_devices);
         }
 
         if let Ok(ref mut frame) = res {
@@ -6770,158 +6587,77 @@ impl ExecutorSession {
             construction: invoke.construction.clone(),
         };
 
-        // Unified live Stage-2 admission (`DevicePrepPlan::prepare` -> `check_admission` ->
-        // `varena::select_regime`) across BOTH single-GPU and multi-GPU invokes (`cr-415`,
-        // `var-043`): refuses unknown/`0` capacity on any rank, refuses `0` usable capacity on
-        // any rank (including followers), trims+retries once ONLY on `DeviceBusy`, and fails
-        // immediately with zero retries on `ImpossibleRequest` or `UnresolvedUnknowns`.
-        let (logical_world_size, logical_rank) = active_pg.as_ref().map_or((target_devs.len().max(1), 0), |pg| (pg.world_size().max(1), pg.rank()));
+        // Thin pass-through invoke admission using live `varena` device capacity +
+        // `varena::select_regime` directly (zero DryRun tapes / DevicePrepPlan / StepVerifier).
+        // D17: wire strassen::exec::PlanLadder here
         let quant_policy = strassen::adapter::QuantPolicy::auto();
         let (effective_profile, effective_attention_backend) = (prepared_app.call.profile, prepared_app.call.attention_backend);
-        let mut effective_vram_budget = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
+        let effective_vram_budget = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
             .map(|ctx| ctx.snapshot().effective_capacity_bytes).filter(|&b| b > 0).min().unwrap_or(self.vram_budget_bytes);
-        let has_active_loras = self.invoke_has_active_loras(&invoke.construction, &prepared_app.call.invocation, &invoke.sources, &invoke.unbound);
-        let dry_run_options = strassen_model::plugin::DryRunOptions::default()
-            .with_vram_budget_bytes(effective_vram_budget).with_quant_policy(quant_policy.clone())
-            .with_profile(effective_profile).with_attention_backend(effective_attention_backend).with_has_active_loras(has_active_loras);
 
         let construction_meta = |this: &Self| {
             this.constructions.get(&invoke.construction)
                 .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
-        let mut admitted_planned_sdpa: Option<Arc<strassen::plan::PlannedSdpaBindings>> = None;
-        let admitted_plan_and_guard = if !target_devs.is_empty() {
-            let (mut tape, mut profile) = match self.build_invoke_admission_tape(
-                &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
-                Some(&prepared_app.call.invocation), &dry_run_options, &invoke.unbound,
-            ) {
-                Ok(pair) => pair,
-                Err(detail) => {
-                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, error = %detail, "Stage-1 dry-run tape construction failed");
-                    let (variant_name, block_count, peak) = construction_meta(self);
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return invoke_error_to_frame(InvokeError::ExecutionFailed(detail), invoke.request_id, &variant_name, block_count, peak, t0);
-                }
-            };
-            let mut admit_res = self.prepare_and_admit_dry_run_tape_for_rank(&tape, profile, &target_devs, logical_world_size, logical_rank, &invoke.construction, &invoke.request_id);
-            // Walk a bounded tighter-budget re-dry-run ladder on `ImpossibleRequest` so models
-            // supporting lower-memory striped/chunked plans can fit before refusing OOM (N5).
-            let initial_impossible_peak = match &admit_res {
-                Err((err, _, local)) if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) => {
-                    Some(local.max_rank_peak_bytes())
-                }
-                _ => None,
-            };
-            if let Some(mut prev_peak) = initial_impossible_peak {
-                let usable_cap = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
-                    .map(|ctx| ctx.snapshot().usable_capacity_bytes).filter(|&b| b > 0).min().unwrap_or(0);
-                let mut prev_budget = effective_vram_budget;
-                for cand in [usable_cap, usable_cap.min(DEFAULT_VRAM_BUDGET_BYTES), usable_cap / 2] {
-                    if cand == 0 || cand >= prev_budget { continue; }
-                    prev_budget = cand;
-                    let step_opts = dry_run_options.clone().with_vram_budget_bytes(cand);
-                    let Ok((step_tape, step_profile)) = self.build_invoke_admission_tape(
-                        &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
-                        Some(&prepared_app.call.invocation), &step_opts, &invoke.unbound,
-                    ) else { continue; };
-                    match self.prepare_and_admit_dry_run_tape_for_rank(&step_tape, step_profile, &target_devs, logical_world_size, logical_rank, &invoke.construction, &invoke.request_id) {
-                        Ok(ok) => {
-                            effective_vram_budget = cand;
-                            tape = step_tape;
-                            profile = step_profile;
-                            admit_res = Ok(ok);
-                            break;
-                        }
-                        Err((step_err, step_full, step_local)) => {
-                            let step_peak = step_local.max_rank_peak_bytes();
-                            if step_peak < prev_peak {
-                                prev_peak = step_peak;
-                                tape = step_tape;
-                                profile = step_profile;
-                                admit_res = Err((step_err, step_full, step_local));
-                            } else if !matches!(step_err.kind, AdmissionError::ImpossibleRequest { .. }) {
-                                admit_res = Err((step_err, step_full, step_local));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = profile;
-            match admit_res {
-                Ok((plan, reservation, guard, regimes, full_plan)) => {
-                    strassen::telemetry::record_planned_kernel_counts(&plan.planned_kernel_counts);
-                    let bindings = plan.sdpa_bindings();
-                    if !bindings.is_empty() { admitted_planned_sdpa = Some(Arc::new(bindings)); }
-                    #[cfg(test)]
-                    {
-                        self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
-                            request_id: invoke.request_id.clone(), local_devices: target_devs.clone(),
-                            logical_world_size, logical_rank, vram_budget_bytes: effective_vram_budget, has_active_loras,
-                            tape, full_plan, local_plan: plan.clone(), reservation: Some(reservation), regimes: regimes.clone(),
-                        });
-                    }
-                    #[cfg(not(test))]
-                    let _ = (reservation, full_plan);
-                    let primary_regime = regimes.first().map_or(varena::ExecutionRegime::SingleBlock, |r| r.regime);
-                    tracing::debug!(construction = %invoke.construction, request_id = %invoke.request_id, logical_world_size, logical_rank, regimes = ?regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(), "Stage-2 DevicePrepPlan admission granted");
-                    Some((plan, primary_regime, guard))
-                }
-                Err((err, full_plan, local_plan)) => {
-                    let unresolved_summary = match &err.kind {
-                        AdmissionError::UnresolvedUnknowns { unknowns } => {
-                            Some(summarize_plan_unknowns(unknowns, Some(&tape)))
-                        }
-                        _ => None,
-                    };
-                    #[cfg(test)]
-                    {
-                        self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
-                            request_id: invoke.request_id.clone(), local_devices: target_devs.clone(),
-                            logical_world_size, logical_rank, vram_budget_bytes: effective_vram_budget, has_active_loras,
-                            tape, full_plan, local_plan, reservation: None, regimes: Vec::new(),
-                        });
-                    }
-                    #[cfg(not(test))]
-                    let _ = (full_plan, local_plan);
-                    let (variant_name, block_count, peak) = construction_meta(self);
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    let detail = format_admission_error_detail(&err, unresolved_summary.as_deref());
-                    if let AdmissionError::UnresolvedUnknowns { unknowns } = &err.kind {
-                        let summary = unresolved_summary.as_deref().unwrap_or_default();
-                        tracing::error!(
-                            construction = %invoke.construction,
-                            request_id = %invoke.request_id,
-                            code = err.error_code(),
-                            unresolved_count = unknowns.len(),
-                            unresolved_summary = %summary,
-                            error = %detail,
-                            "DevicePrepPlan admission refused invoke"
-                        );
-                        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-                        return invoke_error_to_frame(
-                            InvokeError::CudaUnavailable(format!(
-                                "cannot resolve vendor workspace plans without a compiled CUDA/Metal backend: {detail}"
-                            )),
-                            invoke.request_id,
-                            &variant_name,
-                            block_count,
-                            peak,
-                            t0,
-                        );
+        let admitted_regime_and_guard = if !target_devs.is_empty() {
+            let profile = self
+                .constructions
+                .get(&invoke.construction)
+                .map(|c| c.regime_weight_profile())
+                .unwrap_or_default();
+            let protected = BTreeSet::from([invoke.construction.clone()]);
+            let mut regimes = Vec::with_capacity(target_devs.len());
+            for &dev in &target_devs {
+                let ctx = self.vram_authority.get_or_create_device(dev, 0);
+                let snap = ctx.snapshot();
+                if snap.effective_capacity_bytes == 0 || snap.usable_capacity_bytes == 0 {
+                    let (code, msg) = if snap.effective_capacity_bytes == 0 {
+                        ("unknown_device_capacity", format!("unknown device VRAM capacity on gpu={dev}"))
                     } else {
-                        tracing::error!(
-                            construction = %invoke.construction,
-                            request_id = %invoke.request_id,
-                            code = err.error_code(),
-                            error = %detail,
-                            "DevicePrepPlan admission refused invoke"
-                        );
-                    }
-                    return invoke_admission_error_to_frame_with_summary(
-                        err,
-                        unresolved_summary.as_deref(),
+                        ("zero_usable_capacity", format!("zero usable VRAM capacity on gpu={dev}"))
+                    };
+                    let (variant_name, block_count, peak) = construction_meta(self);
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "refused".into(),
+                            origin: "runtime".into(),
+                            code: code.into(),
+                            message: msg,
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            peak_vram_bytes: Some(peak as i64),
+                            gpu_count: Some(1),
+                            ..Default::default()
+                        }),
+                        fields: json!({
+                            "variant": variant_name,
+                            "block_count": block_count,
+                        }),
+                        ..Frame::default()
+                    });
+                }
+                regimes.push(ctx.select_regime(profile.to_regime_input(0, 0)));
+            }
+            let gang_guard = match self.vram_authority.reserve_gang(
+                &target_devs,
+                0,
+                &invoke.request_id,
+                &protected,
+            ) {
+                Ok(g) => g,
+                Err(insuff) => {
+                    let (variant_name, block_count, peak) = construction_meta(self);
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return invoke_error_to_frame(
+                        map_strassen_invoke_err(Error::OutOfMemory(insuff.to_string())),
                         invoke.request_id,
                         &variant_name,
                         block_count,
@@ -6929,12 +6665,22 @@ impl ExecutorSession {
                         t0,
                     );
                 }
-            }
+            };
+            let primary_regime = regimes
+                .first()
+                .map_or(varena::ExecutionRegime::SingleBlock, |r| r.regime);
+            tracing::debug!(
+                construction = %invoke.construction,
+                request_id = %invoke.request_id,
+                regimes = ?regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
+                "pass-through varena regime selected"
+            );
+            Some((primary_regime, gang_guard))
         } else {
             None
         };
         #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-        let _gang_vram_guard = admitted_plan_and_guard;
+        let _gang_vram_guard = admitted_regime_and_guard;
 
         let invoke_llm_cache = if let Some(&primary_dev) = target_devs.first() {
             self.worker_state.llm_client_for_gpu(primary_dev)
@@ -6943,8 +6689,8 @@ impl ExecutorSession {
         };
         let _stage_step_clock_guard = StageStepClockGuard(invoke.request_id.clone());
         // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
-        // 192 GB) using `GpuMemoryAuthority` and the Stage-2 `DevicePrepPlan` + selected
-        // `varena::ExecutionRegime` vs. live `cuMemGetInfo_v2` free VRAM — zero magic thresholds.
+        // 192 GB) using `GpuMemoryAuthority` and the selected `varena::ExecutionRegime` vs. live
+        // `cuMemGetInfo_v2` free VRAM — zero magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         struct PostTeHeadroomGuard {
             llm: SharedLlmClientCache,
@@ -6963,12 +6709,11 @@ impl ExecutorSession {
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_gang_vram_guard, _post_te_headroom_guard, _active_model_leases) =
-            if let Some((admitted_plan, admitted_regime, gang_guard)) = admitted_plan_and_guard {
+            if let Some((admitted_regime, gang_guard)) = admitted_regime_and_guard {
                 let (required_headroom, effective_total_vram, incoming_engines) = match self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
                         &target_devs,
-                        &admitted_plan,
                         admitted_regime,
                     ) {
                     Ok(triple) => triple,
@@ -6985,18 +6730,14 @@ impl ExecutorSession {
                             error = %err,
                             "pre-invoke varena ensure_free_vram failed"
                         );
-                        let (variant_name, block_count) = self
-                            .constructions
-                            .get(&invoke.construction)
-                            .map(|c| (c.variant_name(), c.block_count()))
-                            .unwrap_or_else(|| (invoke.construction.clone(), 0));
+                        let (variant_name, block_count, peak) = construction_meta(self);
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                         let mut frame = invoke_error_to_frame(
                             map_varena_reclaim_invoke_err(err),
                             invoke.request_id,
                             &variant_name,
                             block_count,
-                            admitted_plan.max_rank_peak_bytes(),
+                            peak,
                             t0,
                         )?;
                         if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
@@ -7067,12 +6808,6 @@ impl ExecutorSession {
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.effective_llm_client_config();
-        let step_verification_mode = if self.config.verify_plan || invoke.verify_plan {
-            strassen::plan::StepVerificationMode::Strict
-        } else {
-            strassen::plan::StepVerificationMode::ObserveOnly
-        };
-        let step_verification_scope = strassen::plan::enter_step_verification_scope();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -7206,8 +6941,6 @@ impl ExecutorSession {
             profile: effective_profile,
             attention_backend: effective_attention_backend,
             quant_policy,
-            step_verification_mode,
-            planned_sdpa: admitted_planned_sdpa,
         };
         let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
         struct NcclInvokeGuard {
@@ -7331,14 +7064,6 @@ impl ExecutorSession {
             &adjustments,
         ))
         })();
-        let plan_verification_counts = step_verification_scope.snapshot();
-        drop(step_verification_scope);
-        if let Ok(ref mut frame) = result {
-            let metrics = frame.metrics.get_or_insert_with(Metrics::default);
-            metrics.plan_verification_mismatches = Some(plan_verification_counts.mismatches);
-            metrics.plan_verification_checked_steps = Some(plan_verification_counts.checked_steps);
-            metrics.plan_verification_mode = Some(step_verification_mode.as_str().to_owned());
-        }
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame).or_else(|| {
                 (!frame.ok || !frame.quiescent || frame.outcome.as_ref().is_none_or(|o| o.terminal != "succeeded"))
@@ -7507,20 +7232,6 @@ impl ExecutorSession {
         self
     }
 
-    #[cfg(test)]
-    fn with_test_workspace_resolver(
-        mut self,
-        resolver: Arc<dyn WorkspaceResolver + Send + Sync>,
-    ) -> Self {
-        self.test_hooks.workspace_resolver = Some(resolver);
-        self
-    }
-
-    #[cfg(test)]
-    fn last_invoke_admission(&self) -> Option<&tests::InvokeAdmissionSnapshot> {
-        self.test_hooks.last_invoke_admission.as_ref()
-    }
-
     fn query_device_physical_total_mem(&self, device_ordinal: i32) -> Option<u64> {
         #[cfg(test)]
         if let Some(override_mem) = self.test_hooks.device_total_mem {
@@ -7568,223 +7279,6 @@ impl ExecutorSession {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_dry_run_tape_for_slots(
-        &self, family: &str, geom: &DenoiseGeometry, weights: &strassen_model::WeightSlots,
-        world_size: usize, rank: usize, prepared: Option<&strassen_model::PreparedInvocation>,
-        options: &strassen_model::plugin::DryRunOptions,
-    ) -> std::result::Result<DryRunTape, String> {
-        let plugin = self.plugin_host.registry().resolve(family)
-            .ok_or_else(|| format!("no built-in ModelPlugin registered for family `{family}`"))?;
-        plugin.build_dry_run_tape_with_options(self.config.target_arch, world_size.max(1), rank, geom, weights, prepared, options)
-            .map_err(|e| format!("dry-run tape failed for `{family}`: {e}"))
-    }
-
-    fn invoke_has_active_loras(
-        &self, construction: &str, invocation: &strassen_model::PreparedInvocation,
-        invoke_sources: &BTreeMap<String, String>, invoke_unbound: &BTreeMap<String, (String, String)>,
-    ) -> bool {
-        if invocation.lora_activations.values().any(|&s| s.abs() > 1e-6) { return true; }
-        let is_unbound = |n: &str| invoke_unbound.keys().any(|u| u == n || slot_leaf_name(u) == slot_leaf_name(n));
-        if invoke_sources.keys().any(|k| !is_unbound(k) && !matches!(slot_leaf_name(k), "primary" | "model" | "transformer" | "unet" | "vae" | "audio_vae" | "text_encoder" | "source")) {
-            return true;
-        }
-        let Some(loaded) = self.constructions.get(construction) else { return false };
-        let owns = self.plugin_host.registry().resolve(loaded.family()).is_some_and(|p| p.manages_own_adapters());
-        loaded.slots.iter().any(|(k, s)| {
-            !is_unbound(k) && crate::lora_slots::checkpoint_is_lora_only(&s.checkpoint)
-                && (!owns || !matches!(slot_leaf_name(k), "pdd8" | "turbo_lora" | "regenerate_lora" | "orb360"))
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_invoke_admission_tape(
-        &self, construction: &str, logical_world_size: usize, logical_rank: usize,
-        geom: Option<&DenoiseGeometry>, prepared: Option<&strassen_model::PreparedInvocation>,
-        options: &strassen_model::plugin::DryRunOptions, unbound: &BTreeMap<String, (String, String)>,
-    ) -> std::result::Result<(DryRunTape, RegimeWeightProfile), String> {
-        let loaded = self.constructions.get(construction).ok_or_else(|| format!("unknown construction `{construction}`"))?;
-        let eff_geom = geom.copied().unwrap_or_else(|| default_denoise_geometry_for_family(loaded.family()));
-        let weights = loaded.dry_run_weight_slots_excluding(unbound);
-        let mut tape = self.build_dry_run_tape_for_slots(loaded.family(), &eff_geom, &weights, logical_world_size.max(1), logical_rank, prepared, options)?;
-        let profile = loaded.regime_weight_profile();
-        // Deduplicate pinned-module transfers already recorded onto `tape.transfers` by
-        // `PinnedModule::with_pinned` so pinned weights are budgeted ONCE in `tape.persistent_bytes`
-        // and post-denoise companions (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`) are NOT
-        // counted as simultaneously resident during DiT denoising (`d1-tape-verifier.md` N5).
-        let mut stripped_pinned_by_label: BTreeMap<String, u64> = BTreeMap::new();
-        if let Some(ref dit_plan) = loaded.dit_plan {
-            let block_names: BTreeSet<&str> = dit_plan.weights.blocks.iter().map(|b| b.name.as_str()).collect();
-            let is_block_transfer = |lbl: &str| {
-                lbl.starts_with("vmm.")
-                    || block_names.contains(lbl)
-                    || block_names.iter().any(|b| lbl.starts_with(b) && lbl.as_bytes().get(b.len()) == Some(&b'.'))
-            };
-            tape.transfers.retain(|tr| {
-                if is_block_transfer(&tr.label) {
-                    true
-                } else {
-                    stripped_pinned_by_label
-                        .entry(tr.label.clone())
-                        .and_modify(|e| *e = (*e).max(tr.bytes))
-                        .or_insert(tr.bytes);
-                    false
-                }
-            });
-        } else if !tape.transfers.is_empty() && profile.max_block_bytes == 0 {
-            for tr in tape.transfers.drain(..) {
-                stripped_pinned_by_label
-                    .entry(tr.label)
-                    .and_modify(|e| *e = (*e).max(tr.bytes))
-                    .or_insert(tr.bytes);
-            }
-        }
-        let stripped_pinned_sum: u64 = stripped_pinned_by_label.values().copied().fold(0u64, u64::saturating_add);
-        let base_non_streamed = if loaded.dit_plan.is_some() {
-            profile.pinned_weight_bytes.saturating_add(loaded.denoise_companion_gpu_weight_bytes())
-        } else {
-            profile.pinned_weight_bytes
-        };
-        let non_streamed = base_non_streamed.max(stripped_pinned_sum);
-        tape.persistent_bytes = tape.persistent_bytes.saturating_add(non_streamed);
-        if tape.transfers.is_empty() && profile.max_block_bytes > 0 {
-            tape.record_transfer("vmm.active_block_window", profile.max_block_bytes, 0, tape.ops.len().saturating_sub(1));
-        }
-        Ok((tape, profile))
-    }
-
-    #[cfg(feature = "cuda")]
-    fn pin_loaded_sidecar_from_engine(&self, eng: &strassen::engine::Engine) {
-        if let Some(b) = eng.sidecar_bundle() { let mut s = self.loaded_sidecar.lock().unwrap_or_else(|e| e.into_inner()); if s.is_none() { *s = Some(b); } }
-    }
-
-    /// Stage-2 load-time [`WorkspaceResolver`] pre-warming catalog default cuDNN plans (`P1.6`).
-    fn resolve_load_workspace_resolver(&self, primary_dev: i32, tape: &DryRunTape, engine_cell: &LoadPrewarmEngineCell) -> Box<dyn WorkspaceResolver> {
-        #[cfg(test)]
-        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return r; }
-        #[cfg(feature = "cuda")]
-        {
-            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Box::new(CudaFallbackWorkspaceResolver); }
-            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
-                && let Some(eng) = engine_cell.0.get_or_init(|| {
-                    if let Some(e) = self.constructions.values().find_map(|c| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev)) { return Some(e); }
-                    if self.devices.trim().is_empty() { return None; }
-                    let sm = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(primary_dev).ok()?;
-                    let sidecar = discover_sidecar_path(self.config.sidecar_path.as_deref(), resolve_live_sm_arch(sm, self.config.target_arch, self.config.target_arch_explicit).ok()?)?;
-                    let eng = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(primary_dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes)).ok()?;
-                    self.pin_loaded_sidecar_from_engine(&eng);
-                    Some(eng)
-                })
-            { return Box::new(CudaWorkspaceResolver::new(eng)); }
-        }
-        #[cfg(not(feature = "cuda"))] let _ = (primary_dev, tape, engine_cell);
-        #[cfg(all(feature = "metal", not(feature = "cuda")))] { Box::new(MetalWorkspaceResolver) }
-        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))] { Box::new(OfflineUnknownResolver) }
-    }
-
-    fn resolve_workspace_resolver_for_tape(
-        &self, construction: &str, primary_dev: i32, tape: &DryRunTape,
-    ) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
-        #[cfg(test)]
-        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return Ok(r); }
-        #[cfg(feature = "cuda")]
-        {
-            let find_eng = |c: &LoadedConstruction| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev);
-            let warm = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng))
-                .map(|eng| Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver>);
-            let loaded = self.constructions.get(construction);
-            return resolve_cuda_workspace_resolver_with(
-                construction, primary_dev, tape, warm, loaded.is_some(),
-                || probe_plugin_device(loaded.expect("checked"), &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref()).map_err(|e| e.to_string()),
-                |dev, sc| strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(sc).with_optional_vram_budget_bytes(self.vram_cap_bytes))
-                    .map(|eng| { self.pin_loaded_sidecar_from_engine(&eng); Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver> }).map_err(|e| e.to_string()),
-            );
-        }
-        #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        { let _ = (construction, primary_dev, tape); Ok(Box::new(MetalWorkspaceResolver)) }
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        { let _ = (construction, primary_dev, tape); Ok(Box::new(OfflineUnknownResolver)) }
-    }
-
-    fn admit_plan_with_busy_retry(
-        &mut self,
-        plan: &DevicePrepPlan,
-        target_devs: &[i32],
-        construction: &str,
-        request_id: &str,
-        protected: &BTreeSet<String>,
-    ) -> std::result::Result<(AdmissionReservation, GangVramReservation), DeviceAdmissionError> {
-        match self.vram_authority.admit_and_reserve_plan(target_devs, plan, request_id, protected, &[]) {
-            Ok(admitted) => Ok(admitted),
-            Err(first_err) if first_err.is_retryable() => {
-                tracing::warn!(construction = %construction, request_id = %request_id, error = %first_err, "DevicePrepPlan DeviceBusy; trimming idle pools and retrying once");
-                let _ = self.prewarm.clear_retained_except(Some(construction));
-                for &d in target_devs {
-                    let _ = crate::gpu_residency::trim_gpu_fast(d);
-                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                    let _ = crate::gpu_residency::try_reclaim_device_shortfall(d, first_err.shortfall_bytes());
-                }
-                self.vram_authority.admit_and_reserve_plan(target_devs, plan, request_id, protected, &[])
-            }
-            Err(non_retryable) => Err(non_retryable),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn prepare_and_admit_dry_run_tape_for_rank(
-        &mut self, tape: &DryRunTape, profile: RegimeWeightProfile, target_devs: &[i32],
-        logical_world_size: usize, logical_rank: usize, construction: &str, request_id: &str,
-    ) -> std::result::Result<(DevicePrepPlan, AdmissionReservation, GangVramReservation, Vec<varena::RegimeDecision>, DevicePrepPlan), (DeviceAdmissionError, DevicePrepPlan, DevicePrepPlan)> {
-        let eff_world = logical_world_size.max(target_devs.len()).max(1);
-        let resolver = match self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape) {
-            Ok(r) => r,
-            Err(init_err) => {
-                struct InitErrResolver(String);
-                impl WorkspaceResolver for InitErrResolver {
-                    fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Unknown { reason: self.0.clone() } }
-                }
-                let mut full_plan = DevicePrepPlan::prepare(tape, &InitErrResolver(init_err.to_string()), eff_world);
-                for u in &mut full_plan.unknowns { u.category = "cuda_resolver_init".to_owned(); }
-                return Err((DeviceAdmissionError { kind: AdmissionError::UnresolvedUnknowns { unknowns: full_plan.unknowns.clone() }, gpu_id: target_devs.first().copied(), gpu_uuid: None }, full_plan.clone(), full_plan));
-            }
-        };
-        let full_plan = DevicePrepPlan::prepare(tape, resolver.as_ref(), eff_world);
-        if full_plan.is_quarantined() {
-            tracing::warn!(
-                construction = %construction,
-                request_id = %request_id,
-                plan_key = format_args!("{:#018x}", full_plan.op_sequence_fingerprint),
-                "re-deriving Stage-2 DevicePrepPlan for previously quarantined plan key"
-            );
-        }
-        let plan = if target_devs.len() == 1 && eff_world > 1 {
-            let rank_total = full_plan.per_rank_total_bytes.get(logical_rank).copied().unwrap_or_else(|| full_plan.max_rank_peak_bytes());
-            DevicePrepPlan { per_rank_total_bytes: vec![rank_total], ..full_plan.clone() }
-        } else {
-            full_plan.clone()
-        };
-        let protected = BTreeSet::from([construction.to_owned()]);
-        match self.admit_plan_with_busy_retry(&plan, target_devs, construction, request_id, &protected) {
-            Ok((reservation, gang_guard)) => {
-                let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, crate::gpu_residency::plan_rank_activation_bytes(&plan, profile, r)))
-                }).collect();
-                Ok((plan, reservation, gang_guard, regimes, full_plan))
-            }
-            // Never admit with an under-reserved `TiledFallback` guess (`GEMINI-NEXT-2.md` §3.2):
-            // return `ImpossibleRequest` honestly so `on_invoke_inner`'s genuine tighter-budget
-            // re-dry-run ladder can build and reserve a real lower-memory plan (or refuse OOM).
-            Err(err) => Err((err, full_plan, plan)),
-        }
-    }
-
-    #[cfg(test)]
-    fn prepare_and_admit_dry_run_tape(
-        &mut self, tape: &DryRunTape, profile: RegimeWeightProfile, target_devs: &[i32], construction: &str, request_id: &str,
-    ) -> std::result::Result<(DevicePrepPlan, AdmissionReservation, GangVramReservation, Vec<varena::RegimeDecision>), DeviceAdmissionError> {
-        self.prepare_and_admit_dry_run_tape_for_rank(tape, profile, target_devs, target_devs.len().max(1), 0, construction, request_id)
-            .map(|(p, r, g, reg, _)| (p, r, g, reg)).map_err(|(e, _, _)| e)
-    }
 }
 
 fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConstruction, out: &mut Vec<&'a str>) {
@@ -7839,22 +7333,6 @@ fn invoke_settled_failed_or_cancelled(frame: &Frame) -> bool {
         || frame.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
 }
 
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-enum CudaWorkspaceResolverError {
-    #[error("no CUDA engine: construction `{construction}` is not loaded to probe cuda:{device}")] MissingConstruction { construction: String, device: i32 },
-    #[error("CUDA device probe failed for `{construction}` on cuda:{device}: {detail}")] ProbeFailed { construction: String, device: i32, detail: String },
-    #[error("CUDA engine initialization failed for `{construction}` on cuda:{device}: {detail}")] EngineInitFailed { construction: String, device: i32, detail: String },
-}
-#[cfg(any(feature = "cuda", test))]
-fn resolve_cuda_workspace_resolver_with(construction: &str, primary_dev: i32, tape: &DryRunTape, warm_resolver: Option<Box<dyn WorkspaceResolver>>, has_loaded: bool, probe_dev: impl FnOnce() -> std::result::Result<(i32, PathBuf), String>, init_engine: impl FnOnce(i32, &Path) -> std::result::Result<Box<dyn WorkspaceResolver>, String>) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
-    if let Some(resolver) = warm_resolver { return Ok(resolver); }
-    if !tape.ops.iter().any(|op| op.vendor_plan_tag.is_some()) || CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Ok(Box::new(CudaFallbackWorkspaceResolver)); }
-    if !has_loaded { return Err(CudaWorkspaceResolverError::MissingConstruction { construction: construction.to_owned(), device: primary_dev }); }
-    let (dev, sidecar) = probe_dev().map_err(|detail| CudaWorkspaceResolverError::ProbeFailed { construction: construction.to_owned(), device: primary_dev, detail })?;
-    init_engine(dev, &sidecar).map_err(|detail| CudaWorkspaceResolverError::EngineInitFailed { construction: construction.to_owned(), device: dev, detail })
-}
-
 fn execution_regime_name(regime: varena::ExecutionRegime) -> &'static str {
     match regime {
         varena::ExecutionRegime::FullResident => "full_resident",
@@ -7871,175 +7349,6 @@ fn record_device_uuid_on_ctx(ctx: &GpuDeviceResidency, dev: i32, worker_state: &
         let u = worker_state.gpu_uuid().0;
         if u.starts_with("GPU-") || u.starts_with("MIG-") { ctx.set_gpu_uuid(u); }
     }
-}
-
-/// Maximum number of distinct unresolved `PlanUnknown` causes included in admission logs/frames.
-const MAX_PLAN_UNKNOWN_SUMMARY_CAUSES: usize = 3;
-
-/// Group distinct `(category, op_name, descriptor, kernel, workspace, reason)` entries from
-/// [`AdmissionError::UnresolvedUnknowns`] with occurrence counts and earliest `op_index` (top 3
-/// distinct causes; strictly plan metadata: op index, op name, descriptor tag, attempted kernel,
-/// workspace or `unknown`, shapes/dtypes — zero user prompts or filesystem paths).
-fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) -> String {
-    if unknowns.is_empty() {
-        return String::new();
-    }
-    struct Group<'a> {
-        category: &'a str,
-        op_name: Option<&'a str>,
-        descriptor: Option<&'a str>,
-        kernel: Option<&'a str>,
-        workspace_bytes: Option<u64>,
-        reason: &'a str,
-        count: usize,
-        first_op_index: Option<usize>,
-        first_seen: usize,
-    }
-    let mut index_by_key: HashMap<(&str, Option<&str>, Option<&str>, Option<&str>, Option<u64>, &str), usize> = HashMap::new();
-    let mut groups: Vec<Group<'_>> = Vec::new();
-    for (seen_idx, unk) in unknowns.iter().enumerate() {
-        let tape_op = tape.and_then(|t| unk.op_index.and_then(|idx| t.ops.get(idx)));
-        let op_name = unk
-            .op_name
-            .as_deref()
-            .or_else(|| tape_op.map(|o| o.op_name.as_str()))
-            .filter(|s| !s.is_empty());
-        let descriptor = unk
-            .descriptor
-            .as_deref()
-            .or_else(|| tape_op.and_then(|o| o.vendor_plan_tag.as_deref()))
-            .filter(|s| !s.is_empty());
-        let kernel = unk.kernel.as_deref().filter(|s| !s.is_empty());
-        let workspace_bytes = unk.workspace_bytes;
-        let key = (unk.category.as_str(), op_name, descriptor, kernel, workspace_bytes, unk.reason.as_str());
-        if let Some(&gi) = index_by_key.get(&key) {
-            let g = &mut groups[gi];
-            g.count += 1;
-            if g.first_op_index.is_none() {
-                g.first_op_index = unk.op_index;
-            }
-        } else {
-            let gi = groups.len();
-            index_by_key.insert(key, gi);
-            groups.push(Group {
-                category: unk.category.as_str(),
-                op_name,
-                descriptor,
-                kernel,
-                workspace_bytes,
-                reason: unk.reason.as_str(),
-                count: 1,
-                first_op_index: unk.op_index,
-                first_seen: seen_idx,
-            });
-        }
-    }
-    groups.sort_by_key(|g| (std::cmp::Reverse(g.count), g.first_seen));
-    let mut parts = Vec::with_capacity(groups.len().min(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES));
-    for g in groups.iter().take(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES) {
-        let mut meta = vec![g.category.to_owned()];
-        if let Some(op_idx) = g.first_op_index {
-            meta.push(format!("op_index={op_idx}"));
-        }
-        if let Some(op_name) = g.op_name {
-            meta.push(format!("op={op_name}"));
-        }
-        if let Some(desc) = g.descriptor {
-            meta.push(format!("descriptor={desc}"));
-        }
-        meta.push(format!("kernel={}", g.kernel.unwrap_or("none")));
-        meta.push(match g.workspace_bytes {
-            Some(ws) => format!("workspace={ws}B"),
-            None => "workspace=unknown".to_owned(),
-        });
-        parts.push(format!("{}x [{}] {}", g.count, meta.join(" "), g.reason));
-    }
-    let remaining = groups.len().saturating_sub(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES);
-    let mut summary = parts.join("; ");
-    if remaining > 0 {
-        summary.push_str(&format!("; ... (+{remaining} more distinct cause(s))"));
-    }
-    summary
-}
-
-fn format_admission_error_detail(
-    err: &DeviceAdmissionError,
-    precomputed_summary: Option<&str>,
-) -> String {
-    match &err.kind {
-        AdmissionError::UnresolvedUnknowns { unknowns } if !unknowns.is_empty() => {
-            let summary = precomputed_summary
-                .map(std::borrow::Cow::Borrowed)
-                .unwrap_or_else(|| {
-                    std::borrow::Cow::Owned(summarize_plan_unknowns(unknowns, None))
-                });
-            format!("{err}: {summary}")
-        }
-        _ => err.to_string(),
-    }
-}
-
-#[cfg(test)]
-fn invoke_admission_error_to_frame(
-    err: DeviceAdmissionError,
-    request_id: String,
-    variant_name: &str,
-    block_count: usize,
-    verified_peak: u64,
-    t0: Instant,
-) -> io::Result<Frame> {
-    invoke_admission_error_to_frame_with_summary(
-        err,
-        None,
-        request_id,
-        variant_name,
-        block_count,
-        verified_peak,
-        t0,
-    )
-}
-
-fn invoke_admission_error_to_frame_with_summary(
-    err: DeviceAdmissionError,
-    unresolved_summary: Option<&str>,
-    request_id: String,
-    variant_name: &str,
-    block_count: usize,
-    verified_peak: u64,
-    t0: Instant,
-) -> io::Result<Frame> {
-    if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) {
-        return invoke_error_to_frame(map_strassen_invoke_err(Error::OutOfMemory(err.to_string())), request_id, variant_name, block_count, verified_peak, t0);
-    }
-    let message = format_admission_error_detail(&err, unresolved_summary);
-    let fields = match &err.kind {
-        AdmissionError::DeviceBusy { required_bytes, usable_bytes, total_bytes, .. } => json!({
-            "retryable": true,
-            "required_vram_bytes": required_bytes,
-            "usable_vram_bytes": usable_bytes,
-            "total_vram_bytes": total_bytes,
-        }),
-        AdmissionError::UnresolvedUnknowns { unknowns } => {
-            let summary = unresolved_summary
-                .map(str::to_owned)
-                .unwrap_or_else(|| summarize_plan_unknowns(unknowns, None));
-            json!({
-                "unresolved_count": unknowns.len(),
-                "unresolved_summary": summary,
-            })
-        }
-        _ => Value::Null,
-    };
-    Ok(Frame {
-        reply: "invoke".into(),
-        ok: true,
-        request_id,
-        quiescent: true,
-        outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: err.error_code().into(), message, traceback: String::new() }),
-        metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), peak_vram_bytes: Some(verified_peak as i64), ..Default::default() }),
-        fields,
-        ..Frame::default()
-    })
 }
 
 /// Base per-rank Ulysses NCCL communicator + All-to-All staging workspace (`512 MiB`, `UL-6`).
@@ -8547,10 +7856,7 @@ fn attach_invoke_telemetry(
 
     let mut obs: Vec<Value> = Vec::new();
     for (k, &calls) in &delta.planned_kernel_counts {
-        obs.push(match strassen::plan::SdpaKernelChoice::parse(k) {
-            Some(c) => json!({ "name": "attention.planned", "value": c.telemetry_key(), "fields": { "component": family, "planned": k, "telemetry_key": c.telemetry_key(), "calls": calls } }),
-            None => json!({ "name": "kernel.planned", "value": k, "fields": { "component": family, "planned": k, "calls": calls } }),
-        });
+        obs.push(json!({ "name": "kernel.planned", "value": k, "fields": { "component": family, "planned": k, "calls": calls } }));
     }
     if !delta.planned_kernel_counts.is_empty() { frame.metrics.get_or_insert_with(Metrics::default).planned_kernel_counts = delta.planned_kernel_counts.clone(); }
     for &(name, calls) in &attn_counts {
@@ -8917,58 +8223,6 @@ pub(crate) fn reclaim_gpu_idle(device: i32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_dry_run_weight_slots(
-    primary_checkpoint: &Arc<Checkpoint>,
-    component_name: &str,
-    vae_checkpoint: Option<&Arc<Checkpoint>>,
-    audio_vae_checkpoint: Option<&Arc<Checkpoint>>,
-    pdd8_checkpoint: Option<&Arc<Checkpoint>>,
-    regenerate_lora_checkpoint: Option<&Arc<Checkpoint>>,
-    connectors_checkpoint: Option<&Arc<Checkpoint>>,
-    text_connector_checkpoint: Option<&Arc<Checkpoint>>,
-    flash_vsr_checkpoint: Option<&Arc<Checkpoint>>,
-    latent_upsampler_checkpoint: Option<&Arc<Checkpoint>>,
-    vocoder_checkpoint: Option<&Arc<Checkpoint>>,
-    slots: &BTreeMap<String, LoadedSlot>,
-    unbound: Option<&BTreeMap<String, (String, String)>>,
-) -> strassen_model::WeightSlots {
-    let is_unbound = |n: &str| unbound.is_some_and(|u| u.keys().any(|k| k == n || slot_leaf_name(k) == slot_leaf_name(n)));
-    let mut ws = strassen_model::WeightSlots::new();
-    let comp_opt = Some(component_name.to_owned());
-    for key in ["primary", "model", component_name] {
-        ws.insert_checkpoint(key, Arc::clone(primary_checkpoint), comp_opt.clone());
-    }
-    let companions = [
-        ("vae", Some("vae"), vae_checkpoint),
-        ("audio_vae", Some("audio_vae"), audio_vae_checkpoint),
-        ("pdd8", None, pdd8_checkpoint.filter(|_| !is_unbound("turbo_lora"))),
-        ("turbo_lora", None, pdd8_checkpoint.filter(|_| !is_unbound("pdd8"))),
-        ("regenerate_lora", None, regenerate_lora_checkpoint),
-        ("connectors", Some("connectors"), connectors_checkpoint),
-        ("text_connector", Some("text_connector"), text_connector_checkpoint),
-        ("flash", Some("flash"), flash_vsr_checkpoint),
-        ("latent_upsampler", Some("latent_upsampler"), latent_upsampler_checkpoint),
-        ("vocoder", Some("vocoder"), vocoder_checkpoint),
-    ];
-    for (name, comp, ck) in companions {
-        if !is_unbound(name) && let Some(ck) = ck {
-            ws.insert_checkpoint(name, Arc::clone(ck), comp.map(str::to_owned));
-        }
-    }
-    for (slot_name, slot) in slots {
-        if is_unbound(slot_name) { continue; }
-        for key in [slot_name.as_str(), slot_leaf_name(slot_name)] {
-            if !matches!(key, "primary" | "model" | "transformer" | "unet" | "vae" | "flash")
-                && ws.checkpoint(key).is_none()
-            {
-                ws.insert_checkpoint(key, Arc::clone(&slot.checkpoint), None);
-            }
-        }
-    }
-    ws
-}
-
 /// Estimate DiT reference token count contributed by `ref_image_count` reference images at
 /// `(width, height)` using the standard 16 px latent patch stride (`(width/16)*(height/16)` per
 /// reference image, e.g. 4,096 tokens per 1024×1024 reference image).
@@ -9018,61 +8272,6 @@ fn family_supports_host_ram_demotion(family: &str) -> bool {
     !matches!(family, "bi-ref-net" | "upscale-dat2" | "face-identity")
 }
 
-/// For high-resolution image defaults (`frames <= 1` and `width * height > 1024 * 1024`, e.g. 4 MP
-/// or 2 MP), return the corresponding 1 MP (`1024x1024`) fallback geometry preserving `text_tokens`
-/// so ultra-tight VRAM budgets can still verify a 1 MP streaming schedule. Never fires for video
-/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `relay-vsr` 512x512, `bi-ref-net` 1024x1024).
-fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry> {
-    if geom.frames > 1 {
-        return None;
-    }
-    let pixels = u64::from(geom.width).saturating_mul(u64::from(geom.height));
-    if pixels <= 1024 * 1024 {
-        return None;
-    }
-    Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(geom.text_tokens))
-}
-
-/// Canonical default `DenoiseGeometry` for each model family slug (used by `on_load` VMM budget /
-/// schedule verification and fallback invoke geometry).
-fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
-    match family {
-        "minimax-h3" => DenoiseGeometry::video(
-            minimax_h3::H3_DEFAULT_WIDTH,
-            minimax_h3::H3_DEFAULT_HEIGHT,
-            minimax_h3::H3_MIN_FRAMES,
-        ),
-        "ltx25" => DenoiseGeometry::video(1280, 704, 121),
-        "hy-nomas" => DenoiseGeometry::video(
-            hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
-            hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
-            hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
-        ),
-        "kandinsky-6" => DenoiseGeometry::video(
-            kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
-            kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
-            kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
-        ),
-        "minimax-h3-image" | "p-h3-image" => {
-            DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
-        }
-        "qwen-image-2" => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
-        // Owner decision (2026-12-18): all image generation/edit models default to 4 MP (2048x2048).
-        "flux2"
-        | "flux3-klein"
-        | "krea2"
-        | "ideogram-4-6"
-        | "sdxl"
-        | "moss-image"
-        | "fibo-2"
-        | "anima"
-        | "hidream-o1"
-        | "hunyuan-image-3" => DenoiseGeometry::image(2048, 2048),
-        "relay-vsr" => DenoiseGeometry::image(512, 512).with_text_tokens(0),
-        _ => DenoiseGeometry::image_1024(),
-    }
-}
-
 /// Minimum GPU driver/context overhead subtracted from `total_vram_bytes` when capping demanded
 /// free headroom so streaming models on tight GPUs never demand `>= total_vram_bytes`.
 #[cfg_attr(
@@ -9081,48 +8280,42 @@ fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Compute exact live free VRAM headroom (bytes) required before invoking a construction
-/// purely from its Stage-2 [`DevicePrepPlan`], selected [`varena::ExecutionRegime`], and
-/// live currently-mapped `resident_weight_bytes` (zero magic safety constants or GPU-size gates).
+/// Compute live free VRAM headroom (bytes) required before invoking a construction from its
+/// [`RegimeWeightProfile`], selected [`varena::ExecutionRegime`], working `activation_bytes`,
+/// and currently-mapped `resident_weight_bytes` (zero magic safety constants or GPU-size gates).
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
-fn plan_required_free_vram_bytes(
-    plan: &DevicePrepPlan,
+fn regime_required_free_vram_bytes(
     profile: RegimeWeightProfile,
     regime: varena::ExecutionRegime,
+    activation_bytes: u64,
     resident_weight_bytes: u64,
     incoming_already_on_gpu: bool,
     total_vram_bytes: u64,
 ) -> u64 {
-    let rank0_floor = plan
-        .per_rank_total_bytes
-        .first()
-        .copied()
-        .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let dynamic_peak = crate::gpu_residency::plan_rank_activation_bytes(plan, profile, 0);
     let (weight_target, regime_peak) = match regime {
         varena::ExecutionRegime::FullResident => {
             let w = profile.total_weight_bytes;
-            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+            (w, w.saturating_add(activation_bytes))
         }
         varena::ExecutionRegime::DoubleBuffered => {
             let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes.saturating_mul(2));
-            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+            (w, w.saturating_add(activation_bytes))
         }
         varena::ExecutionRegime::SingleBlock => {
             let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes);
-            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+            (w, w.saturating_add(activation_bytes))
         }
         varena::ExecutionRegime::TiledFallback => {
             let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes);
             let tiled = if profile.tiled_activation_bytes > 0 {
-                profile.tiled_activation_bytes.min(dynamic_peak)
+                profile.tiled_activation_bytes.min(activation_bytes)
             } else {
-                dynamic_peak
+                activation_bytes
             };
-            (w, w.saturating_add(tiled).max(rank0_floor))
+            (w, w.saturating_add(tiled))
         }
     };
     let raw = if incoming_already_on_gpu {
@@ -9138,7 +8331,7 @@ fn plan_required_free_vram_bytes(
     }
 }
 
-/// Align effective GPU capacity across `GpuDeviceContext` and `plan_required_free_vram_bytes` so
+/// Align effective GPU capacity across `GpuDeviceContext` and `regime_required_free_vram_bytes` so
 /// explicit `--vram-gib` (`vram_cap_bytes`) caps never diverge from physical `cuMemGetInfo_v2`.
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
@@ -11712,29 +10905,6 @@ pub fn serve_listen(endpoint: &Path, config: ServerConfig) -> Result<()> {
     serve_listen_once(&listener, config)
 }
 
-/// Returns `true` when a companion slot is a post-denoise decoder/upsampler (e.g. `vae`,
-/// `audio_vae`, `vocoder`, `latent_upsampler`) that is NOT simultaneously resident during DiT
-/// denoising (`d1-tape-verifier.md` N5).
-fn is_post_denoise_companion_slot(slot_name: &str) -> bool {
-    let leaf = slot_leaf_name(slot_name)
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    matches!(
-        leaf.as_str(),
-        "vae"
-            | "video_vae"
-            | "vae_decoder"
-            | "audio_vae"
-            | "audio_decoder"
-            | "vocoder"
-            | "latent_upsampler"
-            | "latent_upscaler"
-            | "upsampler"
-            | "upscaler"
-    )
-}
-
 /// Returns `true` when a `Load.models` slot name identifies an optional companion adapter,
 /// control, reference encoder, upsampler, or edit-only model (e.g. `ip_adapter`, `control_pose`,
 /// `depth`, `inpainting`, `lineart`, `image_encoder`, `upsampler`, `edit_model`, `edit_turbo_lora`)
@@ -12695,8 +11865,8 @@ mod tests {
         .unwrap();
         assert_eq!(report.total_tensors, 331);
         assert_eq!(report.block_count, 56);
-        assert!(report.verification.zero_budget_overflow);
-        assert!(report.verification.zero_use_before_ready);
+        assert_eq!(report.vram_bytes, 6 * 1024 * 1024 * 1024);
+        assert!(report.recommended_lookahead_depth >= 1);
         assert_eq!(report.selected_attention_kernel, "attention_cudnn");
 
         // Now drive the exact `executor-api` IPC wire protocol end-to-end.
@@ -15606,15 +14776,6 @@ mod tests {
         assert_eq!(invoke_reply.request_id, "req-inv-42");
     }
 
-    fn unit_plan(pinned_bytes: u64, act_bytes: u64) -> DevicePrepPlan {
-        let mut tape = DryRunTape::new("unit-relief");
-        tape.set_persistent_bytes(pinned_bytes);
-        if act_bytes > 0 {
-            tape.record_op(TapeOp::new("unit_act", Vec::new(), vec![vec![(act_bytes / 2) as usize]], strassen::tensor::DType::Bf16));
-        }
-        DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1)
-    }
-
     #[test]
     fn vram_pressure_eviction_demotes_lru_siblings_uniformly_from_verified_peak() {
         let (gib, mib) = (1024u64 * 1024 * 1024, 1024u64 * 1024);
@@ -15624,10 +14785,10 @@ mod tests {
             max_block_bytes: blk,
             tiled_activation_bytes: tiled,
         };
-        // 80 GB H100, 24 GB RTX 4090, and 192 GB B200 all derive directly from DevicePrepPlan (zero magic cliffs).
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(2 * gib, 6 * gib), prof(24 * gib, 2 * gib, 512 * mib, 2 * gib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 30 * gib);
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(512 * mib, gib), prof(6 * gib, 512 * mib, 256 * mib, 512 * mib), varena::ExecutionRegime::FullResident, 0, false, 24 * gib), 7 * gib);
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(4 * gib, 10 * gib), prof(110 * gib, 4 * gib, 2 * gib, 4 * gib), varena::ExecutionRegime::FullResident, 0, false, 192 * gib), 120 * gib);
+        // 80 GB H100, 24 GB RTX 4090, and 192 GB B200 all derive directly from RegimeWeightProfile (zero magic cliffs).
+        assert_eq!(regime_required_free_vram_bytes(prof(24 * gib, 2 * gib, 512 * mib, 2 * gib), varena::ExecutionRegime::FullResident, 6 * gib, 0, false, 80 * gib), 30 * gib);
+        assert_eq!(regime_required_free_vram_bytes(prof(6 * gib, 512 * mib, 256 * mib, 512 * mib), varena::ExecutionRegime::FullResident, gib, 0, false, 24 * gib), 7 * gib);
+        assert_eq!(regime_required_free_vram_bytes(prof(110 * gib, 4 * gib, 2 * gib, 4 * gib), varena::ExecutionRegime::FullResident, 10 * gib, 0, false, 192 * gib), 120 * gib);
     }
 
     #[test]
@@ -15671,13 +14832,12 @@ mod tests {
     fn vram_pressure_eviction_respects_streaming_verified_peak_caps_to_total_vram_and_spares_host_ram_siblings() {
         let gib = 1024u64 * 1024 * 1024;
         let profile = RegimeWeightProfile { total_weight_bytes: 30 * gib, pinned_weight_bytes: 2 * gib, max_block_bytes: gib, tiled_activation_bytes: 2 * gib };
-        let plan = unit_plan(2 * gib, 4 * gib);
         // 30 GiB streaming model in DoubleBuffered regime on 24 GiB GPU: pinned (2) + 2*block (2) + act (4) = 8 GiB.
-        assert_eq!(plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::DoubleBuffered, 0, false, 24 * gib), 8 * gib);
+        assert_eq!(regime_required_free_vram_bytes(profile, varena::ExecutionRegime::DoubleBuffered, 4 * gib, 0, false, 24 * gib), 8 * gib);
         // Warm DoubleBuffered caps resident weights at weight_target (4 GiB) -> exact 4 GiB activation headroom.
-        assert_eq!(plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::DoubleBuffered, 30 * gib, true, 24 * gib), 4 * gib);
+        assert_eq!(regime_required_free_vram_bytes(profile, varena::ExecutionRegime::DoubleBuffered, 4 * gib, 30 * gib, true, 24 * gib), 4 * gib);
         // Regime peak exceeding usable VRAM caps cleanly at `total - 1 GiB`.
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(2 * gib, 20 * gib), profile, varena::ExecutionRegime::DoubleBuffered, 0, false, 24 * gib), 23 * gib);
+        assert_eq!(regime_required_free_vram_bytes(profile, varena::ExecutionRegime::DoubleBuffered, 20 * gib, 0, false, 24 * gib), 23 * gib);
     }
 
     #[test]
@@ -15693,11 +14853,11 @@ mod tests {
         assert_eq!(resolve_llm_target_device(Some(1), 0, &[0, 1]), Some(1));
         assert_eq!(resolve_llm_target_device(None, 0, &[0, 1]), Some(0));
         assert_eq!(resolve_llm_target_device(Some(-1), -1, &[0, 1]), Some(0));
-        // Finding #7: `--vram-gib` cap aligns `GpuDeviceContext` capacity with `plan_required_free_vram_bytes`.
+        // Finding #7: `--vram-gib` cap aligns `GpuDeviceContext` capacity with `regime_required_free_vram_bytes`.
         let capped = effective_gpu_capacity_bytes(80 * gib, Some(24 * gib), 24 * gib);
         assert_eq!(capped, 24 * gib);
         let prof = RegimeWeightProfile { total_weight_bytes: 20 * gib, pinned_weight_bytes: gib, max_block_bytes: 512 * 1024 * 1024, tiled_activation_bytes: 2 * gib };
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(0, 6 * gib), prof, varena::ExecutionRegime::FullResident, 0, false, capped), 23 * gib);
+        assert_eq!(regime_required_free_vram_bytes(prof, varena::ExecutionRegime::FullResident, 6 * gib, 0, false, capped), 23 * gib);
         assert_eq!(effective_gpu_capacity_bytes(80 * gib, None, 24 * gib), 80 * gib);
     }
 
@@ -15705,9 +14865,9 @@ mod tests {
     fn tiny_invoke_uses_lean_vram_headroom_and_preserves_warm_offloaded_te() {
         let (mib, gib) = (1024u64 * 1024, 1024u64 * 1024 * 1024);
         let util_prof = |w| RegimeWeightProfile { total_weight_bytes: w, pinned_weight_bytes: w, max_block_bytes: 0, tiled_activation_bytes: 0 };
-        // Tiny utility models demand exact DevicePrepPlan bytes (no 2 GiB safety floor!).
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(450 * mib, 62 * mib), util_prof(450 * mib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 512 * mib);
-        assert_eq!(plan_required_free_vram_bytes(&unit_plan(1200 * mib, 336 * mib), util_prof(1200 * mib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 1536 * mib);
+        // Tiny utility models demand exact weight + activation bytes (no 2 GiB safety floor!).
+        assert_eq!(regime_required_free_vram_bytes(util_prof(450 * mib), varena::ExecutionRegime::FullResident, 62 * mib, 0, false, 80 * gib), 512 * mib);
+        assert_eq!(regime_required_free_vram_bytes(util_prof(1200 * mib), varena::ExecutionRegime::FullResident, 336 * mib, 0, false, 80 * gib), 1536 * mib);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -17545,115 +16705,6 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_ref_edit_and_hires_dry_run_tapes_scale_device_prep_plan_headroom() {
-        let gib = 1024u64 * 1024 * 1024;
-        let mib = 1024u64 * 1024;
-        let plugin = fibo_2::Fibo2Plugin::new();
-        let empty_slots = strassen_model::WeightSlots::new();
-
-        let t2i_geom = DenoiseGeometry::image_1024();
-        let ref_geom = DenoiseGeometry::image_1024()
-            .with_reference_tokens(estimate_reference_tokens(1024, 1024, 1));
-        let hires_geom = DenoiseGeometry::image(2048, 2048);
-        assert_eq!(ref_geom.reference_tokens, 4096);
-
-        let build_plan = |geom: &DenoiseGeometry| {
-            let mut tape = <fibo_2::Fibo2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-                &plugin,
-                SmArch::Sm89,
-                1,
-                0,
-                geom,
-                &empty_slots,
-            )
-            .expect("fibo-2 dry-run tape");
-            // Simulate non-streamed base pinned weights + bundled VAE (168 MiB) without
-            // overwriting model-recorded `tape.persistent_bytes`.
-            tape.persistent_bytes = tape.persistent_bytes.saturating_add(168 * mib);
-            DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1)
-        };
-
-        let t2i_plan = build_plan(&t2i_geom);
-        let ref_plan = build_plan(&ref_geom);
-        let hires_plan = build_plan(&hires_geom);
-
-        assert!(
-            ref_plan.working_activation_bytes() > t2i_plan.working_activation_bytes(),
-            "doubled ref-edit token sequence must increase DevicePrepPlan working activations ({} vs {})",
-            ref_plan.working_activation_bytes(),
-            t2i_plan.working_activation_bytes()
-        );
-        assert!(
-            hires_plan.working_activation_bytes() > t2i_plan.working_activation_bytes(),
-            "4 MP geometry must increase DevicePrepPlan working activations ({} vs {})",
-            hires_plan.working_activation_bytes(),
-            t2i_plan.working_activation_bytes()
-        );
-
-        let rtx5090_total = 32 * gib;
-        let fibo_profile = RegimeWeightProfile {
-            total_weight_bytes: 15 * gib + 410 * mib,
-            pinned_weight_bytes: 256 * mib,
-            max_block_bytes: 512 * mib,
-            tiled_activation_bytes: t2i_plan.working_activation_bytes(),
-        };
-
-        let t2i_required = plan_required_free_vram_bytes(
-            &t2i_plan,
-            fibo_profile,
-            varena::ExecutionRegime::FullResident,
-            0,
-            false,
-            rtx5090_total,
-        );
-        let ref_required = plan_required_free_vram_bytes(
-            &ref_plan,
-            fibo_profile,
-            varena::ExecutionRegime::FullResident,
-            0,
-            false,
-            rtx5090_total,
-        );
-        let hires_required = plan_required_free_vram_bytes(
-            &hires_plan,
-            fibo_profile,
-            varena::ExecutionRegime::FullResident,
-            0,
-            false,
-            rtx5090_total,
-        );
-        assert!(
-            ref_required > t2i_required,
-            "Ref Edit cold DevicePrepPlan headroom ({ref_required}) must exceed T2I ({t2i_required})"
-        );
-        assert!(
-            hires_required > t2i_required,
-            "4 MP cold DevicePrepPlan headroom ({hires_required}) must exceed 1 MP T2I ({t2i_required})"
-        );
-
-        let t2i_warm = plan_required_free_vram_bytes(
-            &t2i_plan,
-            fibo_profile,
-            varena::ExecutionRegime::FullResident,
-            fibo_profile.total_weight_bytes,
-            true,
-            rtx5090_total,
-        );
-        let ref_warm = plan_required_free_vram_bytes(
-            &ref_plan,
-            fibo_profile,
-            varena::ExecutionRegime::FullResident,
-            fibo_profile.total_weight_bytes,
-            true,
-            rtx5090_total,
-        );
-        assert!(
-            ref_warm > t2i_warm,
-            "warm Fibo-2 Ref Edit headroom ({ref_warm}) must exceed warm T2I ({t2i_warm})"
-        );
-    }
-
-    #[test]
     fn should_preserve_matching_te_and_fallback_llm_reclaim_ordering() {
         let gib = 1024u64 * 1024 * 1024;
         let total_h100 = 80 * gib; // 79 GiB usable
@@ -17818,93 +16869,13 @@ mod tests {
     }
 
     #[test]
-    fn summarize_plan_unknowns_groups_distinct_causes_and_surfaces_in_admission_frame() {
-        assert_eq!(summarize_plan_unknowns(&[], None), "");
-        let mut tape = DryRunTape::new("diag-test");
-        let sdpa_tag = "sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16";
-        let conv_tag = "conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3";
-        let mk = |op: usize, kernel: Option<&str>, ws: Option<u64>, r: &str| PlanUnknown {
-            op_index: Some(op),
-            category: "vendor_workspace".into(),
-            reason: r.into(),
-            op_name: None,
-            descriptor: None,
-            kernel: kernel.map(str::to_owned),
-            workspace_bytes: ws,
-        };
-        let mut unknowns = Vec::new();
-        for _ in 0..40 {
-            let idx = tape.ops.len();
-            tape.record_op(TapeOp::new("sdpa", vec![vec![1, 24, 4096, 128]], vec![vec![1, 24, 4096, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(sdpa_tag));
-            unknowns.push(mk(idx, Some("cudnn_sdpa"), None, "cuDNN declined shape"));
-        }
-        for _ in 0..20 {
-            let idx = tape.ops.len();
-            tape.record_op(TapeOp::new("conv2d", vec![vec![1, 128, 128, 128]], vec![vec![1, 128, 128, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(conv_tag));
-            unknowns.push(mk(idx, Some("cudnn_conv2d"), Some(4096), "cuDNN conv declined"));
-        }
-        for (op_name, tag, kernel, r) in [
-            ("conv3d", "conv3d:n=1", Some("cudnn_conv3d"), "cause-c"),
-            ("conv3d", "conv3d:n=1", Some("cudnn_conv3d"), "cause-c"),
-            ("sdpa_causal", "sdpa:causal=1", Some("cudnn_sdpa_causal"), "cause-d"),
-            ("conv2d_f16", "conv2d:dtype=f16", None, "cause-e"),
-        ] {
-            let idx = tape.ops.len();
-            tape.record_op(TapeOp::new(op_name, vec![vec![1]], vec![vec![1]], strassen::tensor::DType::Bf16).with_vendor_plan(tag));
-            unknowns.push(mk(idx, kernel, None, r));
-        }
-
-        let summary = summarize_plan_unknowns(&unknowns, Some(&tape));
-        assert_eq!(
-            summary,
-            format!(
-                "40x [vendor_workspace op_index=0 op=sdpa descriptor={sdpa_tag} kernel=cudnn_sdpa workspace=unknown] cuDNN declined shape; \
-                 20x [vendor_workspace op_index=40 op=conv2d descriptor={conv_tag} kernel=cudnn_conv2d workspace=4096B] cuDNN conv declined; \
-                 2x [vendor_workspace op_index=60 op=conv3d descriptor=conv3d:n=1 kernel=cudnn_conv3d workspace=unknown] cause-c; \
-                 ... (+2 more distinct cause(s))"
-            )
-        );
-
-        let err = DeviceAdmissionError {
-            kind: AdmissionError::UnresolvedUnknowns { unknowns },
-            gpu_id: Some(0),
-            gpu_uuid: None,
-        };
-        let frame = invoke_admission_error_to_frame_with_summary(
-            err,
-            Some(&summary),
-            "req-unk-diag".into(),
-            "qwen-image-2",
-            60,
-            0,
-            Instant::now(),
-        )
-        .unwrap();
-        let outcome = frame.outcome.as_ref().expect("outcome");
-        assert_eq!(outcome.code, "unresolved_plan_unknowns");
-        assert!(
-            outcome.message.contains("64 unresolved unknown(s)")
-                && outcome.message.contains("op_index=0 op=sdpa")
-                && outcome.message.contains(sdpa_tag)
-                && outcome.message.contains("kernel=cudnn_sdpa workspace=unknown")
-                && outcome.message.contains("20x [vendor_workspace op_index=40 op=conv2d")
-                && outcome.message.contains("kernel=cudnn_conv2d workspace=4096B")
-        );
-        assert_eq!(frame.fields["unresolved_count"], json!(64));
-        assert_eq!(frame.fields["unresolved_summary"], json!(summary));
-    }
-
-    #[test]
-    fn cuda_resolver_returns_typed_error_and_telemetry_records_planned_kernels() {
-        let mut tape = DryRunTape::new("sdpa-needs-cuda");
-        tape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], strassen::tensor::DType::Bf16).with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
-        assert!(matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, false, || unreachable!(), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::MissingConstruction { .. })) && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Err("no sidecar".into()), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::ProbeFailed { ref detail, .. }) if detail == "no sidecar") && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Ok((0, PathBuf::from("sm120.so"))), |_, _| Err("cuCtxCreate OOM".into())), Err(CudaWorkspaceResolverError::EngineInitFailed { ref detail, .. }) if detail == "cuCtxCreate OOM") && resolve_cuda_workspace_resolver_with("c1", 0, &DryRunTape::new("empty"), None, false, || unreachable!(), |_, _| unreachable!()).is_ok());
+    fn telemetry_records_planned_kernels() {
         let (scope, planned, mut frame) = (strassen::telemetry::enter_scope(), BTreeMap::from([("flash_attention_d128_causal".into(), 32usize), ("cudnn_conv2d".into(), 2usize)]), Frame::default());
         strassen::telemetry::record_planned_kernel_counts(&planned);
         let snap = scope.snapshot();
         attach_invoke_telemetry(&mut frame, "req-b1", "qwen", "generate", "", Some(0), &[0], None, SmArch::Sm120, &snap, &[], &[], 12.0);
         let obs = frame.observations.as_array().expect("observations");
-        assert!(snap.planned_kernel_counts == planned && frame.metrics.as_ref().unwrap().planned_kernel_counts == planned && obs.iter().any(|o| o["name"] == "attention.planned" && o["value"] == "flash-attention-d128-causal" && o["fields"]["calls"] == 32) && obs.iter().any(|o| o["name"] == "kernel.planned" && o["value"] == "cudnn_conv2d" && o["fields"]["calls"] == 2));
+        assert!(snap.planned_kernel_counts == planned && frame.metrics.as_ref().unwrap().planned_kernel_counts == planned && obs.iter().any(|o| o["name"] == "kernel.planned" && o["value"] == "flash_attention_d128_causal" && o["fields"]["calls"] == 32) && obs.iter().any(|o| o["name"] == "kernel.planned" && o["value"] == "cudnn_conv2d" && o["fields"]["calls"] == 2));
     }
 
     #[test]
@@ -18050,57 +17021,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[test]
-    fn default_denoise_geometry_budgets_4mp_image_defaults_via_dry_run_tapes() {
-        // Owner decision (2026-12-18): all image generation/edit families default to 4 MP (2048x2048).
-        for fam in [
-            "p-h3-image",
-            "minimax-h3-image",
-            "qwen-image-2",
-            "flux2",
-            "flux3-klein",
-            "krea2",
-            "ideogram-4-6",
-            "sdxl",
-            "moss-image",
-            "fibo-2",
-            "anima",
-            "hidream-o1",
-            "hunyuan-image-3",
-        ] {
-            let g = default_denoise_geometry_for_family(fam);
-            assert_eq!(
-                (g.width, g.height),
-                (2048, 2048),
-                "{fam} must default to 4 MP (2048x2048) on load"
-            );
-        }
-
-        // Real `Engine::dry_run` tapes naturally capture the 4 MP vs 1 MP peak difference with
-        // zero per-family magic VAE tables.
-        let host = crate::plugin_host::PluginHost::default_builtin();
-        let empty = strassen_model::WeightSlots::new();
-        let geom_1mp = DenoiseGeometry::image_1024();
-        for fam in ["fibo-2", "flux2"] {
-            let plugin = host.resolve(fam).expect("registered plugin");
-            let g4 = default_denoise_geometry_for_family(fam);
-            let t4 = plugin.build_dry_run_tape(SmArch::Sm89, 1, 0, &g4, &empty).unwrap();
-            let t1 = plugin.build_dry_run_tape(SmArch::Sm89, 1, 0, &geom_1mp, &empty).unwrap();
-            let p4 = DevicePrepPlan::prepare(&t4, &OfflineUnknownResolver, 1);
-            let p1 = DevicePrepPlan::prepare(&t1, &OfflineUnknownResolver, 1);
-            assert!(p4.working_activation_bytes() > p1.working_activation_bytes());
-        }
-    }
-
-    #[test]
     fn required_vram_headroom_accounts_for_evicted_vmm_pages_on_warm_gpu_runner() {
         let gib = 1024u64 * 1024 * 1024;
         let (total_5090, weights) = (32 * gib, 20 * gib);
-        let plan = unit_plan(gib, 4 * gib);
         let profile = RegimeWeightProfile { total_weight_bytes: weights, pinned_weight_bytes: gib, max_block_bytes: 512 * 1024 * 1024, tiled_activation_bytes: 2 * gib };
-        let full_resident = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, weights, true, total_5090);
-        let evicted_vmm = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 0, true, total_5090);
-        let cold = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 0, false, total_5090);
-        let partial = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 8 * gib, true, total_5090);
+        let full_resident = regime_required_free_vram_bytes(profile, varena::ExecutionRegime::FullResident, 4 * gib, weights, true, total_5090);
+        let evicted_vmm = regime_required_free_vram_bytes(profile, varena::ExecutionRegime::FullResident, 4 * gib, 0, true, total_5090);
+        let cold = regime_required_free_vram_bytes(profile, varena::ExecutionRegime::FullResident, 4 * gib, 0, false, total_5090);
+        let partial = regime_required_free_vram_bytes(profile, varena::ExecutionRegime::FullResident, 4 * gib, 8 * gib, true, total_5090);
         assert_eq!((full_resident, evicted_vmm, cold, partial), (4 * gib, 24 * gib, 24 * gib, 16 * gib));
     }
 
@@ -18115,102 +17043,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
             assert!(family_supports_host_ram_demotion(fam));
         }
-    }
-
-    #[test]
-    fn on_load_1mp_fallback_handles_schedule_window_shortfall_and_skips_video_and_sub_1mp() {
-        // 1. `fallback_1mp_image_geometry` fires ONLY for >1 MP single-frame image defaults,
-        //    preserving `text_tokens`, and returns `None` for video or <=1 MP defaults.
-        let ph3_fb = fallback_1mp_image_geometry(&default_denoise_geometry_for_family("p-h3-image"))
-            .expect("4 MP p-h3-image must offer 1 MP fallback");
-        assert_eq!((ph3_fb.width, ph3_fb.height, ph3_fb.text_tokens), (1024, 1024, 128));
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("moss-image")).is_some());
-        // Owner decision (2026-12-18): Fibo 2.0 defaults to 4 MP, so it offers 1 MP fallback;
-        // <= 1 MP utilities (`bi-ref-net`, `relay-vsr`) return `None`.
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("fibo-2")).is_some());
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("bi-ref-net")).is_none());
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("relay-vsr")).is_none());
-        for video_fam in ["minimax-h3", "ltx25", "hy-nomas", "kandinsky-6"] {
-            assert!(
-                fallback_1mp_image_geometry(&default_denoise_geometry_for_family(video_fam)).is_none(),
-                "video family `{video_fam}` must never fall back to 1 MP image geometry"
-            );
-        }
-
-        // 2. When `pinned + act_4mp < budget < pinned + act_4mp + max_block_bytes`,
-        //    `VmmBudget::new` succeeds at 4 MP but `build_block_stream_schedule` fails; `on_load`
-        //    must retry the full budget+schedule+verify pipeline at 1 MP and succeed!
-        let flux_model = Flux2Model::dev();
-        let weights = CheckpointResolver::synthetic_bf16(&flux_model).unwrap();
-        let geom_4mp = default_denoise_geometry_for_family("flux2");
-        let geom_1mp = fallback_1mp_image_geometry(&geom_4mp).unwrap();
-        let mut dry_slots = strassen_model::WeightSlots::new();
-        dry_slots.insert_resource("transformer_config", Arc::new(flux_model.config.clone()));
-        let flux_plugin = flux_2::Flux2Plugin::new();
-        let act_4mp = DevicePrepPlan::prepare(
-            &<flux_2::Flux2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-                &flux_plugin,
-                SmArch::Sm120,
-                1,
-                0,
-                &geom_4mp,
-                &dry_slots,
-            )
-            .expect("flux2 4 MP dry-run tape"),
-            &OfflineUnknownResolver,
-            1,
-        )
-        .working_activation_bytes();
-        let act_1mp = DevicePrepPlan::prepare(
-            &<flux_2::Flux2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-                &flux_plugin,
-                SmArch::Sm120,
-                1,
-                0,
-                &geom_1mp,
-                &dry_slots,
-            )
-            .expect("flux2 1 MP dry-run tape"),
-            &OfflineUnknownResolver,
-            1,
-        )
-        .working_activation_bytes();
-        let max_block = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
-        let tight_budget = weights.pinned.aligned_bytes + act_4mp + (max_block / 2);
-        assert!(VmmBudget::new(tight_budget, weights.pinned.aligned_bytes, act_4mp).is_ok());
-        assert!(tight_budget < weights.pinned.aligned_bytes + act_4mp + max_block);
-        assert!(tight_budget > weights.pinned.aligned_bytes + act_1mp + max_block);
-
-        let dir = tempfile::tempdir().unwrap();
-        let header_path = dir.path().join("flux2-tight-fallback.cozytensors");
-        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
-        let mut session = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "cuda:0".into(),
-                    application: "flux-2".into(),
-                    gpu_memory_limit: Some(tight_budget),
-                    ..Default::default()
-                }))
-                .unwrap()
-                .ok
-        );
-        let load_reply = session
-            .handle_command(sample_load_command(&header_path))
-            .unwrap();
-        assert!(
-            load_reply.ok,
-            "on_load must fall back to 1 MP when 4 MP stream_window < max_block: {:?}",
-            load_reply.detail
-        );
-        let loaded = session.constructions.get("c1").unwrap();
-        assert_eq!(
-            loaded.dit_plan.as_ref().unwrap().default_activation_bytes,
-            act_1mp
-        );
     }
 
     #[test]
@@ -18876,33 +17708,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(inv_unk.ok && inv_unk.quiescent);
         assert_eq!(inv_unk.outcome.as_ref().map(|o| o.code.as_str()), Some("unknown_device_capacity"));
 
-        // 2. Live `prepare_and_admit_dry_run_tape`: follower unknown / 0 usable / unresolved unknowns / 6/16/32 GiB regimes.
-        let mut tape = DryRunTape::new("unit-live");
-        tape.set_persistent_bytes(2 * GIB);
+        // 2. Direct `varena::select_regime` sweeps cleanly across 6/16/32 GiB budgets.
         let profile = RegimeWeightProfile { total_weight_bytes: 12 * GIB, pinned_weight_bytes: 2 * GIB, max_block_bytes: 512 * MIB, tiled_activation_bytes: 256 * MIB };
-        let mut sess = ExecutorSession::new(ServerConfig::default());
-        sess.vram_authority.get_or_create_device(10, 16 * GIB);
-        sess.vram_authority.get_or_create_device(11, 0);
-        let err_unk = sess.prepare_and_admit_dry_run_tape(&tape, profile, &[10, 11], "c1", "r-unk").err().unwrap();
-        assert!(matches!(err_unk.kind, AdmissionError::UnknownDeviceCapacity { rank: 1 }) && !err_unk.is_retryable());
-
-        sess.vram_authority.get_or_create_device(12, 16 * GIB);
-        let follower = sess.vram_authority.get_or_create_device(13, 16 * GIB);
-        let _exhaust = follower.try_reserve_floor(follower.snapshot().usable_capacity_bytes, &BTreeSet::new()).unwrap();
-        let err_zero = sess.prepare_and_admit_dry_run_tape(&tape, profile, &[12, 13], "c1", "r-zero").err().unwrap();
-        assert!(matches!(err_zero.kind, AdmissionError::ZeroUsableCapacity { rank: 1, .. }) && !err_zero.is_retryable());
-
-        let mut tag_tape = DryRunTape::new("unit-vendor");
-        tag_tape.record_op(TapeOp::new("sdpa", vec![vec![1, 8, 64, 64]], vec![vec![1, 8, 64, 64]], strassen::tensor::DType::Bf16)
-            .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=0,dtype=bf16"));
-        let err_unres = sess.prepare_and_admit_dry_run_tape(&tag_tape, profile, &[10], "c1", "r-unres").err().unwrap();
-        assert!(matches!(err_unres.kind, AdmissionError::UnresolvedUnknowns { .. }));
-
+        let sess = ExecutorSession::new(ServerConfig::default());
         let regimes: Vec<_> = [(20, 6 * GIB), (21, 16 * GIB), (22, 32 * GIB)]
             .into_iter()
             .map(|(id, cap)| {
-                sess.vram_authority.get_or_create_device(id, cap);
-                sess.prepare_and_admit_dry_run_tape(&tape, profile, &[id], "c1", "r-reg").unwrap().3[0].regime
+                sess.vram_authority.get_or_create_device(id, cap).select_regime(profile.to_regime_input(0, 0)).regime
             })
             .collect();
         assert_eq!(regimes, vec![varena::ExecutionRegime::DoubleBuffered, varena::ExecutionRegime::FullResident, varena::ExecutionRegime::FullResident]);
@@ -20237,363 +19049,33 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         w.join().unwrap(); reg.unregister("req-ok");
     }
 
-    #[derive(Debug, Clone)]
-    pub(super) struct InvokeAdmissionSnapshot {
-        pub(super) request_id: String,
-        pub(super) local_devices: Vec<i32>,
-        pub(super) logical_world_size: usize,
-        pub(super) logical_rank: usize,
-        pub(super) vram_budget_bytes: u64,
-        pub(super) has_active_loras: bool,
-        pub(super) tape: DryRunTape,
-        pub(super) full_plan: DevicePrepPlan,
-        pub(super) local_plan: DevicePrepPlan,
-        pub(super) reservation: Option<AdmissionReservation>,
-        pub(super) regimes: Vec<varena::RegimeDecision>,
-    }
-
     pub(super) struct ExecutorTestHooks {
         pub(super) device_total_mem: Option<Option<u64>>,
-        pub(super) workspace_resolver: Option<Arc<dyn WorkspaceResolver + Send + Sync>>,
         pub(super) parallel_capabilities: Option<Vec<executor_api::ParallelCapability>>,
-        pub(super) last_invoke_admission: Option<InvokeAdmissionSnapshot>,
     }
 
     impl Default for ExecutorTestHooks {
         fn default() -> Self {
             Self {
                 device_total_mem: Some(None),
-                workspace_resolver: None,
                 parallel_capabilities: None,
-                last_invoke_admission: None,
             }
-        }
-    }
-
-    impl ExecutorTestHooks {
-        pub(super) fn boxed_workspace_resolver(&self) -> Option<Box<dyn WorkspaceResolver>> {
-            struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
-            impl WorkspaceResolver for ArcResolver {
-                fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
-                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
-            }
-            self.workspace_resolver.as_ref().map(|r| -> Box<dyn WorkspaceResolver> { Box::new(ArcResolver(Arc::clone(r))) })
         }
     }
 
     #[test]
-    fn option_b_multi_rank_and_h3_policy_admission_through_production_server_path() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const MIB: u64 = 1024 * 1024;
-        struct SdpaResolver(u64);
-        impl WorkspaceResolver for SdpaResolver {
-            fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution {
-                if q.vendor_plan_tag.starts_with("sdpa:") { strassen::plan::WorkspaceResolution::Resolved(self.0) }
-                else { strassen::plan::WorkspaceResolution::Unknown { reason: q.vendor_plan_tag.clone() } }
-            }
-        }
+    fn kernel_cache_plumbing_and_invoke_telemetry_compile_ms() {
         let dir = tempfile::tempdir().unwrap();
-        let h3_hdr = dir.path().join("h3-a2-admit.cozytensors");
-        fs::write(&h3_hdr, build_synthetic_minimax_h3_header_cbor()).unwrap();
-        let sdpa_ws: Arc<dyn WorkspaceResolver + Send + Sync> = Arc::new(SdpaResolver(48 * MIB));
-
-        let make_worker = |total_vram: u64, cap: Option<u64>, comm: Option<(u64, usize, usize)>| {
-            let mut s = ExecutorSession::new(ServerConfig::default())
-                .with_simulated_device_total_mem(Some(total_vram))
-                .with_test_workspace_resolver(Arc::clone(&sdpa_ws))
-                .with_test_parallel_capabilities(crate::ulysses_runtime::parallel_capabilities_for(true));
-            let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-            start.application = "minimax-h3".into();
-            start.gpu_memory_limit = cap;
-            assert!(s.handle_command(Command::Start(start)).unwrap().ok);
-            let Command::Load(load) = sample_load_command(&h3_hdr) else { unreachable!() };
-            let load_rep = s.handle_command(Command::Load(load)).unwrap();
-            assert!(load_rep.ok, "load failed: {load_rep:?}");
-            if let Some((comm_gen, rank, world)) = comm {
-                let gpus: Vec<executor_api::PhysicalGpuId> = (0..world).map(|i| executor_api::PhysicalGpuId(format!("GPU-{i}"))).collect();
-                s.worker_state.nccl_comm_table().insert_stub_for_test(comm_gen, comm_gen, gpus, rank, world, (0..world as u32).collect(), 0);
-            }
-            s
-        };
-        let drive = |sess: &mut ExecutorSession, req_id: &str, payload: Value, inputs: BTreeMap<String, executor_api::InputFile>, gpus: Vec<u32>, group_gen: u64| {
-            let prep_rep = sess.handle_command(make_test_prepare(req_id, "c1", "generate", payload)).unwrap();
-            assert!(prep_rep.ok, "prepare failed: {prep_rep:?}");
-            let Command::Invoke(mut inv) = sample_invoke_command(req_id, &dir.path().join(req_id)) else { unreachable!() };
-            inv.entrypoint = "generate".into();
-            inv.inputs = inputs;
-            inv.target_devices = vec![0];
-            inv.gpus = gpus;
-            inv.group_generation = group_gen;
-            let reply = sess.handle_command(Command::Invoke(inv)).unwrap();
-            let snap = sess.last_invoke_admission().cloned().unwrap_or_else(|| panic!("no admission snapshot; reply={reply:?}"));
-            (reply, snap)
-        };
-
-        // 1. World-1 vs 2-rank asymmetric Option B (`target_devices = [0]` on both ranks) + 4-rank.
-        let payload_5s = json!({"prompt": "cinematic harbor", "duration_s": 5, "turbo": false});
-        let mut w1 = make_worker(80 * GIB, None, None);
-        let (_, s_w1) = drive(&mut w1, "a2-w1", payload_5s.clone(), BTreeMap::new(), vec![0], 0);
-        assert_eq!((s_w1.logical_world_size, s_w1.logical_rank), (1, 0));
-        assert!(s_w1.tape.collective_bytes_per_rank.iter().all(|&b| b == 0));
-        let res_w1 = s_w1.reservation.as_ref().expect("w1 admitted").reserved_bytes_per_rank[0];
-
-        let mut w2_r0 = make_worker(80 * GIB, None, Some((77, 0, 2)));
-        let mut w2_r1 = make_worker(80 * GIB, None, Some((77, 1, 2)));
-        let (_, s2_0) = drive(&mut w2_r0, "a2-w2-r0", payload_5s.clone(), BTreeMap::new(), vec![0, 1], 77);
-        let (_, s2_1) = drive(&mut w2_r1, "a2-w2-r1", payload_5s.clone(), BTreeMap::new(), vec![0, 1], 77);
-        assert_eq!((s2_0.local_devices.as_slice(), s2_0.logical_world_size, s2_0.logical_rank), (&[0][..], 2, 0));
-        assert_eq!((s2_1.local_devices.as_slice(), s2_1.logical_world_size, s2_1.logical_rank), (&[0][..], 2, 1));
-        assert_ne!(s2_0.tape.op_sequence_fingerprint(), s2_1.tape.op_sequence_fingerprint());
-        assert_eq!(s2_0.tape.collective_bytes_per_rank.len(), 2);
-        assert_eq!(s2_0.tape.collective_bytes_per_rank, s2_1.tape.collective_bytes_per_rank);
-        assert!(s2_0.tape.collective_bytes_per_rank[0] > 0 && s2_1.tape.collective_bytes_per_rank[1] > 0);
-        let (r2_0, r2_1) = (s2_0.reservation.as_ref().unwrap(), s2_1.reservation.as_ref().unwrap());
-        assert_eq!((r2_0.reserved_bytes_per_rank.len(), r2_1.reserved_bytes_per_rank.len()), (1, 1));
-        assert_eq!(r2_0.reserved_bytes_per_rank[0], s2_0.full_plan.per_rank_total_bytes[0]);
-        assert_eq!(r2_1.reserved_bytes_per_rank[0], s2_1.full_plan.per_rank_total_bytes[1]);
-        assert!(s2_0.local_plan.activation_peak_bytes < s_w1.local_plan.activation_peak_bytes);
-        assert!(s2_1.local_plan.activation_peak_bytes < s_w1.local_plan.activation_peak_bytes);
-
-        let mut snaps4 = Vec::new();
-        for r in 0..4usize {
-            let mut wk = make_worker(80 * GIB, None, Some((88, r, 4)));
-            let (_, snap) = drive(&mut wk, &format!("a2-w4-r{r}"), payload_5s.clone(), BTreeMap::new(), vec![0, 1, 2, 3], 88);
-            assert_eq!((snap.local_devices.as_slice(), snap.logical_world_size, snap.logical_rank), (&[0][..], 4, r));
-            assert_eq!(snap.tape.collective_bytes_per_rank.len(), 4);
-            assert!(snap.tape.collective_bytes_per_rank[r] > 0);
-            let res = snap.reservation.as_ref().expect("4-rank admitted");
-            assert_eq!(res.reserved_bytes_per_rank, vec![snap.full_plan.per_rank_total_bytes[r]]);
-            assert!(res.reserved_bytes_per_rank[0] < res_w1, "rank {r} local reservation ({}) must be < world-1 ({res_w1})", res.reserved_bytes_per_rank[0]);
-            snaps4.push(snap);
-        }
-        assert_ne!(snaps4[0].tape.op_sequence_fingerprint(), snaps4[3].tape.op_sequence_fingerprint());
-
-        // Real admission boundary proof on a 32 GiB GPU whose free headroom sits strictly between
-        // rank-3's local shard (`r3_bytes`) and world-1's full sequence (`res_w1`): world-1 is
-        // refused (`device_busy`), while rank-3 of world-4 with `target_devices = [0]` is admitted!
-        let r3_bytes = snaps4[3].reservation.as_ref().unwrap().reserved_bytes_per_rank[0];
-        assert!(r3_bytes + 512 * MIB < res_w1);
-        let occupy_to_leave = |sess: &ExecutorSession, leave_bytes: u64| {
-            let dev = sess.vram_authority.get_or_create_device(0, 32 * GIB);
-            let avail = dev.snapshot().usable_capacity_bytes;
-            dev.try_reserve_floor(avail.saturating_sub(leave_bytes), &BTreeSet::new()).unwrap()
-        };
-        let mut tight_w1 = make_worker(32 * GIB, None, None);
-        let _hold_w1 = occupy_to_leave(&tight_w1, r3_bytes + 256 * MIB);
-        let (rep_w1, snap_tw1) = drive(&mut tight_w1, "a2-tight-w1", payload_5s.clone(), BTreeMap::new(), vec![0], 0);
-        assert_eq!(rep_w1.outcome.as_ref().map(|o| o.code.as_str()), Some("device_busy"));
-        assert!(snap_tw1.reservation.is_none());
-        let mut tight_r3 = make_worker(32 * GIB, None, Some((88, 3, 4)));
-        let _hold_r3 = occupy_to_leave(&tight_r3, r3_bytes + 256 * MIB);
-        let (rep_r3, snap_tr3) = drive(&mut tight_r3, "a2-tight-r3", payload_5s.clone(), BTreeMap::new(), vec![0, 1, 2, 3], 88);
-        assert_ne!(rep_r3.outcome.as_ref().map(|o| o.code.as_str()), Some("device_busy"));
-        assert_eq!(snap_tr3.reservation.as_ref().unwrap().reserved_bytes_per_rank, vec![r3_bytes]);
-
-        // 2. Production H3 admission threads effective VRAM budget (6 GiB striped vs 32 GiB full),
-        //    keyframes/references, and active Turbo/LoRA schedule.
-        let p15 = json!({"prompt": "long sequence", "duration_s": 15, "turbo": true});
-        let mut w_6g = make_worker(32 * GIB, Some(6 * GIB), None);
-        let mut w_32g = make_worker(32 * GIB, None, None);
-        let (_, s_6g) = drive(&mut w_6g, "a2-h3-6g", p15.clone(), BTreeMap::new(), vec![0], 0);
-        let (_, s_32g) = drive(&mut w_32g, "a2-h3-32g", p15, BTreeMap::new(), vec![0], 0);
-        assert_eq!((s_6g.request_id.as_str(), s_6g.vram_budget_bytes, s_32g.vram_budget_bytes), ("a2-h3-6g", 6 * GIB, 32 * GIB));
-        assert!(s_6g.local_plan.activation_peak_bytes < s_32g.local_plan.activation_peak_bytes);
-        assert!(s_6g.reservation.is_some() && s_32g.reservation.is_some());
-        assert!(!s_6g.regimes.is_empty() && !s_32g.regimes.is_empty() && !s_6g.has_active_loras);
-
-        // Staged keyframe image on production `on_invoke` expands H3 admission tape vs no-keyframe.
-        let kf_path = dir.path().join("kf.png");
-        fs::write(&kf_path, [0u8; 16]).unwrap();
-        let mut kf_inputs = BTreeMap::new();
-        kf_inputs.insert("first_frame".into(), executor_api::InputFile { local: kf_path, media_type: "image/png".into(), digest: String::new(), length: 16, order: 0 });
-        let (_, s_kf) = drive(&mut w1, "a2-h3-kf", json!({"prompt": "cinematic harbor", "duration_s": 5, "turbo": false, "first_frame": "first_frame"}), kf_inputs, vec![0], 0);
-        assert!(s_kf.tape.persistent_bytes > s_w1.tape.persistent_bytes);
-        assert_ne!(s_kf.tape.op_sequence_fingerprint(), s_w1.tape.op_sequence_fingerprint());
-    }
-
-    #[test]
-    fn dat2_face_swap_and_metal_tapes_resolve_zero_unknowns_and_admit() {
-        use strassen_model::ModelPlugin as _;
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const MIB: u64 = 1024 * 1024;
-
-        // 1. Real DAT2 DryRunTape (F32 + depthwise `g != 1` convs): 0 unknowns & admitted on BOTH
-        //    CUDA fallback resolver and MetalWorkspaceResolver (N3 + N7).
-        let dat2_plugin = upscale_dat2::UpscaleDat2Plugin::new();
-        let mut dat2_slots = strassen_model::WeightSlots::new();
-        dat2_slots.insert_resource("dat2_config", Arc::new(upscale_dat2::Dat2Config::tiny_test()));
-        let dat2_tape = dat2_plugin
-            .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image(64, 64), &dat2_slots)
-            .expect("upscale-dat2 dry_run_tape");
-        assert!(dat2_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.contains("dtype=f32") && !t.contains(",g=1,"))));
-        assert!(dat2_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.contains("dtype=f32") && t.contains(",g=1,"))));
-        assert!(CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(&dat2_tape));
-
-        // 2. Real face-swap DryRunTape (YuNet + ArcFace + AdaInSwapper F32 + depthwise convs).
-        let swap_tape = face_swap::build_face_identity_dry_run_tape(
-            128, 128, face_swap::FaceIdentityEntrypoint::SwapFace,
-        );
-        assert!(swap_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv2d:") && t.contains("dtype=f32"))));
-        assert!(CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(&swap_tape));
-
-        let profile = RegimeWeightProfile { total_weight_bytes: 256 * MIB, pinned_weight_bytes: 256 * MIB, max_block_bytes: 0, tiled_activation_bytes: 0 };
-        for (name, tape) in [("dat2", &dat2_tape), ("face-swap", &swap_tape)] {
-            for (rname, res) in [
-                ("cuda-fallback", Arc::new(CudaFallbackWorkspaceResolver) as Arc<dyn WorkspaceResolver + Send + Sync>),
-                ("metal", Arc::new(MetalWorkspaceResolver) as Arc<dyn WorkspaceResolver + Send + Sync>),
-            ] {
-                let mut sess = ExecutorSession::new(ServerConfig::default()).with_test_workspace_resolver(res);
-                sess.vram_authority.get_or_create_device(0, 6 * GIB);
-                let (plan, reservation, _guard, _) = sess
-                    .prepare_and_admit_dry_run_tape(tape, profile, &[0], name, &format!("req-{name}-{rname}"))
-                    .unwrap_or_else(|e| panic!("{name} failed admission on {rname}: {e}"));
-                assert!(plan.unknowns.is_empty(), "{name} on {rname} had unknowns: {:?}", plan.unknowns);
-                assert!(reservation.reserved_bytes_per_rank[0] > 0);
-            }
-        }
-
-        // 3. MetalWorkspaceResolver admits DiT tapes with sdpa: + conv2d: + conv3d: (N7).
-        let mut metal_dit = DryRunTape::new("metal-dit");
-        metal_dit.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], strassen::tensor::DType::Bf16)
-            .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
-        metal_dit.record_op(TapeOp::new("conv2d", vec![], vec![vec![1, 32, 32, 32]], strassen::tensor::DType::Bf16)
-            .with_vendor_plan("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nhwc,dtype=bf16"));
-        let mut msess = ExecutorSession::new(ServerConfig::default())
-            .with_test_workspace_resolver(Arc::new(MetalWorkspaceResolver));
-        msess.vram_authority.get_or_create_device(0, 16 * GIB);
-        let (mplan, _, _, _) = msess
-            .prepare_and_admit_dry_run_tape(&metal_dit, profile, &[0], "dit", "req-metal-dit")
-            .expect("MetalWorkspaceResolver must admit DiT sdpa/conv2d tape");
-        assert!(mplan.unknowns.is_empty());
-    }
-
-    #[test]
-    fn admission_deduplicates_pinned_transfers_excludes_post_denoise_vae_and_walks_regime_ladder() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const MIB: u64 = 1024 * 1024;
-
-        // 1. Post-denoise companion slots (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`)
-        //    are excluded from DiT denoise admission while active companions (`connectors`) stay.
-        assert!(is_post_denoise_companion_slot("vae"));
-        assert!(is_post_denoise_companion_slot("model.audio_vae"));
-        assert!(is_post_denoise_companion_slot("vocoder"));
-        assert!(is_post_denoise_companion_slot("latent_upsampler"));
-        assert!(!is_post_denoise_companion_slot("connectors"));
-        assert!(!is_post_denoise_companion_slot("flash"));
-
-        // 2. Pinned-module transfers recorded on `DryRunTape` are NOT double-counted in
-        //    `build_invoke_admission_tape` (H3's `pinned_shared` stays in `persistent_bytes`
-        //    ONCE while `tape.transfers` retains only streamed block transfers).
-        let dir = tempfile::tempdir().unwrap();
-        let h3_hdr = dir.path().join("h3-n5.cozytensors");
-        fs::write(&h3_hdr, build_synthetic_minimax_h3_header_cbor()).unwrap();
-        let mut sess = ExecutorSession::new(ServerConfig::default())
-            .with_simulated_device_total_mem(Some(32 * GIB));
-        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        start.application = "minimax-h3".into();
-        assert!(sess.handle_command(Command::Start(start)).unwrap().ok);
-        let Command::Load(load) = sample_load_command(&h3_hdr) else { unreachable!() };
-        assert!(sess.handle_command(Command::Load(load)).unwrap().ok);
-        let (h3_tape, h3_prof) = sess.build_invoke_admission_tape(
-            "c1", 1, 0, Some(&DenoiseGeometry::video(768, 768, 17)), None,
-            &strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(32 * GIB),
-            &BTreeMap::new(),
-        ).expect("h3 admission tape");
-        assert!(
-            h3_tape.transfers.iter().all(|tr| tr.label != "pinned_shared"),
-            "pinned_shared transfer must be deduplicated out of tape.transfers (counted once in persistent_bytes)"
-        );
-        let h3_plan = DevicePrepPlan::prepare(&h3_tape, &OfflineUnknownResolver, 1);
-        if h3_prof.max_block_bytes > 0 {
-            assert!(
-                h3_plan.transfer_peak_bytes <= strassen::plan::round_up_vmm_page(h3_prof.max_block_bytes),
-                "transfer_peak_bytes ({}) must not include double-counted pinned_shared (max_block={})",
-                h3_plan.transfer_peak_bytes, h3_prof.max_block_bytes
-            );
-        }
-
-        // 3. No under-reserving TiledFallback regime step-down (`GEMINI-NEXT-2.md` §3.2): when an
-        //    untiled tape exceeds 6 GiB usable capacity, `prepare_and_admit_dry_run_tape` MUST
-        //    refuse with `ImpossibleRequest` instead of fabricating a smaller `TiledFallback`
-        //    reservation (letting `on_invoke_inner`'s genuine tighter-budget re-dry ladder run).
-        let mut big_tape = DryRunTape::new("no-under-reserving-tiled-fallback");
-        big_tape.set_persistent_bytes(1 * GIB);
-        big_tape.record_op(TapeOp::new("attn", vec![], vec![vec![1, 1024, 1024, 3072]], strassen::tensor::DType::Bf16));
-        big_tape.record_transfer("blocks.0", 512 * MIB, 0, 0);
-        let tiled_profile = RegimeWeightProfile {
-            total_weight_bytes: 12 * GIB,
-            pinned_weight_bytes: 1 * GIB,
-            max_block_bytes: 512 * MIB,
-            tiled_activation_bytes: 1 * GIB,
-        };
-        let mut ladder_sess = ExecutorSession::new(ServerConfig::default());
-        ladder_sess.vram_authority.get_or_create_device(40, 6 * GIB);
-        let err_tiled = ladder_sess
-            .prepare_and_admit_dry_run_tape(&big_tape, tiled_profile, &[40], "c1", "req-no-fake-tiled")
-            .err()
-            .expect("must NOT under-reserve via TiledFallback guess when untiled tape exceeds usable VRAM");
-        assert!(matches!(err_tiled.kind, AdmissionError::ImpossibleRequest { .. }));
-
-        let impossible_profile = RegimeWeightProfile {
-            total_weight_bytes: 20 * GIB,
-            pinned_weight_bytes: 4 * GIB,
-            max_block_bytes: 2 * GIB,
-            tiled_activation_bytes: 2 * GIB,
-        };
-        let err = ladder_sess
-            .prepare_and_admit_dry_run_tape(&big_tape, impossible_profile, &[40], "c1", "req-oom")
-            .err()
-            .expect("truly impossible job must still be refused");
-        assert!(matches!(err.kind, AdmissionError::ImpossibleRequest { .. }));
-
-        // 4. `DeviceBusy` refusal frame carries structured retryable VRAM fields for NodeScheduler queueing (§3.5).
-        let busy_frame = invoke_admission_error_to_frame(
-            DeviceAdmissionError {
-                kind: AdmissionError::DeviceBusy {
-                    rank: 0,
-                    required_bytes: 20 * GIB,
-                    usable_bytes: 12 * GIB,
-                    total_bytes: 32 * GIB,
-                },
-                gpu_id: Some(0),
-                gpu_uuid: None,
-            },
-            "req-busy-meta".into(),
-            "h3",
-            50,
-            20 * GIB,
-            Instant::now(),
-        )
-        .unwrap();
-        assert!(busy_frame.ok && busy_frame.quiescent);
-        assert_eq!(busy_frame.outcome.as_ref().map(|o| o.code.as_str()), Some("device_busy"));
-        assert_eq!(busy_frame.fields.get("retryable").and_then(Value::as_bool), Some(true));
-        assert_eq!(busy_frame.fields.get("required_vram_bytes").and_then(Value::as_u64), Some(20 * GIB));
-        assert_eq!(busy_frame.fields.get("usable_vram_bytes").and_then(Value::as_u64), Some(12 * GIB));
-        assert_eq!(busy_frame.fields.get("total_vram_bytes").and_then(Value::as_u64), Some(32 * GIB));
-    }
-
-    #[test]
-    fn p1_6_load_prewarms_default_shapes_plumbs_kernel_cache_and_reports_real_compile_ms() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct CountingWarmResolver(Arc<AtomicUsize>);
-        impl WorkspaceResolver for CountingWarmResolver {
-            fn resolve_workspace(&self, _q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution {
-                self.0.fetch_add(1, Ordering::Relaxed); strassen::telemetry::record_cudnn_compile(4_200, 1, 0, 0); strassen::plan::WorkspaceResolution::Resolved(0)
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (cache_root, hdr, queries) = (dir.path().join("kernel-cache"), dir.path().join("flux2-prewarm.cozytensors"), Arc::new(AtomicUsize::new(0)));
+        let (cache_root, hdr) = (dir.path().join("kernel-cache"), dir.path().join("flux2-load.cozytensors"));
         fs::write(&hdr, build_synthetic_flux2_header_cbor()).unwrap();
-        let mut session = ExecutorSession::new(ServerConfig { kernel_cache: Some(cache_root.clone()), ..ServerConfig::default() })
-            .with_test_workspace_resolver(Arc::new(CountingWarmResolver(Arc::clone(&queries))));
+        let mut session = ExecutorSession::new(ServerConfig { kernel_cache: Some(cache_root.clone()), ..ServerConfig::default() });
         assert_eq!(strassen::engine::default_cudnn_cache_dir(), Some(cache_root.join("cudnn_plans")));
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         start.gpu_memory_limit = Some(24 * 1024 * 1024 * 1024);
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
         let load = session.handle_command(sample_load_command(&hdr)).unwrap();
         let facts = load.facts.expect("load facts");
-        assert!(load.ok && queries.load(Ordering::Relaxed) > 0 && facts.warm_ms.unwrap_or(0.0) > 0.0 && facts.stages.iter().any(|(n, ms)| n == "prewarm_cudnn_plans" && *ms > 0.0));
+        assert!(load.ok && facts.warm_ms == Some(0.0) && facts.stages.iter().any(|(n, _)| n == "resolve_cozytensors"));
         let (mut cold_f, mut warm_f, mut conv_f) = (Frame::default(), Frame::default(), Frame::default());
         attach_invoke_telemetry(&mut cold_f, "req-c", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_compile_us: 15_750, cudnn_compiles: 1, ..Default::default() }, &[], &[], 120.0);
         attach_invoke_telemetry(&mut warm_f, "req-w", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_cache_hits: 24, ..Default::default() }, &[], &[], 80.0);
@@ -20616,24 +19098,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(!invoke_settled_failed_or_cancelled(&mk("succeeded")) && !invoke_settled_failed_or_cancelled(&mk("completed")) && !invoke_settled_failed_or_cancelled(&mk("refused")));
     }
 
+    // Owner decision (2026-12-21, tracker master `2eb14e403`): model cache is independent of
+    // request lifecycle — cancelling or failing a request must NOT eagerly evict cached model
+    // weights or pinned host weight slabs (explicit `Command::Release` handles eviction).
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
-    fn failed_and_cancelled_invoke_release_gpu_and_host_residency_at_settle_and_admit_next_run() {
+    fn failed_and_cancelled_invoke_preserves_warm_model_cache_and_pinned_host_slabs() {
         use crate::warm_cache::WarmRunnerKey;
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
-        struct FixedWsResolver(u64);
-        impl WorkspaceResolver for FixedWsResolver {
-            fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Resolved(self.0) }
-        }
         let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let (hdr_a, hdr_b) = (dir.path().join("a.cozytensors"), dir.path().join("b.cozytensors"));
         fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
         fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
         let mut session = ExecutorSession::new(ServerConfig::default())
-            .with_simulated_device_total_mem(Some(24 * GIB))
-            .with_test_workspace_resolver(Arc::new(FixedWsResolver(256 * MIB)));
+            .with_simulated_device_total_mem(Some(24 * GIB));
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         (start.application, start.gpu_memory_limit) = ("minimax-h3".into(), None);
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
@@ -20645,12 +19125,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
         assert_ne!(sha_a, sha_b);
         let key_a = WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
-        session.constructions["model-a"].warm_runner.insert(key_a.clone(), ());
+        session.constructions["model-a"].warm_runner.insert(key_a, ());
+        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
         let gpu0 = session.vram_authority.get_or_create_device(0, 24 * GIB);
-        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 21 * GIB, 21 * GIB, 16 * GIB, 1);
-        assert!(gpu0.snapshot().accounted_free_vram_bytes < 4 * GIB);
+        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 1);
+        gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 2);
         let slab_bytes = 8 * (MIB as usize);
-        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes);
+        let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
         let reg_slab = |sha: &str, b: &Arc<strassen::internal::weights::GlobalPinnedHostBudget>| {
             let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
             strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
@@ -20658,48 +19139,27 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             s
         };
         let slot_a = reg_slab(&sha_a, &host_budget);
-        assert!(host_budget.try_reserve(slab_bytes).is_none());
+        let slot_b = reg_slab(&sha_b, &host_budget);
 
-        // 1. Failed run releases warm runner, GPU authority, pinned host slabs & emits Cold report at settle.
+        // 1. Failed run leaves warm model-a & sibling model-b cached (zero eager eviction).
         assert!(session.handle_command(make_test_prepare("req-a-fail", "model-a", "generate", json!({"prompt": "storm", "duration_s": 5, "turbo": false}))).unwrap().ok);
         let Command::Invoke(mut inv_fail) = sample_invoke_command("req-a-fail", &dir.path().join("s1")) else { unreachable!() };
-        (inv_fail.construction, inv_fail.entrypoint, inv_fail.target_devices, inv_fail.display_limit) = ("model-a".into(), "generate".into(), vec![0], vec![512 * MIB]);
-        let mut wire = Vec::new();
-        let reply = session.handle_command_with_writer(Command::Invoke(inv_fail), &mut wire).unwrap().unwrap();
+        (inv_fail.construction, inv_fail.entrypoint, inv_fail.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
+        let reply = session.handle_command(Command::Invoke(inv_fail)).unwrap();
         assert_eq!(reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("failed"));
-        assert!(session.constructions["model-a"].warm_runner.residency().is_none() && !slot_a.is_present() && host_budget.used_bytes() == 0);
-        assert_eq!((gpu0.snapshot().gpu_model_count, gpu0.snapshot().model_weight_vram_bytes, gpu0.snapshot().host_ram_models_bytes), (0, 0, 0));
-        assert!(reply.resident_models.as_deref().unwrap_or(&[]).iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold));
-        let (mut rdr, mut saw_cold) = (Cursor::new(wire), false);
-        while let Some(raw) = read_frame(&mut rdr).unwrap() {
-            let f: Frame = serde_json::from_slice(&raw).unwrap();
-            if f.event == Some(Event::ResidencyReport) { saw_cold |= f.gpu_residency[0].resident_models.iter().any(|r| r.construction == "model-a" && r.tier == ResidencyTier::Cold); }
-        }
-        assert!(saw_cold);
+        assert_eq!(session.constructions["model-a"].warm_runner.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(session.constructions["model-b"].warm_runner.residency(), Some(WarmResidency::Gpu));
+        assert!(slot_a.is_present() && slot_b.is_present() && host_budget.used_bytes() == slab_bytes * 2);
 
-        // Second run immediately claims freed host RAM + 20 GiB GPU VRAM and succeeds admission.
-        let _run_b_host = host_budget.try_reserve(slab_bytes).expect("second run must claim freed host RAM");
-        session.apply_invoke_display_limit(&[], &[0]);
-        assert!(gpu0.snapshot().accounted_free_vram_bytes >= 20 * GIB);
-        let _admitted = session.vram_authority.admit_and_reserve_plan(&[0], &unit_plan(4 * GIB, 16 * GIB), "req-b", &BTreeSet::from(["model-b".to_owned()]), &[]).expect("second run must succeed");
-        drop((_admitted, _run_b_host));
-
-        // 2. Cancelled run (`hunyuan_cancel`) releases its own residency while sparing healthy siblings.
-        session.constructions["model-a"].warm_runner.insert(key_a, ());
-        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
-        gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 2);
-        gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 3);
-        let host_budget2 = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes * 2);
-        slot_a.set(Arc::new(host_budget2.try_reserve(slab_bytes).unwrap()));
-        let slot_b = reg_slab(&sha_b, &host_budget2);
+        // 2. Cancelled run leaves warm model-a & sibling model-b cached for reuse.
         assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel", "duration_s": 5, "turbo": false}))).unwrap().ok);
         assert!(session.handle_command(Command::Cancel(Cancel { request_id: "req-a-cancel".into() })).is_none());
         let Command::Invoke(mut inv_cancel) = sample_invoke_command("req-a-cancel", &dir.path().join("s2")) else { unreachable!() };
         (inv_cancel.construction, inv_cancel.entrypoint, inv_cancel.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
         let cancel_reply = session.handle_command(Command::Invoke(inv_cancel)).unwrap();
         assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
-        assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (None, Some(WarmResidency::Gpu)));
-        assert!(!slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 1 && gpu0.snapshot().model_weight_vram_bytes == 8 * GIB);
+        assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (Some(WarmResidency::Gpu), Some(WarmResidency::Gpu)));
+        assert!(slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 2);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

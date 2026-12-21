@@ -3,11 +3,8 @@
 
 use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -735,73 +732,6 @@ impl DitArchitecture for Krea2Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let d = self.config.dim;
-        let kv_d = self.config.kv_dim();
-        let ff = self.config.intermediate;
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim;
-        let seq_len = geom.total_sequence_tokens(KREA2_PIXEL_STRIDE);
-        let p = format!("transformer_blocks.{block_index}");
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin_lane = krea2_tensor_lane(lane, &format!("{p}.attn.to_q.weight"));
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            weight_key: format!("{p}.{suf}"),
-            in_features: inf,
-            out_features: outf,
-            lane: lin_lane,
-        };
-        BlockGraphSpec {
-            block_index,
-            name: p.clone(),
-            region_bytes: self.estimated_block_bytes(lane),
-            estimated_ms: if seq_len > 8192 { 22.0 } else { 6.5 },
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "zero_center_rmsnorm1_adaln".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("attn_q", "attn.to_q.weight", d, d),
-                lin("attn_k", "attn.to_k.weight", d, kv_d),
-                lin("attn_v", "attn.to_v.weight", d, kv_d),
-                lin("attn_gate", "attn.to_gate.weight", d, d),
-                BlockKernelOp::QkRmsNormRope {
-                    label: "qk_zc_rms_rope3d".into(),
-                    heads,
-                    head_dim,
-                    interleaved: true,
-                },
-                BlockKernelOp::Attention {
-                    label: "gqa_48q_12kv_sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin("attn_out", "attn.to_out.0.weight", d, d),
-                BlockKernelOp::ModulatedNorm {
-                    label: "zero_center_rmsnorm2_adaln".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("ff_gate", "ff.gate.weight", d, ff),
-                lin("ff_up", "ff.up.weight", d, ff),
-                BlockKernelOp::GatedMlpResidual {
-                    label: "swiglu_gated_res".into(),
-                    hidden_dim: d,
-                    ff_dim: ff,
-                },
-                lin("ff_down", "ff.down.weight", ff, d),
-            ],
-        }
     }
 }
 

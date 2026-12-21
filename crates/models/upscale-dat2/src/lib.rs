@@ -20,7 +20,7 @@ pub use config::{
     ART_MODEL_ID, COMPONENT_NAME, Dat2Config, PHOTO_MODEL_ID, ResiConnection, Upsampler,
     infer_dat2_config_from_component, looks_like_upscale_dat2_component,
 };
-pub use plugin::{UpscaleDat2Plugin, UpscaleDat2Session, build_dat2_dry_run_tape};
+pub use plugin::{UpscaleDat2Plugin, UpscaleDat2Session};
 pub use model::{
     AdaptiveChannelAttention, AdaptiveSpatialAttention, AimBranch, BatchNorm2d, Dat2Model,
     DatAttention, DatBlock, DynamicPosBias, ResiConv, ResidualGroup, Sgfn, SpatialAttention,

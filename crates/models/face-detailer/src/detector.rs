@@ -453,9 +453,6 @@ impl BatchNorm2d {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        if ctx.engine().is_dry_run() {
-            return Ok(ctx.alloc_like(x)?.with_layout(Layout::Nchw));
-        }
         nn::batch_norm_eval_nchw(
             ctx,
             x,
@@ -596,9 +593,6 @@ fn max_pool2d_2x2(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     }
     let h_out = h / 2;
     let w_out = w / 2;
-    if ctx.engine().is_dry_run() {
-        return Ok(ctx.alloc([b, c, h_out, w_out], x.dtype())?.with_layout(Layout::Nchw));
-    }
     let x_c = nn::contiguous(ctx, x)?;
     let vals = ctx.to_host_f32(&x_c)?;
     let mut out = vec![0.0_f32; b * c * h_out * w_out];

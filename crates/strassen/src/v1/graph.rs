@@ -866,7 +866,7 @@ impl StepGraph {
     fn run_slot(&mut self, ctx: &mut StepCtx, slot: StepGraphSlot, block_id: usize, phase_id: u16, geometry_hash: u64, mut record: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
-        if !self.enabled || ctx.engine().is_metal() || ctx.engine().is_dry_run() || ctx.has_step_verifier() {
+        if !self.enabled || ctx.engine().is_metal() {
             record(ctx)?;
             self.stats.eager_runs += 1;
             crate::v1::telemetry::inc_graph_eager();
@@ -1132,8 +1132,7 @@ struct RegimeSlot { graph: StepGraph, last_used_tick: u64 }
 /// Each regime key `K` (e.g., dense vs sparse attention, cond vs uncond CFG, stage 1 vs stage 2)
 /// owns a dedicated [`StepGraph`] with its own CUDA slot namespace so switching regimes preserves
 /// captured CUDA graphs. Structural changes in `io_tensors` ([`io_tensors_sig`]) or [`StepCtx`]
-/// state auto-invalidate only the affected regime; `Engine::dry_run()` and active
-/// [`StepVerifier`](crate::plan::StepVerifier) runs bypass eagerly without mutating warm slots.
+/// state auto-invalidate only the affected regime.
 #[derive(Debug, Clone)]
 pub struct RegimeStepGraphCache<K: Eq + Hash + Clone> {
     enabled: bool,
@@ -1227,7 +1226,7 @@ impl<K: Eq + Hash + Clone> RegimeStepGraphCache<K> {
     pub fn run_regime_block(&mut self, ctx: &mut StepCtx, regime: K, block_id: usize, phase_id: u16, io_tensors: &[&Tensor], mut f: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
-        if !self.enabled || ctx.engine().is_metal() || ctx.engine().is_dry_run() || ctx.has_step_verifier() {
+        if !self.enabled || ctx.engine().is_metal() {
             f(ctx)?;
             self.archived_stats.eager_runs += 1;
             crate::v1::telemetry::inc_graph_eager();
@@ -1288,11 +1287,8 @@ impl<K: Eq + Hash + Clone> RegimeStepGraphCache<K> {
     }
 }
 
-/// Declarative block scheduling and memory estimates for model authors.
-pub use crate::raw_graph::{
-    BlockGraphSpec, BlockKernelOp, BlockStreamSchedule, ResidencyMode, ScheduleVerification, VmmBudget,
-    build_block_stream_schedule, verify_multi_step_schedule, verify_schedule,
-};
+/// Live `varena` lookahead heuristic and WDDM TDR safety guard.
+pub use crate::raw_graph::{WDDM_TDR_GUARD_MS, recommended_varena_lookahead_depth};
 
 #[cfg(test)]
 mod tests {
@@ -2860,38 +2856,5 @@ mod tests {
         assert_eq!(cache.regime_slot_namespace(&Regime::Dense), Some(0));
         cache.clear();
         assert!(cache.is_empty());
-    }
-
-    #[test]
-    fn regime_step_graph_cache_bypasses_dry_run_and_step_verifier_without_evicting_warm_slots() {
-        use crate::kernels::SmArch;
-        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, StepVerifier};
-        use crate::v1::nn;
-
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
-        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        let mut dry_cache: RegimeStepGraphCache<&str> = RegimeStepGraphCache::new(true);
-        assert_eq!(dry_cache.max_regimes(), DEFAULT_REGIME_CACHE_CAPACITY);
-        assert_eq!(dry_cache.run_regime(&mut dry_ctx, "dense", &[&dry_x], |c| nn::silu(c, &dry_x).map(|_| ())).unwrap(), GraphRunOutcome::Eager);
-        assert!(dry_cache.is_empty() && dry_cache.stats().eager_runs == 1);
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-        let mut ctx = StepCtx::new(64 * 1024);
-        let x = ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        let mut cache: RegimeStepGraphCache<&str> = RegimeStepGraphCache::new(true);
-        for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured] {
-            ctx.begin_step();
-            assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), exp);
-        }
-        ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        ctx.begin_step();
-        assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), GraphRunOutcome::Eager);
-        assert!(ctx.finish_step_verification().is_ok());
-        ctx.begin_step();
-        assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |_| panic!("must replay")).unwrap(), GraphRunOutcome::Replayed);
-        let st = cache.stats();
-        assert_eq!((st.warmups, st.captures, st.replays, st.eager_runs), (1, 1, 1, 1));
     }
 }

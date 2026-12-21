@@ -6,8 +6,7 @@
 //!   [`Dat2Model::verify_rpe_biases`] window-orientation enforcement.
 //! - Overlap-tiled linear-ramp blending, min-16 replicate padding, multi-pass escalation, and
 //!   Lanczos-3 final resize with automatic alpha pass-through (`upscale_rgba`).
-//! - `DryRunTape` Stage-1 op recording (zero hand-rolled VRAM formulas, `cr-415`) and `TapRecorder`
-//!   oracle parity taps (`cr-420`).
+//! - `TapRecorder` oracle parity taps (`cr-420`).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -28,8 +27,6 @@ use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::plan::DryRunTape;
-use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
 use strassen_media::image::{
@@ -105,27 +102,6 @@ fn consume_inputs(inputs: UpscaleImageInput) -> Result<NormalizedUpscaleDat2Requ
     let UpscaleImageInputFields { image, resolution } = inputs.into_fields();
     let resolution = parse_resolution_str(&resolution)?;
     Ok(NormalizedUpscaleDat2Request { image, resolution })
-}
-
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one tiled FP32 [`Dat2Model::forward`]
-/// pass on `Engine::dry_run`.
-pub fn build_dat2_dry_run_tape(width: usize, height: usize, cfg: &Dat2Config) -> DryRunTape {
-    let sp = cfg.split_size.0.max(cfg.split_size.1).max(16);
-    let tile_w = width.clamp(sp, TILE).div_ceil(sp) * sp;
-    let tile_h = height.clamp(sp, TILE).div_ceil(sp) * sp;
-    strassen_model::record_dry_run_tape("upscale-dat2", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = strassen::WeightLoader::synthetic_on(
-            Arc::clone(ctx.engine()),
-            strassen::QuantLane::Bf16,
-            0,
-        )
-        .with_vram_budget(u64::MAX, 0);
-        let model = Dat2Model::from_loader(&loader, cfg.clone())?;
-        let x = ctx.alloc_persistent([1, cfg.in_chans, tile_h, tile_w], DType::F32)?;
-        let _ = model.forward(ctx, &x)?;
-        Ok(())
-    })
-    .expect("Dat2Model Engine::dry_run step")
 }
 
 /// Resident warm GPU/CPU session for `upscale-dat2`.
@@ -371,33 +347,6 @@ impl ModelPlugin for UpscaleDat2Plugin {
         &UPSCALE_MODELS_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("model")
-            .and_then(|ck| {
-                ck.header()
-                    .components()
-                    .iter()
-                    .find(|c| looks_like_upscale_dat2_component(c))
-                    .and_then(|c| infer_dat2_config_from_component(c).ok().map(|(cfg, _)| cfg))
-            })
-            .or_else(|| weights.resource::<Dat2Config>("dat2_config").map(|c| (*c).clone()))
-            .unwrap_or_else(Dat2Config::canonical_dat2);
-        let loader = strassen_model::dry_run_weight_loader(ctx.engine(), weights, &["model"], "model")?;
-        let model = Dat2Model::from_loader(&loader, cfg.clone())?;
-        let sp = cfg.split_size.0.max(cfg.split_size.1).max(16);
-        let tile_w = (geom.width as usize).clamp(sp, TILE).div_ceil(sp) * sp;
-        let tile_h = (geom.height as usize).clamp(sp, TILE).div_ceil(sp) * sp;
-        let x = ctx.alloc_persistent([1, cfg.in_chans, tile_h, tile_w], DType::F32)?;
-        let _ = model.forward(ctx, &x)?;
-        Ok(())
-    }
-
     fn wire_fields_for_entrypoint(
         &self,
         entrypoint: &str,
@@ -594,36 +543,6 @@ mod tests {
                     &meta
                 )
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn upscale_dat2_dry_run_tape_is_model_name_invariant() {
-        let cfg = Dat2Config::tiny_test();
-        let mut t1 = build_dat2_dry_run_tape(64, 64, &cfg);
-        let mut t2 = build_dat2_dry_run_tape(64, 64, &cfg);
-        t1.label = "upscale-dat2".into();
-        t2.label = "renamed-model".into();
-        assert!(!t1.ops.is_empty());
-        assert_eq!(t1.op_sequence_fingerprint(), t2.op_sequence_fingerprint());
-        let plugin_tape = ModelPlugin::build_dry_run_tape(
-            &UpscaleDat2Plugin::new(),
-            strassen::SmArch::Sm89,
-            1,
-            0,
-            &strassen::DenoiseGeometry::image(64, 64),
-            &WeightSlots::new(),
-        )
-        .expect("UpscaleDat2Plugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(
-            strassen::plan::DevicePrepPlan::prepare(
-                &plugin_tape,
-                &strassen::plan::OfflineUnknownResolver,
-                1,
-            )
-            .activation_peak_bytes
-                > 0
         );
     }
 

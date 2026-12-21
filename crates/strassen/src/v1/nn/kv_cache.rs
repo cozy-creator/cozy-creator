@@ -144,13 +144,8 @@ impl PrefixKvCache {
                 copy_into(ctx, &v_4d, &mut v_slots[layer_idx])?;
             }
             PrefixKvStorage::HostOffloaded { k_host, v_host, staged_layer, .. } => {
-                if ctx.engine().is_dry_run() {
-                    k_host[layer_idx] = vec![0u8; k_4d.byte_len()];
-                    v_host[layer_idx] = vec![0u8; v_4d.byte_len()];
-                } else {
-                    k_host[layer_idx] = download_contiguous_bytes(ctx, &k_4d)?;
-                    v_host[layer_idx] = download_contiguous_bytes(ctx, &v_4d)?;
-                }
+                k_host[layer_idx] = download_contiguous_bytes(ctx, &k_4d)?;
+                v_host[layer_idx] = download_contiguous_bytes(ctx, &v_4d)?;
                 if *staged_layer == Some(layer_idx) { *staged_layer = None; }
             }
         }
@@ -213,8 +208,6 @@ fn download_contiguous_bytes(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::SmArch;
-    use crate::v1::engine::Engine;
 
     #[test]
     fn prefix_kv_cache_placement_policy_and_validation() {
@@ -272,13 +265,8 @@ mod tests {
         }
         assert_eq!(sig_before, ctx.begin_step_with("cached", &host.io_tensors()));
 
-        // Validation & DryRun compatibility.
+        // Validation checks.
         let bad = ctx.alloc_persistent([1, kv_len, heads, hd], DType::Bf16).unwrap();
         assert!(host.store_layer(&ctx, 0, &bad, &bad).is_err() && host.load_layer(&ctx, layers).is_err());
-        let dry_ctx = StepCtx::with_engine(Engine::dry_run(SmArch::Sm89, 1, 0), 64 * 1024).unwrap();
-        let mut dry = PrefixKvCache::new(&dry_ctx, 2, kv_len, heads, hd, DType::Bf16, 6 * GIB).unwrap();
-        let (dk, dv) = (dry_ctx.alloc_persistent([1, kv_len, heads, hd], DType::Bf16).unwrap(), dry_ctx.alloc_persistent([1, kv_len, heads, hd], DType::Bf16).unwrap());
-        dry.store_layer(&dry_ctx, 0, &dk, &dv).unwrap();
-        assert_eq!(dry.load_layer(&dry_ctx, 0).unwrap().0.shape(), [1, kv_len, heads, hd]);
     }
 }

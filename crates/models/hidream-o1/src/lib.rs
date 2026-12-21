@@ -42,7 +42,7 @@ pub use config::{
     HIDREAM_O1_SUBJECT_SHIFT, HIDREAM_O1_T_EPS, HIDREAM_O1_TMS_TOKEN, HIDREAM_O1_UNCONDITIONAL,
     HIDREAM_O1_UNUSED_LM_HEAD_KEY, HIDREAM_O1_VISION_END_TOKEN, HIDREAM_O1_VISION_START_TOKEN,
     HiDreamO1Config, HiDreamO1Model, HiDreamO1TextConfig, HiDreamO1Variant, HiDreamO1VisionConfig,
-    build_hidream_o1_step_tape, default_guidance, default_steps, hidream_o1_tensor_quantizable,
+    default_guidance, default_steps, hidream_o1_tensor_quantizable,
     looks_like_hidream_o1_component, parse_aspect_ratio_f64, resolve_hidream_o1_size,
 };
 pub use layout::{

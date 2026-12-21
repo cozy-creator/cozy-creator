@@ -870,35 +870,6 @@ impl ModelPlugin for HunyuanImage3Plugin {
         &HUNYUAN_IMAGE_3_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component(crate::COMPONENT_NAME).ok())
-            .and_then(|c| HunyuanImage3Config::from_component(c).ok())
-            .unwrap_or_else(HunyuanImage3Config::distil);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            crate::COMPONENT_NAME,
-        )?;
-        let patch_px = (cfg.vae_downsample_factor.0 * cfg.patch_size).max(1) as u32;
-        let seq = geom.total_sequence_tokens(patch_px);
-        Ok(crate::moe_transformer::HunyuanImage3Transformer::dry_run_step(
-            &cfg,
-            ctx,
-            geom.batch.max(1),
-            seq,
-            &loader,
-        )?)
-    }
-
     fn load_session(
         &self,
         engine: Arc<Engine>,
@@ -1097,9 +1068,7 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::build_hunyuan_step_tape;
     use cozy_plugin_spec::SchemaError;
-    use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
 
     #[test]
@@ -1249,44 +1218,6 @@ mod tests {
             resolve_hunyuan_effective_target_size(None, false, Some((1920, 1080))),
             None
         );
-    }
-
-    #[test]
-    fn dry_run_tape_models_moe_max_active_experts_dynamic_bound() {
-        let cfg = HunyuanImage3Config::distil();
-        let tape = build_hunyuan_step_tape(&cfg, 1, 4096);
-        let moe_bound = tape
-            .ops
-            .iter()
-            .find_map(|op| op.dynamic_bound.as_ref())
-            .expect("Hunyuan DryRunTape must declare DynamicBound::MaxActiveExperts");
-        match moe_bound {
-            DynamicBound::MaxActiveExperts {
-                routed_experts,
-                max_active_experts,
-                bytes_per_expert,
-            } => {
-                assert_eq!(*routed_experts, 8);
-                assert_eq!(*max_active_experts, 64);
-                assert!(*bytes_per_expert > 0);
-            }
-            other => panic!("expected MaxActiveExperts dynamic bound, got {other:?}"),
-        }
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        assert!(plan.activation_peak_bytes > 0);
-        assert!(plan.dynamic_bound_peak_bytes > 0);
-        assert!(plan.persistent_state_bytes > 0);
-        let plugin_tape = HunyuanImage3Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("HunyuanImage3Plugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(DevicePrepPlan::prepare(&plugin_tape, &OfflineUnknownResolver, 1).activation_peak_bytes > 0);
     }
 
     #[test]

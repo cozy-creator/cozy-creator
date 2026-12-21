@@ -8,10 +8,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strassen::diffusion::TimestepSchedule;
-use strassen::plan::{
-    DevicePrepPlan, DryRunTape, DynamicBound, StepVerificationMode, StepVerificationReport,
-    StepVerifier,
-};
 use strassen::{DType, StepCtx, Tensor};
 
 use crate::ctx::RunCtx;
@@ -168,122 +164,15 @@ pub struct DenoiseStats {
     pub previews_emitted: usize,
 }
 
-/// Schedule configuring live [`StepVerifier`] checks inside [`DenoiseLoop::run`] (`cr-415`).
-///
-/// Always verifies step `0` (eager warmup) and every declared regime-transition step (collected
-/// automatically from [`DynamicBound::RegimeTransition`] entries on `default_tape` and/or added
-/// explicitly via [`Self::with_regime_transition`] / [`Self::with_regime_transition_plan`]).
-#[derive(Debug, Clone)]
-pub struct StepVerifierSchedule {
-    pub default_tape: DryRunTape,
-    pub default_plan: DevicePrepPlan,
-    pub rank: usize,
-    pub transition_steps: BTreeMap<usize, Option<(DryRunTape, DevicePrepPlan)>>,
-    /// Explicit enforcement mode override; `None` inherits [`strassen::StepCtx::step_verification_mode`].
-    pub mode: Option<StepVerificationMode>,
-}
-
-impl StepVerifierSchedule {
-    /// Construct a rank-0 live verification schedule from `(tape, plan)`, automatically
-    /// registering any [`DynamicBound::RegimeTransition`] `transition_step` declared on `tape`.
-    pub fn new(tape: DryRunTape, plan: DevicePrepPlan) -> Self {
-        Self::for_rank(tape, plan, 0)
-    }
-
-    /// Construct a rank-specific live verification schedule from `(tape, plan, rank)`.
-    pub fn for_rank(tape: DryRunTape, plan: DevicePrepPlan, rank: usize) -> Self {
-        let mut transition_steps = BTreeMap::new();
-        for op in &tape.ops {
-            if let Some(DynamicBound::RegimeTransition {
-                transition_step, ..
-            }) = op.dynamic_bound
-                && transition_step > 0
-            {
-                transition_steps.insert(transition_step, None);
-            }
-        }
-        Self {
-            default_tape: tape,
-            default_plan: plan,
-            rank,
-            transition_steps,
-            mode: None,
-        }
-    }
-
-    /// Override the [`StepVerificationMode`] for verifiers built from this schedule.
-    pub fn with_mode(mut self, mode: StepVerificationMode) -> Self {
-        self.mode = Some(mode);
-        self
-    }
-
-    /// Also verify `step_index` against `(default_tape, default_plan)`.
-    pub fn with_regime_transition(mut self, step_index: usize) -> Self {
-        self.transition_steps.entry(step_index).or_insert(None);
-        self
-    }
-
-    /// Verify `step_index` against a dedicated regime-specific `(tape, plan)` pair.
-    pub fn with_regime_transition_plan(
-        mut self,
-        step_index: usize,
-        tape: DryRunTape,
-        plan: DevicePrepPlan,
-    ) -> Self {
-        self.transition_steps
-            .insert(step_index, Some((tape, plan)));
-        self
-    }
-
-    fn verifier_for_step(
-        &self,
-        step_index: usize,
-        ctx_mode: StepVerificationMode,
-    ) -> Option<StepVerifier> {
-        let eff_mode = match (self.mode, ctx_mode) {
-            (_, StepVerificationMode::Strict) | (Some(StepVerificationMode::Strict), _) => {
-                StepVerificationMode::Strict
-            }
-            (Some(m), _) => m,
-            (None, m) => m,
-        };
-        if let Some(override_pair) = self.transition_steps.get(&step_index) {
-            return match override_pair {
-                Some((tape, plan)) => Some(
-                    StepVerifier::for_rank(tape, plan, self.rank)
-                        .with_mode(eff_mode)
-                        .with_schedule_step(step_index as u64),
-                ),
-                None => Some(
-                    StepVerifier::for_rank(&self.default_tape, &self.default_plan, self.rank)
-                        .with_mode(eff_mode)
-                        .with_schedule_step(step_index as u64),
-                ),
-            };
-        }
-        if step_index == 0 {
-            return Some(
-                StepVerifier::for_rank(&self.default_tape, &self.default_plan, self.rank)
-                    .with_mode(eff_mode)
-                    .with_schedule_step(step_index as u64),
-            );
-        }
-        None
-    }
-}
-
 /// Unified denoising loop driver providing `SlotPool`, `StepYieldGate` preemption, cooperative
-/// cancellation, 1-based (and multi-image batch-offset) progress reporting, live
-/// `LatentRgbPreviewer` previews, and real anti-cheat [`StepVerifier`] enforcement on step 0 and
-/// regime transitions by construction.
+/// cancellation, 1-based (and multi-image batch-offset) progress reporting, and live
+/// `LatentRgbPreviewer` previews by construction.
 pub struct DenoiseLoop {
     config: DenoiseConfig,
     slots: SlotPool,
     previewer: Option<LatentRgbPreviewer>,
     step_offset: usize,
     total_steps_all: Option<usize>,
-    verifier: Option<StepVerifierSchedule>,
-    verification_reports: Vec<StepVerificationReport>,
 }
 
 impl Default for DenoiseLoop {
@@ -300,39 +189,7 @@ impl DenoiseLoop {
             previewer: None,
             step_offset: 0,
             total_steps_all: None,
-            verifier: None,
-            verification_reports: Vec::new(),
         }
-    }
-
-    /// Attach a real live [`StepVerifier`] backed by `(tape, plan)` (rank 0) enforced on step 0
-    /// and any declared [`DynamicBound::RegimeTransition`] step (`cr-415`).
-    pub fn with_step_verifier(mut self, tape: DryRunTape, plan: DevicePrepPlan) -> Self {
-        self.verifier = Some(StepVerifierSchedule::new(tape, plan));
-        self
-    }
-
-    /// Attach a rank-specific live [`StepVerifier`] backed by `(tape, plan, rank)` (`cr-415`).
-    pub fn with_step_verifier_for_rank(
-        mut self,
-        tape: DryRunTape,
-        plan: DevicePrepPlan,
-        rank: usize,
-    ) -> Self {
-        self.verifier = Some(StepVerifierSchedule::for_rank(tape, plan, rank));
-        self
-    }
-
-    /// Attach a custom [`StepVerifierSchedule`] (including optional per-regime plans).
-    pub fn with_step_verifier_schedule(mut self, schedule: StepVerifierSchedule) -> Self {
-        self.verifier = Some(schedule);
-        self
-    }
-
-    /// Live [`StepVerificationReport`]s captured during the most recent [`Self::run`] call.
-    #[inline]
-    pub fn verification_reports(&self) -> &[StepVerificationReport] {
-        &self.verification_reports
     }
 
     /// Attach a pre-existing fixed-VA [`SlotPool`] (e.g. persisted on a warm [`crate::ModelSession`]
@@ -419,7 +276,6 @@ impl DenoiseLoop {
         R: FnMut(&mut RunCtx<'_>) -> strassen::Result<()>,
     {
         let total_steps = schedule.steps();
-        self.verification_reports.clear();
         if total_steps == 0 {
             return Ok(DenoiseStats::default());
         }
@@ -453,34 +309,7 @@ impl DenoiseLoop {
                 slot_pool_epoch: self.slots.epoch(),
             };
 
-            let verifier_attached = if let Some(verifier) = self
-                .verifier
-                .as_ref()
-                .and_then(|sched| sched.verifier_for_step(step_index, ctx.step_ctx().step_verification_mode()))
-            {
-                ctx.step_ctx().attach_step_verifier(verifier);
-                true
-            } else {
-                false
-            };
-
-            let step_out = match step_fn(ctx, &mut self.slots, &step_info) {
-                Ok(out) => out,
-                Err(err) => {
-                    if verifier_attached {
-                        let _ = ctx.step_ctx().detach_step_verifier();
-                    }
-                    return Err(err);
-                }
-            };
-
-            if verifier_attached {
-                let report = ctx
-                    .step_ctx()
-                    .finish_step_verification()
-                    .map_err(|failure| ModelError::Strassen(failure.into()))?;
-                self.verification_reports.push(report);
-            }
+            let step_out = step_fn(ctx, &mut self.slots, &step_info)?;
 
             let step_1based = step_index + 1;
             let global_step = self.step_offset.saturating_add(step_1based);
@@ -623,156 +452,5 @@ mod tests {
             got_previews,
             vec![(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)]
         );
-    }
-
-    #[test]
-    fn denoise_loop_live_step_verifier_passes_step0_and_regime_transition_and_catches_cheating() {
-        use strassen::plan::{DynamicBound, MapWorkspaceResolver};
-        use strassen::{Engine, QuantLane, SmArch, WeightLoader, nn};
-
-        let run_step_ops = |s: &StepCtx, lin: &nn::Linear, x: &mut Tensor, sparse_regime: bool| {
-            s.begin_step();
-            s.scope(|sc| {
-                let h = lin.forward(sc, x)?;
-                let act = if sparse_regime {
-                    nn::gelu_tanh(sc, &h)?
-                } else {
-                    nn::silu(sc, &h)?
-                };
-                nn::add_in_place(sc, x, &act)
-            })
-        };
-
-        // 1. Record real Engine::dry_run tape declaring a RegimeTransition at step 2.
-        let tape = crate::record_dry_run_tape("denoise-loop-test", SmArch::Sm89, 1, 0, |dry_ctx| {
-            let wl = WeightLoader::synthetic_on(Arc::clone(dry_ctx.engine()), QuantLane::Bf16, 7);
-            let lin = wl.linear("proj", 32, 32)?;
-            let mut x = dry_ctx.alloc_persistent([1, 16, 32], DType::Bf16)?;
-            dry_ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
-                regime_name: "sparse_step2".into(),
-                transition_step: 2,
-                worst_case_batch: 1,
-                extra_bytes: 0,
-            });
-            run_step_ops(dry_ctx, &lin, &mut x, false)?;
-            Ok(())
-        })
-        .unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-        assert!(plan.activation_peak_bytes > 0);
-
-        // 2. Real CPU DenoiseLoop over 3 steps (step 0 dense + step 2 regime transition) PASSES.
-        let engine = Engine::cpu(SmArch::Sm89);
-        engine.set_step_verification_mode(StepVerificationMode::Strict);
-        let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 7);
-        let lin = wl.linear("proj", 32, 32).unwrap();
-        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-        let schedule = TimestepSchedule::linear(3);
-        let mut denoiser =
-            DenoiseLoop::new(DenoiseConfig::default()).with_step_verifier(tape.clone(), plan.clone());
-        {
-            let mut ctx = harness.ctx().unwrap();
-            let mut x = ctx.step_ctx().alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-            let stats = denoiser
-                .run(
-                    &mut ctx,
-                    &schedule,
-                    |_c| Ok(0),
-                    |_c| Ok(()),
-                    |c, _slots, step| {
-                        run_step_ops(c.step_ctx(), &lin, &mut x, step.step_index >= 2)?;
-                        Ok(DenoiseStepOutput::default())
-                    },
-                )
-                .expect("matching real CPU DenoiseLoop must pass StepVerifier on step 0 and regime step 2");
-            assert_eq!(stats.steps_completed, 3);
-            assert!(!ctx.step_ctx().has_step_verifier());
-        }
-        assert_eq!(
-            denoiser.verification_reports().len(),
-            2,
-            "must verify step 0 and regime-transition step 2"
-        );
-        assert_eq!(
-            denoiser.verification_reports()[0].observed_op_fingerprint,
-            denoiser.verification_reports()[0].expected_op_fingerprint
-        );
-        assert!(denoiser.verification_reports()[0].observed_bytes <= denoiser.verification_reports()[0].planned_bytes);
-
-        // 3. Anti-cheat negative test A: extra unrecorded op on step 0 MUST fail loudly!
-        let mut denoiser_bad_op =
-            DenoiseLoop::new(DenoiseConfig::default()).with_step_verifier(tape.clone(), plan.clone());
-        {
-            let mut ctx = harness.ctx().unwrap();
-            let mut x = ctx.step_ctx().alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-            let err = denoiser_bad_op
-                .run(
-                    &mut ctx,
-                    &schedule,
-                    |_c| Ok(0),
-                    |_c| Ok(()),
-                    |c, _slots, step| {
-                        run_step_ops(c.step_ctx(), &lin, &mut x, false)?;
-                        if step.step_index == 0 {
-                            let _ = nn::silu(c.step_ctx(), &x)?;
-                        }
-                        Ok(DenoiseStepOutput::default())
-                    },
-                )
-                .expect_err("extra undeclared op must fail live StepVerifier");
-            assert!(
-                err.to_string().contains("op_mismatch") || err.to_string().contains("op count mismatch"),
-                "expected honest op mismatch failure, got: {err}"
-            );
-            assert!(!ctx.step_ctx().has_step_verifier());
-        }
-
-        // 4. Anti-cheat negative test B: unbudgeted scratch overshoot on regime transition step 2
-        //    MUST STILL fail loudly (never clamped or bypassed by RegimeTransition!).
-        let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-        let mut denoiser_bad_mem =
-            DenoiseLoop::new(DenoiseConfig::default()).with_step_verifier(tape.clone(), plan.clone());
-        {
-            let mut ctx = harness.ctx().unwrap();
-            let mut x = ctx.step_ctx().alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-            let err = denoiser_bad_mem
-                .run(
-                    &mut ctx,
-                    &schedule,
-                    |_c| Ok(0),
-                    |_c| Ok(()),
-                    |c, _slots, step| {
-                        run_step_ops(c.step_ctx(), &lin, &mut x, step.step_index >= 2)?;
-                        if step.step_index == 2 {
-                            c.step_ctx()
-                                .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))?;
-                        }
-                        Ok(DenoiseStepOutput::default())
-                    },
-                )
-                .expect_err("unbudgeted memory overshoot on regime step must fail StepVerifier");
-            assert!(
-                err.to_string().contains("step verification failed"),
-                "expected honest StepVerifier memory failure, got: {err}"
-            );
-            assert!(!ctx.step_ctx().has_step_verifier());
-        }
-
-        // 5. Error inside step_fn cleanly detaches StepVerifier without leaking active state.
-        let mut denoiser_err =
-            DenoiseLoop::new(DenoiseConfig::default()).with_step_verifier(tape, plan);
-        {
-            let mut ctx = harness.ctx().unwrap();
-            let _ = denoiser_err
-                .run(
-                    &mut ctx,
-                    &schedule,
-                    |_c| Ok(0),
-                    |_c| Ok(()),
-                    |_c, _slots, _step| Err(ModelError::Cancelled),
-                )
-                .unwrap_err();
-            assert!(!ctx.step_ctx().has_step_verifier());
-        }
     }
 }

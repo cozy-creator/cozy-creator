@@ -271,8 +271,7 @@ impl QuantKernelCapabilities {
         }
     }
 
-    /// Full architectural quantized kernel capabilities derived from `arch.spec()` for
-    /// values-free `Engine::dry_run` memory planning (no live CUDA sidecar required).
+    /// Full architectural quantized kernel capabilities derived from `arch.spec()`.
     pub const fn for_arch(arch: SmArch) -> Self {
         let spec = arch.spec();
         Self {

@@ -22,6 +22,7 @@ use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::{WeightTensor, is_row_concatenable_lane};
 use crate::{Error, Result};
 
+#[cfg(feature = "cuda")]
 use crate::ops::{
     Int8GemmBackend, QuantKernelCapabilities, W4a8ExecPath, select_fp8_gemm_family_for_shape,
     select_int8_gemm_backend, select_w4a8_exec_path,
@@ -213,15 +214,6 @@ pub struct Linear {
 }
 
 impl Linear {
-    /// Canonical `StepVerifier` / `DryRunTape` op name for this [`Linear`].
-    #[inline]
-    fn verified_op_name(&self) -> &'static str {
-        if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) {
-            "linear_quant"
-        } else {
-            "linear"
-        }
-    }
 
     /// Canonical module name used for [`crate::v1::adapter::LoraSet`] lookup.
     #[inline]
@@ -449,8 +441,7 @@ impl Linear {
                 && select_fp8_gemm_family_for_shape(arch, cuda.ops().has_fp8_gemm(), rows, self.out_features).is_some()
                 && self.resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise).ok().flatten().is_some_and(|(_, ws)| ws.is_some());
         }
-        ctx.engine().is_dry_run()
-            && select_fp8_gemm_family_for_shape(arch, arch.spec().has_fp8_tc, rows, self.out_features).is_some()
+        false
     }
 
     /// Execute `[..., in_features] -> [..., out_features]` directly from pre-quantized rowwise FP8
@@ -509,7 +500,7 @@ impl Linear {
             )));
         }
 
-        let _verify = ctx.enter_verified_op("linear_quant", &[out]);
+        ctx.note_op_writes(&[out]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -567,7 +558,6 @@ impl Linear {
             return Ok(());
         }
 
-        if ctx.record_dry_run_op("linear_quant", &[q_act, act_scales], &[out], None) { return Ok(()); }
         let _ = (k, m);
         Err(Error::Unsupported(format!(
             "Linear {:?} forward_prequantized_fp8_into requires CUDA",
@@ -684,38 +674,8 @@ impl Linear {
                 }
             }
         }
-        if ctx.engine().is_dry_run() && self.weight.concat_info().is_none() {
-            let arch = ctx.engine().arch();
-            if self.resolved_effective_lane(ctx.quant_policy(), arch)
-                == Some(QuantLane::W4A8ConvRot)
-            {
-                let k = self.in_features;
-                let n = self.out_features;
-                if k.is_multiple_of(256)
-                    && n >= 8
-                    && n.is_multiple_of(8)
-                    && matches!(
-                        select_w4a8_exec_path(
-                            arch,
-                            chunk_rows,
-                            k,
-                            DEFAULT_AUTO_GEMM_CONFIG,
-                            arch.spec().has_int8_tc,
-                            QuantKernelCapabilities::for_arch(arch),
-                        ),
-                        Some(W4a8ExecPath::UnpackToInt8(_))
-                    )
-                {
-                    let levels = ctx.alloc([n, k], DType::I8)?;
-                    return Ok(PreparedW4a8Weight {
-                        weight_name: self.name().to_owned(),
-                        out_features: n,
-                        in_features: k,
-                        levels: Some(levels),
-                    });
-                }
-            }
-        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (ctx, chunk_rows);
         Ok(PreparedW4a8Weight::none())
     }
 
@@ -909,8 +869,7 @@ impl Linear {
             gate_mode,
             residual_in_out,
         )? {
-            ctx.record_verified_op(self.verified_op_name(), &[residual_in_out]);
-            ctx.record_verified_op("gate_residual_in_place", &[residual_in_out]);
+            ctx.note_op_writes(&[residual_in_out]);
             return Ok(());
         }
 
@@ -966,7 +925,6 @@ impl Linear {
         )?;
 
         ctx.scope(|s| {
-            let _suppress = s.suppress_verified_ops();
             let can_fuse_quant_prologue =
                 can_fuse_quant_prologue_for_lane(QuantLane::Fp8Rowwise, prologue);
             let x_for_gemm = if can_fuse_quant_prologue {
@@ -1141,19 +1099,6 @@ impl Linear {
             return Ok(quantize_cached_cuda(ctx, cuda, x, m, k, scheme, prologue, can_insert)?.map(|c| (effective_lane, c)));
         }
 
-        if ctx.engine().is_dry_run() {
-            if !matches!(prologue, LinearPrologue::None) && (self.has_active_loras(ctx.loras()) || !can_fuse_quant_prologue_for_lane(effective_lane, prologue)) {
-                return Ok(None);
-            }
-            let eligible = match scheme {
-                QuantScheme::Int8ConvRot => int8_prequant_eligible(arch, x.dtype(), m, k, QuantKernelCapabilities::for_arch(arch)),
-                QuantScheme::Fp8Rowwise => fp8_prequant_eligible(arch, x.dtype(), m, self.out_features, k, arch.spec().has_fp8_tc, true),
-                QuantScheme::Nvfp4 | QuantScheme::Fp8Tensorwise => false,
-            };
-            if !eligible { return Ok(None); }
-            return Ok(quantize_cached_dry_run(ctx, x, m, k, scheme, prologue, can_insert)?.map(|c| (effective_lane, c)));
-        }
-
         let key = QuantActKey::from_tensor(x, scheme, scheme.default_rotation_tag(), prologue_cache_tag(prologue));
         if !can_insert { return Ok(ctx.quant_act_cache().get(&key).map(|c| (effective_lane, c))); }
         let (cached, _) = ctx.quant_act_cache().get_or_quantize(key, || {
@@ -1177,8 +1122,7 @@ impl Linear {
         cached_quant: Option<&(QuantLane, CachedQuantAct)>,
         out: &mut Tensor,
     ) -> Result<()> {
-        let op = self.verified_op_name();
-        let _verify = ctx.enter_verified_op(op, &[out]);
+        ctx.note_op_writes(&[out]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -1198,114 +1142,8 @@ impl Linear {
             return self.forward_metal_into(ctx, x, prologue, out);
         }
 
-        if ctx.engine().is_dry_run() {
-            return self.forward_dry_run_into_inner(ctx, op, x, &prologue, w4a8, cached_quant, out);
-        }
-
         let _ = (w4a8, cached_quant);
         self.forward_cpu_into(ctx, x, prologue, out)
-    }
-
-    fn forward_dry_run_into_inner(
-        &self,
-        ctx: &StepCtx,
-        op: &str,
-        x: &Tensor,
-        prologue: &LinearPrologue<'_>,
-        pre_unpacked_w4a8: Option<&PreparedW4a8Weight>,
-        cached_quant: Option<&(QuantLane, CachedQuantAct)>,
-        out: &mut Tensor,
-    ) -> Result<()> {
-        let arch = ctx.engine().arch();
-        let k = self.in_features;
-        let n = self.out_features;
-        let m = if n > 0 { out.numel() / n } else { 0 };
-        let caps = QuantKernelCapabilities::for_arch(arch);
-        let needs_w4a8_unpack = |lane: QuantLane| {
-            lane == QuantLane::W4A8ConvRot
-                && pre_unpacked_w4a8.is_none_or(|p| p.levels.is_none())
-                && k.is_multiple_of(256)
-                && n >= 8
-                && n.is_multiple_of(8)
-                && matches!(
-                    select_w4a8_exec_path(
-                        arch,
-                        m,
-                        k,
-                        DEFAULT_AUTO_GEMM_CONFIG,
-                        arch.spec().has_int8_tc,
-                        caps,
-                    ),
-                    Some(W4a8ExecPath::UnpackToInt8(_))
-                )
-        };
-        ctx.scope(|s| {
-            if let Some((lane, c)) = cached_quant
-                && c.is_live()
-            {
-                let _levels = if needs_w4a8_unpack(*lane) {
-                    Some(s.alloc([n, k], DType::I8)?)
-                } else {
-                    None
-                };
-                s.record_dry_run_op(op, &[x], &[out], None);
-                return Ok(());
-            }
-            if m > 0
-                && k > 0
-                && let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch)
-            {
-                let can_fuse = can_fuse_quant_prologue_for_lane(effective_lane, prologue);
-                let _x_pro = if !can_fuse && !matches!(prologue, LinearPrologue::None) {
-                    Some(s.alloc([m, k], x.dtype())?)
-                } else {
-                    None
-                };
-                match effective_lane {
-                    QuantLane::Int8ConvRot => {
-                        let _q = s.alloc([m, k], DType::I8)?;
-                        let _sc = s.alloc([m], DType::F32)?;
-                    }
-                    QuantLane::Fp8Rowwise => {
-                        let _q = s.alloc([m, k], DType::Fp8E4m3)?;
-                        let _sc = s.alloc([m], DType::F32)?;
-                    }
-                    QuantLane::Fp8Tensorwise => {
-                        let _q = s.alloc([m, k], DType::Fp8E4m3)?;
-                        if fp8_tensorwise_uses_scalar_cublas(
-                            m,
-                            n,
-                            k,
-                            out.dtype() == DType::Bf16,
-                            matches!(x.dtype(), DType::Bf16 | DType::Fp16),
-                            self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16),
-                        ) {
-                            let _sc = s.alloc([1], DType::F32)?;
-                        } else {
-                            let _sc = s.alloc([m], DType::F32)?;
-                            let _ws = s.alloc([n], DType::F32)?;
-                        }
-                    }
-                    QuantLane::W4A8ConvRot => {
-                        let _q = s.alloc([m, k], DType::I8)?;
-                        let _sc = s.alloc([m], DType::F32)?;
-                        if needs_w4a8_unpack(effective_lane) {
-                            let _levels = s.alloc([n, k], DType::I8)?;
-                        }
-                    }
-                    QuantLane::SvdqNvfp4 if k >= 16 => {
-                        let _act_packed = s.alloc([m, k / 2], DType::U8)?;
-                        let _ascales = s.alloc([m, k / 16], DType::U8)?;
-                    }
-                    QuantLane::SvdqNvfp4
-                    | QuantLane::Nvfp4
-                    | QuantLane::Bf16
-                    | QuantLane::Fp16 => {}
-                }
-            }
-            s.record_dry_run_op(op, &[x], &[out], None);
-            Ok(())
-        })
     }
 
     #[cfg(feature = "metal")]
@@ -2711,6 +2549,7 @@ impl Linear {
 }
 
 #[inline]
+#[cfg(feature = "cuda")]
 fn int8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, k: usize, caps: QuantKernelCapabilities) -> bool {
     matches!(dtype, DType::Bf16 | DType::Fp16)
         && matches!(
@@ -2720,27 +2559,12 @@ fn int8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, 
 }
 
 #[inline]
+#[cfg(feature = "cuda")]
 fn fp8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, n: usize, k: usize, has_fp8_gemm: bool, has_fp8_quantize: bool) -> bool {
     matches!(dtype, DType::Bf16 | DType::Fp16)
         && has_fp8_quantize
         && m > 0 && k > 0 && k.is_multiple_of(16) && k <= 32_768
         && select_fp8_gemm_family_for_shape(arch, has_fp8_gemm, m.max(1), n).is_some()
-}
-
-fn quantize_cached_dry_run(
-    ctx: &StepCtx, x: &Tensor, m: usize, k: usize, scheme: QuantScheme, prologue: &LinearPrologue<'_>, can_insert: bool,
-) -> Result<Option<CachedQuantAct>> {
-    let key = QuantActKey::from_tensor(x, scheme, scheme.default_rotation_tag(), prologue_cache_tag(prologue));
-    if !can_insert { return Ok(ctx.quant_act_cache().get(&key)); }
-    let q_dtype = match scheme {
-        QuantScheme::Int8ConvRot => DType::I8,
-        QuantScheme::Fp8Rowwise | QuantScheme::Fp8Tensorwise => DType::Fp8E4m3,
-        QuantScheme::Nvfp4 => DType::U8,
-    };
-    let (cached, _) = ctx.quant_act_cache().get_or_quantize(key, || {
-        Ok(CachedQuantAct::new(ctx.alloc([m, k], q_dtype)?, ctx.alloc([m], DType::F32)?, Some(ctx.scratch().current_epoch()), x.scratch_epoch()))
-    })?;
-    Ok(Some(cached))
 }
 
 #[cfg(feature = "cuda")]
@@ -2756,7 +2580,6 @@ fn quantize_cached_cuda(
         let q_act = ctx.alloc([m, k], if scheme == QuantScheme::Int8ConvRot { DType::I8 } else { DType::Fp8E4m3 })?;
         let act_scales = ctx.alloc([m], DType::F32)?;
         ctx.scope(|s| {
-            let _suppress = s.suppress_verified_ops();
             let x_c = contiguous(s, x)?;
             let qp = build_cozy_int8_prologue(s, cuda, prologue, m, k)?;
             match scheme {
@@ -3313,7 +3136,7 @@ mod tests {
         use crate::v1::engine::Engine;
         use crate::v1::graph::{GraphKey, StepGraph};
 
-        // 1. CPU & DryRun: 3 sibling Linear::forward and Linear::forward_into calls (to_q/to_k/to_v)
+        // 1. CPU: 3 sibling Linear::forward and Linear::forward_into calls (to_q/to_k/to_v)
         //    reading the same input x automatically share QuantActCache (misses == 1, hits >= 2)
         //    without any caller-side preparation.
         for lane in [
@@ -3321,67 +3144,61 @@ mod tests {
             QuantLane::W4A8ConvRot,
             QuantLane::Fp8Rowwise,
         ] {
-            for is_dry_run in [false, true] {
-                let eng = if is_dry_run {
-                    Engine::dry_run(SmArch::Sm120, 1, 0)
-                } else {
-                    Engine::cpu(SmArch::Sm120)
-                };
-                let loader = WeightLoader::synthetic_on(Arc::clone(&eng), lane, 99);
-                let to_q = loader.linear_bias("attn.to_q", 256, 64).unwrap();
-                let to_k = loader.linear("attn.to_k", 256, 32).unwrap();
-                let to_v = loader.linear_bias("attn.to_v", 256, 32).unwrap();
+            let eng = Engine::cpu(SmArch::Sm120);
+            let loader = WeightLoader::synthetic_on(Arc::clone(&eng), lane, 99);
+            let to_q = loader.linear_bias("attn.to_q", 256, 64).unwrap();
+            let to_k = loader.linear("attn.to_k", 256, 32).unwrap();
+            let to_v = loader.linear_bias("attn.to_v", 256, 32).unwrap();
 
-                let ctx = StepCtx::with_engine(Arc::clone(&eng), 2 * 1024 * 1024).unwrap();
-                ctx.begin_step();
-                let x = ctx.alloc_persistent([8, 256], DType::Bf16).unwrap();
+            let ctx = StepCtx::with_engine(Arc::clone(&eng), 2 * 1024 * 1024).unwrap();
+            ctx.begin_step();
+            let x = ctx.alloc_persistent([8, 256], DType::Bf16).unwrap();
 
-                // (a) 3 sibling Linear::forward calls inside a scope: 1 miss, 2 hits.
-                ctx.scope(|s| {
-                    let _q = to_q.forward(s, &x)?;
-                    let _k = to_k.forward(s, &x)?;
-                    let _v = to_v.forward(s, &x)?;
-                    let st = s.quant_act_cache().stats();
-                    assert_eq!(
-                        (st.misses, st.inserts, st.hits),
-                        (1, 1, 2),
-                        "forward lane={lane:?} dry_run={is_dry_run}"
-                    );
-                    Ok(())
-                })
-                .unwrap();
-                assert!(ctx.quant_act_cache().is_empty());
+            // (a) 3 sibling Linear::forward calls inside a scope: 1 miss, 2 hits.
+            ctx.scope(|s| {
+                let _q = to_q.forward(s, &x)?;
+                let _k = to_k.forward(s, &x)?;
+                let _v = to_v.forward(s, &x)?;
+                let st = s.quant_act_cache().stats();
+                assert_eq!(
+                    (st.misses, st.inserts, st.hits),
+                    (1, 1, 2),
+                    "forward lane={lane:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(ctx.quant_act_cache().is_empty());
 
-                // (b) 3 sibling Linear::forward_into calls inside a fresh scope: +1 miss, +2 hits.
-                let before = ctx.quant_act_cache().stats();
-                ctx.scope(|s| {
-                    let mut q = s.alloc([8, 64], DType::Bf16)?;
-                    let mut k = s.alloc([8, 32], DType::Bf16)?;
-                    let mut v = s.alloc([8, 32], DType::Bf16)?;
-                    to_q.forward_into(s, &x, &mut q)?;
-                    let cursor_after_q = s.scratch().cursor();
-                    to_k.forward_into(s, &x, &mut k)?;
-                    to_v.forward_into(s, &x, &mut v)?;
-                    assert_eq!(
-                        s.scratch().cursor(),
-                        cursor_after_q,
-                        "sibling forward_into cache hits must allocate zero scratch (lane={lane:?}, dry_run={is_dry_run})"
-                    );
-                    let after = s.quant_act_cache().stats();
-                    assert_eq!(
-                        (
-                            after.misses - before.misses,
-                            after.inserts - before.inserts,
-                            after.hits - before.hits,
-                        ),
-                        (1, 1, 2),
-                        "forward_into lane={lane:?} dry_run={is_dry_run}"
-                    );
-                    Ok(())
-                })
-                .unwrap();
-                assert!(ctx.quant_act_cache().is_empty());
-            }
+            // (b) 3 sibling Linear::forward_into calls inside a fresh scope: +1 miss, +2 hits.
+            let before = ctx.quant_act_cache().stats();
+            ctx.scope(|s| {
+                let mut q = s.alloc([8, 64], DType::Bf16)?;
+                let mut k = s.alloc([8, 32], DType::Bf16)?;
+                let mut v = s.alloc([8, 32], DType::Bf16)?;
+                to_q.forward_into(s, &x, &mut q)?;
+                let cursor_after_q = s.scratch().cursor();
+                to_k.forward_into(s, &x, &mut k)?;
+                to_v.forward_into(s, &x, &mut v)?;
+                assert_eq!(
+                    s.scratch().cursor(),
+                    cursor_after_q,
+                    "sibling forward_into cache hits must allocate zero scratch (lane={lane:?})"
+                );
+                let after = s.quant_act_cache().stats();
+                assert_eq!(
+                    (
+                        after.misses - before.misses,
+                        after.inserts - before.inserts,
+                        after.hits - before.hits,
+                    ),
+                    (1, 1, 2),
+                    "forward_into lane={lane:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(ctx.quant_act_cache().is_empty());
         }
 
         // 2. Capture-scope insertion: during StepGraph capture (`ctx.is_capturing() == true`),

@@ -11,7 +11,7 @@
 //!   ([`MinimaxH3ImagePipeline::denoise_6step`], single-GPU `parallel_degrees = &[1]`), lazy
 //!   `H3VaeEncoder` (pure T2I never requires `vae_encoder`), canonical 256×256 tiled 2D `H3ViTDecoder(Image2d)`
 //!   (refusing 3D `video_vae`), dynamic pre-decode VRAM guard + 1× OOM retry via
-//!   [`strassen_model::VramReliever`], `strassen_media::edit_frame` + `edit_preserve`, `DryRunTape`,
+//!   [`strassen_model::VramReliever`], `strassen_media::edit_frame` + `edit_preserve`,
 //!   `GraphKey`, `StepYieldGate`, and `cr-420` `TapRecorder` parity taps.
 
 #![forbid(unsafe_code)]
@@ -21,7 +21,9 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use cozy_model_catalog::models::minimax_h3_image::{SPEC as MINIMAX_H3_IMAGE_SPEC};
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
@@ -34,7 +36,6 @@ use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy}
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::toolkit::plan::DryRunTape;
 use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{
@@ -413,93 +414,8 @@ pub fn resolve_h3_image_vae_components(
 }
 
 // ============================================================================
-// DryRunTape & GraphKey Builders
+// GraphKey Builder
 // ============================================================================
-
-struct SingleStepDryRunCallbacks {
-    cancel: Arc<AtomicBool>,
-    step0_done: bool,
-}
-
-impl strassen::model::RunCallbacks for SingleStepDryRunCallbacks {
-    fn on_progress(&mut self, step: usize, _total_steps: usize, _sigma: f64) {
-        if step >= 1 {
-            self.step0_done = true;
-            self.cancel.store(true, Ordering::Release);
-        }
-    }
-
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-}
-
-fn run_h3_image_dry_run_step(
-    cfg: &MinimaxH3ImageConfig,
-    ctx: &StepCtx,
-    width: u32,
-    height: u32,
-    text_tokens: usize,
-    num_refs: usize,
-    loader: &WeightLoader,
-) -> ModelResult<()> {
-    let lat_h = ((height / 16).max(2) + 1) & !1;
-    let lat_w = ((width / 16).max(2) + 1) & !1;
-    let ref_side = ((lat_h.min(lat_w)).min(64) + 1) & !1;
-    let ref_grids: Vec<(u32, u32)> = (0..num_refs.min(crate::image_h3::H3_IMAGE_MAX_PICTURES))
-        .map(|_| (ref_side.max(2), ref_side.max(2)))
-        .collect();
-    let text_tags = vec![crate::image_h3::H3_IMAGE_TEXT_TAG; text_tokens.max(1)];
-    let layout = build_h3_image_packed_layout(&text_tags, &ref_grids, lat_h, lat_w)
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let dit = &cfg.dit;
-    let patch_dim = dit.video_patch_dim() as usize;
-    let text_bf16 = vec![0u8; layout.text_indices.len() * (dit.text_dim as usize) * 2];
-    let ref_rows = layout.image_indices.len().saturating_sub(layout.output_indices.len());
-    let ref_f32 = vec![0.0_f32; ref_rows * patch_dim];
-    let tgt_f32 = vec![0.0_f32; layout.output_indices.len() * patch_dim];
-
-    let weights = MinimaxH3ImageWeights::load(cfg, loader)?;
-    let mut pipe = MinimaxH3ImagePipeline::new(Arc::clone(ctx.engine()), weights).with_graphs(false);
-    if let Some(pg) = ctx.dist() {
-        pipe = pipe.with_dist(Arc::clone(pg));
-    }
-    let mut cb = SingleStepDryRunCallbacks {
-        cancel: Arc::new(AtomicBool::new(false)),
-        step0_done: false,
-    };
-    match pipe.denoise_6step(
-        &layout,
-        &text_bf16,
-        &ref_f32,
-        &tgt_f32,
-        QuantPolicy::auto(),
-        AttentionPolicy::default(),
-        &mut cb,
-    ) {
-        Ok(_) => Ok(()),
-        Err(Error::Unsupported(_)) if cb.step0_done && ctx.engine().is_dry_run() => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running step 0 of [`MinimaxH3ImagePipeline`]
-/// on `Engine::dry_run`.
-pub fn build_h3_image_dry_run_tape(width: u32, height: u32, num_refs: usize) -> DryRunTape {
-    let cfg = MinimaxH3ImageConfig::canonical();
-    strassen_model::record_dry_run_tape(
-        "minimax-h3-image",
-        strassen::SmArch::Sm89,
-        1,
-        0,
-        |ctx| {
-            let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
-                .with_vram_budget(u64::MAX, 0);
-            run_h3_image_dry_run_step(&cfg, ctx, width, height, 128, num_refs, &loader)
-        },
-    )
-    .expect("MinimaxH3ImagePipeline Engine::dry_run step")
-}
 
 /// Build the canonical [`GraphKey`] for MiniMax-H3-Image CUDA Graph caching.
 pub fn build_h3_image_graph_key(
@@ -1017,36 +933,6 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &MINIMAX_H3_IMAGE_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> ModelResult<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| MinimaxH3ImageConfig::from_component(c).ok())
-            .unwrap_or_else(MinimaxH3ImageConfig::canonical);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        let num_refs = usize::from(geom.reference_tokens > 0);
-        run_h3_image_dry_run_step(
-            &cfg,
-            ctx,
-            geom.width,
-            geom.height,
-            (geom.text_tokens as usize).max(1),
-            num_refs,
-            &loader,
-        )
     }
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
@@ -1695,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn minimax_h3_image_attention_policy_and_dry_run_tape_and_graph_key() {
+    fn minimax_h3_image_attention_policy_and_graph_key() {
         let q_int8 = resolve_h3_image_attention_policy_for_lane(
             SmArch::Sm120,
             InferenceProfile::Quality,
@@ -1724,34 +1610,6 @@ mod tests {
         .unwrap();
         assert_eq!(q_h100.backend, AttentionBackend::Auto);
 
-        let tape = build_h3_image_dry_run_tape(2048, 2048, 2);
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
-        let plugin_tape = ModelPlugin::build_dry_run_tape(
-            &MinimaxH3ImagePlugin::new(),
-            strassen::SmArch::Sm89,
-            1,
-            0,
-            &DenoiseGeometry::image_1024(),
-            &WeightSlots::new(),
-        )
-        .expect("MinimaxH3ImagePlugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(
-            strassen::plan::DevicePrepPlan::prepare(
-                &plugin_tape,
-                &strassen::plan::OfflineUnknownResolver,
-                1,
-            )
-            .activation_peak_bytes
-                > 0
-        );
         let k0 = build_h3_image_graph_key(2048, 2048, 128, 0, 0, 1, 0);
         let k1 = build_h3_image_graph_key(2048, 2048, 128, 0, 1, 1, 0);
         assert_ne!(k0, k1);

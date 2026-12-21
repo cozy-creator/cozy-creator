@@ -380,10 +380,6 @@ pub fn deform_conv2d(
     let off_shape = [offset.dim(0)?, offset.dim(1)?, offset.dim(2)?, offset.dim(3)?];
     let w_shape = [weight.dim(0)?, weight.dim(1)?, weight.dim(2)?, weight.dim(3)?];
 
-    if ctx.engine().is_dry_run() {
-        return ctx.alloc([in_shape[0], w_shape[0], off_shape[2], off_shape[3]], input.dtype());
-    }
-
     let in_host = ctx.to_host_f32(input)?;
     let off_host = ctx.to_host_f32(offset)?;
     let w_host = ctx.to_host_f32(weight)?;

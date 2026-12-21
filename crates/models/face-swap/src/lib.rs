@@ -75,7 +75,7 @@ pub use plugin::{
     DEFAULT_MAX_FACES, DEFAULT_MAX_TOTAL_CROPS, FaceExtractInputs, FaceIdentityBindings,
     FaceIdentityEntrypoint, FaceIdentityMode, FaceIdentityPlugin, FaceIdentityPostPassOptions,
     FaceIdentityPostPassResult, FaceIdentitySession, LoadedFaceIdentityModels, MAX_ALLOWED_FACES, ReferenceGuidedTileRefiner,
-    augment_reference_rgb_with_face_crops, build_face_identity_dry_run_tape,
+    augment_reference_rgb_with_face_crops,
     extract_face_identity_bindings, infer_adain_swapper_config_from_component,
     infer_arcface_config_from_component, looks_like_adain_swapper_component,
     looks_like_arcface_component, run_face_lock_pass, run_face_lock_video_pass,

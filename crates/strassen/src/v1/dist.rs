@@ -7,7 +7,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::internal::dist::UlyssesCrossPlan;
 #[cfg(feature = "cuda")]
 use crate::internal::dist::UlyssesPlan;
 use crate::v1::ctx::StepCtx;
@@ -236,11 +235,7 @@ impl UlyssesScratch {
         let q_h = ctx.alloc([1, global_seq_q, h_r, d], q.dtype())?.with_layout(Layout::Bshd);
         let k_h = ctx.alloc([1, global_seq_kv, h_r, d], k.dtype())?.with_layout(Layout::Bshd);
         let v_h = ctx.alloc([1, global_seq_kv, h_r, d], v.dtype())?.with_layout(Layout::Bshd);
-        let _verify = ctx.enter_verified_op("ulysses_all_to_all_qkv", &[&q_h, &k_h, &v_h]);
-        if record_ulysses_dry_run(ctx, &plan, q.dtype(), "ulysses_all_to_all_qkv", &[q, k, v], &[&q_h, &k_h, &v_h],
-            format!("ulysses_qkv:sq={global_seq_q},sk={global_seq_kv},h={h},hl={h_r},d={d}")) {
-            return Ok((q_h, k_h, v_h));
-        }
+        ctx.note_op_writes(&[&q_h, &k_h, &v_h]);
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             cuda_all_to_all_seq_to_heads(ctx, pg, plan.q_plan(), q, &q_h)?;
@@ -248,7 +243,7 @@ impl UlyssesScratch {
             cuda_all_to_all_seq_to_heads(ctx, pg, plan.kv_plan(), v, &v_h)?;
             return Ok((q_h, k_h, v_h));
         }
-        Err(Error::Unsupported(format!("all_to_all_qkv with world_size={} requires CUDA NCCL or DryRun", pg.world_size())))
+        Err(Error::Unsupported(format!("all_to_all_qkv with world_size={} requires CUDA NCCL", pg.world_size())))
     }
 
     /// Inverse Ulysses All-to-All (`[1, S_q, H_r, D]` -> `[1, s_q_r, H, D]`), reusing persistent `out_buf()`.
@@ -279,42 +274,25 @@ impl UlyssesScratch {
         if b != 1 || s_q != global_seq_q || h_r != plan.head_count(rank) || out.shape() != [1, s_r, num_heads, d] || out.dtype() != o_heads.dtype() {
             return Err(Error::Config(format!("all_to_all_out mismatch: o_heads={:?}, out={:?}", o_heads.shape(), out.shape())));
         }
-        let _verify = ctx.enter_verified_op("ulysses_all_to_all_out", &[out]);
-        let cross = UlyssesCrossPlan::equal(plan);
-        if record_ulysses_dry_run(ctx, &cross, o_heads.dtype(), "ulysses_all_to_all_out", &[o_heads], &[out],
-            format!("ulysses_out:sq={global_seq_q},sr={s_r},h={num_heads},hl={h_r},d={d}")) {
-            return Ok(());
-        }
+        ctx.note_op_writes(&[out]);
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            return cuda_all_to_all_heads_to_seq(ctx, pg, cross.q_plan(), o_heads, out);
+            return cuda_all_to_all_heads_to_seq(ctx, pg, &plan, o_heads, out);
         }
-        Err(Error::Unsupported(format!("all_to_all_out with world_size={} requires CUDA NCCL or DryRun", pg.world_size())))
+        Err(Error::Unsupported(format!("all_to_all_out with world_size={} requires CUDA NCCL", pg.world_size())))
     }
-}
-
-fn record_ulysses_dry_run(
-    ctx: &StepCtx, plan: &UlyssesCrossPlan, dtype: DType, op: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: String,
-) -> bool {
-    if !ctx.engine().is_dry_run() { return false; }
-    let eb = dtype.byte_size();
-    let per_rank: Vec<u64> = (0..plan.world_size()).map(|r| crate::v1::engine::ulysses_rank_workspace_bytes(plan, r, eb)).collect();
-    ctx.engine().dry_run_record_collective_per_rank(&per_rank);
-    ctx.record_dry_run_op(op, inputs, outputs, Some(tag));
-    true
 }
 
 fn alloc_zeroed_scratch(ctx: &StepCtx, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
     let t = ctx.alloc(shape, dtype)?;
     if t.byte_len() == 0 { return Ok(t); }
-    let _verify = ctx.enter_verified_op("zero_fill", &[&t]);
+    ctx.note_op_writes(&[&t]);
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
         cuda.memset_d8_async(cuda.resolve_va(&t)?, 0, t.byte_len())?;
         return Ok(t);
     }
-    if ctx.record_dry_run_op("zero_fill", &[], &[&t], None) { return Ok(t); }
     ctx.engine().upload_into_tensor_bytes(&t, &vec![0u8; t.byte_len()])?;
     Ok(t)
 }
@@ -374,8 +352,7 @@ fn cuda_all_to_all_heads_to_seq(ctx: &StepCtx, pg: &crate::v1::engine::ProcessGr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::SmArch;
-    use crate::v1::engine::{Engine, ProcessGroup};
+    use crate::v1::engine::ProcessGroup;
 
     #[test]
     fn sequence_shard_single_rank_and_simulated_cpu_multi_rank_roundtrip() {
@@ -416,29 +393,5 @@ mod tests {
         assert_eq!(host.to_host_f32(&SequenceShard::gather_shards_cpu(&host, &ur, full_seq, 0).unwrap()).unwrap(), full_vals);
         assert_eq!(host.to_host_f32(&SequenceShard::gather_shards_cpu(&host, &pr, full_seq, 0).unwrap()).unwrap(), full_vals);
         assert_eq!((SequenceShard::new(4, 2, 2).local_len, SequenceShard::new(4, 2, 2).pad_tokens), (0, 1));
-    }
-
-    #[test]
-    fn sequence_shard_and_ulysses_scratch_dry_run_accounting() {
-        let eng = Engine::dry_run(SmArch::Sm89, 4, 2);
-        let ctx = StepCtx::with_engine(Arc::clone(&eng), 1 << 20).unwrap().with_dist(ProcessGroup::simulated_cpu(4, 2).unwrap());
-        ctx.begin_step();
-        let shard = SequenceShard::from_ctx(&ctx, 10);
-        let padded = shard.shard_tensor_padded(&ctx, &ctx.alloc([10, 16], DType::Bf16).unwrap()).unwrap();
-        assert_eq!((padded.shape(), shard.gather_tensor(&ctx, &padded).unwrap().shape()), (&[3, 16][..], &[10, 16][..]));
-
-        let scratch = UlyssesScratch::persistent_if_distributed(&ctx, 2, 8, 16, DType::Bf16).unwrap().unwrap();
-        assert!(scratch.is_persistent());
-        scratch.set_live_step(5);
-        assert_eq!(scratch.live_step(), 5);
-        let (qh, kh, vh) = scratch.all_to_all_qkv(&ctx, scratch.q_buf().unwrap(), scratch.k_buf().unwrap(), scratch.v_buf().unwrap(), 10, 10).unwrap();
-        assert_eq!((qh.shape(), kh.shape(), vh.shape()), (&[1, 10, 2, 16][..], &[1, 10, 2, 16][..], &[1, 10, 2, 16][..]));
-        assert_eq!(scratch.all_to_all_out(&ctx, &qh, 10, 8).unwrap().shape(), &[1, 2, 8, 16]);
-
-        let tape = eng.finish_dry_run_tape().unwrap();
-        for op in ["all_gather_ragged", "ulysses_all_to_all_qkv", "ulysses_all_to_all_out"] {
-            assert!(tape.ops.iter().any(|o| o.op_name == op), "missing {op}");
-        }
-        assert!(tape.collective_bytes_per_rank.iter().all(|&b| b > 0));
     }
 }

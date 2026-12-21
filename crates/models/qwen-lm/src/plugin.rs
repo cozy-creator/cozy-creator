@@ -10,11 +10,11 @@ use cozy_model_catalog::models::{qwen3, qwen3_5, qwen3_6, qwen4};
 use cozy_plugin_spec::{InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, StagedInputs, TextArtifact};
 use cozytensors::{Header, format::Component as CozyComponent};
 use serde_json::{Map, Value, json};
-use strassen::{DType, DenoiseGeometry, Error, WeightLoader, adapter::{InferenceProfile, parse_lora_key}, ctx::StepCtx, engine::Engine, nn::{add_in_place, copy_into, gelu_tanh, has_ggml_ops, mul, row_softmax_in_place, sigmoid_mul, silu, swiglu_split}, tokenizer::{EncodeOptions, Tokenizer}};
+use strassen::{DenoiseGeometry, Error, WeightLoader, adapter::{InferenceProfile, parse_lora_key}, ctx::StepCtx, engine::Engine, nn::has_ggml_ops, tokenizer::{EncodeOptions, Tokenizer}};
 use strassen_media::{image::decode_image_file_rgb, mux::Mp4Reader, resize::{RoundingMode, resize_lanczos3_rgb8}};
 use strassen_model::{ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult, RunCtx, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WarmSessionKeySpec, WeightSlots};
 use tensorfs::store::Checkpoint;
-use crate::{TokEnv, build_tok_env, validate_json_value, chat_format::{ENCODE_ONLY_GEMMA4_DETAIL, H3ImagePeAssets, PromptTextSegment, StopStreamBuffer, ThinkStreamFilter, filter_thinking_text, format_chat_segments, is_encode_only_gemma4_unified, llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed, tokenize_prompt_segments}, config::{LayerAttentionKind, LayerFfnKind, QwenArch}, cuda_decode::{DecodeGenerateRequest, DecodeGraphBuffers, GgmlWeightBank, QwenDecodeSession}, kv_cache::{DeviceKvCache, KvCachePlan, KvDType}, lora::{COMPOSED_ADAPTER_GRAPH_ASSET, LlmLoraAdapter, LlmLoraSet}, model::QwenLmModel, moe_stream::{MemoryRegime, StreamedExpertRuntime}, mtp::{MtpDisableReason, MtpSpeculativeDecoder}, state_machine::{DecodeStepMode, GrammarState, SamplingParams}, te_service::{DEFAULT_MEDIA_MARKER, LoadedVisionTower, load_vision_from_tensorfs_checkpoint, resolve_cozytensors_config_and_kv, select_llm_component}, tokenizer::{GgufValue, QwenTokenizer}, vision::{VisionPrefillInjection, VisionRgbImage, VisionTower, gemma4v::{Gemma4VisionConfig, preprocess_gemma4v_images}, preprocess_still_images, vision_config_from_cozy_component}};
+use crate::{TokEnv, build_tok_env, validate_json_value, chat_format::{ENCODE_ONLY_GEMMA4_DETAIL, H3ImagePeAssets, PromptTextSegment, StopStreamBuffer, ThinkStreamFilter, filter_thinking_text, format_chat_segments, is_encode_only_gemma4_unified, llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed, tokenize_prompt_segments}, config::{LayerAttentionKind, QwenArch}, cuda_decode::{DecodeGenerateRequest, GgmlWeightBank, QwenDecodeSession}, kv_cache::{KvCachePlan, KvDType}, lora::{COMPOSED_ADAPTER_GRAPH_ASSET, LlmLoraAdapter, LlmLoraSet}, model::QwenLmModel, moe_stream::{MemoryRegime, StreamedExpertRuntime}, mtp::{MtpDisableReason, MtpSpeculativeDecoder}, state_machine::{DecodeStepMode, GrammarState, SamplingParams}, te_service::{DEFAULT_MEDIA_MARKER, LoadedVisionTower, load_vision_from_tensorfs_checkpoint, resolve_cozytensors_config_and_kv, select_llm_component}, tokenizer::{GgufValue, QwenTokenizer}, vision::{VisionPrefillInjection, VisionRgbImage, VisionTower, gemma4v::preprocess_gemma4v_images, preprocess_still_images}};
 
 /// Default captioning question matching `qwen3` / `qwen3.5` / `qwen3.6` / `qwen4` packages.
 pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see.";
@@ -502,85 +502,6 @@ impl ModelPlugin for NativeLlmPlugin {
         self.resolve_staged_prepared(&mut prep, &staged)?;
         self.run_prepared(ctx, prep)
     }
-    fn dry_run_step(&self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots) -> ModelResult<()> {
-        let ck = primary_checkpoint(weights)?;
-        if is_encode_only_gemma4_unified(ck) { return Err(bad(format!("encode_only_checkpoint: {ENCODE_ONLY_GEMMA4_DETAIL}"))); }
-        let comp = select_llm_component(ck, weights.component_name("model"))?;
-        let (cfg, _) = resolve_cozytensors_config_and_kv(ck, comp, true)?;
-        cfg.validate()?;
-        let seq = geom.text_tokens as usize;
-        if seq == 0 || seq > cfg.max_position_embeddings { return Err(bad(format!("invalid dry-run context {seq} for max_position_embeddings {}", cfg.max_position_embeddings))); }
-        let kv_plan = KvCachePlan::from_config(&cfg, KvDType::F16, seq, 1, 1)?;
-        let (_kv, _bufs) = (DeviceKvCache::allocate(ctx, kv_plan.clone())?, DecodeGraphBuffers::allocate(ctx, &cfg, &kv_plan, 1)?);
-        let qwen_vis = cfg.vision.clone().or_else(|| vision_config_from_cozy_component(comp).ok()).or_else(|| ck.header().components().iter().find_map(|c| vision_config_from_cozy_component(c).ok()));
-        let gemma_vis = resolve_dry_run_gemma4_vision(ck, comp);
-        let has_vis = qwen_vis.is_some() || gemma_vis.is_some();
-        if geom.reference_tokens > 0 && !has_vis { return Err(bad("multimodal dry-run requested for text-only checkpoint without vision tower config")); }
-        if geom.reference_tokens > 0 || (geom.frames > 0 && geom.width > 0 && geom.height > 0 && has_vis) { record_vision_dry_run(ctx, geom, qwen_vis.as_ref(), gemma_vis.as_ref())?; }
-        let (d, hc) = (cfg.hidden_size, cfg.hyper_connection_count.max(1));
-        let mut hidden = ctx.alloc([seq, hc * d], DType::F32)?;
-        for (attn, ffn) in cfg.layer_attention.iter().zip(&cfg.layer_ffn) {
-            ctx.scope(|s| {
-                match *attn {
-                    LayerAttentionKind::FullAttention { head_dim, num_kv_heads, .. } => {
-                        let (qd, kvd) = (cfg.num_attention_heads * head_dim, num_kv_heads * head_dim);
-                        let (q, k, v, mut ao, mut kt) = (s.alloc([seq, qd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?, s.alloc([seq, qd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?);
-                        copy_into(s, &q, &mut ao)?; copy_into(s, &k, &mut kt)?; add_in_place(s, &mut kt, &v)?;
-                        if cfg.output_gated_attention { let g = s.alloc([seq, qd], DType::F32)?; let _ = sigmoid_mul(s, &ao, &g)?; }
-                    }
-                    LayerAttentionKind::GatedDeltaNet { num_k_heads, num_v_heads, key_head_dim, value_head_dim, .. } => {
-                        let _ = silu(s, &s.alloc([seq, 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim], DType::F32)?)?;
-                        let (gs, mut go) = (s.alloc([num_v_heads, key_head_dim, value_head_dim], DType::F32)?, s.alloc([num_v_heads, key_head_dim, value_head_dim], DType::F32)?);
-                        copy_into(s, &gs, &mut go)?;
-                    }
-                    LayerAttentionKind::QsaSparseAttention { head_dim, num_kv_heads, indexer_dim, pool_size, .. } => {
-                        let (q, mut ao) = (s.alloc([seq, cfg.num_attention_heads * head_dim], DType::F32)?, s.alloc([seq, cfg.num_attention_heads * head_dim], DType::F32)?); copy_into(s, &q, &mut ao)?;
-                        let mut scores = s.alloc([seq, seq.div_ceil(pool_size.max(1)).max(1)], DType::F32)?; row_softmax_in_place(s, &mut scores)?;
-                        let (ik, mut it) = (s.alloc([seq, indexer_dim.max(num_kv_heads * head_dim)], DType::F32)?, s.alloc([seq, indexer_dim.max(num_kv_heads * head_dim)], DType::F32)?); copy_into(s, &ik, &mut it)?;
-                    }
-                }
-                match *ffn {
-                    LayerFfnKind::DenseSwiGlu { intermediate_size: i } => { let _ = swiglu_split(s, &s.alloc([seq, i], DType::F32)?, &s.alloc([seq, i], DType::F32)?)?; }
-                    LayerFfnKind::DenseGeGlu { intermediate_size: i } => { let a = gelu_tanh(s, &s.alloc([seq, i], DType::F32)?)?; let _ = mul(s, &a, &s.alloc([seq, i], DType::F32)?)?; }
-                    LayerFfnKind::MoeSwiGlu { num_experts, top_k, expert_intermediate_size: ei, shared_expert_intermediate_size } => {
-                        let mut router = s.alloc([seq, num_experts], DType::F32)?; row_softmax_in_place(s, &mut router)?;
-                        let rows = seq.saturating_mul(top_k.max(1));
-                        let (ri, mut ro) = (s.alloc([rows, d], DType::F32)?, s.alloc([rows, d], DType::F32)?); copy_into(s, &ri, &mut ro)?;
-                        let _ = swiglu_split(s, &s.alloc([rows, ei], DType::F32)?, &s.alloc([rows, ei], DType::F32)?)?;
-                        if let Some(sh) = shared_expert_intermediate_size { let _ = swiglu_split(s, &s.alloc([seq, sh], DType::F32)?, &s.alloc([seq, sh], DType::F32)?)?; }
-                    }
-                }
-                let mut delta = s.alloc([seq, hc * d], DType::F32)?; copy_into(s, &hidden, &mut delta)?; add_in_place(s, &mut hidden, &delta)
-            })?;
-        }
-        ctx.scope(|s| { let mut lo = s.alloc([1, cfg.vocab_size], DType::F32)?; copy_into(s, &s.alloc([1, cfg.vocab_size], DType::F32)?, &mut lo) })?;
-        Ok(())
-    }
-}
-
-fn resolve_dry_run_gemma4_vision(ck: &Checkpoint, comp: &CozyComponent) -> Option<Gemma4VisionConfig> {
-    let parse = |c: &CozyComponent| Gemma4VisionConfig::from_cozytensors_config(&c.config.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), Some(70), false, false).ok();
-    parse(comp).or_else(|| ck.header().components().iter().find_map(parse))
-}
-
-fn record_vision_dry_run(ctx: &StepCtx, geom: &DenoiseGeometry, qv: Option<&crate::config::VisionTowerConfig>, gv: Option<&Gemma4VisionConfig>) -> ModelResult<()> {
-    let (n_patches, patch_in, vh, vinter, merged, out_h, geglu) = if let Some(v) = qv {
-        let (f, ps, m) = (geom.frames.max(1) as usize, v.patch_size.max(1), v.spatial_merge_size.max(1));
-        let np = (f.div_ceil(v.temporal_patch_size.max(1)) * ((geom.height as usize).max(ps * m) / ps) * ((geom.width as usize).max(ps * m) / ps)).max((geom.reference_tokens as usize) * m * m).max(m * m);
-        (np, v.patch_in_features(), v.hidden_size, v.intermediate_size, np.div_ceil(m * m).max(1), v.out_hidden_size, false)
-    } else if let Some(g) = gv {
-        let (f, ps, p) = (geom.frames.max(1) as usize, g.patch_size.max(1), g.pooling_kernel_size.max(1));
-        let np = (f * ((geom.height as usize).max(ps) / ps) * ((geom.width as usize).max(ps) / ps)).max((geom.reference_tokens as usize) * p * p).max(p * p);
-        (np, g.patch_in_features(), g.hidden_size, g.intermediate_size, np.div_ceil(p * p).max(1), g.out_hidden_size, true)
-    } else { return Ok(()); };
-    ctx.scope(|s| {
-        let (pa, mut pb) = (s.alloc([n_patches, patch_in], DType::F32)?, s.alloc([n_patches, patch_in], DType::F32)?); copy_into(s, &pa, &mut pb)?;
-        let (qa, mut qb) = (s.alloc([n_patches, 3 * vh], DType::F32)?, s.alloc([n_patches, 3 * vh], DType::F32)?); copy_into(s, &qa, &mut qb)?;
-        if geglu { let (g, u) = (s.alloc([n_patches, vinter], DType::F32)?, s.alloc([n_patches, vinter], DType::F32)?); let a = gelu_tanh(s, &g)?; let _ = mul(s, &a, &u)?; }
-        else { let m = s.alloc([n_patches, vinter], DType::F32)?; let _ = gelu_tanh(s, &m)?; }
-        let (po, mut pc) = (s.alloc([merged, out_h], DType::F32)?, s.alloc([merged, out_h], DType::F32)?); copy_into(s, &po, &mut pc)
-    })?;
-    Ok(())
 }
 
 fn primary_checkpoint(w: &WeightSlots) -> ModelResult<&Arc<Checkpoint>> { w.checkpoint("model").or_else(|| w.checkpoint("llm")).or_else(|| w.checkpoint("text_encoder")).ok_or_else(|| ModelError::Weights("required checkpoint slot `model` is not bound".into())) }
@@ -696,10 +617,8 @@ mod tests {
         assert_eq!((wr.response_kind, wr.turns[0].refs.len()), (NativeLlmResponseKind::SingleText, 1));
         assert_eq!((postprocess_vlm(true, "plan</think>\n ok"), postprocess_vlm(true, "unclosed"), postprocess_vlm(false, "<think>x</think> hi")), ("ok".into(), "".into(), "hi".into()));
     }
-    #[test] fn synthetic_cpu_e2e_dry_run_streaming_and_schema_validation() {
+    #[test] fn synthetic_cpu_e2e_streaming_and_schema_validation() {
         let p = NativeLlmPlugin;
-        // A5b: dry_run_step fails closed on missing checkpoint / empty WeightSlots (no silent BF16 fallback!).
-        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::image(64, 64), &WeightSlots::new()).is_err());
         let (engine, tok) = (Engine::cpu(SmArch::Sm120), test_tokenizer());
         let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3); cfg.vocab_size = tok.vocab_size();
         let model = Arc::new(QwenLmModel::load(cfg, &WeightLoader::synthetic_on(Arc::clone(&engine), strassen::QuantLane::Bf16, 17)).unwrap());
@@ -744,47 +663,5 @@ mod tests {
         assert!(dec_s.is_none() && r_s.as_deref() == Some("disabled_for_streamed_experts"));
         let (dec_err, r_err) = init_mtp_with_explicit_downgrade(&model, None, 99, MemoryRegime::Resident);
         assert!(dec_err.is_none() && r_err.as_deref().is_some_and(|s| s.starts_with("init_error:")));
-    }
-
-    #[test] fn a5b_dry_run_honest_planning_short_vs_16k_dense_vs_moe_text_vs_vision() {
-        use strassen::plan::{DevicePrepPlan, OfflineUnknownResolver};
-        let p = NativeLlmPlugin;
-        let tmp = std::env::temp_dir().join(format!("qwen_lm_a5b_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let w = StoreWriter::open_exclusive(&tmp).unwrap();
-        let h = w.handle();
-        let make_slots = |v: Value| -> WeightSlots {
-            let mut cfg = Config::new();
-            for (k, val) in v.as_object().unwrap() { cfg.insert(k.clone(), val.clone()); }
-            let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("cozy", "1", "Qwen"), config: cfg, tensors: vec![], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap();
-            let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&h.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
-            let mut slots = WeightSlots::new(); slots.insert_checkpoint("model", ck, Some("model".into())); slots
-        };
-        let plan_for = |slots: &WeightSlots, g: DenoiseGeometry| {
-            let t = p.build_dry_run_tape(SmArch::Sm120, 1, 0, &g, slots).unwrap();
-            assert!(!t.ops.is_empty()); DevicePrepPlan::prepare(&t, &OfflineUnknownResolver, 1)
-        };
-
-        // Fail closed on unknown arch & multimodal request against text-only checkpoint.
-        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::new(0, 0, 0, 1, 256, 0), &make_slots(json!({"model_type": "unknown_arch"}))).is_err());
-        let dense = make_slots(json!({"model_type": "qwen3", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768}));
-        let (p_short, p_16k) = (plan_for(&dense, DenoiseGeometry::new(0, 0, 0, 1, 256, 0)), plan_for(&dense, DenoiseGeometry::new(0, 0, 0, 1, 16384, 0)));
-        assert!(p_16k.persistent_state_bytes > p_short.persistent_state_bytes && p_16k.activation_peak_bytes > p_short.activation_peak_bytes && p_16k.per_rank_total_bytes[0] > p_short.per_rank_total_bytes[0]);
-        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::new(1024, 1024, 1, 1, 2048, 512), &dense).is_err());
-
-        // Dense vs Hybrid GDN + MoE (same hidden size & layer count).
-        let moe = make_slots(json!({"model_type": "qwen3_5_moe", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768, "num_experts": 64, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "linear_num_key_heads": 4, "linear_num_value_heads": 8, "linear_key_head_dim": 64, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}));
-        let mid = DenoiseGeometry::new(0, 0, 0, 1, 1024, 0);
-        let (p_dm, p_mm) = (plan_for(&dense, mid), plan_for(&moe, mid));
-        assert!(p_mm.activation_peak_bytes > p_dm.activation_peak_bytes && p_mm.op_count > p_dm.op_count);
-
-        // Text-only vs Vision-attached on a Qwen3-VL checkpoint via real `prepare()`.
-        let vlm = make_slots(json!({"model_type": "qwen3_vl", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768, "vision_config": {"in_channels": 3, "patch_size": 14, "temporal_patch_size": 2, "spatial_merge_size": 2, "hidden_size": 1024, "out_hidden_size": 512, "depth": 4, "num_heads": 16, "intermediate_size": 4096}}));
-        let g_txt = p.prepare("ask", json!({"prompt": "describe", "max_tokens": 256}), &meta("qwen3_5:app")).unwrap().geometry.unwrap();
-        let g_vis = p.prepare("ask", json!({"prompt": "describe", "images": ["img0"], "max_tokens": 256}), &meta("qwen3_5:app")).unwrap().geometry.unwrap();
-        assert!(g_vis.reference_tokens > 0 && g_vis.text_tokens > g_txt.text_tokens);
-        let (p_txt, p_vis) = (plan_for(&vlm, g_txt), plan_for(&vlm, g_vis));
-        assert!(p_vis.activation_peak_bytes > p_txt.activation_peak_bytes && p_vis.per_rank_total_bytes[0] > p_txt.per_rank_total_bytes[0]);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

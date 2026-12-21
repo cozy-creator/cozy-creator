@@ -706,30 +706,6 @@ impl CosmosTransformer3DModel {
         self.blocks.resume_plan(loras, allow_plan_activate)
     }
 
-    /// Execute one real values-free Anima forward step on `Engine::dry_run` (`cr-415`).
-    pub fn dry_run_step(
-        cfg: &AnimaConfig,
-        ctx: &mut StepCtx,
-        batch: u32,
-        height: u32,
-        width: u32,
-        text_tokens: u32,
-        loader: &WeightLoader,
-    ) -> Result<()> {
-        let b = batch.max(1) as usize;
-        let [_, ph, pw] = cfg.patch_size;
-        let lat_h = ((height / 8) as usize).max(ph).div_ceil(ph) * ph;
-        let lat_w = ((width / 8) as usize).max(pw).div_ceil(pw) * pw;
-        let img_tokens = (lat_h / ph) * (lat_w / pw);
-        let txt_tokens = (text_tokens as usize).max(crate::config::ANIMA_MIN_CONDITIONER_SEQ_LEN);
-        let mut dit = Self::load(cfg, loader)?;
-        let latents = ctx.alloc_persistent([b, cfg.in_channels, lat_h, lat_w], DType::Bf16)?;
-        let text = ctx.alloc_persistent([b, txt_tokens, cfg.text_embed_dim], DType::Bf16)?;
-        let rope = RopeTable::from_1d(ctx, img_tokens, cfg.attention_head_dim, 10_000.0, RopeLayout::SplitHalf)?;
-        let _ = dit.forward(ctx, &latents, 0.5, &text, &rope, None, None, false)?;
-        Ok(())
-    }
-
     /// Forward pass for a single image frame:
     /// - `latents_nchw`: `[B, in_channels, H_lat, W_lat]` BF16
     /// - `timestep`: normalized flow-matching sigma in `[0, 1]` (already `/ num_train_timesteps`)

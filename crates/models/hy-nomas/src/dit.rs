@@ -781,85 +781,6 @@ impl HyNomasDiT {
         self.cached_ropes = None;
     }
 
-    /// Execute one real values-free Hy-Nomas DiT forward step on `Engine::dry_run` (`cr-415`),
-    /// declaring `DynamicBound::KvGrowthBound` and allocating persistent N-layer KV tensors.
-    pub fn dry_run_step(
-        cfg: &HyNomasConfig,
-        ctx: &mut StepCtx,
-        req: &crate::config::HyNomasTurnMemoryRequest,
-        loader: &WeightLoader,
-    ) -> Result<()> {
-        let b = req.batch.max(1) as usize;
-        let lat_h = ((req.height / crate::config::HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-        let lat_w = ((req.width / crate::config::HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-        let lat_t = ((req.frames / crate::config::HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
-        let img_tokens = lat_t * lat_h * lat_w;
-        let txt_tokens = (req.text_tokens as usize).clamp(1, crate::config::HY_NOMAS_MAX_TEXT_TOKENS);
-        let total = img_tokens + txt_tokens;
-        let retained_frames = req.committed_history_frames.min(cfg.past_frames);
-        let hist_tokens =
-            (retained_frames * lat_h * lat_w).saturating_add(req.retained_text_tokens as usize);
-        let elem_bytes = match req.active_dtype {
-            DType::F32 => 4u64,
-            DType::Bf16 | DType::Fp16 => 2u64,
-            _ => 1u64,
-        };
-        let bytes_per_kv_token =
-            (b as u64) * (cfg.num_heads as u64) * (cfg.head_dim as u64) * 2 * elem_bytes;
-
-        ctx.declare_dynamic_bound(strassen::plan::DynamicBound::KvGrowthBound {
-            initial_tokens: total,
-            max_tokens: hist_tokens.saturating_add(total),
-            bytes_per_token: bytes_per_kv_token,
-        });
-
-        let mut dit = Self::load(cfg, loader)?;
-        let latents =
-            ctx.alloc_persistent([b, cfg.in_channels, lat_t, lat_h, lat_w], req.active_dtype)?;
-        let text =
-            ctx.alloc_persistent([b, txt_tokens, cfg.text_embed_dim], req.active_dtype)?;
-        let cam = ctx.alloc_persistent([b, lat_t, 64], req.active_dtype)?;
-        if hist_tokens > 0 {
-            match req.kv_storage {
-                crate::kv_cache::KvStorageDtype::Float => {
-                    for _ in 0..cfg.num_layers {
-                        let _k = ctx.alloc_persistent(
-                            [b, hist_tokens, cfg.num_heads, cfg.head_dim],
-                            req.active_dtype,
-                        )?;
-                        let _v = ctx.alloc_persistent(
-                            [b, hist_tokens, cfg.num_heads, cfg.head_dim],
-                            req.active_dtype,
-                        )?;
-                    }
-                }
-                crate::kv_cache::KvStorageDtype::Int8 => {
-                    let _k_stg = ctx.alloc_persistent(
-                        [b, hist_tokens, cfg.num_heads, cfg.head_dim],
-                        req.active_dtype,
-                    )?;
-                    let _v_stg = ctx.alloc_persistent(
-                        [b, hist_tokens, cfg.num_heads, cfg.head_dim],
-                        req.active_dtype,
-                    )?;
-                }
-            }
-        }
-        let timesteps = vec![500.0_f32; b];
-        let input = HyNomasForwardInput {
-            latents: &latents,
-            text_hidden_states: &text,
-            timesteps: &timesteps,
-            camera_extrinsics: Some(&cam),
-            global_frame_counter: 0,
-            update_cache: false,
-            step_idx: 0,
-            total_steps: 8,
-        };
-        let _ = dit.forward(ctx, &input, None, None)?;
-        Ok(())
-    }
-
     /// Execute one DiT forward pass predicting velocity `[B, C_out, T_lat, H_lat, W_lat]`.
     ///
     /// - Uses `ctx.scope` per streamed layer so scratch stays bounded across all 54 blocks.
@@ -1150,9 +1071,6 @@ fn mean_over_seq(
         return upload_2d_f32(ctx, &vec![0.0_f32; b * dim], b, dim, dtype);
     }
     ctx.scoped_out([b, dim], dtype, |s, dst| {
-        if s.engine().is_dry_run() {
-            return Ok(());
-        }
         let x_c = nn::contiguous(s, x)?;
         let x_nchw = nn::contiguous(s, &x_c.view([b, seq, dim])?.permute(&[0, 2, 1])?)?
             .view([b, dim, seq, 1])?;

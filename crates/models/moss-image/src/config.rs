@@ -3,10 +3,9 @@
 //! exact 463/463 checkpoint manifest bijection verification against `moss.json`.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::kernels::QuantLane;
 use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
+    BlockGroupSpec, DitArchitecture, ExpectedTensor,
 };
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
@@ -14,7 +13,7 @@ use tensorfs::format::Component;
 
 use crate::model::MOSSImageTransformer;
 use crate::{
-    MOSS_DEFAULT_EPS, MOSS_DEFAULT_ROPE_BASE, MOSS_DEFAULT_UNCOND_SKIP, MOSS_PATCH_PX,
+    MOSS_DEFAULT_EPS, MOSS_DEFAULT_ROPE_BASE, MOSS_DEFAULT_UNCOND_SKIP,
     MOSS_TEXT_ENCODER_MODEL, MOSS_TEXT_ENCODER_NORM_KEY,
 };
 
@@ -440,71 +439,6 @@ impl DitArchitecture for MossImageModel {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let d = self.config.dim;
-        let ff = self.config.ffn_dim;
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim;
-        let seq_len = geom.total_sequence_tokens(MOSS_PATCH_PX);
-        let p = format!("layers.{block_index}");
-        let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-
-        let lin = |label: &str, key: String, i: usize, o: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            lane: moss_tensor_lane(lane, &key),
-            weight_key: key,
-            in_features: i,
-            out_features: o,
-        };
-
-        BlockGraphSpec {
-            block_index,
-            name: p.clone(),
-            region_bytes: 0,
-            estimated_ms: 4.5,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "adaln_rms_attn".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused_quant,
-                },
-                lin("q", format!("{p}.proj.q.weight"), d, d),
-                lin("k", format!("{p}.proj.k.weight"), d, d),
-                lin("v", format!("{p}.proj.v.weight"), d, d),
-                BlockKernelOp::QkRmsNormRope {
-                    label: "qk_rms_rope_split_half".into(),
-                    heads,
-                    head_dim,
-                    interleaved: false,
-                },
-                BlockKernelOp::Attention {
-                    label: "self_attn".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin("o", format!("{p}.proj.o.weight"), d, d),
-                BlockKernelOp::ModulatedNorm {
-                    label: "adaln_rms_ffn".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused_quant,
-                },
-                lin("ffn_up_gate", format!("{p}.proj.ffn_up_gate.weight"), d, 2 * ff),
-                BlockKernelOp::GatedMlpResidual {
-                    label: "situ_ffn".into(),
-                    hidden_dim: d,
-                    ff_dim: ff,
-                },
-                lin("ffn_down", format!("{p}.proj.ffn_down.weight"), ff, d),
-            ],
-        }
     }
 }
 
