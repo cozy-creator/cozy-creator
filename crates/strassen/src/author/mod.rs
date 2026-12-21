@@ -18,6 +18,7 @@ pub mod net;
 pub mod pipeline;
 pub mod tiling;
 
+pub use crate::exec::graph::{GateMode, NormKind};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,

@@ -31,8 +31,8 @@ pub mod author;
 pub mod exec;
 pub mod toolkit;
 pub use author::{
-    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
-    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
+    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, GateMode, LocalComputeHost,
+    MemoryWeightResolver, Net, NormKind, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
     WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{

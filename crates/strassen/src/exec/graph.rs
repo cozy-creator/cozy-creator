@@ -897,6 +897,28 @@ pub enum ElementwiseOp {
     GeluErf,
 }
 
+/// Normalization kind for explicit compound [`OpKind::Modulate`] and [`OpKind::ModulateLinear`]
+/// ops (`cr-428`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormKind {
+    LayerNorm,
+    RmsNorm,
+}
+
+/// Gate activation mode for explicit compound [`OpKind::GateResidual`] (`x + mode(gate) * y` in
+/// F32 before output cast, `cr-428`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    /// `out = x + gate * y`
+    Linear,
+    /// `out = x + tanh(gate) * y` (F32 `tanhf` before output cast)
+    Tanh,
+    /// `out = x + sigmoid(gate) * y` (F32 `1 / (1 + exp(-gate))` before output cast)
+    Sigmoid,
+}
+
 /// Compact `Copy` discriminant for [`OpKind`], used as lookup key in `const KERNEL_TABLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -908,7 +930,9 @@ pub enum OpTag {
     Attention,
     RoPE,
     QkNormRope,
+    Modulate,
     ModulateLinear,
+    GateResidual,
     SiluMul,
     Conv2d,
     Conv3d,
@@ -917,6 +941,8 @@ pub enum OpTag {
     Reshape,
     Slice,
     Concat,
+    Pad,
+    UpsampleNearest2x,
     AllToAll,
     WeightH2D,
     BlockEnter,
@@ -949,7 +975,9 @@ impl OpTag {
         Self::Attention,
         Self::RoPE,
         Self::QkNormRope,
+        Self::Modulate,
         Self::ModulateLinear,
+        Self::GateResidual,
         Self::SiluMul,
         Self::Conv2d,
         Self::Conv3d,
@@ -958,6 +986,8 @@ impl OpTag {
         Self::Reshape,
         Self::Slice,
         Self::Concat,
+        Self::Pad,
+        Self::UpsampleNearest2x,
         Self::AllToAll,
         Self::WeightH2D,
         Self::BlockEnter,
@@ -990,7 +1020,9 @@ impl OpTag {
             Self::Attention => "attention",
             Self::RoPE => "rope",
             Self::QkNormRope => "qk_norm_rope",
+            Self::Modulate => "modulate",
             Self::ModulateLinear => "modulate_linear",
+            Self::GateResidual => "gate_residual",
             Self::SiluMul => "silu_mul",
             Self::Conv2d => "conv2d",
             Self::Conv3d => "conv3d",
@@ -999,6 +1031,8 @@ impl OpTag {
             Self::Reshape => "reshape",
             Self::Slice => "slice",
             Self::Concat => "concat",
+            Self::Pad => "pad",
+            Self::UpsampleNearest2x => "upsample_nearest_2x",
             Self::AllToAll => "all_to_all",
             Self::WeightH2D => "weight_h2d",
             Self::BlockEnter => "block_enter",
@@ -1071,13 +1105,28 @@ pub enum OpKind {
         q_weight: WeightRef,
         k_weight: WeightRef,
     },
-    /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17).
+    /// Explicit fused F32-safe AdaLN modulation: `(1.0f + scale) * norm(x, eps) + shift` (`cr-428`).
+    Modulate {
+        eps: CanonicalF32,
+        norm_kind: NormKind,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+    },
+    /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17, `cr-428`).
+    /// Dispatches strictly by projection `weight.encoding` (`BF16`/`FP16` -> fused AdaLN + cuBLASLt;
+    /// `Int8` with `NormKind::RmsNorm` -> `#5260` `rms_norm_adaln_quantize_int8` + INT8 MMA GEMM).
     ModulateLinear {
         in_features: usize,
         out_features: usize,
         eps: CanonicalF32,
+        norm_kind: NormKind,
+        norm_weight: Option<WeightRef>,
         weight: WeightRef,
         bias: Option<WeightRef>,
+    },
+    /// Explicit fused F32-safe gated residual: `x + mode(gate) * y` (`cr-428`).
+    GateResidual {
+        mode: GateMode,
     },
     /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
     SiluMul,
@@ -1116,6 +1165,12 @@ pub enum OpKind {
     Concat {
         axis: usize,
     },
+    /// General N-dimensional zero-padding (`pads` has one `(before, after)` pair per axis).
+    Pad {
+        pads: Vec<(usize, usize)>,
+    },
+    /// 2x nearest-neighbor spatial upsampling on NCHW `[B, C, H, W] -> [B, C, 2*H, 2*W]`.
+    UpsampleNearest2x,
     AllToAll {
         world_size: usize,
         scatter_axis: usize,
@@ -1241,7 +1296,9 @@ impl OpKind {
             Self::Attention(_) => OpTag::Attention,
             Self::RoPE { .. } => OpTag::RoPE,
             Self::QkNormRope { .. } => OpTag::QkNormRope,
+            Self::Modulate { .. } => OpTag::Modulate,
             Self::ModulateLinear { .. } => OpTag::ModulateLinear,
+            Self::GateResidual { .. } => OpTag::GateResidual,
             Self::SiluMul => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
@@ -1250,6 +1307,8 @@ impl OpKind {
             Self::Reshape { .. } => OpTag::Reshape,
             Self::Slice { .. } => OpTag::Slice,
             Self::Concat { .. } => OpTag::Concat,
+            Self::Pad { .. } => OpTag::Pad,
+            Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
             Self::AllToAll { .. } => OpTag::AllToAll,
             Self::WeightH2D { .. } => OpTag::WeightH2D,
             Self::BlockEnter(_) => OpTag::BlockEnter,
@@ -1278,7 +1337,8 @@ impl OpKind {
         match self {
             Self::RmsNorm { weight, .. }
             | Self::LayerNorm { weight, .. }
-            | Self::GroupNorm { weight, .. } => weight.as_ref(),
+            | Self::GroupNorm { weight, .. }
+            | Self::Modulate { weight, .. } => weight.as_ref(),
             Self::Linear { weight, .. }
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
@@ -1291,12 +1351,15 @@ impl OpKind {
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Attention(_)
             | Self::RoPE { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
@@ -1324,7 +1387,9 @@ impl OpKind {
                     out.push(w);
                 }
             }
-            Self::LayerNorm { weight, bias, .. } | Self::GroupNorm { weight, bias, .. } => {
+            Self::LayerNorm { weight, bias, .. }
+            | Self::GroupNorm { weight, bias, .. }
+            | Self::Modulate { weight, bias, .. } => {
                 if let Some(w) = weight {
                     out.push(w);
                 }
@@ -1332,8 +1397,21 @@ impl OpKind {
                     out.push(b);
                 }
             }
+            Self::ModulateLinear {
+                norm_weight,
+                weight,
+                bias,
+                ..
+            } => {
+                if let Some(nw) = norm_weight {
+                    out.push(nw);
+                }
+                out.push(weight);
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
             Self::Linear { weight, bias, .. }
-            | Self::ModulateLinear { weight, bias, .. }
             | Self::Conv2d { weight, bias, .. }
             | Self::Conv3d { weight, bias, .. }
             | Self::DeformConv2d { weight, bias, .. } => {
@@ -1368,12 +1446,15 @@ impl OpKind {
             Self::WeightH2D { weight, .. } | Self::WeightConst { weight } => out.push(weight),
             Self::Attention(_)
             | Self::RoPE { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
@@ -1406,7 +1487,9 @@ impl OpKind {
             | Self::Linear { .. }
             | Self::RoPE { .. }
             | Self::QkNormRope { .. }
+            | Self::Modulate { .. }
             | Self::ModulateLinear { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
             | Self::Cast { .. }
@@ -1421,6 +1504,8 @@ impl OpKind {
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
             | Self::WeightConst { .. }
             | Self::Permute { .. }
@@ -1704,18 +1789,46 @@ impl CanonicalHasher {
                 self.write_weight_ref(q_weight);
                 self.write_weight_ref(k_weight);
             }
+            OpKind::Modulate {
+                eps,
+                norm_kind,
+                weight,
+                bias,
+            } => {
+                self.write_u32(eps.to_bits());
+                self.write_u8(match norm_kind {
+                    NormKind::LayerNorm => 1,
+                    NormKind::RmsNorm => 2,
+                });
+                self.write_opt_weight(weight.as_ref());
+                self.write_opt_weight(bias.as_ref());
+            }
             OpKind::ModulateLinear {
                 in_features,
                 out_features,
                 eps,
+                norm_kind,
+                norm_weight,
                 weight,
                 bias,
             } => {
                 self.write_usize(*in_features);
                 self.write_usize(*out_features);
                 self.write_u32(eps.to_bits());
+                self.write_u8(match norm_kind {
+                    NormKind::LayerNorm => 1,
+                    NormKind::RmsNorm => 2,
+                });
+                self.write_opt_weight(norm_weight.as_ref());
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::GateResidual { mode } => {
+                self.write_u8(match mode {
+                    GateMode::Linear => 1,
+                    GateMode::Tanh => 2,
+                    GateMode::Sigmoid => 3,
+                });
             }
             OpKind::SiluMul => {}
             OpKind::Conv2d {
@@ -1788,6 +1901,14 @@ impl CanonicalHasher {
                 self.write_usize(*len);
             }
             OpKind::Concat { axis } => self.write_usize(*axis),
+            OpKind::Pad { pads } => {
+                self.write_usize(pads.len());
+                for &(before, after) in pads {
+                    self.write_usize(before);
+                    self.write_usize(after);
+                }
+            }
+            OpKind::UpsampleNearest2x => {}
             OpKind::AllToAll {
                 world_size,
                 scatter_axis,
@@ -2408,6 +2529,69 @@ impl GraphBuilder {
             &[],
         );
         outs[0]
+    }
+
+    /// Record an [`OpKind::Modulate`] F32-safe AdaLN modulation node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn modulate(
+        &mut self,
+        name: impl Into<String>,
+        x: ValId,
+        shift: ValId,
+        scale: ValId,
+        eps: f32,
+        norm_kind: NormKind,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(x.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        self.push_op(
+            name.clone(),
+            OpKind::Modulate {
+                eps: CanonicalF32::new(eps),
+                norm_kind,
+                weight,
+                bias,
+            },
+            vec![x, shift, scale],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        )[0]
+    }
+
+    /// Record an [`OpKind::GateResidual`] F32-safe gated residual node (`x + mode(gate) * y`).
+    pub fn gate_residual(
+        &mut self,
+        name: impl Into<String>,
+        x: ValId,
+        y: ValId,
+        gate: ValId,
+        mode: GateMode,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(x.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        self.push_op(
+            name.clone(),
+            OpKind::GateResidual { mode },
+            vec![x, y, gate],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        )[0]
     }
 
     /// Record an [`OpKind::SiluMul`] composite node (`silu(gate) * up`).
