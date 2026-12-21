@@ -2370,6 +2370,41 @@ impl Engine {
         }
     }
 
+    /// Query exact loaded CUDA sidecar `ScratchArena` workspace bytes for one of the 6 Category-B
+    /// attention kernels (`Int8Mma`, `SolInt8`, `Int8Fp8Wgmma`, `SolWgmma`, `Fp8Tcgen05`, `SolFp8`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn query_sidecar_attn_workspace(
+        &self,
+        kernel: crate::toolkit::plan::SdpaKernelChoice,
+        desc: &crate::toolkit::plan::SdpaKernelDesc,
+    ) -> std::result::Result<Option<u64>, String> {
+        use crate::kernels::abi::StrassenAttnDesc;
+        use crate::toolkit::plan::SdpaKernelChoice;
+        let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
+        let mode = match kernel {
+            SdpaKernelChoice::Int8Mma => StrassenAttnDesc::MODE_INT8_DENSE,
+            SdpaKernelChoice::SolInt8 => StrassenAttnDesc::MODE_SOL_INT8,
+            SdpaKernelChoice::Int8Fp8Wgmma => StrassenAttnDesc::MODE_SAGE2_FP8,
+            SdpaKernelChoice::SolWgmma => StrassenAttnDesc::MODE_SOL_WGMMA,
+            SdpaKernelChoice::Fp8Tcgen05 => StrassenAttnDesc::MODE_FP8_DENSE,
+            SdpaKernelChoice::SolFp8 => StrassenAttnDesc::MODE_SOL_FP8,
+            _ => return Ok(None),
+        };
+        if cuda.ops.has_attn_fwd() {
+            return cuda.ops.attn_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, mode)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string());
+        }
+        match kernel {
+            SdpaKernelChoice::Int8Mma if cuda.ops.has_int8_attn() => cuda.ops
+                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, false, false)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
+            SdpaKernelChoice::SolInt8 if cuda.ops.has_sol_attn() => cuda.ops
+                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, true, false)
+                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
+            _ => Ok(None),
+        }
+    }
+
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine
     /// (unconditionally `true` for every CUDA engine).
     #[inline]
