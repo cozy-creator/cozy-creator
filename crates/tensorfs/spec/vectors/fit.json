@@ -38,7 +38,7 @@
        ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
        ["transformer_blocks.0.attn.to_q.weight", "BF16", [4096, 4096]],
        ["transformer_blocks.1.attn.norm_q.weight", "F32", [128]],
-       ["transformer_blocks.1.attn.to_q.weight", "BF16", [4096, 4096], "int8.convrot"],
+       ["transformer_blocks.1.attn.to_q.weight", "BF16", [4096, 4096], {"scheme":"int8.convrot","params":{"rotation":"kron_regular_h4","rotation_size":16},"parts":[["weight","I8",[4096,4096]],["scale","F32",[4096]]]}],
        ["extra_head.weight", "BF16", [16, 4096]]
      ]},
      "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "fits", "checked": 7, "unused": 1}},
@@ -54,7 +54,7 @@
      "expected": {"format": "cozy.fit/1", "kind": "base", "component": "transformer", "variant": "fixture", "contract": "sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5", "result": "partial", "unavailable": ["guided"], "checked": 7, "problems": [{"key": "guidance_embedder.linear_1.weight", "reason": "missing"}]}},
     {"name": "base unfit: config value, missing config key, unaccepted encodings, wrong shape", "contract": "dit", "kind": "base",
      "component": {"name": "transformer", "config": {"attention_head_dim": 128, "num_attention_heads": 24, "out_channels": 64, "rope_theta": 2000.0}, "tensors": [
-       ["x_embedder.weight", "BF16", [4096, 128], "int8.convrot"],
+       ["x_embedder.weight", "BF16", [4096, 128], {"scheme":"int8.convrot","params":{"rotation":"kron_regular_h4","rotation_size":16},"parts":[["weight","I8",[4096,128]],["scale","F32",[4096]]]}],
        ["guidance_embedder.linear_1.weight", "BF16", [4096, 256]],
        ["proj_out.weight", "BF16", [128, 4096]],
        ["transformer_blocks.0.attn.norm_q.weight", "F32", [128]],
@@ -115,7 +115,11 @@
        {"key": "transformer_blocks.0.attn.to_q", "reason": "shape", "expected": [4096, 4096], "found": [4096, 6144]},
        {"key": "transformer_blocks.1.attn.to_q", "reason": "unpaired"},
        {"key": "x_embedder.weight", "reason": "shape", "expected": [4096, 128], "found": [4096, 64]}
-     ]}}
+     ]}},
+    {"name":"rowwise FP8 without a scale per row must not fit","contract":"dit","kind":"base","component":{"name":"transformer","config":{"_class_name":"Flux2Transformer2DModel","attention_head_dim":128,"num_attention_heads":32,"rope_theta":2000,"shift":1.15},"tensors":[["x_embedder.weight","BF16",[4096,128]],["guidance_embedder.linear_1.weight","BF16",[4096,256]],["proj_out.weight","BF16",[128,4096]],["transformer_blocks.0.attn.norm_q.weight","F32",[128]],["transformer_blocks.0.attn.to_q.weight","BF16",[4096,4096]],["transformer_blocks.1.attn.norm_q.weight","F32",[128]],["transformer_blocks.1.attn.to_q.weight","BF16",[4096,4096],{"scheme":"fp8.rowwise","params":{},"parts":[["weight","F8_E4M3",[4096,4096]],["scale","F32",[1]]]}],["extra_head.weight","BF16",[16,4096]]]},"expected":{"format":"cozy.fit/1","kind":"base","component":"transformer","variant":"fixture","contract":"sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5","result":"unfit","checked":7,"unused":1,"problems":[{"key":"transformer_blocks.1.attn.to_q.weight","reason":"codec","found":"fp8.rowwise"}]}},
+    {"name":"LoRA zero rank on both factors","contract":"dit","kind":"adapter","component":{"name":"transformer","config":{"peft_type":"LORA"},"tensors":[["transformer_blocks.1.attn.to_q.lora_A.weight","BF16",[0,4096]],["transformer_blocks.1.attn.to_q.lora_B.weight","BF16",[4096,0]],["transformer_blocks.1.attn.to_q.alpha","F32",[]]]},"expected":{"format":"cozy.fit/1","kind":"adapter","component":"transformer","variant":"fixture","contract":"sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5","result":"unfit","checked":1,"problems":[{"key":"transformer_blocks.1.attn.to_q","reason":"rank","expected":"positive","found":0}]}},
+    {"name":"LoRA alpha cannot be a vector of scales","contract":"dit","kind":"adapter","component":{"name":"transformer","config":{"peft_type":"LORA"},"tensors":[["transformer_blocks.1.attn.to_q.lora_A.weight","BF16",[4,4096]],["transformer_blocks.1.attn.to_q.lora_B.weight","BF16",[4096,4]],["transformer_blocks.1.attn.to_q.alpha","F32",[4]]]},"expected":{"format":"cozy.fit/1","kind":"adapter","component":"transformer","variant":"fixture","contract":"sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5","result":"unfit","checked":1,"problems":[{"key":"transformer_blocks.1.attn.to_q.alpha","reason":"shape","expected":[],"found":[4]}]}},
+    {"name":"LoRA alpha accepts a singleton","contract":"dit","kind":"adapter","component":{"name":"transformer","config":{"peft_type":"LORA"},"tensors":[["transformer_blocks.1.attn.to_q.lora_A.weight","BF16",[4,4096]],["transformer_blocks.1.attn.to_q.lora_B.weight","BF16",[4096,4]],["transformer_blocks.1.attn.to_q.alpha","F32",[1]]]},"expected":{"format":"cozy.fit/1","kind":"adapter","component":"transformer","variant":"fixture","contract":"sha256:82566e7d75cd89ef3d380b9e13a4599ee52243a36ed74f501c82a364cb05aae5","result":"fits","checked":1}}
   ],
   "invalid": [
     {"name": "a class encodings lacks", "contract": {"format": "cozy.weights/1", "component": "transformer", "variant": "bad", "encodings": {"dense": ["F32"]}, "tensors": [["w", [1], "conv"]]}},

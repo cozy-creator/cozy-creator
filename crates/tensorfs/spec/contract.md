@@ -50,25 +50,25 @@ A fit report is a JSON object:
 | `problems`, `warnings` | at most 64 each, in the order §4 and §5 meet them, `{key, reason, expected?, found?}` |
 | `more_problems`, `more_warnings` | how many of each were not listed |
 
-Members that are empty or 0 are omitted, except `checked`. A problem with a key only `used_by` entrypoints read makes those entrypoints unavailable; any other problem makes the result `unfit`. Warnings never change the result.
+Members that are empty or 0 are omitted, except `checked`. A problem with a key only `used_by` entrypoints read makes those entrypoints unavailable; any other problem makes the result `unfit`. Warnings never change the result. A component-level `partial` report cannot authorize a package by itself. For each declared operation check every required binding. Reject that operation if any is absent, unfit or lists it under `unavailable`. Report no usable operations if the intersection is empty.
 
 ## 4. Base fit
 
 1. **Config**, in byte order of key. A key the stored config holds MUST equal the contract's value: JSON equality, where two numbers are equal when both are integers of equal value, or else when their IEEE 754 binary64 values are equal (`2000` equals `2000.0`). Otherwise `config` with `expected` and `found`. A key it lacks is a problem `config_missing` with `expected`, unless `defaults` lists it. Keys the contract does not name are ignored.
-2. **Tensors**, in canonical order. Absent: `missing`. Another logical shape: `shape` with both shapes. Stored as a dtype (plain) or scheme (encoded) its class does not list: `encoding`, `expected` the class, `found` the dtype or scheme. With `keep`, stored other than plain `keep`: the warning `fidelity`.
+2. **Tensors**, in canonical order. Absent: `missing`. Another logical shape: `shape` with both shapes. Stored as a dtype (plain) or scheme (encoded) its class does not list: `encoding`, `expected` the class, `found` the dtype or scheme. After matching an encoded scheme, validate its metadata against the codec rules, including logical dtype, parameters, part roles, part shapes and byte lengths. Refuse a malformed or unknown encoding with reason `codec` and `found` the scheme name. This step reads no payload and does not select a device kernel. With `keep`, stored other than plain `keep`: the warning `fidelity`.
 3. **Assets**, in order: absent from the component's assets, `asset_missing`.
 
 Stored tensors no entry names are counted in `unused` and are not problems: a package may read a subset.
 
 ## 5. Adapter fit
 
-A LoRA component (cozytensors §4 canonical names) fits a contract when every module it adapts exists with matching dims, and every whole tensor it carries matches an entry. Its keys ending in `.lora_A.weight`, `.lora_B.weight`, `.alpha` or `.lora_magnitude_vector` (with a non-empty rest) are a module's factors; any other key is a whole tensor. Modules and whole tensors are checked together in byte order of the module path or key:
+A LoRA component (cozytensors §4 canonical names) fits a contract when every module it adapts exists with matching dims, and every whole tensor it carries matches an entry. Its keys ending in `.lora_A.weight`, `.lora_B.weight`, `.alpha` or `.lora_magnitude_vector` (with a non-empty rest) are a module's factors; any other key is a whole tensor. Check modules and whole tensors separately in byte order of the module path or key. For a tie, check the module first. Every input must be accounted for even if a whole key equals a module path.
 
 - **Whole tensor:** no entry of that key, `missing`; another shape, `shape`.
-- **Module `m`:** no entry `m.weight`, `missing`; lacking `lora_A` or `lora_B`, `unpaired`. With `W [out, in, k…]` the entry's shape, `lora_A [r, in, k…]` and `lora_B [out, r', 1…]` of W's rank must match, or `shape` with `expected` W and `found` `[lora_B's out, lora_A's in, k…]`; then `r' ≠ r` is `rank`, `expected` r and `found` r'. A magnitude other than `[out]` is `shape` under key `m.lora_magnitude_vector`.
+- **Module `m`:** no entry `m.weight`, `missing`; lacking `lora_A` or `lora_B`, `unpaired`. With `W [out, in, k…]` the entry's shape, `lora_A [r, in, k…]` and `lora_B [out, r', 1…]` of W's rank must match, or `shape` with `expected` W and `found` `[lora_B's out, lora_A's in, k…]`; both ranks must be positive or report `rank` with `expected` equal to the string `positive` and `found` equal to 0. Then `r' ≠ r` is `rank`, `expected` r and `found` r'. If present, `m.alpha` must be scalar (empty shape or only singleton dimensions). Otherwise report `shape`, `expected` an empty array and `found` its shape. A magnitude other than `[out]` is `shape` under key `m.lora_magnitude_vector`.
 
 An adapter fit is `fits` or `unfit`; it checks neither config nor encodings.
 
 ## 6. Vectors
 
-`vectors/fit.json` is `{format: "cozy.fit-vectors/1", contracts, cases, invalid}`. `contracts` maps a name to `{digest, contract}`: a reader must accept the contract, name it `digest`, and write back the same JSON value. Each case fits `component` (each tensor `[key, dtype, shape]`, or `[key, dtype, shape, scheme]` when encoded; `config`; `assets`) against the named contract as `kind`, and must produce exactly `expected`. A reader must refuse every `invalid` contract.
+`vectors/fit.json` is `{format: "cozy.fit-vectors/1", contracts, cases, invalid}`. `contracts` maps a name to `{digest, contract}`: a reader must accept the contract, name it `digest`, and write back the same JSON value. Each case fits `component` (each tensor `[key, dtype, shape]`, or `[key, dtype, shape, {scheme, params, parts}]` when encoded, with each part represented as `[role, dtype, shape]` and its byte length implied by those fields; `config`; `assets`) against the named contract as `kind`, and must produce exactly `expected`. A reader must refuse every `invalid` contract.

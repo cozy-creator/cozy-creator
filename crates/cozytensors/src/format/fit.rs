@@ -30,7 +30,7 @@ pub enum FitResult { Fits, Partial, Unfit }
 /// Why a key does not fit (spec §4–§5); `Fidelity` is a warning: stored other than the precision kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Reason { Config, ConfigMissing, Missing, Shape, Encoding, Fidelity, Unpaired, Rank, AssetMissing }
+pub enum Reason { Config, ConfigMissing, Missing, Shape, Encoding, Codec, Fidelity, Unpaired, Rank, AssetMissing }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,12 +156,25 @@ fn stored_as(t: &Tensor) -> &str {
     }
 }
 
+impl Fit {
+    /// Apply this component's verdict to an entrypoint declared by the package.
+    /// Check every component required by that operation before advertising it.
+    pub fn permits(&self, entrypoint: &str) -> bool {
+        match self.result {
+            FitResult::Fits => true,
+            FitResult::Unfit => false,
+            FitResult::Partial => !self.unavailable.iter().any(|entry| entry == entrypoint),
+        }
+    }
+}
+
 /// An adapter module's spec §4 tensors.
 #[derive(Default)]
 struct Factors<'a> {
     a: Option<&'a Tensor>,
     b: Option<&'a Tensor>,
     magnitude: Option<&'a Tensor>,
+    alpha: Option<&'a Tensor>,
 }
 
 enum Item<'a> {
@@ -194,6 +207,8 @@ impl Contract {
                 report.problem(&e.key, Reason::Shape, Some(json!(e.shape)), Some(json!(t.shape)), &e.used_by);
             } else if !self.encodings.get(&e.class).is_some_and(|accepted| accepted.iter().any(|n| n == found)) {
                 report.problem(&e.key, Reason::Encoding, Some(json!(e.class)), Some(json!(found)), &e.used_by);
+            } else if super::decode::check_tensor_metadata(t).is_err() {
+                report.problem(&e.key, Reason::Codec, None, Some(json!(found)), &e.used_by);
             } else if let Some(keep) = e.keep.as_ref().filter(|k| k.name() != found) {
                 report.warning(&e.key, Reason::Fidelity, json!(keep.name()), json!(found));
             }
@@ -212,28 +227,31 @@ impl Contract {
     pub fn fit_adapter(&self, adapter: &Component) -> Result<Fit> {
         let entries = self.expand();
         let base: HashMap<&str, &Entry> = entries.iter().map(|e| (e.key.as_str(), e)).collect();
-        let mut items: BTreeMap<String, Item> = BTreeMap::new();
+        // Module paths and whole keys have distinct namespaces. A whole tensor
+        // named "q" cannot shadow unpaired factors targeting "q.weight".
+        let mut items: BTreeMap<(&str, bool), Item> = BTreeMap::new();
         for t in &adapter.tensors {
             let factor = [LORA_A, LORA_B, ALPHA, MAGNITUDE]
                 .into_iter()
                 .find_map(|suffix| t.key.strip_suffix(suffix).filter(|m| !m.is_empty()).map(|m| (m, suffix)));
             let Some((module, suffix)) = factor else {
-                items.insert(t.key.clone(), Item::Whole(t));
+                items.insert((&t.key, true), Item::Whole(t));
                 continue;
             };
-            if let Item::Module(f) = items.entry(module.to_owned()).or_insert_with(|| Item::Module(Factors::default())) {
+            if let Item::Module(f) = items.entry((module, false)).or_insert_with(|| Item::Module(Factors::default())) {
                 match suffix {
                     LORA_A => f.a = Some(t),
                     LORA_B => f.b = Some(t),
                     MAGNITUDE => f.magnitude = Some(t),
+                    ALPHA => f.alpha = Some(t),
                     _ => {}
                 }
             }
         }
         let mut report = Report::default();
-        for (key, item) in &items {
+        for (&(key, _), item) in &items {
             match item {
-                Item::Whole(t) => match base.get(key.as_str()) {
+                Item::Whole(t) => match base.get(key) {
                     None => report.problem(key, Reason::Missing, None, None, &[]),
                     Some(e) if e.shape != t.shape => {
                         report.problem(key, Reason::Shape, Some(json!(e.shape)), Some(json!(t.shape)), &[])
@@ -266,8 +284,14 @@ fn module(report: &mut Report, key: &str, f: &Factors, base: Option<&Entry>) {
         let found: Vec<u64> = b.shape.first().copied().into_iter().chain(a.shape.iter().skip(1).copied()).collect();
         return report.problem(key, Reason::Shape, Some(json!(w)), Some(json!(found)), &[]);
     }
+    if a.shape[0] == 0 || b.shape[1] == 0 {
+        return report.problem(key, Reason::Rank, Some(json!("positive")), Some(json!(0)), &[]);
+    }
     if a.shape[0] != b.shape[1] {
         return report.problem(key, Reason::Rank, Some(json!(a.shape[0])), Some(json!(b.shape[1])), &[]);
+    }
+    if let Some(alpha) = f.alpha.filter(|t| t.shape.iter().any(|&d| d != 1)) {
+        report.problem(&alpha.key, Reason::Shape, Some(json!([])), Some(json!(alpha.shape)), &[]);
     }
     if let Some(m) = f.magnitude.filter(|m| m.shape != [w[0]]) {
         report.problem(format!("{key}{MAGNITUDE}"), Reason::Shape, Some(json!(vec![w[0]])), Some(json!(m.shape)), &[]);
