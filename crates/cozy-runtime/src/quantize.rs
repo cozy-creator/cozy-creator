@@ -811,6 +811,54 @@ mod tests {
     }
 
     #[test]
+    fn preflight_rejects_unsupported_plans_before_opening_stores() {
+        let req = QuantizeRequest::from_payload(&json!({"lane":"int8"})).unwrap();
+        let tmp = tempdir().unwrap();
+        let blocked = tmp.path().join("regular-file");
+        std::fs::write(&blocked, b"not a store").unwrap();
+        let valid = json!({"kind":"quantization", "encoding":"int8.convrot"});
+        for (plan, calibration, expected) in [
+            (valid.clone(), json!("calibration"), "calibration"),
+            (json!({"kind":"selection","encoding":"int8.convrot"}), JsonValue::Null, "kind"),
+            (json!({"kind":"derivation","encoding":"int8.convrot"}), JsonValue::Null, "kind"),
+            (json!({"kind":"quantization","encoding":"unknown"}), JsonValue::Null, "unknown"),
+            (json!({"kind":"quantization","encoding":"int8.convrot","encodings":[{"pattern":"*", "encoding":"typo"}]}), JsonValue::Null, "typo"),
+            (json!({"kind":"quantization","encoding":"int8.convrot","output_precision":"garbage"}), JsonValue::Null, "output_precision"),
+            (json!({"kind":"quantization","encoding":true}), JsonValue::Null, "invalid plan"),
+        ] {
+            let iface = json!({"recipes":[{"lane":"int8","name":"bad","calibrate":calibration,"plan":plan}]});
+            let refusal = validate_request(Some(&iface), &req).expect_err("must refuse before dispatch");
+            assert!(refusal.contains(expected), "{refusal}");
+            let direct = execute("test", &req, Some(&iface), "local/unavailable",
+                Some(&blocked), None, None, 0, Arc::new(AtomicBool::new(false)), &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(direct, refusal);
+        }
+    }
+
+    #[test]
+    fn preflight_keeps_a_compatible_candidate_and_honors_explicit_names() {
+        let valid = json!({"name":"supported", "lane":"int8", "plan":{
+            "kind":"quantization","encoding":"int8.convrot","output_precision":"preserve",
+            "encodings":[{"pattern":"te.*","encoding":"ggml.q8_0"}]
+        }});
+        let invalid = json!({"name":"unsupported","lane":"int8","plan":{"kind":"selection"}});
+        let malformed = json!({"name":"broken","lane":"int8","calibrate":{}});
+        let mut req = QuantizeRequest::from_payload(&json!({"lane":"int8"})).unwrap();
+        for entries in [json!([invalid, malformed, valid]), json!([valid, invalid, malformed])] {
+            let iface = json!({"recipes":entries});
+            req.recipe.clear();
+            validate_request(Some(&iface), &req).unwrap();
+            req.recipe = "supported".into();
+            validate_request(Some(&iface), &req).unwrap();
+            req.recipe = "unsupported".into();
+            assert!(validate_request(Some(&iface), &req).unwrap_err().contains("kind"));
+            req.recipe = "absent".into();
+            assert!(validate_request(Some(&iface), &req).unwrap_err().contains("absent"));
+        }
+    }
+
+    #[test]
     fn glob_matches_flux2_klein_patterns() {
         assert!(glob_match(
             "transformer.*blocks.*.attn.to_*.weight",
