@@ -52,7 +52,6 @@ use crate::{
 
 const CANCELLED_DURING_H2D_CONTEXT: &str = "weight_h2d_cancelled";
 const MAX_CACHED_PREFIX_ENTRIES: usize = 4;
-const MODULATE_LINEAR_CUDA_WORKSPACE_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 
 // ============================================================================
@@ -75,13 +74,56 @@ pub struct ActiveNetAdapters {
     pub(crate) pdd_steps: usize,
 }
 
-/// Per-stream modulation tensors handed into `forward_prefix` / `forward_step`.
+/// Per-stream modulation tensors handed into `forward_prefix` / `forward_step`, each
+/// `[1, seq, D]`: `1 + scale` in F32, `tanh(gate)` in the activation dtype.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockModValues<'p> {
     pub one_plus_scale1: Value<'p>,
     pub tanh_gate1: Value<'p>,
     pub one_plus_scale2: Value<'p>,
     pub tanh_gate2: Value<'p>,
+}
+
+impl<'p> BlockModValues<'p> {
+    /// Widen four `[1, 1, D]` rows to `[1, seq, D]` on the device (elementwise ops do not
+    /// broadcast), so each step uploads `4 * D` values instead of `4 * seq * D`.
+    fn from_rows(net: &Net<'p>, rows: &[Value<'p>], seq: usize) -> AuthorResult<Self> {
+        Ok(Self {
+            one_plus_scale1: broadcast_rows(net, rows[0], seq)?,
+            tanh_gate1: broadcast_rows(net, rows[1], seq)?,
+            one_plus_scale2: broadcast_rows(net, rows[2], seq)?,
+            tanh_gate2: broadcast_rows(net, rows[3], seq)?,
+        })
+    }
+}
+
+/// Repeat a `[1, 1, D]` row `count` times along axis 1 with O(log2(count)) concats.
+fn broadcast_rows<'p>(net: &Net<'p>, row: Value<'p>, count: usize) -> AuthorResult<Value<'p>> {
+    let (mut parts, mut cur, mut rem) = (Vec::new(), row, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], 1)?;
+        }
+    }
+    if parts.len() == 1 { Ok(parts[0]) } else { net.concat(&parts, 1) }
+}
+
+/// `LayerNorm(h) * (1 + scale)` computed in F32 and rounded once to `h`'s dtype, as the deleted
+/// fused `forward_adaln_opt` kernel did. Rounding `1 + scale` to BF16 first snaps it to a
+/// 1/128 grid and drops every `|scale| < 2^-9`.
+fn modulated_layer_norm<'p>(
+    blk: &Net<'p>,
+    name: &str,
+    h: Value<'p>,
+    one_plus_scale: Value<'p>,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let ln = blk.layer_norm(name, blk.cast(h, DType::F32)?, eps, false)?;
+    blk.cast(blk.mul(ln, one_plus_scale)?, blk.dtype(h)?)
 }
 
 fn linear_with_loras<'p>(
@@ -126,7 +168,7 @@ fn qwen2_block_qkv_rope<'p>(
         cfg.eps,
     );
     let attn = blk.sub("attn");
-    let n1 = blk.mul(blk.layer_norm("ln1", h, eps, false)?, mods.one_plus_scale1)?;
+    let n1 = modulated_layer_norm(blk, "ln1", h, mods.one_plus_scale1, eps)?;
     let q = blk.reshape(linear_with_loras(&attn, "to_q", n1, d, adapters)?, [1, seq_len, heads, hd])?;
     let k = blk.reshape(linear_with_loras(&attn, "to_k", n1, d, adapters)?, [1, seq_len, heads, hd])?;
     let v = blk.reshape(linear_with_loras(&attn, "to_v", n1, d, adapters)?, [1, seq_len, heads, hd])?;
@@ -148,7 +190,7 @@ fn qwen2_block_out_and_mlp<'p>(
     let proj = linear_with_loras(&blk.sub("attn.to_out"), "0", attn_flat, d, adapters)?;
     let h_mid = blk.add(h, blk.mul(proj, mods.tanh_gate1)?)?;
     let mlp = blk.sub("img_mlp");
-    let n2 = blk.mul(blk.layer_norm("ln2", h_mid, eps, false)?, mods.one_plus_scale2)?;
+    let n2 = modulated_layer_norm(blk, "ln2", h_mid, mods.one_plus_scale2, eps)?;
     let gate = linear_with_loras(&mlp, "gate_layer", n2, ff, adapters)?;
     let up = linear_with_loras(&mlp, "proj", n2, ff, adapters)?;
     let act = blk.silu_mul(gate, up)?;
@@ -281,7 +323,6 @@ pub fn forward_step<'p>(
     zero_shift: Value<'p>,
     mods: BlockModValues<'p>,
     norm_out_scale: Value<'p>,
-    one_plus_norm_out_scale: Value<'p>,
     k_prefixes: &[Value<'p>],
     v_prefixes: &[Value<'p>],
     cfg: &QwenImage2Config,
@@ -318,27 +359,18 @@ pub fn forward_step<'p>(
         })?;
     }
 
-    let h_bytes = target_len.saturating_mul(d).saturating_mul(net.dtype(h)?.byte_size());
-    let use_fused_modulate = h_bytes <= MODULATE_LINEAR_CUDA_WORKSPACE_LIMIT_BYTES;
+    // Fused AdaLN head at every size: `(1 + scale)` stays F32 inside the kernel, whose
+    // workspace is planned per shape (#5340).
     match (pdd_step, adapters.pdd_slot.as_deref()) {
-        (Some(step), Some(pdd_slot)) => {
-            let pdd_net = net.slot(pdd_slot)?;
-            let head_name = format!("pdd_head.{step}");
-            if use_fused_modulate {
-                pdd_net.modulate_linear(h, zero_shift, norm_out_scale, &head_name, out_c, eps)
-            } else {
-                let normed = net.mul(net.layer_norm("norm_out_ln", h, eps, false)?, one_plus_norm_out_scale)?;
-                pdd_net.linear(&head_name, normed, out_c)
-            }
-        }
-        _ => {
-            if use_fused_modulate {
-                net.modulate_linear(h, zero_shift, norm_out_scale, "proj_out", out_c, eps)
-            } else {
-                let normed = net.mul(net.layer_norm("norm_out_ln", h, eps, false)?, one_plus_norm_out_scale)?;
-                net.linear("proj_out", normed, out_c)
-            }
-        }
+        (Some(step), Some(pdd_slot)) => net.slot(pdd_slot)?.modulate_linear(
+            h,
+            zero_shift,
+            norm_out_scale,
+            &format!("pdd_head.{step}"),
+            out_c,
+            eps,
+        ),
+        _ => net.modulate_linear(h, zero_shift, norm_out_scale, "proj_out", out_c, eps),
     }
 }
 
@@ -378,21 +410,16 @@ fn record_prefix_graph(
         ("prompt_embeds", TensorDesc::contiguous(vec![1, prompt_len, ctx_c], dtype)),
         ("cos_prefix", TensorDesc::contiguous(vec![prefix_len, hd / 2], DType::F32)),
         ("sin_prefix", TensorDesc::contiguous(vec![prefix_len, hd / 2], DType::F32)),
-        ("one_plus_scale1_p", TensorDesc::contiguous(vec![1, prefix_len, d], dtype)),
-        ("tanh_gate1_p", TensorDesc::contiguous(vec![1, prefix_len, d], dtype)),
-        ("one_plus_scale2_p", TensorDesc::contiguous(vec![1, prefix_len, d], dtype)),
-        ("tanh_gate2_p", TensorDesc::contiguous(vec![1, prefix_len, d], dtype)),
+        ("one_plus_scale1_p", TensorDesc::contiguous(vec![1, 1, d], DType::F32)),
+        ("tanh_gate1_p", TensorDesc::contiguous(vec![1, 1, d], dtype)),
+        ("one_plus_scale2_p", TensorDesc::contiguous(vec![1, 1, d], DType::F32)),
+        ("tanh_gate2_p", TensorDesc::contiguous(vec![1, 1, d], dtype)),
     ];
     if ref_tokens > 0 {
         descs.push(("ref_latents", TensorDesc::contiguous(vec![1, ref_tokens, in_c], dtype)));
     }
     Net::record_multi(&descs, resolver, |net, ins| {
-        let mods = BlockModValues {
-            one_plus_scale1: ins[3],
-            tanh_gate1: ins[4],
-            one_plus_scale2: ins[5],
-            tanh_gate2: ins[6],
-        };
+        let mods = BlockModValues::from_rows(net, &ins[3..7], prefix_len)?;
         forward_prefix(
             net,
             ins[0],
@@ -433,19 +460,17 @@ fn record_step_graph(
         "one_plus_scale2_t".into(),
         "tanh_gate2_t".into(),
         "norm_out_scale".into(),
-        "one_plus_norm_out_scale".into(),
     ];
     let mut descs_owned: Vec<TensorDesc> = vec![
         TensorDesc::contiguous(vec![1, target_len, in_c], dtype),
         TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32),
         TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32),
         TensorDesc::contiguous(vec![1, d], dtype),
-        TensorDesc::contiguous(vec![1, target_len, d], dtype),
-        TensorDesc::contiguous(vec![1, target_len, d], dtype),
-        TensorDesc::contiguous(vec![1, target_len, d], dtype),
-        TensorDesc::contiguous(vec![1, target_len, d], dtype),
+        TensorDesc::contiguous(vec![1, 1, d], DType::F32),
+        TensorDesc::contiguous(vec![1, 1, d], dtype),
+        TensorDesc::contiguous(vec![1, 1, d], DType::F32),
+        TensorDesc::contiguous(vec![1, 1, d], dtype),
         TensorDesc::contiguous(vec![1, d], dtype),
-        TensorDesc::contiguous(vec![1, target_len, d], dtype),
     ];
     for idx in 0..cfg.num_layers {
         names.push(format!("prefix_k_{idx}"));
@@ -456,14 +481,9 @@ fn record_step_graph(
     let descs: Vec<(&str, TensorDesc)> = names.iter().map(String::as_str).zip(descs_owned).collect();
 
     Net::record(&descs, resolver, |net, ins| {
-        let mods = BlockModValues {
-            one_plus_scale1: ins[4],
-            tanh_gate1: ins[5],
-            one_plus_scale2: ins[6],
-            tanh_gate2: ins[7],
-        };
-        let k_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[10 + 2 * i]).collect();
-        let v_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[10 + 2 * i + 1]).collect();
+        let mods = BlockModValues::from_rows(net, &ins[4..8], target_len)?;
+        let k_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[9 + 2 * i]).collect();
+        let v_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[9 + 2 * i + 1]).collect();
         forward_step(
             net,
             ins[0],
@@ -472,7 +492,6 @@ fn record_step_graph(
             ins[3],
             mods,
             ins[8],
-            ins[9],
             &k_prefixes,
             &v_prefixes,
             cfg,
@@ -1393,10 +1412,10 @@ impl QwenImage2Pipeline {
                     (prefix_graph.inputs[0], prompt_embeds_bf16.to_vec()),
                     (prefix_graph.inputs[1], encode_f32_slice(prefix_cos, DType::F32).map_err(map_author_err)?),
                     (prefix_graph.inputs[2], encode_f32_slice(prefix_sin, DType::F32).map_err(map_author_err)?),
-                    (prefix_graph.inputs[3], repeat_row_bf16(&step_mod.one_plus_scale1_p, prefix_len)),
-                    (prefix_graph.inputs[4], repeat_row_bf16(&step_mod.tanh_gate1_p, prefix_len)),
-                    (prefix_graph.inputs[5], repeat_row_bf16(&step_mod.one_plus_scale2_p, prefix_len)),
-                    (prefix_graph.inputs[6], repeat_row_bf16(&step_mod.tanh_gate2_p, prefix_len)),
+                    (prefix_graph.inputs[3], f32_row(&step_mod.one_plus_scale1_p)),
+                    (prefix_graph.inputs[4], bf16_row(&step_mod.tanh_gate1_p)),
+                    (prefix_graph.inputs[5], f32_row(&step_mod.one_plus_scale2_p)),
+                    (prefix_graph.inputs[6], bf16_row(&step_mod.tanh_gate2_p)),
                 ]);
                 if layout.reference_tokens > 0 {
                     p_inputs.insert(
@@ -1455,16 +1474,15 @@ impl QwenImage2Pipeline {
                 (step_graph.inputs[1], target_cos_bytes.clone()),
                 (step_graph.inputs[2], target_sin_bytes.clone()),
                 (step_graph.inputs[3], zero_shift_bytes.clone()),
-                (step_graph.inputs[4], repeat_row_bf16(&step_mod.one_plus_scale1_t, target_len)),
-                (step_graph.inputs[5], repeat_row_bf16(&step_mod.tanh_gate1_t, target_len)),
-                (step_graph.inputs[6], repeat_row_bf16(&step_mod.one_plus_scale2_t, target_len)),
-                (step_graph.inputs[7], repeat_row_bf16(&step_mod.tanh_gate2_t, target_len)),
-                (step_graph.inputs[8], encode_f32_slice(&step_mod.norm_out_scale, DType::Bf16).map_err(map_author_err)?),
-                (step_graph.inputs[9], repeat_row_bf16(&step_mod.one_plus_norm_out_scale, target_len)),
+                (step_graph.inputs[4], f32_row(&step_mod.one_plus_scale1_t)),
+                (step_graph.inputs[5], bf16_row(&step_mod.tanh_gate1_t)),
+                (step_graph.inputs[6], f32_row(&step_mod.one_plus_scale2_t)),
+                (step_graph.inputs[7], bf16_row(&step_mod.tanh_gate2_t)),
+                (step_graph.inputs[8], bf16_row(&step_mod.norm_out_scale)),
             ]);
             for idx in 0..cfg.num_layers {
-                s_inputs.insert(step_graph.inputs[10 + 2 * idx], prefix_kv.k_layers[idx].clone());
-                s_inputs.insert(step_graph.inputs[10 + 2 * idx + 1], prefix_kv.v_layers[idx].clone());
+                s_inputs.insert(step_graph.inputs[9 + 2 * idx], prefix_kv.k_layers[idx].clone());
+                s_inputs.insert(step_graph.inputs[9 + 2 * idx + 1], prefix_kv.v_layers[idx].clone());
             }
 
             let (s_out, s_rec) =
@@ -1632,7 +1650,6 @@ struct StepModHost {
     one_plus_scale2_p: Vec<f32>,
     tanh_gate2_p: Vec<f32>,
     norm_out_scale: Vec<f32>,
-    one_plus_norm_out_scale: Vec<f32>,
 }
 
 impl StepModHost {
@@ -1648,18 +1665,16 @@ impl StepModHost {
             one_plus_scale2_p: r1[2 * d..3 * d].iter().map(|&v| 1.0 + v).collect(),
             tanh_gate2_p: r1[3 * d..4 * d].iter().map(|&v| v.tanh()).collect(),
             norm_out_scale: n0.to_vec(),
-            one_plus_norm_out_scale: n0.iter().map(|&v| 1.0 + v).collect(),
         }
     }
 }
 
-fn repeat_row_bf16(row: &[f32], seq_len: usize) -> Vec<u8> {
-    let row_bytes: Vec<u8> = row.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
-    let mut out = Vec::with_capacity(row_bytes.len() * seq_len);
-    for _ in 0..seq_len {
-        out.extend_from_slice(&row_bytes);
-    }
-    out
+fn f32_row(row: &[f32]) -> Vec<u8> {
+    row.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn bf16_row(row: &[f32]) -> Vec<u8> {
+    row.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect()
 }
 
 pub(crate) fn default_hw_budget(
@@ -2108,6 +2123,33 @@ mod tests {
             .unwrap();
         assert!(v_pdd.iter().all(|v| v.is_finite()));
         assert_ne!(v_pdd, v_base);
+    }
+
+    /// Each block's `1 + scale` was rounded to BF16 on the host, where every `|scale| < 2^-9`
+    /// becomes exactly 1, so shrinking the scale rows of `modulation.1` to zero changed nothing.
+    /// Kept in F32 until the multiply, those small scales must change the image.
+    #[test]
+    fn small_block_scales_still_modulate() {
+        let cfg = mini_qwen2_config(2);
+        let engine = Engine::cpu(SmArch::Sm120);
+        let d = cfg.hidden_dim() as usize;
+        let latents = deterministic_bf16_vec(821, 4 * 8, 0.7);
+        let prompt = deterministic_bf16_vec(822, 6 * 32, 0.25);
+        // Synthetic scales are ~0.2; times 3e-4 they sit an order of magnitude below 2^-9.
+        let run = |factor: f32| {
+            let mut pipe = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 41, false).unwrap();
+            {
+                let key = (WeightSlot::DEFAULT.to_owned(), "modulation.1.weight".to_owned());
+                let mut bytes = pipe.weight_store().bytes.write().unwrap();
+                let mut w = decode_f32_slice(&bytes[&key], DType::Bf16).unwrap();
+                for row in (0..d).chain(2 * d..3 * d) {
+                    w[row * d..(row + 1) * d].iter_mut().for_each(|v| *v *= factor);
+                }
+                bytes.insert(key, encode_f32_slice(&w, DType::Bf16).unwrap());
+            }
+            pipe.denoise(&latents, &prompt, 32, 32, 6, &[1.0, 0.5, 0.0], &mut NoopCallbacks::new()).unwrap().0
+        };
+        assert_ne!(run(3e-4), run(0.0), "scales below BF16 resolution around 1 must still modulate");
     }
 
     #[test]
