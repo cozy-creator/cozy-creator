@@ -2575,6 +2575,25 @@ impl Pool {
             .collect()
     }
 
+    /// Records the granted GPU lane (`state: "grant"`, machine GPU indices, and real width) on the
+    /// root run's log and journal width so Calcifer exposes real placement width while executing.
+    fn record_gpu_grant(&self, engine: &Engine, id: &str, grant: &GangGrant) {
+        self.record_gpu_grant_ordinals(engine, id, &grant.ordered_physical_ranks, grant.width());
+    }
+
+    pub(crate) fn record_gpu_grant_ordinals(&self, engine: &Engine, id: &str, ordinals: &[u32], width: u32) {
+        let gpus: Vec<u32> = ordinals.iter()
+            .filter(|&&ord| (ord as usize) < self.devices.len())
+            .map(|&ord| self.index(ord as usize))
+            .collect();
+        let root = engine.get(id).ok()
+            .and_then(|rec| (!rec.invocation.root.is_empty()).then_some(rec.invocation.root))
+            .unwrap_or_else(|| id.to_owned());
+        let _ = engine.set_width(&root, width);
+        if root != id { let _ = engine.set_width(id, width); }
+        let _ = engine.append_gpu(&root, &serde_json::json!({ "gpu": { "state": "grant", "gpus": gpus, "width": width } }));
+    }
+
     /// Pool-local out-of-service faults (`broken`, hardware Xids, kernel-stuck processes, foreign
     /// memory holders) used by [`Self::refresh_out`].
     fn out_of_service(&self) -> BTreeMap<usize, (String, bool)> {
@@ -4902,6 +4921,7 @@ impl Pool {
             engine.returned_managed(id, &birth)?;
             return Ok(None);
         }
+        self.record_gpu_grant(engine, id, &grant);
 
         // Surgically reclaim VRAM on the selected grant GPU(s) ONLY when free VRAM is insufficient
         // for the incoming model (preserving warm residents whenever both fit, `#5158`, perf §5).
@@ -5632,6 +5652,9 @@ impl Pool {
             }
             engine.returned_managed(id, &birth)?;
             return Ok(None);
+        }
+        if let Some(ref g) = grant {
+            self.record_gpu_grant(engine, id, g);
         }
 
         let res = self.run_standalone_call(

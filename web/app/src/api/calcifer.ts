@@ -3200,7 +3200,11 @@ retry?: Retry | null,
 /**
  * Auto-routing provenance when the run was routed via `model: "auto"` or `cozy/auto`.
  */
-routed?: AutoRouteProvenance | null, };
+routed?: AutoRouteProvenance | null,
+/**
+ * Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when not yet placed or CPU-only.
+ */
+gpu_width?: number | null, };
 
 /**
  * What a run was asked, as it was bound. Read-only: asking it again is a new `POST /v1/runs`.

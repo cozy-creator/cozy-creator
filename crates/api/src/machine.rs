@@ -1311,6 +1311,9 @@ pub struct Outcome {
     /// a later run's time left is learned from on another machine of that GPU. Empty: unknown.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gpu: String,
+    /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_width: Option<u32>,
 }
 
 /// One request field served other than as sent.
@@ -2716,6 +2719,13 @@ mod tests {
         let wire = serde_json::to_value(&running).unwrap();
         assert_eq!(wire["gpus"], serde_json::json!([0, 1]));
         assert_eq!(serde_json::from_value::<Queued>(wire).unwrap().gpus, vec![0, 1]);
+
+        let outcome = Outcome::default();
+        assert!(serde_json::to_value(&outcome).unwrap().get("gpu_width").is_none());
+        let outcome_1 = Outcome { status: "succeeded".into(), gpu_width: Some(1), ..Default::default() };
+        let wire = serde_json::to_value(&outcome_1).unwrap();
+        assert_eq!(wire["gpu_width"], serde_json::json!(1));
+        assert_eq!(serde_json::from_value::<Outcome>(wire).unwrap().gpu_width, Some(1));
     }
 
     #[test]
