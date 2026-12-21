@@ -70,6 +70,18 @@ pub struct ExecOutput {
     pub check_receipt: CheckReceipt,
 }
 
+/// Host input slices borrowed for the entire submission, including all retry tiers.
+/// The executor resolves each graph input once before preparing any device resources.
+pub trait PlanInputs {
+    fn input_bytes(&self, id: ValId) -> Option<&[u8]>;
+}
+
+impl PlanInputs for BTreeMap<ValId, Vec<u8>> {
+    fn input_bytes(&self, id: ValId) -> Option<&[u8]> {
+        self.get(&id).map(Vec::as_slice)
+    }
+}
+
 /// Backend contract consuming a verified [`CompiledPlan`] schedule.
 pub trait ExecBackend {
     /// Target architecture implemented by this backend.
@@ -78,6 +90,20 @@ pub trait ExecBackend {
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
+
+    /// Optionally replay or record an already prepared, compute-only schedule. Return true
+    /// only after launching it. False means nothing was launched and eager execution is safe.
+    /// Input upload, terminal synchronization and output reads stay outside capture.
+    fn try_compute_graph(
+        &mut self,
+        _plan: &CompiledPlan,
+        _record: impl FnOnce(&mut Self) -> Result<(), ExecError>,
+    ) -> Result<bool, ExecError>
+    where
+        Self: Sized,
+    {
+        Ok(false)
+    }
 
     /// Count of device/arena allocations performed since the `Ready` boundary.
     fn allocations_since_ready(&self) -> u64;
@@ -135,16 +161,41 @@ pub fn execute_plan<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
     backend: &mut B,
-    inputs: &BTreeMap<ValId, Vec<u8>>,
+    inputs: &impl PlanInputs,
+) -> Result<ExecOutput, ExecError> {
+    execute_tier(graph, plan, backend, inputs, &mut BTreeMap::new(), false)
+        .inspect_err(|_| backend.drain_and_release_ephemeral())
+}
+
+/// All execution paths share the same checker, external input bindings and allocation window.
+/// Retain the actual slices across OOM attempts, even if the provider uses interior mutability.
+pub(super) fn execute_tier<'a, B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    source: &'a impl PlanInputs,
+    inputs: &mut BTreeMap<ValId, &'a [u8]>,
+    allow_graphs: bool,
 ) -> Result<ExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
     let check_receipt = verify_schedule(graph, plan)?;
+    if plan.target != backend.target() {
+        return Err(ExecError::Backend {
+            context: "execute_tier".into(),
+            detail: format!("plan target {} differs from backend {}", plan.target, backend.target()),
+        });
+    }
 
     // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
-        let Some(bytes) = inputs.get(&inp_val) else {
-            return Err(ExecError::MissingInput(inp_val));
+        let bytes = match inputs.entry(inp_val) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let bytes = source.input_bytes(inp_val).ok_or(ExecError::MissingInput(inp_val))?;
+                entry.insert(bytes);
+                bytes
+            }
         };
         let expected_u64 = if is_tiled {
             let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
@@ -177,13 +228,13 @@ pub fn execute_plan<B: ExecBackend>(
         }
     }
 
-    // 3. Provision physical backing (`Preparing -> Ready`).
-    backend.prepare(graph, plan)?;
-
-    // 4. Upload external inputs (untiled) OR pre-allocate host output buffers (physically tiled).
+    // 3. Reserve one host destination per distinct tiled output before entering Ready.
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
         for &out_val in &graph.outputs {
+            if tiled_outputs.contains_key(&out_val) {
+                continue;
+            }
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
                 detail: "missing value descriptor".to_owned(),
@@ -198,19 +249,80 @@ pub fn execute_plan<B: ExecBackend>(
             })?;
             tiled_outputs.insert(out_val, vec![0u8; len]);
         }
-    } else {
+    }
+
+    // 4. Prepare once per tier. Upload only the slices already validated above.
+    backend.prepare(graph, plan)?;
+    let allocs_before = backend.allocations_since_ready();
+    if !is_tiled {
         for &inp_val in &graph.inputs {
-            let bytes = &inputs[&inp_val];
+            let bytes = inputs[&inp_val];
             let slice = &plan.arena.value_slices[&inp_val];
             backend.write_input(slice, bytes)?;
         }
     }
 
-    // 5. Run the exact checked schedule with zero unplanned allocations permitted.
-    let allocs_before = backend.allocations_since_ready();
+    // 5. A successful launch covers only the compute operations. The checked terminal
+    // join still runs exactly once, including on replay.
+    let mut schedule = plan.schedule.as_slice();
+    if allow_graphs
+        && plan.residency_mode == ResidencyMode::FullResident
+        && let Some((ScheduleOp::TerminalJoin { drain_events, .. }, compute)) = schedule.split_last()
+        && drain_events.is_empty()
+        && !compute.is_empty()
+        && compute.iter().all(|op| matches!(op, ScheduleOp::ComputeNode { .. }))
+        && plan.arena.kernel_choices.iter().all(|choice| choice.capture_safe)
+        && backend.try_compute_graph(plan, |b| {
+            execute_schedule(graph, compute, b, inputs, &mut tiled_outputs)
+        })?
+    {
+        schedule = &schedule[compute.len()..];
+    }
+    execute_schedule(graph, schedule, backend, inputs, &mut tiled_outputs)?;
+
+    // 6. Read declared graph outputs from their planned arena slices (or tiled host output map).
+    let outputs = if is_tiled {
+        tiled_outputs
+    } else {
+        let mut out = BTreeMap::new();
+        for &out_val in &graph.outputs {
+            if out.contains_key(&out_val) {
+                continue;
+            }
+            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                ExecError::Backend {
+                    context: format!("output {out_val}"),
+                    detail: "missing planned arena slice".to_owned(),
+                }
+            })?;
+            out.insert(out_val, backend.read_output(slice)?);
+        }
+        out
+    };
+
+    let unplanned = backend.allocations_since_ready().saturating_sub(allocs_before);
+    if unplanned > 0 {
+        return Err(ExecError::UnplannedAllocation { count: unplanned });
+    }
+
+    Ok(ExecOutput {
+        outputs,
+        residency_mode: plan.residency_mode,
+        allocations_during_run: unplanned,
+        check_receipt,
+    })
+}
+
+fn execute_schedule<B: ExecBackend>(
+    graph: &OpGraph,
+    schedule: &[ScheduleOp],
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, &[u8]>,
+    tiled_outputs: &mut BTreeMap<ValId, Vec<u8>>,
+) -> Result<(), ExecError> {
     let mut active_tile: Option<RowTile> = None;
 
-    for op in &plan.schedule {
+    for op in schedule {
         match op {
             ScheduleOp::WeightH2D {
                 slot,
@@ -373,36 +485,7 @@ pub fn execute_plan<B: ExecBackend>(
             }
         }
     }
-
-    let allocs_after = backend.allocations_since_ready();
-    let unplanned = allocs_after.saturating_sub(allocs_before);
-    if unplanned > 0 {
-        return Err(ExecError::UnplannedAllocation { count: unplanned });
-    }
-
-    // 6. Read declared graph outputs from their planned arena slices (or tiled host output map).
-    let outputs = if is_tiled {
-        tiled_outputs
-    } else {
-        let mut out = BTreeMap::new();
-        for &out_val in &graph.outputs {
-            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
-                ExecError::Backend {
-                    context: format!("output {out_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                }
-            })?;
-            out.insert(out_val, backend.read_output(slice)?);
-        }
-        out
-    };
-
-    Ok(ExecOutput {
-        outputs,
-        residency_mode: plan.residency_mode,
-        allocations_during_run: unplanned,
-        check_receipt,
-    })
+    Ok(())
 }
 
 /// Outcome of one tier attempt in [`OomStepDownRunner`].
@@ -443,13 +526,14 @@ impl OomStepDownRunner {
         graph: &OpGraph,
         ladder: &PlanLadder,
         backend: &mut B,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
+        inputs: &impl PlanInputs,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        let mut bound = BTreeMap::new();
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
 
         for (tier_index, plan) in ladder.plans.iter().enumerate() {
-            match execute_plan(graph, plan, backend, inputs) {
+            match execute_tier(graph, plan, backend, inputs, &mut bound, true) {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -465,14 +549,8 @@ impl OomStepDownRunner {
                     };
                     return Ok((output, receipt));
                 }
-                Err(ExecError::OutOfMemory {
-                    location,
-                    requested_bytes,
-                    available_bytes,
-                }) => {
-                    let reason = format!(
-                        "OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)"
-                    );
+                Err(err @ ExecError::OutOfMemory { .. }) => {
+                    let reason = err.to_string();
                     last_oom = reason.clone();
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -2786,5 +2864,234 @@ mod tests {
             err_m5_leaf,
             CheckError::MissingGraphNode { node_id: NodeId(0) }
         );
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+    use crate::exec::{GraphBuilder, HardwareBudget, PrecisionReq, WeightEncoding, compile_plan_ladder};
+    use std::cell::Cell;
+
+    /// A second lookup would lose the input. The borrowed bytes must survive retries.
+    struct OnceInput<'a> {
+        id: ValId,
+        bytes: &'a [u8],
+        read: Cell<bool>,
+    }
+
+    impl PlanInputs for OnceInput<'_> {
+        fn input_bytes(&self, id: ValId) -> Option<&[u8]> {
+            assert_eq!(id, self.id);
+            (!self.read.replace(true)).then_some(self.bytes)
+        }
+    }
+
+    /// Stand in only for the graph launch. Use the reference executor for the entire
+    /// schedule, including real staged weights, uploads and output readback.
+    #[derive(Default)]
+    struct Probe {
+        cpu: CpuRefBackend,
+        failure: Option<ExecError>,
+        decline: bool,
+        attempts: usize,
+        uploads: usize,
+        nodes: usize,
+        joins: usize,
+        reads: Cell<usize>,
+    }
+
+    impl ExecBackend for Probe {
+        fn target(&self) -> ExecTarget { self.cpu.target() }
+        fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+            assert_eq!(self.cpu.prepare_count, self.cpu.drain_count, "retry before drain");
+            self.cpu.prepare(graph, plan)
+        }
+        fn try_compute_graph(
+            &mut self,
+            plan: &CompiledPlan,
+            record: impl FnOnce(&mut Self) -> Result<(), ExecError>,
+        ) -> Result<bool, ExecError> {
+            assert_eq!(plan.residency_mode, ResidencyMode::FullResident);
+            self.attempts += 1;
+            if let Some(err) = self.failure.take() { return Err(err); }
+            if self.decline { return Ok(false); }
+            record(self)?;
+            Ok(true)
+        }
+        fn allocations_since_ready(&self) -> u64 { self.cpu.allocations_since_ready() }
+        fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+            self.uploads += 1;
+            self.cpu.write_input(slice, bytes)
+        }
+        fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+            self.reads.set(self.reads.get() + 1);
+            self.cpu.read_output(slice)
+        }
+        fn weight_h2d(&mut self, s: SlotRef, w: &[WeightRef], bytes: u64) -> Result<(), ExecError> {
+            self.cpu.weight_h2d(s, w, bytes)
+        }
+        fn signal_copy_ready(&mut self, e: EventId, s: SlotRef) -> Result<(), ExecError> {
+            self.cpu.signal_copy_ready(e, s)
+        }
+        fn wait_copy_ready(&mut self, e: EventId, s: SlotRef) -> Result<(), ExecError> {
+            self.cpu.wait_copy_ready(e, s)
+        }
+        fn execute_node(
+            &mut self,
+            node: &OpNode,
+            kernel: &str,
+            inputs: &[&TensorDesc],
+            input_slices: &[(ValId, ArenaSlice)],
+            outputs: &[&TensorDesc],
+            output_slices: &[(ValId, ArenaSlice)],
+            workspace: Option<&ArenaSlice>,
+            slot: Option<SlotRef>,
+        ) -> Result<(), ExecError> {
+            self.nodes += 1;
+            self.cpu.execute_node(node, kernel, inputs, input_slices, outputs, output_slices, workspace, slot)
+        }
+        fn signal_copy_free(&mut self, e: EventId, s: SlotRef) -> Result<(), ExecError> {
+            self.cpu.signal_copy_free(e, s)
+        }
+        fn wait_copy_free(&mut self, e: EventId, s: SlotRef) -> Result<(), ExecError> {
+            self.cpu.wait_copy_free(e, s)
+        }
+        fn terminal_join(&mut self, events: &[EventId]) -> Result<(), ExecError> {
+            self.joins += 1;
+            self.cpu.terminal_join(events)
+        }
+        fn drain_and_release_ephemeral(&mut self) { self.cpu.drain_and_release_ephemeral(); }
+    }
+
+    fn fixture() -> (OpGraph, PlanLadder, Probe) {
+        let mut gb = GraphBuilder::new();
+        let mut value = gb.input("x", TensorDesc::contiguous(vec![1, 2], DType::F32));
+        let mut probe = Probe::default();
+        for i in 0..6 {
+            let name = format!("layer{i}");
+            let block = gb.block_enter(&name);
+            probe.cpu.insert_weight_f32(&name, "w", &[1.0, 0.0, 0.0, 1.0]);
+            let w = WeightRef::new(&name, "w", 16, WeightEncoding::F32);
+            value = gb.linear(name, value, 2, 2, w, None, PrecisionReq::strict_f32());
+            gb.block_exit(block);
+        }
+        gb.mark_output(value);
+        let mut graph = gb.finish().unwrap();
+        // Two public output positions can refer to the same computed value.
+        graph.outputs.push(value);
+        graph.fingerprint = graph.compute_fingerprint();
+        let ladder = cpu_plans(&graph);
+        assert!(ladder.plans.len() > 1);
+        (graph, ladder, probe)
+    }
+
+    fn cpu_plans(graph: &OpGraph) -> PlanLadder {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 256 << 20, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 5.0,
+        };
+        compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap()
+    }
+
+    fn oom() -> ExecError {
+        ExecError::OutOfMemory {
+            location: "graph launch".into(),
+            requested_bytes: 256,
+            available_bytes: 128,
+        }
+    }
+
+    #[test]
+    fn graph_oom_preserves_tier_indices_and_reuses_the_same_borrowed_input() {
+        let (graph, ladder, mut probe) = fixture();
+        probe.failure = Some(oom());
+        let data = [1.0_f32, -0.5].map(f32::to_le_bytes);
+        let input = OnceInput { id: graph.inputs[0], bytes: data.as_flattened(), read: Cell::new(false) };
+        let (out, receipt) = OomStepDownRunner::run(&graph, &ladder, &mut probe, &input).unwrap();
+        assert_eq!(out.outputs[&graph.outputs[0]], input.bytes);
+        assert_eq!((probe.attempts, probe.uploads, probe.joins, probe.cpu.drain_count), (1, 2, 1, 1));
+        assert_eq!((receipt.step_downs, receipt.winning_tier_index), (1, 1));
+        assert_eq!(receipt.winning_mode, ladder.plans[1].residency_mode);
+        assert_eq!(receipt.attempts.len(), 2);
+        for (i, attempt) in receipt.attempts.iter().enumerate() {
+            assert_eq!(attempt.tier_index, i);
+            assert_eq!(attempt.residency_mode, ladder.plans[i].residency_mode);
+            assert_eq!(attempt.peak_total_vram_bytes, ladder.plans[i].peak_total_vram_bytes);
+        }
+        assert!(matches!(&receipt.attempts[0].outcome, StepDownOutcome::OutOfMemory { reason } if reason.contains("graph launch")));
+        assert_eq!(receipt.attempts[1].outcome, StepDownOutcome::Succeeded);
+    }
+
+    #[test]
+    fn successful_graph_and_decline_each_run_and_join_exactly_once() {
+        for decline in [false, true] {
+            let (graph, ladder, mut probe) = fixture();
+            probe.decline = decline;
+            let bytes = 1.25_f32.to_le_bytes().repeat(2);
+            let inputs = BTreeMap::from([(graph.inputs[0], bytes.clone())]);
+            let (out, receipt) = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+            assert_eq!(out.outputs[&graph.outputs[0]], bytes);
+            assert_eq!((probe.attempts, probe.uploads, probe.joins, probe.cpu.drain_count), (1, 1, 1, 0));
+            assert_eq!(probe.nodes, graph.nodes.len());
+            assert_eq!(probe.reads.get(), 1);
+            assert_eq!(receipt.attempts.len(), 1);
+        }
+    }
+
+    #[test]
+    fn graph_failure_drains_once_without_retrying_a_fatal_or_exhausted_tier() {
+        for err in [oom(), ExecError::Backend { context: "launch".into(), detail: "fatal".into() }] {
+            let (graph, mut ladder, mut probe) = fixture();
+            probe.failure = Some(err.clone());
+            if err == oom() { ladder.plans.truncate(1); }
+            let inputs = BTreeMap::from([(graph.inputs[0], vec![0; 8])]);
+            let actual = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+            if err == oom() {
+                assert!(matches!(actual, ExecError::LadderExhausted { attempted: 1, .. }));
+            } else {
+                assert_eq!(actual, err);
+            }
+            assert_eq!((probe.attempts, probe.uploads, probe.joins, probe.cpu.drain_count), (1, 1, 0, 1));
+        }
+    }
+
+    #[test]
+    fn live_cpu_backend_keeps_direct_and_ladder_results_equal_with_capture_enabled() {
+        use crate::author::{MemoryWeightResolver, Net};
+        let desc = TensorDesc::contiguous(vec![1, 2, 2], DType::F32);
+        let graph = Net::record(&[("x", desc)], &MemoryWeightResolver::new(), |net, xs| {
+            let x = net.l2_normalize_rows(xs[0], 1e-6)?;
+            net.relu(net.bmm_nt(x, x)?)
+        }).unwrap();
+        let ladder = cpu_plans(&graph);
+        let mut backend = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm89));
+        backend.config_mut().enable_cuda_graphs = true;
+        let bytes = |values: [f32; 4]| values.map(f32::to_le_bytes).as_flattened().to_vec();
+        let inputs = BTreeMap::from([(graph.inputs[0], bytes([3., 0., -2., 0.]))]);
+        let plan = ladder.primary().unwrap();
+        let direct = backend.execute_plan_with_graph_capture(&graph, plan, &inputs).unwrap();
+        let (out, receipt) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+        assert_eq!(out, direct);
+        assert_eq!(out.outputs[&graph.outputs[0]], bytes([1., 0., 0., 1.]));
+        assert_eq!(receipt.winning_tier_index, 0);
+        assert_eq!(backend.stats().cuda_graph_captures, 0);
+        assert_eq!(backend.stats().cuda_graph_replays, 0);
+        backend.inject_unplanned_alloc_at_node = Some(NodeId(1));
+        let err = backend.execute_plan_with_graph_capture(&graph, plan, &inputs).unwrap_err();
+        assert_eq!(err, ExecError::UnplannedAllocation { count: 1 });
+        assert_eq!(backend.stats().drain_count, 1);
+    }
+
+    #[test]
+    fn missing_or_malformed_inputs_never_reach_prepare_or_graph_dispatch() {
+        let (graph, ladder, mut probe) = fixture();
+        let id = graph.inputs[0];
+        let mut inputs = BTreeMap::new();
+        assert_eq!(OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err(), ExecError::MissingInput(id));
+        inputs.insert(id, vec![0; 7]);
+        let err = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::ByteLengthMismatch { expected: 8, actual: 7, .. }));
+        assert_eq!((probe.cpu.prepare_count, probe.uploads, probe.attempts), (0, 0, 0));
     }
 }

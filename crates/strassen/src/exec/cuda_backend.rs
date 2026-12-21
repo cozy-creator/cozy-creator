@@ -24,9 +24,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "cuda")]
-use crate::exec::check::verify_schedule;
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan};
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, PlanInputs, execute_tier};
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
@@ -35,7 +33,7 @@ use crate::exec::graph::{
 };
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef,
+    ArenaSlice, CompiledPlan, EventId, ScheduleOp, SlotRef,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
@@ -400,36 +398,16 @@ impl LiveExecBackend {
         self.cpu_pinned.len()
     }
 
-    /// Execute `plan` using optional CUDA Graph capture/replay when enabled and eligible
-    /// (`FullResident`, compute-only schedule, all kernels `capture_safe`), falling back cleanly
-    /// to verified eager execution via [`execute_plan`] on CPU or whenever capture declines.
+    /// Run one verified tier with the same graph eligibility, validation and error
+    /// cleanup as the ladder. A recoverable capture decline executes this tier eagerly.
     pub fn execute_plan_with_graph_capture(
         &mut self,
         graph: &OpGraph,
         plan: &CompiledPlan,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
+        inputs: &impl PlanInputs,
     ) -> Result<ExecOutput, ExecError> {
-        let eligible = self.config.enable_cuda_graphs
-            && self.engine.is_cuda()
-            && plan.residency_mode == ResidencyMode::FullResident
-            && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
-            && !plan
-                .schedule
-                .iter()
-                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
-
-        if !eligible {
-            return execute_plan(graph, plan, self, inputs);
-        }
-
-        #[cfg(feature = "cuda")]
-        {
-            self.execute_cuda_graphed(graph, plan, inputs)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            execute_plan(graph, plan, self, inputs)
-        }
+        execute_tier(graph, plan, self, inputs, &mut BTreeMap::new(), true)
+            .inspect_err(|_| self.drain_and_release_ephemeral())
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
@@ -453,266 +431,6 @@ impl LiveExecBackend {
         } else {
             usize::try_from(w.bytes).unwrap_or(0)
         }
-    }
-
-    #[cfg(feature = "cuda")]
-    fn execute_cuda_graphed(
-        &mut self,
-        graph: &OpGraph,
-        plan: &CompiledPlan,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
-    ) -> Result<ExecOutput, ExecError> {
-        let check_receipt = verify_schedule(graph, plan)?;
-
-        for &inp_val in &graph.inputs {
-            let Some(bytes) = inputs.get(&inp_val) else {
-                return Err(ExecError::MissingInput(inp_val));
-            };
-            let slice = plan
-                .arena
-                .value_slices
-                .get(&inp_val)
-                .ok_or_else(|| ExecError::Backend {
-                    context: format!("input {inp_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                })?;
-            let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "slice length exceeds usize".to_owned(),
-            })?;
-            if bytes.len() != expected {
-                return Err(ExecError::ByteLengthMismatch {
-                    context: format!("input {inp_val}"),
-                    expected,
-                    actual: bytes.len(),
-                });
-            }
-        }
-
-        self.prepare(graph, plan)?;
-
-        for &inp_val in &graph.inputs {
-            let bytes = &inputs[&inp_val];
-            let slice = &plan.arena.value_slices[&inp_val];
-            self.write_input(slice, bytes)?;
-        }
-
-        let allocs_before = self.allocations_since_ready();
-        let arena_va = self
-            .cuda_state
-            .as_ref()
-            .and_then(|s| s.arena.as_ref())
-            .map_or(0, DeviceBuf::ptr);
-
-        let replay_slot = replayable_slot(
-            self.cuda_state
-                .as_ref()
-                .and_then(|s| s.captured_plan.as_ref()),
-            plan.graph_fingerprint,
-            arena_va,
-            |lease| self.engine.is_graph_slot_live(lease),
-        );
-        if replay_slot.is_none()
-            && let Some(stale) = self
-                .cuda_state
-                .as_mut()
-                .and_then(|s| s.captured_plan.take())
-        {
-            self.engine.destroy_graph_slots(&[stale.lease]);
-        }
-
-        if let Some(slot_idx) = replay_slot {
-            let cuda = self
-                .engine
-                .cuda_inner()
-                .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-            cuda.launch_graph(slot_idx)
-                .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
-            self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
-        } else {
-            // Attempt to capture the verified compute-only schedule; fall back cleanly to eager
-            // execution on the exact same CompiledPlan if capture declines.
-            let (owner_weak, graph_ns) = self
-                .cuda_state
-                .as_ref()
-                .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns))
-                .ok_or_else(|| ExecError::Backend {
-                    context: "cuda_graph_capture".to_owned(),
-                    detail: "missing CUDA execution state".to_owned(),
-                })?;
-            let slot_res = {
-                let cuda = self
-                    .engine
-                    .cuda_inner()
-                    .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?;
-                cuda.graph_slot_for(
-                    graph_slot_key(graph_ns, plan.graph_fingerprint),
-                    &owner_weak,
-                    &[],
-                    &[],
-                )
-            };
-            // No slot (table full of pinned slots) declines capture like any recoverable decline.
-            let begin_res = match slot_res {
-                Ok(slot_lease) => {
-                    let cuda = self
-                        .engine
-                        .cuda_inner()
-                        .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                    cuda.begin_capture_segment(slot_lease.slot_idx)
-                        .map(|guard| (slot_lease, guard))
-                }
-                Err(err) => Err(CaptureSegmentError::RecoverableCapture(err)),
-            };
-
-            match begin_res {
-                Ok((slot_lease, cap_guard)) => {
-                    let body_res = self.run_schedule_compute_only(graph, plan);
-                    match body_res {
-                        Ok(()) => {
-                            let end_res = {
-                                let cuda = self
-                                    .engine
-                                    .cuda_inner()
-                                    .map_err(|e| map_strassen_err("cuda_graph_end", 0, e))?;
-                                cuda.end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard)
-                            };
-                            match end_res {
-                                Ok(()) => {
-                                    let cuda = self.engine.cuda_inner().map_err(|e| {
-                                        map_strassen_err("cuda_graph_sync", 0, e)
-                                    })?;
-                                    cuda.sync_compute_stream().map_err(|e| {
-                                        map_strassen_err("cuda_graph_sync", 0, e)
-                                    })?;
-                                    if let Some(state) = self.cuda_state.as_mut() {
-                                        state.captured_plan = Some(CapturedComputeGraph {
-                                            fingerprint: plan.graph_fingerprint,
-                                            arena_va,
-                                            lease: slot_lease,
-                                        });
-                                    }
-                                    self.stats.cuda_graph_captures =
-                                        self.stats.cuda_graph_captures.saturating_add(1);
-                                }
-                                Err(CaptureSegmentError::RecoverableCapture(_)) => {
-                                    self.stats.cuda_graph_fallbacks =
-                                        self.stats.cuda_graph_fallbacks.saturating_add(1);
-                                    self.run_schedule_compute_only(graph, plan)?;
-                                    let cuda = self.engine.cuda_inner().map_err(|e| {
-                                        map_strassen_err("cuda_eager_fallback_sync", 0, e)
-                                    })?;
-                                    cuda.sync_compute_stream().map_err(|e| {
-                                        map_strassen_err("cuda_eager_fallback_sync", 0, e)
-                                    })?;
-                                }
-                                Err(CaptureSegmentError::Fatal(err)) => {
-                                    return Err(map_strassen_err("cuda_graph_end", 0, err));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if let Ok(cuda) = self.engine.cuda_inner() {
-                                cuda.abort_capture_segment(cap_guard);
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                Err(CaptureSegmentError::RecoverableCapture(_)) => {
-                    self.stats.cuda_graph_fallbacks =
-                        self.stats.cuda_graph_fallbacks.saturating_add(1);
-                    self.run_schedule_compute_only(graph, plan)?;
-                    let cuda = self
-                        .engine
-                        .cuda_inner()
-                        .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
-                }
-                Err(CaptureSegmentError::Fatal(err)) => {
-                    return Err(map_strassen_err("cuda_graph_begin", 0, err));
-                }
-            }
-        }
-
-        let allocs_after = self.allocations_since_ready();
-        let unplanned = allocs_after.saturating_sub(allocs_before);
-        if unplanned > 0 {
-            return Err(ExecError::UnplannedAllocation { count: unplanned });
-        }
-
-        let mut outputs = BTreeMap::new();
-        for &out_val in &graph.outputs {
-            let slice = plan
-                .arena
-                .value_slices
-                .get(&out_val)
-                .ok_or_else(|| ExecError::Backend {
-                    context: format!("output {out_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                })?;
-            outputs.insert(out_val, self.read_output(slice)?);
-        }
-
-        Ok(ExecOutput {
-            outputs,
-            residency_mode: plan.residency_mode,
-            allocations_during_run: unplanned,
-            check_receipt,
-        })
-    }
-
-    #[cfg(feature = "cuda")]
-    fn run_schedule_compute_only(
-        &mut self,
-        graph: &OpGraph,
-        plan: &CompiledPlan,
-    ) -> Result<(), ExecError> {
-        for op in &plan.schedule {
-            if let ScheduleOp::ComputeNode {
-                node_id,
-                kernel_id,
-                input_slices,
-                output_slices,
-                workspace_slice,
-                weight_slot,
-                ..
-            } = op
-            {
-                let node = graph.node(*node_id).ok_or_else(|| ExecError::Backend {
-                    context: format!("node {node_id}"),
-                    detail: "node missing from graph".to_owned(),
-                })?;
-                let mut input_descs = Vec::with_capacity(node.inputs.len());
-                for &val_id in &node.inputs {
-                    input_descs.push(graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} input {val_id}"),
-                        detail: "value desc missing".to_owned(),
-                    })?);
-                }
-                let mut output_descs = Vec::with_capacity(node.outputs.len());
-                for &val_id in &node.outputs {
-                    output_descs.push(graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} output {val_id}"),
-                        detail: "value desc missing".to_owned(),
-                    })?);
-                }
-                self.execute_node(
-                    node,
-                    kernel_id,
-                    &input_descs,
-                    input_slices,
-                    &output_descs,
-                    output_slices,
-                    workspace_slice.as_ref(),
-                    *weight_slot,
-                )?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -895,6 +613,90 @@ fn resolve_cuda_weight_ptr(
 }
 
 impl ExecBackend for LiveExecBackend {
+    #[cfg(feature = "cuda")]
+    fn try_compute_graph(
+        &mut self,
+        plan: &CompiledPlan,
+        record: impl FnOnce(&mut Self) -> Result<(), ExecError>,
+    ) -> Result<bool, ExecError> {
+        if !self.config.enable_cuda_graphs || !self.engine.is_cuda() {
+            return Ok(false);
+        }
+        let engine = Arc::clone(&self.engine);
+        let cuda = engine.cuda_inner().map_err(|e| map_strassen_err("cuda_graph", 0, e))?;
+        let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
+            context: "cuda_graph".into(),
+            detail: "missing CUDA execution state".into(),
+        })?;
+        let arena_va = state.arena.as_ref().map_or(0, DeviceBuf::ptr);
+        if let Some(slot) = replayable_slot(
+            state.captured_plan.as_ref(),
+            plan.graph_fingerprint,
+            arena_va,
+            |lease| engine.is_graph_slot_live(lease),
+        ) {
+            cuda.launch_graph(slot).map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
+            self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
+            return Ok(true);
+        }
+        if let Some(stale) = state.captured_plan.take() {
+            engine.destroy_graph_slots(&[stale.lease]);
+        }
+        let lease = match cuda.graph_slot_for(
+            graph_slot_key(state.graph_ns, plan.graph_fingerprint),
+            &Arc::downgrade(&state.graph_owner),
+            &[],
+            &[],
+        ) {
+            Ok(lease) => lease,
+            // All available slots are pinned. No graph work has started.
+            Err(Error::Schedule(_)) => {
+                self.stats.cuda_graph_fallbacks = self.stats.cuda_graph_fallbacks.saturating_add(1);
+                return Ok(false);
+            }
+            Err(err) => return Err(map_strassen_err("cuda_graph_slot", 0, err)),
+        };
+        let captured = match cuda.begin_capture_segment(lease.slot_idx) {
+            Ok(guard) => {
+                if let Err(err) = record(self) {
+                    cuda.abort_capture_segment(guard);
+                    engine.destroy_graph_slots(&[lease]);
+                    return Err(err);
+                }
+                cuda.end_and_launch_capture_segment(lease.slot_idx, guard)
+            }
+            Err(err) => Err(err),
+        };
+        match captured {
+            Ok(()) => {
+                self.cuda_state.as_mut().expect("CUDA backend prepared").captured_plan =
+                    Some(CapturedComputeGraph {
+                        fingerprint: plan.graph_fingerprint,
+                        arena_va,
+                        lease,
+                    });
+                self.stats.cuda_graph_captures = self.stats.cuda_graph_captures.saturating_add(1);
+                Ok(true)
+            }
+            Err(err) => {
+                engine.destroy_graph_slots(&[lease]);
+                match err {
+                    // Only a pre-launch decline can fall back in place. Memory pressure
+                    // and failures after launch belong to the enclosing tier attempt.
+                    CaptureSegmentError::RecoverableCapture(
+                        err @ (Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }),
+                    ) | CaptureSegmentError::Fatal(err) => {
+                        Err(map_strassen_err("cuda_graph_capture", 0, err))
+                    }
+                    CaptureSegmentError::RecoverableCapture(_) => {
+                        self.stats.cuda_graph_fallbacks = self.stats.cuda_graph_fallbacks.saturating_add(1);
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
     fn target(&self) -> ExecTarget {
         if self.engine.is_cuda() {
             ExecTarget::from(self.engine.arch())
@@ -1471,7 +1273,9 @@ impl LiveExecBackend {
             .as_ref()
             .is_none_or(|b| b.bytes() < arena_bytes);
         if need_new_arena {
-            state.captured_plan = None;
+            if let Some(stale) = state.captured_plan.take() {
+                self.engine.destroy_graph_slots(&[stale.lease]);
+            }
             let buf = DeviceBuf::alloc_on_stream(
                 Arc::clone(&driver),
                 device,
@@ -1516,7 +1320,9 @@ impl LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             state.pinned.retain(|k, _| required_pinned.contains_key(k));
-            state.captured_plan = None;
+            if let Some(stale) = state.captured_plan.take() {
+                self.engine.destroy_graph_slots(&[stale.lease]);
+            }
         }
 
         let missing_keys: Vec<(String, String)> = required_pinned
