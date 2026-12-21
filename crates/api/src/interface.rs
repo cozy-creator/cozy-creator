@@ -90,7 +90,8 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
     if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
         return None;
     }
-    let supported = builtin.interface();
+    let template = builtin.interface_value();
+    let supported = Interface::parse(&template).ok()?;
     for function in &parsed.callables {
         let native = supported.callables.iter().find(|c| c.name == function.name)?;
         let spec = builtin.spec.entrypoint(&function.name)?;
@@ -100,7 +101,6 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
             || declared.get("module").is_some_and(|m| m.as_str() != spec.module)
             || declared.get("export").is_some_and(|e| e != spec.export.unwrap_or(spec.name))
             || spec.fields.iter().any(|f| f.required && function.field(f.name).is_none())
-            || native.models.iter().any(|m| !m.on_demand && !function.models.iter().any(|s| s.param == m.param))
         {
             return None;
         }
@@ -109,26 +109,88 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
                 return None;
             }
         }
-        for (slot, raw) in function.models.iter().zip(models(declared)) {
-            let expected = native.models.iter().find(|m| m.param == slot.param)?;
-            if slot.class != expected.class || slot.weights != expected.weights || (slot.on_demand && !expected.on_demand) {
+        let direct = spec.slots.unwrap_or(builtin.spec.slots);
+        // Engine moves a composed CPU parent to the GPU and appends its children's slots.
+        // Only accept a common set of identical, same-package native declarations.
+        let promoted = if native.accelerator == Some(false)
+            && function.accelerator != Some(false)
+            && !spec.calls.is_empty()
+        {
+            let shared = spec.calls.first()?.models;
+            if shared.is_empty()
+                || declared["calls"] != entrypoint(&template, &function.name)?["calls"]
+                || spec.calls.iter().any(|call| {
+                    call.accelerator == Some(false) || !builtin.spec.matches_id(call.package) || call.models != shared
+                })
+            {
                 return None;
             }
-            // An explicit empty projection fetches the whole checkpoint. With no projection,
-            // Engine uses component_use. Only require the native slot's denoiser components.
-            if !expected.weights && !expected.on_demand && let Some(required) = expected.component_use.get("denoise") {
-                let selected = if raw.get("components").is_some() {
-                    slot.components.clone()
-                } else {
-                    slot.fetched_components()
-                };
-                if !selected.is_empty() && required.iter().any(|key| expected.components.contains(key) && !selected.contains(key)) {
+            shared
+        } else {
+            &[]
+        };
+        let declared_slot = |name: &str| function.models.iter().any(|slot| slot.param == name);
+        if direct.iter().chain(promoted).any(|s| s.required && !declared_slot(s.name)) {
+            return None;
+        }
+        // An image tool can expose two mutually exclusive checkpoints, both on demand.
+        let mut alternatives = direct.iter().filter(|s| s.needs.is_some() && s.primary_transformer_component().is_some());
+        if alternatives.clone().count() > 1 && !alternatives.any(|s| declared_slot(s.name)) {
+            return None;
+        }
+        for (slot, raw) in function.models.iter().zip(models(declared)) {
+            let expected = if let Some(own) = direct.iter().find(|s| s.name == slot.param) {
+                own
+            } else {
+                let child = promoted.iter().find(|s| s.name == slot.param)?;
+                if slot.components != child.components || !matches_child_sources(native, slot, raw) {
                     return None;
                 }
+                child
+            };
+            if slot.class != expected.class.unwrap_or(expected.kind.as_str())
+                || slot.weights != expected.weights
+                || (slot.on_demand && expected.required)
+                || !compatible_projection(expected, slot, raw)
+            {
+                return None;
             }
         }
     }
     Some(builtin.application)
+}
+
+fn matches_child_sources(native: &Callable, slot: &Slot, raw: &Value) -> bool {
+    let paths = native.calls.iter().flat_map(|c| &c.models)
+        .filter(|m| m.param == slot.param).map(|m| m.path.as_str());
+    let matches = |value: &Value| paths.clone().any(|path| value == path);
+    matches(&raw["source_path"]) && raw.get("source_paths").is_none_or(|sources| {
+        sources.as_array().is_some_and(|list| list.iter().all(matches))
+    })
+}
+
+fn compatible_projection(native: &cozy_plugin_spec::SlotSpec, slot: &Slot, raw: &Value) -> bool {
+    // Engine fetches the whole checkpoint for []. A missing or null list uses component_use.
+    if native.weights || raw["components"].as_array().is_some_and(Vec::is_empty) {
+        return true;
+    }
+    let selected = slot.fetched_components();
+    if selected.is_empty() {
+        return true;
+    }
+    let contains = |key: &str| selected.iter().any(|name| name == key);
+    // Keep adapter, auxiliary and conversion slots outside the primary network check.
+    if (native.required || native.needs.is_some())
+        && native.component_use.iter().any(|(role, _)| {
+            matches!(*role, "denoise" | "paint" | "think" | "render" | "generate")
+        })
+        && native.primary_transformer_component().is_some_and(|key| !contains(key))
+    {
+        return false;
+    }
+    // Some native denoisers additionally consume connectors or VAEs from this slot.
+    !native.required || native.component_use.iter().filter(|(method, _)| *method == "denoise")
+        .all(|(_, components)| components.iter().all(|key| !native.components.contains(key) || contains(key)))
 }
 
 /// Every entrypoint/function it declares, in its order (reads `functions` in `cozy.package/1` or `entrypoints`).

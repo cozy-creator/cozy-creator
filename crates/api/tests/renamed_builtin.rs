@@ -41,7 +41,7 @@ fn separate_recipe_package_selects_the_same_native_converter() {
 
 #[test]
 fn no_guess_for_ambiguous_unknown_or_ineligible_native_implementations() {
-    for original in ["_/orbit", "_/minimax-h3", "_/qwen3"] {
+    for original in ["_/orbit", "_/minimax-h3", "_/qwen3", "_/fibo-2"] {
         assert_eq!(application(&renamed(original, "acme/preview")), None);
     }
     let base = renamed("_/flux.3-klein", "_/klein-preview");
@@ -153,5 +153,119 @@ fn renamed_package_cannot_drop_the_native_transformer() {
         slot.remove("components");
         slot.insert("component_use".into(), json!({"decode":["vae"]}));
         assert_eq!(application(&doc), None, "{original}");
+    }
+}
+
+#[test]
+fn renamed_checkpoints_keep_the_component_the_native_function_reads() {
+    let mut accepted = Vec::new();
+    for (package, function, name, component) in [
+        ("_/hunyuan-image-3", "generate", "model", "model"),
+        ("_/hunyuan-image-3", "think", "model", "model"),
+        ("_/hunyuan-image-3", "image", "full", "model"),
+        ("_/hunyuan-image-3", "image", "model", "model"),
+        ("_/hidream-o1", "generate", "model", "model"),
+        ("_/anima", "generate", "model", "transformer"),
+        ("_/flux-2", "generate", "model", "transformer"),
+        ("_/flux.3-klein", "generate", "model", "transformer"),
+        ("_/flux.3-klein", "image", "full", "transformer"),
+        ("_/krea-2", "image", "model", "transformer"),
+    ] {
+        let mut doc = renamed(package, "acme/preview");
+        doc["functions"].as_array_mut().unwrap().retain(|f| f["name"] == function);
+        let app = builtins::find(package).unwrap().application;
+        assert_eq!(application(&doc), Some(app), "{package}/{function}");
+        let index = doc["functions"][0]["models"]
+            .as_array().unwrap().iter().position(|m| m["slot"] == name).unwrap();
+        for projection in [json!([]), json!([component]), json!(["vae", component])] {
+            doc["functions"][0]["models"][index]["components"] = projection;
+            assert_eq!(application(&doc), Some(app), "{package}/{function}.{name}");
+        }
+        doc["functions"][0]["models"][index]["components"] = json!(["vae"]);
+        if application(&doc).is_some() {
+            accepted.push(format!("{package}/{function}.{name} explicit"));
+        }
+        let slot = doc["functions"][0]["models"][index].as_object_mut().unwrap();
+        slot.remove("components");
+        slot.insert("component_use".into(), json!({"decode":["vae"]}));
+        if application(&doc).is_some() {
+            accepted.push(format!("{package}/{function}.{name} implicit"));
+        }
+        doc["functions"][0]["models"][index]["components"] = Value::Null;
+        if application(&doc).is_some() {
+            accepted.push(format!("{package}/{function}.{name} null"));
+        }
+        doc["functions"][0]["models"][index]["components"] = json!([]);
+        assert_eq!(application(&doc), Some(app), "[] fetches the whole checkpoint");
+    }
+    assert!(accepted.is_empty(), "accepted VAE-only native slots: {accepted:?}");
+}
+
+#[test]
+fn renamed_hunyuan_image_needs_a_model_or_full_checkpoint() {
+    let mut doc = renamed("_/hunyuan-image-3", "acme/preview");
+    doc["functions"].as_array_mut().unwrap().retain(|f| f["name"] == "image");
+    let slots = doc["functions"][0]["models"].take();
+    for slot in slots.as_array().unwrap() {
+        doc["functions"][0]["models"] = json!([slot]);
+        assert_eq!(application(&doc), Some("hunyuan_image_3:app"));
+    }
+    doc["functions"][0]["models"] = json!([]);
+    assert_eq!(application(&doc), None);
+}
+
+#[test]
+fn multi_component_denoising_and_optional_companions_keep_their_contracts() {
+    let mut doc = renamed("_/ltx-2.5", "acme/preview");
+    let slots = doc["functions"][0]["models"].as_array_mut().unwrap();
+    assert_eq!(slots[0]["slot"], "model");
+    slots.retain(|s| s["slot"] != "expander");
+    slots[0]["components"] = json!(["audio_vae", "connectors", "transformer", "vae"]);
+    assert_eq!(application(&doc), Some("ltx_2_5:app"));
+    doc["functions"][0]["models"][0]["components"] = json!(["audio_vae", "transformer", "vae"]);
+    assert_eq!(application(&doc), None);
+}
+
+#[test]
+fn only_native_shared_child_slots_can_be_promoted_to_a_renamed_parent() {
+    for function in ["generate", "image"] {
+        let mut doc = renamed("_/moss-image", "acme/preview");
+        assert_eq!(application(&doc), Some("moss_image:app"));
+        // Mirror Engine's promoted parent with the original child bindings as source paths.
+        let functions = doc["functions"].as_array_mut().unwrap();
+        let mut slots = functions.iter().find(|f| f["name"] == "text_to_image").unwrap()["models"].clone();
+        functions.retain(|f| f["name"] == function);
+        let parent = &mut functions[0];
+        parent.as_object_mut().unwrap().remove("accelerator");
+        let first = parent["models"].as_array().unwrap().len();
+        for slot in slots.as_array_mut().unwrap() {
+            let name = slot["slot"].as_str().unwrap().to_owned();
+            slot["source_path"] = slot["path"].clone();
+            slot["source_paths"] = json!([
+                format!("text_to_image.models.{name}"), format!("control.models.{name}"), format!("edit.models.{name}")
+            ]);
+            slot["path"] = json!(format!("{function}.models.{name}"));
+            parent["models"].as_array_mut().unwrap().push(slot.clone());
+        }
+        PackageManifest::validate_for_publish(&doc).unwrap();
+        assert_eq!(application(&doc), Some("moss_image:app"), "after promotion");
+        for (key, value) in [
+            ("source_path", json!("foreign.models.model")),
+            ("source_paths", json!(["control.models.text_encoder"])),
+            ("components", json!(["vae"])),
+            ("class", json!("Other")),
+        ] {
+            let mut bad = doc.clone();
+            bad["functions"][0]["models"][first][key] = value;
+            assert_eq!(application(&bad), None, "{function} {key}");
+        }
+        let mut foreign = doc.clone();
+        foreign["functions"][0]["calls"][0]["package"] = json!("someone/else");
+        assert_eq!(application(&foreign), None);
+        let mut conflicting = doc.clone();
+        conflicting["functions"][0]["calls"][0]["models"][0]["components"] = json!(["vae"]);
+        assert_eq!(application(&conflicting), None);
+        doc["functions"][0]["models"].as_array_mut().unwrap().pop();
+        assert_eq!(application(&doc), None, "missing promoted text encoder");
     }
 }
