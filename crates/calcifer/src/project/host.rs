@@ -201,7 +201,8 @@ impl Renderer {
         let unknown = || format!("{package}@{release} has no function called {function}.");
         let entry = (interface::entrypoints(document).find(|entry| interface::name(entry) == Some(function)))
             .ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", unknown()).next(format!("cozy package install {}", shown(package))))?;
-        let read = |slots: Vec<&Value>| slots.into_iter().filter_map(|slot| Slot::read(slot).ok()).collect();
+        let invalid = |why: String| Error::validation("package_interface_invalid", why);
+        let entry = interface::normalized_function(entry).map_err(invalid)?;
         let fields = entry["request"]["fields"].as_array();
         // A list with no room for anything is not taken.
         let accepts = (fields.into_iter().flatten())
@@ -213,8 +214,8 @@ impl Renderer {
             function: function.into(),
             release,
             accepts,
-            slots: read(interface::models(entry).iter().collect()),
-            calls: Interface::parse(document).ok().and_then(|parsed| parsed.callables.into_iter().find(|callable| callable.name == function)).map(|callable| callable.calls).unwrap_or_default(),
+            slots: interface::models(&entry).iter().map(Slot::read).collect::<Result<_, _>>().map_err(invalid)?,
+            calls: Interface::parse(document).map_err(invalid)?.callables.into_iter().find(|callable| callable.name == function).map(|callable| callable.calls).unwrap_or_default(),
             digest: String::new(),
             builtin_override: None,
             builtin_card: None,

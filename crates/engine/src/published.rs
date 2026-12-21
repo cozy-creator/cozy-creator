@@ -1656,14 +1656,7 @@ impl Publisher {
                 return Ok(held);
             }
         }
-        let normalized_interface = match native {
-            crate::native_executor::NativeExecutor::Strassen(_)
-            | crate::native_executor::NativeExecutor::StrassenMultiCall(_) => {
-                promote_native_parent_entrypoint_models(&request.package, &card.interface)
-            }
-            crate::native_executor::NativeExecutor::Llm(_)
-            | crate::native_executor::NativeExecutor::StrassenWasm { .. } => card.interface.clone(),
-        };
+        let normalized_interface = execution_interface(&request.package, &card.interface, Some(&native))?;
         let mut id_doc = json!({
             "native": native.kind_str(),
             "binary": native.binary(),
@@ -1833,19 +1826,11 @@ impl Publisher {
             false => request.release.clone(),
         };
         let card = self.card(service, actor, request, &release, &catalog)?;
-        let raw_interface = if card.wasm.is_some() {
-            card.interface.clone()
-        } else {
-            match crate::native_executor::NativeDiscovery::from_env()
-                .select_for_manifest(&request.package, &card.interface)
-            {
-                Ok(
-                    crate::native_executor::NativeExecutor::Strassen(_)
-                    | crate::native_executor::NativeExecutor::StrassenMultiCall(_),
-                ) => promote_native_parent_entrypoint_models(&request.package, &card.interface),
-                _ => card.interface.clone(),
-            }
-        };
+        let native = card.wasm.is_none().then(|| {
+            crate::native_executor::NativeDiscovery::from_env()
+                .select_for_manifest(&request.package, &card.interface).ok()
+        }).flatten();
+        let raw_interface = execution_interface(&request.package, &card.interface, native.as_ref())?;
         let interface = serde_json::to_vec(&raw_interface).map_err(|e| io_failure(io::Error::other(e)))?;
         Ok(Installation { actor: actor.into(), package: request.package.clone(), release, interface, hub: request.origin(), ..Default::default() })
     }
@@ -1963,7 +1948,7 @@ impl Publisher {
                 "The cached package metadata on this machine is corrupted. Retry the run to refresh it.".to_string(),
             )
         })?;
-        let slots = model_slots(&interface, &request.entrypoint)
+        let slots = model_slots(&interface, &request.entrypoint)?
             .filter(|slots| !slots.is_empty())
             .ok_or((
                 "package_prepare_interface_invalid",
@@ -1982,9 +1967,7 @@ impl Publisher {
         for slot in slots {
             let skipped_param = (slot["on_demand"].as_bool() == Some(true))
                 .then(|| {
-                    api::interface::slot_path(&slot)
-                        .and_then(|p| p.rsplit_once(".models."))
-                        .map(|(_, param)| param)
+                    api::interface::slot_param(&slot)
                 })
                 .flatten()
                 .filter(|param| skipped_on_demand.contains(*param));
@@ -2167,7 +2150,7 @@ fn skipped_on_demand_slots(interface: &Value, entrypoint: &str, input: &Value) -
         .iter()
         .filter(|slot| slot["on_demand"].as_bool() == Some(true))
         .filter_map(|slot| {
-            let param = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
+            let param = api::interface::slot_param(slot)?;
             ruled.unneeded.contains(param).then(|| param.to_owned())
         })
         .collect()
@@ -3011,14 +2994,7 @@ pub(crate) fn publish_native_generation(
     }
     fs::create_dir_all(&dir).map_err(io_failure)?;
     hold_generation(&dir)?;
-    let effective_interface = match native {
-        crate::native_executor::NativeExecutor::Strassen(_)
-        | crate::native_executor::NativeExecutor::StrassenMultiCall(_) => {
-            promote_native_parent_entrypoint_models(package, interface)
-        }
-        crate::native_executor::NativeExecutor::Llm(_)
-        | crate::native_executor::NativeExecutor::StrassenWasm { .. } => interface.clone(),
-    };
+    let effective_interface = execution_interface(package, interface, Some(native))?;
     let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
         "The package metadata is missing its application name.".to_string(),
@@ -3534,7 +3510,7 @@ fn unbound_slot(slot: &Value, choices: &[stored::ModelChoice], (code, why): Fail
 
 fn local_aliases(installation: &Installation, request: &Request) -> io::Result<bool> {
     let interface: Value = serde_json::from_slice(&installation.interface).map_err(io::Error::other)?;
-    Ok(model_slots(&interface, &request.entrypoint).unwrap_or_default().iter().any(|slot| {
+    Ok(model_slots(&interface, &request.entrypoint).map_err(|(_, reason)| io::Error::other(reason))?.unwrap_or_default().iter().any(|slot| {
         slot_choice(slot, &request.choices).is_some_and(|choice| choice.source.is_empty()
             && choice.manifest.is_none() && choice.model.starts_with("local/"))
     }))
@@ -3546,15 +3522,26 @@ pub(crate) fn choice_absent(path: &str, package: &str) -> Failure {
     ("model_choice_absent", format!("the run names no model for {path}, and {package} declares no default for it: add `model.{parameter}=<org/model>` to `cozy run`"))
 }
 
-fn model_slots(interface: &Value, entrypoint: &str) -> Option<Vec<Value>> {
-    let entry = api::interface::entrypoint(interface, entrypoint)?;
-    entry["models"].is_array().then(|| api::interface::models(entry).to_vec())
+fn execution_interface(package: &str, raw: &Value, native: Option<&crate::native_executor::NativeExecutor>) -> Result<Value, Failure> {
+    use crate::native_executor::NativeExecutor;
+    let mut interface = raw.clone();
+    api::interface::normalize_functions(&mut interface).map_err(|why| ("package_prepare_interface_invalid", why))?;
+    if matches!(native, Some(NativeExecutor::Strassen(_) | NativeExecutor::StrassenMultiCall(_))) {
+        interface = promote_native_parent_entrypoint_models(package, &interface);
+    }
+    Ok(interface)
+}
+
+fn model_slots(interface: &Value, entrypoint: &str) -> Result<Option<Vec<Value>>, Failure> {
+    let Some(entry) = api::interface::entrypoint(interface, entrypoint) else { return Ok(None); };
+    let entry = api::interface::normalized_function(entry).map_err(|why| ("package_prepare_interface_invalid", why))?;
+    Ok(entry["models"].is_array().then(|| api::interface::models(&entry).to_vec()))
 }
 
 pub(crate) fn declares_models(installation: &Installation, entrypoint: &str) -> bool {
     serde_json::from_slice(&installation.interface)
         .ok()
-        .and_then(|i: Value| model_slots(&i, entrypoint))
+        .and_then(|i: Value| model_slots(&i, entrypoint).ok().flatten())
         .is_some_and(|m| !m.is_empty())
 }
 
@@ -4638,6 +4625,24 @@ mod tests {
         let mut kept = vec![fit_warn.clone()];
         filter_cpu_resident_fit_warnings(&mut kept, &non_ple, 35 * GIB);
         assert_eq!(kept, vec![fit_warn]);
+    }
+
+    #[test]
+    fn manifest_normalization_preserves_missing_defaults_explicit_overrides_and_skips() {
+        for mut slot in [json!({"slot":"aux"}), json!({"path":"generate.models.aux"})] {
+            slot["needs"] = json!("false");
+            slot["on_demand"] = json!(true);
+            let doc = json!({"functions":[{"name":"generate","models":[slot]}]});
+            let slots = model_slots(&doc, "generate").unwrap().unwrap();
+            assert!(slot_choice(&slots[0], &[]).is_none());
+            let selected = stored::ModelChoice {
+                parameter: "generate.models.aux".into(),
+                model: "local/chosen".into(),
+                ..Default::default()
+            };
+            assert_eq!(slot_choice(&slots[0], &[selected]).unwrap().model, "local/chosen");
+            assert!(skipped_on_demand_slots(&doc, "generate", &json!({})).contains("aux"));
+        }
     }
 
     #[test]

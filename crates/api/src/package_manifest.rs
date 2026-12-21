@@ -986,12 +986,16 @@ impl PackageManifest {
             }
         }
 
-        for func in &self.functions {
+        for raw in &self.functions {
+            let func = match crate::interface::normalized_function(raw) {
+                Ok(func) => func,
+                Err(why) => {
+                    errors.push(why);
+                    continue;
+                }
+            };
             let fn_name = func["name"].as_str().unwrap_or("<unnamed>");
-            let field_list = func
-                .get("fields")
-                .and_then(Value::as_array)
-                .or_else(|| func.get("request").and_then(|r| r.get("fields")).and_then(Value::as_array));
+            let field_list = func["request"]["fields"].as_array();
 
             let mut declared_names = std::collections::HashSet::new();
             if let Some(fields) = field_list {

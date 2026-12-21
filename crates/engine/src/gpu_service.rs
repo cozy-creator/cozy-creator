@@ -4092,7 +4092,8 @@ impl Pool {
             })?;
         let application = api::interface::application(&interface)
             .ok_or_else(|| invalid("The package metadata does not name an application."))?;
-        let models = api::interface::models(entry).to_vec();
+        let checked = api::interface::normalized_function(entry).map_err(|why| invalid(&why))?;
+        let models = api::interface::models(&checked).to_vec();
         let prefix = format!("{entrypoint}.models.");
         let slot_of = |model: &serde_json::Value| -> io::Result<(
             String,

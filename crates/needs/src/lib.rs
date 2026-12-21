@@ -64,11 +64,9 @@ pub fn rules(entry: &Value) -> Vec<(String, String)> {
 
 /// Deserialize a function's request schema from either `entry["request"]` or `cozy.package/1`'s `entry["fields"]`.
 fn request_struct_of(entry: &Value) -> Result<Struct, String> {
+    let entry = api::interface::normalized_function(entry)?;
     if let Some(req) = entry.get("request").filter(|v| !v.is_null()) {
         Struct::deserialize(req).map_err(|error| format!("its request can't be read: {error}"))
-    } else if let Some(fields) = entry.get("fields").filter(|v| v.is_array()) {
-        let wrapped = serde_json::json!({ "fields": fields });
-        Struct::deserialize(&wrapped).map_err(|error| format!("its fields can't be read: {error}"))
     } else {
         Ok(Struct::default())
     }
@@ -460,8 +458,8 @@ pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: 
 fn split(entry: &Value, answers: &Answers, behind: &str) -> (Vec<String>, Vec<String>) {
     let (mut needed, mut extras) = (vec![], vec![]);
     for slot in api::interface::models(entry) {
-        let Some(path) = api::interface::slot_path(slot) else { continue };
-        let parameter = path.rsplit_once(".models.").map_or(path, |(_, parameter)| parameter);
+        let Some(parameter) = api::interface::slot_param(slot) else { continue };
+        let Ok(path) = api::interface::full_slot_path(api::interface::name(entry).unwrap_or_default(), slot) else { continue };
         if answers.unneeded.contains(parameter) {
             continue;
         }
@@ -1375,6 +1373,28 @@ mod tests {
         let mut context = Context::default();
         context.add_var(REQUEST, value(req));
         eval_bool_program(&program, &context)
+    }
+
+    #[test]
+    fn manifest_normalization_matches_conditional_slots_and_request_fields() {
+        for (request, slot) in [
+            (json!({"fields":[{"name":"flag","type":"bool"}]}), json!({"slot":"aux"})),
+            (json!({"request":{"fields":[{"name":"flag","type":"bool"}]}}), json!({"path":"generate.models.aux"})),
+        ] {
+            let mut function = request;
+            function["name"] = json!("generate");
+            function["models"] = json!([slot]);
+            function["models"][0]["needs"] = json!("request.flag");
+            let doc = json!({"functions":[function]});
+            let admitted = Admitted::of(&doc);
+            assert!(admitted.faults().is_empty());
+            for flag in [true, false] {
+                let answers = admitted.answers("generate", &json!({"flag":flag}));
+                let needed = wants(&doc, &[], "generate", &answers).needed;
+                assert_eq!(answers.unneeded.contains("aux"), !flag);
+                if flag { assert_eq!(needed, ["generate.models.aux"]); } else { assert!(needed.is_empty()); }
+            }
+        }
     }
 
     #[test]

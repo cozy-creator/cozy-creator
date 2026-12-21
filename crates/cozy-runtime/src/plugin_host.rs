@@ -269,7 +269,7 @@ impl PluginRegistry {
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
     /// at `Load` time before opening checkpoints.
     ///
-    /// Supports both full `cozy.package/1` `functions[*].request.fields[*].name` arrays and the
+    /// Supports flat and nested `cozy.package/1` field declarations and the
     /// compact `functions[*].inputs` object format used by unit tests.
     pub fn validate_package_interface(
         &self,
@@ -281,10 +281,8 @@ impl PluginRegistry {
         };
         let primary_spec = plugin.plugin_spec();
         let companion_specs = plugin.plugin_companion_specs();
-        let Some(functions) = interface_doc.get("functions").and_then(Value::as_array) else {
-            return Ok(());
-        };
-        for func in functions {
+        for raw in api::interface::entrypoints(interface_doc) {
+            let func = api::interface::normalized_function(raw)?;
             let Some(ep_name) = func.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -2975,6 +2973,15 @@ mod tests {
         }
 
         // Manifest load-time validation accepts valid schema and refuses unknown/retired fields.
+        for fields in [
+            json!({"name":"generate","fields":[{"name":"bogus_field","type":"str"}]}),
+            json!({"name":"generate","request":{"fields":[{"name":"bogus_field","type":"str"}]}}),
+            json!({"name":"generate","fields":[{"name":"legacy_knob","type":"str"}]}),
+            json!({"name":"generate","fields":[{"name":"prompt","type":"str"}],"request":{"fields":[]}}),
+        ] {
+            let invalid = json!({"functions":[fields]});
+            assert!(host.registry().validate_package_interface("synthetic-migrated", &invalid).is_err(), "{invalid}");
+        }
         assert!(
             host.registry()
                 .validate_package_interface(
