@@ -703,6 +703,9 @@ impl Qwen2AdapterStack {
                     for &v in &layer.up {
                         buf.extend_from_slice(&v.to_bits().to_le_bytes());
                     }
+                    for &v in layer.dora_magnitude.iter().flatten() {
+                        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                    }
                 }
             }
         }
