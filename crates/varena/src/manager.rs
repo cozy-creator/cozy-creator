@@ -931,7 +931,7 @@ impl GpuMemoryManager {
 
     /// Returns `true` if ANY stream is capturing or draining in-flight maps to enter capture.
     #[inline]
-    pub(crate) fn is_any_stream_capturing_or_pending(&self) -> bool {
+    pub fn is_any_stream_capturing_or_pending(&self) -> bool {
         let st = self.capture_cv.0.lock().unwrap_or_else(|e| e.into_inner());
         !st.capturing_streams.is_empty() || !st.capture_pending_streams.is_empty()
     }
