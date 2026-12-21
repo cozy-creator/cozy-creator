@@ -1164,9 +1164,11 @@ impl MinimaxH3Block {
         let q_chunk = stripe.query_chunk_tokens.clamp(1, s_r);
         let ffn_chunk = stripe.ffn_chunk_tokens.clamp(1, s_r).min(8192);
         let head_group = stripe.head_group_size.clamp(1, heads);
-        let is_dense_layer = idx <= 1;
+        let attn_policy = ctx.attn_policy();
+        let is_dense_layer = attn_policy.dense_layers.contains(&idx)
+            || (attn_policy.backend.is_sparse() && idx <= 1);
         let is_exact_layer =
-            crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, ctx.attn_policy());
+            crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, attn_policy);
         let resolved_backend = ctx.attn_policy().effective_backend_with_dense(
             ctx.engine().arch(),
             idx,
@@ -1695,15 +1697,14 @@ impl MinimaxH3Block {
             // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA.
             // Scoped so `q_full`, `k_full`, `v_full` are reclaimed IMMEDIATELY after SDPA before
             // `to_out` and FFN begin!
-            // Owner decision (2026-12-17): Follow official upstream exact-layer protection
-            // (`packages/p-h3-image/p_h3_image/model.py`, `packages/minimax-h3/minimax_h3/official.py`):
-            // - `dense_paths`: blocks 0 and 1 are always dense (never sparse Sol).
-            // - `exact_paths`: outlier-key blocks (45, 48, 49 via `KEY_GAIN_CREST = 3.0`) AND
-            //   BOTH block 0 and block 1 stay exact 16-bit whenever the active dense attention
-            //   kernel is quantized (including `Int8Mma`), because block 1 has activation key
-            //   outliers invisible to `norm_k.weight`.
-            let is_dense_layer = idx <= 1;
+            // Owner decision (2026-12-21): Align H3 video attention layer selection with upstream
+            // NVIDIA Sol (`packages/minimax-h3/minimax_h3/official.py:165-170`):
+            // - `dense_layers = [0, 1]`: always dense Kitchen INT8 (`Int8Mma`), never sparse Sol.
+            // - `exact_layers`: only when `h3_block_is_exact_layer` escalates (e.g. `outlier_layers`,
+            //   block 1 when dense attention is coarser than INT8, or `ImageDit` workloads).
             let attn_policy = s.attn_policy();
+            let is_dense_layer = attn_policy.dense_layers.contains(&idx)
+                || (attn_policy.backend.is_sparse() && idx <= 1);
             let is_exact_layer =
                 crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, attn_policy);
             let attn_out = if let Some(ub) = ulysses_bufs {
@@ -2352,6 +2353,7 @@ struct Ref2VaWarmGraphState {
     graphs: H3RegimeStepGraphs,
     key: Ref2VaWarmGraphKey,
     captured_scratch_capacity: usize,
+    captured_scratch_gen: u64,
     packed_hidden: Tensor,
     norm_out_mod_backing: Tensor,
     adaln_block_backing: Option<Tensor>,
@@ -2447,31 +2449,68 @@ impl MinimaxH3Pipeline {
         self.cached_ctx = None;
     }
 
+    /// Partition this pipeline's 50 DiT blocks (`transformer_blocks.0..N-1`) into a permanently
+    /// resident `LoopPrefix` prefix (`0..K`) and ring-streamed `StreamTail` tail (`K..N`) against
+    /// available VRAM minus `reserve_activation_bytes` (`#5263`), preventing Belady LRU thrash
+    /// across warmup, capture, and warm requests.
+    pub fn pin_dit_loop_prefix(
+        &self,
+        reserve_activation_bytes: usize,
+    ) -> Option<strassen::engine::LoopPrefixPinResult> {
+        let group_names: Vec<&str> = self
+            .weights
+            .blocks
+            .block_manifests()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        if group_names.is_empty() {
+            return None;
+        }
+        let summary = self
+            .engine
+            .pin_loop_prefix_for_groups(&group_names, reserve_activation_bytes, 2)?;
+        tracing::info!(
+            total_blocks = summary.total_regions,
+            pinned_prefix_blocks = summary.pinned_count,
+            streamed_tail_blocks = summary.streamed_count,
+            pinned_mib = summary.prefix_pinned_bytes >> 20,
+            tail_mib = summary.tail_streamed_bytes >> 20,
+            reserve_mib = reserve_activation_bytes >> 20,
+            full_resident = summary.full_resident,
+            "MiniMax-H3 pinned DiT LoopPrefix residency"
+        );
+        Some(summary)
+    }
+
     /// Current byte capacity of the idle cached `StepCtx` scratch slab, or `0` if none is cached.
     #[inline]
     pub fn cached_scratch_capacity_bytes(&self) -> u64 {
         self.cached_ctx
             .as_ref()
-            .filter(|c| c.world_size() == 1)
             .map_or(0, |c| c.scratch().capacity_bytes() as u64)
     }
 
-    /// Temporarily borrow the idle single-GPU cached `StepCtx` so a downstream stage on the same
-    /// `Engine` (such as `H3ViTDecoder` streaming decode) can reuse the already-mapped
-    /// `VmmScratchSlab` without allocating a duplicate multi-GiB slab or invalidating
-    /// `warm_ref2va_graph` / `lora_cache`.
+    /// World size of the cached `StepCtx` (`1` on single-GPU or when no `cached_ctx` is present,
+    /// `> 1` on Rank 0 after multi-GPU Ulysses SP denoising).
+    #[inline]
+    pub fn cached_ctx_world_size(&self) -> usize {
+        self.cached_ctx.as_ref().map_or(1, StepCtx::world_size)
+    }
+
+    /// Temporarily borrow the idle cached `StepCtx` (both single-GPU and multi-GPU Rank 0) so a
+    /// downstream stage on the same `Engine` (such as `H3ViTDecoder` streaming decode) can reuse
+    /// the already-mapped `VmmScratchSlab` and arena ID without allocating a duplicate multi-GiB
+    /// slab or destroying warm `StepGraph`s.
     ///
     /// Swaps `loras` to an empty `LoraSet` while borrowed and restores `quant_policy`,
     /// `attn_policy`, `loras`, and scratch cursor (`begin_step()`) on exit (both `Ok` and `Err`).
-    /// Returns `None` when no single-GPU `cached_ctx` is present.
+    /// Returns `None` when no `cached_ctx` is present.
     pub fn with_cached_ctx_mut<T>(
         &mut self,
         f: impl FnOnce(&mut StepCtx) -> strassen::Result<T>,
     ) -> Option<strassen::Result<T>> {
         let ctx = self.cached_ctx.as_mut()?;
-        if ctx.world_size() != 1 {
-            return None;
-        }
         let prev_quant = ctx.quant_policy().clone();
         let prev_attn = ctx.attn_policy().clone();
         let prev_loras = Arc::clone(ctx.loras());
@@ -2971,6 +3010,16 @@ impl MinimaxH3Pipeline {
         };
 
         let eff_stripe = self.effective_activation_striping(geom.total_tokens, world_size);
+        let act_reserve_bytes = {
+            let model = MinimaxH3Model::new(cfg.clone());
+            let base = if let Some(sc) = eff_stripe {
+                model.estimate_activation_bytes_striped(1, s_r, sc)
+            } else {
+                model.estimate_activation_bytes_chunked(1, s_r, Some(eff_chunk))
+            };
+            base.saturating_add(512 * 1024 * 1024) as usize
+        };
+        let _ = self.pin_dit_loop_prefix(act_reserve_bytes);
         let eff_use_graphs =
             self.use_graphs && !eff_stripe.is_some_and(|sc| sc.host_stage_attn_out);
         let mut step_graphs = H3RegimeStepGraphs::new(eff_use_graphs);
@@ -3474,6 +3523,16 @@ impl MinimaxH3Pipeline {
         let lora_ptr = self.loras.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
         let has_ulysses_bufs = world_size > 1 && self.engine.is_cuda() && stage.s_len > 0;
         let mut eff_stripe = self.effective_activation_striping(plan.total_tokens(), world_size);
+        let act_reserve_bytes = {
+            let model = MinimaxH3Model::new(cfg.clone());
+            let base = if let Some(sc) = eff_stripe {
+                model.estimate_activation_bytes_striped(1, stage.s_len, sc)
+            } else {
+                model.estimate_activation_bytes_chunked(1, stage.s_len, Some(stage.eff_chunk))
+            };
+            base.saturating_add(512 * 1024 * 1024) as usize
+        };
+        let _ = self.pin_dit_loop_prefix(act_reserve_bytes);
         let eff_use_graphs =
             self.use_graphs && !eff_stripe.is_some_and(|sc| sc.host_stage_attn_out);
         let target_key = Ref2VaWarmGraphKey {
@@ -3497,9 +3556,16 @@ impl MinimaxH3Pipeline {
             lora_ptr,
         };
         let cur_scratch_cap = ctx.scratch().capacity_bytes();
+        let cur_scratch_gen = self.engine.graph_scratch_generation();
         let hit_pos = prev_warms.iter().position(|w| w.key == target_key);
         let hit_entry = if let Some(pos) = hit_pos {
-            let is_valid = prev_warms[pos].captured_scratch_capacity == cur_scratch_cap
+            // VMM-backed scratch slabs grow in place at the exact same base VA without bumping
+            // `graph_scratch_generation` (raw non-VMM fallback slabs bump `graph_scratch_generation`
+            // on reallocation). Accepting `cur_scratch_cap >= captured_scratch_capacity` lets
+            // downstream stages like `H3ViTDecoder` grow the shared VMM slab to batch all 28 tiles
+            // (including on 4-GPU Rank 0) without invalidating warm DiT `StepGraph`s!
+            let is_valid = cur_scratch_gen == prev_warms[pos].captured_scratch_gen
+                && cur_scratch_cap >= prev_warms[pos].captured_scratch_capacity
                 && prev_warms[pos].graphs.is_enabled() == eff_use_graphs;
             if is_valid {
                 Some(prev_warms.remove(pos))
@@ -4231,9 +4297,10 @@ impl MinimaxH3Pipeline {
             None => ctx.from_host_f32(&[], [0, a_dim])?,
         };
         let telemetry = ctx.telemetry();
-        // Refresh `captured_scratch_capacity` after the loop so any cold Step-0 scratch auto-grow
-        // matches `ctx.scratch().capacity_bytes()` on Request #2!
+        // Refresh `captured_scratch_capacity` and `captured_scratch_gen` after the loop so any
+        // cold Step-0 scratch auto-grow matches on Request #2!
         warm.captured_scratch_capacity = ctx.scratch().capacity_bytes();
+        warm.captured_scratch_gen = self.engine.graph_scratch_generation();
         self.cached_ctx = Some(ctx);
         if graph_rebuilds == 0 {
             prev_warms.push(warm);
@@ -4764,6 +4831,7 @@ impl Ref2VaWarmGraphState {
             ),
             key,
             captured_scratch_capacity,
+            captured_scratch_gen: ctx.engine().graph_scratch_generation(),
             packed_hidden,
             norm_out_mod_backing,
             adaln_block_backing,
@@ -5769,6 +5837,29 @@ mod tests {
         assert!(borrowed_ok >= 64 * 1024);
         assert_eq!(pipe.cached_ctx.as_ref().unwrap().quant_policy(), &orig_quant);
         assert_eq!(pipe.cached_ctx.as_ref().unwrap().attn_policy(), &orig_attn);
+
+        // Multi-GPU Rank-0 cached_ctx (`world_size == 4`) must ALSO be borrowable by downstream
+        // `H3ViTDecoder` so Rank 0 reuses its arena ID and stable-VA slab without allocating a
+        // duplicate multi-GiB slab or clamping tile batching.
+        let pg = strassen::engine::ProcessGroup::simulated_cpu(4, 0).unwrap();
+        let mut ctx_rank0 = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024)
+            .unwrap()
+            .with_dist(pg);
+        ctx_rank0.replace_quant_policy(orig_quant.clone());
+        ctx_rank0.replace_attn_policy(orig_attn.clone());
+        pipe.cached_ctx = Some(ctx_rank0);
+        assert_eq!(pipe.cached_ctx_world_size(), 4);
+        assert!(pipe.cached_scratch_capacity_bytes() >= 64 * 1024);
+        let rank0_ok = pipe
+            .with_cached_ctx_mut(|c| {
+                assert!(c.loras().is_empty());
+                Ok(c.scratch().capacity_bytes())
+            })
+            .expect("Rank-0 multi-GPU cached_ctx must be borrowable for VAE decode")
+            .unwrap();
+        assert!(rank0_ok >= 64 * 1024);
+        assert_eq!(pipe.cached_ctx.as_ref().unwrap().world_size(), 4);
+        assert!(pipe.pin_dit_loop_prefix(0).is_none());
     }
 
     #[test]

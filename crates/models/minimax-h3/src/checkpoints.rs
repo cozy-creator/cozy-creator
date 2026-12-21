@@ -1065,12 +1065,13 @@ pub fn resolve_h3_image_attention_policy_for_lane(
     }
 }
 
-/// Estimate reference latent token count for `DenoiseGeometry` VRAM planning (`16x16` patches).
+/// Estimate reference DiT patch token count for `DenoiseGeometry` VRAM planning (`32×32` pixel
+/// patches = `16×` H3 VAE spatial compression × `2×2` DiT patchify).
 pub fn estimate_reference_tokens(width: u32, height: u32, ref_count: u32) -> u32 {
     if ref_count == 0 {
         return 0;
     }
-    let per_ref = (width / 16).max(1).saturating_mul((height / 16).max(1));
+    let per_ref = (width / 32).max(1).saturating_mul((height / 32).max(1));
     per_ref.saturating_mul(ref_count)
 }
 
@@ -1186,5 +1187,21 @@ pub fn minimax_h3_active_variant_name(fallback: &str, trunk: MinimaxH3Variant) -
         MinimaxH3Variant::Fl2va => "minimax-h3-fl2va".to_owned(),
         MinimaxH3Variant::Ref2va => "minimax-h3-ref2va".to_owned(),
         MinimaxH3Variant::Custom => fallback.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_reference_tokens_uses_32px_h3_dit_patch_stride() {
+        assert_eq!(estimate_reference_tokens(2048, 2048, 0), 0);
+        // 2048x2048 -> 128x128 VAE latents -> 64x64 = 4,096 DiT patch tokens (NOT 16,384).
+        assert_eq!(estimate_reference_tokens(2048, 2048, 1), 4096);
+        assert_eq!(estimate_reference_tokens(2048, 2048, 2), 8192);
+        // 3872x2176 (8 MP 16:9) -> 121x68 = 8,228 tokens per reference.
+        assert_eq!(estimate_reference_tokens(3872, 2176, 1), 121 * 68);
+        assert_eq!(estimate_reference_tokens(16, 16, 1), 1);
     }
 }
