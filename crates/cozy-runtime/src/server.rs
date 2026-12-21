@@ -13448,12 +13448,12 @@ mod tests {
         assert_eq!(p_ep.features["steps"], json!(8));
         assert!((p_ep.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
 
-        // Explicit `guidance_scale` overrides Turbo default.
+        // Explicit `guidance` overrides Turbo default.
         let p_override = prepare_plugin_for_test(
             "flux2",
             "generate_turbo",
             "flux-2-dev",
-            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance_scale": 3.75 }),
+            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance": 3.75 }),
         )
         .unwrap();
         assert!((p_override.features["guidance_scale"].as_f64().unwrap() - 3.75).abs() < 1e-5);
@@ -18762,7 +18762,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                             "image": raw_ref,
                             "width": 64,
                             "height": 64,
-                            "num_inference_steps": 1,
+                            "steps": 1,
                         })),
                         attention_kernel: String::new(),
                         bits: 8,
@@ -18816,7 +18816,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                         "image": digest,
                         "width": 64,
                         "height": 64,
-                        "num_inference_steps": 1,
+                        "steps": 1,
                     })),
                     attention_kernel: String::new(),
                     bits: 8,
@@ -19036,7 +19036,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 "prompt": "a cozy cabin",
                 "width": 64,
                 "height": 64,
-                "num_inference_steps": 1,
+                "steps": 1,
             })),
             attention_kernel: String::new(),
             bits: 8,

@@ -1190,16 +1190,8 @@ fn normalize_sdxl_request(
     let scheduler = SdxlSchedulerKind::Dpmpp2mKarras;
     let explicit_scheduler = false;
 
-    let explicit_guidance = raw_obj.is_some_and(|o| {
-        o.get("guidance")
-            .or_else(|| o.get("guidance_scale"))
-            .is_some_and(|v| !v.is_null())
-    });
-    let explicit_steps = raw_obj.is_some_and(|o| {
-        o.get("num_inference_steps")
-            .or_else(|| o.get("steps"))
-            .is_some_and(|v| !v.is_null())
-    });
+    let explicit_guidance = raw_obj.is_some_and(|o| o.get("guidance").is_some_and(|v| !v.is_null()));
+    let explicit_steps = raw_obj.is_some_and(|o| o.get("steps").is_some_and(|v| !v.is_null()));
     let explicit_dimensions = width_opt.is_some()
         || height_opt.is_some()
         || aspect_ratio.is_some();

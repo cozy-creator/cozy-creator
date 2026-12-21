@@ -462,7 +462,7 @@ const H3_RETIRED_FIELDS: &[(&str, &str)] = &[
 fn reject_retired_h3_fields(
     obj: &serde_json::Map<String, Value>,
 ) -> std::result::Result<(), String> {
-    for retired in ["guidance_scale", "negative_prompt"] {
+    for retired in ["guidance", "negative_prompt"] {
         if obj.contains_key(retired) {
             return Err(format!(
                 "minimax-h3 is guidance-distilled and does not support retired field `{retired}`"
@@ -1983,8 +1983,7 @@ impl MinimaxH3Request {
         };
 
         let explicit_steps = obj
-            .get("num_inference_steps")
-            .or_else(|| obj.get("steps"))
+            .get("steps")
             .filter(|v| !v.is_null());
         let requested_turbo = obj.get("turbo").and_then(Value::as_bool).unwrap_or(true);
         let turbo = if entrypoint.contains("turbo") {
@@ -3225,8 +3224,6 @@ struct MinimaxH3WireRequest {
     #[serde(default)]
     steps: Option<Value>,
     #[serde(default)]
-    num_inference_steps: Option<Value>,
-    #[serde(default)]
     seed: Option<Value>,
     #[serde(default)]
     export_av_context: Option<Value>,
@@ -3468,7 +3465,6 @@ pub const MINIMAX_H3_COMMON_WIRE_FIELDS: &[InputFieldSpec] = &[
     wf("turbo"),
     wf("quality"),
     wf("steps"),
-    wf("num_inference_steps"),
     wf("seed"),
     wf("export_av_context"),
     wf("carry_frames"),

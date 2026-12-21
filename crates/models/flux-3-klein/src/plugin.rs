@@ -1275,7 +1275,7 @@ impl ModelPlugin for Flux3KleinPlugin {
                 .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         let first_media_dims = req
             .init_image
@@ -1328,7 +1328,7 @@ impl ModelPlugin for Flux3KleinPlugin {
             )?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, ctx.staged_inputs())?;
+            init.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
     }

@@ -14,9 +14,9 @@ pub struct ControlInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -35,9 +35,9 @@ pub struct EditInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -56,9 +56,9 @@ pub struct GenerateInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -88,7 +88,7 @@ pub struct ImageInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image_to_image", summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageToImageInput {
-    #[cozy(staged_media(image), alias = "init_image")]
+    #[cozy(staged_media(image))]
     pub image: StagedMedia,
     #[cozy(default = "")]
     pub prompt: String,
@@ -96,9 +96,9 @@ pub struct ImageToImageInput {
     pub strength: f64,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -114,9 +114,9 @@ pub struct TextToImageInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -129,7 +129,7 @@ pub struct TextToImageInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3).")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(image), alias = "init_image")]
+    #[cozy(staged_media(image))]
     pub image: StagedMedia,
     #[cozy(choices(2, 4), default = 4)]
     pub megapixels: i64,

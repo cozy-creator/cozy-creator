@@ -1398,3 +1398,20 @@ fn minimax_h3_retake_resolves_ref2va_mode_once_and_reformats_alignment_without_c
     assert_eq!(enc_ret.qwen3vl_mode.as_deref(), Some("ref2va"));
     assert!(enc_ret.prompt.starts_with("detailed_description:\n[Shot 1]") && !enc_ret.prompt.contains("aligns with"));
 }
+
+/// xs-282: the H3 wire parser takes `steps`, never Diffusers' `num_inference_steps`.
+#[test]
+fn minimax_h3_wire_takes_steps_not_num_inference_steps() {
+    let empty = StagedInputs::new();
+    for bad in [
+        json!({ "prompt": "A fox crosses fresh snow.", "num_inference_steps": 30 }),
+        json!({ "prompt": "A fox crosses fresh snow.", "steps": 30, "num_inference_steps": 30 }),
+    ] {
+        let err = parse_minimax_h3_wire_request("generate", &bad, &empty, "").unwrap_err();
+        assert!(err.contains("num_inference_steps"), "{err}");
+    }
+    let (prep, _) =
+        parse_minimax_h3_wire_request("generate", &json!({ "prompt": "A fox crosses fresh snow.", "steps": 30 }), &empty, "").unwrap();
+    let MinimaxH3PreparedRequest::Standard(req) = prep else { panic!("expected Standard") };
+    assert_eq!(req.steps, 30);
+}

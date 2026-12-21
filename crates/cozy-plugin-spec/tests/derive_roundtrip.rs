@@ -35,7 +35,7 @@ pub struct Flux3KleinInputs {
 
     #[cozy(
         doc = "Denoising step count.",
-        alias = "num_inference_steps",
+        alias = "step_count",
         default = 50,
         range(1..=100)
     )]
@@ -421,7 +421,7 @@ fn retired_fields_fail_loudly_with_explicit_reason() {
 fn aliases_accepted_and_duplicate_canonical_plus_alias_rejected() {
     let parsed = Flux3KleinInputs::from_wire_value(json!({
         "prompt": "sunlit forest",
-        "num_inference_steps": 24,
+        "step_count": 24,
         "cfg_scale": 6.5
     }))
     .expect("aliases parse");
@@ -767,7 +767,7 @@ fn emits_canonical_cozy_package_1_manifest_json() {
         .find(|f| f.name == "steps")
         .unwrap();
     assert_eq!(steps_spec.ty, FieldType::U64);
-    assert_eq!(steps_spec.aliases, &["num_inference_steps"]);
+    assert_eq!(steps_spec.aliases, &["step_count"]);
     assert!(
         steps_spec
             .constraints

@@ -776,7 +776,7 @@ impl ModelPlugin for HiDreamO1Plugin {
             "generate_turbo" => {
                 // Keep direct invocation step overrides outside the public Turbo schema.
                 let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized, canonical_ep, "steps", &["num_inference_steps"],
+                    &mut normalized, canonical_ep, "steps", &[],
                 )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
                 consume_generate_turbo_inputs(parsed, steps, meta)?
@@ -870,15 +870,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_wire_turbo_aliases_and_seed_are_stable() {
+    fn catalog_wire_turbo_steps_and_seed_are_stable() {
         let plugin = HiDreamO1Plugin::new();
         let meta = PrepareMeta::default();
-        for key in ["steps", "num_inference_steps"] {
-            let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", (key):8}), &meta).unwrap();
-            assert_eq!(prepared.features["steps"], 8);
-            assert_eq!(prepared.features["seed"], 42);
-        }
-        for bad in [json!({"steps":0}), json!({"steps":2,"num_inference_steps":4}), json!({"steps":"8"})] {
+        let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", "steps":8}), &meta).unwrap();
+        assert_eq!(prepared.features["steps"], 8);
+        assert_eq!(prepared.features["seed"], 42);
+        for bad in [json!({"steps":0}), json!({"num_inference_steps":4}), json!({"steps":"8"})] {
             assert!(plugin.prepare("generate_turbo", bad, &meta).is_err());
         }
     }

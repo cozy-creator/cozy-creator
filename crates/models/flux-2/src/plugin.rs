@@ -1534,8 +1534,8 @@ impl ModelPlugin for Flux2Plugin {
             "generate_turbo" => {
                 let width = take_wire_field(&mut normalized_payload, "generate_turbo", "width", &[])?;
                 let height = take_wire_field(&mut normalized_payload, "generate_turbo", "height", &[])?;
-                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"])?;
-                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &["guidance_scale"])?;
+                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &[])?;
+                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &[])?;
                 let turbo = take_wire_field(&mut normalized_payload, "generate_turbo", "turbo", &[])?;
                 let GenerateTurboInputFields {
                     prompt, aspect_ratio, megapixels, seed, edit_frame,

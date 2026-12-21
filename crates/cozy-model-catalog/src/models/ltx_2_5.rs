@@ -10,7 +10,7 @@ use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 pub struct GenerateInput {
     #[cozy(default = "")]
     pub prompt: String,
-    #[cozy(staged_media(image), alias = "image", alias = "init_image")]
+    #[cozy(staged_media(image), alias = "image")]
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image), alias = "end_frame")]
     pub last_frame: Option<StagedMedia>,

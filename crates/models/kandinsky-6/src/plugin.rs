@@ -2646,7 +2646,7 @@ mod tests {
                 json!({
                     "prompt": {"text": "A cello playing in a sunlit hall", "references": []},
                     "duration": 5.0,
-                    "num_inference_steps": 10,
+                    "steps": 10,
                     "decode_audio": true,
                     "seed": 77,
                 }),
@@ -2667,6 +2667,12 @@ mod tests {
             .prepare("generate", json!({"prompt": "hi", "bogus_field": 1}), &meta)
             .unwrap_err();
         assert!(matches!(err, ModelError::Schema(SchemaError::UnknownField { .. })));
+        for diffusers_key in ["num_inference_steps", "init_image"] {
+            let err = plugin
+                .prepare("generate", json!({"prompt": "hi", (diffusers_key): 4}), &meta)
+                .unwrap_err();
+            assert!(matches!(err, ModelError::Schema(SchemaError::UnknownField { .. })), "{diffusers_key}");
+        }
 
         // last_frame without first_frame refused loudly.
         let err = plugin

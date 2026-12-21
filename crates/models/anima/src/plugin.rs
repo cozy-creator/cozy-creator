@@ -629,7 +629,7 @@ impl AnimaPlugin {
             )
         } else if let Some(ref mask_src) = req.mask_image {
             let img_src = req.image.as_ref().ok_or_else(|| {
-                ModelError::InvalidInput("Anima `mask_image` requires a start `image`".into())
+                ModelError::InvalidInput("Anima `mask` requires a start `image`".into())
             })?;
             let mask_01 = decode_mask_plane(mask_src, req.width, req.height, false)?;
             let start_rgb = decode_and_resize_rgb(img_src, req.width, req.height)?;
