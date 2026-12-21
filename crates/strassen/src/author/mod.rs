@@ -41,6 +41,7 @@ mod tests {
     use super::*;
     use crate::exec::check::verify_schedule;
     use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend};
+    use crate::exec::executor::ExecBackend;
     use crate::exec::graph::{
         AttentionMask, AttentionParams, DType, TensorDesc, WeightEncoding,
     };
@@ -678,11 +679,11 @@ mod tests {
         let s0_slice = plan.arena.value_slices[&skip_val_ids[0]];
         let s1_slice = plan.arena.value_slices[&skip_val_ids[1]];
         assert!(
-            s0_slice.last_use > s0_slice.first_use,
+            s0_slice.last_use > s0_slice.first_def,
             "skip 0 must stay live from ControlNet into UNet down0 add"
         );
         assert!(
-            s1_slice.last_use > s1_slice.first_use + 2,
+            s1_slice.last_use > s1_slice.first_def + 2,
             "skip 1 must stay live across UNet mid layer into final add"
         );
         assert!(
