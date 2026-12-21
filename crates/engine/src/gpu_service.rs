@@ -8962,7 +8962,7 @@ if __name__ == "__main__":
         use crate::scheduler::shell::{SpawnedWorker, WorkerExitEvidence, WorkerSpawner};
         use std::{collections::VecDeque, os::unix::process::ExitStatusExt, sync::atomic::AtomicU64};
 
-        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Mutex<BTreeSet<(u64, String)>>, root: PathBuf }
+        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Arc<Mutex<BTreeSet<(u64, String)>>>, root: PathBuf }
         impl WorkerSpawner for CrashSpawner {
             fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
             fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
@@ -8973,7 +8973,7 @@ if __name__ == "__main__":
                 fs::create_dir_all(&worker_root)?;
                 let mock_exit = Arc::new(Mutex::new(None::<WorkerExitEvidence>));
                 let (mock_thr, stderr_path) = (Arc::clone(&mock_exit), worker_root.join("stderr.log"));
-                let rules: BTreeSet<String> = self.crash_load.lock().unwrap().iter().filter(|(i, _)| *i == inc).map(|(_, c)| c.clone()).collect();
+                let crash_load = Arc::clone(&self.crash_load);
                 std::thread::spawn(move || {
                     let mut reader = crate::seam::FrameReader::default();
                     let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
@@ -8981,7 +8981,7 @@ if __name__ == "__main__":
                         let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
                         match cmd {
                             executor_api::Command::Start(_) => { let _ = send(&executor_api::Frame { reply: "start".into(), ok: true, quiescent: true, ..Default::default() }); }
-                            executor_api::Command::Load(l) if rules.contains(&l.construction) => {
+                            executor_api::Command::Load(l) if crash_load.lock().unwrap().contains(&(inc, l.construction.clone())) => {
                                 let msg = "executor crashed: SIGSEGV in h3_load_weights\n";
                                 let _ = fs::write(&stderr_path, msg);
                                 *mock_thr.lock().unwrap() = Some(WorkerExitEvidence {
@@ -9023,10 +9023,10 @@ if __name__ == "__main__":
         let spawner = Arc::new(CrashSpawner {
             inc: AtomicU64::new(0),
             fail_spawns: Mutex::new(VecDeque::from(["ETXTBSY: text file busy".to_owned(), "ETXTBSY: text file busy".to_owned()])),
-            crash_load: Mutex::new(BTreeSet::from([(3, "c-crash-fresh".to_owned()), (4, "c-h3".to_owned())])),
+            crash_load: Arc::new(Mutex::new(BTreeSet::new())),
             root: dir.path().join("workers"),
         });
-        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner)).expect("pool");
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&spawner) as Arc<dyn WorkerSpawner>)).expect("pool");
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
         let bin = dir.path().join("stub-runtime");
         fs::write(&bin, b"stub").unwrap();
@@ -9070,10 +9070,19 @@ if __name__ == "__main__":
         assert_eq!(refused_json["code"].as_str(), Some("gpu_lost"));
         assert!(refused_json["message"].as_str().is_some_and(|m| m.contains("ETXTBSY")));
 
-        // Recover transient fault -> inc 3 registers cleanly (`unservable` becomes None).
+        // Recover transient fault -> next incarnation registers cleanly (`unservable` becomes None).
+        // Clear any leftover fault injection (fast machines stay inside the 250ms backoff window during
+        // `submit("run-spawn-fail")` and consume 1 ETXTBSY; slower machines consume 2).
+        spawner.fail_spawns.lock().unwrap().clear();
         pool.scheduler().gpu_recovered(PhysicalGpuId::new("GPU-p0-0"));
-        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 3)));
+        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation >= 2)));
         assert!(pool.unservable(None, 1).is_none());
+        let live_inc = pool.scheduler().gpu_occupancy()[0].worker_incarnation;
+        {
+            let mut rules = spawner.crash_load.lock().unwrap();
+            rules.insert((live_inc, "c-crash-fresh".to_owned()));
+            rules.insert((live_inc + 1, "c-h3".to_owned()));
+        }
 
         // 2. P1-1 fresh worker crash during Load: captures SIGSEGV + stderr tail -> `executor_crashed` (NEVER `result_custody_failed`!).
         let r_crash = submit("run-fresh-crash", "c-crash-fresh");
@@ -9084,12 +9093,12 @@ if __name__ == "__main__":
         let (_, triage_bytes) = engine.triage(&r_crash.id).unwrap().expect("triage bundle");
         assert!(String::from_utf8_lossy(&triage_bytes).contains("SIGSEGV in h3_load_weights"));
 
-        // 3. P1-1 reused worker Load EOF: inc 4 warms on c-qwen, then c-h3 drops EOF with SIGSEGV -> retries ONCE onto inc 5 and SUCCEEDS!
-        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 4)));
+        // 3. P1-1 reused worker Load EOF: next incarnation warms on c-qwen, then c-h3 drops EOF with SIGSEGV -> retries ONCE onto live_inc + 2 and SUCCEEDS!
+        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == live_inc + 1)));
         assert_eq!(submit("run-warm-4", "c-qwen").state, State::Completed);
         let r_retry_ok = submit("run-retry-h3", "c-h3");
         assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
-        assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, 5);
+        assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, live_inc + 2);
         pool.stop().expect("stop pool");
     }
 
@@ -9178,7 +9187,7 @@ if __name__ == "__main__":
         fs::write(&strassen_bin, b"stub").unwrap();
         fs::set_permissions(&strassen_bin, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&llm_bin, b"not-an-executable-elf").unwrap();
-        fs::set_permissions(&llm_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&llm_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
         let gens_dir = dir.path().join("gens");
         let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});

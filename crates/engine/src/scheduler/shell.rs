@@ -3351,7 +3351,17 @@ mod tests {
                                 break;
                             }
                             if req_inv_cmd.lock().unwrap().remove(&g_cmd) {
-                                if !send_frame(&Frame { event: Some(WireEvent::Request), seq: 1, request_id: inv.request_id.clone(), ..Frame::default() }) {
+                                let req = serde_json::json!({
+                                    "event": "request",
+                                    "kind": "model_need",
+                                    "seq": 1,
+                                    "request_id": inv.request_id,
+                                    "manifest": "sha256:model-need-test",
+                                });
+                                let sent = serde_json::to_vec(&req)
+                                    .ok()
+                                    .is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
+                                if !sent {
                                     break;
                                 }
                                 match ans_rx.recv() {
