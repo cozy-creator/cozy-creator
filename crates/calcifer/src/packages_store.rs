@@ -903,6 +903,7 @@ impl InstalledRecord {
         let name = shown(&self.package);
         InstalledPackage {
             package: self.package.clone(),
+            aliases: Vec::new(),
             title: tool::title(&name, &self.summary),
             name,
             summary: self.summary.clone(),
@@ -922,6 +923,7 @@ impl InstalledRecord {
 fn builtin_to_installed(builtin: &Entry) -> InstalledPackage {
     InstalledPackage {
         package: builtin.package.clone(),
+        aliases: builtin.aliases.clone(),
         name: shown(&builtin.package),
         title: builtin.title(),
         summary: builtin.summary().to_owned(),

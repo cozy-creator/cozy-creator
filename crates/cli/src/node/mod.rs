@@ -8,14 +8,11 @@ use std::{
 };
 
 use api::{
-    builtins,
     calcifer::{
         hub::{ModelDetail, ModelExpert},
         node::{self, Applied, Apply as ApplyAsk, Nodes},
         project::{Asset, AssetDeleted, State},
-        tool::{
-            self, CatalogTool, CatalogToolField, CatalogToolSlot, Tool, ToolCatalog, Tools,
-        },
+        tool::{self, CatalogTool, Tool, ToolCatalog, Tools},
     },
     error::{Error, Kind},
     guides::{self, LineageGuide},
@@ -432,10 +429,7 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
 }
 
 async fn explain_catalog(ctx: &Context, kind: Option<&str>) -> Result<ExitCode, Error> {
-    let catalog = match fetch_live_catalog(ctx, kind).await {
-        Some(live) => live,
-        None => offline_tool_catalog(kind),
-    };
+    let catalog = fetch_live_catalog(ctx, kind).await?;
     if ctx.json {
         output::json(&catalog);
         return Ok(ExitCode::SUCCESS);
@@ -444,8 +438,9 @@ async fn explain_catalog(ctx: &Context, kind: Option<&str>) -> Result<ExitCode, 
     Ok(ExitCode::SUCCESS)
 }
 
-async fn fetch_live_catalog(ctx: &Context, kind: Option<&str>) -> Option<ToolCatalog> {
-    let calcifer = ctx.calcifer().await.ok()?;
+/// The local machine's tools, which Calcifer reads from its package registry (cr-426).
+async fn fetch_live_catalog(ctx: &Context, kind: Option<&str>) -> Result<ToolCatalog, Error> {
+    let calcifer = ctx.calcifer().await?;
     let project = crate::project::address(ctx).await.ok().map(|address| address.id);
     let mut query: Vec<(&str, String)> = vec![("hub", ctx.hub().to_string())];
     if let Some(project) = project {
@@ -457,7 +452,6 @@ async fn fetch_live_catalog(ctx: &Context, kind: Option<&str>) -> Option<ToolCat
     calcifer
         .get_query(&path(&["v1", "tools", "catalog"]), &query)
         .await
-        .ok()
 }
 
 async fn fetch_tool_expert(calcifer: &Client, hub: &str, tool: &Tool) -> Option<ModelExpert> {
@@ -577,84 +571,6 @@ pub(crate) fn render_lineage_guide_markdown(guide: &LineageGuide) -> String {
         out.push('\n');
     }
     out
-}
-
-fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
-    let tools = std::iter::once(tool::edit())
-        .chain(builtins::tools())
-        .filter(|t| {
-            kind.is_none_or(|wanted| {
-                node::kind_of(&t.makes, Some(&t.id)).eq_ignore_ascii_case(wanted)
-            })
-        })
-        .map(|t| {
-            let default_model = t
-                .model
-                .as_ref()
-                .and_then(|m| m.default.clone())
-                .or_else(|| t.models.iter().find_map(|m| m.default.clone()));
-            let family = t
-                .model
-                .as_ref()
-                .and_then(|m| m.family.clone())
-                .or_else(|| t.models.iter().find_map(|m| m.family.clone()));
-            let slots = if !t.models.is_empty() {
-                t.models
-                    .iter()
-                    .map(|m| CatalogToolSlot {
-                        slot: m.slot.clone(),
-                        default: m.default.clone(),
-                        family: m.family.clone(),
-                    })
-                    .collect()
-            } else {
-                t.model
-                    .iter()
-                    .map(|m| CatalogToolSlot {
-                        slot: m.slot.clone(),
-                        default: m.default.clone(),
-                        family: m.family.clone(),
-                    })
-                    .collect()
-            };
-            let fields = t
-                .fields
-                .iter()
-                .filter(|f| !f.hidden)
-                .map(|f| CatalogToolField {
-                    field: f.field.clone(),
-                    ty: f.ty,
-                    required: f.required,
-                    default: f.default.clone(),
-                    accept: f.accept.clone(),
-                })
-                .collect();
-            let guide = guides::for_tool(&t.id, family.as_deref(), default_model.as_deref());
-            let lineage = guide.map(|g| g.lineage.clone());
-            let expert = guide.map(LineageGuide::to_model_expert);
-            CatalogTool {
-                id: t.id.clone(),
-                package: t.package.clone(),
-                function: t.function.clone(),
-                label: t.label.clone(),
-                package_title: t.package_title.clone(),
-                makes: node::kind_of(&t.makes, Some(&t.id)).to_owned(),
-                description: t.description.clone(),
-                supports_negative_prompt: t.fields.iter().any(|f| f.field == "negative_prompt"),
-                default_model,
-                family,
-                lineage,
-                slots,
-                fields,
-                expert,
-            }
-        })
-        .collect();
-    ToolCatalog {
-        tools,
-        checkpoints: vec![],
-        loras: vec![],
-    }
 }
 
 fn render_expert_lines(expert: &ModelExpert) -> Vec<String> {
@@ -1628,11 +1544,15 @@ mod tests {
     }
 
     #[test]
-    fn offline_catalog_and_markdown_rendering_include_tools_checkpoints_and_loras() {
-        let mut catalog = offline_tool_catalog(Some("image"));
-        assert!(!catalog.tools.is_empty());
-        assert!(catalog.tools.iter().all(|t| t.makes == "image"));
-        assert!(catalog.tools.iter().any(|t| t.id == "sdxl/image"));
+    fn catalog_markdown_rendering_includes_tools_checkpoints_and_loras() {
+        let mut catalog = ToolCatalog {
+            tools: vec![tool::CatalogTool {
+                id: "sdxl/image".into(),
+                makes: "image".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
 
         catalog.checkpoints.push(tool::CatalogCheckpoint {
             model: "crody/nova-anime-xl".into(),

@@ -197,6 +197,9 @@ pub enum PackageSource {
 pub struct InstalledPackage {
     /// Canonical `org/name` identifier (`_/flux-2`, `acme/my-filter`).
     pub package: String,
+    /// Other names that resolve to it (`_/flux-3-klein` for `_/flux.3-klein`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// Display name without `_/` (`flux-2`, `acme/my-filter`).
     pub name: String,
     /// Human-readable package title (`FLUX.2`, `MiniMax H3`).
@@ -227,6 +230,17 @@ pub struct InstalledPackage {
     pub tools: Vec<String>,
     /// Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
     pub removable: bool,
+}
+
+impl InstalledPackage {
+    /// Whether `name` (`flux-2`, `_/Flux-2@0.13.2`, an alias) names this package.
+    pub fn is_named(&self, name: &str) -> bool {
+        let wanted = crate::registry::normalize(name);
+        !wanted.is_empty()
+            && std::iter::once(&self.package)
+                .chain(&self.aliases)
+                .any(|known| crate::registry::normalize(known) == wanted)
+    }
 }
 
 /// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.

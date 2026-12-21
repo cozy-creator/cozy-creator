@@ -329,6 +329,16 @@ async fn release(ctx: &Context, reference: &str, on: Option<&str>) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether `name` names a package the local machine has installed, built-in or `.wasm`, by its name or an alias.
+async fn installed_package(ctx: &Context, name: &str) -> Result<bool, Error> {
+    let installed: api::calcifer::tool::InstalledPackages =
+        ctx.calcifer().await?.get("/v1/packages/installed").await?;
+    Ok(installed
+        .packages
+        .iter()
+        .any(|package| package.is_named(name)))
+}
+
 /// If `raw` matches a node in `project_id` (case/hyphen-insensitively, matching Calcifer's `name_key`),
 /// return its canonical node name. Only checks bare identifiers without `/` or `@`.
 async fn project_node(ctx: &Context, project_id: &str, raw: &str) -> Option<String> {
@@ -405,9 +415,9 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
         Some((package, function)) => (function.unwrap_or_default(), Some(sender.code(&package).await?), Some(package)),
         None => (written, None, None),
     };
-    // Inside a project, `cozy run <node>` recognizes project nodes first (unless `<node>` is a known built-in package).
+    // Inside a project, `cozy run <node>` recognizes project nodes first, unless `<node>` names an installed package.
     if code.is_none()
-        && api::builtins::find(&target).is_none()
+        && !installed_package(ctx, &target).await?
         && let Some(node) = project_node(ctx, &within, &target).await
     {
         let render_only = !inputs

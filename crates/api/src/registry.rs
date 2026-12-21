@@ -308,6 +308,51 @@ mod tests {
     }
 
     #[test]
+    fn installed_package_names_resolve_as_builtins_do() {
+        use crate::calcifer::tool::{InstalledPackage, PackageSource};
+        for builtin in crate::builtins::all() {
+            let installed = InstalledPackage {
+                package: builtin.package.into(),
+                aliases: builtin.aliases.iter().map(|a| (*a).to_owned()).collect(),
+                name: builtin.shown(),
+                title: String::new(),
+                summary: String::new(),
+                source: PackageSource::Builtin,
+                runtime: None,
+                version: builtin.release.into(),
+                sha256: None,
+                size_bytes: None,
+                wit_version: None,
+                installed_at_ms: None,
+                tools: Vec::new(),
+                removable: false,
+            };
+            let mut names: Vec<String> = builtin.aliases.iter().map(|a| (*a).to_owned()).collect();
+            names.push(builtin.shown());
+            names.push(format!(
+                "{}@{}",
+                builtin.package.to_ascii_uppercase(),
+                builtin.release
+            ));
+            for name in &names {
+                assert!(installed.is_named(name), "{name}");
+            }
+            for other in crate::builtins::all() {
+                let same = other.package == builtin.package;
+                assert_eq!(
+                    installed.is_named(other.package),
+                    same,
+                    "{} {}",
+                    builtin.package,
+                    other.package
+                );
+            }
+            assert!(!installed.is_named(""));
+            assert!(!installed.is_named(&format!("{}/image", builtin.shown())));
+        }
+    }
+
+    #[test]
     fn refuses_a_name_or_application_owned_twice_and_a_foreign_format() {
         let base = builtins().packages;
         let twin = |aliases: Vec<String>, application: &str| {

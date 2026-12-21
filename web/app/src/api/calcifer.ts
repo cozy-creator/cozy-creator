@@ -1200,6 +1200,10 @@ export type InstalledPackage = {
  */
 package: string,
 /**
+ * Other names that resolve to it (`_/flux-3-klein` for `_/flux.3-klein`).
+ */
+aliases?: Array<string>,
+/**
  * Display name without `_/` (`flux-2`, `acme/my-filter`).
  */
 name: string,
