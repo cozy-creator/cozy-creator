@@ -2587,6 +2587,25 @@ impl LiveExecBackend {
                             "CUDA Scale unsupported dtype {dt}"
                         ))),
                     },
+                    ElementwiseOp::Relu
+                    | ElementwiseOp::GeluErf
+                    | ElementwiseOp::Sigmoid
+                    | ElementwiseOp::TwoSigmoid
+                    | ElementwiseOp::LeakyRelu(_) => {
+                        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA unary activation requires conv_vae ops".to_owned(),
+                        })?;
+                        let (code, param) = match ew {
+                            ElementwiseOp::Relu => (0, 0.0_f32),
+                            ElementwiseOp::GeluErf => (1, 0.0_f32),
+                            ElementwiseOp::Sigmoid => (2, 0.0_f32),
+                            ElementwiseOp::TwoSigmoid => (3, 0.0_f32),
+                            ElementwiseOp::LeakyRelu(s) => (4, s.to_f32()),
+                            _ => unreachable!(),
+                        };
+                        cv.unary(out_desc.dtype, a_ptr, out_ptr, code, param, numel, stream)
+                    }
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
@@ -2689,6 +2708,553 @@ impl LiveExecBackend {
                 }
             }
             OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. } => Ok(()),
+            OpKind::WeightConst { weight } => {
+                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                cuda.dtod_async(dst_ptr, w_ptr, output_slices[0].1.len as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::Permute { dims } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let rank = in_desc.shape.len();
+                let mut in_strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_desc.shape[d + 1];
+                }
+                let shape_i64: Vec<i64> = out_desc.shape.iter().map(|&d| d as i64).collect();
+                let strides_i64: Vec<i64> = dims.iter().map(|&ax| in_strides[ax] as i64).collect();
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                cuda.ops()
+                    .copy_strided(
+                        src_ptr,
+                        dst_ptr,
+                        &shape_i64,
+                        &strides_i64,
+                        in_desc.dtype.byte_size() as i32,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::PixelShuffle { factor } => {
+                let in_desc = input_descs[0];
+                let r = *factor;
+                let [b, c_in, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                if r <= 1 {
+                    return cuda
+                        .dtod_async(dst_ptr, src_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let r2 = r * r;
+                let c_out = c_in / r2;
+                let shape_i64 = [b as i64, c_out as i64, h as i64, r as i64, w as i64, r as i64];
+                let strides_i64 = [
+                    (c_out * r2 * h * w) as i64,
+                    (r2 * h * w) as i64,
+                    w as i64,
+                    (r * h * w) as i64,
+                    1i64,
+                    (h * w) as i64,
+                ];
+                cuda.ops()
+                    .copy_strided(
+                        src_ptr,
+                        dst_ptr,
+                        &shape_i64,
+                        &strides_i64,
+                        in_desc.dtype.byte_size() as i32,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::Pad2d {
+                pad_bottom,
+                pad_right,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [b, c, h_in, w_in] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let h_out = out_desc.shape[2];
+                let w_out = out_desc.shape[3];
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                if *pad_bottom == 0 && *pad_right == 0 {
+                    return cuda
+                        .dtod_async(dst_ptr, src_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let eb = in_desc.dtype.byte_size();
+                let out_bytes = output_slices[0].1.len as usize;
+                cuda.driver_arc()
+                    .memset_d8_on_stream(dst_ptr, 0, out_bytes, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let src_plane_bytes = (h_in * w_in * eb) as u64;
+                let dst_plane_bytes = (h_out * w_out * eb) as u64;
+                let src_pitch = w_in * eb;
+                let dst_pitch = w_out * eb;
+                for plane in 0..(b * c) {
+                    let sp = src_ptr + (plane as u64) * src_plane_bytes;
+                    let dp = dst_ptr + (plane as u64) * dst_plane_bytes;
+                    cuda.memcpy_2d_dtod_async(
+                        dp, dst_pitch, 0, sp, src_pitch, 0, src_pitch, h_in,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                Ok(())
+            }
+            OpKind::BatchNorm2d {
+                eps,
+                abs_var,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+            } => {
+                let in_desc = input_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA BatchNorm2d requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let b_ptr = resolve_cuda_weight_ptr(state, bias, weight_slot)?;
+                let m_ptr = resolve_cuda_weight_ptr(state, running_mean, weight_slot)?;
+                let v_ptr = resolve_cuda_weight_ptr(state, running_var, weight_slot)?;
+                cv.batch_norm_eval_nchw(
+                    in_desc.dtype,
+                    x_ptr,
+                    w_ptr,
+                    b_ptr,
+                    m_ptr,
+                    v_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    h * w,
+                    eps.to_f32(),
+                    *abs_var,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::AdaptiveAvgPool2d => {
+                let in_desc = input_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA AdaptiveAvgPool2d requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.adaptive_avg_pool2d_1x1(in_desc.dtype, x_ptr, out_ptr, batch, channels, h * w, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::Interpolate2dBilinear {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                if in_h == *out_h && in_w == *out_w {
+                    return cuda
+                        .dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA Interpolate2dBilinear requires conv_vae sidecar ops".to_owned(),
+                })?;
+                cv.bilinear_interpolate_nchw(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    in_h,
+                    in_w,
+                    *out_h,
+                    *out_w,
+                    *align_corners,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::WindowPartitionShift {
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                let in_desc = input_descs[0];
+                let batch = in_desc.shape[0];
+                let c = in_desc.shape[2];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA WindowPartitionShift requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.window_partition_shift(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    batch,
+                    *h,
+                    *w,
+                    *hp,
+                    *wp,
+                    c,
+                    *h_sp,
+                    *w_sp,
+                    *shift_h,
+                    *shift_w,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::WindowAttention {
+                num_heads,
+                h_sp,
+                w_sp,
+                hp,
+                wp,
+                shift_h,
+                shift_w,
+                scale,
+            } => {
+                let qkv_desc = input_descs[0];
+                let b_win = qkv_desc.shape[0];
+                let c = qkv_desc.shape[2] / 3;
+                let head_dim = c / *num_heads;
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA WindowAttention requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let qkv_ptr = ptr_of(&input_slices[0].1)?;
+                let rpb_ptr = if input_slices.len() >= 2 {
+                    Some(ptr_of(&input_slices[1].1)?)
+                } else {
+                    None
+                };
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.window_attn(
+                    qkv_desc.dtype,
+                    qkv_ptr,
+                    rpb_ptr,
+                    out_ptr,
+                    b_win,
+                    *num_heads,
+                    head_dim,
+                    *h_sp,
+                    *w_sp,
+                    *hp,
+                    *wp,
+                    *shift_h,
+                    *shift_w,
+                    scale.to_f32(),
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::WindowUnpartitionUnshift {
+                batch,
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                let in_desc = input_descs[0];
+                let c = in_desc.shape[2];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA WindowUnpartitionUnshift requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.window_unpartition_unshift(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    *batch,
+                    *h,
+                    *w,
+                    *hp,
+                    *wp,
+                    c,
+                    *h_sp,
+                    *w_sp,
+                    *shift_h,
+                    *shift_w,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::DeformConv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                dilation,
+                groups,
+                has_mask,
+                weight,
+                bias,
+            } => {
+                if *groups != 1 {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA DeformConv2d requires groups == 1, got {groups}"),
+                    });
+                }
+                let in_desc = input_descs[0];
+                let off_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let [batch, _, h_in, w_in] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let h_out = out_desc.shape[2];
+                let w_out = out_desc.shape[3];
+                let offset_groups = off_desc.shape[1] / (2 * kernel[0] * kernel[1]);
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA DeformConv2d requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA DeformConv2d requires workspace slice".to_owned(),
+                })?;
+                let half = ((ws.len as usize) / 2) & !255;
+                let ws_base = ptr_of(ws)?;
+                let col_view = ArenaSliceMemView {
+                    ptr: ws_base,
+                    bytes: half,
+                };
+                let out_view = ArenaSliceMemView {
+                    ptr: ws_base + half as u64,
+                    bytes: (ws.len as usize) - half,
+                };
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let off_ptr = ptr_of(&input_slices[1].1)?;
+                let mask_ptr = if *has_mask {
+                    Some(ptr_of(&input_slices[2].1)?)
+                } else {
+                    None
+                };
+                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let b_ptr = match bias {
+                    Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
+                    None => None,
+                };
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.deform_conv2d(
+                    cuda.cublas(),
+                    in_desc.dtype,
+                    x_ptr,
+                    off_ptr,
+                    w_ptr,
+                    b_ptr,
+                    mask_ptr,
+                    out_ptr,
+                    batch,
+                    *in_channels,
+                    h_in,
+                    w_in,
+                    *out_channels,
+                    kernel[0],
+                    kernel[1],
+                    padding[0],
+                    padding[1],
+                    stride[0],
+                    stride[1],
+                    dilation[0],
+                    dilation[1],
+                    offset_groups,
+                    h_out,
+                    w_out,
+                    &col_view,
+                    &out_view,
+                    cuda.cublas_workspace(),
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::MulSpatialGate => {
+                let in_desc = input_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA MulSpatialGate requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let gate_ptr = ptr_of(&input_slices[1].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.mul_spatial_gate_nchw(
+                    in_desc.dtype,
+                    x_ptr,
+                    gate_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    h * w,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::L2NormalizeRows { eps } => {
+                let in_desc = input_descs[0];
+                let cols = *in_desc.shape.last().unwrap_or(&1);
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = numel / cols.max(1);
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA L2NormalizeRows requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.l2_normalize_rows_f32(x_ptr, out_ptr, rows, cols, eps.to_f32(), stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::BmmNT => {
+                let a_desc = input_descs[0];
+                let b_desc = input_descs[1];
+                let rank = a_desc.shape.len();
+                let batches: usize = a_desc.shape[..rank - 2].iter().product();
+                let m = a_desc.shape[rank - 2];
+                let k = a_desc.shape[rank - 1];
+                let n = b_desc.shape[rank - 2];
+                let a_base = ptr_of(&input_slices[0].1)?;
+                let b_base = ptr_of(&input_slices[1].1)?;
+                let out_base = ptr_of(&output_slices[0].1)?;
+                let a_stride_bytes = (m * k * 4) as u64;
+                let b_stride_bytes = (n * k * 4) as u64;
+                let out_stride_bytes = (m * n * 4) as u64;
+                for bi in 0..batches {
+                    let bi64 = bi as u64;
+                    cuda.cublas()
+                        .linear_f32(
+                            a_base + bi64 * a_stride_bytes,
+                            b_base + bi64 * b_stride_bytes,
+                            out_base + bi64 * out_stride_bytes,
+                            m,
+                            n,
+                            k,
+                            cuda.cublas_workspace(),
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                Ok(())
+            }
+            OpKind::ScaleSoftmaxRows { scales } => {
+                let in_desc = input_descs[0];
+                let [batch, num_heads, rows_per_head, cols] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA ScaleSoftmaxRows requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let s_ptr = match scales {
+                    Some(s) => Some(resolve_cuda_weight_ptr(state, s, weight_slot)?),
+                    None => None,
+                };
+                cuda.dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                cv.scale_softmax_rows_f32(
+                    out_ptr,
+                    s_ptr,
+                    batch,
+                    num_heads,
+                    rows_per_head,
+                    cols,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::AimGateFuse { swapped } => {
+                let att_desc = input_descs[0];
+                let [batch, hw, channels] = [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA AimGateFuse requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let att_ptr = ptr_of(&input_slices[0].1)?;
+                let conv_ptr = ptr_of(&input_slices[1].1)?;
+                let cmap_ptr = ptr_of(&input_slices[2].1)?;
+                let smap_ptr = ptr_of(&input_slices[3].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cv.aim_gate_fuse_f32(
+                    att_ptr,
+                    conv_ptr,
+                    cmap_ptr,
+                    smap_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    hw,
+                    *swapped,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
         }
     }
 }
@@ -3733,6 +4299,17 @@ impl LiveExecBackend {
                             0.5_f32 * a * (1.0_f32 + (c * (a + 0.044_715_f32 * a * a * a)).tanh())
                         }
                         ElementwiseOp::Scale(s) => a * s.to_f32(),
+                        ElementwiseOp::Relu => a.max(0.0_f32),
+                        ElementwiseOp::LeakyRelu(s) => {
+                            if a >= 0.0_f32 { a } else { a * s.to_f32() }
+                        }
+                        ElementwiseOp::Sigmoid => exec_sigmoid_f64(f64::from(a)) as f32,
+                        ElementwiseOp::TwoSigmoid => (2.0 * exec_sigmoid_f64(f64::from(a))) as f32,
+                        ElementwiseOp::GeluErf => {
+                            let xf = f64::from(a);
+                            (0.5 * xf * (1.0 + exec_erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2)))
+                                as f32
+                        }
                     };
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, v)?;
                 }
@@ -3827,8 +4404,907 @@ impl LiveExecBackend {
                     })
                 }
             }
+            OpKind::WeightConst { weight } => {
+                let out_desc = output_descs[0];
+                let out_off = output_slices[0].1.offset as usize;
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let w_dt = weight_dtype(weight)?;
+                if w_dt == out_desc.dtype && w_bytes.len() == output_slices[0].1.len as usize {
+                    self.cpu_arena[out_off..out_off + w_bytes.len()].copy_from_slice(&w_bytes);
+                } else {
+                    let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: e.to_string(),
+                    })?;
+                    for i in 0..numel {
+                        let v = read_elem_f32(&w_bytes, 0, i, w_dt)?;
+                        write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, v)?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Permute { dims } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let elem_bytes = in_desc.dtype.byte_size();
+                let rank = in_desc.shape.len();
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let mut in_strides = vec![1usize; rank];
+                for d in (0..rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_desc.shape[d + 1];
+                }
+                let perm_strides: Vec<usize> = dims.iter().map(|&ax| in_strides[ax]).collect();
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                for out_idx in 0..numel {
+                    let mut rem = out_idx;
+                    let mut src_idx = 0usize;
+                    for d in (0..rank).rev() {
+                        let dim = out_desc.shape[d];
+                        let coord = rem % dim;
+                        rem /= dim;
+                        src_idx += coord * perm_strides[d];
+                    }
+                    let s_off = src_base + src_idx * elem_bytes;
+                    let d_off = dst_base + out_idx * elem_bytes;
+                    self.cpu_arena
+                        .copy_within(s_off..s_off + elem_bytes, d_off);
+                }
+                Ok(())
+            }
+            OpKind::PixelShuffle { factor } => {
+                let in_desc = input_descs[0];
+                let elem_bytes = in_desc.dtype.byte_size();
+                let [b, c_in, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                let r = *factor;
+                if r <= 1 {
+                    let len = input_slices[0].1.len as usize;
+                    self.cpu_arena
+                        .copy_within(src_base..src_base + len, dst_base);
+                    return Ok(());
+                }
+                let r2 = r * r;
+                let c_out = c_in / r2;
+                let oh = h * r;
+                let ow = w * r;
+                for bi in 0..b {
+                    for co in 0..c_out {
+                        for iy in 0..h {
+                            for ry in 0..r {
+                                let oy = iy * r + ry;
+                                for ix in 0..w {
+                                    for rx in 0..r {
+                                        let ci = co * r2 + ry * r + rx;
+                                        let ox = ix * r + rx;
+                                        let s_idx = ((bi * c_in + ci) * h + iy) * w + ix;
+                                        let d_idx = ((bi * c_out + co) * oh + oy) * ow + ox;
+                                        let s_off = src_base + s_idx * elem_bytes;
+                                        let d_off = dst_base + d_idx * elem_bytes;
+                                        self.cpu_arena
+                                            .copy_within(s_off..s_off + elem_bytes, d_off);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Pad2d { .. } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let [b, c, h_in, w_in] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let h_out = out_desc.shape[2];
+                let w_out = out_desc.shape[3];
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                let dst_len = output_slices[0].1.len as usize;
+                self.cpu_arena[dst_base..dst_base + dst_len].fill(0);
+                let row_bytes = w_in * eb;
+                for plane in 0..(b * c) {
+                    let s_plane = src_base + plane * h_in * w_in * eb;
+                    let d_plane = dst_base + plane * h_out * w_out * eb;
+                    for y in 0..h_in {
+                        let s_off = s_plane + y * row_bytes;
+                        let d_off = d_plane + y * w_out * eb;
+                        self.cpu_arena.copy_within(s_off..s_off + row_bytes, d_off);
+                    }
+                }
+                Ok(())
+            }
+            OpKind::BatchNorm2d {
+                eps,
+                abs_var,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let hw = h * w;
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let w_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?.to_vec();
+                let b_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, bias, weight_slot)?.to_vec();
+                let m_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, running_mean, weight_slot)?.to_vec();
+                let v_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, running_var, weight_slot)?.to_vec();
+                let w_dt = weight_dtype(weight)?;
+                let b_dt = weight_dtype(bias)?;
+                let m_dt = weight_dtype(running_mean)?;
+                let v_dt = weight_dtype(running_var)?;
+                let eps64 = f64::from(eps.to_f32());
+                let mut scale = vec![0.0_f64; channels];
+                let mut shift = vec![0.0_f64; channels];
+                for ci in 0..channels {
+                    let gamma = f64::from(read_elem_f32(&w_b, 0, ci, w_dt)?);
+                    let beta = f64::from(read_elem_f32(&b_b, 0, ci, b_dt)?);
+                    let mean = f64::from(read_elem_f32(&m_b, 0, ci, m_dt)?);
+                    let rv = read_elem_f32(&v_b, 0, ci, v_dt)?;
+                    if !*abs_var && (!rv.is_finite() || rv < 0.0) {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("BatchNorm2d channel {ci} has invalid running_var {rv}"),
+                        });
+                    }
+                    let safe_var = f64::from(if *abs_var { rv.abs() } else { rv });
+                    let s = gamma / (safe_var + eps64).sqrt();
+                    scale[ci] = s;
+                    shift[ci] = beta - mean * s;
+                }
+                for bi in 0..batch {
+                    for ci in 0..channels {
+                        let s = scale[ci];
+                        let sh = shift[ci];
+                        let base = (bi * channels + ci) * hw;
+                        for i in 0..hw {
+                            let xv = read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
+                            let y = (f64::from(xv) * s + sh) as f32;
+                            write_elem_f32(&mut self.cpu_arena, out_off, base + i, out_desc.dtype, y)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::AdaptiveAvgPool2d => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let hw = h * w;
+                let inv_hw = 1.0 / (hw as f64);
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                for bi in 0..batch {
+                    for ci in 0..channels {
+                        let base = (bi * channels + ci) * hw;
+                        let mut sum = 0.0_f64;
+                        for i in 0..hw {
+                            sum += f64::from(read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?);
+                        }
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            bi * channels + ci,
+                            out_desc.dtype,
+                            (sum * inv_hw) as f32,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Interpolate2dBilinear {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                if in_h == *out_h && in_w == *out_w && in_desc.dtype == out_desc.dtype {
+                    let len = input_slices[0].1.len as usize;
+                    self.cpu_arena.copy_within(in_off..in_off + len, out_off);
+                    return Ok(());
+                }
+                let planes = batch * channels;
+                let in_hw = in_h * in_w;
+                let out_hw = (*out_h) * (*out_w);
+                let mut y_coords = Vec::with_capacity(*out_h);
+                for oy in 0..*out_h {
+                    let sy = if *align_corners {
+                        if *out_h == 1 {
+                            0.0
+                        } else {
+                            (oy as f64) * ((in_h - 1) as f64) / ((*out_h - 1) as f64)
+                        }
+                    } else {
+                        (((oy as f64) + 0.5) * (in_h as f64) / (*out_h as f64) - 0.5)
+                            .clamp(0.0, (in_h - 1) as f64)
+                    };
+                    let y0 = (sy.floor() as usize).min(in_h - 1);
+                    let y1 = (y0 + 1).min(in_h - 1);
+                    y_coords.push((y0, y1, sy - (y0 as f64)));
+                }
+                let mut x_coords = Vec::with_capacity(*out_w);
+                for ox in 0..*out_w {
+                    let sx = if *align_corners {
+                        if *out_w == 1 {
+                            0.0
+                        } else {
+                            (ox as f64) * ((in_w - 1) as f64) / ((*out_w - 1) as f64)
+                        }
+                    } else {
+                        (((ox as f64) + 0.5) * (in_w as f64) / (*out_w as f64) - 0.5)
+                            .clamp(0.0, (in_w - 1) as f64)
+                    };
+                    let x0 = (sx.floor() as usize).min(in_w - 1);
+                    let x1 = (x0 + 1).min(in_w - 1);
+                    x_coords.push((x0, x1, sx - (x0 as f64)));
+                }
+                for p in 0..planes {
+                    let s_base = p * in_hw;
+                    let o_base = p * out_hw;
+                    for (oy, &(y0, y1, wy)) in y_coords.iter().enumerate() {
+                        let r0 = s_base + y0 * in_w;
+                        let r1 = s_base + y1 * in_w;
+                        let dst_row = o_base + oy * (*out_w);
+                        for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+                            let v00 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r0 + x0, in_desc.dtype)?);
+                            let v01 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r0 + x1, in_desc.dtype)?);
+                            let v10 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r1 + x0, in_desc.dtype)?);
+                            let v11 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r1 + x1, in_desc.dtype)?);
+                            let top = v00 * (1.0 - wx) + v01 * wx;
+                            let bot = v10 * (1.0 - wx) + v11 * wx;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                dst_row + ox,
+                                out_desc.dtype,
+                                (top * (1.0 - wy) + bot * wy) as f32,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::WindowPartitionShift {
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                let in_desc = input_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let batch = in_desc.shape[0];
+                let c = in_desc.shape[2];
+                let n_wy = *hp / *h_sp;
+                let n_wx = *wp / *w_sp;
+                let n_w = n_wy * n_wx;
+                let win_n = (*h_sp) * (*w_sp);
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                let dst_len = output_slices[0].1.len as usize;
+                self.cpu_arena[dst_base..dst_base + dst_len].fill(0);
+                let row_bytes = c * eb;
+                for bi in 0..batch {
+                    for wy in 0..n_wy {
+                        for wx in 0..n_wx {
+                            let w_idx = wy * n_wx + wx;
+                            let win_base = (bi * n_w + w_idx) * win_n * c;
+                            for ly in 0..*h_sp {
+                                let sy = (wy * (*h_sp) + ly + *shift_h) % *hp;
+                                if sy >= *h {
+                                    continue;
+                                }
+                                for lx in 0..*w_sp {
+                                    let sx = (wx * (*w_sp) + lx + *shift_w) % *wp;
+                                    if sx >= *w {
+                                        continue;
+                                    }
+                                    let s_off = src_base + ((bi * (*h) + sy) * (*w) + sx) * row_bytes;
+                                    let d_off = dst_base + (win_base + (ly * (*w_sp) + lx) * c) * eb;
+                                    self.cpu_arena.copy_within(s_off..s_off + row_bytes, d_off);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::WindowAttention {
+                num_heads,
+                h_sp,
+                w_sp,
+                hp,
+                wp,
+                shift_h,
+                shift_w,
+                scale,
+            } => {
+                let qkv_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [b_win, win_n, c3] = [qkv_desc.shape[0], qkv_desc.shape[1], qkv_desc.shape[2]];
+                let c = c3 / 3;
+                let head_dim = c / *num_heads;
+                let qkv_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let rpb_info = if input_slices.len() >= 2 {
+                    Some((input_slices[1].1.offset as usize, input_descs[1].dtype))
+                } else {
+                    None
+                };
+                let has_shift = *shift_h > 0 || *shift_w > 0;
+                let n_wy = *hp / *h_sp;
+                let n_wx = *wp / *w_sp;
+                let n_w = n_wy * n_wx;
+                let rpb_stride = 2 * (*w_sp) - 1;
+                let eff_scale = if scale.to_f32() > 0.0 {
+                    f64::from(scale.to_f32())
+                } else {
+                    1.0 / (head_dim as f64).sqrt()
+                };
+                let mut scores = vec![0.0_f64; win_n];
+                for bw in 0..b_win {
+                    let w_idx = bw % n_w;
+                    let wy = w_idx / n_wx;
+                    let wx = w_idx % n_wx;
+                    for head in 0..*num_heads {
+                        let h_off = head * head_dim;
+                        for i in 0..win_n {
+                            let ih = i / *w_sp;
+                            let iw = i % *w_sp;
+                            let label_i = if has_shift {
+                                exec_shift_region_1d(wy * (*h_sp) + ih, *hp, *h_sp, *shift_h) * 3
+                                    + exec_shift_region_1d(wx * (*w_sp) + iw, *wp, *w_sp, *shift_w)
+                            } else {
+                                0
+                            };
+                            let q_base = ((bw * win_n + i) * 3) * c + h_off;
+                            let mut max_s = f64::NEG_INFINITY;
+                            for (j, score_slot) in scores.iter_mut().enumerate().take(win_n) {
+                                let k_base = ((bw * win_n + j) * 3 + 1) * c + h_off;
+                                let mut dot = 0.0_f64;
+                                for d in 0..head_dim {
+                                    let qv = read_elem_f32(&self.cpu_arena, qkv_off, q_base + d, qkv_desc.dtype)?;
+                                    let kv = read_elem_f32(&self.cpu_arena, qkv_off, k_base + d, qkv_desc.dtype)?;
+                                    dot += f64::from(qv) * f64::from(kv);
+                                }
+                                let mut s = dot * eff_scale;
+                                if let Some((rpb_off, rpb_dt)) = rpb_info {
+                                    let jh = j / *w_sp;
+                                    let jw = j % *w_sp;
+                                    let rh = ih + *h_sp - 1 - jh;
+                                    let rw = iw + *w_sp - 1 - jw;
+                                    let rv = read_elem_f32(
+                                        &self.cpu_arena,
+                                        rpb_off,
+                                        (rh * rpb_stride + rw) * (*num_heads) + head,
+                                        rpb_dt,
+                                    )?;
+                                    s += f64::from(rv);
+                                }
+                                if has_shift {
+                                    let jh = j / *w_sp;
+                                    let jw = j % *w_sp;
+                                    let label_j = exec_shift_region_1d(wy * (*h_sp) + jh, *hp, *h_sp, *shift_h) * 3
+                                        + exec_shift_region_1d(wx * (*w_sp) + jw, *wp, *w_sp, *shift_w);
+                                    if label_i != label_j {
+                                        s += -100.0;
+                                    }
+                                }
+                                *score_slot = s;
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                            }
+                            let mut sum_exp = 0.0_f64;
+                            for s in &mut scores {
+                                *s = (*s - max_s).exp();
+                                sum_exp += *s;
+                            }
+                            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                            let out_base = (bw * win_n + i) * c + h_off;
+                            for d in 0..head_dim {
+                                let mut acc = 0.0_f64;
+                                for (j, &prob) in scores.iter().enumerate() {
+                                    let v_base = ((bw * win_n + j) * 3 + 2) * c + h_off;
+                                    let vv = read_elem_f32(&self.cpu_arena, qkv_off, v_base + d, qkv_desc.dtype)?;
+                                    acc += (prob * inv_sum) * f64::from(vv);
+                                }
+                                write_elem_f32(&mut self.cpu_arena, out_off, out_base + d, out_desc.dtype, acc as f32)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::WindowUnpartitionUnshift {
+                batch,
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                let in_desc = input_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let c = in_desc.shape[2];
+                let n_wy = *hp / *h_sp;
+                let n_wx = *wp / *w_sp;
+                let n_w = n_wy * n_wx;
+                let win_n = (*h_sp) * (*w_sp);
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                let sh_mod = *shift_h % *hp;
+                let sw_mod = *shift_w % *wp;
+                let row_bytes = c * eb;
+                for bi in 0..*batch {
+                    for oy in 0..*h {
+                        let gy = (oy + *hp - sh_mod) % *hp;
+                        let wy = gy / *h_sp;
+                        let ly = gy % *h_sp;
+                        for ox in 0..*w {
+                            let gx = (ox + *wp - sw_mod) % *wp;
+                            let wx = gx / *w_sp;
+                            let lx = gx % *w_sp;
+                            let w_idx = wy * n_wx + wx;
+                            let tok = ly * (*w_sp) + lx;
+                            let s_off = src_base + ((bi * n_w + w_idx) * win_n + tok) * row_bytes;
+                            let d_off = dst_base + ((bi * (*h) + oy) * (*w) + ox) * row_bytes;
+                            self.cpu_arena.copy_within(s_off..s_off + row_bytes, d_off);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::DeformConv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                dilation,
+                groups,
+                has_mask,
+                weight,
+                bias,
+            } => {
+                let in_desc = input_descs[0];
+                let off_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let [b, c_in, h_in, w_in] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let off_c = off_desc.shape[1];
+                let [_, c_out, h_out, w_out] = [
+                    out_desc.shape[0],
+                    out_desc.shape[1],
+                    out_desc.shape[2],
+                    out_desc.shape[3],
+                ];
+                let _ = (*in_channels, *out_channels);
+                let [kh, kw] = *kernel;
+                let k_area = kh * kw;
+                let offset_groups = off_c / (2 * k_area);
+                let g = (*groups).max(1);
+                let c_in_per_group = c_in / g;
+                let c_out_per_group = c_out / g;
+                let c_in_per_off_group = c_in / offset_groups;
+                let in_off = input_slices[0].1.offset as usize;
+                let off_off = input_slices[1].1.offset as usize;
+                let mask_info = if *has_mask {
+                    Some((input_slices[2].1.offset as usize, input_descs[2].dtype))
+                } else {
+                    None
+                };
+                let out_off = output_slices[0].1.offset as usize;
+                let w_bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?.to_vec();
+                let w_dt = weight_dtype(weight)?;
+                let b_pair = match bias {
+                    Some(bs) => Some((
+                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, bs, weight_slot)?.to_vec(),
+                        weight_dtype(bs)?,
+                    )),
+                    None => None,
+                };
+                let in_hw = h_in * w_in;
+                let out_hw = h_out * w_out;
+                let mut col = vec![0.0_f64; c_in * k_area * out_hw];
+                let mut in_plane = vec![0.0_f32; in_hw];
+                let stride_h = stride[0] as isize;
+                let stride_w = stride[1] as isize;
+                let pad_h = padding[0] as isize;
+                let pad_w = padding[1] as isize;
+                let dil_h = dilation[0] as isize;
+                let dil_w = dilation[1] as isize;
+
+                for bi in 0..b {
+                    let off_batch_base = bi * off_c * out_hw;
+                    let mask_batch_base = bi * (offset_groups * k_area) * out_hw;
+                    for ci in 0..c_in {
+                        let off_g = ci / c_in_per_off_group;
+                        let plane_base = (bi * c_in + ci) * in_hw;
+                        for i in 0..in_hw {
+                            in_plane[i] = read_elem_f32(&self.cpu_arena, in_off, plane_base + i, in_desc.dtype)?;
+                        }
+                        let col_ci_base = ci * k_area * out_hw;
+                        for ky in 0..kh {
+                            let ky_dil = (ky as isize) * dil_h;
+                            for kx in 0..kw {
+                                let kx_dil = (kx as isize) * dil_w;
+                                let k_idx = ky * kw + kx;
+                                let off_tap_y = off_batch_base + (2 * (off_g * k_area + k_idx)) * out_hw;
+                                let off_tap_x = off_tap_y + out_hw;
+                                let mask_tap = mask_batch_base + (off_g * k_area + k_idx) * out_hw;
+                                let col_k_base = col_ci_base + k_idx * out_hw;
+                                for oy in 0..h_out {
+                                    let base_h = (oy as isize) * stride_h - pad_h + ky_dil;
+                                    let row_off = oy * w_out;
+                                    for ox in 0..w_out {
+                                        let pos = row_off + ox;
+                                        let base_w = (ox as isize) * stride_w - pad_w + kx_dil;
+                                        let dy = read_elem_f32(&self.cpu_arena, off_off, off_tap_y + pos, off_desc.dtype)?;
+                                        let dx = read_elem_f32(&self.cpu_arena, off_off, off_tap_x + pos, off_desc.dtype)?;
+                                        let mut val = exec_bilinear_sample_zero_oob(
+                                            &in_plane,
+                                            h_in,
+                                            w_in,
+                                            (base_h as f64) + f64::from(dy),
+                                            (base_w as f64) + f64::from(dx),
+                                        );
+                                        if let Some((m_off, m_dt)) = mask_info {
+                                            let mv = read_elem_f32(&self.cpu_arena, m_off, mask_tap + pos, m_dt)?;
+                                            val *= f64::from(mv);
+                                        }
+                                        col[col_k_base + pos] = val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for grp in 0..g {
+                        let ci_start = grp * c_in_per_group;
+                        let oc_start = grp * c_out_per_group;
+                        let k_dim = c_in_per_group * k_area;
+                        for oc_local in 0..c_out_per_group {
+                            let oc = oc_start + oc_local;
+                            let b_val = match &b_pair {
+                                Some((bb, bdt)) => f64::from(read_elem_f32(bb, 0, oc, *bdt)?),
+                                None => 0.0_f64,
+                            };
+                            let mut acc = vec![b_val; out_hw];
+                            for ci_local in 0..c_in_per_group {
+                                let ci = ci_start + ci_local;
+                                for k_idx in 0..k_area {
+                                    let wv = f64::from(read_elem_f32(
+                                        &w_bytes,
+                                        0,
+                                        oc * k_dim + ci_local * k_area + k_idx,
+                                        w_dt,
+                                    )?);
+                                    if wv == 0.0 {
+                                        continue;
+                                    }
+                                    let col_row = &col[(ci * k_area + k_idx) * out_hw
+                                        ..(ci * k_area + k_idx + 1) * out_hw];
+                                    for pos in 0..out_hw {
+                                        acc[pos] += wv * col_row[pos];
+                                    }
+                                }
+                            }
+                            let dst_base = (bi * c_out + oc) * out_hw;
+                            for (pos, &v) in acc.iter().enumerate() {
+                                write_elem_f32(&mut self.cpu_arena, out_off, dst_base + pos, out_desc.dtype, v as f32)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::MulSpatialGate => {
+                let in_desc = input_descs[0];
+                let gate_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let [batch, channels, h, w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let hw = h * w;
+                let in_off = input_slices[0].1.offset as usize;
+                let gate_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                for bi in 0..batch {
+                    for ci in 0..channels {
+                        let base = (bi * channels + ci) * hw;
+                        let g_base = bi * hw;
+                        for i in 0..hw {
+                            let xv = read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
+                            let gv = read_elem_f32(&self.cpu_arena, gate_off, g_base + i, gate_desc.dtype)?;
+                            write_elem_f32(&mut self.cpu_arena, out_off, base + i, out_desc.dtype, xv * gv)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::L2NormalizeRows { eps } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let cols = *in_desc.shape.last().unwrap_or(&1);
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = numel / cols.max(1);
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let eps64 = f64::from(eps.to_f32());
+                for r in 0..rows {
+                    let base = r * cols;
+                    let mut sum_sq = 0.0_f64;
+                    for c in 0..cols {
+                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?);
+                        sum_sq += v * v;
+                    }
+                    let inv = 1.0 / sum_sq.sqrt().max(eps64);
+                    for c in 0..cols {
+                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?);
+                        write_elem_f32(&mut self.cpu_arena, out_off, base + c, out_desc.dtype, (v * inv) as f32)?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::BmmNT => {
+                let a_desc = input_descs[0];
+                let b_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let rank = a_desc.shape.len();
+                let batches: usize = a_desc.shape[..rank - 2].iter().product();
+                let m = a_desc.shape[rank - 2];
+                let k = a_desc.shape[rank - 1];
+                let n = b_desc.shape[rank - 2];
+                let a_off = input_slices[0].1.offset as usize;
+                let b_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                for bi in 0..batches {
+                    let ab = bi * m * k;
+                    let bb = bi * n * k;
+                    let ob = bi * m * n;
+                    for r in 0..m {
+                        for col in 0..n {
+                            let mut acc = 0.0_f64;
+                            for i in 0..k {
+                                let av = read_elem_f32(&self.cpu_arena, a_off, ab + r * k + i, a_desc.dtype)?;
+                                let bv = read_elem_f32(&self.cpu_arena, b_off, bb + col * k + i, b_desc.dtype)?;
+                                acc += f64::from(av) * f64::from(bv);
+                            }
+                            write_elem_f32(&mut self.cpu_arena, out_off, ob + r * n + col, out_desc.dtype, acc as f32)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::ScaleSoftmaxRows { scales } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, num_heads, rows_per_head, cols] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let s_pair = match scales {
+                    Some(s) => Some((
+                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, s, weight_slot)?.to_vec(),
+                        weight_dtype(s)?,
+                    )),
+                    None => None,
+                };
+                let total_rows = batch * num_heads * rows_per_head;
+                let mut buf = vec![0.0_f64; cols];
+                for r in 0..total_rows {
+                    let head = (r / rows_per_head) % num_heads;
+                    let sc = match &s_pair {
+                        Some((sb, sdt)) => f64::from(read_elem_f32(sb, 0, head, *sdt)?),
+                        None => 1.0_f64,
+                    };
+                    let base = r * cols;
+                    let mut max_v = f64::NEG_INFINITY;
+                    for (c, slot) in buf.iter_mut().enumerate() {
+                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?) * sc;
+                        *slot = v;
+                        if v > max_v {
+                            max_v = v;
+                        }
+                    }
+                    let mut sum_e = 0.0_f64;
+                    for v in &mut buf {
+                        *v = (*v - max_v).exp();
+                        sum_e += *v;
+                    }
+                    let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                    for (c, &v) in buf.iter().enumerate() {
+                        write_elem_f32(&mut self.cpu_arena, out_off, base + c, out_desc.dtype, (v * inv) as f32)?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::AimGateFuse { swapped } => {
+                let att_desc = input_descs[0];
+                let conv_desc = input_descs[1];
+                let cmap_desc = input_descs[2];
+                let smap_desc = input_descs[3];
+                let out_desc = output_descs[0];
+                let [batch, hw, channels] = [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
+                let att_off = input_slices[0].1.offset as usize;
+                let conv_off = input_slices[1].1.offset as usize;
+                let cmap_off = input_slices[2].1.offset as usize;
+                let smap_off = input_slices[3].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                for bi in 0..batch {
+                    for pos in 0..hw {
+                        let sm = read_elem_f32(&self.cpu_arena, smap_off, bi * hw + pos, smap_desc.dtype)?;
+                        let s_gate = exec_sigmoid_f64(f64::from(sm)) as f32;
+                        let row_off = (bi * hw + pos) * channels;
+                        for ci in 0..channels {
+                            let cm = read_elem_f32(&self.cpu_arena, cmap_off, bi * channels + ci, cmap_desc.dtype)?;
+                            let c_gate = exec_sigmoid_f64(f64::from(cm)) as f32;
+                            let a_val = read_elem_f32(&self.cpu_arena, att_off, row_off + ci, att_desc.dtype)?;
+                            let c_val = read_elem_f32(&self.cpu_arena, conv_off, (bi * channels + ci) * hw + pos, conv_desc.dtype)?;
+                            let out_v = if !*swapped {
+                                a_val * c_gate + c_val * s_gate
+                            } else {
+                                a_val * s_gate + c_val * c_gate
+                            };
+                            write_elem_f32(&mut self.cpu_arena, out_off, row_off + ci, out_desc.dtype, out_v)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
+}
+
+fn exec_erf_f64(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.0;
+    }
+    if ax <= 2.5 {
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1..=50 {
+            term *= -x2 / (n as f64);
+            let add = term / ((2 * n + 1) as f64);
+            sum += add;
+            if add.abs() < 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else {
+        let mut cf = 0.0_f64;
+        for k in (1..=48).rev() {
+            cf = (0.5 * (k as f64)) / (ax + cf);
+        }
+        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
+        sign * (1.0 - erfc)
+    }
+}
+
+#[inline]
+fn exec_sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+#[inline]
+fn exec_shift_region_1d(pos: usize, len: usize, sp: usize, sh: usize) -> usize {
+    if pos < len - sp {
+        0
+    } else if pos < len - sh {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn exec_bilinear_sample_zero_oob(
+    plane: &[f32],
+    height: usize,
+    width: usize,
+    h: f64,
+    w: f64,
+) -> f64 {
+    if !h.is_finite() || !w.is_finite() {
+        return 0.0;
+    }
+    let hf = height as f64;
+    let wf = width as f64;
+    if h <= -1.0 || h >= hf || w <= -1.0 || w >= wf {
+        return 0.0;
+    }
+    let h_low = h.floor() as isize;
+    let w_low = w.floor() as isize;
+    let h_high = h_low + 1;
+    let w_high = w_low + 1;
+    let lh = h - (h_low as f64);
+    let lw = w - (w_low as f64);
+    let hh = 1.0 - lh;
+    let hw = 1.0 - lw;
+    let hi = height as isize;
+    let wi = width as isize;
+    let sample = |r: isize, c: isize| -> f64 {
+        if r >= 0 && c >= 0 && r < hi && c < wi {
+            f64::from(plane[(r as usize) * width + (c as usize)])
+        } else {
+            0.0
+        }
+    };
+    (hh * hw) * sample(h_low, w_low)
+        + (hh * lw) * sample(h_low, w_high)
+        + (lh * hw) * sample(h_high, w_low)
+        + (lh * lw) * sample(h_high, w_high)
 }
 
 #[allow(clippy::too_many_arguments)]
