@@ -1205,6 +1205,8 @@ pub struct Metrics {
     pub plan_verification_mismatches: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_verification_checked_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_verification_mode: Option<String>,
 }
 
 /// A load reply's `facts`: its timings and the device and host memory after it.
@@ -2370,6 +2372,21 @@ mod tests {
         assert_eq!((&json["event"], &json["comm_id"], &json["comm_generation"], &json["gpu_uuid"], &json["worker_incarnation"]), (&Value::from("nccl_init_failed"), &Value::from(17), &Value::from(3), &Value::from("GPU-2"), &Value::from(9)));
         let dec: Frame = serde_json::from_slice(&wire).expect("decode nccl_init_failed");
         assert_eq!((dec.event, dec.comm_id, dec.comm_generation, dec.gang_gpus, dec.detail.as_str(), dec.hello.gpu_uuid.as_str(), dec.hello.worker_incarnation), (Some(Event::NcclInitFailed), 17, 3, gang, "ncclCommInitRankConfig timeout", "GPU-2", 9));
+    }
+
+    #[test]
+    fn metrics_plan_verification_fields_roundtrip() {
+        let m = Metrics {
+            plan_verification_mismatches: Some(1),
+            plan_verification_checked_steps: Some(3),
+            plan_verification_mode: Some("observe_only".into()),
+            ..Metrics::default()
+        };
+        let wire = serde_json::to_vec(&m).expect("encode metrics");
+        let dec: Metrics = serde_json::from_slice(&wire).expect("decode metrics");
+        assert_eq!(dec.plan_verification_mismatches, Some(1));
+        assert_eq!(dec.plan_verification_checked_steps, Some(3));
+        assert_eq!(dec.plan_verification_mode.as_deref(), Some("observe_only"));
     }
 }
 

@@ -6785,8 +6785,7 @@ impl ExecutorSession {
         } else {
             strassen::plan::StepVerificationMode::ObserveOnly
         };
-        let plan_mismatches_before = strassen::plan::step_verifier_mismatch_count();
-        let plan_checked_before = strassen::plan::step_verifier_checked_steps_count();
+        let step_verification_scope = strassen::plan::enter_step_verification_scope();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -7044,14 +7043,13 @@ impl ExecutorSession {
             &adjustments,
         ))
         })();
-        let plan_verification_mismatches = strassen::plan::step_verifier_mismatch_count()
-            .saturating_sub(plan_mismatches_before);
-        let plan_verification_checked_steps = strassen::plan::step_verifier_checked_steps_count()
-            .saturating_sub(plan_checked_before);
+        let plan_verification_counts = step_verification_scope.snapshot();
+        drop(step_verification_scope);
         if let Ok(ref mut frame) = result {
             let metrics = frame.metrics.get_or_insert_with(Metrics::default);
-            metrics.plan_verification_mismatches = Some(plan_verification_mismatches);
-            metrics.plan_verification_checked_steps = Some(plan_verification_checked_steps);
+            metrics.plan_verification_mismatches = Some(plan_verification_counts.mismatches);
+            metrics.plan_verification_checked_steps = Some(plan_verification_counts.checked_steps);
+            metrics.plan_verification_mode = Some(step_verification_mode.as_str().to_owned());
         }
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame)
@@ -7435,6 +7433,14 @@ impl ExecutorSession {
         let resolver = self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape);
         let eff_world = logical_world_size.max(target_devs.len()).max(1);
         let full_plan = DevicePrepPlan::prepare(tape, resolver.as_ref(), eff_world);
+        if full_plan.is_quarantined() {
+            tracing::warn!(
+                construction = %construction,
+                request_id = %request_id,
+                plan_key = format_args!("{:#018x}", full_plan.op_sequence_fingerprint),
+                "re-deriving Stage-2 DevicePrepPlan for previously quarantined plan key"
+            );
+        }
         let plan = if target_devs.len() == 1 && eff_world > 1 {
             let rank_total = full_plan.per_rank_total_bytes.get(logical_rank).copied().unwrap_or_else(|| full_plan.max_rank_peak_bytes());
             DevicePrepPlan { per_rank_total_bytes: vec![rank_total], ..full_plan.clone() }

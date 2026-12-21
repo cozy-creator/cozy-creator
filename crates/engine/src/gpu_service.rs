@@ -7636,6 +7636,9 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
     if let Some(checked_steps) = reply.metrics.as_ref().and_then(|m| m.plan_verification_checked_steps) {
         out["plan_verification_checked_steps"] = serde_json::json!(checked_steps);
     }
+    if let Some(mode) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mode.as_deref()) {
+        out["plan_verification_mode"] = serde_json::json!(mode);
+    }
     out
 }
 
