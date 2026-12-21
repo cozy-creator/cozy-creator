@@ -1,8 +1,11 @@
 //! Built-in model specification for `_/flux-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+#[path = "../../../../recipes/quantization/flux_2.rs"]
+mod conversion;
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+
+use crate::shared::{EditFrame, IMAGE_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -192,24 +195,6 @@ const UPSCALE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
         .with_slots(GENERATE_SLOTS)
@@ -230,13 +215,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("image")
         .with_tool("FLUX.2 Klein", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("flux_2")
@@ -290,177 +269,6 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "dev_fp8",
-        lane: "fp8",
-        module: "flux_2.quantize",
-        export: "DEV_FP8",
-        fingerprint: "sha256:1b212842ce7a1431bed5a326777e4f036de6fc2daa64791563223077384ba0c6",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "dev_int8",
-        lane: "int8",
-        module: "flux_2.quantize",
-        export: "DEV_INT8",
-        fingerprint: "sha256:69654e832f45aab29e417ca89db9b88dda78fbbc3b71d399e187941e17a0d137",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "dev_nvfp4",
-        lane: "nvfp4",
-        module: "flux_2.quantize",
-        export: "DEV_NVFP4",
-        fingerprint: "sha256:1e45f49457db329512c843c0388b1a738ac01ce8c1aa35400136a710008e386f",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
-                ("transformer.transformer_blocks.*.attn.to_add_out.weight", "int8.convrot"),
-                ("transformer.*blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_fp8",
-        lane: "fp8",
-        module: "flux_2.quantize",
-        export: "KLEIN_FP8",
-        fingerprint: "sha256:3f3dd12b21e5e68e2b611ddd9b4cc1b2da9f6d94e79fb6e022f345176190bb72",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_int8",
-        lane: "int8",
-        module: "flux_2.quantize",
-        export: "KLEIN_INT8",
-        fingerprint: "sha256:d62afb07d7277fc4c6af69b3b354700578f44a63baa91fd2b3a1976471f8f03f",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_nvfp4",
-        lane: "nvfp4",
-        module: "flux_2.quantize",
-        export: "KLEIN_NVFP4",
-        fingerprint: "sha256:6dae0e34c33882951e97fcb7197dfbde8c19ebb203a918fd118dbb8f3fd2dd58",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
-                ("transformer.transformer_blocks.*.attn.to_add_out.weight", "int8.convrot"),
-                ("transformer.*blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-];
-
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
@@ -489,6 +297,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };
