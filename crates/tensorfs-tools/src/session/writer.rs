@@ -108,16 +108,15 @@ pub fn open_writer(client: &Client, options: WriterOptions<'_>) -> Result<Writer
         if reference.model_id.starts_with("sha256:") || reference.release.is_some() {
             return fail(Kind::Invalid, "Writer model_id names a model, without a release");
         }
-        let mut config = client.config().clone();
-        if let Some(token) = options.token {
-            config.token = Some(token);
-        }
-        let url = if model_id.starts_with("local/") {
-            "local"
+        let endpoint = if model_id.starts_with("local/") {
+            client.local_publish_endpoint()?
         } else {
-            options.endpoint.unwrap_or(&config.endpoint)
+            let mut config = client.config().clone();
+            if let Some(token) = options.token {
+                config.token = Some(token);
+            }
+            Endpoint::with_config(options.endpoint.unwrap_or(&config.endpoint), &config)?
         };
-        let endpoint = Endpoint::with_config(url, &config)?;
         let endpoint_inner = endpoint.inner_arc();
         if !model_id.starts_with("local/") {
             destination_endpoint = Some(endpoint_inner.url().to_owned());
