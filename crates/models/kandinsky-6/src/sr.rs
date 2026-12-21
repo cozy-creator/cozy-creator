@@ -3111,13 +3111,15 @@ mod tests {
         assert_eq!(sh1, vec![1, 4, 2, 2, 2, cfg.in_visual_dim]);
         assert!(out1.iter().all(|v| v.is_finite()));
         assert_eq!(dit.plan_cache_hits(), 0);
+        let allocs_after_cold = dit.backend_stats().total_device_allocations;
 
         let (out2, _) = dit
             .forward_f32(&x, [1, 2, 2, 2, cfg.visual_input_channels()], &[800.0], (&rc, &rs))
             .unwrap();
         assert_eq!(dit.plan_cache_hits(), 1);
+        assert!(dit.backend_stats().warm_prepare_hits >= 1);
         assert_eq!(dit.backend_stats().pinned_bytes_uploaded_last_run, 0);
-        assert_eq!(dit.backend_stats().allocations_during_run, 0);
+        assert_eq!(dit.backend_stats().total_device_allocations, allocs_after_cold);
         assert_eq!(out1, out2);
 
         // 3. OOM step-down via simulated `oom_limit_bytes` produces bit-identical output.

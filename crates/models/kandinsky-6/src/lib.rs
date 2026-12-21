@@ -1062,6 +1062,7 @@ mod tests {
             .unwrap();
         assert_eq!(dit.plan_cache_hits(), 0);
         assert_eq!(dit.plan_cache_misses(), 1);
+        let allocs_after_cold = dit.backend_stats().total_device_allocations;
 
         let out2 = dit
             .forward_step_f32(
@@ -1078,8 +1079,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dit.plan_cache_hits(), 1);
+        assert!(dit.backend_stats().warm_prepare_hits >= 1);
         assert_eq!(dit.backend_stats().pinned_bytes_uploaded_last_run, 0);
-        assert_eq!(dit.backend_stats().allocations_during_run, 0);
+        assert_eq!(dit.backend_stats().total_device_allocations, allocs_after_cold);
         assert_eq!(out1.video, out2.video);
         assert_eq!(out1.audio, out2.audio);
     }
