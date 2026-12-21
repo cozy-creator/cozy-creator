@@ -304,7 +304,7 @@ fn vision_block_forward<'p>(
             let qs = attn.slice(q, 1, start, len)?;
             let ks = attn.slice(k, 1, start, len)?;
             let vs = attn.slice(v, 1, start, len)?;
-            outs.push(attn.attention(qs, ks, vs, params)?);
+            outs.push(attn.attention(qs, ks, vs, params.clone())?);
         }
         attn.concat(&outs, 1)?
     };

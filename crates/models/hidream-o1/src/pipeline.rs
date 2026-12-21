@@ -397,7 +397,7 @@ impl HiDreamO1WeightStore {
 
         match &tensor.body {
             Body::Data(base_loc) => {
-                let src_dt = cozy_to_dtype(tensor.dtype);
+                let src_dt = cozy_to_dtype(&tensor.dtype);
                 let row_src_bytes = d * src_dt.byte_size();
                 let locs: Vec<Location> = ids
                     .iter()
@@ -1416,7 +1416,7 @@ fn is_unit_norm_weight(key: &str) -> bool {
         || key.ends_with(".post_attention_layernorm.weight")
 }
 
-fn cozy_to_dtype(dt: CozyDtype) -> DType {
+fn cozy_to_dtype(dt: &CozyDtype) -> DType {
     match dt {
         CozyDtype::F32 => DType::F32,
         CozyDtype::F16 => DType::Fp16,
@@ -1426,7 +1426,7 @@ fn cozy_to_dtype(dt: CozyDtype) -> DType {
 
 fn tensor_src_dtype(t: &tensorfs::format::Tensor) -> DType {
     match &t.body {
-        Body::Data(_) => cozy_to_dtype(t.dtype),
+        Body::Data(_) => cozy_to_dtype(&t.dtype),
         // `Checkpoint::read` decodes `Body::Encoded` tensors directly to dense BF16.
         Body::Encoded { .. } => DType::Bf16,
     }
