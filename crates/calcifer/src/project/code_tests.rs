@@ -53,8 +53,9 @@ async fn public_code_fixture() {
     assert_eq!(refusal.0.code, "project_db_version");
     assert_eq!(db::identity(&conn), Some((id.clone(), "Current".into())));
     assert_eq!(db::meta(&conn, "code"), Some(code.clone()));
+    // `identify` preserves the native id and code while adopting the folder's name (cl-1097).
     let identified = identify(&api, &dir).unwrap();
-    assert_eq!((identified.id, identified.name, identified.code), (id.clone(), "Current".into(), code.clone()));
+    assert_eq!((identified.id, identified.name, identified.code), (id.clone(), "current".into(), code.clone()));
     assert_eq!(identify(&api, &dir).unwrap().code, code);
     db::set_meta(&conn, &path, "code", None).unwrap();
     assert_eq!(identify(&api, &dir).unwrap().code, code);

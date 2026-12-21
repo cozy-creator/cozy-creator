@@ -778,24 +778,25 @@ mod tests {
         assert_eq!(err.code, "workflow_input_missing");
 
         // Shut down Engine cleanly, then verify both non-empty and empty objects landed in Engine's store.
+        assert!(machines.local_stopped_if(machines.local.host_generation()).await);
         machines.close();
         calcifer.close();
 
-        let engine_store = tensorfs::store::Store::open(&engine_store_dir).unwrap();
+        let engine_store = tensorfs::store::ReadOnlyStore::open(&engine_store_dir).unwrap();
         let non_empty_ref = tensorfs::format::ObjectRef {
             sha256: hex::encode(non_empty_digest.bytes()),
             length: non_empty_bytes.len() as u64,
         };
-        assert!(engine_store.reuse(&non_empty_ref).unwrap());
-        let stored_path = engine_store.path(&non_empty_ref).unwrap();
+        assert!(engine_store.inner().has_object(&non_empty_ref).unwrap());
+        let stored_path = engine_store.inner().object_path(&non_empty_ref).unwrap();
         assert_eq!(std::fs::read(&stored_path).unwrap(), non_empty_bytes);
 
         let empty_ref = tensorfs::format::ObjectRef {
             sha256: hex::encode(empty_digest.bytes()),
             length: 0,
         };
-        assert!(engine_store.reuse(&empty_ref).unwrap());
-        let stored_empty_path = engine_store.path(&empty_ref).unwrap();
+        assert!(engine_store.inner().has_object(&empty_ref).unwrap());
+        let stored_empty_path = engine_store.inner().object_path(&empty_ref).unwrap();
         assert_eq!(std::fs::read(&stored_empty_path).unwrap(), empty_bytes);
     }
 
