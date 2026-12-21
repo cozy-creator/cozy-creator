@@ -317,8 +317,7 @@ It preserves the stored representation by default: plain tensors return TensorFS
 and quantized tensors return their encoded arrays and parameters. Use `decode=True`, as
 above, when the consumer needs ordinary floating-point weights. Frameworks wrap arrays
 through their DLPack entry point. DLPack is the memory-sharing protocol, not a separate
-array library to install. `component.config` is structured JSON, `component.asset(name)` reads an asset,
-and explicit `component.export_files(directory)` is only a compatibility convenience for legacy path-only loaders.
+array library to install. `component.config` is structured JSON and `component.asset(name)` reads an asset.
 
 ## Models and checkpoints
 

@@ -9,8 +9,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use platform::durable;
-
 use super::retention::Hold;
 use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
@@ -690,43 +688,6 @@ impl Checkpoint {
             }
         }
         Err(Error::Absent(object.sha256.clone()))
-    }
-
-    /// Export only a component's config and support files to `dir`, each replaced atomically.
-    /// Missing assets refuse before any directory is created; in [`ResidencyPolicy::ReadThrough`]
-    /// mode, a single component-scoped fetch is attempted before refusing.
-    /// The caller classifies `dir` for the cache.
-    pub fn export_component_files(&self, name: &str, dir: &Path) -> Result<PathBuf> {
-        let component = self.component(name)?;
-        let mut fetched = false;
-        for object in component.assets.values() {
-            if !self.holds(object)? {
-                if !fetched {
-                    if let Some(fetcher) = &self.fetcher {
-                        fetched = true;
-                        fetcher.0.ensure_component(
-                            &self.id.sha256,
-                            Some(&component.name),
-                            &object.sha256,
-                        )?;
-                        if self.holds(object)? {
-                            continue;
-                        }
-                    }
-                }
-                return Err(Error::Absent(object.sha256.clone()));
-            }
-        }
-        let config = crate::format::config_json(&component.config);
-        let files = std::iter::once((component.config_name(), Ok(config)))
-            .chain(component.assets.keys().map(|n| (n.as_str(), self.asset(&component.name, n))));
-        for (name, bytes) in files {
-            let path = dir.join(name);
-            let parent = path.parent().unwrap_or(dir);
-            fs::create_dir_all(parent).map_err(fail("create", parent))?;
-            durable::replace(&path, &bytes?, 0o644).map_err(|e| fail("write", &path)(e.into()))?;
-        }
-        Ok(dir.to_path_buf())
     }
 
     pub fn header(&self) -> &Header {
@@ -2185,15 +2146,6 @@ mod tests {
             Err(Error::Absent(ref sha)) if sha == &c_missing.sha256
         ));
         assert_eq!(noop.0.load(Ordering::SeqCst), 1);
-
-        // 3. `export_component_files` also strictly attempts 1 fetch and refuses before creating dir.
-        let export_dir = dir.path().join("exported-tok");
-        assert!(matches!(
-            ck_noop.export_component_files("tokenizer", &export_dir),
-            Err(Error::Absent(ref sha)) if sha == &a_tok.sha256
-        ));
-        assert_eq!(noop.0.load(Ordering::SeqCst), 2);
-        assert!(!export_dir.exists(), "export_component_files must not create dir on miss");
     }
 
     #[test]

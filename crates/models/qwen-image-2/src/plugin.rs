@@ -30,7 +30,7 @@ use strassen::engine::Engine;
 use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::media::SourceImage;
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;

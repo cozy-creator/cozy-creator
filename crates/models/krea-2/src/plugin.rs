@@ -34,7 +34,7 @@ use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{DenoiseGeometry, Error};

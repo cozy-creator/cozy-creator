@@ -38,10 +38,10 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::{RopeLayout, RopeTable};
-use strassen::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::schedule::truncate_schedule_for_denoise;
+use strassen::diffusion::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     Flux2Vae, SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
@@ -69,11 +69,11 @@ use strassen_model::{
 use crate::runner::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
 use crate::{
     EncodedReferences, FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE, FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
-    FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS,
+    FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS, FLUX2_TURBO_SIGMAS,
     FLUX2_UPSCALE_DEFAULT_DENOISE, Flux2Config, Flux2Model, Flux2StepLayout, Flux2Transformer,
     Flux2Variant, MAX_REFERENCES, MAX_SIDE, MIN_SIDE, SLOT_LATENT_X, SLOT_REF_LATENTS,
-    SLOT_TEXT_EMBEDS, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe, gaussian_latent_bf16,
-    noise_start_latent_bf16,
+    SLOT_TEXT_EMBEDS, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe, flux2_schedule,
+    gaussian_latent_bf16, noise_start_latent_bf16,
 };
 
 /// Minimum usable GPU VRAM required to keep `AutoencoderKLFlux2` co-resident alongside a warm
@@ -1154,12 +1154,10 @@ impl Flux2Plugin {
 
         // 7. Build FLUX.2 flow-matching schedule (Turbo 8-step vs Empirical Mu-shifted, truncated
         //    when `denoise < 1.0`).
-        let full_sigmas = build_schedule(
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens: img_tokens,
-                turbo: eff_turbo,
-            },
+        let full_sigmas = flux2_schedule(
             eff_steps.max(1),
+            img_tokens,
+            eff_turbo.then_some(&FLUX2_TURBO_SIGMAS[..]),
         );
         let sigmas = match active_denoise {
             Some(d) => truncate_schedule_for_denoise(&full_sigmas, d)
