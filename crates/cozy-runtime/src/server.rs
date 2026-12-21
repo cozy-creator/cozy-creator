@@ -1953,6 +1953,7 @@ impl BackgroundPrewarmCoordinator {
             return;
         }
 
+        let declared = crate::plugin_host::DeclaredTransformer::primary(&bindings, "");
         // Open checkpoints and resolve primary DiT model + optional text encoder companion.
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
@@ -1985,9 +1986,12 @@ impl BackgroundPrewarmCoordinator {
                 text_encoder_binding =
                     Some((snap, store_path.clone(), comp.to_owned(), Arc::clone(&ck)));
             }
-            if primary.is_none()
-                && let Ok(resolved) = resolve_checkpoint(ck.header())
-            {
+            if let Some(selection) = &declared {
+                if selection.index == idx {
+                    let Ok(resolved) = selection.resolve(ck.header()) else { return; };
+                    primary = Some((ck, resolved));
+                }
+            } else if primary.is_none() && let Ok(resolved) = resolve_checkpoint(ck.header()) {
                 primary = Some((ck, resolved));
             }
         }
@@ -3756,6 +3760,7 @@ impl ExecutorSession {
             .iter()
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
+        let declared = crate::plugin_host::DeclaredTransformer::primary(&bindings, &construction_application);
         if bindings.is_empty() {
             if self.has_quantize_entrypoint_for(construction_interface.as_ref()) {
                 self.weightless_constructions.insert(
@@ -4025,7 +4030,14 @@ impl ExecutorSession {
             let primary_is_llm = primary
                 .as_ref()
                 .is_some_and(|(_, m)| m.family() == "llm");
-            if !is_explicit_vae_slot
+            if let Some(selection) = &declared {
+                if selection.index == idx {
+                    match selection.resolve(ck.header()) {
+                        Ok(model) => primary = Some((Arc::clone(&ck), model)),
+                        Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+                    }
+                }
+            } else if !is_explicit_vae_slot
                 && !is_explicit_te_for_non_llm
                 && (primary.is_none() || primary_is_face_identity || primary_is_llm)
             {
@@ -12015,6 +12027,28 @@ mod tests {
         };
         let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
         header.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_refuses_cross_family_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.cozytensors");
+        fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
+        for (application, expected_ok) in [("flux_2:app", true), ("flux_3_klein:app", false)] {
+            let mut session = ExecutorSession::new(ServerConfig::default());
+            let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+            start.application = application.into();
+            assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+            let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+            let binding = &mut load.models[0];
+            binding.application = application.into();
+            binding.model_parameter_name = "model".into();
+            binding.model_binding_path = "generate.models.model".into();
+            binding.components = vec!["transformer".into()];
+            let reply = session.handle_command(Command::Load(load)).unwrap();
+            assert_eq!(reply.ok, expected_ok, "declared {application}, supplied Flux 2 weights");
+            assert_eq!(session.constructions.contains_key("c1"), expected_ok);
+        }
     }
 
     fn sample_start_command() -> Command {
