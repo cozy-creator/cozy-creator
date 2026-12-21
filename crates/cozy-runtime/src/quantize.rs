@@ -211,8 +211,6 @@ struct RecipeEntry {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    lane: String,
-    #[serde(default)]
     fingerprint: String,
     #[serde(default)]
     calibrate: Option<String>,
@@ -257,7 +255,7 @@ struct QuantizationPlan {
 fn check_cozy_llama_recipe_policy(
     entry: &RecipeEntry,
     default_scheme: &SchemeSpec,
-    overrides: &[(&str, SchemeSpec)],
+    overrides: &[SchemeSpec],
 ) -> Result<(), String> {
     if !is_cozy_llama_model_class(&entry.model.class) {
         return Ok(());
@@ -268,7 +266,7 @@ fn check_cozy_llama_recipe_policy(
             entry.name, entry.model.class, default_scheme.encoding.scheme
         ));
     }
-    for (_, ov) in overrides {
+    for ov in overrides {
         if !ov.is_ggml() {
             return Err(format!(
                 "recipe {:?} targets cozy-llama model class {:?} with non-ggml override encoding {:?}; use ggml.q8_0 or ggml.q4_k",
@@ -279,97 +277,15 @@ fn check_cozy_llama_recipe_policy(
     Ok(())
 }
 
-/// Validate that `package_interface` declares at least one recipe matching `req.lane`
-/// (and `req.recipe` when specified), and reject legacy non-GGML `cozy-llama` recipes early.
-pub fn validate_request(
-    package_interface: Option<&JsonValue>,
-    req: &QuantizeRequest,
-) -> Result<(), String> {
-    let recipes = parse_recipes(package_interface)?;
-    let matching: Vec<&RecipeEntry> = recipes
-        .iter()
-        .filter(|r| r.lane == req.lane && (req.recipe.is_empty() || r.name == req.recipe))
-        .collect();
-    if matching.is_empty() {
-        return Err(format!(
-            "package declares no quantization recipe for lane {:?}{}",
-            req.lane,
-            if req.recipe.is_empty() {
-                String::new()
-            } else {
-                format!(" (recipe {:?})", req.recipe)
-            }
-        ));
-    }
-    let mut last_policy_err: Option<String> = None;
-    let mut any_valid = false;
-    for entry in &matching {
-        let Ok(plan) = serde_json::from_value::<QuantizationPlan>(entry.plan.clone()) else {
-            any_valid = true;
-            continue;
-        };
-        if plan.kind != "quantization" {
-            any_valid = true;
-            continue;
-        }
-        let Ok(default_scheme) = SchemeSpec::parse(&plan.encoding) else {
-            any_valid = true;
-            continue;
-        };
-        let Ok(overrides) = plan
-            .encodings
-            .iter()
-            .map(|ov| {
-                Ok((
-                    ov.pattern.as_str(),
-                    SchemeSpec::parse(&ov.encoding).map_err(|e| e.to_string())?,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()
-        else {
-            any_valid = true;
-            continue;
-        };
-        match check_cozy_llama_recipe_policy(entry, &default_scheme, &overrides) {
-            Ok(()) => any_valid = true,
-            Err(err) => last_policy_err = Some(err),
-        }
-    }
-    if !any_valid && let Some(err) = last_policy_err {
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn parse_recipes(package_interface: Option<&JsonValue>) -> Result<Vec<RecipeEntry>, String> {
-    let Some(doc) = package_interface else {
-        return Err("quantize requires Start.package_interface with declared recipes".into());
-    };
-    let Some(raw) = doc.get("recipes").and_then(JsonValue::as_array) else {
-        return Err("package interface declares no `recipes`".into());
-    };
-    raw.iter()
-        .map(|entry| {
-            serde_json::from_value::<RecipeEntry>(entry.clone())
-                .map_err(|e| format!("invalid recipe in package_interface: {e}"))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-pub(crate) use tensorfs_tools::quantize::glob_match;
-
-struct SelectedRecipe {
+/// A source-independent plan validated before either store is opened.
+struct NativeRecipe {
     entry: RecipeEntry,
-    tensors: Vec<QuantizeTensor>,
-    covered_components: usize,
-    planned_components: usize,
+    plan: QuantizationPlan,
+    default_scheme: SchemeSpec,
+    overrides: Vec<SchemeSpec>,
 }
 
-fn select_for_recipe(
-    source: &Checkpoint,
-    entry: &RecipeEntry,
-) -> Result<Option<SelectedRecipe>, String> {
+fn native_recipe(entry: RecipeEntry) -> Result<NativeRecipe, String> {
     if entry.calibrate.is_some() {
         return Err(format!(
             "recipe {:?} requires calibration ({:?}), which is not yet supported by native Strassen quantize",
@@ -384,6 +300,106 @@ fn select_for_recipe(
             entry.name, plan.kind
         ));
     }
+    let parse = |encoding: &str| {
+        SchemeSpec::parse(encoding).map_err(|e| format!("recipe {:?}: {e}", entry.name))
+    };
+    let default_scheme = parse(&plan.encoding)?;
+    let overrides = plan
+        .encodings
+        .iter()
+        .map(|ov| parse(&ov.encoding))
+        .collect::<Result<Vec<_>, _>>()?;
+    check_cozy_llama_recipe_policy(&entry, &default_scheme, &overrides)?;
+    // For "preserve" the source dtype is immaterial to validation. Selection
+    // resolves the actual output dtype against each tensor in the checkpoint.
+    tensorfs_tools::quantize::resolve_output_dtype(
+        &tensorfs::format::Dtype::F32,
+        &plan.output_precision,
+    )
+    .map_err(|e| format!("recipe {:?}: {e}", entry.name))?;
+    Ok(NativeRecipe {
+        entry,
+        plan,
+        default_scheme,
+        overrides,
+    })
+}
+
+fn compatible_recipes(
+    package_interface: Option<&JsonValue>,
+    req: &QuantizeRequest,
+) -> Result<Vec<NativeRecipe>, String> {
+    let Some(doc) = package_interface else {
+        return Err("quantize requires Start.package_interface with declared recipes".into());
+    };
+    let Some(raw) = doc.get("recipes").and_then(JsonValue::as_array) else {
+        return Err("package interface declares no `recipes`".into());
+    };
+    let mut supported = Vec::new();
+    let mut errors = Vec::new();
+    // Several checkpoint families may share a lane. One invalid sibling must
+    // neither hide a supported candidate nor qualify an unsupported pinned recipe.
+    for value in raw {
+        if value.get("lane").and_then(JsonValue::as_str) != Some(req.lane.as_str())
+            || (!req.recipe.is_empty()
+                && value.get("name").and_then(JsonValue::as_str) != Some(req.recipe.as_str()))
+        {
+            continue;
+        }
+        match serde_json::from_value::<RecipeEntry>(value.clone())
+            .map_err(|e| format!("invalid recipe in package_interface: {e}"))
+            .and_then(native_recipe)
+        {
+            Ok(recipe) => supported.push(recipe),
+            Err(detail) => errors.push(detail),
+        }
+    }
+    if !supported.is_empty() {
+        return Ok(supported);
+    }
+    if !errors.is_empty() {
+        return Err(errors.join(" / "));
+    }
+    Err(format!(
+        "package declares no quantization recipe for lane {:?}{}",
+        req.lane,
+        if req.recipe.is_empty() {
+            String::new()
+        } else {
+            format!(" (recipe {:?})", req.recipe)
+        }
+    ))
+}
+
+/// Validate at least one native recipe before dispatch. Source-dependent
+/// checks and ranking still take place after the checkpoint header resolves.
+pub fn validate_request(
+    package_interface: Option<&JsonValue>,
+    req: &QuantizeRequest,
+) -> Result<(), String> {
+    compatible_recipes(package_interface, req).map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) use tensorfs_tools::quantize::glob_match;
+
+struct SelectedRecipe {
+    entry: RecipeEntry,
+    tensors: Vec<QuantizeTensor>,
+    covered_components: usize,
+    planned_components: usize,
+}
+
+fn select_for_recipe(
+    source: &Checkpoint,
+    candidate: NativeRecipe,
+) -> Result<Option<SelectedRecipe>, String> {
+    let NativeRecipe {
+        entry,
+        plan,
+        default_scheme,
+        overrides,
+    } = candidate;
     let known_components: BTreeSet<&str> = source.components().iter().map(|c| c.name()).collect();
     // Every component declared in `model.component_use` must exist in the source checkpoint.
     let needed_by_model: BTreeSet<&str> = entry
@@ -404,19 +420,12 @@ fn select_for_recipe(
     {
         return Ok(None);
     }
-    let default_scheme = SchemeSpec::parse(&plan.encoding).map_err(|e| e.to_string())?;
-    let overrides: Vec<(&str, SchemeSpec)> = plan
+    let overrides: Vec<_> = plan
         .encodings
         .iter()
-        .map(|ov| {
-            Ok((
-                ov.pattern.as_str(),
-                SchemeSpec::parse(&ov.encoding).map_err(|e| e.to_string())?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    check_cozy_llama_recipe_policy(entry, &default_scheme, &overrides)?;
-
+        .zip(overrides)
+        .map(|(ov, scheme)| (ov.pattern.as_str(), scheme))
+        .collect();
     let components: Vec<&str> = plan.components.iter().map(String::as_str).collect();
     let includes: Vec<&str> = plan.include.iter().map(String::as_str).collect();
     let excludes: Vec<&str> = plan.exclude.iter().map(String::as_str).collect();
@@ -464,7 +473,7 @@ fn select_for_recipe(
         plan.components.len()
     };
     Ok(Some(SelectedRecipe {
-        entry: entry.clone(),
+        entry,
         tensors: selected.tensors,
         covered_components: selected.covered_components.len(),
         planned_components,
@@ -473,29 +482,12 @@ fn select_for_recipe(
 
 fn pick_recipe(
     source: &Checkpoint,
-    package_interface: Option<&JsonValue>,
+    candidates: Vec<NativeRecipe>,
     req: &QuantizeRequest,
 ) -> Result<SelectedRecipe, String> {
-    let recipes = parse_recipes(package_interface)?;
-    let candidates: Vec<RecipeEntry> = recipes
-        .into_iter()
-        .filter(|r| r.lane == req.lane && (req.recipe.is_empty() || r.name == req.recipe))
-        .collect();
-    if candidates.is_empty() {
-        return Err(format!(
-            "package declares no recipe for lane {:?}{}",
-            req.lane,
-            if req.recipe.is_empty() {
-                String::new()
-            } else {
-                format!(" (recipe {:?})", req.recipe)
-            }
-        ));
-    }
-
     let mut matched = Vec::new();
     let mut last_err: Option<String> = None;
-    for candidate in &candidates {
+    for candidate in candidates {
         match select_for_recipe(source, candidate) {
             Ok(Some(sel)) => matched.push(sel),
             Ok(None) => {}
@@ -609,6 +601,7 @@ pub fn execute<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<QuantizeOutput, String> {
+    let candidates = compatible_recipes(package_interface, req)?;
     let source_cfg = build_client_config(source_store, tensorfs_opts);
     let output_cfg = build_client_config(output_store.or(source_store), tensorfs_opts);
     let source_client =
@@ -635,7 +628,7 @@ pub fn execute<W: Write + Send>(
         ))
         .map_err(|e| format!("open source checkpoint {source_ref:?}: {e}"))?;
 
-    let selected = pick_recipe(&source, package_interface, req)?;
+    let selected = pick_recipe(&source, candidates, req)?;
     let total_tensors = selected.tensors.len() as u64;
     let recipe_name = selected.entry.name.clone();
 
@@ -819,19 +812,54 @@ mod tests {
         let valid = json!({"kind":"quantization", "encoding":"int8.convrot"});
         for (plan, calibration, expected) in [
             (valid.clone(), json!("calibration"), "calibration"),
-            (json!({"kind":"selection","encoding":"int8.convrot"}), JsonValue::Null, "kind"),
-            (json!({"kind":"derivation","encoding":"int8.convrot"}), JsonValue::Null, "kind"),
-            (json!({"kind":"quantization","encoding":"unknown"}), JsonValue::Null, "unknown"),
-            (json!({"kind":"quantization","encoding":"int8.convrot","encodings":[{"pattern":"*", "encoding":"typo"}]}), JsonValue::Null, "typo"),
-            (json!({"kind":"quantization","encoding":"int8.convrot","output_precision":"garbage"}), JsonValue::Null, "output_precision"),
-            (json!({"kind":"quantization","encoding":true}), JsonValue::Null, "invalid plan"),
+            (
+                json!({"kind":"selection","encoding":"int8.convrot"}),
+                JsonValue::Null,
+                "kind",
+            ),
+            (
+                json!({"kind":"derivation","encoding":"int8.convrot"}),
+                JsonValue::Null,
+                "kind",
+            ),
+            (
+                json!({"kind":"quantization","encoding":"unknown"}),
+                JsonValue::Null,
+                "unknown",
+            ),
+            (
+                json!({"kind":"quantization","encoding":"int8.convrot","encodings":[{"pattern":"*", "encoding":"typo"}]}),
+                JsonValue::Null,
+                "typo",
+            ),
+            (
+                json!({"kind":"quantization","encoding":"int8.convrot","output_precision":"garbage"}),
+                JsonValue::Null,
+                "output_precision",
+            ),
+            (
+                json!({"kind":"quantization","encoding":true}),
+                JsonValue::Null,
+                "invalid plan",
+            ),
         ] {
             let iface = json!({"recipes":[{"lane":"int8","name":"bad","calibrate":calibration,"plan":plan}]});
-            let refusal = validate_request(Some(&iface), &req).expect_err("must refuse before dispatch");
+            let refusal =
+                validate_request(Some(&iface), &req).expect_err("must refuse before dispatch");
             assert!(refusal.contains(expected), "{refusal}");
-            let direct = execute("test", &req, Some(&iface), "local/unavailable",
-                Some(&blocked), None, None, 0, Arc::new(AtomicBool::new(false)), &mut Vec::new())
-                .unwrap_err();
+            let direct = execute(
+                "test",
+                &req,
+                Some(&iface),
+                "local/unavailable",
+                Some(&blocked),
+                None,
+                None,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
             assert_eq!(direct, refusal);
         }
     }
@@ -845,16 +873,27 @@ mod tests {
         let invalid = json!({"name":"unsupported","lane":"int8","plan":{"kind":"selection"}});
         let malformed = json!({"name":"broken","lane":"int8","calibrate":{}});
         let mut req = QuantizeRequest::from_payload(&json!({"lane":"int8"})).unwrap();
-        for entries in [json!([invalid, malformed, valid]), json!([valid, invalid, malformed])] {
+        for entries in [
+            json!([invalid, malformed, valid]),
+            json!([valid, invalid, malformed]),
+        ] {
             let iface = json!({"recipes":entries});
             req.recipe.clear();
             validate_request(Some(&iface), &req).unwrap();
             req.recipe = "supported".into();
             validate_request(Some(&iface), &req).unwrap();
             req.recipe = "unsupported".into();
-            assert!(validate_request(Some(&iface), &req).unwrap_err().contains("kind"));
+            assert!(
+                validate_request(Some(&iface), &req)
+                    .unwrap_err()
+                    .contains("kind")
+            );
             req.recipe = "absent".into();
-            assert!(validate_request(Some(&iface), &req).unwrap_err().contains("absent"));
+            assert!(
+                validate_request(Some(&iface), &req)
+                    .unwrap_err()
+                    .contains("absent")
+            );
         }
     }
 
@@ -1548,7 +1587,8 @@ mod tests {
             release: "0.13.2".into(),
             recipe: String::new(),
         };
-        let err = pick_recipe(&ckpt, Some(&mixed_legacy_iface), &req)
+        let candidates = compatible_recipes(Some(&mixed_legacy_iface), &req).unwrap();
+        let err = pick_recipe(&ckpt, candidates, &req)
             .err()
             .expect("non-ggml encoding on cozy-llama text_encoder must be refused");
         assert!(
