@@ -12,10 +12,7 @@
 //!    strict-AND item scoring (`1.0` only if all constraints pass) and per-category breakdown.
 //! 4. **GEdit-Bench** Official Aggregator (`--protocol gedit`): per-edit-category `G_SC`, `G_PQ`,
 //!    `G_O = sqrt(G_SC * G_PQ)` and overall mean.
-//! 5. **Cozy Video Heuristic Proxy Rollup** (`--protocol vbench2`, legacy CLI slug; NOT official
-//!    VBench-2.0): heuristic 5-pillar rollup (`Human Fidelity`, `Controllability`, `Creativity`,
-//!    `Physics`, and `Commonsense`) combining native temporal, motion, flicker, subject, FaceID,
-//!    audio metrics, and VLM dimension scores.
+//! 5. **Video diagnostics** (legacy CLI name vbench2) reports directly observed measurements.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,7 +27,7 @@ use crate::metrics::vlm_judge::{
     DEFAULT_VLM_MAX_TOKENS, VlmImage, VlmJudgeBackend, VlmRequest, collect_json_candidates,
     complete_and_parse_with_retry, resize_for_vlm, strip_think_blocks, truncate_chars,
 };
-use crate::validity::{FailureFlag, ItemEvalScore};
+use crate::validity::{FailureFlag, ItemEvalScore, MetricStats};
 use crate::{EvalError, Result};
 
 /// Official GEdit-Bench edit categories.
@@ -62,7 +59,7 @@ pub enum EvalProtocolMode {
     GenEval,
     /// GEdit-Bench per-category `G_SC`, `G_PQ`, `G_O = sqrt(G_SC * G_PQ)` aggregation.
     GEdit,
-    /// Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; legacy `vbench2` CLI slug).
+    /// Video diagnostics (legacy CLI slug vbench2).
     VBench2,
 }
 
@@ -105,7 +102,7 @@ impl FromStr for EvalProtocolMode {
             "ocr" | "text" | "ocr-exact" => Ok(Self::Ocr),
             "geneval" | "gen-eval" | "gen_eval" => Ok(Self::GenEval),
             "gedit" | "gedit-bench" | "gedit_bench" => Ok(Self::GEdit),
-            "vbench2" | "vbench-2" | "vbench-2.0" | "vbench_2" => Ok(Self::VBench2),
+            "video-diagnostics" | "vbench2" | "vbench-2" | "vbench-2.0" | "vbench_2" => Ok(Self::VBench2),
             other => Err(EvalError::Config(format!(
                 "unknown --protocol `{other}` (expected: dpg, ocr, geneval, gedit, vbench2, all)"
             ))),
@@ -1784,66 +1781,54 @@ pub fn aggregate_gedit_protocol(
 }
 
 // ============================================================================
-// 5. Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; legacy --protocol vbench2)
+// 5. Literal video diagnostics (legacy --protocol vbench2)
 // ============================================================================
 
-/// Explicit provenance note attached to [`VBench2ProtocolSummary`] clarifying that this rollup is
-/// Cozy's heuristic video proxy rather than the official VBench-2.0 benchmark suite.
+/// Provenance for historical reports that predated explicit notes.
 pub const VBENCH2_PROXY_PROTOCOL_NOTE: &str = "heuristic_proxy_not_official_vbench2";
+pub const VIDEO_DIAGNOSTICS_NOTE: &str = "cozy_video_measurements/1";
 
 fn default_vbench2_protocol_note() -> String {
     VBENCH2_PROXY_PROTOCOL_NOTE.to_owned()
 }
 
-/// Model-level Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; all pillar proxy scores
-/// in `[0.0, 1.0]`).
-///
-/// Struct name and JSON field keys are retained for backwards compatibility with downstream report
-/// parsers; [`Self::protocol_note`] explicitly marks this summary as
-/// `"heuristic_proxy_not_official_vbench2"`.
+/// Historical reports can still be parsed. New reports expose the observations
+/// with per-signal denominators. No inferred pillars or total score.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VBench2ProtocolSummary {
     pub model: String,
     pub items_evaluated: usize,
-    /// Explicit provenance marker (`"heuristic_proxy_not_official_vbench2"`).
     #[serde(default = "default_vbench2_protocol_note")]
     pub protocol_note: String,
-    /// Pillar 1 proxy: Human Fidelity (FaceID, keyframe FaceID consistency, subject consistency,
-    /// and optional VLM PQ when scored).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_fidelity: Option<f64>,
-    /// Pillar 2 proxy: Controllability (VLM SC, container audio-video duration delta
-    /// `av_duration_delta_s` when audio present — not onset sync).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub controllability: Option<f64>,
-    /// Pillar 3 proxy: Creativity (VLM overall, dynamic motion energy, non-frozen progression).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub creativity: Option<f64>,
-    /// Pillar 4 proxy: Physics (temporal SSIM, low flicker, non-blank frames, and optional VLM PQ
-    /// when scored).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physics: Option<f64>,
-    /// Pillar 5 proxy: Commonsense (VLM semantic/perceptual coherence when scored, zero
-    /// degenerate/copy flags, clean audio).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commonsense: Option<f64>,
-    /// Unweighted mean across all populated heuristic proxy pillars in `[0.0, 1.0]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub total_score: Option<f64>,
+    #[serde(default)]
+    pub adherence: Option<MetricStats>,
+    #[serde(default)]
+    pub face_consistency: Option<MetricStats>,
+    #[serde(default)]
+    pub motion_energy: Option<MetricStats>,
+    #[serde(default)]
+    pub frozen_frame_ratio: Option<MetricStats>,
+    #[serde(default)]
+    pub brightness_delta_stddev: Option<MetricStats>,
+    #[serde(default)]
+    pub adjacent_rgb_reversal: Option<MetricStats>,
+    #[serde(default)]
+    pub av_duration_delta_s: Option<MetricStats>,
+    #[serde(default)]
+    pub silence_ratio: Option<MetricStats>,
+    #[serde(default)]
+    pub clipping_ratio: Option<MetricStats>,
 }
 
-/// Aggregate Cozy Video Heuristic Proxy Rollup (not official VBench-2.0) over
-/// `EvalTrack::VideoGeneration` rows.
-///
-/// Never fabricates `vlm.pq` from `vlm.sc`: when `vlm.pq` is `None`, PQ sub-signals are omitted
-/// rather than collapsed to SC.
+/// Keep task adherence separate from motion. Matched container durations
+/// provide no evidence of event alignment.
 pub fn aggregate_vbench2_protocol(
     items: &[ItemEvalScore],
     models: &[String],
 ) -> BTreeMap<String, VBench2ProtocolSummary> {
     let mut out = BTreeMap::new();
     for model in models {
-        let vid_rows: Vec<&ItemEvalScore> = items
+        let rows: Vec<_> = items
             .iter()
             .filter(|r| {
                 &r.model == model
@@ -1852,162 +1837,27 @@ pub fn aggregate_vbench2_protocol(
                     && (r.video.is_some() || r.vlm.is_some())
             })
             .collect();
-        if vid_rows.is_empty() {
+        if rows.is_empty() {
             continue;
         }
-
-        let mut human_signals = Vec::new();
-        let mut control_signals = Vec::new();
-        let mut creativity_signals = Vec::new();
-        let mut physics_signals = Vec::new();
-        let mut commonsense_signals = Vec::new();
-
-        for r in &vid_rows {
-            // 1. Human Fidelity proxy
-            let mut h_parts = Vec::new();
-            if let Some(sim) = r.face_id.as_ref().and_then(|f| f.similarity) {
-                h_parts.push(sim.clamp(0.0, 1.0));
-            }
-            if let Some(ref v) = r.video {
-                if let Some(fc) = v.face_id_consistency {
-                    h_parts.push(fc.clamp(0.0, 1.0));
-                }
-                if let Some(dc) = r
-                    .dinov2_subject_consistency
-                    .or(v.dinov2_subject_consistency)
-                {
-                    h_parts.push(dc.clamp(0.0, 1.0));
-                }
-                h_parts.push(v.subject_consistency.clamp(0.0, 1.0));
-            }
-            if r.is_human
-                && let Some(pq) = r.vlm.as_ref().and_then(|vlm| vlm.pq)
-                && pq.is_finite()
-            {
-                h_parts.push((pq / 10.0).clamp(0.0, 1.0));
-            }
-            if let Some(m) = mean_opt(&h_parts) {
-                human_signals.push(m);
-            }
-
-            // 2. Controllability proxy
-            let mut c_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm
-                && vlm.sc.is_finite()
-            {
-                c_parts.push((vlm.sc / 10.0).clamp(0.0, 1.0));
-            }
-            if let Some(ref v) = r.video
-                && let Some(ref aud) = v.audio
-                && aud.has_audio
-                && let Some(delta) = aud.av_duration_delta_s
-            {
-                // Container duration parity proxy (not onset sync): full credit at 0s delta,
-                // linear decay to 0.0 at >= 1.0s container duration delta.
-                c_parts.push((1.0 - delta.abs()).clamp(0.0, 1.0));
-            }
-            if let Some(m) = mean_opt(&c_parts) {
-                control_signals.push(m);
-            }
-
-            // 3. Creativity proxy
-            let mut cr_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm
-                && vlm.overall.is_finite()
-            {
-                cr_parts.push((vlm.overall / 10.0).clamp(0.0, 1.0));
-            }
-            if let Some(ref v) = r.video {
-                // Smooth dynamic degree proxy: peaks around healthy motion energy (~0.08..0.25),
-                // gently saturates at 1.0.
-                let motion_norm = (v.motion_energy / 0.12).clamp(0.0, 1.0);
-                cr_parts.push(motion_norm);
-                cr_parts.push((1.0 - v.frozen_frame_ratio).clamp(0.0, 1.0));
-            }
-            if let Some(m) = mean_opt(&cr_parts) {
-                creativity_signals.push(m);
-            }
-
-            // 4. Physics proxy
-            let mut p_parts = Vec::new();
-            if let Some(ref v) = r.video {
-                p_parts.push(v.mean_temporal_ssim.clamp(0.0, 1.0));
-                p_parts.push((1.0 - v.temporal_flicker * 4.0).clamp(0.0, 1.0));
-                p_parts.push((1.0 - v.blank_frame_ratio).clamp(0.0, 1.0));
-            }
-            if let Some(pq) = r.vlm.as_ref().and_then(|vlm| vlm.pq)
-                && pq.is_finite()
-            {
-                p_parts.push((pq / 10.0).clamp(0.0, 1.0));
-            }
-            if let Some(m) = mean_opt(&p_parts) {
-                physics_signals.push(m);
-            }
-
-            // 5. Commonsense proxy
-            let mut cs_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm
-                && vlm.sc.is_finite()
-            {
-                if let Some(pq) = vlm.pq.filter(|p| p.is_finite()) {
-                    cs_parts.push(((vlm.sc + pq) / 20.0).clamp(0.0, 1.0));
-                } else {
-                    cs_parts.push((vlm.sc / 10.0).clamp(0.0, 1.0));
-                }
-            }
-            let compliance = if r.failure_flags.contains(&FailureFlag::DegenerateOutput)
-                || r.failure_flags.contains(&FailureFlag::VerbatimCopy)
-            {
-                0.0
-            } else {
-                1.0
-            };
-            cs_parts.push(compliance);
-            if let Some(ref v) = r.video
-                && let Some(ref aud) = v.audio
-                && aud.has_audio
-            {
-                if let Some(clip) = aud.clipping_ratio {
-                    cs_parts.push((1.0 - clip * 10.0).clamp(0.0, 1.0));
-                }
-                if let Some(sil) = aud.silence_ratio {
-                    cs_parts.push((1.0 - sil).clamp(0.0, 1.0));
-                }
-            }
-            if let Some(m) = mean_opt(&cs_parts) {
-                commonsense_signals.push(m);
-            }
-        }
-
-        let human_fidelity = mean_opt(&human_signals);
-        let controllability = mean_opt(&control_signals);
-        let creativity = mean_opt(&creativity_signals);
-        let physics = mean_opt(&physics_signals);
-        let commonsense = mean_opt(&commonsense_signals);
-        let pillar_vals: Vec<f64> = [
-            human_fidelity,
-            controllability,
-            creativity,
-            physics,
-            commonsense,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let total_score = mean_opt(&pillar_vals);
-
+        let collect = |value: fn(&ItemEvalScore) -> Option<f64>| {
+            MetricStats::from_values(&rows.iter().filter_map(|r| value(r)).collect::<Vec<_>>())
+        };
         out.insert(
             model.clone(),
             VBench2ProtocolSummary {
                 model: model.clone(),
-                items_evaluated: vid_rows.len(),
-                protocol_note: default_vbench2_protocol_note(),
-                human_fidelity,
-                controllability,
-                creativity,
-                physics,
-                commonsense,
-                total_score,
+                items_evaluated: rows.len(),
+                protocol_note: VIDEO_DIAGNOSTICS_NOTE.into(),
+                adherence: collect(|r| Some(r.vlm.as_ref()?.sc)),
+                face_consistency: collect(|r| r.video.as_ref()?.face_id_consistency),
+                motion_energy: collect(|r| Some(r.video.as_ref()?.motion_energy)),
+                frozen_frame_ratio: collect(|r| Some(r.video.as_ref()?.frozen_frame_ratio)),
+                brightness_delta_stddev: collect(|r| Some(r.video.as_ref()?.temporal_flicker)),
+                adjacent_rgb_reversal: collect(|r| r.video.as_ref()?.adjacent_rgb_reversal),
+                av_duration_delta_s: collect(|r| r.video.as_ref()?.audio.as_ref()?.av_duration_delta_s),
+                silence_ratio: collect(|r| r.video.as_ref()?.audio.as_ref()?.silence_ratio),
+                clipping_ratio: collect(|r| r.video.as_ref()?.audio.as_ref()?.clipping_ratio),
             },
         );
     }

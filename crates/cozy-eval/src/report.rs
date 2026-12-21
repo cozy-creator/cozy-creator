@@ -649,30 +649,34 @@ fn render_protocol_sections(
 
     if !protos.vbench2.is_empty() {
         lines.push(String::new());
-        lines.push("## Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)".to_owned());
+        lines.push("## Video diagnostics".to_owned());
         lines.push(String::new());
-        lines.push(
-            "> Note: Heuristic proxy rollup combining native temporal/audio/FaceID metrics and VLM scores (`heuristic_proxy_not_official_vbench2`). Not the official VBench-2.0 benchmark."
-                .to_owned(),
-        );
+        lines.push("The reversal measurement captures brief RGB changes that reverse across adjacent frames. Motion and occlusion can also cause reversals. Audio duration differences measure stream lengths only. No physical realism or audiovisual synchronization verdict is inferred.".to_owned());
         lines.push(String::new());
-        lines.push(
-            "| Model | Items | Human Fidelity | Controllability | Creativity | Physics | Commonsense | Total |"
-                .to_owned(),
-        );
-        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        lines.push("| Model | Clips | Adherence | Face consistency | Motion | Frozen | Brightness Δ std | RGB reversal | A/V duration Δ (s) | Silence | Clipping |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
         for m in models_sorted {
             if let Some(s) = protos.vbench2.get(*m) {
+                let observations = [
+                    &s.adherence,
+                    &s.face_consistency,
+                    &s.motion_energy,
+                    &s.frozen_frame_ratio,
+                    &s.brightness_delta_stddev,
+                    &s.adjacent_rgb_reversal,
+                    &s.av_duration_delta_s,
+                    &s.silence_ratio,
+                    &s.clipping_ratio,
+                ];
+                let cells = observations.map(|stat| {
+                    stat.as_ref()
+                        .map_or_else(|| "—".into(), |v| format!("{:.4} (n={})", v.mean, v.count))
+                });
                 lines.push(format!(
-                    "| `{}` | {} | {} | {} | {} | {} | {} | **{}** |",
+                    "| `{}` | {} | {} |",
                     md_cell(m),
                     s.items_evaluated,
-                    fmt_opt(s.human_fidelity, 3),
-                    fmt_opt(s.controllability, 3),
-                    fmt_opt(s.creativity, 3),
-                    fmt_opt(s.physics, 3),
-                    fmt_opt(s.commonsense, 3),
-                    fmt_opt(s.total_score, 3),
+                    cells.join(" | ")
                 ));
             }
         }
