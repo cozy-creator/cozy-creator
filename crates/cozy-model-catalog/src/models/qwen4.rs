@@ -1,9 +1,12 @@
 //! Built-in model specification for `_/qwen4`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+#[path = "../../../../recipes/quantization/qwen4.rs"]
+mod conversion;
+
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
+use crate::shared::{TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -150,9 +153,6 @@ const WRITE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<AskInput>(OutputKind::Text)
         .with_slots(ASK_SLOTS)
@@ -164,13 +164,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("qwen4")
         .with_memoize(true, &[])
         .with_result_json(TEXTS_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
     entrypoint_spec::<WriteInput>(OutputKind::Text)
         .with_slots(WRITE_SLOTS)
         .with_module("qwen4")

@@ -1,9 +1,12 @@
 //! Built-in model specification for `_/qwen3`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+#[path = "../../../../recipes/quantization/qwen3.rs"]
+mod conversion;
+
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
+use crate::shared::{TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -156,19 +159,6 @@ const WRITE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "q4_k",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<AskInput>(OutputKind::Text)
         .with_slots(ASK_SLOTS)
@@ -181,69 +171,13 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_tool("Caption", "caption")
         .with_result_json(TEXT_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
     entrypoint_spec::<WriteInput>(OutputKind::Text)
         .with_slots(WRITE_SLOTS)
         .with_module("qwen3")
         .with_memoize(true, &["seed"])
         .with_tool("Write", "text")
         .with_result_json(TEXT_RESULT_JSON),
-];
-
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "q8_0",
-        lane: "q8_0",
-        module: "qwen3",
-        export: "Q8_0",
-        fingerprint: "sha256:eeee2d26a862347e194afe9590ab0096d04da5033545ab0e676ec91451aee3dc",
-        calibrate: None,
-        model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "q4_k",
-        lane: "q4_k",
-        module: "qwen3",
-        export: "Q4_K",
-        fingerprint: "sha256:83f85c044bc851f505900ef730b91067469115e0a053f4d3fa5e95d482092e9d",
-        calibrate: None,
-        model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("model.model.language_model.layers.*.mlp.*", "ggml.q4_k"),
-                ("model.mtp.layers.*.mlp.*", "ggml.q4_k"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
@@ -268,6 +202,6 @@ pub const SPEC: ModelSpec = ModelSpec {
     canvas: None,
     prompting: PromptingSpec::NONE,
     prompting_profiles: &[],
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };
