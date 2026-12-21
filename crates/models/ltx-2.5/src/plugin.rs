@@ -37,7 +37,7 @@ use strassen::model::RunCallbacks;
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
-use strassen::{DenoiseGeometry, StepYieldGate};
+use strassen::{DenoiseGeometry, QuantLane, StepYieldGate};
 use strassen_media::mux::{
     Mp4Reader, try_decode_wav_stereo_f32,
 };
@@ -1825,11 +1825,19 @@ impl Ltx25Plugin {
         Self
     }
 
-    fn resolve_attention_policy(ctx: &RunCtx<'_>, engine: &Engine) -> Result<AttentionPolicy> {
-        let mut policy = AttentionPolicy::from_table(
+    fn resolve_attention_policy(
+        ctx: &RunCtx<'_>,
+        engine: &Engine,
+        dit_dominant_lane: QuantLane,
+    ) -> Result<AttentionPolicy> {
+        let dit_lane = ctx
+            .quant_policy()
+            .resolve_lane("", dit_dominant_lane, engine.arch());
+        let mut policy = AttentionPolicy::from_table_for_lane(
             ModelWorkload::ImageDit,
             ctx.profile(),
             engine.arch(),
+            dit_lane,
         );
         if let Some(backend) = ctx.attention_backend() {
             policy = policy.with_validated_backend(backend, engine.arch())?;
@@ -2050,9 +2058,9 @@ impl Ltx25Plugin {
                         grid.latent_height,
                         grid.latent_width,
                     ];
-                    let (dec_shape, dec_f32) = sess
+                    let (dec_shape, dec_rgb) = sess
                         .video_vae
-                        .decode_denormalized_host_f32_adaptive(
+                        .decode_denormalized_host_rgb8_adaptive(
                             &dec_ctx,
                             &canvas_out.video_latents_5d,
                             v_shape,
@@ -2062,7 +2070,12 @@ impl Ltx25Plugin {
                         .map_err(|e| {
                             ModelError::Execution(format!("LTX-2.5 retake video decode failed: {e}"))
                         })?;
-                    Some(decoded_video_f32_to_rgb8_frames(&dec_f32, dec_shape)?)
+                    Some((
+                        dec_shape[2] as u32,
+                        dec_shape[4] as u32,
+                        dec_shape[3] as u32,
+                        dec_rgb,
+                    ))
                 } else {
                     None
                 };
@@ -2358,9 +2371,9 @@ impl Ltx25Plugin {
                 grid.latent_height,
                 grid.latent_width,
             ];
-            let (dec_shape, dec_f32) = sess
+            let (dec_shape, dec_rgb) = sess
                 .video_vae
-                .decode_denormalized_host_f32_adaptive(
+                .decode_denormalized_host_rgb8_adaptive(
                     &dec_ctx,
                     &canvas_out.video_latents_5d,
                     v_shape,
@@ -2370,8 +2383,11 @@ impl Ltx25Plugin {
                 .map_err(|e| {
                     ModelError::Execution(format!("LTX-2.5 pickup video decode failed: {e}"))
                 })?;
-            let (dec_frames, dec_w, dec_h, dec_rgb) =
-                decoded_video_f32_to_rgb8_frames(&dec_f32, dec_shape)?;
+            let (dec_frames, dec_w, dec_h) = (
+                dec_shape[2] as u32,
+                dec_shape[4] as u32,
+                dec_shape[3] as u32,
+            );
 
             let dec_audio_opt = if req.decode_audio {
                 Some(decode_canvas_audio_stereo(
@@ -2455,7 +2471,7 @@ impl Ltx25Plugin {
         let non_ic_override = ctx
             .weights()
             .resource::<LoraSet>(LTX25_NON_IC_LORAS_RESOURCE_KEY);
-        let (f_engine, active_loras, non_ic_stage2) = {
+        let (f_engine, f_dominant_lane, active_loras, non_ic_stage2) = {
             let f_sess = ctx.session_as_mut::<Ltx25FollowerSession>()?;
             let active = Arc::clone(f_sess.pipeline.loras());
             let non_ic = non_ic_override.unwrap_or_else(|| Arc::clone(&f_sess.non_ic_loras));
@@ -2464,12 +2480,17 @@ impl Ltx25Plugin {
             } else {
                 LoraSet::empty_arc()
             };
-            (Arc::clone(&f_sess.engine), active, s2)
+            (
+                Arc::clone(&f_sess.engine),
+                f_sess.pipeline.dominant_lane(),
+                active,
+                s2,
+            )
         };
         let detailing_loras = detailing_lora_extra
             .map(|extra| compose_lora_sets(&active_loras, extra))
             .unwrap_or_else(|| Arc::clone(&active_loras));
-        let attn_policy = Self::resolve_attention_policy(ctx, &f_engine)?;
+        let attn_policy = Self::resolve_attention_policy(ctx, &f_engine, f_dominant_lane)?;
         let pg = Arc::clone(ulysses.process_group());
         f_engine.make_current()?;
 
@@ -2625,6 +2646,7 @@ impl Ltx25Plugin {
 
         let (
             engine,
+            dit_dominant_lane,
             instance_id,
             lora_epoch,
             text_encoder_dim,
@@ -2638,6 +2660,7 @@ impl Ltx25Plugin {
             let sess = ctx.session_as_mut::<Ltx25Session>()?;
             (
                 Arc::clone(&sess.engine),
+                sess.pipeline.dominant_lane(),
                 sess.instance_id,
                 sess.lora_epoch,
                 sess.connectors.config.text_encoder_dim(),
@@ -2796,7 +2819,7 @@ impl Ltx25Plugin {
         drop(padded_text_bf16);
         ctx.progress(1, 1);
 
-        let attn_policy = Self::resolve_attention_policy(ctx, &engine)?;
+        let attn_policy = Self::resolve_attention_policy(ctx, &engine, dit_dominant_lane)?;
 
         if let Some(ref retake) = req.retake {
             return self.execute_retake(
@@ -3053,6 +3076,7 @@ impl Ltx25Plugin {
                 let mut dfr_req = dfr_plan.expect("DFR plan initialized");
                 dfr_req.i2v = req.first_frame.is_some();
                 dfr_req.decode_audio = req.decode_audio;
+                dfr_req.skip_host_f32_video = !taps.is_enabled();
                 dfr_req.detailing_downscale_factor =
                     detailing_ic_meta.reference_downscale_factor.max(2);
                 dfr_req.detailing_loras = detailing_loras;
@@ -3076,6 +3100,7 @@ impl Ltx25Plugin {
                 let mut ts_req = Ltx25TwoStageRequest::new(plan, req.seed);
                 ts_req.i2v = req.first_frame.is_some();
                 ts_req.decode_audio = req.decode_audio;
+                ts_req.skip_host_f32_video = !taps.is_enabled();
                 ts_req.quant_policy = QuantPolicy::auto();
                 ts_req.attn_policy = attn_policy;
                 run_two_stage_av_extended(
@@ -3120,8 +3145,17 @@ impl Ltx25Plugin {
         };
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
-        let (decoded_frames, decoded_w, decoded_h, rgb_all) =
-            decoded_video_f32_to_rgb8_frames(&ts_out.decoded_video_f32, ts_out.decoded_video_shape)?;
+        let (decoded_frames, decoded_w, decoded_h, rgb_all) = if !ts_out.decoded_video_rgb8.is_empty()
+        {
+            (
+                ts_out.decoded_video_shape[2] as u32,
+                ts_out.decoded_video_shape[4] as u32,
+                ts_out.decoded_video_shape[3] as u32,
+                ts_out.decoded_video_rgb8,
+            )
+        } else {
+            decoded_video_f32_to_rgb8_frames(&ts_out.decoded_video_f32, ts_out.decoded_video_shape)?
+        };
         let audio_tuple = match (
             ts_out.decoded_audio_waveform_f32.as_deref(),
             ts_out.decoded_audio_shape,
@@ -3624,5 +3658,25 @@ mod tests {
         }
         let d_pkt = encode_ltx25_done_packet().unwrap();
         assert!(matches!(decode_ltx25_packet(&d_pkt).unwrap(), Ltx25BroadcastPacket::Done));
+    }
+
+    #[test]
+    fn attention_policy_from_table_for_lane_enables_int8_mma_on_sm89_and_sm120() {
+        use strassen::SmArch;
+        use strassen::adapter::{AttentionBackend, InferenceProfile};
+
+        for arch in [SmArch::Sm89, SmArch::Sm120] {
+            let int8_pol = AttentionPolicy::from_table_for_lane(
+                ModelWorkload::ImageDit,
+                InferenceProfile::Quality,
+                arch,
+                QuantLane::Int8ConvRot,
+            );
+            assert_eq!(
+                int8_pol.backend,
+                AttentionBackend::Int8Mma,
+                "INT8 LTX-2.5 DiT must select Int8Mma attention on {arch:?}"
+            );
+        }
     }
 }

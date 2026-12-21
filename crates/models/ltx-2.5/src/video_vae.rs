@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     Conv3d, Conv3dConfig, RMSNorm, add_in_place, affine_modulate, cat, causal_pad3d, contiguous,
-    copy_into, scale_in_place, silu, to_layout,
+    copy_into, mul_spatial_gate_nchw, nchw_to_rgb8_neg1_pos1_cuda_if_supported, scale_in_place,
+    silu, to_dtype, to_layout,
 };
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
@@ -215,6 +216,8 @@ pub enum Ltx25DecodeLevel {
     Temporal1Spatial512,
     /// Half-duration temporal chunks (1-latent overlap blend) + 512×512 spatial tiles.
     HalfTemporalSpatial512,
+    /// Quarter-duration temporal chunks (1-latent overlap blend, active for long videos `f >= 20`) + full spatial frame (zero spatial tile overhead).
+    QuarterTemporalFullSpatial,
     /// Half-duration temporal chunks (1-latent overlap blend) + full spatial frame.
     HalfTemporalFullSpatial,
     /// Full untiled temporal + spatial pass (fastest when VRAM fits).
@@ -241,8 +244,8 @@ impl Ltx25DecodeLevel {
         }
     }
 
-    /// Next strictly smaller `(temporal_chunk, spatial_tile)` level on `OutOfMemory`:
-    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (2/1, 512) -> (2/1, 256) -> None`.
+    /// Next strictly smaller `(temporal_chunk, spatial_tile)` level on `OutOfMemory` or VRAM cap:
+    /// `(Full, Full) -> (half_t, Full) -> [(quarter_t, Full) if f>=20] -> (half_t, 512) -> (2/1, 512) -> (2/1, 256) -> None`.
     pub const fn step_down(
         self,
         f: usize,
@@ -251,6 +254,10 @@ impl Ltx25DecodeLevel {
         s_ratio: usize,
     ) -> Option<Self> {
         let has_half_t = f > 3;
+        // For long clips (`f >= 20`, e.g. 10s = 31 latents), quarter-temporal full-spatial
+        // (~4–5 chunks, zero spatial tiling overlap) cuts peak VRAM ~2× below `half_t` without
+        // paying spatial tiling overhead.
+        let has_quarter_t = f >= 20;
         // `half_temporal` already clamps to `(2, 1)` for `f = 4..=5`, so `Temporal1Spatial512`
         // only strictly shrinks the temporal chunk when `f > 5` (`f / 2 >= 3 > 2`).
         let has_t1 = f > 5;
@@ -278,6 +285,19 @@ impl Ltx25DecodeLevel {
                 }
             }
             Self::HalfTemporalFullSpatial => {
+                if has_quarter_t {
+                    Some(Self::QuarterTemporalFullSpatial)
+                } else if can_spatial_512 {
+                    Some(Self::HalfTemporalSpatial512)
+                } else if has_t1 {
+                    Some(Self::Temporal1Spatial512)
+                } else if can_spatial_256 {
+                    Some(Self::Temporal1Spatial256)
+                } else {
+                    None
+                }
+            }
+            Self::QuarterTemporalFullSpatial => {
                 if can_spatial_512 {
                     Some(Self::HalfTemporalSpatial512)
                 } else if has_t1 {
@@ -358,6 +378,13 @@ impl Ltx25DecodeLevel {
         } else {
             None
         };
+        let quarter_temporal = if f >= 20 {
+            let m = (f / 4).max(4);
+            let s = (m - 1).max(1);
+            Some((m, s))
+        } else {
+            half_temporal
+        };
         // Match Diffusers `autoencoder_kl_ltx2.py` (`tile_lat_min_f = 2`, `tile_lat_stride_f = 1`):
         // 3-latent chunks (`t_idx..t_idx + 2 + 1`, 17 pixel frames) with 1-latent stride so
         // `blend_num_frames = (2 - 1) * t_ratio = 8` (never 0-frame unblended seams).
@@ -366,6 +393,7 @@ impl Ltx25DecodeLevel {
         match self {
             Self::Full => (None, untiled_spatial),
             Self::HalfTemporalFullSpatial => (half_temporal, untiled_spatial),
+            Self::QuarterTemporalFullSpatial => (quarter_temporal, untiled_spatial),
             Self::HalfTemporalSpatial512 => (half_temporal, spatial_512),
             Self::Temporal1Spatial512 => (t1_temporal, spatial_512),
             Self::Temporal1Spatial256 => (t1_temporal, spatial_256),
@@ -1094,6 +1122,67 @@ pub fn unpatchify_3d(
     )?)
 }
 
+/// Exact bit-for-bit NDHWC (`Layout::Nhwc`) counterpart of [`unpatchify_3d`]:
+/// `[B, F, H, W, C * p_t * p * p] -> [B, F * p_t, H * p, W * p, C]` (`Layout::Nhwc`),
+/// matching Diffusers `(C, p_t, p_w, p_h)` channel layout in a single rank-5 permute when
+/// `patch_size_t == 1` (eliminating intermediate NCDHW transposes).
+pub fn unpatchify_3d_ndhwc(
+    ctx: &StepCtx,
+    x: &Tensor,
+    patch_size: usize,
+    patch_size_t: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 5 {
+        return Err(Ltx25Error::Config(format!(
+            "unpatchify_3d_ndhwc expects 5D [B, F, H, W, C], got {:?}",
+            x.shape()
+        )));
+    }
+    if patch_size == 0 || patch_size_t == 0 {
+        return Err(Ltx25Error::Config(
+            "unpatchify_3d_ndhwc patch sizes must be > 0".into(),
+        ));
+    }
+    let (b, f, h, w, c_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+    let factor = patch_size_t * patch_size * patch_size;
+    if !c_in.is_multiple_of(factor) {
+        return Err(Ltx25Error::Grid(format!(
+            "unpatchify_3d_ndhwc channels ({c_in}) not divisible by p_t*p*p ({factor})"
+        )));
+    }
+    if patch_size == 1 && patch_size_t == 1 {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nhwc));
+    }
+    let c = c_in / factor;
+    let p2 = patch_size * patch_size;
+
+    Ok(ctx
+        .scoped_out(
+            [b, f * patch_size_t, h * patch_size, w * patch_size, c],
+            x.dtype(),
+            |s, out| {
+                let xc = contiguous(s, x)?;
+                let spatial_src = if patch_size_t == 1 {
+                    xc
+                } else {
+                    // Stage 1 (rank 5): [B*F, H*W, C, p_t, p*p] -> [B*F, p_t, H*W, C, p*p]
+                    xc.view([b * f, h * w, c, patch_size_t, p2])?
+                        .permute(&[0, 3, 1, 2, 4])?
+                        .contiguous(s)?
+                };
+                // Stage 2 (rank 5): [B*F*p_t*H, W, C, p_w, p_h] -> [B*F*p_t*H, p_h, W, p_w, C]
+                let unpatched = spatial_src
+                    .view([b * f * patch_size_t * h, w, c, patch_size, patch_size])?
+                    .permute(&[0, 4, 1, 3, 2])?
+                    .contiguous(s)?
+                    .view([b, f * patch_size_t, h * patch_size, w * patch_size, c])?;
+                copy_into(s, &unpatched, out)
+            },
+        )?
+        .with_layout(Layout::Nhwc))
+}
+
 /// 3D space-to-depth matching Diffusers `LTX2VideoDownsampler3d`:
 /// `[B, C, T*st, H*sh, W*sw] -> [B, C*st*sh*sw, T, H, W]` with channel order `(C, st, sh, sw)`,
 /// factored into rank `<= 5` permutes for native CPU + CUDA execution.
@@ -1201,8 +1290,74 @@ pub fn depth_to_space_3d(
     })?)
 }
 
-/// Per-channel RMSNorm (`x / sqrt(mean(x^2, dim=1) + eps)`) on 5D `[B, C, T, H, W]` with optional
-/// fused trailing SiLU, using `RMSNorm::no_affine` natively on both CPU and CUDA (BF16 & F32).
+/// Exact bit-for-bit NDHWC (`Layout::Nhwc`) counterpart of [`depth_to_space_3d`]:
+/// `[B, T, H, W, C*st*sh*sw] -> [B, T*st, H*sh, W*sw, C]` (`Layout::Nhwc`) with channel order
+/// `(C, st, sh, sw)`, factored into 1 rank-5 permute for temporal-only `(2, 1, 1)` or
+/// spatial-only `(1, 2, 2)` and 2 rank-5 permutes for joint `(2, 2, 2)`.
+pub fn depth_to_space_3d_ndhwc(
+    ctx: &StepCtx,
+    x: &Tensor,
+    stride: (usize, usize, usize),
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 5 {
+        return Err(Ltx25Error::Config(format!(
+            "depth_to_space_3d_ndhwc expects 5D [B, T, H, W, C], got {:?}",
+            x.shape()
+        )));
+    }
+    let (st, sh, sw) = stride;
+    if st == 0 || sh == 0 || sw == 0 {
+        return Err(Ltx25Error::Config(
+            "depth_to_space_3d_ndhwc strides must be > 0".into(),
+        ));
+    }
+    let (b, t, h, w, c_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+    let prod = st * sh * sw;
+    if !c_in.is_multiple_of(prod) {
+        return Err(Ltx25Error::Grid(format!(
+            "depth_to_space_3d_ndhwc channels ({c_in}) not divisible by stride product ({prod})"
+        )));
+    }
+    if st == 1 && sh == 1 && sw == 1 {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nhwc));
+    }
+    let c = c_in / prod;
+
+    Ok(ctx
+        .scoped_out([b, t * st, h * sh, w * sw, c], x.dtype(), |s, out| {
+            let xc = contiguous(s, x)?;
+            let final_v = if sh == 1 && sw == 1 {
+                // Temporal-only: [B, T, H*W, C, st] -> [B, T, st, H*W, C]
+                xc.view([b, t, h * w, c, st])?
+                    .permute(&[0, 1, 4, 2, 3])?
+                    .contiguous(s)?
+                    .view([b, t * st, h, w, c])?
+            } else if st == 1 {
+                // Spatial-only: [B*T*H, W, C, sh, sw] -> [B*T*H, sh, W, sw, C]
+                xc.view([b * t * h, w, c, sh, sw])?
+                    .permute(&[0, 3, 1, 4, 2])?
+                    .contiguous(s)?
+                    .view([b, t, h * sh, w * sw, c])?
+            } else {
+                // Spatiotemporal: stage 1 separates `st`, stage 2 separates `(sh, sw)`.
+                let s1 = xc
+                    .view([b * t, h * w, c, st, sh * sw])?
+                    .permute(&[0, 3, 1, 2, 4])?
+                    .contiguous(s)?;
+                s1.view([b * t * st * h, w, c, sh, sw])?
+                    .permute(&[0, 3, 1, 4, 2])?
+                    .contiguous(s)?
+                    .view([b, t * st, h * sh, w * sw, c])?
+            };
+            copy_into(s, &final_v, out)
+        })?
+        .with_layout(Layout::Nhwc))
+}
+
+/// Per-channel RMSNorm (`x / sqrt(mean(x^2, dim=channel) + eps)`) on 5D `[B, C, T, H, W]` (NCDHW)
+/// or `[B, T, H, W, C]` (`Layout::Nhwc` — zero 5D transpose!) with optional fused trailing SiLU,
+/// using `RMSNorm::no_affine` natively on both CPU and CUDA (BF16 & F32).
 pub fn per_channel_rms_norm_3d(
     ctx: &StepCtx,
     x: &Tensor,
@@ -1212,12 +1367,29 @@ pub fn per_channel_rms_norm_3d(
     x.validate_live()?;
     if x.ndim() != 5 {
         return Err(Ltx25Error::Config(format!(
-            "per_channel_rms_norm_3d expects 5D [B, C, T, H, W], got {:?}",
+            "per_channel_rms_norm_3d expects 5D [B, C, T, H, W] or NDHWC [B, T, H, W, C], got {:?}",
             x.shape()
         )));
     }
-    let (b, c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
     let dtype = x.dtype();
+    if x.layout() == Layout::Nhwc {
+        let (b, t, h, w, c) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let rms = RMSNorm::no_affine(c, eps);
+        return Ok(ctx
+            .scoped_out([b, t, h, w, c], dtype, |s, out| {
+                let xc = contiguous(s, x)?;
+                if !apply_silu {
+                    rms.forward_into(s, &xc, out)
+                } else {
+                    let normed = rms.forward(s, &xc)?;
+                    let activated = silu(s, &normed)?;
+                    copy_into(s, &activated, out)
+                }
+            })?
+            .with_layout(Layout::Nhwc));
+    }
+
+    let (b, c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
     let rms = RMSNorm::no_affine(c, eps);
 
     Ok(ctx.scoped_out([b, c, t, h, w], dtype, |s, out| {
@@ -1365,7 +1537,24 @@ pub fn denormalize_latents_5d(
     channel_affine_5d(ctx, z, &scale, mean)
 }
 
-/// Exact Diffusers vertical overlap blend on 5D `[B, C, T, H, W]`:
+fn upload_ramp_tensor(
+    s: &StepCtx,
+    vals: &[f32],
+    shape: [usize; 4],
+    dtype: DType,
+) -> strassen::Result<Tensor> {
+    match dtype {
+        DType::Bf16 => s.from_host_f32_as_bf16(vals, shape),
+        DType::F32 => s.from_host_f32(vals, shape),
+        other => {
+            let f32_t = s.from_host_f32(vals, shape)?;
+            to_dtype(s, &f32_t, other)
+        }
+    }
+}
+
+/// Exact Diffusers vertical overlap blend on 5D `[B, C, T, H, W]` in 3–4 broadcast tensor ops
+/// (zero per-row kernel loop, zero 65-way `cat`):
 /// for `y in 0..extent`: `out[:,:,:,y,:] = a[:,:,:,-extent+y,:] * (1 - y/extent) + b[:,:,:,y,:] * (y/extent)`.
 pub fn blend_v(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
     a.validate_live()?;
@@ -1379,44 +1568,56 @@ pub fn blend_v(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Re
     }
     let ha = a.dim(3)?;
     let hb = b.dim(3)?;
+    let (bs, c, t, wb) = (b.dim(0)?, b.dim(1)?, b.dim(2)?, b.dim(4)?);
+    if a.dim(0)? != bs || a.dim(1)? != c || a.dim(2)? != t || a.dim(4)? != wb {
+        return Err(Ltx25Error::Config(format!(
+            "blend_v non-blend dims mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
     let extent = ha.min(hb).min(blend_extent);
     if extent == 0 {
         return Ok(contiguous(ctx, b)?);
     }
-    let (bs, c, t, wb) = (b.dim(0)?, b.dim(1)?, b.dim(2)?, b.dim(4)?);
     let dtype = b.dtype();
 
     Ok(ctx.scoped_out([bs, c, t, hb, wb], dtype, |s, out| {
-        let mut parts: Vec<Tensor> = Vec::with_capacity(extent + usize::from(hb > extent));
         let (weights_a, weights_b) = strassen_media::tiling::linear_blend_weights(extent);
+        let mut wa_vals = vec![0.0_f32; extent * wb];
+        let mut wb_vals = vec![0.0_f32; extent * wb];
         for y in 0..extent {
-            let a_row = a.narrow(3, ha - extent + y, 1)?;
-            if y == 0 {
-                parts.push(a_row.contiguous(s)?);
-            } else {
-                let w_a = weights_a[y];
-                let w_b = weights_b[y];
-                let row = s.scoped_out([bs, c, t, 1, wb], dtype, |rs, row_out| {
-                    copy_into(rs, &a_row, row_out)?;
-                    scale_in_place(rs, row_out, w_a)?;
-                    let mut b_part = rs.alloc([bs, c, t, 1, wb], dtype)?;
-                    copy_into(rs, &b.narrow(3, y, 1)?, &mut b_part)?;
-                    scale_in_place(rs, &mut b_part, w_b)?;
-                    add_in_place(rs, row_out, &b_part)
-                })?;
-                parts.push(row);
-            }
+            wa_vals[y * wb..(y + 1) * wb].fill(weights_a[y]);
+            wb_vals[y * wb..(y + 1) * wb].fill(weights_b[y]);
         }
+        let wa_gate = upload_ramp_tensor(s, &wa_vals, [1, 1, extent, wb], dtype)?;
+        let wb_gate = upload_ramp_tensor(s, &wb_vals, [1, 1, extent, wb], dtype)?;
+
+        let a_ov = a
+            .narrow(3, ha - extent, extent)?
+            .contiguous(s)?
+            .view([1, bs * c * t, extent, wb])?;
+        let b_ov = b
+            .narrow(3, 0, extent)?
+            .contiguous(s)?
+            .view([1, bs * c * t, extent, wb])?;
+        let mut blended = mul_spatial_gate_nchw(s, &a_ov, &wa_gate)?;
+        let b_scaled = mul_spatial_gate_nchw(s, &b_ov, &wb_gate)?;
+        add_in_place(s, &mut blended, &b_scaled)?;
+        let blended_5d = blended.view([bs, c, t, extent, wb])?;
+
         if hb > extent {
-            parts.push(b.narrow(3, extent, hb - extent)?.contiguous(s)?);
+            let b_rest = b.narrow(3, extent, hb - extent)?;
+            let joined = cat(s, &[&blended_5d, &b_rest], 3)?;
+            copy_into(s, &joined, out)
+        } else {
+            copy_into(s, &blended_5d, out)
         }
-        let refs: Vec<&Tensor> = parts.iter().collect();
-        let joined = cat(s, &refs, 3)?;
-        copy_into(s, &joined, out)
     })?)
 }
 
-/// Exact Diffusers horizontal overlap blend on 5D `[B, C, T, H, W]`:
+/// Exact Diffusers horizontal overlap blend on 5D `[B, C, T, H, W]` in 3–4 broadcast tensor ops
+/// (zero per-column kernel loop, zero 65-way `cat`):
 /// for `x in 0..extent`: `out[:,:,:,:,x] = a[:,:,:,:,-extent+x] * (1 - x/extent) + b[:,:,:,:,x] * (x/extent)`.
 pub fn blend_h(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
     a.validate_live()?;
@@ -1430,40 +1631,109 @@ pub fn blend_h(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Re
     }
     let wa = a.dim(4)?;
     let wb = b.dim(4)?;
+    let (bs, c, t, hb) = (b.dim(0)?, b.dim(1)?, b.dim(2)?, b.dim(3)?);
+    if a.dim(0)? != bs || a.dim(1)? != c || a.dim(2)? != t || a.dim(3)? != hb {
+        return Err(Ltx25Error::Config(format!(
+            "blend_h non-blend dims mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
     let extent = wa.min(wb).min(blend_extent);
     if extent == 0 {
         return Ok(contiguous(ctx, b)?);
     }
-    let (bs, c, t, hb) = (b.dim(0)?, b.dim(1)?, b.dim(2)?, b.dim(3)?);
     let dtype = b.dtype();
 
     Ok(ctx.scoped_out([bs, c, t, hb, wb], dtype, |s, out| {
-        let mut parts: Vec<Tensor> = Vec::with_capacity(extent + usize::from(wb > extent));
         let (weights_a, weights_b) = strassen_media::tiling::linear_blend_weights(extent);
-        for x in 0..extent {
-            let a_col = a.narrow(4, wa - extent + x, 1)?;
-            if x == 0 {
-                parts.push(a_col.contiguous(s)?);
-            } else {
-                let w_a = weights_a[x];
-                let w_b = weights_b[x];
-                let col = s.scoped_out([bs, c, t, hb, 1], dtype, |rs, col_out| {
-                    copy_into(rs, &a_col, col_out)?;
-                    scale_in_place(rs, col_out, w_a)?;
-                    let mut b_part = rs.alloc([bs, c, t, hb, 1], dtype)?;
-                    copy_into(rs, &b.narrow(4, x, 1)?, &mut b_part)?;
-                    scale_in_place(rs, &mut b_part, w_b)?;
-                    add_in_place(rs, col_out, &b_part)
-                })?;
-                parts.push(col);
-            }
-        }
+        let wa_gate = upload_ramp_tensor(s, &weights_a, [1, 1, 1, extent], dtype)?;
+        let wb_gate = upload_ramp_tensor(s, &weights_b, [1, 1, 1, extent], dtype)?;
+
+        let a_ov = a
+            .narrow(4, wa - extent, extent)?
+            .contiguous(s)?
+            .view([1, bs * c * t * hb, 1, extent])?;
+        let b_ov = b
+            .narrow(4, 0, extent)?
+            .contiguous(s)?
+            .view([1, bs * c * t * hb, 1, extent])?;
+        let mut blended = mul_spatial_gate_nchw(s, &a_ov, &wa_gate)?;
+        let b_scaled = mul_spatial_gate_nchw(s, &b_ov, &wb_gate)?;
+        add_in_place(s, &mut blended, &b_scaled)?;
+        let blended_5d = blended.view([bs, c, t, hb, extent])?;
+
         if wb > extent {
-            parts.push(b.narrow(4, extent, wb - extent)?.contiguous(s)?);
+            let b_rest = b.narrow(4, extent, wb - extent)?;
+            let joined = cat(s, &[&blended_5d, &b_rest], 4)?;
+            copy_into(s, &joined, out)
+        } else {
+            copy_into(s, &blended_5d, out)
         }
-        let refs: Vec<&Tensor> = parts.iter().collect();
-        let joined = cat(s, &refs, 4)?;
-        copy_into(s, &joined, out)
+    })?)
+}
+
+/// Exact Diffusers temporal overlap blend on 5D `[B, C, T, H, W]` executed natively on GPU/CPU
+/// in 3–4 broadcast tensor ops (eliminates single-threaded host FP32 temporal blend loops):
+/// for `t in 0..extent`: `out[:,:,t,:,:] = a[:,:,-extent+t,:,:] * (1 - t/extent) + b[:,:,t,:,:] * (t/extent)`.
+pub fn blend_t(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Result<Tensor> {
+    a.validate_live()?;
+    b.validate_live()?;
+    if a.ndim() != 5 || b.ndim() != 5 {
+        return Err(Ltx25Error::Config(format!(
+            "blend_t expects 5D tensors, got a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let ta = a.dim(2)?;
+    let tb = b.dim(2)?;
+    let (bs, c, hb, wb) = (b.dim(0)?, b.dim(1)?, b.dim(3)?, b.dim(4)?);
+    if a.dim(0)? != bs || a.dim(1)? != c || a.dim(3)? != hb || a.dim(4)? != wb {
+        return Err(Ltx25Error::Config(format!(
+            "blend_t non-blend dims mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let extent = ta.min(tb).min(blend_extent);
+    if extent == 0 {
+        return Ok(contiguous(ctx, b)?);
+    }
+    let dtype = b.dtype();
+
+    Ok(ctx.scoped_out([bs, c, tb, hb, wb], dtype, |s, out| {
+        let (weights_a, weights_b) = strassen_media::tiling::linear_blend_weights(extent);
+        let bc = bs * c;
+        let mut wa_vals = Vec::with_capacity(bc * extent);
+        let mut wb_vals = Vec::with_capacity(bc * extent);
+        for _ in 0..bc {
+            wa_vals.extend_from_slice(&weights_a);
+            wb_vals.extend_from_slice(&weights_b);
+        }
+        let wa_gate = upload_ramp_tensor(s, &wa_vals, [bc * extent, 1, 1, 1], dtype)?;
+        let wb_gate = upload_ramp_tensor(s, &wb_vals, [bc * extent, 1, 1, 1], dtype)?;
+
+        let a_ov = a
+            .narrow(2, ta - extent, extent)?
+            .contiguous(s)?
+            .view([bc * extent, hb * wb, 1, 1])?;
+        let b_ov = b
+            .narrow(2, 0, extent)?
+            .contiguous(s)?
+            .view([bc * extent, hb * wb, 1, 1])?;
+        let mut blended = mul_spatial_gate_nchw(s, &a_ov, &wa_gate)?;
+        let b_scaled = mul_spatial_gate_nchw(s, &b_ov, &wb_gate)?;
+        add_in_place(s, &mut blended, &b_scaled)?;
+        let blended_5d = blended.view([bs, c, extent, hb, wb])?;
+
+        if tb > extent {
+            let b_rest = b.narrow(2, extent, tb - extent)?;
+            let joined = cat(s, &[&blended_5d, &b_rest], 2)?;
+            copy_into(s, &joined, out)
+        } else {
+            copy_into(s, &blended_5d, out)
+        }
     })?)
 }
 
@@ -1505,28 +1775,44 @@ impl Ltx25CausalConv3d {
 
     fn forward(&self, ctx: &StepCtx, x: &Tensor, causal: bool) -> strassen::Result<Tensor> {
         x.validate_live()?;
-        let (b, _c_in, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let is_ndhwc = x.layout() == Layout::Nhwc;
+        let (b, t, h, w) = if is_ndhwc {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        } else {
+            (x.dim(0)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+        };
+        let t_dim: isize = if is_ndhwc { 1 } else { 2 };
         let c_out = self.conv.config.out_channels;
+        let out_shape = if is_ndhwc {
+            [b, t, h, w, c_out]
+        } else {
+            [b, c_out, t, h, w]
+        };
+        let out_layout = if is_ndhwc {
+            Layout::Nhwc
+        } else {
+            Layout::Contiguous
+        };
         let kt = self.kernel_size.0;
         let pad_h = self.kernel_size.1 / 2;
         let pad_w = self.kernel_size.2 / 2;
 
-        ctx.scoped_out([b, c_out, t, h, w], x.dtype(), |s, out| {
+        ctx.scoped_out(out_shape, x.dtype(), |s, out| {
             let padded_t = if kt <= 1 {
-                contiguous(s, x)?
+                contiguous(s, x)?.with_layout(out_layout)
             } else if causal {
-                let first = x.narrow(2, 0, 1)?;
+                let first = x.narrow(t_dim, 0, 1)?;
                 let mut parts: Vec<&Tensor> = Vec::with_capacity(kt);
                 for _ in 0..(kt - 1) {
                     parts.push(&first);
                 }
                 parts.push(x);
-                cat(s, &parts, 2)?
+                cat(s, &parts, t_dim)?.with_layout(out_layout)
             } else {
                 let left = (kt - 1) / 2;
                 let right = (kt - 1) - left;
-                let first = x.narrow(2, 0, 1)?;
-                let last = x.narrow(2, t - 1, 1)?;
+                let first = x.narrow(t_dim, 0, 1)?;
+                let last = x.narrow(t_dim, t - 1, 1)?;
                 let mut parts: Vec<&Tensor> = Vec::with_capacity(left + 1 + right);
                 for _ in 0..left {
                     parts.push(&first);
@@ -1535,7 +1821,7 @@ impl Ltx25CausalConv3d {
                 for _ in 0..right {
                     parts.push(&last);
                 }
-                cat(s, &parts, 2)?
+                cat(s, &parts, t_dim)?.with_layout(out_layout)
             };
 
             let conv_in = match self.spatial_padding_mode {
@@ -1548,6 +1834,7 @@ impl Ltx25CausalConv3d {
             let y = self.conv.forward(s, &conv_in)?;
             copy_into(s, &y, out)
         })
+        .map(|t| t.with_layout(out_layout))
     }
 }
 
@@ -1588,14 +1875,21 @@ impl Ltx25VideoResnetBlock3d {
         })
     }
 
-    /// Execute one ResNet block inside `ctx` and return the residual output.
-    fn forward_inner(&self, ctx: &StepCtx, x: &Tensor, causal: bool) -> Result<Tensor> {
-        let h = per_channel_rms_norm_3d(ctx, x, self.rms_norm_eps, true)?;
-        let h = self.conv1.forward(ctx, &h, causal)?;
-        let h = per_channel_rms_norm_3d(ctx, &h, self.rms_norm_eps, true)?;
-        let mut h = self.conv2.forward(ctx, &h, causal)?;
-        add_in_place(ctx, &mut h, x)?;
-        Ok(h)
+    /// Compute the residual delta `conv2(silu(norm2(conv1(silu(norm1(x))))))` while reclaiming
+    /// `norm1` and `conv1` buffers via `scoped_out` BEFORE `conv2` runs (halving peak scratch).
+    fn forward_residual_delta(&self, ctx: &StepCtx, x: &Tensor, causal: bool) -> Result<Tensor> {
+        let layout = x.layout();
+        let n2 = ctx
+            .scoped_out(x.dim_vec(), x.dtype(), |s, out| {
+                let n1 = per_channel_rms_norm_3d(s, x, self.rms_norm_eps, true)
+                    .map_err(ltx_err_to_strassen)?;
+                let c1 = self.conv1.forward(s, &n1, causal)?;
+                let n2 = per_channel_rms_norm_3d(s, &c1, self.rms_norm_eps, true)
+                    .map_err(ltx_err_to_strassen)?;
+                copy_into(s, &n2, out)
+            })?
+            .with_layout(layout);
+        Ok(self.conv2.forward(ctx, &n2, causal)?)
     }
 }
 
@@ -1732,73 +2026,107 @@ impl Ltx25VideoUpsampler3d {
     }
 
     fn forward(&self, ctx: &StepCtx, x: &Tensor, causal: bool) -> Result<Tensor> {
-        let (b, _c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let is_ndhwc = x.layout() == Layout::Nhwc;
+        let (b, t, h, w) = if is_ndhwc {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        } else {
+            (x.dim(0)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+        };
         let (st, sh, sw) = self.stride;
         let to = t * st - (st - 1);
         let ho = h * sh;
         let wo = w * sw;
         let dtype = x.dtype();
+        let out_shape = if is_ndhwc {
+            [b, to, ho, wo, self.out_channels]
+        } else {
+            [b, self.out_channels, to, ho, wo]
+        };
+        let out_layout = if is_ndhwc {
+            Layout::Nhwc
+        } else {
+            Layout::Contiguous
+        };
+        let t_dim: isize = if is_ndhwc { 1 } else { 2 };
+        let c_dim: isize = if is_ndhwc { 4 } else { 1 };
 
-        Ok(ctx.scoped_out([b, self.out_channels, to, ho, wo], dtype, |s, out| {
-            // Main path: causal conv3d -> depth-to-space -> trim leading `st - 1` frames.
-            let conv_out = self.conv.forward(s, x, causal)?;
-            let d2s = depth_to_space_3d(s, &conv_out, self.stride)
-                .map_err(ltx_err_to_strassen)?;
-            let mut main = if st > 1 {
-                d2s.narrow(2, st - 1, to)?.contiguous(s)?
-            } else {
-                d2s
-            };
-
-            if self.residual {
-                let res_d2s = depth_to_space_3d(s, x, self.stride)
-                    .map_err(ltx_err_to_strassen)?;
-                let res_trim = if st > 1 {
-                    res_d2s.narrow(2, st - 1, to)?.contiguous(s)?
+        Ok(ctx
+            .scoped_out(out_shape, dtype, |s, out| {
+                // Main path: causal conv3d -> depth-to-space -> trim leading `st - 1` frames.
+                let conv_out = self.conv.forward(s, x, causal)?;
+                let d2s = if is_ndhwc {
+                    depth_to_space_3d_ndhwc(s, &conv_out, self.stride)
+                        .map_err(ltx_err_to_strassen)?
                 } else {
-                    res_d2s
+                    depth_to_space_3d(s, &conv_out, self.stride).map_err(ltx_err_to_strassen)?
                 };
-                let repeats = (st * sh * sw) / self.upscale_factor;
-                let residual = if repeats > 1 {
-                    let refs: Vec<&Tensor> = vec![&res_trim; repeats];
-                    cat(s, &refs, 1)?
+                let mut main = if st > 1 {
+                    d2s.narrow(t_dim, st - 1, to)?
+                        .contiguous(s)?
+                        .with_layout(out_layout)
                 } else {
-                    res_trim
+                    d2s
                 };
-                add_in_place(s, &mut main, &residual)?;
-            }
 
-            copy_into(s, &main, out)
-        })?)
+                if self.residual {
+                    let res_d2s = if is_ndhwc {
+                        depth_to_space_3d_ndhwc(s, x, self.stride).map_err(ltx_err_to_strassen)?
+                    } else {
+                        depth_to_space_3d(s, x, self.stride).map_err(ltx_err_to_strassen)?
+                    };
+                    let res_trim = if st > 1 {
+                        res_d2s
+                            .narrow(t_dim, st - 1, to)?
+                            .contiguous(s)?
+                            .with_layout(out_layout)
+                    } else {
+                        res_d2s
+                    };
+                    let repeats = (st * sh * sw) / self.upscale_factor;
+                    let residual = if repeats > 1 {
+                        let refs: Vec<&Tensor> = vec![&res_trim; repeats];
+                        cat(s, &refs, c_dim)?
+                    } else {
+                        res_trim
+                    };
+                    add_in_place(s, &mut main, &residual)?;
+                }
+
+                copy_into(s, &main, out)
+            })?
+            .with_layout(out_layout))
     }
 }
 
-/// Run a chain of same-shape 3D ResNet blocks with constant `O(1)` scratch usage (each resnet
-/// rewinds its inner scratch scope before the next resnet begins).
+/// Run a chain of same-shape 3D ResNet blocks with constant `O(1)` scratch usage (accumulating
+/// directly in `final_out` and rewinding each resnet's inner scope before the next resnet begins).
 fn run_resnet_chain_constant_scratch(
     ctx: &StepCtx,
     resnets: &[Ltx25VideoResnetBlock3d],
     x: &Tensor,
     causal: bool,
 ) -> Result<Tensor> {
+    let layout = x.layout();
     if resnets.is_empty() {
-        return Ok(contiguous(ctx, x)?);
+        return Ok(contiguous(ctx, x)?.with_layout(layout));
     }
     let shape = x.dim_vec();
     let dtype = x.dtype();
-    Ok(ctx.scoped_out(shape, dtype, |stage_ctx, final_out| {
-        let mut h = stage_ctx.alloc(shape, dtype)?;
-        copy_into(stage_ctx, x, &mut h)?;
-        for resnet in resnets {
-            stage_ctx.scope(|s| {
-                let next = resnet
-                    .forward_inner(s, &h, causal)
-                    .map_err(ltx_err_to_strassen)?;
-                copy_into(s, &next, &mut h)
-            })?;
-        }
-        copy_into(stage_ctx, &h, final_out)
-    })?)
+    Ok(ctx
+        .scoped_out(shape, dtype, |stage_ctx, final_out| {
+            copy_into(stage_ctx, x, final_out)?;
+            *final_out = final_out.clone().with_layout(layout);
+            for resnet in resnets {
+                stage_ctx.scope(|s| {
+                    let delta = resnet
+                        .forward_residual_delta(s, final_out, causal)
+                        .map_err(ltx_err_to_strassen)?;
+                    add_in_place(s, final_out, &delta)
+                })?;
+            }
+            Ok(())
+        })?
+        .with_layout(layout))
 }
 
 #[derive(Debug, Clone)]
@@ -1900,7 +2228,7 @@ impl Ltx25VideoUpBlock3d {
     fn forward(&self, ctx: &StepCtx, x: &Tensor, causal: bool) -> Result<Tensor> {
         let h = match &self.upsampler {
             Some(us) => us.forward(ctx, x, causal)?,
-            None => contiguous(ctx, x)?,
+            None => contiguous(ctx, x)?.with_layout(x.layout()),
         };
         run_resnet_chain_constant_scratch(ctx, &self.resnets, &h, causal)
     }
@@ -2529,12 +2857,16 @@ impl AutoencoderKLLTX2Video {
         let out_h = h * s_ratio;
         let out_w = w * s_ratio;
         let dtype = latents.dtype();
+        // Keep all 5D decoder activations in NDHWC (`Layout::Nhwc`) end-to-end across Conv3d,
+        // PerChannelRMSNorm, SiLU, depth-to-space, and unpatchify — converting layout ONLY once
+        // on the tiny latent input and once on the final 3-channel RGB output!
         ctx.scoped_out(
             [b, self.config.out_channels, out_t, out_h, out_w],
             dtype,
             |s, out| {
                 let lat_contig = latents.contiguous(s)?;
-                let mut h_t = dec.conv_in.forward(s, &lat_contig, use_causal)?;
+                let lat_ndhwc = to_layout(s, &lat_contig, Layout::Nhwc)?;
+                let mut h_t = dec.conv_in.forward(s, &lat_ndhwc, use_causal)?;
                 h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
                     .map_err(ltx_err_to_strassen)?;
                 for up in &dec.up_blocks {
@@ -2545,20 +2877,75 @@ impl AutoencoderKLLTX2Video {
                 h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
                     .map_err(ltx_err_to_strassen)?;
                 let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
-                let pixels =
-                    unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
-                        .map_err(ltx_err_to_strassen)?;
+                let pixels_ndhwc = unpatchify_3d_ndhwc(
+                    s,
+                    &patched,
+                    self.config.patch_size,
+                    self.config.patch_size_t,
+                )
+                .map_err(ltx_err_to_strassen)?;
+                let pixels = to_layout(s, &pixels_ndhwc, Layout::Nchw)?;
                 copy_into(s, &pixels, out)
             },
         )
     }
 
+    #[cfg(test)]
+    fn decode_denormalized_untiled_ncdhw_ref(
+        &self,
+        ctx: &StepCtx,
+        latents: &Tensor,
+        causal: Option<bool>,
+    ) -> Result<Tensor> {
+        let use_causal = causal.unwrap_or(self.config.decoder_causal);
+        let (b, f, h, w) = (
+            latents.dim(0)?,
+            latents.dim(2)?,
+            latents.dim(3)?,
+            latents.dim(4)?,
+        );
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_t = (f - 1) * t_ratio + 1;
+        let out_h = h * s_ratio;
+        let out_w = w * s_ratio;
+        let dtype = latents.dtype();
+        Ok(self.decoder.with_pinned(ctx, |dec| {
+            ctx.scoped_out(
+                [b, self.config.out_channels, out_t, out_h, out_w],
+                dtype,
+                |s, out| {
+                    let lat_contig = latents.contiguous(s)?;
+                    let mut h_t = dec.conv_in.forward(s, &lat_contig, use_causal)?;
+                    h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
+                        .map_err(ltx_err_to_strassen)?;
+                    for up in &dec.up_blocks {
+                        h_t = up
+                            .forward(s, &h_t, use_causal)
+                            .map_err(ltx_err_to_strassen)?;
+                    }
+                    h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
+                        .map_err(ltx_err_to_strassen)?;
+                    let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
+                    let pixels = unpatchify_3d(
+                        s,
+                        &patched,
+                        self.config.patch_size,
+                        self.config.patch_size_t,
+                    )
+                    .map_err(ltx_err_to_strassen)?;
+                    copy_into(s, &pixels, out)
+                },
+            )
+        })?)
+    }
+
     /// Conservative peak VRAM estimate (bytes) for an untiled 3D causal decode of a single-batch
     /// latent volume `[1, C, f, h, w]` at `dtype`.
     ///
-    /// Accounts for the final full-resolution decoder feature stage (`6×` live activations for
-    /// input/padding/conv/residual/upsampler), the decoded RGB pixel output, and a 512 MiB
-    /// allocator safety margin.
+    /// Accounts for the final full-resolution NDHWC decoder feature stage (`5×` live activations
+    /// covering scoped resnet ping-pong, temporal pad, conv output, and cuDNN workspace), the
+    /// decoded RGB pixel output, and a 512 MiB allocator safety margin.
     pub fn estimate_untiled_decode_vram_bytes(
         &self,
         f: usize,
@@ -2598,9 +2985,124 @@ impl AutoencoderKLLTX2Video {
             .saturating_mul(out_w)
             .saturating_mul(elem);
         feat_bytes
-            .saturating_mul(6)
+            .saturating_mul(5)
             .saturating_add(out_bytes)
             .saturating_add(512 * 1024 * 1024)
+    }
+
+    /// Estimate peak VRAM (bytes) for one concrete [`Ltx25DecodeLevel`] on `[1, C, f, h, w]`,
+    /// including any active GPU-resident temporal blend tail buffer.
+    pub fn estimate_decode_level_vram_bytes(
+        &self,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+        level: Ltx25DecodeLevel,
+    ) -> usize {
+        if f == 0 || h == 0 || w == 0 {
+            return 0;
+        }
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let sample_h = h.saturating_mul(s_ratio);
+        let sample_w = w.saturating_mul(s_ratio);
+        let (temporal_spec, spatial_tile) = level.resolve(f, sample_h, sample_w, s_ratio);
+        let chunk_f = match temporal_spec {
+            Some((min_f, _stride_f)) => min_f.saturating_add(1).min(f),
+            None => f,
+        };
+        let base_peak = if spatial_tile.enabled
+            && (sample_h > spatial_tile.tile_sample_min_height
+                || sample_w > spatial_tile.tile_sample_min_width)
+        {
+            self.estimate_tiled_decode_vram_bytes(chunk_f, h, w, dtype, spatial_tile)
+        } else {
+            self.estimate_untiled_decode_vram_bytes(chunk_f, h, w, dtype)
+        };
+        if let Some((min_f, stride_f)) = temporal_spec {
+            let blend_frames = min_f.saturating_sub(stride_f).saturating_mul(t_ratio);
+            let tail_bytes = self
+                .config
+                .out_channels
+                .saturating_mul(blend_frames)
+                .saturating_mul(sample_h)
+                .saturating_mul(sample_w)
+                .saturating_mul(dtype.byte_size().max(1));
+            base_peak.saturating_add(tail_bytes)
+        } else {
+            base_peak
+        }
+    }
+
+    /// Proactively pick the largest [`Ltx25DecodeLevel`] that fits `free_vram_bytes` BEFORE
+    /// launching chunk/tile 0, avoiding reactive OOM recompute cascades on 32 GB / 24 GB / 16 GB /
+    /// 6 GB-capped GPUs while preserving `run_adaptive` as a safety net for unexpected OOMs.
+    pub fn select_decode_level_for_free_vram(
+        &self,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+        free_vram_bytes: Option<u64>,
+    ) -> Ltx25DecodeLevel {
+        let s_ratio = self.config.spatial_compression_ratio();
+        let sample_h = h.saturating_mul(s_ratio);
+        let sample_w = w.saturating_mul(s_ratio);
+        let start = Ltx25DecodeLevel::initial_for_shape(f, sample_h, sample_w, s_ratio);
+        let Some(free) = free_vram_bytes else {
+            return start;
+        };
+        let mut lvl = start;
+        loop {
+            let need = self.estimate_decode_level_vram_bytes(f, h, w, dtype, lvl) as u64;
+            if free >= need {
+                return lvl;
+            }
+            match lvl.step_down(f, sample_h, sample_w, s_ratio) {
+                Some(next) => lvl = next,
+                None => return lvl,
+            }
+        }
+    }
+
+    /// Reclaim idle ephemeral scratch and any deficit of evictable DiT `StreamTail` VMM weight
+    /// pages needed so the VAE sees full available VRAM headroom before picking the initial
+    /// [`Ltx25DecodeLevel`].
+    fn prepare_vram_and_select_level(
+        &self,
+        ctx: &StepCtx,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+    ) -> Ltx25DecodeLevel {
+        let engine = ctx.engine();
+        if !engine.is_cuda() {
+            return self.select_decode_level_for_free_vram(f, h, w, dtype, None);
+        }
+        engine.release_ephemeral_buffers();
+        let effective_free = || -> Option<u64> {
+            let (used, total) = engine.mem_info()?;
+            let raw_free = total.saturating_sub(used);
+            let budget = engine.vram_budget_bytes();
+            if budget > 0 && budget < total {
+                Some(raw_free.min(budget.saturating_sub(used.min(budget))))
+            } else {
+                Some(raw_free)
+            }
+        };
+        if let Some(free_before) = effective_free() {
+            let full_need = self.estimate_untiled_decode_vram_bytes(f, h, w, dtype) as u64;
+            // Reserve 1 GiB headroom for VAE decoder weights (~800 MiB) + cuDNN plans.
+            let target_free = full_need.saturating_add(1024 * 1024 * 1024);
+            if free_before < target_free {
+                let shortfall = usize::try_from(target_free - free_before).unwrap_or(usize::MAX);
+                let _ = engine.reclaim_own_vmm_weights_up_to(shortfall);
+            }
+        }
+        let free_after = effective_free();
+        self.select_decode_level_for_free_vram(f, h, w, dtype, free_after)
     }
 
     fn estimate_tiled_decode_vram_bytes(
@@ -2881,10 +3383,320 @@ impl AutoencoderKLLTX2Video {
         }
     }
 
+    #[inline]
+    fn norm_neg1_pos1_to_u8(v: f32) -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// Copy an emitted 5D `[B, C, emit_t, H, W]` chunk into host FP32 `out_host` (`[B, C, out_t, H, W]`),
+    /// downloading raw BF16 bytes (2× less PCIe traffic than FP32 D2H) when `dtype == Bf16`.
+    fn write_nchw_chunk_to_host_f32(
+        s: &StepCtx,
+        emit_slice: &Tensor,
+        out_host: &mut [f32],
+        out_t: usize,
+        written_t: usize,
+    ) -> strassen::Result<()> {
+        let (b, out_c, emit_t, h, w) = (
+            emit_slice.dim(0)?,
+            emit_slice.dim(1)?,
+            emit_slice.dim(2)?,
+            emit_slice.dim(3)?,
+            emit_slice.dim(4)?,
+        );
+        let px_hw = h * w;
+        let contig = emit_slice.contiguous(s)?;
+        let raw = s.to_host_bytes(&contig)?;
+        match contig.dtype() {
+            DType::Bf16 => {
+                for bi in 0..b {
+                    for ci in 0..out_c {
+                        let src_elem_off = (bi * out_c + ci) * emit_t * px_hw;
+                        let dst_off = ((bi * out_c + ci) * out_t + written_t) * px_hw;
+                        let count = emit_t * px_hw;
+                        let src_bytes = &raw[src_elem_off * 2..(src_elem_off + count) * 2];
+                        let dst_slice = &mut out_host[dst_off..dst_off + count];
+                        for (dst, pair) in dst_slice.iter_mut().zip(src_bytes.chunks_exact(2)) {
+                            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                            *dst = f32::from_bits(u32::from(bits) << 16);
+                        }
+                    }
+                }
+            }
+            DType::F32 => {
+                for bi in 0..b {
+                    for ci in 0..out_c {
+                        let src_elem_off = (bi * out_c + ci) * emit_t * px_hw;
+                        let dst_off = ((bi * out_c + ci) * out_t + written_t) * px_hw;
+                        let count = emit_t * px_hw;
+                        let src_bytes = &raw[src_elem_off * 4..(src_elem_off + count) * 4];
+                        let dst_slice = &mut out_host[dst_off..dst_off + count];
+                        for (dst, quad) in dst_slice.iter_mut().zip(src_bytes.chunks_exact(4)) {
+                            *dst = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(strassen::Error::Unsupported(format!(
+                    "write_nchw_chunk_to_host_f32 expects BF16 or F32, got {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert an emitted 5D `[B, 3, emit_t, H, W]` chunk into interleaved host RGB8
+    /// (`[B, out_t, H, W, 3]`), using the GPU `nchw_to_rgb8` kernel on CUDA (4× less PCIe D2H
+    /// traffic than FP32 and zero CPU float conversion!) and BF16-byte D2H fallback on CPU.
+    fn write_nchw_chunk_to_host_rgb8(
+        s: &StepCtx,
+        emit_slice: &Tensor,
+        rgb8_out: &mut [u8],
+        out_t: usize,
+        written_t: usize,
+    ) -> strassen::Result<()> {
+        let (b, out_c, emit_t, h, w) = (
+            emit_slice.dim(0)?,
+            emit_slice.dim(1)?,
+            emit_slice.dim(2)?,
+            emit_slice.dim(3)?,
+            emit_slice.dim(4)?,
+        );
+        let px_hw = h * w;
+        let contig = emit_slice.contiguous(s)?;
+        if b == 1
+            && out_c == 3
+            && let Some(rgb8_gpu) = nchw_to_rgb8_neg1_pos1_cuda_if_supported(
+                s,
+                &contig.view([1, 3, emit_t * h, w])?,
+            )?
+        {
+            let bytes = s.to_host_bytes(&rgb8_gpu)?;
+            let dst_start = written_t * px_hw * 3;
+            rgb8_out[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
+            return Ok(());
+        }
+        let raw = s.to_host_bytes(&contig)?;
+        match contig.dtype() {
+            DType::Bf16 => {
+                for bi in 0..b {
+                    for ti in 0..emit_t {
+                        let dst_frame = (bi * out_t + written_t + ti) * px_hw * out_c;
+                        for ci in 0..out_c {
+                            let src_plane = ((bi * out_c + ci) * emit_t + ti) * px_hw;
+                            let src_bytes = &raw[src_plane * 2..(src_plane + px_hw) * 2];
+                            for (p, pair) in src_bytes.chunks_exact(2).enumerate() {
+                                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                                let v = f32::from_bits(u32::from(bits) << 16);
+                                rgb8_out[dst_frame + p * out_c + ci] =
+                                    Self::norm_neg1_pos1_to_u8(v);
+                            }
+                        }
+                    }
+                }
+            }
+            DType::F32 => {
+                for bi in 0..b {
+                    for ti in 0..emit_t {
+                        let dst_frame = (bi * out_t + written_t + ti) * px_hw * out_c;
+                        for ci in 0..out_c {
+                            let src_plane = ((bi * out_c + ci) * emit_t + ti) * px_hw;
+                            let src_bytes = &raw[src_plane * 4..(src_plane + px_hw) * 4];
+                            for (p, quad) in src_bytes.chunks_exact(4).enumerate() {
+                                let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                rgb8_out[dst_frame + p * out_c + ci] =
+                                    Self::norm_neg1_pos1_to_u8(v);
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(strassen::Error::Unsupported(format!(
+                    "write_nchw_chunk_to_host_rgb8 expects BF16 or F32, got {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy trailing `tail_len` frames of `eff_px` (`[B, C, eff_t, H, W]`) into the leading
+    /// `tail_len` temporal slots of `prev_tail_buf` (`[B, C, blend_num_frames, H, W]`), staying
+    /// strictly contiguous for CUDA `copy_into` even when `tail_len < blend_num_frames`.
+    fn store_gpu_temporal_tail(
+        s: &StepCtx,
+        eff_px: &Tensor,
+        prev_tail_buf: &mut Tensor,
+        tail_len: usize,
+    ) -> strassen::Result<()> {
+        let eff_t = eff_px.dim(2)?;
+        let cap_t = prev_tail_buf.dim(2)?;
+        let tail_src = eff_px.narrow(2, eff_t - tail_len, tail_len)?.contiguous(s)?;
+        if tail_len == cap_t {
+            copy_into(s, &tail_src, prev_tail_buf)
+        } else {
+            let (b, c) = (eff_px.dim(0)?, eff_px.dim(1)?);
+            for bi in 0..b {
+                for ci in 0..c {
+                    let src_c = tail_src.narrow(0, bi, 1)?.narrow(1, ci, 1)?;
+                    let mut dst_c = prev_tail_buf
+                        .narrow(0, bi, 1)?
+                        .narrow(1, ci, 1)?
+                        .narrow(2, 0, tail_len)?;
+                    copy_into(s, &src_c, &mut dst_c)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Core temporal-chunked GPU/CPU decode driver: keeps the active `blend_num_frames` overlap
+    /// tail on GPU (`blend_t` in 3–4 GPU launches, zero CPU FP32 blend) and invokes `emit_chunk`
+    /// ONLY on the emitted `[B, C, emit_t, H, W]` frames.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_denormalized_chunks_streaming(
+        &self,
+        ctx: &StepCtx,
+        latents_host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+        causal: Option<bool>,
+        temporal_spec: Option<(usize, usize)>,
+        spatial_tile: Ltx25VideoTileConfig,
+        mut emit_chunk: impl FnMut(&StepCtx, &Tensor, usize) -> strassen::Result<()>,
+    ) -> strassen::Result<[usize; 5]> {
+        let [b, c, f, h, w] = shape;
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_c = self.config.out_channels;
+        let out_t = (f - 1) * t_ratio + 1;
+        let sample_h = h * s_ratio;
+        let sample_w = w * s_ratio;
+        let out_shape = [b, out_c, out_t, sample_h, sample_w];
+
+        let Some((tile_lat_min_f, tile_lat_stride_f)) = temporal_spec else {
+            ctx.scope(|s| {
+                let z_t = Self::upload_latents_5d(s, latents_host, shape, dtype)?;
+                let px_t = self
+                    .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
+                    .map_err(ltx_err_to_strassen)?;
+                emit_chunk(s, &px_t, 0)
+            })?;
+            return Ok(out_shape);
+        };
+
+        let tile_sample_stride_f = tile_lat_stride_f * t_ratio;
+        let blend_num_frames = tile_lat_min_f.saturating_sub(tile_lat_stride_f) * t_ratio;
+        let lat_hw = h * w;
+        let mut written_t = 0usize;
+
+        ctx.scope(|outer_s| {
+            let mut prev_tail_buf = if blend_num_frames > 0 {
+                Some(outer_s.alloc([b, out_c, blend_num_frames, sample_h, sample_w], dtype)?)
+            } else {
+                None
+            };
+            let mut prev_tail_len = 0usize;
+            let mut t_idx = 0usize;
+
+            while t_idx < f && written_t < out_t {
+                let t_end = (t_idx + tile_lat_min_f + 1).min(f);
+                let chunk_f = t_end - t_idx;
+                if t_idx > 0 && chunk_f <= 1 {
+                    break;
+                }
+
+                let mut chunk_z_host = vec![0.0_f32; b * c * chunk_f * lat_hw];
+                for bi in 0..b {
+                    for ci in 0..c {
+                        let src_bc = (bi * c + ci) * f;
+                        let dst_bc = (bi * c + ci) * chunk_f;
+                        let src_start = (src_bc + t_idx) * lat_hw;
+                        let dst_start = dst_bc * lat_hw;
+                        chunk_z_host[dst_start..dst_start + chunk_f * lat_hw]
+                            .copy_from_slice(&latents_host[src_start..src_start + chunk_f * lat_hw]);
+                    }
+                }
+
+                let chunk_out_t = (chunk_f - 1) * t_ratio + 1;
+                // `Ltx25VideoUpsampler3d` trims leading `st - 1` frames, so for `t_idx > 0`,
+                // `chunk_px[0]` is global frame `t_idx * t_ratio` (the duplicate causal anchor
+                // already emitted by the previous chunk), and `chunk_px[1..chunk_out_t]` are
+                // global frames `t_idx * t_ratio + 1 ..= (t_end - 1) * t_ratio`.
+                let frame_offset = usize::from(t_idx > 0);
+                let eff_t = chunk_out_t.saturating_sub(frame_offset);
+                if eff_t == 0 {
+                    break;
+                }
+                let target_emit = if t_idx == 0 {
+                    tile_sample_stride_f + 1
+                } else {
+                    tile_sample_stride_f
+                };
+                let emit_t = target_emit.min(eff_t).min(out_t - written_t);
+                let has_more_chunks =
+                    t_idx + tile_lat_stride_f < f && written_t + emit_t < out_t;
+
+                let next_tail_len = outer_s.scope(|s| -> strassen::Result<usize> {
+                    let z_t =
+                        Self::upload_latents_5d(s, &chunk_z_host, [b, c, chunk_f, h, w], dtype)?;
+                    let chunk_px = self
+                        .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
+                        .map_err(ltx_err_to_strassen)?;
+                    let eff_px = if frame_offset > 0 {
+                        chunk_px.narrow(2, frame_offset, eff_t)?
+                    } else {
+                        chunk_px
+                    };
+
+                    // Blend leading `blend_num_frames` with `prev_tail_buf` on GPU without
+                    // mutating `eff_px`, preserving unblended trailing frames for the next chunk.
+                    let emit_view = if t_idx > 0 && blend_num_frames > 0 && prev_tail_len > 0 {
+                        let prev_view = prev_tail_buf
+                            .as_ref()
+                            .expect("prev_tail_buf allocated when blend_num_frames > 0")
+                            .narrow(2, 0, prev_tail_len)?;
+                        let blended = blend_t(s, &prev_view, &eff_px, blend_num_frames)
+                            .map_err(ltx_err_to_strassen)?;
+                        blended.narrow(2, 0, emit_t)?
+                    } else {
+                        eff_px.narrow(2, 0, emit_t)?
+                    };
+                    emit_chunk(s, &emit_view, written_t)?;
+
+                    if has_more_chunks && blend_num_frames > 0 {
+                        let tail_len = eff_t.min(blend_num_frames);
+                        if let Some(ref mut prev_buf) = prev_tail_buf {
+                            Self::store_gpu_temporal_tail(s, &eff_px, prev_buf, tail_len)?;
+                        }
+                        Ok(tail_len)
+                    } else {
+                        Ok(0)
+                    }
+                })?;
+
+                written_t += emit_t;
+                prev_tail_len = next_tail_len;
+                t_idx += tile_lat_stride_f;
+            }
+            Ok(())
+        })?;
+
+        if written_t != out_t {
+            return Err(strassen::Error::Kernel(format!(
+                "temporal tiled video VAE decode produced {written_t} frames, expected {out_t}"
+            )));
+        }
+        Ok(out_shape)
+    }
+
     /// Decode a denormalized host 5D latent `[B, C, F, H, W]` at one concrete
-    /// `(temporal_chunk, spatial_tile)` configuration, stitching temporal chunks directly in
-    /// host RAM using Diffusers `AutoencoderKLLTX2Video._temporal_tiled_decode` + `blend_t`
-    /// so peak GPU VRAM scales strictly with ONE chunk rather than the full 121-frame video.
+    /// `(temporal_chunk, spatial_tile)` configuration into host FP32 `[B, 3, T, H, W]`, running
+    /// temporal blending on GPU and transferring only emitted frames in native BF16/F32 bytes.
     #[allow(clippy::too_many_arguments)]
     fn decode_denormalized_host_f32_once(
         &self,
@@ -2896,154 +3708,65 @@ impl AutoencoderKLLTX2Video {
         temporal_spec: Option<(usize, usize)>,
         spatial_tile: Ltx25VideoTileConfig,
     ) -> strassen::Result<([usize; 5], Vec<f32>)> {
-        let [b, c, f, h, w] = shape;
+        let [b, _c, f, h, w] = shape;
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
         let out_c = self.config.out_channels;
         let out_t = (f - 1) * t_ratio + 1;
-        let sample_h = h * s_ratio;
-        let sample_w = w * s_ratio;
-        let out_shape = [b, out_c, out_t, sample_h, sample_w];
-
-        let Some((tile_lat_min_f, tile_lat_stride_f)) = temporal_spec else {
-            let px_host = ctx.scope(|s| {
-                let z_t = Self::upload_latents_5d(s, latents_host, shape, dtype)?;
-                let px_t = self
-                    .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
-                    .map_err(ltx_err_to_strassen)?;
-                s.to_host_f32(&px_t)
-            })?;
-            return Ok((out_shape, px_host));
-        };
-
-        let tile_sample_stride_f = tile_lat_stride_f * t_ratio;
-        let blend_num_frames = tile_lat_min_f.saturating_sub(tile_lat_stride_f) * t_ratio;
-        let lat_hw = h * w;
-        let px_hw = sample_h * sample_w;
+        let px_hw = (h * s_ratio) * (w * s_ratio);
         let mut out_host = vec![0.0_f32; b * out_c * out_t * px_hw];
-        let mut written_t = 0usize;
-        let mut prev_tail: Option<(usize, Vec<f32>)> = None;
-
-        let mut t_idx = 0usize;
-        while t_idx < f && written_t < out_t {
-            let t_end = (t_idx + tile_lat_min_f + 1).min(f);
-            let chunk_f = t_end - t_idx;
-            if t_idx > 0 && chunk_f <= 1 {
-                break;
-            }
-
-            let mut chunk_z_host = vec![0.0_f32; b * c * chunk_f * lat_hw];
-            for bi in 0..b {
-                for ci in 0..c {
-                    let src_bc = (bi * c + ci) * f;
-                    let dst_bc = (bi * c + ci) * chunk_f;
-                    let src_start = (src_bc + t_idx) * lat_hw;
-                    let dst_start = dst_bc * lat_hw;
-                    chunk_z_host[dst_start..dst_start + chunk_f * lat_hw]
-                        .copy_from_slice(&latents_host[src_start..src_start + chunk_f * lat_hw]);
-                }
-            }
-
-            let mut chunk_px_host = ctx.scope(|s| {
-                let z_t =
-                    Self::upload_latents_5d(s, &chunk_z_host, [b, c, chunk_f, h, w], dtype)?;
-                let px_t = self
-                    .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
-                    .map_err(ltx_err_to_strassen)?;
-                s.to_host_f32(&px_t)
-            })?;
-
-            let chunk_out_t = (chunk_f - 1) * t_ratio + 1;
-            // `Ltx25VideoUpsampler3d` trims leading `st - 1` frames, so for `t_idx > 0`,
-            // `chunk_px[0]` is global frame `t_idx * t_ratio` (the duplicate causal anchor already
-            // emitted by the previous chunk), and `chunk_px[1..chunk_out_t]` are global frames
-            // `t_idx * t_ratio + 1 ..= (t_end - 1) * t_ratio`.
-            let frame_offset = usize::from(t_idx > 0);
-            let eff_t = chunk_out_t.saturating_sub(frame_offset);
-            if eff_t == 0 {
-                break;
-            }
-
-            // Capture unblended trailing `blend_num_frames` frames BEFORE blending with `prev_tail`,
-            // matching Diffusers `_temporal_tiled_decode` (`row[i - 1][:, :, -blend_num_frames:]`).
-            let next_tail = if blend_num_frames > 0 {
-                let tail_len = eff_t.min(blend_num_frames);
-                let tail_start = frame_offset + eff_t - tail_len;
-                let mut tail = vec![0.0_f32; b * out_c * tail_len * px_hw];
-                for bi in 0..b {
-                    for ci in 0..out_c {
-                        let src_off = ((bi * out_c + ci) * chunk_out_t + tail_start) * px_hw;
-                        let dst_off = ((bi * out_c + ci) * tail_len) * px_hw;
-                        tail[dst_off..dst_off + tail_len * px_hw]
-                            .copy_from_slice(&chunk_px_host[src_off..src_off + tail_len * px_hw]);
-                    }
-                }
-                Some((tail_len, tail))
-            } else {
-                None
-            };
-
-            if t_idx > 0
-                && blend_num_frames > 0
-                && let Some((prev_t, ref prev)) = prev_tail
-            {
-                let ext = prev_t.min(eff_t).min(blend_num_frames);
-                for x in 0..ext {
-                    let w_b = (x as f32) / (ext as f32);
-                    let w_a = 1.0 - w_b;
-                    let prev_f = prev_t - ext + x;
-                    for bi in 0..b {
-                        for ci in 0..out_c {
-                            let a_off = ((bi * out_c + ci) * prev_t + prev_f) * px_hw;
-                            let b_off = ((bi * out_c + ci) * chunk_out_t + frame_offset + x) * px_hw;
-                            for p in 0..px_hw {
-                                chunk_px_host[b_off + p] =
-                                    prev[a_off + p] * w_a + chunk_px_host[b_off + p] * w_b;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let target_emit = if t_idx == 0 {
-                tile_sample_stride_f + 1
-            } else {
-                tile_sample_stride_f
-            };
-            let emit_t = target_emit.min(eff_t).min(out_t - written_t);
-            for bi in 0..b {
-                for ci in 0..out_c {
-                    let src_off = ((bi * out_c + ci) * chunk_out_t + frame_offset) * px_hw;
-                    let dst_off = ((bi * out_c + ci) * out_t + written_t) * px_hw;
-                    out_host[dst_off..dst_off + emit_t * px_hw]
-                        .copy_from_slice(&chunk_px_host[src_off..src_off + emit_t * px_hw]);
-                }
-            }
-            written_t += emit_t;
-            prev_tail = next_tail;
-            t_idx += tile_lat_stride_f;
-        }
-
-        if written_t != out_t {
-            return Err(strassen::Error::Kernel(format!(
-                "temporal tiled video VAE decode produced {written_t} frames, expected {out_t}"
-            )));
-        }
+        let out_shape = self.decode_denormalized_chunks_streaming(
+            ctx,
+            latents_host,
+            shape,
+            dtype,
+            causal,
+            temporal_spec,
+            spatial_tile,
+            |s, emit_view, written_t| {
+                Self::write_nchw_chunk_to_host_f32(s, emit_view, &mut out_host, out_t, written_t)
+            },
+        )?;
         Ok((out_shape, out_host))
     }
 
-    /// Adaptive reactive-OOM 3D causal Video VAE decode backed by `strassen::adaptive::run_adaptive`:
-    /// tries `(Full, Full)` first for maximum throughput on 48–96 GB GPUs, and steps down
-    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256)` on `OutOfMemory`
-    /// with zero hardcoded VRAM threshold ladders!
-    pub fn decode_denormalized_host_f32_adaptive(
+    /// Decode a denormalized host 5D latent `[B, C, F, H, W]` at one concrete
+    /// `(temporal_chunk, spatial_tile)` configuration directly into interleaved host RGB8
+    /// `[B, T, H, W, 3]`, converting `[-1, 1] -> [0, 255]` on GPU (`nchw_to_rgb8`) before D2H!
+    #[allow(clippy::too_many_arguments)]
+    fn decode_denormalized_host_rgb8_once(
         &self,
         ctx: &StepCtx,
         latents_host: &[f32],
         shape: [usize; 5],
         dtype: DType,
         causal: Option<bool>,
-    ) -> Result<([usize; 5], Vec<f32>)> {
+        temporal_spec: Option<(usize, usize)>,
+        spatial_tile: Ltx25VideoTileConfig,
+    ) -> strassen::Result<([usize; 5], Vec<u8>)> {
+        let [b, _c, f, h, w] = shape;
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_c = self.config.out_channels;
+        let out_t = (f - 1) * t_ratio + 1;
+        let px_hw = (h * s_ratio) * (w * s_ratio);
+        let mut rgb8_out = vec![0u8; b * out_t * px_hw * out_c];
+        let out_shape = self.decode_denormalized_chunks_streaming(
+            ctx,
+            latents_host,
+            shape,
+            dtype,
+            causal,
+            temporal_spec,
+            spatial_tile,
+            |s, emit_view, written_t| {
+                Self::write_nchw_chunk_to_host_rgb8(s, emit_view, &mut rgb8_out, out_t, written_t)
+            },
+        )?;
+        Ok((out_shape, rgb8_out))
+    }
+
+    fn validate_host_latent_input(&self, latents_host: &[f32], shape: [usize; 5]) -> Result<()> {
         let [b, c, f, h, w] = shape;
         if c != self.config.latent_channels {
             return Err(Ltx25Error::Config(format!(
@@ -3069,11 +3792,27 @@ impl AutoencoderKLLTX2Video {
                 shape
             )));
         }
+        Ok(())
+    }
 
+    /// Proactive-VRAM + adaptive-OOM-safety-net 3D causal Video VAE decode returning host FP32
+    /// `[B, 3, T, H, W]`: reclaims evictable DiT `StreamTail` weights as needed, picks the largest
+    /// chunk/tile plan that fits live free VRAM BEFORE launching chunk 0, blends temporal seams on
+    /// GPU, and transfers only emitted frames in BF16 bytes (2× smaller than FP32 D2H).
+    pub fn decode_denormalized_host_f32_adaptive(
+        &self,
+        ctx: &StepCtx,
+        latents_host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+        causal: Option<bool>,
+    ) -> Result<([usize; 5], Vec<f32>)> {
+        self.validate_host_latent_input(latents_host, shape)?;
+        let [b, c, f, h, w] = shape;
         let s_ratio = self.config.spatial_compression_ratio();
         let sample_h = h * s_ratio;
         let sample_w = w * s_ratio;
-        let initial_level = Ltx25DecodeLevel::initial_for_shape(f, sample_h, sample_w, s_ratio);
+        let initial_level = self.prepare_vram_and_select_level(ctx, f, h, w, dtype);
         let site_key = format!("ltx25_video_vae_decode:{}x{}x{}x{}x{}", b, c, f, h, w);
 
         Ok(ctx.engine().run_adaptive(
@@ -3083,6 +3822,45 @@ impl AutoencoderKLLTX2Video {
             |lvl| {
                 let (temporal_spec, spatial_tile) = lvl.resolve(f, sample_h, sample_w, s_ratio);
                 self.decode_denormalized_host_f32_once(
+                    ctx,
+                    latents_host,
+                    shape,
+                    dtype,
+                    causal,
+                    temporal_spec,
+                    spatial_tile,
+                )
+            },
+        )?)
+    }
+
+    /// Proactive-VRAM + adaptive-OOM-safety-net 3D causal Video VAE decode returning interleaved
+    /// host RGB8 `[B, T, H, W, 3]` ready directly for MP4 muxing: reclaims evictable DiT weights,
+    /// selects the largest fitting plan upfront, runs temporal blending + `[-1, 1] -> RGB8` on GPU,
+    /// and transfers ONLY 1-byte U8 pixels over PCIe (4× less D2H traffic than FP32, zero CPU loop).
+    pub fn decode_denormalized_host_rgb8_adaptive(
+        &self,
+        ctx: &StepCtx,
+        latents_host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+        causal: Option<bool>,
+    ) -> Result<([usize; 5], Vec<u8>)> {
+        self.validate_host_latent_input(latents_host, shape)?;
+        let [b, c, f, h, w] = shape;
+        let s_ratio = self.config.spatial_compression_ratio();
+        let sample_h = h * s_ratio;
+        let sample_w = w * s_ratio;
+        let initial_level = self.prepare_vram_and_select_level(ctx, f, h, w, dtype);
+        let site_key = format!("ltx25_video_vae_decode_rgb8:{}x{}x{}x{}x{}", b, c, f, h, w);
+
+        Ok(ctx.engine().run_adaptive(
+            site_key,
+            initial_level,
+            |lvl| lvl.step_down(f, sample_h, sample_w, s_ratio),
+            |lvl| {
+                let (temporal_spec, spatial_tile) = lvl.resolve(f, sample_h, sample_w, s_ratio);
+                self.decode_denormalized_host_rgb8_once(
                     ctx,
                     latents_host,
                     shape,
@@ -3922,5 +4700,335 @@ mod tests {
                 "final latent 4 impulse missing at aligned frame {t}: full={full_delta}, chunk={chunk_delta}"
             );
         }
+    }
+
+    #[test]
+    fn proactive_decode_level_selection_fits_10s_720p_with_zero_oom_retries_across_vram_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = Ltx25VideoVaeConfig::ltx25();
+        let loader = WeightLoader::manifest();
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+
+        // 10s 720p (`1280x704`, 241 frames -> latent `[1, 128, 31, 22, 40]`).
+        let (f, h, w) = (31, 22, 40);
+        let (sample_h, sample_w, s_ratio) = (h * 32, w * 32, 32);
+
+        // Verify strict monotonic `step_down` chain including `QuarterTemporalFullSpatial` for `f = 31`.
+        let mut chain = vec![Ltx25DecodeLevel::initial_for_shape(f, sample_h, sample_w, s_ratio)];
+        while let Some(next) = chain.last().unwrap().step_down(f, sample_h, sample_w, s_ratio) {
+            assert!(next < *chain.last().unwrap());
+            chain.push(next);
+        }
+        assert_eq!(
+            chain,
+            vec![
+                Ltx25DecodeLevel::Full,
+                Ltx25DecodeLevel::HalfTemporalFullSpatial,
+                Ltx25DecodeLevel::QuarterTemporalFullSpatial,
+                Ltx25DecodeLevel::HalfTemporalSpatial512,
+                Ltx25DecodeLevel::Temporal1Spatial512,
+                Ltx25DecodeLevel::Temporal1Spatial256,
+            ]
+        );
+
+        // 32 GB GPU with DiT weights reclaimed (~25 GiB free): selects `Full` untiled on try 0!
+        let lvl_32g = vae.select_decode_level_for_free_vram(f, h, w, DType::Bf16, Some(25 * GIB));
+        assert_eq!(lvl_32g, Ltx25DecodeLevel::Full);
+        assert!(vae.estimate_decode_level_vram_bytes(f, h, w, DType::Bf16, lvl_32g) as u64 <= 25 * GIB);
+
+        // 32 GB GPU with ~14 GiB free (half DiT pinned): selects `HalfTemporalFullSpatial` (2 chunks, zero spatial tiling)!
+        let lvl_14g = vae.select_decode_level_for_free_vram(f, h, w, DType::Bf16, Some(14 * GIB));
+        assert_eq!(lvl_14g, Ltx25DecodeLevel::HalfTemporalFullSpatial);
+        assert!(vae.estimate_decode_level_vram_bytes(f, h, w, DType::Bf16, lvl_14g) as u64 <= 14 * GIB);
+
+        // 6 GiB VRAM cap (~5.5 GiB free): selects `QuarterTemporalFullSpatial` (~4.8 GiB, zero spatial tiling)!
+        let lvl_6g = vae.select_decode_level_for_free_vram(f, h, w, DType::Bf16, Some(5500 * 1024 * 1024));
+        assert_eq!(lvl_6g, Ltx25DecodeLevel::QuarterTemporalFullSpatial);
+        assert!(
+            vae.estimate_decode_level_vram_bytes(f, h, w, DType::Bf16, lvl_6g) as u64
+                <= 5500 * 1024 * 1024
+        );
+
+        // Tight 2 GiB free: proactively drops straight to `Temporal1Spatial512` (zero wasted OOM attempts).
+        let lvl_2g = vae.select_decode_level_for_free_vram(f, h, w, DType::Bf16, Some(2 * GIB));
+        assert_eq!(lvl_2g, Ltx25DecodeLevel::Temporal1Spatial512);
+        assert!(vae.estimate_decode_level_vram_bytes(f, h, w, DType::Bf16, lvl_2g) as u64 <= 2 * GIB);
+    }
+
+    #[test]
+    fn vectorized_blend_v_blend_h_and_blend_t_match_exact_scalar_ramp_bf16_and_f32() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+        let (b, c, t, h, w) = (1, 3, 6, 8, 10);
+        let a_vals: Vec<f32> = (0..(b * c * t * h * w))
+            .map(|i| (((i * 17 + 3) % 37) as f32 - 18.0) * 0.1)
+            .collect();
+        let b_vals: Vec<f32> = (0..(b * c * t * h * w))
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.1)
+            .collect();
+
+        for (label, use_bf16, tol) in [("f32", false, 1e-5f32), ("bf16", true, 2e-2f32)] {
+            let (a, b_t) = if use_bf16 {
+                (
+                    ctx.from_host_f32_as_bf16(&a_vals, [b, c, t, h, w]).unwrap(),
+                    ctx.from_host_f32_as_bf16(&b_vals, [b, c, t, h, w]).unwrap(),
+                )
+            } else {
+                (
+                    ctx.from_host_f32(&a_vals, [b, c, t, h, w]).unwrap(),
+                    ctx.from_host_f32(&b_vals, [b, c, t, h, w]).unwrap(),
+                )
+            };
+            let a_ref = ctx.to_host_f32(&a).unwrap();
+            let b_ref = ctx.to_host_f32(&b_t).unwrap();
+
+            // 1. Vertical blend (axis 3, extent 5).
+            let ext_v = 5usize;
+            let got_v = ctx.to_host_f32(&blend_v(&ctx, &a, &b_t, ext_v).unwrap()).unwrap();
+            for ci in 0..c {
+                for ti in 0..t {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let idx = (((ci * t + ti) * h + y) * w) + x;
+                            let exp = if y < ext_v {
+                                let wb = (y as f32) / (ext_v as f32);
+                                let a_idx = (((ci * t + ti) * h + (h - ext_v + y)) * w) + x;
+                                a_ref[a_idx] * (1.0 - wb) + b_ref[idx] * wb
+                            } else {
+                                b_ref[idx]
+                            };
+                            assert!(
+                                (got_v[idx] - exp).abs() <= tol,
+                                "blend_v ({label}) mismatch at ({ci},{ti},{y},{x}): got={}, exp={exp}",
+                                got_v[idx]
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Horizontal blend (axis 4, extent 6).
+            let ext_h = 6usize;
+            let got_h = ctx.to_host_f32(&blend_h(&ctx, &a, &b_t, ext_h).unwrap()).unwrap();
+            for ci in 0..c {
+                for ti in 0..t {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let idx = (((ci * t + ti) * h + y) * w) + x;
+                            let exp = if x < ext_h {
+                                let wb = (x as f32) / (ext_h as f32);
+                                let a_idx = (((ci * t + ti) * h + y) * w) + (w - ext_h + x);
+                                a_ref[a_idx] * (1.0 - wb) + b_ref[idx] * wb
+                            } else {
+                                b_ref[idx]
+                            };
+                            assert!(
+                                (got_h[idx] - exp).abs() <= tol,
+                                "blend_h ({label}) mismatch at ({ci},{ti},{y},{x}): got={}, exp={exp}",
+                                got_h[idx]
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Temporal blend (axis 2, extent 4).
+            let ext_t = 4usize;
+            let got_t = ctx.to_host_f32(&blend_t(&ctx, &a, &b_t, ext_t).unwrap()).unwrap();
+            for ci in 0..c {
+                for ti in 0..t {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let idx = (((ci * t + ti) * h + y) * w) + x;
+                            let exp = if ti < ext_t {
+                                let wb = (ti as f32) / (ext_t as f32);
+                                let a_idx = (((ci * t + (t - ext_t + ti)) * h + y) * w) + x;
+                                a_ref[a_idx] * (1.0 - wb) + b_ref[idx] * wb
+                            } else {
+                                b_ref[idx]
+                            };
+                            assert!(
+                                (got_t[idx] - exp).abs() <= tol,
+                                "blend_t ({label}) mismatch at ({ci},{ti},{y},{x}): got={}, exp={exp}",
+                                got_t[idx]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ndhwc_decoder_layout_invariance_matches_ncdhw_reference_exact() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+
+        // 1. Primitive bit-exact invariance: `depth_to_space_3d_ndhwc`, `unpatchify_3d_ndhwc`,
+        //    and `per_channel_rms_norm_3d` in NDHWC vs NCDHW.
+        for mode in [
+            Ltx25VideoScaleMode::Spatial,
+            Ltx25VideoScaleMode::Temporal,
+            Ltx25VideoScaleMode::Spatiotemporal,
+        ] {
+            let stride = mode.stride();
+            let (b, c, to, ho, wo) = (1, 3, 2, 2, 3);
+            let c_in = c * mode.stride_product();
+            let data: Vec<f32> = (0..(b * c_in * to * ho * wo))
+                .map(|i| (i as f32) * 0.25 - 4.0)
+                .collect();
+            let x_ncdhw = ctx.from_host_f32(&data, [b, c_in, to, ho, wo]).unwrap();
+            let x_ndhwc = to_layout(&ctx, &x_ncdhw, Layout::Nhwc).unwrap();
+            let y_ncdhw = depth_to_space_3d(&ctx, &x_ncdhw, stride).unwrap();
+            let y_ndhwc_back =
+                to_layout(&ctx, &depth_to_space_3d_ndhwc(&ctx, &x_ndhwc, stride).unwrap(), Layout::Nchw)
+                    .unwrap();
+            assert_eq!(
+                ctx.to_host_f32(&y_ncdhw).unwrap(),
+                ctx.to_host_f32(&y_ndhwc_back).unwrap(),
+                "depth_to_space_3d_ndhwc mismatch for {mode:?}"
+            );
+        }
+
+        let up_data: Vec<f32> = (0..(3 * 16 * 2 * 2 * 3))
+            .map(|i| (i as f32) * 0.125 - 5.0)
+            .collect();
+        let up_ncdhw = ctx.from_host_f32(&up_data, [1, 48, 2, 2, 3]).unwrap();
+        let up_ndhwc = to_layout(&ctx, &up_ncdhw, Layout::Nhwc).unwrap();
+        assert_eq!(
+            ctx.to_host_f32(&unpatchify_3d(&ctx, &up_ncdhw, 4, 1).unwrap()).unwrap(),
+            ctx.to_host_f32(
+                &to_layout(&ctx, &unpatchify_3d_ndhwc(&ctx, &up_ndhwc, 4, 1).unwrap(), Layout::Nchw)
+                    .unwrap()
+            )
+            .unwrap()
+        );
+
+        let rn_data: Vec<f32> = (0..(4 * 2 * 3 * 3))
+            .map(|i| (i as f32) * 0.2 - 3.0)
+            .collect();
+        let rn_ncdhw = ctx.from_host_f32(&rn_data, [1, 4, 2, 3, 3]).unwrap();
+        let rn_ndhwc = to_layout(&ctx, &rn_ncdhw, Layout::Nhwc).unwrap();
+        let rn_ref = ctx
+            .to_host_f32(&per_channel_rms_norm_3d(&ctx, &rn_ncdhw, 1e-8, true).unwrap())
+            .unwrap();
+        let rn_got = ctx
+            .to_host_f32(
+                &to_layout(
+                    &ctx,
+                    &per_channel_rms_norm_3d(&ctx, &rn_ndhwc, 1e-8, true).unwrap(),
+                    Layout::Nchw,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        for (a, b) in rn_ref.iter().zip(rn_got.iter()) {
+            assert!((a - b).abs() < 1e-5, "NDHWC per_channel_rms_norm_3d mismatch: {a} vs {b}");
+        }
+
+        // 2. Full end-to-end decoder NDHWC vs NCDHW parity across both canonical `Zeros` (no
+        //    upsample residual) and `Reflect` (with upsample residual) modes.
+        for (pad_mode, up_res) in [
+            (SpatialPaddingMode::Zeros, vec![false, false]),
+            (SpatialPaddingMode::Reflect, vec![true, true]),
+        ] {
+            let mut cfg = tiny_vae_config();
+            cfg.decoder_spatial_padding_mode = pad_mode;
+            cfg.upsample_residual = up_res;
+            let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 151);
+            let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+            let z_vals: Vec<f32> = (0..(4 * 3 * 3 * 3))
+                .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.08)
+                .collect();
+            let z = ctx.from_host_f32(&z_vals, [1, 4, 3, 3, 3]).unwrap();
+            let got_ndhwc_dec = ctx
+                .to_host_f32(&vae.decode_denormalized_untiled(&ctx, &z, None).unwrap())
+                .unwrap();
+            let ref_ncdhw_dec = ctx
+                .to_host_f32(&vae.decode_denormalized_untiled_ncdhw_ref(&ctx, &z, None).unwrap())
+                .unwrap();
+            let max_diff = got_ndhwc_dec
+                .iter()
+                .zip(ref_ncdhw_dec.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "full NDHWC decoder diverged from NCDHW reference ({pad_mode:?}): max_diff={max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_denormalized_host_rgb8_adaptive_matches_f32_to_rgb8_untiled_and_chunked() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut cfg = tiny_vae_config();
+        cfg.upsample_residual = vec![false, false];
+        cfg.decoder_spatial_padding_mode = SpatialPaddingMode::Zeros;
+        cfg.tiling.enabled = false;
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 211);
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+
+        let shape = [1, 4, 5, 2, 2];
+        let z_host: Vec<f32> = (0..(4 * 5 * 2 * 2))
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.06)
+            .collect();
+        let untiled_spatial = Ltx25VideoTileConfig {
+            enabled: false,
+            ..Ltx25VideoTileConfig::default()
+        };
+
+        let f32_nchw_to_rgb8 = |vals: &[f32], shp: [usize; 5]| -> Vec<u8> {
+            let [_b, _c, t, h, w] = shp;
+            let hw = h * w;
+            let thw = t * hw;
+            let mut out = Vec::with_capacity(thw * 3);
+            for ti in 0..t {
+                for p in 0..hw {
+                    for ci in 0..3 {
+                        let v = vals[ci * thw + ti * hw + p];
+                        out.push(((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Untiled BF16 path.
+        let (f32_shape, f32_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_host, shape, DType::Bf16, None)
+            .unwrap();
+        let (rgb_shape, rgb_px) = vae
+            .decode_denormalized_host_rgb8_adaptive(&ctx, &z_host, shape, DType::Bf16, None)
+            .unwrap();
+        assert_eq!(rgb_shape, f32_shape);
+        assert_eq!(rgb_px, f32_nchw_to_rgb8(&f32_px, f32_shape));
+
+        // 2. Temporally chunked BF16 path (`Some((2, 1))`, GPU `blend_t` + emit-only D2H).
+        let (c_f32_shape, c_f32_px) = vae
+            .decode_denormalized_host_f32_once(
+                &ctx,
+                &z_host,
+                shape,
+                DType::Bf16,
+                None,
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
+        let (c_rgb_shape, c_rgb_px) = vae
+            .decode_denormalized_host_rgb8_once(
+                &ctx,
+                &z_host,
+                shape,
+                DType::Bf16,
+                None,
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
+        assert_eq!(c_rgb_shape, c_f32_shape);
+        assert_eq!(c_rgb_px, f32_nchw_to_rgb8(&c_f32_px, c_f32_shape));
     }
 }

@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "cuda")]
+use crate::ops::gpu as gpu_ops;
+#[cfg(feature = "cuda")]
+use crate::raw_tensor::TensorView;
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::{
@@ -548,6 +552,436 @@ impl RMSNorm {
         ctx.engine().upload_into_tensor_bytes(&fp8_out, &fp8_bytes)?;
         ctx.engine().write_tensor_f32_cpu(&row_scales, &scales)?;
         Ok((fp8_out, row_scales))
+    }
+
+    /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation + regular Hadamard-256
+    /// rotation + per-row INT8 quantization (`#5260` GQ-2 / `cr-389`): returns
+    /// `(int8_out [..., dim] I8, row_scales [rows] F32)` directly consumable by
+    /// [`crate::v1::nn::Linear::forward_prequantized_int8_into`].
+    ///
+    /// On CUDA uses `residual_rms_norm_adaln_quantize_int8` when exported by the sidecar,
+    /// executing in a single pass with zero intermediate BF16 HBM write. Otherwise transparently
+    /// falls back to [`Self::forward_residual_adaln`] + `quantize_int8_convrot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_residual_adaln_int8(
+        &self,
+        ctx: &StepCtx,
+        residual: &mut Tensor,
+        x: &Tensor,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        residual.validate_live()?;
+        x.validate_live()?;
+        if residual.ndim() == 0 {
+            return Err(Error::Config(
+                "RMSNorm::forward_residual_adaln_int8 requires rank >= 1".into(),
+            ));
+        }
+        if residual.shape() != x.shape() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln_int8 residual shape {:?} != x shape {:?}",
+                residual.shape(),
+                x.shape()
+            )));
+        }
+        let cols = residual.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln_int8 last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        if cols == 0 || !cols.is_multiple_of(256) {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln_int8 requires last dim divisible by 256 (got {cols})"
+            )));
+        }
+        let rows = residual.numel() / cols;
+        if rows == 0 {
+            let int8_out = ctx.alloc(residual.dim_vec(), DType::I8)?;
+            let row_scales = ctx.alloc([0], DType::F32)?;
+            return Ok((int8_out, row_scales));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let int8_out = ctx.alloc(residual.dim_vec(), DType::I8)?;
+            let row_scales = ctx.alloc([rows], DType::F32)?;
+            let weight_ok = self.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16);
+            let gate_ok = gate.is_none_or(|g| g.dtype() == DType::Bf16);
+            let shift_ok = shift.is_none_or(|sh| sh.dtype() == DType::Bf16);
+            let scale_ok = scale.is_none_or(|sc| sc.dtype() == DType::Bf16);
+            if fused_blocks_enabled()
+                && residual.dtype() == DType::Bf16
+                && x.dtype() == DType::Bf16
+                && residual.is_contiguous()
+                && cuda.ops().has_fused_residual_rmsnorm_adaln_int8()
+                && weight_ok
+                && gate_ok
+                && shift_ok
+                && scale_ok
+                && rows <= i32::MAX as usize
+                && cols <= i32::MAX as usize
+            {
+                let (_g_rows, rows_per_gate) = match gate {
+                    Some(g) => {
+                        g.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_int8(gate)",
+                            rows,
+                            cols,
+                            g,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (shift_rows, rows_per_shift) = match shift {
+                    Some(sh) => {
+                        sh.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_int8(shift)",
+                            rows,
+                            cols,
+                            sh,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (scale_rows, rows_per_scale) = match scale {
+                    Some(sc) => {
+                        sc.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_int8(scale)",
+                            rows,
+                            cols,
+                            sc,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                    return Err(Error::Config(format!(
+                        "RMSNorm::forward_residual_adaln_int8 shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                    )));
+                }
+                let rows_per_mod = if shift.is_some() {
+                    rows_per_shift
+                } else {
+                    rows_per_scale
+                };
+                let launched = ctx.scope(|s| -> Result<bool> {
+                    let x_c = contiguous(s, x)?;
+                    let g_c = match gate {
+                        Some(g) => Some(contiguous(s, g)?),
+                        None => None,
+                    };
+                    let sh_c = match shift {
+                        Some(sh) => Some(contiguous(s, sh)?),
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => Some(contiguous(s, sc)?),
+                        None => None,
+                    };
+                    let res_va = cuda.resolve_va(residual)?;
+                    let int8_va = cuda.resolve_va(&int8_out)?;
+                    let scales_va = cuda.resolve_va(&row_scales)?;
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let g_va = match &g_c {
+                        Some(g) => Some(cuda.resolve_va(g)?),
+                        None => None,
+                    };
+                    let w_va = match &self.weight {
+                        Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    let aligned_ok = res_va.is_multiple_of(16)
+                        && x_va.is_multiple_of(16)
+                        && g_va.is_none_or(|p| p.is_multiple_of(16))
+                        && w_va.is_none_or(|p| p.is_multiple_of(16))
+                        && sh_va.is_none_or(|p| p.is_multiple_of(16))
+                        && sc_va.is_none_or(|p| p.is_multiple_of(16))
+                        && int8_va.is_multiple_of(8);
+                    if !aligned_ok {
+                        return Ok(false);
+                    }
+                    let g_mode = match gate_mode {
+                        GateMode::Linear => 0i32,
+                        GateMode::Tanh => 1i32,
+                    };
+                    cuda.ops().fused_residual_rmsnorm_adaln_int8(
+                        Some(res_va),
+                        int8_va,
+                        scales_va,
+                        None,
+                        res_va,
+                        x_va,
+                        g_va,
+                        w_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        rows_per_mod,
+                        g_mode,
+                        self.zero_center,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    s.note_op_writes(&[&*residual, &int8_out, &row_scales]);
+                    Ok(true)
+                })?;
+                if launched {
+                    return Ok((int8_out, row_scales));
+                }
+            }
+            if !cuda.ops().has_int8_convrot() || cols > 32_768 {
+                return Err(Error::Unsupported(
+                    "CUDA forward_residual_adaln_int8 fallback requires quantize_int8_hadamard or residual_rms_norm_adaln_quantize_int8"
+                        .into(),
+                ));
+            }
+            ctx.scope(|s| {
+                let y = self.forward_residual_adaln(s, residual, x, gate, gate_mode, shift, scale)?;
+                let y_c = contiguous(s, &y)?;
+                let y_view = TensorView::new(cuda.resolve_va(&y_c)?, y_c.dtype(), vec![rows, cols])?;
+                let q_view = TensorView::new(cuda.resolve_va(&int8_out)?, DType::I8, vec![rows, cols])?;
+                let as_view = TensorView::new(cuda.resolve_va(&row_scales)?, DType::F32, vec![rows])?;
+                gpu_ops::quantize_int8_convrot(
+                    cuda.ops(),
+                    s.engine().arch(),
+                    &y_view,
+                    &q_view,
+                    &as_view,
+                    None,
+                    cuda.compute_stream(),
+                )?;
+                s.note_op_writes(&[&int8_out, &row_scales]);
+                Ok(())
+            })?;
+            return Ok((int8_out, row_scales));
+        }
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return Err(Error::Unsupported(
+                "Metal backend does not support fused INT8 residual+RMSNorm+AdaLN; use forward_residual_adaln"
+                    .into(),
+            ));
+        }
+
+        // Exact CPU reference path matching `residual_rms_norm_adaln_quantize_int8`.
+        let y = self.forward_residual_adaln(ctx, residual, x, gate, gate_mode, shift, scale)?;
+        let y_vals = ctx.engine().read_tensor_f32_cpu(&y)?;
+        let (int8_bytes, scales) = quantize_int8_h256_cpu(&y_vals, rows, cols);
+        let int8_out = ctx.alloc(residual.dim_vec(), DType::I8)?;
+        let row_scales = ctx.alloc([rows], DType::F32)?;
+        ctx.engine().upload_into_tensor_bytes(&int8_out, &int8_bytes)?;
+        ctx.engine().write_tensor_f32_cpu(&row_scales, &scales)?;
+        ctx.note_op_writes(&[&int8_out, &row_scales]);
+        Ok((int8_out, row_scales))
+    }
+
+    /// Fused RMSNorm + optional AdaLN modulation + regular Hadamard-256 rotation + per-row INT8
+    /// quantization (`#5260` GQ-2 / `cr-389`): returns
+    /// `(int8_out [..., dim] I8, row_scales [rows] F32)` directly consumable by
+    /// [`crate::v1::nn::Linear::forward_prequantized_int8`] / `forward_prequantized_int8_into`
+    /// (e.g. shared across Q, K, V projections with zero intermediate BF16 write).
+    pub fn forward_adaln_int8(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config(
+                "RMSNorm::forward_adaln_int8 requires rank >= 1".into(),
+            ));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_adaln_int8 last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        if cols == 0 || !cols.is_multiple_of(256) {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_adaln_int8 requires last dim divisible by 256 (got {cols})"
+            )));
+        }
+        let rows = x.numel() / cols;
+        if rows == 0 {
+            let int8_out = ctx.alloc(x.dim_vec(), DType::I8)?;
+            let row_scales = ctx.alloc([0], DType::F32)?;
+            return Ok((int8_out, row_scales));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let int8_out = ctx.alloc(x.dim_vec(), DType::I8)?;
+            let row_scales = ctx.alloc([rows], DType::F32)?;
+            let weight_ok = self.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16);
+            let shift_ok = shift.is_none_or(|sh| sh.dtype() == DType::Bf16);
+            let scale_ok = scale.is_none_or(|sc| sc.dtype() == DType::Bf16);
+            if fused_blocks_enabled()
+                && x.dtype() == DType::Bf16
+                && cuda.ops().has_fused_rmsnorm_adaln_int8()
+                && weight_ok
+                && shift_ok
+                && scale_ok
+                && rows <= i32::MAX as usize
+                && cols <= i32::MAX as usize
+            {
+                let (shift_rows, rows_per_shift) = match shift {
+                    Some(sh) => {
+                        sh.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_adaln_int8(shift)",
+                            rows,
+                            cols,
+                            sh,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (scale_rows, rows_per_scale) = match scale {
+                    Some(sc) => {
+                        sc.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_adaln_int8(scale)",
+                            rows,
+                            cols,
+                            sc,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                    return Err(Error::Config(format!(
+                        "RMSNorm::forward_adaln_int8 shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                    )));
+                }
+                let rows_per_mod = if shift.is_some() {
+                    rows_per_shift
+                } else {
+                    rows_per_scale
+                };
+                let launched = ctx.scope(|s| -> Result<bool> {
+                    let x_c = contiguous(s, x)?;
+                    let sh_c = match shift {
+                        Some(sh) => Some(contiguous(s, sh)?),
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => Some(contiguous(s, sc)?),
+                        None => None,
+                    };
+                    let int8_va = cuda.resolve_va(&int8_out)?;
+                    let scales_va = cuda.resolve_va(&row_scales)?;
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let w_va = match &self.weight {
+                        Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    let aligned_ok = x_va.is_multiple_of(16)
+                        && w_va.is_none_or(|p| p.is_multiple_of(16))
+                        && sh_va.is_none_or(|p| p.is_multiple_of(16))
+                        && sc_va.is_none_or(|p| p.is_multiple_of(16))
+                        && int8_va.is_multiple_of(8);
+                    if !aligned_ok {
+                        return Ok(false);
+                    }
+                    cuda.ops().fused_rmsnorm_adaln_int8(
+                        int8_va,
+                        scales_va,
+                        None,
+                        x_va,
+                        w_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_mod,
+                        self.zero_center,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    s.note_op_writes(&[&int8_out, &row_scales]);
+                    Ok(true)
+                })?;
+                if launched {
+                    return Ok((int8_out, row_scales));
+                }
+            }
+            if !cuda.ops().has_int8_convrot() || cols > 32_768 {
+                return Err(Error::Unsupported(
+                    "CUDA forward_adaln_int8 fallback requires quantize_int8_hadamard or rms_norm_adaln_quantize_int8"
+                        .into(),
+                ));
+            }
+            ctx.scope(|s| {
+                let y = self.forward_impl(s, x, shift, scale)?;
+                let y_c = contiguous(s, &y)?;
+                let y_view = TensorView::new(cuda.resolve_va(&y_c)?, y_c.dtype(), vec![rows, cols])?;
+                let q_view = TensorView::new(cuda.resolve_va(&int8_out)?, DType::I8, vec![rows, cols])?;
+                let as_view = TensorView::new(cuda.resolve_va(&row_scales)?, DType::F32, vec![rows])?;
+                gpu_ops::quantize_int8_convrot(
+                    cuda.ops(),
+                    s.engine().arch(),
+                    &y_view,
+                    &q_view,
+                    &as_view,
+                    None,
+                    cuda.compute_stream(),
+                )?;
+                s.note_op_writes(&[&int8_out, &row_scales]);
+                Ok(())
+            })?;
+            return Ok((int8_out, row_scales));
+        }
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return Err(Error::Unsupported(
+                "Metal backend does not support fused INT8 RMSNorm+AdaLN; use forward_adaln".into(),
+            ));
+        }
+
+        // Exact CPU reference path matching `rms_norm_adaln_quantize_int8`.
+        let y = self.forward_impl(ctx, x, shift, scale)?;
+        let y_vals = ctx.engine().read_tensor_f32_cpu(&y)?;
+        let (int8_bytes, scales) = quantize_int8_h256_cpu(&y_vals, rows, cols);
+        let int8_out = ctx.alloc(x.dim_vec(), DType::I8)?;
+        let row_scales = ctx.alloc([rows], DType::F32)?;
+        ctx.engine().upload_into_tensor_bytes(&int8_out, &int8_bytes)?;
+        ctx.engine().write_tensor_f32_cpu(&row_scales, &scales)?;
+        ctx.note_op_writes(&[&int8_out, &row_scales]);
+        Ok((int8_out, row_scales))
     }
 
     fn forward_impl(
@@ -2961,6 +3395,60 @@ fn f32_to_fp8_e4m3fn_cpu(x: f32) -> u8 {
     sign | ((exp as u8) << 3) | ((mant & 7) as u8)
 }
 
+/// Unnormalized regular Hadamard-256 transform (`H4^4`), symmetric & self-inverse up to `1 / 16`,
+/// matching `residual_rms_norm_adaln_quantize.cu` (`h256_rotate_values`) and
+/// `tensorfs-tools`'s `int8.convrot` weight encoder bit-for-bit.
+pub(crate) fn hadamard256_f64(block: &mut [f64; 256]) {
+    for stride in [64, 16, 4, 1] {
+        for group in block.chunks_exact_mut(stride * 4) {
+            for offset in 0..stride {
+                let a = group[offset];
+                let b = group[offset + stride];
+                let c = group[offset + 2 * stride];
+                let d = group[offset + 3 * stride];
+                group[offset] = a + b + c - d;
+                group[offset + stride] = a + b - c + d;
+                group[offset + 2 * stride] = a - b + c + d;
+                group[offset + 3 * stride] = b + c + d - a;
+            }
+        }
+    }
+}
+
+/// CPU reference regular Hadamard-256 rotation + symmetric per-row INT8 quantization
+/// (`row_scale = (amax / 127.0).max(1e-12)`), matching `quantize_int8_hadamard` / `#5260`.
+fn quantize_int8_h256_cpu(vals: &[f32], rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
+    debug_assert_eq!(vals.len(), rows * cols);
+    debug_assert!(cols.is_multiple_of(256));
+    let mut int8_bytes = vec![0u8; rows * cols];
+    let mut scales = vec![1e-12f32; rows];
+    let mut rotated = vec![0.0f64; cols];
+    for r in 0..rows {
+        let row = &vals[r * cols..(r + 1) * cols];
+        for (dst, &src) in rotated.iter_mut().zip(row.iter()) {
+            *dst = f64::from(src);
+        }
+        for chunk in rotated.chunks_exact_mut(256) {
+            let block: &mut [f64; 256] = chunk.try_into().expect("256-element H256 chunk");
+            hadamard256_f64(block);
+        }
+        let mut amax = 0.0f64;
+        for v in &mut rotated {
+            *v *= 0.0625;
+            amax = amax.max(v.abs());
+        }
+        let row_scale = ((amax / 127.0) as f32).max(1e-12f32);
+        scales[r] = row_scale;
+        let inv_scale = 1.0f64 / f64::from(row_scale);
+        let out_row = &mut int8_bytes[r * cols..(r + 1) * cols];
+        for (dst, &v) in out_row.iter_mut().zip(rotated.iter()) {
+            let q = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+            *dst = q as u8;
+        }
+    }
+    (int8_bytes, scales)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LayerNorm, RMSNorm};
@@ -3135,5 +3623,150 @@ mod tests {
             cursor_before_ln,
             "LayerNorm::forward_adaln_opt_into leaked scratch bytes for non-contiguous input"
         );
+    }
+
+    #[test]
+    fn rmsnorm_forward_residual_and_plain_adaln_int8_match_unfused_reference() {
+        use super::{GateMode, hadamard256_f64};
+
+        let cols = 512usize;
+        let rows = 6usize;
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 31);
+        let norm_w = loader.rms_norm("norm_w", cols, 1e-6).unwrap();
+        let norm_zc = loader.rms_norm_zero_center("norm_zc", cols, 1e-6).unwrap();
+        let norm_plain = RMSNorm::no_affine(cols, 1e-6);
+
+        let ctx = StepCtx::new(8 * 1024 * 1024);
+        ctx.begin_step();
+
+        let r_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.06)
+            .collect();
+        let x_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let gate_f32: Vec<f32> = (0..cols)
+            .map(|i| (((i * 7 + 3) % 17) as f32 - 8.0) * 0.08)
+            .collect();
+        let shift_f32: Vec<f32> = (0..cols)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.04)
+            .collect();
+        let scale_f32: Vec<f32> = (0..cols)
+            .map(|i| (((i * 11 + 2) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+
+        let x = ctx.from_host_f32_as_bf16(&x_f32, [rows, cols]).unwrap();
+        let gate = ctx.from_host_f32_as_bf16(&gate_f32, [1, cols]).unwrap();
+        let shift = ctx.from_host_f32_as_bf16(&shift_f32, [1, cols]).unwrap();
+        let scale = ctx.from_host_f32_as_bf16(&scale_f32, [1, cols]).unwrap();
+
+        let dequant_h256 = |q_bytes: &[u8], scales: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let mut row_f64: Vec<f64> = q_bytes[r * cols..(r + 1) * cols]
+                    .iter()
+                    .map(|&b| f64::from(b as i8) * f64::from(scales[r]))
+                    .collect();
+                for chunk in row_f64.chunks_exact_mut(256) {
+                    let block: &mut [f64; 256] = chunk.try_into().unwrap();
+                    hadamard256_f64(block);
+                }
+                for c in 0..cols {
+                    out[r * cols + c] = (row_f64[c] * 0.0625) as f32;
+                }
+            }
+            out
+        };
+
+        for (name, norm) in [
+            ("affine", &norm_w),
+            ("zero_center", &norm_zc),
+            ("no_affine", &norm_plain),
+        ] {
+            // 1. Plain `forward_adaln_int8` vs `forward_adaln`.
+            let expected_plain = ctx
+                .to_host_f32(&norm.forward_adaln(&ctx, &x, &shift, &scale).unwrap())
+                .unwrap();
+            let (q_plain, s_plain) = norm
+                .forward_adaln_int8(&ctx, &x, Some(&shift), Some(&scale))
+                .unwrap();
+            assert_eq!(q_plain.shape(), &[rows, cols]);
+            assert_eq!(q_plain.dtype(), DType::I8);
+            assert_eq!(s_plain.shape(), &[rows]);
+            assert_eq!(s_plain.dtype(), DType::F32);
+            let got_plain = dequant_h256(
+                &ctx.to_host_bytes(&q_plain).unwrap(),
+                &ctx.to_host_f32(&s_plain).unwrap(),
+            );
+            let max_err_plain = expected_plain
+                .iter()
+                .zip(got_plain.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err_plain < 0.05,
+                "forward_adaln_int8 reconstruction max_err={max_err_plain} for {name}"
+            );
+
+            // 2. Residual `forward_residual_adaln_int8` vs `forward_residual_adaln` (Linear & Tanh gates).
+            for gmode in [GateMode::Linear, GateMode::Tanh] {
+                let mut res_ref = ctx.from_host_f32_as_bf16(&r_f32, [rows, cols]).unwrap();
+                let mut res_got = ctx.from_host_f32_as_bf16(&r_f32, [rows, cols]).unwrap();
+                let expected_res_y = ctx
+                    .to_host_f32(
+                        &norm
+                            .forward_residual_adaln(
+                                &ctx,
+                                &mut res_ref,
+                                &x,
+                                Some(&gate),
+                                gmode,
+                                Some(&shift),
+                                Some(&scale),
+                            )
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let (q_res, s_res) = norm
+                    .forward_residual_adaln_int8(
+                        &ctx,
+                        &mut res_got,
+                        &x,
+                        Some(&gate),
+                        gmode,
+                        Some(&shift),
+                        Some(&scale),
+                    )
+                    .unwrap();
+                // Updated residual must match bit-for-bit.
+                assert_eq!(
+                    ctx.to_host_f32(&res_ref).unwrap(),
+                    ctx.to_host_f32(&res_got).unwrap(),
+                    "updated residual mismatch for {name}/{gmode:?}"
+                );
+                let got_res_y = dequant_h256(
+                    &ctx.to_host_bytes(&q_res).unwrap(),
+                    &ctx.to_host_f32(&s_res).unwrap(),
+                );
+                let max_err_res = expected_res_y
+                    .iter()
+                    .zip(got_res_y.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err_res < 0.05,
+                    "forward_residual_adaln_int8 reconstruction max_err={max_err_res} for {name}/{gmode:?}"
+                );
+            }
+        }
+
+        // Validation guard: cols not divisible by 256 must fail loudly.
+        let bad_norm = RMSNorm::no_affine(128, 1e-6);
+        let bad_x = ctx.alloc([2, 128], DType::Bf16).unwrap();
+        let mut bad_r = ctx.alloc([2, 128], DType::Bf16).unwrap();
+        assert!(bad_norm.forward_adaln_int8(&ctx, &bad_x, None, None).is_err());
+        assert!(bad_norm
+            .forward_residual_adaln_int8(&ctx, &mut bad_r, &bad_x, None, GateMode::Linear, None, None)
+            .is_err());
     }
 }

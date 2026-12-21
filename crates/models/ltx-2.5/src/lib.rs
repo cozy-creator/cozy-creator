@@ -105,9 +105,9 @@ pub use video_vae::{
     LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_STRIDE_WIDTH, LTX25_VIDEO_VAE_ENCODER_TENSOR_COUNT,
     LTX25_VIDEO_VAE_STATS_TENSOR_COUNT, LTX25_VIDEO_VAE_TENSOR_COUNT, Ltx25DecodeLevel,
     Ltx25VideoScaleMode, Ltx25VideoTileConfig, Ltx25VideoVaeConfig, SpatialPaddingMode, blend_h,
-    blend_v,
-    denormalize_latents_5d, depth_to_space_3d, looks_like_ltx25_video_vae_component,
-    normalize_latents_5d, patchify_3d, per_channel_rms_norm_3d, space_to_depth_3d, unpatchify_3d,
+    blend_t, blend_v, denormalize_latents_5d, depth_to_space_3d, depth_to_space_3d_ndhwc,
+    looks_like_ltx25_video_vae_component, normalize_latents_5d, patchify_3d,
+    per_channel_rms_norm_3d, space_to_depth_3d, unpatchify_3d, unpatchify_3d_ndhwc,
 };
 pub use vocoder::{
     LTX25_VOCODER_BASE_TENSOR_COUNT, LTX25_VOCODER_BWE_TENSOR_COUNT,
@@ -1060,8 +1060,9 @@ impl Ltx25Model {
     /// Single-source-of-truth weight manifest derived directly from `Ltx25Weights::load`.
     pub fn manifest(&self) -> WeightManifest {
         let loader = WeightLoader::manifest();
-        runner::Ltx25Weights::load(&self.config, &loader).expect("valid Ltx25Config manifest");
-        loader.finish_manifest()
+        runner::Ltx25Weights::load(&self.config, &loader)
+            .expect("valid Ltx25Config manifest")
+            .manifest
     }
 
     pub fn variant_name(&self) -> String {

@@ -518,12 +518,51 @@ impl MossDiTBlock {
         })
     }
 
-    /// Fused attention gated residual + `norm2` AdaLN (+ direct rowwise FP8 E4M3 quantize when
-    /// `ffn_up_gate` runs on `Fp8Rowwise` with zero active runtime LoRAs) -> `ffn_up_gate` GEMM.
+    /// Fused `norm1` AdaLN + Q/K/V projections: when all three projections accept pre-rotated
+    /// INT8 activations (`#5260` GQ-2, zero active LoRAs), runs one single `norm1.forward_adaln_int8`
+    /// kernel and feeds the shared `(int8_act, row_scales)` directly into `proj_q`, `proj_k`, and
+    /// `proj_v` with zero intermediate BF16 round-trip or separate `rotate_quantize` launch.
+    fn norm1_adaln_qkv(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: &Tensor,
+        scale: &Tensor,
+    ) -> strassen::Result<(Tensor, Tensor, Tensor)> {
+        let rows = x.dim(0)?;
+        if self.proj_q.accepts_prequantized_int8_only(ctx, rows)
+            && self.proj_k.accepts_prequantized_int8_only(ctx, rows)
+            && self.proj_v.accepts_prequantized_int8_only(ctx, rows)
+        {
+            let (int8_act, row_scales) =
+                self.norm1
+                    .forward_adaln_int8(ctx, x, Some(shift), Some(scale))?;
+            let out_dtype = x.dtype();
+            let q = self
+                .proj_q
+                .forward_prequantized_int8(ctx, &int8_act, &row_scales, out_dtype)?;
+            let k = self
+                .proj_k
+                .forward_prequantized_int8(ctx, &int8_act, &row_scales, out_dtype)?;
+            let v = self
+                .proj_v
+                .forward_prequantized_int8(ctx, &int8_act, &row_scales, out_dtype)?;
+            return Ok((q, k, v));
+        }
+        let norm_a = self.norm1.forward_adaln(ctx, x, shift, scale)?;
+        let q = self.proj_q.forward(ctx, &norm_a)?;
+        let k = self.proj_k.forward(ctx, &norm_a)?;
+        let v = self.proj_v.forward(ctx, &norm_a)?;
+        Ok((q, k, v))
+    }
+
+    /// Fused attention gated residual + `norm2` AdaLN (+ direct rowwise FP8 E4M3 or H256 INT8
+    /// quantize when `ffn_up_gate` runs on `Fp8Rowwise` / `Int8ConvRot` / `W4A8ConvRot` with zero
+    /// active runtime LoRAs) -> `ffn_up_gate` GEMM.
     ///
     /// Eliminates the redundant `hidden` read/write between attention residual and `norm2`, and on
-    /// `Fp8Rowwise` without LoRAs eliminates the intermediate BF16 `norm_f` buffer and separate
-    /// FP8 quantization launch completely (`cr-370`).
+    /// `Fp8Rowwise` / INT8 lanes without LoRAs eliminates the intermediate BF16 `norm_f` buffer and
+    /// separate quantization launch completely (`cr-370`, `#5260` GQ-2).
     #[allow(clippy::too_many_arguments)]
     fn norm2_residual_ffn_up_gate_into(
         &self,
@@ -549,6 +588,20 @@ impl MossDiTBlock {
             return self
                 .ffn_up_gate
                 .forward_prequantized_fp8_into(ctx, &fp8_act, &row_scales, out);
+        }
+        if self.ffn_up_gate.accepts_prequantized_int8_only(ctx, rows) {
+            let (int8_act, row_scales) = self.norm2.forward_residual_adaln_int8(
+                ctx,
+                hidden,
+                attn_proj,
+                Some(attn_gate),
+                GateMode::Linear,
+                Some(ffn_shift),
+                Some(ffn_scale),
+            )?;
+            return self
+                .ffn_up_gate
+                .forward_prequantized_int8_into(ctx, &int8_act, &row_scales, out);
         }
         let norm_f = self.norm2.forward_residual_adaln(
             ctx,
@@ -592,19 +645,11 @@ impl MossDiTBlock {
                 |s, ug_out| {
                     let o = s.scoped_out([seq, d], hidden.dtype(), |o_s, o_out| {
                         let attn_out = o_s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
-                            let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                            let mut q = self
-                                .proj_q
-                                .forward(in_s, &norm_a)?
-                                .view([1, seq, h, hd])?;
-                            let mut k = self
-                                .proj_k
-                                .forward(in_s, &norm_a)?
-                                .view([1, seq, h, hd])?;
-                            let v = self
-                                .proj_v
-                                .forward(in_s, &norm_a)?
-                                .view([1, seq, h, hd])?;
+                            let (q_lin, k_lin, v_lin) =
+                                self.norm1_adaln_qkv(in_s, hidden, &m[0], &m[1])?;
+                            let mut q = q_lin.view([1, seq, h, hd])?;
+                            let mut k = k_lin.view([1, seq, h, hd])?;
+                            let v = v_lin.view([1, seq, h, hd])?;
                             rope.apply_qk_in_place(
                                 in_s,
                                 &mut q,
@@ -686,11 +731,8 @@ impl MossDiTBlock {
                     let o = s.scoped_out([total_seq, d], joint_packed.dtype(), |o_s, o_out| {
                         let attn_out =
                             o_s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
-                                let norm_a =
-                                    self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                                let q_all = self.proj_q.forward(in_s, &norm_a)?;
-                                let k_all = self.proj_k.forward(in_s, &norm_a)?;
-                                let v_all = self.proj_v.forward(in_s, &norm_a)?;
+                                let (q_all, k_all, v_all) =
+                                    self.norm1_adaln_qkv(in_s, joint_packed, &m[0], &m[1])?;
 
                                 if same_seq_and_rope && s_cond == s_uncond {
                                     let mut q = q_all.view([2, s_cond, h, hd])?;
@@ -1743,6 +1785,111 @@ mod noise_unit_tests {
         assert!(
             max_abs > 2.0,
             "expected Gaussian tails > 2.0, got max_abs={max_abs}"
+        );
+    }
+
+    #[test]
+    fn moss_dit_block_prequantized_int8_norm1_and_norm2_match_bf16_reference() {
+        use strassen::QuantLane;
+
+        let mut cfg = MossImageConfig::moss_image();
+        cfg.dim = 256;
+        cfg.num_heads = 4;
+        cfg.head_dim = 64;
+        cfg.ffn_dim = 256;
+        cfg.num_layers = 1;
+
+        let loader = WeightLoader::synthetic(QuantLane::Int8ConvRot, 107);
+        let block = MossDiTBlock::load(&cfg, &loader.pp("layers.0")).unwrap();
+
+        let ctx = StepCtx::new(8 * 1024 * 1024);
+        ctx.begin_step();
+        let seq = 4usize;
+        let d = cfg.dim;
+
+        let h_f32: Vec<f32> = (0..(seq * d))
+            .map(|i| (((i * 19 + 5) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let o_f32: Vec<f32> = (0..(seq * d))
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        let m_f32: Vec<f32> = (0..(6 * d))
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+
+        let hidden = ctx.from_host_f32_as_bf16(&h_f32, [seq, d]).unwrap();
+        let attn_proj = ctx.from_host_f32_as_bf16(&o_f32, [seq, d]).unwrap();
+        let mod_t = ctx.from_host_f32_as_bf16(&m_f32, [1, 6 * d]).unwrap();
+        let m = mod_t.chunk(6, 1).unwrap();
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += f64::from(x) * f64::from(y);
+                na += f64::from(x) * f64::from(x);
+                nb += f64::from(y) * f64::from(y);
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+
+        // 1. Compare `norm1.forward_adaln_int8` + prequantized Q/K/V vs unfused `norm1_adaln_qkv`.
+        let (ref_q, ref_k, ref_v) = block.norm1_adaln_qkv(&ctx, &hidden, &m[0], &m[1]).unwrap();
+        let (q_act, q_scales) = block
+            .norm1
+            .forward_adaln_int8(&ctx, &hidden, Some(&m[0]), Some(&m[1]))
+            .unwrap();
+        for (label, ref_t, proj) in [
+            ("q", &ref_q, &block.proj_q),
+            ("k", &ref_k, &block.proj_k),
+            ("v", &ref_v, &block.proj_v),
+        ] {
+            let got_t = proj
+                .forward_prequantized_int8(&ctx, &q_act, &q_scales, DType::Bf16)
+                .unwrap();
+            let sim = cos_sim(
+                &ctx.to_host_f32(ref_t).unwrap(),
+                &ctx.to_host_f32(&got_t).unwrap(),
+            );
+            assert!(sim > 0.999, "MOSS norm1->{label} INT8 prequant cos_sim={sim}");
+        }
+
+        // 2. Compare `norm2.forward_residual_adaln_int8` + prequantized `ffn_up_gate` vs unfused path.
+        let mut h_ref = ctx.from_host_f32_as_bf16(&h_f32, [seq, d]).unwrap();
+        let mut h_got = ctx.from_host_f32_as_bf16(&h_f32, [seq, d]).unwrap();
+        let mut ug_ref = ctx.alloc([seq, 2 * cfg.ffn_dim], DType::Bf16).unwrap();
+        let mut ug_got = ctx.alloc([seq, 2 * cfg.ffn_dim], DType::Bf16).unwrap();
+        block
+            .norm2_residual_ffn_up_gate_into(&ctx, &mut h_ref, &attn_proj, &m[2], &m[3], &m[4], &mut ug_ref)
+            .unwrap();
+        let (ffn_act, ffn_scales) = block
+            .norm2
+            .forward_residual_adaln_int8(
+                &ctx,
+                &mut h_got,
+                &attn_proj,
+                Some(&m[2]),
+                GateMode::Linear,
+                Some(&m[3]),
+                Some(&m[4]),
+            )
+            .unwrap();
+        block
+            .ffn_up_gate
+            .forward_prequantized_int8_into(&ctx, &ffn_act, &ffn_scales, &mut ug_got)
+            .unwrap();
+        assert_eq!(
+            ctx.to_host_f32(&h_ref).unwrap(),
+            ctx.to_host_f32(&h_got).unwrap()
+        );
+        let sim_ug = cos_sim(
+            &ctx.to_host_f32(&ug_ref).unwrap(),
+            &ctx.to_host_f32(&ug_got).unwrap(),
+        );
+        assert!(
+            sim_ug > 0.999,
+            "MOSS norm2+residual->ffn_up_gate INT8 prequant cos_sim={sim_ug}"
         );
     }
 }
