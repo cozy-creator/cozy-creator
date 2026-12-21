@@ -664,6 +664,7 @@ impl Drop for StepCtx {
 impl StepCtx {
     fn from_parts(engine: Arc<Engine>, scratch: ScratchArena, slab_epoch: u64, vram_budget_bytes: u64) -> Self {
         let cap = scratch.capacity_bytes();
+        let step_verification_mode = engine.step_verification_mode();
         Self {
             engine, dist: None, scratch, quant_policy: QuantPolicy::auto(), attn_policy: AttentionPolicy::auto(),
             loras: LoraSet::empty_arc(), cancel: Arc::new(AtomicBool::new(false)),
@@ -672,7 +673,7 @@ impl StepCtx {
             step_graph: Arc::new(Mutex::new(None)), graph_invalidation_pending: Arc::new(AtomicBool::new(false)),
             active_step_geom_hash: Arc::new(Mutex::new(None)), timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes, last_slab_epoch: AtomicU64::new(slab_epoch),
-            step_verification_mode: StepVerificationMode::default(),
+            step_verification_mode,
             active_schedule_step: AtomicU64::new(u64::MAX),
             verifier_active: AtomicBool::new(false), verifier_op_depth: AtomicUsize::new(0),
             verifier: Mutex::new(None),
@@ -868,10 +869,16 @@ impl StepCtx {
         self.step_verification_mode = mode;
     }
 
-    /// Active [`StepVerificationMode`] configured on this [`StepCtx`].
+    /// Active [`StepVerificationMode`] configured on this [`StepCtx`] or its backing [`Engine`].
     #[inline]
     pub fn step_verification_mode(&self) -> StepVerificationMode {
-        self.step_verification_mode
+        if self.step_verification_mode == StepVerificationMode::Strict
+            || self.engine.step_verification_mode() == StepVerificationMode::Strict
+        {
+            StepVerificationMode::Strict
+        } else {
+            StepVerificationMode::ObserveOnly
+        }
     }
 
     /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording
@@ -2710,7 +2717,7 @@ mod tests {
         // 2. Real CPU execution matching the dry-run tape PASSES live StepVerifier.
         let (real_ctx, real_rms, real_lin, mut real_x) = setup(Engine::cpu(SmArch::Sm89));
         assert!(real_ctx.finish_step_verification().is_err());
-        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         assert!(real_ctx.has_step_verifier());
         real_ctx.begin_step();
         run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
@@ -2720,7 +2727,7 @@ mod tests {
         assert!(report.observed_bytes <= report.planned_bytes);
 
         // 3. Injecting an extra undeclared scratch allocation (> planned peak) FAILS loudly!
-        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         real_ctx.begin_step();
         run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
         real_ctx.scope(|s| s.alloc([1, 4096, 2048], DType::Bf16).map(|_| ())).unwrap();
@@ -2728,13 +2735,13 @@ mod tests {
         assert!(err.observed_bytes > err.planned_bytes && matches!(Error::from(err), Error::Config(_)));
 
         // 4. Injecting an extra undeclared op OR wrong op FAILS loudly with structural mismatch!
-        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         real_ctx.begin_step();
         run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
         let _ = nn::silu(&real_ctx, &real_x).unwrap();
         assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.is_some());
 
-        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         real_ctx.begin_step();
         real_ctx.scope(|s| {
             let act = nn::gelu_tanh(s, &real_lin.forward(s, &real_rms.forward(s, &real_x)?)?)?;
@@ -2836,10 +2843,10 @@ mod tests {
         let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         let cpu_ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 64 * 1024).unwrap();
         let cx = cpu_ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         let _ = (nn::silu(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap());
         assert!(cpu_ctx.finish_step_verification().is_ok());
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         let _ = (nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap()); // missing pre silu!
         assert!(cpu_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("index 0") && m.contains("silu")));
     }
@@ -2894,7 +2901,7 @@ mod tests {
 
         let mut v_ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
         let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        v_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        v_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         assert!(!v_ctx.cuda_graphs_enabled());
         v_ctx.run_step("denoise", &[&vx], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &vx).map(|_| ()))).unwrap();
         assert!(v_ctx.finish_step_verification().is_ok());
@@ -2939,7 +2946,7 @@ mod tests {
 
         // Request #2, schedule step 0: wrong op (`gelu_tanh` instead of `silu`) MUST FAIL in Strict!
         ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
         ctx_a.scope(|s| nn::gelu_tanh(s, &x_a).map(|_| ())).unwrap();
         let err = ctx_a.finish_step_verification().expect_err(
             "warm StepCtx at request #2 schedule step 0 must not skip op-structure verification",
@@ -2965,7 +2972,7 @@ mod tests {
         let eng_b = Engine::cpu(SmArch::Sm89);
         let ctx_b = StepCtx::with_engine(Arc::clone(&eng_b), 64 * 1024).unwrap();
         ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
         let _unrelated = ctx_b.alloc_persistent([1, 1024, 2048], DType::Bf16).unwrap();
         ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
         let clean = ctx_a
@@ -2974,7 +2981,7 @@ mod tests {
         assert!(clean.is_clean() && clean.observed_persistent_bytes == 0);
 
         ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
         let _unplanned_same_eng = ctx_a.alloc_persistent([1, 256, 256], DType::Bf16).unwrap();
         ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
         let pers_err = ctx_a

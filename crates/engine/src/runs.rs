@@ -80,6 +80,9 @@ pub(crate) struct Spec {
     pub attention_kernel: String,
     /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
     pub attention_capture: String,
+    /// Strict live StepVerifier qualification mode (`--verify-plan`); bypasses memoization and
+    /// propagates into child runs.
+    pub verify_plan: bool,
     pub gpus: u32,
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
@@ -368,6 +371,7 @@ pub(crate) struct RunContext {
     pub(crate) owner: String,
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
+    pub(crate) verify_plan: bool,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
     pub(crate) priority: api::machine::RequestPriority,
@@ -978,6 +982,7 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
+            verify_plan: spec.verify_plan,
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
             inputs: spec.inputs.clone(),
@@ -1895,7 +1900,8 @@ impl Runs {
         let writer = api::interface::weights_outputs(entry).next().is_some()
             || api::interface::publishes(entry)
             || !spec.weights_destination.is_empty()
-            || !spec.attention_capture.is_empty();
+            || !spec.attention_capture.is_empty()
+            || spec.verify_plan;
         let memo = match writer {
             false => call_memo::of(
                 &generation.record,
@@ -1928,6 +1934,7 @@ impl Runs {
                 owner: spec.owner.clone(),
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
+                verify_plan: spec.verify_plan,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 priority: effective_priority(spec.priority, &installation.package, &spec.entrypoint),
@@ -1958,6 +1965,7 @@ impl Runs {
                 input: spec.input,
                 attention_kernel: spec.attention_kernel,
                 attention_capture: spec.attention_capture,
+                verify_plan: spec.verify_plan,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 priority: call_priority,
@@ -2616,6 +2624,7 @@ impl Runs {
             models: child_choices(&context.models, &installed.package, &callee_interface, entrypoint),
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
+            verify_plan: context.verify_plan,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
             gpus: match context.gpus {

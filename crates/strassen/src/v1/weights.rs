@@ -5177,7 +5177,7 @@ mod tests {
         let mut v_blocks = make_blocks(Arc::clone(&v_eng));
         let mut v_ctx = StepCtx::with_engine(v_eng, 64 * 1024).unwrap().with_cuda_graphs(true);
         let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        v_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        v_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         assert!(!v_ctx.cuda_graphs_enabled());
         v_ctx.run_step("denoise", &[&vx], |c| v_blocks.for_each_auto(c, |bc, _, blk| bc.scope(|s| blk.forward(s, &vx).map(|_| ())))).unwrap();
         assert!(v_ctx.finish_step_verification().is_ok() && v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());

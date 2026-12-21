@@ -3364,7 +3364,11 @@ rewriter?: string | null,
 /**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean, };
+no_enhance?: boolean,
+/**
+ * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
+ */
+verify_plan?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
@@ -3409,7 +3413,11 @@ rewriter?: string | null,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean, };
+no_enhance?: boolean,
+/**
+ * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
+ */
+verify_plan?: boolean, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the

@@ -1918,7 +1918,7 @@ mod tests {
         let mut weights = QwenImage2Weights::load(&cfg, &cpu_wl).unwrap();
         let mut bufs = QwenImage2StepBuffers::allocate(&cfg, &cpu_ctx, &geom).unwrap();
 
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         weights.run_step0(&mut cpu_ctx, &mut bufs).expect("real CPU QwenImage2 step0");
         let report = cpu_ctx
             .finish_step_verification()
@@ -1929,7 +1929,7 @@ mod tests {
 
         // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
         let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         weights.run_step0(&mut cpu_ctx, &mut bufs).unwrap();
         cpu_ctx
             .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
@@ -1940,7 +1940,7 @@ mod tests {
         assert!(err.observed_bytes > err.planned_bytes);
 
         // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
-        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
         weights.run_step0(&mut cpu_ctx, &mut bufs).unwrap();
         let _ = silu(&cpu_ctx, &bufs.h_target).unwrap();
         let op_err = cpu_ctx

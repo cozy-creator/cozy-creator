@@ -184,6 +184,10 @@ struct BenchRcArgs {
     /// Plan runs without executing remote GPU jobs or VLM judging.
     #[arg(long)]
     dry_run: bool,
+    /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`) and fail
+    /// whenever `plan_verification_mismatches > 0`.
+    #[arg(long = "verify-plan")]
+    verify_plan: bool,
 }
 
 #[derive(Debug, Args)]
@@ -283,6 +287,10 @@ struct BenchRunArgs {
     /// Plan runs and check cache hits without executing remote APIs or GPU jobs.
     #[arg(long)]
     dry_run: bool,
+    /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`) and fail
+    /// whenever `plan_verification_mismatches > 0`.
+    #[arg(long = "verify-plan")]
+    verify_plan: bool,
 }
 
 #[derive(Debug, Args)]
@@ -335,6 +343,10 @@ struct KernelSweepArgs {
     /// Plan kernel sweep and check cache hits without executing remote GPU jobs.
     #[arg(long)]
     dry_run: bool,
+    /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`) and fail
+    /// whenever `plan_verification_mismatches > 0`.
+    #[arg(long = "verify-plan")]
+    verify_plan: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
     /// Isolated scratch Cozy project directory for `--vlm-machine`.
@@ -624,6 +636,7 @@ impl BenchRcArgs {
             timeout_secs: self.timeout_secs,
             refresh: self.refresh,
             dry_run: self.dry_run,
+            verify_plan: self.verify_plan,
         });
 
         let mut cozy_done = 0usize;
@@ -874,6 +887,7 @@ impl BenchRunArgs {
                 timeout_secs: self.timeout_secs,
                 refresh: self.refresh_cozy,
                 dry_run: self.dry_run,
+                verify_plan: self.verify_plan,
             });
 
             let mut cozy_guard =
@@ -1057,6 +1071,7 @@ impl BenchRunArgs {
                     timeout_secs: self.timeout_secs,
                     refresh: self.refresh_cozy,
                     dry_run: self.dry_run,
+                    verify_plan: self.verify_plan,
                 });
 
                 let mut gpu_cozy_guard = ConsecutiveFailureGuard::new(
@@ -1273,6 +1288,7 @@ impl KernelSweepArgs {
                         timeout_secs: self.timeout_secs,
                         refresh: self.force,
                         dry_run: false,
+                        verify_plan: self.verify_plan,
                     });
                     let ref_cell = format!("{}/{}/{EXACT_REF_KERNEL_ID}", model.id, case.id);
                     match ref_runner.run_case(&cache, model, case, "raw", None) {
@@ -1327,6 +1343,7 @@ impl KernelSweepArgs {
                         timeout_secs: self.timeout_secs,
                         refresh: self.force,
                         dry_run: self.dry_run,
+                        verify_plan: self.verify_plan,
                     });
 
                     let cell_label = format!("{}/{}/{}", model.id, case.id, spec.id);

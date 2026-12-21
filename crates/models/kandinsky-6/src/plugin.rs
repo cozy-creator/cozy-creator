@@ -2895,7 +2895,7 @@ mod tests {
         let txt_rope_v = dry_run_interleaved_rope(&cpu_ctx, 4, tiny_cfg.head_dim()).unwrap();
         let txt_rope_a = dry_run_interleaved_rope(&cpu_ctx, 4, tiny_cfg.head_dim_a()).unwrap();
 
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&tiny_tape, &tiny_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&tiny_tape, &tiny_plan));
         let proj = dit.project_text(&cpu_ctx, &qwen, &clip).unwrap();
         let _ = dit
             .forward(
@@ -2922,7 +2922,7 @@ mod tests {
 
         // Negative anti-cheat test: extra unbudgeted allocation exceeding planned peak MUST fail!
         let overshoot_elems = (tiny_plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&tiny_tape, &tiny_plan));
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::strict(&tiny_tape, &tiny_plan));
         let proj2 = dit.project_text(&cpu_ctx, &qwen, &clip).unwrap();
         let _ = dit
             .forward(

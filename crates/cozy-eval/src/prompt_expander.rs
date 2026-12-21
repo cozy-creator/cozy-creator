@@ -327,6 +327,7 @@ pub fn build_arm_calcifer_runs_request(
         agreed: None,
         rewriter,
         no_enhance,
+        verify_plan: false,
     }
 }
 

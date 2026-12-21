@@ -120,6 +120,7 @@ pub(super) fn bind(
                     && a.seed == b.seed
                     && a.rewriter == b.rewriter
                     && a.no_enhance == b.no_enhance
+                    && a.verify_plan == b.verify_plan
                     && a.target == b.target
                     && current.iter().any(|j| j.id == a.key)
             })
@@ -170,6 +171,7 @@ mod tests {
                     seed: None,
                     rewriter: None,
                     no_enhance: false,
+                    verify_plan: false,
                 })
                 .collect(),
             ..Ask::default()

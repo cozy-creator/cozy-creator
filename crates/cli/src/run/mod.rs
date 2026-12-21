@@ -109,6 +109,9 @@ struct RunArgs {
     /// Skip automatic prompt enhancement and send the prompt verbatim.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
+    /// Enable strict live StepVerifier qualification mode (fails on any plan drift).
+    #[arg(long = "verify-plan")]
+    verify_plan: bool,
 }
 
 impl RunArgs {
@@ -429,6 +432,7 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
                 args.detach,
                 args.rewriter,
                 args.no_enhance,
+                args.verify_plan,
             )
             .await;
         }
@@ -566,6 +570,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         stays: args.stays,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
+        verify_plan: args.verify_plan,
     })
 }
 

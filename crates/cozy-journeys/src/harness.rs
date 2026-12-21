@@ -50,6 +50,7 @@ pub struct HarnessConfig {
     pub machine: Option<String>,
     pub artifacts_dir: PathBuf,
     pub verify_graph: bool,
+    pub verify_plan: bool,
     pub image_tool: String,
     pub edit_tool: String,
     pub upscale_tool: String,
@@ -1364,6 +1365,56 @@ pub fn verify_graph_parity_evidence(
     validate_graph_parity_evidence(machine, &runs, &combined_logs, GraphParityPolicy::strict())
 }
 
+/// Validate strict live `StepVerifier` plan-verification evidence across GPU runs (`--verify-plan`).
+pub fn validate_plan_verification_evidence(machine: &str, runs: &[(u64, Value)], logs: &str) -> Result<Value, JourneyError> {
+    if runs.is_empty() {
+        return Err(JourneyError::Assertion("--verify-plan requested, but no GPU run records were supplied".into()));
+    }
+    let (mut missing, mut total_mismatches, mut details) = (Vec::new(), 0u64, Vec::new());
+    for (run_num, full) in runs {
+        match full.pointer("/measurements/plan_verification_mismatches").and_then(Value::as_u64) {
+            Some(0) => {}
+            Some(n) => {
+                total_mismatches = total_mismatches.saturating_add(n);
+                details.push(format!("run {run_num}: plan_verification_mismatches={n}"));
+            }
+            None => missing.push(*run_num),
+        }
+    }
+    if logs.contains("StepVerifier observed plan drift") || logs.contains("step verification failed") {
+        details.push(format!("machine `{machine}` logs reported StepVerifier drift/failure"));
+    }
+    if !details.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "--verify-plan failed on `{machine}` (total_mismatches={total_mismatches}): {}",
+            details.join("; ")
+        )));
+    }
+    if !missing.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "--verify-plan requested on `{machine}`, but runs {missing:?} did not emit measurements.plan_verification_mismatches"
+        )));
+    }
+    Ok(json!({ "requested": true, "verified": true, "runs_checked": runs.len(), "total_mismatches": 0 }))
+}
+
+/// Inspect real runtime telemetry and machine logs for strict `--verify-plan` evidence.
+pub fn verify_plan_evidence(
+    runner: &CozyRunner, project_dir: &Path, machine: &str, run_numbers: &[u64], requested: bool,
+) -> Result<Value, JourneyError> {
+    if !requested { return Ok(json!({ "requested": false, "verified": false })); }
+    if run_numbers.is_empty() {
+        return Err(JourneyError::Assertion("--verify-plan requested, but no GPU run IDs were recorded".into()));
+    }
+    let mut runs = Vec::with_capacity(run_numbers.len());
+    for &run_num in run_numbers {
+        let run_str = run_num.to_string();
+        runs.push((run_num, runner.run_json(&format!("inspect run {run_num} for plan verification"), &["run", "show", &run_str, "--full", "--json"], project_dir)?));
+    }
+    let logs = runner.run_raw("inspect machine logs for StepVerifier drift", &["machine", "logs", machine, "--lines", "250"], project_dir)?;
+    validate_plan_verification_evidence(machine, &runs, &format!("{}\n{}", logs.stdout, logs.stderr))
+}
+
 /// Observation of an asynchronous deduplicated weight fill (`RetainedAsyncFill` / `HostChunkPool`)
 /// validated before downstream generation consumes the chunk (`M10`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2500,5 +2551,15 @@ mod tests {
         assert!(verify_pod_candidate_identity(&exp, &obs).unwrap_err().to_string().contains("did not report status.sidecar_sha256"));
         obs.sidecar_sha256 = Some("d".repeat(64));
         assert_eq!(verify_pod_candidate_identity(&exp, &obs).unwrap().sidecar_sha256.as_deref(), Some("d".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn validate_plan_verification_evidence_fails_closed_on_mismatches_or_missing_telemetry() {
+        let clean = vec![(1u64, json!({ "measurements": { "plan_verification_mismatches": 0 } }))];
+        let ok = validate_plan_verification_evidence("pod-1", &clean, "").expect("0 mismatches passes");
+        assert_eq!((ok["verified"].as_bool(), ok["total_mismatches"].as_u64()), (Some(true), Some(0)));
+        assert!(validate_plan_verification_evidence("pod-1", &[(2, json!({ "measurements": { "plan_verification_mismatches": 3 } }))], "").unwrap_err().to_string().contains("plan_verification_mismatches=3"));
+        assert!(validate_plan_verification_evidence("pod-1", &[(3, json!({ "measurements": {} }))], "").unwrap_err().to_string().contains("plan_verification_mismatches"));
+        assert!(validate_plan_verification_evidence("pod-1", &clean, "WARN StepVerifier observed plan drift").unwrap_err().to_string().contains("StepVerifier drift/failure"));
     }
 }

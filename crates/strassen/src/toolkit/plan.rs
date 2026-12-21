@@ -1199,6 +1199,13 @@ pub fn step_verifier_mismatch_count() -> u64 {
     STEP_VERIFIER_MISMATCHES.load(Ordering::Relaxed)
 }
 
+/// Increment and return the cumulative live [`StepVerifier`] mismatch counter (used for both
+/// in-step verification drift and non-fatal verifier build failures in [`StepVerificationMode::ObserveOnly`]).
+#[inline]
+pub fn record_step_verifier_mismatch() -> u64 {
+    STEP_VERIFIER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Which memory limit (if any) was exceeded in a [`VerificationFailure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1319,7 +1326,18 @@ pub struct StepVerifier {
 }
 
 impl StepVerifier {
+    /// Construct a verifier for rank 0 defaulting to production-safe
+    /// [`StepVerificationMode::ObserveOnly`]. Use [`Self::strict`] or [`Self::for_rank_strict`]
+    /// for qualification / tests.
     pub fn new(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self { Self::for_rank(tape, plan, 0) }
+    /// Construct a [`StepVerificationMode::Strict`] verifier for rank 0 (qualification / tests).
+    pub fn strict(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self {
+        Self::for_rank_strict(tape, plan, 0)
+    }
+    /// Construct a [`StepVerificationMode::Strict`] verifier for `rank` (qualification / tests).
+    pub fn for_rank_strict(tape: &DryRunTape, plan: &DevicePrepPlan, rank: usize) -> Self {
+        Self::for_rank(tape, plan, rank).with_mode(StepVerificationMode::Strict)
+    }
     /// Construct a production [`StepVerificationMode::ObserveOnly`] verifier for rank 0.
     pub fn observe_only(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self {
         Self::new(tape, plan).with_mode(StepVerificationMode::ObserveOnly)
@@ -1383,7 +1401,7 @@ impl StepVerifier {
             .saturating_sub(plan.persistent_state_bytes)
             .saturating_add(planned_step_persistent_delta_bytes);
         Self {
-            mode: StepVerificationMode::Strict,
+            mode: StepVerificationMode::ObserveOnly,
             planned_total_bytes,
             planned_scratch_ceiling_bytes,
             planned_step_persistent_delta_bytes,
@@ -2062,14 +2080,14 @@ mod tests {
         moe_tape.record_op(TapeOp::new("dynamic_bound", vec![], vec![], DType::U8).with_dynamic_bound(DynamicBound::MaxActiveExperts { routed_experts: 2, max_active_experts: 8, bytes_per_expert: 2 * MIB }));
         moe_tape.record_op(TapeOp::new("moe_grouped_gemm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
         let moe_plan = DevicePrepPlan::prepare(&moe_tape, &MapWorkspaceResolver::new(), 1);
-        let mut v = StepVerifier::new(&moe_tape, &moe_plan);
+        let mut v = StepVerifier::strict(&moe_tape, &moe_plan);
         v.record_op("moe_grouped_gemm", 2 * MIB);
         v.record_op("moe_grouped_gemm", 2 * MIB);
         assert!(v.finish_with_observed(16 * MIB, 0).is_ok());
-        let mut bad_op = StepVerifier::new(&moe_tape, &moe_plan);
+        let mut bad_op = StepVerifier::strict(&moe_tape, &moe_plan);
         bad_op.record_op("undeclared_conv", 2 * MIB);
         assert!(bad_op.finish_with_observed(2 * MIB, 0).unwrap_err().op_mismatch.is_some());
-        let mut bad_mem = StepVerifier::new(&moe_tape, &moe_plan);
+        let mut bad_mem = StepVerifier::strict(&moe_tape, &moe_plan);
         bad_mem.record_op("moe_grouped_gemm", 2 * MIB);
         let err = bad_mem.finish_with_observed(moe_plan.max_rank_peak_bytes() + MIB, 0).unwrap_err();
         assert!(err.observed_bytes > err.planned_bytes);
@@ -2078,7 +2096,7 @@ mod tests {
         reg_tape.record_op(TapeOp::new("dynamic_bound", vec![], vec![], DType::U8).with_dynamic_bound(DynamicBound::RegimeTransition { regime_name: "sparse".into(), transition_step: 4, worst_case_batch: 2, extra_bytes: 4 * MIB }));
         reg_tape.record_op(TapeOp::new("linear", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
         let reg_plan = DevicePrepPlan::prepare(&reg_tape, &MapWorkspaceResolver::new(), 1);
-        let (mut pre, mut post) = (StepVerifier::new(&reg_tape, &reg_plan), StepVerifier::new(&reg_tape, &reg_plan));
+        let (mut pre, mut post) = (StepVerifier::strict(&reg_tape, &reg_plan), StepVerifier::strict(&reg_tape, &reg_plan));
         pre.observe_step_index(1);
         pre.record_op("sdpa", 2 * MIB);
         assert!(pre.finish_with_observed(2 * MIB, 0).unwrap_err().op_mismatch.is_some());
@@ -2092,7 +2110,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         let op = |n| TapeOp::new(n, vec![], vec![vec![1, 1024, 1024]], DType::Bf16);
         let run = |tape: &DryRunTape, plan: &DevicePrepPlan, step: u64, ops: &[&str]| {
-            let mut v = StepVerifier::new(tape, plan);
+            let mut v = StepVerifier::strict(tape, plan);
             v.observe_step_index(step);
             for &name in ops { v.record_op(name, 2 * MIB); }
             v.finish_with_observed(4 * MIB, 0)
@@ -2140,7 +2158,7 @@ mod tests {
         let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         let evt_rule = FusionRule::new(["linear_quant", "gate_residual_in_place"], ["linear_quant_evt"]);
         let run = |ops: &[(&str, u64)], scratch: u64| {
-            let mut v = StepVerifier::new(&tape, &plan).with_fusion_rule(evt_rule.clone());
+            let mut v = StepVerifier::strict(&tape, &plan).with_fusion_rule(evt_rule.clone());
             for &(name, b) in ops { v.record_op(name, b); }
             v.finish_with_observed(scratch, 0)
         };
@@ -2179,14 +2197,18 @@ mod tests {
         let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         assert_eq!(plan.persistent_state_bytes, 16 * MIB);
 
-        // In-step verifier ceiling MUST NOT include 16 MiB pre-step persistent padding!
+        // Default constructors (`for_rank` / `new`) default to production-safe ObserveOnly, while
+        // `strict` / `for_rank_strict` explicitly opt into Strict enforcement.
         let base_v = StepVerifier::new(&tape, &plan);
+        assert_eq!(base_v.mode(), StepVerificationMode::ObserveOnly);
+        assert_eq!(StepVerifier::for_rank(&tape, &plan, 0).mode(), StepVerificationMode::ObserveOnly);
+        assert_eq!(StepVerifier::for_rank_strict(&tape, &plan, 0).mode(), StepVerificationMode::Strict);
         assert_eq!(base_v.planned_step_persistent_delta_bytes(), 0);
         assert_eq!(base_v.planned_bytes(), plan.activation_peak_bytes);
 
         // Unexpected in-step persistent delta fails Strict with PersistentBytes, even when total fits.
         let before_count = step_verifier_mismatch_count();
-        let mut strict_pers = StepVerifier::new(&tape, &plan).with_schedule_step(0);
+        let mut strict_pers = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
         strict_pers.record_op("rms_norm", 2 * MIB);
         strict_pers.observe_persistent_alloc(MIB, MIB);
         let err = strict_pers.finish_with_observed(MIB, MIB).unwrap_err();
@@ -2195,9 +2217,9 @@ mod tests {
         assert!(err.to_string().contains("persistent_bytes_exceeded"));
         assert!(step_verifier_mismatch_count() > before_count);
 
-        // ObserveOnly records mismatch & increments mismatch counter without aborting the run!
+        // Default ObserveOnly records mismatch & increments mismatch counter without aborting the run!
         let before_obs = step_verifier_mismatch_count();
-        let mut obs = StepVerifier::observe_only(&tape, &plan).with_schedule_step(0);
+        let mut obs = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
         obs.record_op("wrong_op", 2 * MIB);
         let report = obs
             .finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0)
@@ -2211,7 +2233,7 @@ mod tests {
         assert!(step_verifier_mismatch_count() > before_obs);
 
         // Strict mode on the exact same drift MUST hard-fail.
-        let mut strict = StepVerifier::new(&tape, &plan).with_schedule_step(0);
+        let mut strict = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
         strict.record_op("wrong_op", 2 * MIB);
         assert!(strict.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0).is_err());
     }
