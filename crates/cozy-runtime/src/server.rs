@@ -5416,11 +5416,10 @@ impl ExecutorSession {
     /// Release ephemeral request-scoped scratch/buffers when an `Invoke` settles as `failed` or
     /// `canceled` while preserving warm cached model weights and pinned host weight slabs as
     /// reclaimable cache (Owner decision 2026-12-21, tracker master `2eb14e403`).
-    fn release_ephemeral_state_on_failed_or_cancelled_settle(
-        &mut self,
-        construction: &str,
-        active_devices: &[i32],
-    ) {
+    fn settle_invoke(&mut self, frame: &Frame, construction: &str, active_devices: &[i32]) {
+        if !invoke_settled_failed_or_cancelled(frame) {
+            return;
+        }
         let poisoned = self.is_cuda_poisoned();
         if !poisoned {
             self.prewarm.drain_cancelled();
@@ -6075,13 +6074,8 @@ impl ExecutorSession {
         let mut res = self.on_invoke_inner(invoke, writer);
         self.preview_deadlines.remove(&request_id);
         drop(_yield_guard);
-        if let Ok(ref frame) = res
-            && invoke_settled_failed_or_cancelled(frame)
-        {
-            self.release_ephemeral_state_on_failed_or_cancelled_settle(&construction, &active_devices);
-        }
-
         if let Ok(ref mut frame) = res {
+            self.settle_invoke(frame, &construction, &active_devices);
             let dispatch_delta = telemetry_scope.snapshot();
             #[cfg(feature = "cuda")]
             let varena_after = snapshot_varena_device_stats(&self.devices);
@@ -19316,25 +19310,68 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let slot_a = reg_slab(&sha_a, &host_budget);
         let slot_b = reg_slab(&sha_b, &host_budget);
 
-        // 1. Failed run leaves warm model-a & sibling model-b cached (zero eager eviction).
-        assert!(session.handle_command(make_test_prepare("req-a-fail", "model-a", "generate", json!({"prompt": "storm", "duration_s": 5, "turbo": false}))).unwrap().ok);
-        let Command::Invoke(mut inv_fail) = sample_invoke_command("req-a-fail", &dir.path().join("s1")) else { unreachable!() };
-        (inv_fail.construction, inv_fail.entrypoint, inv_fail.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
-        let reply = session.handle_command(Command::Invoke(inv_fail)).unwrap();
-        assert_eq!(reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("failed"));
-        assert_eq!(session.constructions["model-a"].warm_runner.residency(), Some(WarmResidency::Gpu));
-        assert_eq!(session.constructions["model-b"].warm_runner.residency(), Some(WarmResidency::Gpu));
-        assert!(slot_a.is_present() && slot_b.is_present() && host_budget.used_bytes() == slab_bytes * 2);
+        let assert_warm = |session: &ExecutorSession| {
+            for name in ["model-a", "model-b"] {
+                assert_eq!(
+                    session.constructions[name].warm_runner.residency(),
+                    Some(WarmResidency::Gpu),
+                    "{name} must stay warm"
+                );
+            }
+            assert_eq!(gpu0.snapshot().gpu_model_count, 2);
+            assert!(slot_a.is_present() && slot_b.is_present());
+            assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
+        };
 
-        // 2. Cancelled run leaves warm model-a & sibling model-b cached for reuse.
+        // The CPU-only build refuses dispatch, so this command cannot exercise failed settlement.
+        let prep = make_test_prepare(
+            "req-a-probe", "model-a", "generate",
+            json!({"prompt": "storm", "duration_s": 5, "turbo": false}),
+        );
+        assert!(session.handle_command(prep).unwrap().ok);
+        let Command::Invoke(mut probe) =
+            make_test_invoke("req-a-probe", "model-a", "generate", dir.path().join("s1"))
+        else {
+            unreachable!()
+        };
+        probe.target_devices = vec![0];
+        let refusal = session.handle_command(Command::Invoke(probe)).unwrap();
+        let outcome = refusal.outcome.as_ref().unwrap();
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.code, "cuda_kernels_unavailable");
+        assert!(!invoke_settled_failed_or_cancelled(&refusal));
+        assert_warm(&session);
+
+        // A missing local chunk is a recoverable execution failure. Settle it through the
+        // same error mapping and cleanup path used by a dispatched model.
+        let loaded = &session.constructions["model-a"];
+        let missing = fs::read(dir.path().join("missing.chunk")).unwrap_err();
+        let failed = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::Io(missing)),
+            "req-a-fail".into(),
+            &loaded.variant_name(),
+            loaded.block_count(),
+            loaded.verified_peak_vram(),
+            Instant::now(),
+        )
+        .unwrap();
+        let outcome = failed.outcome.as_ref().unwrap();
+        assert_eq!(outcome.terminal, "failed");
+        assert_eq!(outcome.code, "execution_failed");
+        assert!(failed.quiescent && failed.poisoned.is_empty());
+        assert!(invoke_settled_failed_or_cancelled(&failed));
+        session.settle_invoke(&failed, "model-a", &[0]);
+        assert_warm(&session);
+
+        // Cancelled run leaves warm model-a & sibling model-b cached for reuse.
         assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel", "duration_s": 5, "turbo": false}))).unwrap().ok);
         assert!(session.handle_command(Command::Cancel(Cancel { request_id: "req-a-cancel".into() })).is_none());
         let Command::Invoke(mut inv_cancel) = sample_invoke_command("req-a-cancel", &dir.path().join("s2")) else { unreachable!() };
         (inv_cancel.construction, inv_cancel.entrypoint, inv_cancel.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
         let cancel_reply = session.handle_command(Command::Invoke(inv_cancel)).unwrap();
         assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
-        assert_eq!((session.constructions["model-a"].warm_runner.residency(), session.constructions["model-b"].warm_runner.residency()), (Some(WarmResidency::Gpu), Some(WarmResidency::Gpu)));
-        assert!(slot_a.is_present() && slot_b.is_present() && gpu0.snapshot().gpu_model_count == 2);
+        assert!(invoke_settled_failed_or_cancelled(&cancel_reply));
+        assert_warm(&session);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
