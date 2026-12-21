@@ -7,7 +7,7 @@
 # Both regressions AND unlowered drops fail CI; PRs are checked against origin/$GITHUB_BASE_REF.
 # Regenerate after lowering debt: bash scripts/ci/check-model-boundary.sh --update-baseline
 crate	vram_budget	chunked	graph_capture	quant_lane	dry_run	plan_lifecycle	oom_retry	engine_reclaim_trim	cfg_backend	std_env	engine_release
-anima	2	0	16	2	0	2	0	1	9	0	3
+anima	0	0	0	0	0	0	0	0	0	0	0
 birefnet	0	0	0	0	0	0	0	0	0	0	0
 face-detailer	0	0	0	0	0	0	0	0	0	0	0
 face-swap	0	0	0	0	0	0	0	0	4	0	1
@@ -17,7 +17,7 @@ flux-3-klein	0	0	0	0	0	0	0	0	0	0	0
 hidream-o1	4	0	8	2	0	2	0	1	8	0	1
 hunyuan-image-3	2	0	3	2	0	0	0	1	7	0	5
 hy-nomas	9	0	14	2	0	2	0	1	13	0	1
-ideogram-4-6	2	0	12	2	0	2	0	0	4	0	5
+ideogram-4-6	0	0	0	0	0	0	0	0	0	0	0
 kandinsky-6	5	0	12	1	0	20	0	4	11	0	3
 krea-2	2	0	17	2	0	2	0	0	8	0	3
 ltx-2.5	2	1	12	0	0	13	0	4	17	0	3

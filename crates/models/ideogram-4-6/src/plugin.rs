@@ -1,15 +1,10 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for Ideogram 4.6 dev
-//! (`_/ideogram-4-6`, `cr-407` Wave 2A).
-//!
-//! Single-source-of-truth schema parsed directly from
-//! [`cozy_model_catalog::models::ideogram_4_6`], compiled under `#![deny(unused_variables)]` and
-//! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
-//! be consumed.
+//! Thin [`ModelPlugin`] and warm [`ModelSession`] adapter for Ideogram 4.6 dev
+//! (`_/ideogram-4-6`), delegating all planning, residency, graph capture, and execution directly
+//! to [`Ideogram46Pipeline`] (`strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`).
 
 #![forbid(unsafe_code)]
 
 use std::any::Any;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,36 +15,28 @@ use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
     PromptInput, StagedInputs, StagedMedia,
 };
-use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::ctx::StepCtx;
+use serde_json::Value;
+use strassen::DType;
+use strassen::DenoiseGeometry;
+use strassen::adapter::LoraSet;
 use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
-use strassen::graph::StepGraph;
-use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::tensor::DType;
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
-use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
+use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig};
+use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
+use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
 };
-use strassen_model::{NormalizedModelPlugin, decode_staged_image_rgb};
-use strassen_components::rope::persist_rope;
-use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig, VaeTileConfig};
-use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
-use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::image::RgbImage;
+use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
 use strassen_model::{
-    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
-    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
-    TapSample, TextEncodeRequest, WeightSlots,
+    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin,
+    PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest,
+    VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
+    decode_staged_image_rgb,
 };
 use tensorfs::store::Checkpoint;
 
@@ -58,26 +45,14 @@ use crate::config::{
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_IN_CHANNELS, IDEOGRAM46_MAX_ASPECT_RATIO,
     IDEOGRAM46_MAX_IMAGE_PIXELS, IDEOGRAM46_MAX_IMAGE_SIDE, IDEOGRAM46_MAX_REFERENCE_TOKENS,
     IDEOGRAM46_MAX_TEXT_TOKENS, IDEOGRAM46_MIN_IMAGE_SIDE, IDEOGRAM46_PIXEL_STRIDE,
-    IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS, IDEOGRAM46_QWEN3_VL_MAX_LAYER,
-    Ideogram46Config, check_image_size, ideogram46_format_prompt, snap_reference_size,
-    snapped_reference_tokens, v4_6_turbo_12_timesteps,
-};
-use crate::dit::{
-    Ideogram46PrecomputedCond, Ideogram46Transformer, build_ideogram46_mrope,
-    ideogram46_sequence_position_ids,
+    IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS, IDEOGRAM46_QWEN3_VL_MAX_LAYER, Ideogram46Config,
+    ideogram46_format_prompt, snapped_reference_tokens, v4_6_turbo_12_timesteps,
 };
 use crate::pipeline::{
-    Ideogram46Flux2VaeBnStats, Ideogram46ReferenceLatent, flux2_tokens_to_ideogram46_ref_f32,
-    ideogram46_gpu_euler_step_f32, ideogram46_tokens_to_flux2_bf16, resize_rgb8_bicubic,
+    Ideogram46DenoiseConditioning, Ideogram46Flux2VaeBnStats, Ideogram46GenerateParams,
+    Ideogram46Pipeline, default_hw_budget,
 };
 use crate::snapback::{SnapbackParams, diff_snapback};
-
-const SLOT_LATENTS_F32: &str = "ideogram.latents_f32";
-const SLOT_V_PRED: &str = "ideogram.v_pred";
-const SLOT_ZERO_SHIFT: &str = "ideogram.zero_shift";
-const SLOT_IMG_INDICATOR: &str = "ideogram.img_indicator";
-const SLOT_STEP_ADALN: &str = "ideogram.step_adaln";
-const SLOT_COND_TOKENS: &str = "ideogram.cond_tokens";
 
 /// Default output area in binary megapixels (`1024²`) for Ideogram 4.6
 /// (Owner decision 2026-12-18: 4 MP default across all image generation/edit models).
@@ -213,8 +188,14 @@ pub fn ideogram46_text_encode_request(
 
 fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
     let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
-    let refs = prompt.references.into_iter().enumerate()
-        .map(|(i, r)| PreparedReference { media: r.media, is_edit: i == 0 && edit })
+    let refs = prompt
+        .references
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| PreparedReference {
+            media: r.media,
+            is_edit: i == 0 && edit,
+        })
         .collect();
     Ok((prompt.text, refs))
 }
@@ -309,20 +290,17 @@ fn finalize_normalized_request(
         None => IDEOGRAM46_DEFAULT_STEPS,
     };
 
-    let seed = seed_opt.unwrap_or(42);
-    let aspect_ratio_str = aspect_ratio.map(|a| a.as_str().to_owned());
-
     Ok(NormalizedIdeogram46Request {
         entrypoint: entrypoint.to_owned(),
         prompt_text,
         width,
         height,
-        aspect_ratio: aspect_ratio_str,
+        aspect_ratio: aspect_ratio.map(|a| a.as_str().to_owned()),
         megapixels,
         explicit_dimensions,
         steps,
         guidance_scale: default_guidance(),
-        seed,
+        seed: seed_opt.unwrap_or(42),
         num_images: 1,
         turbo: false,
         has_edit_target,
@@ -372,10 +350,7 @@ fn build_prepared_invocation(
     if let Some(ref mode) = meta.residency_mode {
         features.insert("residency_mode".into(), mode.clone());
     }
-    features.insert(
-        "output_format".into(),
-        Value::from(req.output_format.as_str()),
-    );
+    features.insert("output_format".into(), Value::from(req.output_format.as_str()));
     features.insert("reference_count".into(), Value::from(req.references.len()));
     if req.has_edit_target {
         features.insert("edit_preserve".into(), Value::from(true));
@@ -396,9 +371,7 @@ fn build_prepared_invocation(
         !req.references.is_empty(),
         None,
     ));
-    let entrypoint = req.entrypoint.clone();
-    let adjustments = req.adjustments.clone();
-    let turbo = req.turbo;
+    let (entrypoint, adjustments, turbo) = (req.entrypoint.clone(), req.adjustments.clone(), req.turbo);
 
     PreparedInvocation {
         features,
@@ -454,51 +427,33 @@ fn consume_image_inputs(inputs: ImageInput) -> Result<NormalizedIdeogram46Reques
 }
 
 // ============================================================================
-// Warm ModelSession (Resident DiT + SlotPool + Shared Flux2Vae)
+// Warm ModelSession (Persists Ideogram46Pipeline + PlanLadders + CudaExecBackend)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Ideogram46RopeCacheKey {
-    num_text: usize,
-    ref_grids: Vec<(usize, usize)>,
-    grid_h: usize,
-    grid_w: usize,
-}
-
-/// Resident warm GPU/CPU session for Ideogram 4.6 dev.
+/// Resident warm GPU/CPU session for Ideogram 4.6 dev backed by `strassen::author` +
+/// `CudaExecBackend` + `OomStepDownRunner`.
 ///
-/// Field declaration order is safety-critical: GPU buffers (`slots`, `rope_cache`, `step_graph`,
-/// `transformer`, `shared_vae`) drop BEFORE `engine`.
+/// Field declaration order ensures `pipeline` drops BEFORE `engine`.
 pub struct Ideogram46Session {
-    pub transformer: Ideogram46Transformer,
-    pub step_graph: StepGraph,
-    pub slots: SlotPool,
-    rope_cache: Option<(Ideogram46RopeCacheKey, RopeTable)>,
-    pub shared_vae: Option<(Arc<Flux2Vae>, Option<Arc<Engine>>)>,
-    pub vae_bn_stats: Ideogram46Flux2VaeBnStats,
-    pub loras: Arc<LoraSet>,
-    pub use_graphs: bool,
+    pub pipeline: Ideogram46Pipeline,
     pub engine: Arc<Engine>,
 }
 
 impl Ideogram46Session {
-    pub fn new(
+    pub fn from_pipeline(engine: Arc<Engine>, pipeline: Ideogram46Pipeline) -> Self {
+        Self { pipeline, engine }
+    }
+
+    pub fn synthetic(
         engine: Arc<Engine>,
-        transformer: Ideogram46Transformer,
+        config: Ideogram46Config,
+        seed: u64,
+        activation_dtype: DType,
         use_graphs: bool,
-    ) -> Self {
-        let cuda_graphs = use_graphs && engine.is_cuda();
-        Self {
-            transformer,
-            step_graph: StepGraph::new(cuda_graphs),
-            slots: SlotPool::new(),
-            rope_cache: None,
-            shared_vae: None,
-            vae_bn_stats: Ideogram46Flux2VaeBnStats::none(),
-            loras: LoraSet::empty_arc(),
-            use_graphs,
-            engine,
-        }
+    ) -> Result<Self> {
+        let pipeline =
+            Ideogram46Pipeline::synthetic(Arc::clone(&engine), config, seed, activation_dtype, use_graphs)?;
+        Ok(Self { pipeline, engine })
     }
 
     pub fn with_vae(
@@ -507,41 +462,30 @@ impl Ideogram46Session {
         vae_engine: Option<Arc<Engine>>,
         bn_stats: Ideogram46Flux2VaeBnStats,
     ) -> Self {
-        self.shared_vae = Some((vae, vae_engine));
-        self.vae_bn_stats = bn_stats;
+        self.pipeline = self.pipeline.with_shared_vae(vae, vae_engine, bn_stats);
         self
     }
 
-    fn ensure_vae(
-        &mut self,
-        weights: &WeightSlots,
-    ) -> Result<(Arc<Flux2Vae>, Option<Arc<Engine>>, Ideogram46Flux2VaeBnStats)> {
-        if self.vae_bn_stats.bn_mean.is_none()
-            && self.vae_bn_stats.bn_var.is_none()
+    fn ensure_vae(&mut self, weights: &WeightSlots) -> Result<()> {
+        if self.pipeline.vae_bn_stats().bn_mean.is_none()
+            && self.pipeline.vae_bn_stats().bn_var.is_none()
             && let Some(ckpt) = weights.checkpoint("vae").or_else(|| {
                 weights
                     .checkpoint("transformer")
                     .filter(|ck| ck.header().component("vae").is_some())
             })
         {
-            self.vae_bn_stats = read_flux2_vae_bn_stats(ckpt)?;
+            self.pipeline.set_vae_bn_stats(read_flux2_vae_bn_stats(ckpt)?);
         }
         if let Some(handle) =
             weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
         {
-            self.shared_vae = Some((Arc::clone(&handle.vae), Some(Arc::clone(&handle.engine))));
-            return Ok((
-                Arc::clone(&handle.vae),
-                Some(Arc::clone(&handle.engine)),
-                self.vae_bn_stats.clone(),
-            ));
+            self.pipeline
+                .set_shared_vae(Arc::clone(&handle.vae), Some(Arc::clone(&handle.engine)));
+            return Ok(());
         }
-        if let Some((ref vae, ref vae_eng)) = self.shared_vae {
-            return Ok((
-                Arc::clone(vae),
-                vae_eng.clone(),
-                self.vae_bn_stats.clone(),
-            ));
+        if self.pipeline.has_vae() {
+            return Ok(());
         }
         let vae_ckpt = weights.checkpoint("vae").or_else(|| {
             weights
@@ -557,49 +501,28 @@ impl Ideogram46Session {
             Arc::clone(&self.engine),
             Arc::clone(ckpt),
         )?);
-        self.shared_vae = Some((Arc::clone(&vae), None));
-        Ok((vae, None, self.vae_bn_stats.clone()))
-    }
-}
-
-use strassen_model::VmmDenoiseSession;
-
-impl VmmDenoiseSession for Ideogram46Session {
-    fn suspend_vmm_plans(&mut self) {
-        self.transformer.suspend_vmm_plans();
-    }
-
-    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
-        self.transformer.resume_vmm_plans(loras, allow)
+        self.pipeline.set_shared_vae(vae, None);
+        Ok(())
     }
 }
 
 impl ModelSession for Ideogram46Session {
     fn engines(&self) -> Vec<Arc<Engine>> {
         let mut out = vec![Arc::clone(&self.engine)];
-        if let Some((_, Some(ref vae_engine))) = self.shared_vae {
+        if let Some(vae_engine) = self.pipeline.vae_engine() {
             out.push(Arc::clone(vae_engine));
         }
         out
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
-        let _ = self.engine.sync_compute();
-        self.loras = loras;
-        self.step_graph.clear_and_destroy(&self.engine);
+        self.pipeline.set_loras(loras);
         Ok(())
     }
 
     fn release_scratch(&mut self) {
-        let _ = self.engine.sync_compute();
-        self.step_graph.clear_and_destroy(&self.engine);
-        self.slots.clear();
-        self.rope_cache = None;
-        if let Some((_, Some(ref vae_engine))) = self.shared_vae {
-            vae_engine.release_ephemeral_buffers();
-        }
-        self.shared_vae = None;
-        self.engine.release_ephemeral_buffers();
+        self.pipeline.drain_ephemeral();
+        self.pipeline.detach_shared_vae();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -608,10 +531,10 @@ impl ModelSession for Ideogram46Session {
 }
 
 // ============================================================================
-// Ideogram46Plugin (`ModelPlugin` on Strassen v1)
+// Ideogram46Plugin (`ModelPlugin` Thin Adapter)
 // ============================================================================
 
-/// Strassen v1 [`ModelPlugin`] implementation for `_/ideogram-4-6`.
+/// Strassen [`ModelPlugin`] implementation for `_/ideogram-4-6`.
 #[derive(Debug, Clone)]
 pub struct Ideogram46Plugin {
     use_graphs: bool,
@@ -625,9 +548,7 @@ impl Default for Ideogram46Plugin {
 
 impl Ideogram46Plugin {
     pub fn new() -> Self {
-        Self {
-            use_graphs: true,
-        }
+        Self { use_graphs: true }
     }
 
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
@@ -635,7 +556,7 @@ impl Ideogram46Plugin {
         self
     }
 
-    fn sample_initial_noise_f32(seed: u64, count: usize) -> Vec<f32> {
+    pub(crate) fn sample_initial_noise_f32(seed: u64, count: usize) -> Vec<f32> {
         Noise::torch_cpu(seed).randn_f32(count)
     }
 
@@ -644,19 +565,32 @@ impl Ideogram46Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedIdeogram46Request,
     ) -> Result<ModelOutput> {
+        let engine = Arc::clone(ctx.engine());
+        let usable_hint = ctx
+            .weights()
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = ctx
+            .invoke_meta()
+            .vram_cap_bytes
+            .or_else(|| ctx.weights().resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+        let ctx_loras = Arc::clone(ctx.loras());
 
-        let (dit_cfg, dit_dominant_lane, vae, vae_engine, bn_stats, session_loras) = {
+        let dit_cfg = {
             let weights = ctx.weights().clone();
             let sess = ctx.ensure_session::<Ideogram46Session>(self)?;
-            let (vae, vae_engine, bn_stats) = sess.ensure_vae(&weights)?;
-            (
-                sess.transformer.config.clone(),
-                sess.transformer.dominant_lane,
-                vae,
-                vae_engine,
-                bn_stats,
-                Arc::clone(&sess.loras),
-            )
+            sess.pipeline.set_hw_budget(hw_budget);
+            let needs_lora_sync = !ctx_loras.is_empty()
+                && !Arc::ptr_eq(
+                    &*sess.pipeline.loras_handle().read().unwrap_or_else(|e| e.into_inner()),
+                    &ctx_loras,
+                );
+            if needs_lora_sync {
+                sess.set_loras(ctx_loras)?;
+            }
+            sess.ensure_vae(&weights)?;
+            sess.pipeline.config().clone()
         };
 
         // 1. Decode reference images and optional mask, resolve canvas dimensions, apply edit_frame.
@@ -697,22 +631,14 @@ impl Ideogram46Plugin {
 
         let mask_gray: Option<(Vec<u8>, usize, usize)> = match (req.mask.as_ref(), outpaint_mask) {
             (Some(m), Some(om)) => {
-                let (w, h, rgb, _digest) = decode_staged_image_rgb(m)?;
+                let (w, h, rgb, _) = decode_staged_image_rgb(m)?;
                 let user_gray: Vec<u8> = rgb.as_chunks::<3>().0.iter().map(|px| px[0]).collect();
-                let ew = effective_w as usize;
-                let eh = effective_h as usize;
-                let merged = merge_user_mask_with_outpaint(
-                    &user_gray,
-                    w as usize,
-                    h as usize,
-                    om,
-                    ew,
-                    eh,
-                )?;
+                let (ew, eh) = (effective_w as usize, effective_h as usize);
+                let merged = merge_user_mask_with_outpaint(&user_gray, w as usize, h as usize, om, ew, eh)?;
                 Some((merged, ew, eh))
             }
             (Some(m), None) => {
-                let (w, h, rgb, _digest) = decode_staged_image_rgb(m)?;
+                let (w, h, rgb, _) = decode_staged_image_rgb(m)?;
                 let gray: Vec<u8> = rgb.as_chunks::<3>().0.iter().map(|px| px[0]).collect();
                 Some((gray, w as usize, h as usize))
             }
@@ -725,16 +651,23 @@ impl Ideogram46Plugin {
         }
 
         // 2. Encode prompt via Qwen3-VL-8B 13-layer GemmaInterleaved extraction.
-        ctx.set_stage("encoding prompt");
+        ctx.set_stage("loading text encoder");
         let llm_dim = dit_cfg.llm_features_dim;
         let has_references = !ref_images.is_empty();
-        let te_out = ctx
-            .text_encoder()
-            .encode(&ideogram46_text_encode_request(
-                &req.prompt_text,
-                has_references,
-                Some(llm_dim),
-            ))?;
+        let te_req = ideogram46_text_encode_request(&req.prompt_text, has_references, Some(llm_dim));
+        let mut saw_encoding_stage = false;
+        let (te_out, _) = {
+            let (te, sink) = ctx.text_encoder_and_sink_mut();
+            te.encode_with_tags_and_stage(&te_req, &mut |stage| {
+                if stage == "encoding prompt" {
+                    saw_encoding_stage = true;
+                }
+                sink.on_stage(stage);
+            })?
+        };
+        if !saw_encoding_stage {
+            ctx.set_stage("encoding prompt");
+        }
         let (num_text, got_dim) = validate_text_embed_shape(&te_out.shape, llm_dim)?;
         if num_text > IDEOGRAM46_MAX_TEXT_TOKENS {
             return Err(ModelError::InvalidInput(format!(
@@ -743,277 +676,46 @@ impl Ideogram46Plugin {
         }
         let llm_bf16 = te_out.to_bf16_bytes();
         if ctx.tap_enabled() {
-            let f32_vals = te_out.to_f32_vec();
-            ctx.tap_f32("text.hidden", None, vec![num_text, got_dim], &f32_vals);
+            ctx.tap_f32("text.hidden", None, vec![num_text, got_dim], &te_out.to_f32_vec());
         }
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
 
-        // 3. Configure StepCtx with AttentionPolicy, QuantPolicy, LoRAs, and Cancel token.
-        let engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let dit_lane = quant_policy.resolve_lane("", dit_dominant_lane, engine.arch());
-        let mut attn_policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-        }
-        let effective_loras = if ctx.loras().is_empty() {
-            session_loras
+        // 3. Encode reference images into 4x4 `(ph, pw, C=32)` normalized tokens via shared Flux2Vae.
+        let reference_latents = if !ref_images.is_empty() {
+            ctx.set_stage("encoding reference images");
+            let sess = ctx.session_as_mut::<Ideogram46Session>()?;
+            sess.pipeline
+                .encode_reference_images(&ref_images)
+                .map_err(|e| match e {
+                    strassen::Error::Config(msg) => ModelError::InvalidInput(msg),
+                    other => ModelError::from(other),
+                })?
         } else {
-            Arc::clone(ctx.loras())
+            Vec::new()
+        };
+
+        let cond = Ideogram46DenoiseConditioning {
+            llm_features_bf16: llm_bf16,
+            num_text_tokens: num_text,
+            llm_features_dim: llm_dim,
+            reference_latents,
         };
 
         let grid_h = (effective_h / IDEOGRAM46_PIXEL_STRIDE) as usize;
         let grid_w = (effective_w / IDEOGRAM46_PIXEL_STRIDE) as usize;
         let num_img = grid_h * grid_w;
-        let act_dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
-
-        // 4. Encode reference images into 4x4 `(ph, pw, C=32)` normalized tokens via shared Flux2Vae.
-        let vae_ctx_owned = vae_engine
-            .as_ref()
-            .map(|e| {
-                let scratch = if e.is_cuda() {
-                    256 * 1024 * 1024
-                } else {
-                    64 * 1024 * 1024
-                };
-                StepCtx::with_engine(Arc::clone(e), scratch)
-            })
-            .transpose()?;
-
-        let mut reference_latents: Vec<Ideogram46ReferenceLatent> =
-            Vec::with_capacity(ref_images.len());
-        if !ref_images.is_empty() {
-            ctx.set_stage("encoding reference images");
-            let mut snapped_sizes = Vec::with_capacity(ref_images.len());
-            let mut total_ref_tokens = 0usize;
-            for (i, img) in ref_images.iter().enumerate() {
-                let (sw, sh) = snap_reference_size(img.width as u32, img.height as u32);
-                check_image_size(&format!("reference image {i}"), sw, sh)?;
-                total_ref_tokens += snapped_reference_tokens(sw, sh) as usize;
-                snapped_sizes.push((sw, sh));
-            }
-            if total_ref_tokens > IDEOGRAM46_MAX_REFERENCE_TOKENS {
-                return Err(ModelError::InvalidInput(format!(
-                    "{} reference image(s) need {total_ref_tokens} tokens, exceeding max_reference_tokens={IDEOGRAM46_MAX_REFERENCE_TOKENS}",
-                    ref_images.len()
-                )));
-            }
-            let vae_ctx = vae_ctx_owned.as_ref().unwrap_or_else(|| ctx.step_ctx());
-            for (img, (sw, sh)) in ref_images.iter().zip(snapped_sizes) {
-                let resized;
-                let src = if img.width as u32 == sw && img.height as u32 == sh {
-                    img
-                } else {
-                    resized = resize_rgb8_bicubic(img, sw as usize, sh as usize);
-                    &resized
-                };
-                vae_ctx.begin_step();
-                let (flux2_bf16, rows_2x2, cols_2x2) =
-                    vae.encode_rgb8_to_tokens(vae_ctx, &src.data, sw, sh)?;
-                let (ref_f32, r_gh, r_gw) = flux2_tokens_to_ideogram46_ref_f32(
-                    &flux2_bf16,
-                    rows_2x2 as usize,
-                    cols_2x2 as usize,
-                    &bn_stats,
-                )?;
-                let mut tokens_bf16 = Vec::with_capacity(ref_f32.len() * 2);
-                for v in ref_f32 {
-                    tokens_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                reference_latents.push(Ideogram46ReferenceLatent {
-                    tokens_bf16,
-                    grid_h: r_gh,
-                    grid_w: r_gw,
-                });
-            }
-        }
-
-        let ref_grids: Vec<(usize, usize)> = reference_latents
-            .iter()
-            .map(|r| (r.grid_h, r.grid_w))
-            .collect();
-        let num_ref: usize = ref_grids.iter().map(|&(r, c)| r * c).sum();
-        let total_seq = num_text + num_ref + num_img;
-
-        // Allocate StepCtx with sized scratch matching Ideogram46Pipeline so CUDA Graph capture
-        // never resizes scratch mid-loop.
-        let _ = total_seq;
-        let cancel_tok = Arc::clone(ctx.cancellation());
-        {
-            let step_ctx = ctx.step_ctx_mut();
-            step_ctx.replace_quant_policy(quant_policy);
-            step_ctx.replace_attn_policy(attn_policy);
-            step_ctx.set_loras(Arc::clone(&effective_loras));
-            step_ctx.set_cancel(cancel_tok);
-            step_ctx.begin_step();
-        }
-
-        // 5. Build V4_6_TURBO_12 logit-normal schedule & TimestepSchedule.
-        //    `v4_6_turbo_12_timesteps` yields ascending rectified-flow `t` (`~0` noise -> `~1` clean);
-        //    `TimestepSchedule` requires non-increasing noise sigmas `sigma = 1 - t` (`~1` -> `~0`),
-        //    while `adaln_all` receives the exact ascending `timesteps_f32` expected by the DiT.
-        let timesteps_f32 = v4_6_turbo_12_timesteps(
-            effective_w,
-            effective_h,
-            req.steps,
-            req.mu,
-            req.std,
-            req.alpha,
-        );
-        let schedule = ideogram46_timestep_schedule(&timesteps_f32)?;
-        let active_steps = schedule.steps();
-        engine.set_planned_denoise_steps(Some(active_steps));
-
-        // 6. Borrow persistent SlotPool from warm session and prepare fixed-VA slots.
-        let mut warm_slots = {
-            let sess = ctx.session_as_mut::<Ideogram46Session>()?;
-            std::mem::take(&mut sess.slots)
-        };
-
         let in_ch = dit_cfg.in_channels;
-        let d = dit_cfg.emb_dim;
-        let adaln_dim = dit_cfg.adaln_dim;
-
-        let (_, _) = warm_slots.allocate_or_reuse(
-            ctx.step_ctx(),
-            SLOT_LATENTS_F32,
-            &[1, num_img, in_ch],
-            DType::F32,
-        )?;
-        let (_, _) = warm_slots.allocate_or_reuse(
-            ctx.step_ctx(),
-            SLOT_V_PRED,
-            &[1, num_img, in_ch],
-            act_dtype,
-        )?;
-        let (mut zero_shift, _) =
-            warm_slots.allocate_or_reuse(ctx.step_ctx(), SLOT_ZERO_SHIFT, &[d], act_dtype)?;
-        let (mut img_indicator, _) =
-            warm_slots.allocate_or_reuse(ctx.step_ctx(), SLOT_IMG_INDICATOR, &[d], act_dtype)?;
-        let (_, _) = warm_slots.allocate_or_reuse(
-            ctx.step_ctx(),
-            SLOT_STEP_ADALN,
-            &[1, adaln_dim],
-            act_dtype,
-        )?;
-        let (mut cond_tokens_slot, _) = warm_slots.allocate_or_reuse(
-            ctx.step_ctx(),
-            SLOT_COND_TOKENS,
-            &[1, num_text + num_ref, d],
-            act_dtype,
-        )?;
-
-        // Populate zero_shift, img_indicator, conditioning tokens, batched AdaLN, and MRoPE.
-        let (rope, adaln_all) = {
-            let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
-            let sess = sess_opt
-                .and_then(|s| s.as_any_mut().downcast_mut::<Ideogram46Session>())
-                .ok_or_else(|| ModelError::Execution("Ideogram46Session missing".into()))?;
-            step_ctx.begin_step();
-
-            let zeros = vec![0.0_f32; d];
-            let z = match act_dtype {
-                DType::Bf16 => step_ctx.from_host_f32_as_bf16(&zeros, [d])?,
-                DType::F32 => step_ctx.from_host_f32(&zeros, [d])?,
-                other => {
-                    let tmp = step_ctx.from_host_f32(&zeros, [d])?;
-                    nn::to_dtype(step_ctx, &tmp, other)?
-                }
-            };
-            nn::copy_into(step_ctx, &z, &mut zero_shift)?;
-
-            let ind = sess
-                .transformer
-                .precompute_output_image_indicator(step_ctx, act_dtype)?;
-            nn::copy_into(step_ctx, &ind, &mut img_indicator)?;
-
-            let llm_t = {
-                let raw = step_ctx.from_host_bf16(&llm_bf16, [1, num_text, llm_dim])?;
-                if act_dtype == DType::Bf16 {
-                    raw
-                } else {
-                    nn::to_dtype(step_ctx, &raw, act_dtype)?
-                }
-            };
-            let ref_t = if num_ref > 0 {
-                let ref_ch = dit_cfg.ref_in_channels;
-                let mut cat_bf16 = Vec::with_capacity(num_ref * ref_ch * 2);
-                for r in &reference_latents {
-                    cat_bf16.extend_from_slice(&r.tokens_bf16);
-                }
-                let raw = step_ctx.from_host_bf16(&cat_bf16, [1, num_ref, ref_ch])?;
-                Some(if act_dtype == DType::Bf16 {
-                    raw
-                } else {
-                    nn::to_dtype(step_ctx, &raw, act_dtype)?
-                })
-            } else {
-                None
-            };
-            let (fresh_cond, _, _) = sess.transformer.precompute_conditioning_scratch(
-                step_ctx,
-                &llm_t,
-                ref_t.as_ref(),
-                &zero_shift,
-            )?;
-            nn::copy_into(step_ctx, &fresh_cond, &mut cond_tokens_slot)?;
-
-            let rope_key = Ideogram46RopeCacheKey {
-                num_text,
-                ref_grids: ref_grids.clone(),
-                grid_h,
-                grid_w,
-            };
-            let rope = if let Some((ck, cr)) = sess.rope_cache.as_ref()
-                && ck == &rope_key
-            {
-                cr.clone()
-            } else {
-                let positions =
-                    ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
-                let rope_scratch = build_ideogram46_mrope(step_ctx, &dit_cfg, &positions)?;
-                let persisted = persist_rope(step_ctx, &rope_scratch)?;
-                sess.rope_cache = Some((rope_key, persisted.clone()));
-                persisted
-            };
-
-            let adaln_all = sess.transformer.precompute_adaln_inputs(
-                step_ctx,
-                &timesteps_f32[..active_steps],
-                act_dtype,
-            )?;
-            (rope, adaln_all)
-        };
-
-        let precomputed_cond = Ideogram46PrecomputedCond {
-            cond_tokens: cond_tokens_slot,
-            num_text_tokens: num_text,
-            num_ref_tokens: num_ref,
-        };
 
         // Align explicit inpaint/outpaint mask & snapback reference to output dimensions.
-        let ew = effective_w as usize;
-        let eh = effective_h as usize;
+        let (ew, eh) = (effective_w as usize, effective_h as usize);
         let aligned_mask_gray = match mask_gray {
             Some((bytes, mw, mh)) if mw != ew || mh != eh => {
-                let crop =
-                    strassen_media::resize::cover_crop_region(mw, mh, ew, eh).map_err(|e| {
-                        ModelError::InvalidInput(format!(
-                            "Ideogram 4.6 mask cover-crop failed: {e}"
-                        ))
-                    })?;
+                let crop = strassen_media::resize::cover_crop_region(mw, mh, ew, eh).map_err(|e| {
+                    ModelError::InvalidInput(format!("Ideogram 4.6 mask cover-crop failed: {e}"))
+                })?;
                 let mut resized = vec![0u8; ew * eh];
                 for y in 0..eh {
                     let sy = crop.y + ((y * crop.height) / eh).min(crop.height - 1);
@@ -1049,234 +751,150 @@ impl Ideogram46Plugin {
             None
         };
 
-        let tile_config = VaeTileConfig::full();
         let num_images = req.num_images.max(1);
+        let cancel_arc = Arc::clone(ctx.cancellation());
+        let yield_gate_arc = ctx.yield_gate().cloned();
+        let tap_enabled = ctx.tap_enabled();
         let mut artifacts = Vec::with_capacity(num_images as usize);
         let mut peak_vram_bytes = 0u64;
         let mut final_out_dims = (effective_w, effective_h);
 
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig {
-            preview_every: None,
-            world_size: 1,
-        })
-        .with_slots(warm_slots);
+        let timesteps_f32 = v4_6_turbo_12_timesteps(
+            effective_w,
+            effective_h,
+            req.steps,
+            req.mu,
+            req.std,
+            req.alpha,
+        );
+        let schedule = ideogram46_timestep_schedule(&timesteps_f32)?;
+        engine.set_planned_denoise_steps(Some(schedule.steps()));
 
-        let batch_result: Result<()> = (|| {
-            for img_idx in 0..num_images {
-                if ctx.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
-                let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let init_latents_f32 =
-                    Self::sample_initial_noise_f32(img_seed, num_img * IDEOGRAM46_IN_CHANNELS);
+        for img_idx in 0..num_images {
+            if ctx.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
+            let init_latents_f32 =
+                Self::sample_initial_noise_f32(img_seed, num_img * IDEOGRAM46_IN_CHANNELS);
 
-                // Upload initial FP32 noise into fixed-VA SLOT_LATENTS_F32.
-                {
-                    let mut lat_slot = denoiser
-                        .slots()
-                        .get(SLOT_LATENTS_F32)
-                        .cloned()
-                        .ok_or_else(|| {
-                            ModelError::Execution("Ideogram46 missing SLOT_LATENTS_F32".into())
-                        })?;
-                    ctx.step_ctx().begin_step();
-                    let init_t = ctx
-                        .step_ctx()
-                        .from_host_f32(&init_latents_f32, [1, num_img, in_ch])?;
-                    nn::copy_into(ctx.step_ctx(), &init_t, &mut lat_slot)?;
-                }
+            let gen_params = Ideogram46GenerateParams {
+                width: effective_w,
+                height: effective_h,
+                steps: req.steps,
+                mu: req.mu,
+                std: req.std,
+                alpha: req.alpha,
+                seed: img_seed,
+                snapback: false,
+                snapback_params: SnapbackParams::default(),
+            };
 
-                ctx.set_stage("denoising");
-                let _plan_guard = engine.denoise_plan_guard();
-                let loras_for_resume = Arc::clone(&effective_loras);
-                let use_graphs = self.use_graphs;
-                let last_step_completed = Cell::new(0usize);
+            let mut v0_captured: Option<Vec<f32>> = None;
+            let mut tap_v0_fn = |v: &[f32]| {
+                v0_captured = Some(v.to_vec());
+            };
 
-                denoiser.run(
-                    ctx,
-                    &schedule,
-                    Ideogram46Session::suspend,
-                    |c| Ideogram46Session::resume(c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1),
-                    |c, slots, step| {
-                        let capture_v0 = step.step_index == 0 && c.tap_enabled();
-                        let delta = ideogram46_step_delta(step.sigma_now, step.sigma_next);
-                        let mut latents_f32 = slots
-                            .get(SLOT_LATENTS_F32)
-                            .cloned()
-                            .ok_or_else(|| ModelError::Execution("missing SLOT_LATENTS_F32".into()))?;
-                        let mut v_pred = slots
-                            .get(SLOT_V_PRED)
-                            .cloned()
-                            .ok_or_else(|| ModelError::Execution("missing SLOT_V_PRED".into()))?;
-                        let mut step_adaln = slots
-                            .get(SLOT_STEP_ADALN)
-                            .cloned()
-                            .ok_or_else(|| ModelError::Execution("missing SLOT_STEP_ADALN".into()))?;
-                        let z_shift = slots
-                            .get(SLOT_ZERO_SHIFT)
-                            .cloned()
-                            .ok_or_else(|| ModelError::Execution("missing SLOT_ZERO_SHIFT".into()))?;
-                        let ind = slots
-                            .get(SLOT_IMG_INDICATOR)
-                            .cloned()
-                            .ok_or_else(|| ModelError::Execution("missing SLOT_IMG_INDICATOR".into()))?;
-
-                        let v0_host = {
-                            let (step_ctx, sess_opt) = c.step_ctx_and_session_mut();
-                            let sess = sess_opt
-                                .and_then(|s| s.as_any_mut().downcast_mut::<Ideogram46Session>())
-                                .ok_or_else(|| {
-                                    ModelError::Execution(
-                                        "Ideogram46Session missing during denoise step".into(),
-                                    )
-                                })?;
-
-                            step_ctx.begin_step();
-                            let x_step = if act_dtype == DType::F32 {
-                                latents_f32.clone()
-                            } else {
-                                nn::to_dtype(step_ctx, &latents_f32, act_dtype)?
-                            };
-                            let step_adaln_slice = adaln_all.narrow(0, step.step_index, 1)?;
-                            nn::copy_into(step_ctx, &step_adaln_slice, &mut step_adaln)?;
-
-                            let graph_opt = if use_graphs && step_ctx.engine().is_cuda() {
-                                Some(&mut sess.step_graph)
-                            } else {
-                                None
-                            };
-                            sess.transformer.forward_with_precomputed_adaln_into(
-                                step_ctx,
-                                &x_step,
-                                &precomputed_cond,
-                                &step_adaln,
-                                &ind,
-                                &rope,
-                                &z_shift,
-                                step.step_index,
-                                step.total_steps,
-                                graph_opt,
-                                &mut v_pred,
-                            )?;
-                            ideogram46_gpu_euler_step_f32(
-                                step_ctx,
-                                &mut latents_f32,
-                                &v_pred,
-                                delta,
-                            )?;
-
-                            if capture_v0 {
-                                Some(step_ctx.to_host_f32(&v_pred)?)
-                            } else {
-                                None
-                            }
-                        };
-
-                        if let Some(v0) = v0_host {
-                            c.tap_f32("v.step0", Some(0), vec![num_img, in_ch], &v0);
-                        }
-                        last_step_completed.set(step.step_index);
-                        Ok(DenoiseStepOutput::default())
+            ctx.set_stage("denoising");
+            let denoise_out = {
+                let (_, sess_opt, sink) = ctx.run_parts_mut();
+                let sess = sess_opt
+                    .and_then(|s| s.as_any_mut().downcast_mut::<Ideogram46Session>())
+                    .ok_or_else(|| ModelError::Execution("Ideogram46Session missing".into()))?;
+                sess.pipeline.denoise_with_hooks(
+                    &gen_params,
+                    &cond,
+                    init_latents_f32,
+                    yield_gate_arc.as_ref(),
+                    Some(cancel_arc.as_ref()),
+                    tap_enabled.then_some(&mut tap_v0_fn as &mut dyn FnMut(&[f32])),
+                    |step_num, total| {
+                        let sigma = schedule
+                            .step_pair(step_num.saturating_sub(1))
+                            .map(|(s, _)| s);
+                        sink.on_progress(step_num, total, sigma);
                     },
-                )?;
-                drop(_plan_guard);
-                engine.sync_compute()?;
+                    || cancel_arc.load(std::sync::atomic::Ordering::Acquire),
+                )?
+            };
+            if denoise_out.cancelled || ctx.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            if let Some(v0) = v0_captured {
+                ctx.tap_f32("v.step0", Some(0), vec![num_img, in_ch], &v0);
+            }
+            if tap_enabled {
+                ctx.tap_f32(
+                    "latent.final",
+                    None,
+                    vec![1, num_img, in_ch],
+                    &denoise_out.latents_f32,
+                );
+            }
+            if let Some((used, _)) = engine.mem_info() {
+                peak_vram_bytes = peak_vram_bytes.max(used);
+            }
 
-                peak_vram_bytes = peak_vram_bytes
-                    .max(ctx.step_ctx().telemetry().scratch_high_water_bytes as u64);
-                if let Some((used, _)) = engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
-
-                let lat_slot = denoiser
-                    .slots()
-                    .get(SLOT_LATENTS_F32)
-                    .cloned()
-                    .ok_or_else(|| ModelError::Execution("missing SLOT_LATENTS_F32".into()))?;
-                if ctx.tap_enabled() {
-                    let tap =
-                        TapSample::from_tensor("latent.final", None, ctx.step_ctx(), &lat_slot)?;
-                    ctx.tap("latent.final", tap);
-                }
-                let final_latents_f32 = ctx.step_ctx().to_host_f32(&lat_slot)?;
-
-                // 7. Decode final latent with shared Flux2Vae, apply optional masked diff_snapback, encode.
-                if !vae.has_decoder() {
+            // 4. Decode final latent with shared Flux2Vae, apply optional masked diff_snapback, encode.
+            ctx.set_stage("decoding");
+            let mut decoded = {
+                let sess = ctx.session_as_mut::<Ideogram46Session>()?;
+                if !sess.pipeline.vae().is_some_and(Flux2Vae::has_decoder) {
                     return Err(ModelError::Weights(
                         "Flux2Vae decoder is not loaded; cannot decode latent image".into(),
                     ));
                 }
-                let flux2_bf16 =
-                    ideogram46_tokens_to_flux2_bf16(&final_latents_f32, grid_h, grid_w, &bn_stats)?;
-                let mut decoded = {
-                    let vae_ctx = vae_ctx_owned.as_ref().unwrap_or_else(|| ctx.step_ctx());
-                    vae_ctx.begin_step();
-                    vae.decode_tokens_to_rgb8(
-                        vae_ctx,
-                        &flux2_bf16,
-                        grid_h as u32,
-                        grid_w as u32,
-                        tile_config,
-                    )?
+                sess.pipeline
+                    .decode_latents_to_rgb8(&denoise_out.latents_f32, grid_h, grid_w)?
+            };
+
+            if aligned_mask_gray.is_some()
+                && let Some(ref0) = snapback_ref.as_ref().or_else(|| ref_images.first())
+                && decoded.width as usize == ref0.width
+                && decoded.height as usize == ref0.height
+            {
+                let out_rgb = RgbImage {
+                    width: decoded.width as usize,
+                    height: decoded.height as usize,
+                    data: decoded.to_rgb8(),
                 };
-
-                if aligned_mask_gray.is_some()
-                    && let Some(ref0) = snapback_ref.as_ref().or_else(|| ref_images.first())
-                    && decoded.width as usize == ref0.width
-                    && decoded.height as usize == ref0.height
-                {
-                    let out_rgb = RgbImage {
-                        width: decoded.width as usize,
-                        height: decoded.height as usize,
-                        data: decoded.to_rgb8(),
-                    };
-                    let snapped = diff_snapback(
-                        &out_rgb,
-                        ref0,
-                        aligned_mask_gray
-                            .as_ref()
-                            .map(|(b, w, h)| (b.as_slice(), *w, *h)),
-                        None,
-                        SnapbackParams::default(),
-                    )?;
-                    for (dst, src) in decoded
-                        .rgba8
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(snapped.data.as_chunks::<3>().0)
-                    {
-                        dst[0] = src[0];
-                        dst[1] = src[1];
-                        dst[2] = src[2];
-                    }
-                }
-
-                let out_w = decoded.width;
-                let out_h = decoded.height;
-                let rgba = decoded.rgba8;
-                final_out_dims = (out_w, out_h);
-
-                ctx.set_stage("decoding");
-                let artifact = strassen_model::output::emit_rgba8_image_with_taps(
-                    ctx, &rgba, out_w, out_h, req.output_format,
-                    Some(img_seed), Some(req.prompt_text.clone()), false, strassen_model::output::ImageTaps::Every,
+                let snapped = diff_snapback(
+                    &out_rgb,
+                    ref0,
+                    aligned_mask_gray
+                        .as_ref()
+                        .map(|(b, w, h)| (b.as_slice(), *w, *h)),
+                    None,
+                    SnapbackParams::default(),
                 )?;
-                ctx.progress((img_idx as usize) + 1, num_images as usize);
-                artifacts.push(artifact);
+                for (dst, src) in decoded
+                    .rgba8
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(snapped.data.as_chunks::<3>().0)
+                {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
             }
-            Ok(())
-        })();
 
-        // Always return fixed-VA SlotPool to the warm session.
-        let reclaimed_slots = denoiser.into_slots();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<Ideogram46Session>())
-        {
-            sess.slots = reclaimed_slots;
+            final_out_dims = (decoded.width, decoded.height);
+            let artifact = emit_rgba8_image_with_taps(
+                ctx,
+                &decoded.rgba8,
+                decoded.width,
+                decoded.height,
+                req.output_format,
+                Some(img_seed),
+                Some(req.prompt_text.clone()),
+                false,
+                ImageTaps::Every,
+            )?;
+            ctx.progress((img_idx as usize) + 1, num_images as usize);
+            artifacts.push(artifact);
         }
-        batch_result?;
 
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = req.prompt_text;
@@ -1311,61 +929,56 @@ impl ModelPlugin for Ideogram46Plugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        let transformer = if let Some(ckpt) = weights.checkpoint("transformer") {
-            #[cfg(feature = "cuda")]
-            {
-                let dit_comp = ckpt
-                    .component("transformer")
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_cfg = Ideogram46Config::from_component(dit_comp)?;
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                // Reserve 3 GiB activation headroom so 24 GiB GPUs switch to VMM block streaming
-                // before OOMing on BF16 4 MP (2048x2048, ~2.63 GiB StepCtx) generations.
-                let headroom = 3_072 * 1024 * 1024u64;
-                let loader = open_component_loader(
-                    &engine,
-                    ckpt,
-                    "transformer",
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), headroom);
-                Ideogram46Transformer::load(&dit_cfg, &loader)?
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = ckpt;
-                return Err(ModelError::Execution(
-                    "Ideogram 4.6 live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
-                ));
-            }
+        let usable_hint = weights
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+
+        let pipeline = if let Some(ckpt) = weights.checkpoint("transformer") {
+            Ideogram46Pipeline::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(ckpt),
+                self.use_graphs,
+                hw_budget,
+            )?
         } else if let Some(loader) = weights.loader("transformer") {
             let cfg = weights
                 .resource::<Ideogram46Config>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(Ideogram46Config::dev);
-            Ideogram46Transformer::load(&cfg, loader)?
+            Ideogram46Pipeline::synthetic(
+                Arc::clone(&engine),
+                cfg,
+                loader.synthetic_seed().unwrap_or(42),
+                DType::Bf16,
+                self.use_graphs,
+            )?
+            .with_hw_budget(hw_budget)
         } else {
             return Err(ModelError::Weights(
                 "Ideogram 4.6 requires `transformer` checkpoint or WeightLoader slot".into(),
             ));
         };
 
-        let mut session = Ideogram46Session::new(engine, transformer, self.use_graphs);
+        let mut session = Ideogram46Session::from_pipeline(engine, pipeline);
         if let Some(vae_ckpt) = weights.checkpoint("vae").or_else(|| {
             weights
                 .checkpoint("transformer")
                 .filter(|ck| ck.header().component("vae").is_some())
         }) {
-            session.vae_bn_stats = read_flux2_vae_bn_stats(vae_ckpt)?;
+            session
+                .pipeline
+                .set_vae_bn_stats(read_flux2_vae_bn_stats(vae_ckpt)?);
         }
         if let Some(handle) =
             weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
         {
-            session.shared_vae = Some((Arc::clone(&handle.vae), Some(Arc::clone(&handle.engine))));
+            session
+                .pipeline
+                .set_shared_vae(Arc::clone(&handle.vae), Some(Arc::clone(&handle.engine)));
         }
         Ok(Box::new(session))
     }
@@ -1415,7 +1028,6 @@ impl ModelPlugin for Ideogram46Plugin {
         if let Some(ref mut m) = req.mask {
             m.resolve("mask", MediaKind::Image, staged)?;
         }
-        // Refresh probed geometry & per-ref 32px-stride reference token admission.
         let first_ref_dims = req
             .references
             .first()
@@ -1475,20 +1087,12 @@ fn apply_explicit_edit_frame(
     let Some(ref0) = ref_images.first_mut() else {
         return Ok(None);
     };
-    let rw = ref0.width as u32;
-    let rh = ref0.height as u32;
+    let (rw, rh) = (ref0.width as u32, ref0.height as u32);
     if effective_frame.is_identity() && !aspect_ratio_mismatches(rw, rh, effective_w, effective_h) {
         return Ok(None);
     }
-    let prepared = prepare_edit_frame(
-        &ref0.data,
-        rw,
-        rh,
-        &effective_frame,
-        effective_w,
-        effective_h,
-    )
-    .map_err(ModelError::InvalidInput)?;
+    let prepared = prepare_edit_frame(&ref0.data, rw, rh, &effective_frame, effective_w, effective_h)
+        .map_err(ModelError::InvalidInput)?;
     let outpaint_mask = if outpaint_paste_allowed(
         prepared.mask_gray.as_deref(),
         &effective_frame,
@@ -1501,12 +1105,8 @@ fn apply_explicit_edit_frame(
     } else {
         None
     };
-    *ref0 = RgbImage::new(
-        prepared.width as usize,
-        prepared.height as usize,
-        prepared.rgb,
-    )
-    .map_err(|e| ModelError::Execution(format!("reference image: {e}")))?;
+    *ref0 = RgbImage::new(prepared.width as usize, prepared.height as usize, prepared.rgb)
+        .map_err(|e| ModelError::Execution(format!("reference image: {e}")))?;
     Ok(outpaint_mask)
 }
 
@@ -1597,14 +1197,16 @@ fn ideogram46_timestep_schedule(timesteps_f32: &[f32]) -> strassen::Result<Times
     TimestepSchedule::from_sigmas(sigmas_f64)
 }
 
-#[inline]
-fn ideogram46_step_delta(sigma_now: f64, sigma_next: f64) -> f32 {
-    (sigma_now - sigma_next) as f32
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[inline]
+    fn ideogram46_step_delta(sigma_now: f64, sigma_next: f64) -> f32 {
+        (sigma_now - sigma_next) as f32
+    }
 
     #[test]
     fn ideogram46_plugin_prepare_enforces_retired_fields_and_size_resolution() {
@@ -1679,7 +1281,6 @@ mod tests {
                 IDEOGRAM46_DEFAULT_ALPHA,
             );
             assert_eq!(ts.len(), steps + 1);
-            // Verify `v4_6_turbo_12_timesteps` is strictly ascending (`t = 0 -> 1`).
             for pair in ts.windows(2) {
                 assert!(pair[1] > pair[0], "expected ascending t, got {pair:?}");
             }
@@ -1729,7 +1330,11 @@ mod tests {
             )
             .unwrap();
         let mut staged = StagedInputs::new();
-        let mut media = ResolvedStagedMedia::from_path("r0", MediaKind::Image, std::path::PathBuf::from("/tmp/ref1024.png"));
+        let mut media = ResolvedStagedMedia::from_path(
+            "r0",
+            MediaKind::Image,
+            std::path::PathBuf::from("/tmp/ref1024.png"),
+        );
         (media.width, media.height) = (Some(1024), Some(1024));
         staged.insert(media);
         ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();

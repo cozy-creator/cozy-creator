@@ -1,10 +1,6 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **`Anima Base 1.0`** (`_/anima`,
-//! `cr-407` Wave 2B).
-//!
-//! Single-source-of-truth schema flattened directly from [`cozy_model_catalog::models::anima`],
-//! compiled under `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`, and
-//! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
-//! be consumed.
+//! Thin [`ModelPlugin`] and warm [`ModelSession`] adapter for **`Anima Base 1.0`** (`_/anima`),
+//! delegating all planning, residency, graph capture, and execution directly to [`AnimaPipeline`]
+//! (`strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -12,8 +8,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use cozy_model_catalog::models::anima::{
     GenerateInput, GenerateInputFields, ImageInput, ImageInputFields, SPEC as ANIMA_SPEC,
@@ -23,45 +19,35 @@ use cozy_plugin_spec::{
     StagedMedia,
 };
 use serde_json::{Value, json};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
-use strassen::tokenizer::{EncodeOptions, Tokenizer};
-#[cfg(feature = "cuda")]
-use strassen::tokenizer::TokenizerKind;
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
+use strassen::DType;
 use strassen::DenoiseGeometry;
+use strassen::adapter::{LoraSet, QuantPolicy};
+use strassen::engine::Engine;
+use strassen::tokenizer::{EncodeOptions, Tokenizer, TokenizerKind};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_model::NormalizedModelPlugin;
-#[cfg(feature = "cuda")]
 use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
 use strassen_media::resize::{RoundingMode, cover_crop_region, resize_cover_crop_rgb8};
+use strassen_model::media::staged_image_path as decode_staged_path;
 use strassen_model::{
-    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    TextEncodeRequest, WeightSlots,
+    ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin, PrepareMeta, PreparedInvocation,
+    Result, RunCtx, TextEncodeRequest, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
+    WeightSlots, open_component_loader,
 };
-#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 use crate::conditioner::AnimaTextConditioner;
-#[cfg(feature = "cuda")]
-use crate::config::{ANIMA_CONDITIONER_COMPONENT, ANIMA_TRANSFORMER_COMPONENT, anima_vae_config};
 use crate::config::{
-    ANIMA_CARD_NEGATIVE, ANIMA_DEFAULT_CFG_INTERVAL_START, ANIMA_DEFAULT_CFG_INTERVAL_STOP,
-    ANIMA_INPAINT_FADE_PX, ANIMA_INPAINT_FREED_SIGMA, ANIMA_INPAINT_GROW_PX, ANIMA_MAX_MEGAPIXELS,
-    ANIMA_MAX_TEXT_TOKENS, ANIMA_MIN_MEGAPIXELS, AnimaConfig, AnimaTextConditionerConfig,
-    default_guidance, default_steps, resolve_anima_size,
+    ANIMA_CARD_NEGATIVE, ANIMA_CONDITIONER_COMPONENT, ANIMA_DEFAULT_CFG_INTERVAL_START,
+    ANIMA_DEFAULT_CFG_INTERVAL_STOP, ANIMA_INPAINT_FADE_PX, ANIMA_INPAINT_FREED_SIGMA,
+    ANIMA_INPAINT_GROW_PX, ANIMA_MAX_MEGAPIXELS, ANIMA_MAX_TEXT_TOKENS, ANIMA_MIN_MEGAPIXELS,
+    AnimaConfig, AnimaTextConditionerConfig, anima_vae_config, default_guidance, default_steps,
+    resolve_anima_size,
 };
-use crate::model::CosmosTransformer3DModel;
+use crate::model::{CosmosTransformer3DModel, default_hw_budget};
 use crate::pipeline::{
     AnimaGenerateParams, AnimaInpaintInput, AnimaParityTaps, AnimaPipeline, AnimaStartImage,
     AnimaVae,
 };
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Normalized Internal Request & Qwen3-0.6B Text Encode Builder
@@ -361,23 +347,11 @@ fn build_prepared_invocation(
     if let Some(ref mode) = meta.residency_mode {
         features.insert("residency_mode".into(), mode.clone());
     }
-    features.insert(
-        "output_format".into(),
-        Value::from(ImageFormat::Webp.as_str()),
-    );
-    features.insert(
-        "cfg_interval_start".into(),
-        Value::from(req.cfg_interval_start),
-    );
-    features.insert(
-        "cfg_interval_stop".into(),
-        Value::from(req.cfg_interval_stop),
-    );
+    features.insert("output_format".into(), Value::from(ImageFormat::Webp.as_str()));
+    features.insert("cfg_interval_start".into(), Value::from(req.cfg_interval_start));
+    features.insert("cfg_interval_stop".into(), Value::from(req.cfg_interval_stop));
     if req.first_block_cache > 0.0 {
-        features.insert(
-            "first_block_cache".into(),
-            Value::from(req.first_block_cache),
-        );
+        features.insert("first_block_cache".into(), Value::from(req.first_block_cache));
     }
     if req.image.is_some() {
         features.insert("img2img".into(), Value::from(true));
@@ -387,10 +361,10 @@ fn build_prepared_invocation(
         features.insert("inpaint".into(), Value::from(true));
     }
 
-    let geometry = DenoiseGeometry::image(req.width, req.height)
-        .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET);
-    let text_pre_encode = (!req.prompt_text.is_empty())
-        .then(|| anima_text_encode_request(&req.prompt_text, None));
+    let geometry =
+        DenoiseGeometry::image(req.width, req.height).with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET);
+    let text_pre_encode =
+        (!req.prompt_text.is_empty()).then(|| anima_text_encode_request(&req.prompt_text, None));
 
     let entrypoint = req.entrypoint.clone();
     PreparedInvocation {
@@ -403,61 +377,17 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build the structural [`GraphKey`] (`cr-416`) identifying an Anima Cosmos DiT step geometry
-/// (explicitly distinguishing `B=1` unguided steps vs step-4+ `B=2` batched CFG regime).
-#[allow(clippy::too_many_arguments)]
-pub fn build_anima_graph_key(
-    instance_id: u64,
-    batch: usize,
-    img_tokens: usize,
-    txt_tokens: usize,
-    hidden_size: usize,
-    lora_epoch: u64,
-    attn_policy_hash: u64,
-) -> GraphKey {
-    let tag = if batch >= 2 {
-        "batched_cfg_b2"
-    } else {
-        "unguided_b1"
-    };
-    let regime = ExecutionRegime::new(tag).with_segments(vec![
-        RefSegmentMeta {
-            role_tag: 1,
-            token_len: img_tokens,
-            start_offset: 0,
-        },
-        RefSegmentMeta {
-            role_tag: 2,
-            token_len: txt_tokens,
-            start_offset: img_tokens,
-        },
-        RefSegmentMeta {
-            role_tag: 0x414E_0000 | (batch as u32),
-            token_len: hidden_size,
-            start_offset: 0,
-        },
-    ]);
-    GraphKey::builder(0, batch as u16)
-        .model_instance_id(instance_id)
-        .regime(&regime)
-        .lora_epoch(lora_epoch)
-        .attention_policy_hash(attn_policy_hash)
-        .build()
-}
-
 // ============================================================================
 // Warm ModelSession (Resident Cosmos DiT + AnimaTextConditioner + QwenImageRgb VAE)
 // ============================================================================
 
 /// Resident warm GPU/CPU session for `Anima Base 1.0`.
 ///
-/// Field declaration order is safety-critical: `pipeline` drops BEFORE `engine`.
+/// Field declaration order ensures `pipeline` drops BEFORE `engine`.
 pub struct AnimaSession {
     pub pipeline: AnimaPipeline,
     pub t5_tokenizer: Arc<Tokenizer>,
-    pub dit_lane: strassen::QuantLane,
     pub lora_epoch: u64,
-    pub instance_id: u64,
     pub engine: Arc<Engine>,
 }
 
@@ -466,14 +396,11 @@ impl AnimaSession {
         engine: Arc<Engine>,
         pipeline: AnimaPipeline,
         t5_tokenizer: Arc<Tokenizer>,
-        dit_lane: strassen::QuantLane,
     ) -> Self {
         Self {
             pipeline,
             t5_tokenizer,
-            dit_lane,
             lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,
         }
     }
@@ -491,7 +418,7 @@ impl ModelSession for AnimaSession {
     }
 
     fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
+        self.pipeline.drain_ephemeral();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -500,10 +427,10 @@ impl ModelSession for AnimaSession {
 }
 
 // ============================================================================
-// AnimaPlugin (`ModelPlugin` on Strassen v1)
+// AnimaPlugin (`ModelPlugin` Thin Adapter)
 // ============================================================================
 
-/// Strassen v1 [`ModelPlugin`] implementation for `_/anima`.
+/// Strassen [`ModelPlugin`] implementation for `_/anima`.
 #[derive(Debug, Clone)]
 pub struct AnimaPlugin {
     use_graphs: bool,
@@ -517,12 +444,9 @@ impl Default for AnimaPlugin {
 
 impl AnimaPlugin {
     pub fn new() -> Self {
-        Self {
-            use_graphs: true,
-        }
+        Self { use_graphs: true }
     }
 
-    /// Enable or disable per-step CUDA Graph capture/replay (defaults to `true`).
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
         self.use_graphs = use_graphs;
         self
@@ -539,32 +463,27 @@ impl AnimaPlugin {
         ctx.ensure_session::<AnimaSession>(self)?;
 
         let engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let profile = ctx.profile();
-        let attn_backend = ctx.attention_backend();
+        let usable_hint = ctx
+            .weights()
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = ctx
+            .invoke_meta()
+            .vram_cap_bytes
+            .or_else(|| ctx.weights().resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+        let mut hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+        hw_budget.steps = req.steps.max(1);
+
         let yield_gate = ctx.yield_gate().cloned();
         let cancel_flag = Arc::clone(ctx.cancellation());
-        let use_graphs = self.use_graphs;
         let ctx_loras = Arc::clone(ctx.loras());
 
         let (src_dim, t5_tokenizer) = {
             let sess = ctx.session_as_mut::<AnimaSession>()?;
-            let resolved_lane = quant_policy.resolve_lane("", sess.dit_lane, engine.arch());
-            let mut attn_policy = AttentionPolicy::from_table_for_lane(
-                ModelWorkload::ImageDit,
-                profile,
-                engine.arch(),
-                resolved_lane,
-            );
-            if let Some(backend) = attn_backend {
-                attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-            }
-            sess.pipeline.set_attn_policy(attn_policy);
+            sess.pipeline.set_hw_budget(hw_budget);
             sess.pipeline.set_yield_gate(yield_gate);
-            sess.pipeline.graphs_enabled = use_graphs;
-
-            if !ctx_loras.is_empty() {
-                sess.pipeline.set_loras(Arc::clone(&ctx_loras));
+            if !ctx_loras.is_empty() && !Arc::ptr_eq(&sess.pipeline.loras, &ctx_loras) {
+                sess.set_loras(Arc::clone(&ctx_loras))?;
             }
             (
                 sess.pipeline.conditioner.config.source_dim,
@@ -573,14 +492,25 @@ impl AnimaPlugin {
         };
 
         // 1. Extract positive (and optional negative) Qwen3-0.6B `FinalNorm` hidden states + T5 IDs.
-        let pos_out = ctx
-            .text_encoder()
-            .encode(&anima_text_encode_request(&req.prompt_text, Some(src_dim)))?;
+        ctx.set_stage("loading text encoder");
+        let pos_req = anima_text_encode_request(&req.prompt_text, Some(src_dim));
+        let mut saw_encoding_stage = false;
+        let (pos_out, _) = {
+            let (te, sink) = ctx.text_encoder_and_sink_mut();
+            te.encode_with_tags_and_stage(&pos_req, &mut |stage| {
+                if stage == "encoding prompt" {
+                    saw_encoding_stage = true;
+                }
+                sink.on_stage(stage);
+            })?
+        };
+        if !saw_encoding_stage {
+            ctx.set_stage("encoding prompt");
+        }
         let (pos_seq, pos_dim) = validate_text_embed_shape(&pos_out.shape, src_dim, "prompt")?;
         let pos_bf16 = pos_out.to_bf16_bytes();
         if ctx.tap_enabled() {
-            let pos_f32 = pos_out.to_f32_vec();
-            ctx.tap_f32("text.hidden", None, vec![pos_seq, pos_dim], &pos_f32);
+            ctx.tap_f32("text.hidden", None, vec![pos_seq, pos_dim], &pos_out.to_f32_vec());
         }
         let pos_t5 = t5_tokenizer.encode_with_options(&req.prompt_text, EncodeOptions::t5_512());
 
@@ -685,7 +615,7 @@ impl AnimaPlugin {
 
         let tap_enabled = ctx.tap_enabled();
         let mut parity_taps = tap_enabled.then(AnimaParityTaps::default);
-        ctx.set_stage("denoise");
+        ctx.set_stage("denoising");
 
         let out = {
             let (_step_ctx, sess_opt, sink) = ctx.run_parts_mut();
@@ -716,8 +646,7 @@ impl AnimaPlugin {
         let rgba = out.image.ok_or_else(|| {
             ModelError::Execution("AnimaPipeline produced no decoded image (VAE missing)".into())
         })?;
-        let out_w = rgba.width as u32;
-        let out_h = rgba.height as u32;
+        let (out_w, out_h) = (rgba.width as u32, rgba.height as u32);
 
         if let Some(taps) = parity_taps {
             if let Some((shape, vals)) = taps.v_step0 {
@@ -728,9 +657,16 @@ impl AnimaPlugin {
             }
         }
 
+        ctx.set_stage("decoding");
         let artifact = strassen_model::emit_rgba8_image(
-            ctx, &rgba.data, out_w, out_h, ImageFormat::Webp,
-            Some(req.seed), Some(req.prompt_text.clone()), false,
+            ctx,
+            &rgba.data,
+            out_w,
+            out_h,
+            ImageFormat::Webp,
+            Some(req.seed),
+            Some(req.prompt_text.clone()),
+            false,
         )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -760,127 +696,87 @@ impl ModelPlugin for AnimaPlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
+        let usable_hint = weights
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+        let shared_loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+
         if let Some(dit_ckpt) = weights
             .checkpoint("transformer")
             .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(feature = "cuda")]
-            {
-                let vae_source = weights
-                    .checkpoint("vae")
-                    .filter(|c| c.header().component("vae").is_some())
-                    .or_else(|| {
-                        dit_ckpt
-                            .header()
-                            .component("vae")
-                            .is_some()
-                            .then_some(dit_ckpt)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        ModelError::Weights(
-                            "Anima checkpoint is missing required `vae` component and no companion VAE binding was provided"
-                                .into(),
-                        )
-                    })?;
-                let cond_source = weights
-                    .checkpoint(ANIMA_CONDITIONER_COMPONENT)
-                    .filter(|c| c.header().component(ANIMA_CONDITIONER_COMPONENT).is_some())
-                    .or_else(|| {
-                        weights
-                            .checkpoints()
-                            .find(|(_, c)| {
-                                c.header().component(ANIMA_CONDITIONER_COMPONENT).is_some()
-                            })
-                            .map(|(_, c)| c)
-                    })
-                    .or_else(|| {
-                        dit_ckpt
-                            .header()
-                            .component(ANIMA_CONDITIONER_COMPONENT)
-                            .is_some()
-                            .then_some(dit_ckpt)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        ModelError::Weights(
-                            "Anima checkpoint is missing required `text_conditioner` component and no companion binding was provided"
-                                .into(),
-                        )
-                    })?;
+            let vae_source = weights
+                .checkpoint("vae")
+                .filter(|c| c.header().component("vae").is_some())
+                .or_else(|| {
+                    dit_ckpt
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then_some(dit_ckpt)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    ModelError::Weights(
+                        "Anima checkpoint is missing required `vae` component and no companion VAE binding was provided"
+                            .into(),
+                    )
+                })?;
+            let cond_source = weights
+                .checkpoint(ANIMA_CONDITIONER_COMPONENT)
+                .filter(|c| c.header().component(ANIMA_CONDITIONER_COMPONENT).is_some())
+                .or_else(|| {
+                    weights
+                        .checkpoints()
+                        .find(|(_, c)| c.header().component(ANIMA_CONDITIONER_COMPONENT).is_some())
+                        .map(|(_, c)| c)
+                })
+                .or_else(|| {
+                    dit_ckpt
+                        .header()
+                        .component(ANIMA_CONDITIONER_COMPONENT)
+                        .is_some()
+                        .then_some(dit_ckpt)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    ModelError::Weights(
+                        "Anima checkpoint is missing required `text_conditioner` component and no companion binding was provided"
+                            .into(),
+                    )
+                })?;
 
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
+            let transformer = CosmosTransformer3DModel::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(dit_ckpt),
+                Arc::clone(&shared_loras),
+                self.use_graphs,
+                hw_budget,
+            )?;
+            let conditioner = AnimaTextConditioner::from_checkpoint(
+                Arc::clone(&engine),
+                cond_source,
+                shared_loras,
+                hw_budget,
+            )?;
 
-                let dit_comp = dit_ckpt
-                    .component(ANIMA_TRANSFORMER_COMPONENT)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_cfg = AnimaConfig::from_component(dit_comp)?;
-                let dit_loader = open_component_loader(
-                    &engine,
-                    dit_ckpt,
-                    ANIMA_TRANSFORMER_COMPONENT,
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader)?;
-                let dit_lane = dit_loader.dominant_lane();
+            let vae_comp = vae_source
+                .component("vae")
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
+            let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
+                .unwrap_or_else(|_| anima_vae_config());
+            let vae_loader =
+                open_component_loader(&engine, &vae_source, "vae", QuantPolicy::force_bf16())?;
+            let vae = AnimaVae::load(vae_cfg, &vae_loader)
+                .map_err(|e| ModelError::Weights(format!("Anima VAE load failed: {e}")))?;
 
-                let cond_comp = cond_source
-                    .component(ANIMA_CONDITIONER_COMPONENT)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let cond_cfg = AnimaTextConditionerConfig::from_component(cond_comp)?;
-                let cond_loader = open_component_loader(
-                    &engine,
-                    &cond_source,
-                    ANIMA_CONDITIONER_COMPONENT,
-                    QuantPolicy::force_bf16(),
-                )?;
-                let mut conditioner = AnimaTextConditioner::load(cond_cfg, &cond_loader)?;
-                if cond_source
-                    .tensor(ANIMA_CONDITIONER_COMPONENT, "embed.weight")
-                    .is_ok_and(|t| t.dtype == tensorfs::format::Dtype::BF16)
-                    && let Ok(embed_raw) =
-                        cond_source.read(ANIMA_CONDITIONER_COMPONENT, "embed.weight")
-                {
-                    conditioner = conditioner.with_host_embed_bf16(embed_raw)?;
-                }
-
-                let vae_comp = vae_source
-                    .component("vae")
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
-                    .unwrap_or_else(|_| anima_vae_config());
-                let vae_loader = open_component_loader(
-                    &engine,
-                    &vae_source,
-                    "vae",
-                    QuantPolicy::force_bf16(),
-                )?;
-                let vae = AnimaVae::load(vae_cfg, &vae_loader)
-                    .map_err(|e| ModelError::Weights(format!("Anima VAE load failed: {e}")))?;
-
-                let t5_tokenizer = load_anima_t5_tokenizer(dit_ckpt, weights)?;
-                let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae))
-                    .with_loras(LoraSet::empty_arc())
-                    .with_graphs_enabled(self.use_graphs);
-                return Ok(Box::new(AnimaSession::new(
-                    engine,
-                    pipeline,
-                    t5_tokenizer,
-                    dit_lane,
-                )));
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = dit_ckpt;
-                return Err(ModelError::Execution(
-                    "Anima live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
-                ));
-            }
+            let t5_tokenizer = load_anima_t5_tokenizer(dit_ckpt, weights)?;
+            let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae));
+            return Ok(Box::new(AnimaSession::new(engine, pipeline, t5_tokenizer)));
         }
 
         if let Some(dit_loader) = weights.loader("transformer") {
@@ -888,8 +784,15 @@ impl ModelPlugin for AnimaPlugin {
                 .resource::<AnimaConfig>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(AnimaConfig::tiny_test);
-            let transformer = CosmosTransformer3DModel::load(&dit_cfg, dit_loader)?;
-            let dit_lane = dit_loader.dominant_lane();
+            let dit_seed = dit_loader.synthetic_seed().unwrap_or(42);
+            let transformer = CosmosTransformer3DModel::synthetic(
+                Arc::clone(&engine),
+                dit_cfg,
+                dit_seed,
+                DType::Bf16,
+                Arc::clone(&shared_loras),
+                self.use_graphs,
+            )?;
 
             let cond_loader = weights.loader("text_conditioner").ok_or_else(|| {
                 ModelError::Weights(
@@ -900,15 +803,19 @@ impl ModelPlugin for AnimaPlugin {
                 .resource::<AnimaTextConditionerConfig>("conditioner_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(AnimaTextConditionerConfig::tiny_test);
-            let conditioner = AnimaTextConditioner::load(cond_cfg, cond_loader)?;
+            let conditioner = AnimaTextConditioner::synthetic(
+                Arc::clone(&engine),
+                cond_cfg,
+                cond_loader.synthetic_seed().unwrap_or(dit_seed + 1),
+                DType::Bf16,
+                shared_loras,
+            )?;
 
             let vae = if let Some(vae_loader) = weights.loader("vae") {
                 let vae_cfg = weights
-                    .resource::<strassen_components::vae::qwen_image::QwenImage21VaeConfig>(
-                        "vae_config",
-                    )
+                    .resource::<QwenImage21VaeConfig>("vae_config")
                     .map(|c| (*c).clone())
-                    .unwrap_or_else(crate::config::anima_vae_config);
+                    .unwrap_or_else(anima_vae_config);
                 Some(
                     AnimaVae::load(vae_cfg, vae_loader)
                         .map_err(|e| ModelError::Weights(format!("Anima VAE load failed: {e}")))?,
@@ -927,14 +834,9 @@ impl ModelPlugin for AnimaPlugin {
                     )
                 })?;
 
-            let pipeline = AnimaPipeline::new(transformer, conditioner, vae)
-                .with_graphs_enabled(self.use_graphs && engine.is_cuda());
-            return Ok(Box::new(AnimaSession::new(
-                engine,
-                pipeline,
-                t5_tokenizer,
-                dit_lane,
-            )));
+            let mut pipeline = AnimaPipeline::new(transformer, conditioner, vae);
+            pipeline.set_hw_budget(hw_budget);
+            return Ok(Box::new(AnimaSession::new(engine, pipeline, t5_tokenizer)));
         }
 
         Err(ModelError::Weights(
@@ -961,7 +863,6 @@ impl ModelPlugin for AnimaPlugin {
         let mut normalized = self.normalize_request(canonical_ep, payload)?;
         let mut negative_prompt_explicit = false;
         if let Some(obj) = normalized.as_object_mut() {
-            // Refuse `references` / `pictures` arrays loudly (Anima has no IP-Adapter wired).
             for forbidden in ["references", "pictures"] {
                 if let Some(val) = obj.get(forbidden).filter(|v| !v.is_null()) {
                     let arr = val.as_array().ok_or_else(|| {
@@ -977,7 +878,6 @@ impl ModelPlugin for AnimaPlugin {
                 }
             }
 
-            // Normalize structured prompt object `{"text": ...}` (refusing mentioned references loudly!).
             if let Some(Value::Object(p_obj)) = obj.get("prompt") {
                 if let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null()) {
                     let non_empty = match refs_val {
@@ -1004,12 +904,8 @@ impl ModelPlugin for AnimaPlugin {
                 obj.insert("prompt".to_owned(), Value::String(text));
             }
 
-            negative_prompt_explicit = obj
-                .get("negative_prompt")
-                .is_some_and(|v| !v.is_null());
+            negative_prompt_explicit = obj.get("negative_prompt").is_some_and(|v| !v.is_null());
 
-            // Normalize numeric `megapixels` on `image` entrypoint (which declares choices("1","2.25","4"))
-            // AND string `megapixels` on `generate` entrypoint (which declares Option<f64>).
             if canonical_ep == "image" {
                 if let Some(mp_val) = obj.get("megapixels")
                     && let Some(n) = mp_val.as_f64()
@@ -1030,9 +926,7 @@ impl ModelPlugin for AnimaPlugin {
                     ModelError::InvalidInput(format!("invalid `megapixels` value {s:?}"))
                 })?;
                 if !parsed.is_finite() {
-                    return Err(ModelError::InvalidInput(
-                        "`megapixels` must be finite".into(),
-                    ));
+                    return Err(ModelError::InvalidInput("`megapixels` must be finite".into()));
                 }
                 obj.insert("megapixels".to_owned(), json!(parsed));
             }
@@ -1090,7 +984,6 @@ impl ModelPlugin for AnimaPlugin {
 // Internal Helpers
 // ============================================================================
 
-#[cfg(feature = "cuda")]
 fn load_anima_t5_tokenizer(
     primary_checkpoint: &Checkpoint,
     weights: &WeightSlots,
@@ -1139,8 +1032,6 @@ fn validate_text_embed_shape(
     }
     Ok((shape[0], shape[1]))
 }
-
-use strassen_model::media::staged_image_path as decode_staged_path;
 
 fn decode_and_resize_rgb(media: &StagedMedia, target_w: u32, target_h: u32) -> Result<Vec<u8>> {
     let path = decode_staged_path(media)?;
@@ -1201,7 +1092,10 @@ fn decode_mask_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{populate_synthetic_cosmos_weights, record_cosmos_dit_graph};
     use cozy_plugin_spec::SchemaError;
+    use strassen::SmArch;
+    use strassen::exec::CudaExecBackend;
     use strassen_model::TapRecorder;
 
     #[test]
@@ -1232,13 +1126,11 @@ mod tests {
         let plugin = AnimaPlugin::new();
         let meta = PrepareMeta::default();
 
-        // Owner decision (2026-12-18): default 4.0 MP (`2048x2048` 1:1, `2720x1536` 16:9).
         assert_eq!(resolve_anima_size(None, None).unwrap(), (2048, 2048));
         assert_eq!(resolve_anima_size(Some("16:9"), None).unwrap(), (2720, 1536));
         assert_eq!(resolve_anima_size(Some("1:1"), Some(2.25)).unwrap(), (1536, 1536));
         assert_eq!(resolve_anima_size(Some("1:1"), Some(1.0)).unwrap(), (1024, 1024));
 
-        // Canvas `image` box payload with structured prompt & string megapixels.
         let prep = plugin
             .prepare(
                 "image",
@@ -1260,8 +1152,6 @@ mod tests {
         assert_eq!(req.height, 1536);
         assert!((req.strength - 0.85).abs() < 1e-6);
 
-        // `generate` honors `cfg_interval_start`, `cfg_interval_stop`, `first_block_cache`, and
-        // explicit empty `negative_prompt: ""` overrides ANIMA_CARD_NEGATIVE.
         let prep_empty_neg = plugin
             .prepare(
                 "generate",
@@ -1284,35 +1174,21 @@ mod tests {
         assert!((req_neg.cfg_interval_stop - 0.70).abs() < 1e-6);
         assert!((req_neg.first_block_cache - 0.05).abs() < 1e-6);
 
-        // Unsupported control kinds with strength > 0 refused loudly; strength == 0 allowed.
         for kind in ["depth", "pose", "lineart", "sketch"] {
             let err = plugin
-                .prepare(
-                    "generate",
-                    json!({"control": [{"kind": kind, "strength": 0.8}]}),
-                    &meta,
-                )
+                .prepare("generate", json!({"control": [{"kind": kind, "strength": 0.8}]}), &meta)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(kind) && err.contains("inpaint"));
             assert!(
                 plugin
-                    .prepare(
-                        "generate",
-                        json!({"control": [{"kind": kind, "strength": 0.0}]}),
-                        &meta
-                    )
+                    .prepare("generate", json!({"control": [{"kind": kind, "strength": 0.0}]}), &meta)
                     .is_ok()
             );
         }
 
-        // Retired `reference_strength` refused via `SchemaError::RetiredField`.
         let retired = plugin
-            .prepare(
-                "generate",
-                json!({"prompt": "sakura", "reference_strength": 0.5}),
-                &meta,
-            )
+            .prepare("generate", json!({"prompt": "sakura", "reference_strength": 0.5}), &meta)
             .unwrap_err();
         assert!(matches!(
             retired,
@@ -1320,7 +1196,6 @@ mod tests {
                 if field == "reference_strength"
         ));
 
-        // Mentioned reference pictures refused loudly.
         assert!(
             plugin
                 .prepare(
@@ -1336,33 +1211,33 @@ mod tests {
                 .is_err()
         );
 
-        // Non-catalog wire keys stripped by Engine (`width`, `height`, `loras`, `output_format`)
-        // are refused loudly as unknown fields now that `GenerateInput` / `ImageInput` are bound
-        // directly without plugin-local `#[cozy(flatten)]` wrappers.
         for bad in [
             json!({"prompt": "sakura", "width": 1000, "height": 777}),
             json!({"prompt": "hi", "loras": [{"slot": "s", "strength": 0.5}]}),
             json!({"prompt": "hi", "output_format": "png"}),
         ] {
             let err = plugin.prepare("generate", bad, &meta).unwrap_err();
-            assert!(matches!(
-                err,
-                ModelError::Schema(SchemaError::UnknownField { .. })
-            ));
+            assert!(matches!(err, ModelError::Schema(SchemaError::UnknownField { .. })));
         }
     }
 
+    // Replaces legacy `GraphKey` invalidation test with `OpGraph::fingerprint` distinctness
+    // across `(batch=1 vs batch=2, resolution, txt_tokens)` on `strassen::author`.
     #[test]
-    fn graph_key_invalidation_text_encode_request_and_tap_recorder() {
-        let k_b1 = build_anima_graph_key(1, 1, 16384, 512, 2048, 0, 0xaa);
-        let k_b1_same = build_anima_graph_key(1, 1, 16384, 512, 2048, 0, 0xaa);
-        let k_b2 = build_anima_graph_key(1, 2, 16384, 512, 2048, 0, 0xaa);
-        let k_res = build_anima_graph_key(1, 1, 4096, 512, 2048, 0, 0xaa);
-        let k_lora = build_anima_graph_key(1, 1, 16384, 512, 2048, 1, 0xaa);
-        assert_eq!(k_b1, k_b1_same);
-        assert_ne!(k_b1, k_b2);
-        assert_ne!(k_b1, k_res);
-        assert_ne!(k_b1, k_lora);
+    fn graph_fingerprint_invalidation_text_encode_request_and_tap_recorder() {
+        let cfg = AnimaConfig::tiny_test();
+        let mut be = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let res = populate_synthetic_cosmos_weights(&cfg, 7, DType::Bf16, &mut be).unwrap();
+
+        let g_b1 = record_cosmos_dit_graph(&cfg, 1, 4, 4, 8, DType::Bf16, &res).unwrap();
+        let g_b1_same = record_cosmos_dit_graph(&cfg, 1, 4, 4, 8, DType::Bf16, &res).unwrap();
+        let g_b2 = record_cosmos_dit_graph(&cfg, 2, 4, 4, 8, DType::Bf16, &res).unwrap();
+        let g_res = record_cosmos_dit_graph(&cfg, 1, 8, 8, 8, DType::Bf16, &res).unwrap();
+        let g_txt = record_cosmos_dit_graph(&cfg, 1, 4, 4, 12, DType::Bf16, &res).unwrap();
+        assert_eq!(g_b1.fingerprint, g_b1_same.fingerprint);
+        assert_ne!(g_b1.fingerprint, g_b2.fingerprint);
+        assert_ne!(g_b1.fingerprint, g_res.fingerprint);
+        assert_ne!(g_b1.fingerprint, g_txt.fingerprint);
 
         let req = anima_text_encode_request("1girl, sakura", Some(1024));
         assert!(req.include_final_norm);

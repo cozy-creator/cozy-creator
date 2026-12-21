@@ -1,14 +1,31 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::thread;
 
-use strassen::engine::Engine;
-use strassen::{QuantLane, SmArch};
-use strassen::DitArchitecture;
+use cozy_plugin_spec::{ImageFormat, ModelOutput};
+use serde_json::json;
+use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+use strassen::author::{
+    AuthorError, MemoryWeightResolver, WeightSlot, decode_f32_slice, encode_f32_slice,
+};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, NodeId,
+    OomStepDownRunner, ResidencyMode, WeightEncoding,
+    compile_plan_ladder, verify_schedule,
+};
 use strassen::weights::WeightLoader;
+use strassen::{DType, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
 use strassen_components::vae::autoencoder_kl::flux2_unpatchify_bn_f32;
+use strassen_components::vae::{
+    SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeConfig, VaeDecoder, VaeEncoder,
+};
 use strassen_media::image::RgbImage;
+use strassen_model::{
+    ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, ModelSession,
+    compare_against_oracle,
+};
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
 
 use crate::{
@@ -18,17 +35,23 @@ use crate::{
     IDEOGRAM46_LATENT_SCALE, IDEOGRAM46_LATENT_SHIFT, IDEOGRAM46_MROPE_SECTION,
     IDEOGRAM46_ROPE_THETA, Ideogram46Config, Ideogram46DenoiseConditioning,
     Ideogram46Flux2VaeBnStats, Ideogram46GenerateParams, Ideogram46Model, Ideogram46Pipeline,
-    Ideogram46ReferenceLatent, Ideogram46Transformer, Ideogram46Variant, LogitNormalSchedule,
-    SnapbackParams, build_ideogram46_mrope, diff_snapback, flux2_tokens_to_ideogram46_ref_f32,
-    ideogram46_compute_mrope_cos_sin, ideogram46_format_prompt, ideogram46_patchify_ref_norm_f32,
-    ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32, ideogram46_tensor_lane,
-    ideogram46_tokens_to_flux2_bf16, ideogram46_unpatchify_denorm_f32,
-    looks_like_ideogram46_component, ndtri_f64, resize_rgb8_bicubic, snap_reference_size,
+    Ideogram46Plugin, Ideogram46ReferenceLatent, Ideogram46Session, Ideogram46Variant,
+    LogitNormalSchedule, SnapbackParams, derive_manifest_from_author_forward, diff_snapback,
+    flux2_tokens_to_ideogram46_ref_f32, ideogram46_compute_mrope_cos_sin,
+    ideogram46_encode_mrope_cos_sin_f32, ideogram46_format_prompt, ideogram46_patchify_ref_norm_f32,
+    ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_bytes,
+    ideogram46_sinusoidal_embedding_f32, ideogram46_tensor_lane, ideogram46_tokens_to_flux2_bf16,
+    ideogram46_unpatchify_denorm_f32, looks_like_ideogram46_component, ndtri_f64,
+    populate_synthetic_ideogram46_weights, record_ideogram46_conditioning_graph,
+    record_ideogram46_final_layer_graph, record_ideogram46_full_graph,
+    record_ideogram46_step_graph, resize_rgb8_bicubic, snap_reference_size,
     snapped_reference_tokens, v4_6_turbo_12_timesteps, verify_manifest_bijection,
     verify_manifest_bijection_fused,
 };
 
-const IDEOGRAM46_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/ideogram-4-6.json");
+const IDEOGRAM46_FAMILY_JSON: &str =
+    include_str!("../../../tensorfs-tools/families/ideogram-4-6.json");
+const MIB: u64 = 1024 * 1024;
 
 fn tiny_config(fused_qkv: bool) -> Ideogram46Config {
     Ideogram46Config {
@@ -62,11 +85,30 @@ fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
         out.push(u * scale);
     }
     out
+}
+
+fn build_backend_from_bf16_map(
+    cfg: &Ideogram46Config,
+    map: &BTreeMap<String, Vec<u8>>,
+) -> (MemoryWeightResolver, CudaExecBackend) {
+    let (expected, _) = derive_manifest_from_author_forward(cfg).unwrap();
+    let mut resolver = MemoryWeightResolver::new();
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm90));
+    for exp in expected {
+        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        resolver
+            .insert_shaped(WeightSlot::DEFAULT, &exp.key, shape, WeightEncoding::Bf16)
+            .unwrap();
+        backend.insert_weight_bytes(WeightSlot::DEFAULT, &exp.key, map[&exp.key].clone());
+    }
+    (resolver, backend)
 }
 
 #[test]
@@ -87,7 +129,6 @@ fn manifest_bijection_529_split_and_461_fused() {
     assert_eq!(fused_count, IDEOGRAM46_EXPECTED_TRANSFORMER_FUSED_TENSORS);
     assert_eq!(model_fused.block_groups().len(), 1 + 34);
 
-    // Verify component inference & detection on both layouts.
     let make_comp = |model: &Ideogram46Model, class_name: &str| Component {
         name: "transformer".into(),
         class: ClassRef::new("diffusers", "0.41.0", class_name),
@@ -160,7 +201,6 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
     let grid_h = 2usize;
     let grid_w = 2usize;
     let tokens_len = grid_h * grid_w * 128;
-    // Set unique identifiable values per (token, ph, pw, c).
     let mut tokens = vec![0.0_f32; tokens_len];
     for r in 0..grid_h {
         for col in 0..grid_w {
@@ -169,10 +209,9 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
                 for pw in 0..2 {
                     for c in 0..32 {
                         let slot = (ph * 2 + pw) * 32 + c;
-                        // Choose values so raw latent after denorm is cleanly identifiable.
                         let target_raw = (tok * 1000 + ph * 100 + pw * 10 + c) as f32 * 0.01;
-                        tokens[tok * 128 + slot] =
-                            (target_raw - IDEOGRAM46_LATENT_SHIFT[slot]) / IDEOGRAM46_LATENT_SCALE[slot];
+                        tokens[tok * 128 + slot] = (target_raw - IDEOGRAM46_LATENT_SHIFT[slot])
+                            / IDEOGRAM46_LATENT_SCALE[slot];
                     }
                 }
             }
@@ -183,7 +222,6 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
     let h_lat = grid_h * 2;
     let w_lat = grid_w * 2;
 
-    // Verify exact spatial & channel placement in [1, 32, 4, 4].
     for r in 0..grid_h {
         for col in 0..grid_w {
             let tok = r * grid_w + col;
@@ -202,7 +240,6 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
         }
     }
 
-    // Prove Flux2 (C, ph, pw) unpatchify on the SAME token buffer produces a DIFFERENT layout!
     let wrong_flux2 = flux2_unpatchify_bn_f32(&tokens, None, None, grid_h, grid_w, 32, 1e-4);
     let max_layout_diff = raw_nchw
         .iter()
@@ -214,7 +251,6 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
         "Ideogram (ph, pw, C) and Flux2 (C, ph, pw) orders must differ sharply (diff={max_layout_diff})"
     );
 
-    // Verify bridge through Flux2 BN stats round-trips cleanly to raw NCHW & 4x4 reference patchify.
     let bn = Ideogram46Flux2VaeBnStats {
         bn_mean: Some((0..128).map(|i| (i as f32 - 64.0) * 0.01).collect()),
         bn_var: Some((0..128).map(|i| 1.5 + (i as f32) * 0.02).collect()),
@@ -226,7 +262,6 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
     assert_eq!((ref_gh, ref_gw), (1, 1));
     assert_eq!(ref_f32.len(), 512);
 
-    // Compare against direct 4x4 reference patchify on raw_nchw (BF16 7-bit mantissa rel tol ~0.8%).
     let (direct_ref, d_gh, d_gw) =
         ideogram46_patchify_ref_norm_f32(&raw_nchw, h_lat, w_lat).unwrap();
     assert_eq!((d_gh, d_gw), (1, 1));
@@ -244,19 +279,13 @@ fn patchify_unpatchify_ph_pw_c_order_differs_from_flux2_and_roundtrips() {
 #[test]
 fn mrope_fp64_at_65536_and_axis_interleaving() {
     let positions = ideogram46_sequence_position_ids(5, &[(2, 3), (2, 2)], 2, 2);
-    // 5 text + 6 ref0 + 4 ref1 + 4 output = 19 tokens.
     assert_eq!(positions.len(), 19);
-    // Text tokens: (i, i, i).
     assert_eq!(positions[0], [0, 0, 0]);
     assert_eq!(positions[4], [4, 4, 4]);
-    // Ref 0 anchored at start_position = num_text = 5: (5, 5, 5) .. (5, 6, 7).
     assert_eq!(positions[5], [5, 5, 5]);
     assert_eq!(positions[10], [5, 6, 7]);
-    // Ref 1 starts at next_start + 1 shifted by (5 - 1) = 4:
-    // ref0 had offset=1, max(2,3)=3 -> next_start=4 -> ref1 offset=5 -> shifted +4 = 9!
     assert_eq!(positions[11], [9, 9, 9]);
     assert_eq!(positions[14], [9, 10, 10]);
-    // Output tokens start at IMAGE_POSITION_OFFSET = 65536.
     assert_eq!(positions[15], [65536, 65536, 65536]);
     assert_eq!(positions[16], [65536, 65536, 65537]);
     assert_eq!(positions[17], [65536, 65537, 65536]);
@@ -272,9 +301,6 @@ fn mrope_fp64_at_65536_and_axis_interleaving() {
     assert_eq!(cos.len(), positions.len() * half);
     assert_eq!(sin.len(), positions.len() * half);
 
-    // Check output token (r=1, c=0) = positions[17] = [65536, 65537, 65536]:
-    // H-axis slots (1, 4, ..., 58) must differ from token (r=0, c=0) = positions[15],
-    // while T-axis slots (0, 3, ..., 57 and 60..128) and W-axis slots (2, 5, ..., 59) match!
     let base_00 = 15 * half;
     let base_10 = 17 * half;
     let base_01 = 16 * half;
@@ -287,25 +313,22 @@ fn mrope_fp64_at_65536_and_axis_interleaving() {
                     || (sin[base_10 + i] - sin[base_00 + i]).abs() > 1e-6,
                 "H slot {i} should rotate when row changes"
             );
-            assert_eq!(cos[base_01 + i], cos[base_00 + i], "H slot {i} must not change on col change");
+            assert_eq!(cos[base_01 + i], cos[base_00 + i]);
         } else if is_w {
             assert!(
                 (cos[base_01 + i] - cos[base_00 + i]).abs() > 1e-6
                     || (sin[base_01 + i] - sin[base_00 + i]).abs() > 1e-6,
                 "W slot {i} should rotate when col changes"
             );
-            assert_eq!(cos[base_10 + i], cos[base_00 + i], "W slot {i} must not change on row change");
+            assert_eq!(cos[base_10 + i], cos[base_00 + i]);
         } else {
-            // T-axis (0, 3, .. 57 AND 60..128): invariant across spatial (r, c)!
-            assert_eq!(cos[base_10 + i], cos[base_00 + i], "T slot {i} must not change on row change");
-            assert_eq!(cos[base_01 + i], cos[base_00 + i], "T slot {i} must not change on col change");
+            assert_eq!(cos[base_10 + i], cos[base_00 + i]);
+            assert_eq!(cos[base_01 + i], cos[base_00 + i]);
         }
-        // Unit norm cos^2 + sin^2 == 1 at 65536!
         let norm2 = cos[base_10 + i] * cos[base_10 + i] + sin[base_10 + i] * sin[base_10 + i];
         assert!((norm2 - 1.0).abs() < 1e-5, "cos^2+sin^2={norm2} at slot {i}");
     }
 
-    // Exact FP64 verification at slot 1 (`pos_h = 65537`):
     let inv1 = 1.0_f64 / IDEOGRAM46_ROPE_THETA.powf(2.0 / 256.0);
     let expected_cos1 = ((IDEOGRAM46_IMAGE_POSITION_OFFSET + 1) as f64 * inv1).cos() as f32;
     assert!((cos[base_10 + 1] - expected_cos1).abs() < 1e-6);
@@ -313,7 +336,6 @@ fn mrope_fp64_at_65536_and_axis_interleaving() {
 
 #[test]
 fn v4_6_turbo_12_schedule_matches_logit_normal_reference() {
-    // Check ndtri_f64 symmetry and known quantiles.
     assert!((ndtri_f64(0.5)).abs() < 1e-9);
     assert!((ndtri_f64(0.8413447460685429) - 1.0).abs() < 1e-7);
     assert!((ndtri_f64(0.0227501319481792) - (-2.0)).abs() < 1e-7);
@@ -327,19 +349,16 @@ fn v4_6_turbo_12_schedule_matches_logit_normal_reference() {
         IDEOGRAM46_DEFAULT_ALPHA,
     );
     assert_eq!(ts.len(), 13);
-    // Starts at t_min ≈ 0.00012339458, ends at t_max ≈ 0.9994472.
     assert!((ts[0] - 0.00012339458).abs() < 1e-6, "t[0]={}", ts[0]);
     assert!((ts[12] - 0.9994472).abs() < 1e-5, "t[12]={}", ts[12]);
     for w in ts.windows(2) {
         assert!(w[1] > w[0], "schedule must strictly increase: {:?}", ts);
     }
 
-    // Resolution shift: 1024x1024 has mean = 1.25 + 0.25 * ln(4) ≈ 1.59657 > 1.25 (512x512).
     let s512 = LogitNormalSchedule::v4_6_turbo_12(512, 512);
     let s1024 = LogitNormalSchedule::v4_6_turbo_12(1024, 1024);
     assert!((s512.mean - 1.25).abs() < 1e-12);
     assert!((s1024.mean - (1.25 + 0.25 * (4.0_f64).ln())).abs() < 1e-12);
-    // Higher mean -> smaller t at u = 0.5 (more time spent at higher noise for larger images).
     assert!(s1024.eval(0.5) < s512.eval(0.5));
 }
 
@@ -359,10 +378,8 @@ fn prompt_template_add_generation_prompt_t2i_vs_i2i() {
 fn sinusoidal_embedding_is_sin_first_with_half_minus_one() {
     let emb = ideogram46_sinusoidal_embedding_f32(&[0.25], 8);
     assert_eq!(emb.len(), 8);
-    // k = 0 -> freq = 1.0 -> angle = 2500.0; emb[0] = sin(2500), emb[4] = cos(2500).
     assert!((emb[0] - (2500.0_f64).sin() as f32).abs() < 1e-5);
     assert!((emb[4] - (2500.0_f64).cos() as f32).abs() < 1e-5);
-    // k = half - 1 = 3 -> freq = 1e-4 -> angle = 0.25; emb[3] = sin(0.25), emb[7] = cos(0.25).
     assert!((emb[3] - (0.25_f64).sin() as f32).abs() < 1e-6);
     assert!((emb[7] - (0.25_f64).cos() as f32).abs() < 1e-6);
 }
@@ -372,12 +389,14 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
     let cfg_split = tiny_config(false);
     let cfg_fused = tiny_config(true);
 
-    // Build shared synthetic weights in split layout, then derive exact fused weights (`[q; k; v]`).
-    let m_split = Ideogram46Model::new(cfg_split.clone()).unwrap().weight_manifest();
+    let (expected_split, _) = derive_manifest_from_author_forward(&cfg_split).unwrap();
     let mut split_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (idx, t) in m_split.to_expected_tensors().iter().enumerate() {
+    for (idx, t) in expected_split.iter().enumerate() {
         let numel: usize = t.shape.iter().map(|&d| d as usize).product();
-        let vals = if t.key.contains("norm") && t.key.ends_with(".weight") {
+        let vals = if t.key.contains("norm")
+            && !t.key.contains("adaln_modulation")
+            && t.key.ends_with(".weight")
+        {
             vec![1.0_f32; numel]
         } else {
             deterministic_vec(numel, 1000 + idx as u64, 0.08)
@@ -407,44 +426,62 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
         fused_map.insert(format!("layers.{i}.attention.qkv.weight"), qkv);
     }
 
-    let engine = Engine::cpu(SmArch::Sm90);
-    let loader_s = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), split_map.clone(), 0);
-    let loader_f = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), fused_map, 0);
+    let (res_split, mut be_split) = build_backend_from_bf16_map(&cfg_split, &split_map);
+    let (res_fused, mut be_fused) = build_backend_from_bf16_map(&cfg_fused, &fused_map);
 
-    let mut dit_split = Ideogram46Transformer::load(&cfg_split, &loader_s).unwrap();
-    let mut dit_fused = Ideogram46Transformer::load(&cfg_fused, &loader_f).unwrap();
-
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
-    let num_text = 4usize;
+    let (num_text, num_ref, num_img) = (4usize, 2usize, 4usize);
     let ref_grids = [(1usize, 2usize)];
-    let grid_h = 2usize;
-    let grid_w = 2usize;
-    let positions = ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
-    let rope = build_ideogram46_mrope(&ctx, &cfg_split, &positions).unwrap();
+    let positions = ideogram46_sequence_position_ids(num_text, &ref_grids, 2, 2);
+    let (cos_bytes, sin_bytes) = ideogram46_encode_mrope_cos_sin_f32(&cfg_split, &positions).unwrap();
 
     let llm_vals = deterministic_vec(num_text * cfg_split.llm_features_dim, 77, 0.5);
-    let ref_vals = deterministic_vec(2 * cfg_split.ref_in_channels, 88, 0.5);
-    let img_vals = deterministic_vec(4 * cfg_split.in_channels, 99, 0.5);
+    let ref_vals = deterministic_vec(num_ref * cfg_split.ref_in_channels, 88, 0.5);
+    let img_vals = deterministic_vec(num_img * cfg_split.in_channels, 99, 0.5);
+    let t_sin_bytes = ideogram46_sinusoidal_embedding_bytes(&[0.35], cfg_split.emb_dim, DType::F32).unwrap();
+    let ones_bytes = encode_f32_slice(&vec![1.0_f32; cfg_split.emb_dim], DType::F32).unwrap();
+    let img_ind_f32 = decode_f32_slice(&split_map["embed_image_indicator.weight"], DType::Bf16).unwrap();
+    let ref_ind_f32 = decode_f32_slice(&split_map["reference_latent_indicator.weight"], DType::Bf16).unwrap();
+    let ind = compute_ideogram46_indicators_from_f32(&img_ind_f32, &ref_ind_f32, cfg_split.emb_dim, DType::F32).unwrap();
 
-    let llm_t = ctx
-        .from_host_f32(&llm_vals, [1, num_text, cfg_split.llm_features_dim])
-        .unwrap();
-    let ref_t = ctx
-        .from_host_f32(&ref_vals, [1, 2, cfg_split.ref_in_channels])
-        .unwrap();
-    let img_t = ctx
-        .from_host_f32(&img_vals, [1, 4, cfg_split.in_channels])
-        .unwrap();
+    let budget = HardwareBudget {
+        usable_vram_bytes: 256 * MIB,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
 
-    let out_split = dit_split
-        .forward(&mut ctx, &llm_t, &img_t, Some(&ref_t), &[0.35], &rope)
-        .unwrap();
-    let out_fused = dit_fused
-        .forward(&mut ctx, &llm_t, &img_t, Some(&ref_t), &[0.35], &rope)
-        .unwrap();
+    let run_full = |cfg: &Ideogram46Config,
+                    res: &MemoryWeightResolver,
+                    be: &mut CudaExecBackend|
+     -> Vec<f32> {
+        let g = record_ideogram46_full_graph(cfg, 1, num_text, num_ref, num_img, DType::F32, res)
+            .unwrap();
+        let l = compile_plan_ladder(&g, be.target(), &budget).unwrap();
+        verify_schedule(&g, l.primary().unwrap()).unwrap();
+        let ordered = vec![
+            encode_f32_slice(&img_vals, DType::F32).unwrap(),
+            t_sin_bytes.clone(),
+            ones_bytes.clone(),
+            ind.img_ind.clone(),
+            cos_bytes.clone(),
+            sin_bytes.clone(),
+            encode_f32_slice(&llm_vals, DType::F32).unwrap(),
+            ind.text_ind.clone(),
+            encode_f32_slice(&ref_vals, DType::F32).unwrap(),
+            ind.ref_ind.clone(),
+        ];
+        let mut ins = BTreeMap::new();
+        for (&vid, b) in g.inputs.iter().zip(ordered) {
+            ins.insert(vid, b);
+        }
+        let (out, _) = OomStepDownRunner::run(&g, &l, be, &ins).unwrap();
+        assert_eq!(out.allocations_during_run, 0);
+        decode_f32_slice(&out.outputs[&g.outputs[0]], DType::F32).unwrap()
+    };
 
-    let v_split = ctx.to_host_f32(&out_split).unwrap();
-    let v_fused = ctx.to_host_f32(&out_fused).unwrap();
+    let v_split = run_full(&cfg_split, &res_split, &mut be_split);
+    let v_fused = run_full(&cfg_fused, &res_fused, &mut be_fused);
     let max_diff = v_split
         .iter()
         .zip(v_fused.iter())
@@ -455,39 +492,23 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
         "Split (529) and Fused (461) DiT layouts must match identically (max_diff={max_diff})"
     );
 
-    // Verify `tanh` gate saturation: set block 0 adaln_modulation bias gate slices to +50.0 vs +500.0.
-    // Because `tanh(50) == tanh(500) == 1.0`, outputs must be identical!
+    // Verify `tanh` gate saturation: +50 vs +500 saturate identically to +1.0!
     let mut map_g50 = split_map.clone();
     let mut map_g500 = split_map.clone();
     let d = cfg_split.emb_dim;
-    let mut b50 = vec![0.0_f32; 4 * d];
-    let mut b500 = vec![0.0_f32; 4 * d];
+    let (mut b50, mut b500) = (vec![0.0_f32; 4 * d], vec![0.0_f32; 4 * d]);
     for i in 0..d {
-        b50[d + i] = 50.0; // gate_msa
-        b50[3 * d + i] = 50.0; // gate_mlp
+        b50[d + i] = 50.0;
+        b50[3 * d + i] = 50.0;
         b500[d + i] = 500.0;
         b500[3 * d + i] = 500.0;
     }
     map_g50.insert("layers.0.adaln_modulation.bias".into(), make_bf16_bytes(&b50));
     map_g500.insert("layers.0.adaln_modulation.bias".into(), make_bf16_bytes(&b500));
-    let mut dit_50 = Ideogram46Transformer::load(
-        &cfg_split,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), map_g50, 0),
-    )
-    .unwrap();
-    let mut dit_500 = Ideogram46Transformer::load(
-        &cfg_split,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), map_g500, 0),
-    )
-    .unwrap();
-    let out_50 = dit_50
-        .forward(&mut ctx, &llm_t, &img_t, Some(&ref_t), &[0.35], &rope)
-        .unwrap();
-    let o50 = ctx.to_host_f32(&out_50).unwrap();
-    let out_500 = dit_500
-        .forward(&mut ctx, &llm_t, &img_t, Some(&ref_t), &[0.35], &rope)
-        .unwrap();
-    let o500 = ctx.to_host_f32(&out_500).unwrap();
+    let (r50, mut be50) = build_backend_from_bf16_map(&cfg_split, &map_g50);
+    let (r500, mut be500) = build_backend_from_bf16_map(&cfg_split, &map_g500);
+    let o50 = run_full(&cfg_split, &r50, &mut be50);
+    let o500 = run_full(&cfg_split, &r500, &mut be500);
     let gate_diff = o50
         .iter()
         .zip(o500.iter())
@@ -498,34 +519,21 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
         "tanh gates must saturate at 1.0 (50 vs 500 diff={gate_diff})"
     );
 
-    // Verify FinalLayer double-SiLU explicitly: pass c = -2.0 (where silu(-2.0) ≈ -0.2384 != -2.0).
+    // Verify FinalLayer double-SiLU analytically against `c = -2.0`.
     let silu_neg2 = -2.0_f32 / (1.0 + (2.0_f32).exp());
-    let h_in = ctx.from_host_f32(&vec![1.0_f32; d], [1, 1, d]).unwrap();
-    let c_in = ctx
-        .from_host_f32(&vec![-2.0_f32; cfg_split.adaln_dim], [1, cfg_split.adaln_dim])
-        .unwrap();
-    let fl_out = dit_split
-        .pinned
-        .with_pinned(&ctx, |p| p.final_layer.forward(&ctx, &h_in, &c_in))
-        .unwrap();
-    // Since h_in is constant 1.0 across all channels, LayerNorm(h_in) == 0 -> output == final_layer.linear.bias!
-    // Use non-constant h_in so scale = 1 + W_adaln @ silu(c) + b_adaln actually affects output!
-    let _ = fl_out;
     let h_var: Vec<f32> = (0..d).map(|i| (i as f32) - (d as f32) / 2.0).collect();
-    let h_var_t = ctx.from_host_f32(&h_var, [1, 1, d]).unwrap();
-    let fl_c = ctx
-        .to_host_f32(
-            &dit_split
-                .pinned
-                .with_pinned(&ctx, |p| p.final_layer.forward(&ctx, &h_var_t, &c_in))
-                .unwrap(),
-        )
-        .unwrap();
-    // Compare against manual analytical calculation with silu(c) applied!
-    let w_adaln_raw = &split_map["final_layer.adaln_modulation.weight"];
-    let b_adaln_raw = &split_map["final_layer.adaln_modulation.bias"];
-    let w_lin_raw = &split_map["final_layer.linear.weight"];
-    let b_lin_raw = &split_map["final_layer.linear.bias"];
+    let fl_g = record_ideogram46_final_layer_graph(&cfg_split, 1, 1, DType::F32, &res_split).unwrap();
+    let fl_l = compile_plan_ladder(&fl_g, be_split.target(), &budget).unwrap();
+    let mut fl_ins = BTreeMap::new();
+    fl_ins.insert(fl_g.inputs[0], encode_f32_slice(&h_var, DType::F32).unwrap());
+    fl_ins.insert(
+        fl_g.inputs[1],
+        encode_f32_slice(&vec![-2.0_f32; cfg_split.adaln_dim], DType::F32).unwrap(),
+    );
+    fl_ins.insert(fl_g.inputs[2], ones_bytes);
+    let (fl_out, _) = OomStepDownRunner::run(&fl_g, &fl_l, &mut be_split, &fl_ins).unwrap();
+    let fl_c = decode_f32_slice(&fl_out.outputs[&fl_g.outputs[0]], DType::F32).unwrap();
+
     let to_f32 = |raw: &[u8]| -> Vec<f32> {
         raw.as_chunks::<2>()
             .0
@@ -533,10 +541,10 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
             .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
             .collect()
     };
-    let w_adaln = to_f32(w_adaln_raw);
-    let b_adaln = to_f32(b_adaln_raw);
-    let w_lin = to_f32(w_lin_raw);
-    let b_lin = to_f32(b_lin_raw);
+    let w_adaln = to_f32(&split_map["final_layer.adaln_modulation.weight"]);
+    let b_adaln = to_f32(&split_map["final_layer.adaln_modulation.bias"]);
+    let w_lin = to_f32(&split_map["final_layer.linear.weight"]);
+    let b_lin = to_f32(&split_map["final_layer.linear.bias"]);
     let mean = h_var.iter().sum::<f32>() / (d as f32);
     let var = h_var.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (d as f32);
     let inv_std = 1.0 / (var + 1e-6).sqrt();
@@ -568,12 +576,184 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
 }
 
 #[test]
-fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
+fn author_conditioning_split_matches_full_forward_and_shape_mismatch_refuses_at_record_time() {
+    let cfg = tiny_config(false);
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let mut resolver =
+        populate_synthetic_ideogram46_weights(&cfg, 19, DType::F32, &mut backend).unwrap();
+
+    let (num_text, num_ref, num_img) = (3usize, 2usize, 4usize);
+    let positions = ideogram46_sequence_position_ids(num_text, &[(1, 2)], 2, 2);
+    let (cos_b, sin_b) = ideogram46_encode_mrope_cos_sin_f32(&cfg, &positions).unwrap();
+    let img_b = encode_f32_slice(&deterministic_vec(num_img * cfg.in_channels, 1, 0.3), DType::F32).unwrap();
+    let llm_b = encode_f32_slice(&deterministic_vec(num_text * cfg.llm_features_dim, 2, 0.3), DType::F32).unwrap();
+    let ref_b = encode_f32_slice(&deterministic_vec(num_ref * cfg.ref_in_channels, 3, 0.3), DType::F32).unwrap();
+    let t_sin_b = ideogram46_sinusoidal_embedding_bytes(&[0.5], cfg.emb_dim, DType::F32).unwrap();
+    let ones_b = encode_f32_slice(&vec![1.0_f32; cfg.emb_dim], DType::F32).unwrap();
+    let ind = compute_ideogram46_indicators_from_f32(
+        &deterministic_vec(2 * cfg.emb_dim, 50, 0.1),
+        &deterministic_vec(2 * cfg.emb_dim, 51, 0.1),
+        cfg.emb_dim,
+        DType::F32,
+    )
+    .unwrap();
+
+    let budget = HardwareBudget {
+        usable_vram_bytes: 256 * MIB,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
+
+    // Full single-recording forward.
+    let full_g = record_ideogram46_full_graph(&cfg, 1, num_text, num_ref, num_img, DType::F32, &resolver).unwrap();
+    let full_l = compile_plan_ladder(&full_g, backend.target(), &budget).unwrap();
+    let mut full_ins = BTreeMap::new();
+    for (&vid, b) in full_g.inputs.iter().zip([
+        img_b.clone(),
+        t_sin_b.clone(),
+        ones_b.clone(),
+        ind.img_ind.clone(),
+        cos_b.clone(),
+        sin_b.clone(),
+        llm_b.clone(),
+        ind.text_ind.clone(),
+        ref_b.clone(),
+        ind.ref_ind.clone(),
+    ]) {
+        full_ins.insert(vid, b);
+    }
+    let (full_out, _) = OomStepDownRunner::run(&full_g, &full_l, &mut backend, &full_ins).unwrap();
+
+    // Split conditioning + cached step forward MUST match full forward bit-for-bit!
+    let cond_g = record_ideogram46_conditioning_graph(&cfg, 1, num_text, num_ref, DType::F32, &resolver).unwrap();
+    let cond_l = compile_plan_ladder(&cond_g, backend.target(), &budget).unwrap();
+    let mut cond_ins = BTreeMap::new();
+    for (&vid, b) in cond_g.inputs.iter().zip([llm_b, ind.text_ind, ref_b, ind.ref_ind]) {
+        cond_ins.insert(vid, b);
+    }
+    let (cond_out, _) = OomStepDownRunner::run(&cond_g, &cond_l, &mut backend, &cond_ins).unwrap();
+
+    let step_g = record_ideogram46_step_graph(&cfg, 1, num_text + num_ref, num_img, DType::F32, &resolver).unwrap();
+    let step_l = compile_plan_ladder(&step_g, backend.target(), &budget).unwrap();
+    let mut step_ins = BTreeMap::new();
+    for (&vid, b) in step_g.inputs.iter().zip([
+        img_b,
+        cond_out.outputs[&cond_g.outputs[0]].clone(),
+        t_sin_b,
+        ones_b,
+        ind.img_ind,
+        cos_b,
+        sin_b,
+    ]) {
+        step_ins.insert(vid, b);
+    }
+    let (step_out, _) = OomStepDownRunner::run(&step_g, &step_l, &mut backend, &step_ins).unwrap();
+    assert_eq!(
+        step_out.outputs[&step_g.outputs[0]],
+        full_out.outputs[&full_g.outputs[0]],
+        "split conditioning + step forward must be bit-identical to full single-recording forward"
+    );
+
+    // Corrupt a single projection weight shape -> must refuse during Net::record before launch!
+    resolver
+        .insert_shaped(
+            WeightSlot::DEFAULT,
+            "layers.0.attention.to_q.weight",
+            vec![cfg.emb_dim, cfg.emb_dim / 2],
+            WeightEncoding::F32,
+        )
+        .unwrap();
+    let err = record_ideogram46_step_graph(&cfg, 1, num_text + num_ref, num_img, DType::F32, &resolver)
+        .expect_err("corrupted projection shape must refuse at record time");
+    assert!(matches!(
+        err,
+        AuthorError::WeightShapeMismatch { ref key, .. } if key == "layers.0.attention.to_q.weight"
+    ));
+}
+
+#[test]
+fn author_residency_ladder_warm_cache_oom_stepdown_and_unplanned_alloc_guard() {
+    let mut cfg = tiny_config(false);
+    cfg.num_layers = 4;
+    let (num_text, num_img) = (2usize, 4usize);
+    let positions = ideogram46_sequence_position_ids(num_text, &[], 2, 2);
+    let (cos_b, sin_b) = ideogram46_encode_mrope_cos_sin_f32(&cfg, &positions).unwrap();
+    let img_b = encode_f32_slice(&vec![0.15_f32; num_img * cfg.in_channels], DType::Bf16).unwrap();
+    let cond_b = encode_f32_slice(&vec![0.05_f32; num_text * cfg.emb_dim], DType::Bf16).unwrap();
+    let t_sin_b = ideogram46_sinusoidal_embedding_bytes(&[0.6], cfg.emb_dim, DType::Bf16).unwrap();
+    let ones_b = encode_f32_slice(&vec![1.0_f32; cfg.emb_dim], DType::Bf16).unwrap();
+    let img_ind_b = encode_f32_slice(&vec![0.02_f32; cfg.emb_dim], DType::Bf16).unwrap();
+
+    let mut be_full = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let resolver = populate_synthetic_ideogram46_weights(&cfg, 41, DType::Bf16, &mut be_full).unwrap();
+    let graph = record_ideogram46_step_graph(&cfg, 1, num_text, num_img, DType::Bf16, &resolver).unwrap();
+    assert_eq!(graph.blocks.len(), cfg.num_layers);
+
+    let mut ins = BTreeMap::new();
+    for (&vid, b) in graph
+        .inputs
+        .iter()
+        .zip([img_b, cond_b, t_sin_b, ones_b, img_ind_b, cos_b, sin_b])
+    {
+        ins.insert(vid, b);
+    }
+
+    let open_budget = HardwareBudget {
+        usable_vram_bytes: 256 * MIB,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 4,
+        block_compute_ms_hint: 5.0,
+    };
+    let ladder = compile_plan_ladder(&graph, be_full.target(), &open_budget).unwrap();
+    let (out_full, rec_full) = OomStepDownRunner::run(&graph, &ladder, &mut be_full, &ins).unwrap();
+    assert_eq!(rec_full.winning_mode, ResidencyMode::FullResident);
+    assert_eq!(out_full.allocations_during_run, 0);
+    let pinned_cold = be_full.stats().pinned_bytes_uploaded_total;
+    assert!(pinned_cold > 0);
+
+    // Warm 2nd call moves 0 B for pinned weights!
+    let (out_warm, _) = OomStepDownRunner::run(&graph, &ladder, &mut be_full, &ins).unwrap();
+    assert_eq!(out_warm.outputs, out_full.outputs);
+    assert_eq!(out_warm.allocations_during_run, 0);
+    assert_eq!(be_full.stats().pinned_bytes_uploaded_last_run, 0);
+    assert_eq!(be_full.stats().pinned_bytes_uploaded_total, pinned_cold);
+    assert!(be_full.stats().warm_prepare_hits >= 1);
+
+    // Tight injected OOM cap forces step-down from FullResident with bit-identical output!
+    assert!(ladder.plans.len() >= 2, "4-layer graph must produce multi-tier ladder");
+    let oom_cap = ladder.plans[0].peak_total_vram_bytes - 1;
+    let mut be_oom = CudaExecBackend::with_config(
+        Engine::cpu(SmArch::Sm120),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: Some(oom_cap),
+        },
+    );
+    let _ = populate_synthetic_ideogram46_weights(&cfg, 41, DType::Bf16, &mut be_oom).unwrap();
+    let (out_oom, rec_oom) = OomStepDownRunner::run(&graph, &ladder, &mut be_oom, &ins).unwrap();
+    assert!(rec_oom.step_downs >= 1, "expected OOM step-down, got {rec_oom:?}");
+    assert_ne!(rec_oom.winning_mode, ResidencyMode::FullResident);
+    assert!(be_oom.stats().drain_count >= 1);
+    assert_eq!(out_oom.allocations_during_run, 0);
+    assert_eq!(out_oom.outputs, out_full.outputs);
+
+    // Unplanned allocation after Ready must fail loudly!
+    let mut be_bad = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let _ = populate_synthetic_ideogram46_weights(&cfg, 41, DType::Bf16, &mut be_bad).unwrap();
+    be_bad.inject_unplanned_alloc_at_node = Some(NodeId(0));
+    let err = OomStepDownRunner::run(&graph, &ladder, &mut be_bad, &ins)
+        .expect_err("unplanned allocation after Ready must fail loudly");
+    assert!(matches!(err, ExecError::UnplannedAllocation { count: 1 }));
+}
+
+#[test]
+fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_plan_cache() {
     let cfg = tiny_config(false);
     let engine = Engine::cpu(SmArch::Sm90);
-    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-    let transformer = Ideogram46Transformer::load(&cfg, &loader).unwrap();
-    let mut pipe = Ideogram46Pipeline::new(Arc::clone(&engine), transformer);
+    let mut pipe = Ideogram46Pipeline::synthetic(engine, cfg.clone(), 42, DType::F32, false).unwrap();
 
     let llm_vals = deterministic_vec(5 * cfg.llm_features_dim, 123, 0.25);
     let cond_t2i = Ideogram46DenoiseConditioning {
@@ -594,7 +774,7 @@ fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
     );
     let init_noise = deterministic_vec(4 * cfg.in_channels, 555, 1.0);
 
-    // 1. First T2I invoke -> graph cache miss.
+    // 1. First T2I invoke -> compiles Conditioning + Step plans (2 misses), reuses Step on steps 2..3 (2 hits).
     let mut steps_seen = 0usize;
     let out1 = pipe
         .denoise(&params, &cond_t2i, init_noise.clone(), |_, _| steps_seen += 1, || false)
@@ -604,17 +784,18 @@ fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
     assert!(!out1.cancelled);
     assert_eq!(out1.latents_f32.len(), 4 * cfg.in_channels);
     assert!(out1.latents_f32.iter().all(|v| v.is_finite()));
-    assert_eq!(pipe.graph_cache_misses(), 1);
-    assert_eq!(pipe.graph_cache_hits(), 0);
+    let misses_after_first = pipe.plan_cache_misses();
+    assert_eq!(misses_after_first, 2);
 
-    // 2. Second T2I invoke with same geometry -> warm cache hit and deterministic output!
+    // 2. Second T2I invoke with same geometry & conditioning -> 0 new misses, bit-identical output!
     let out2 = pipe
         .denoise(&params, &cond_t2i, init_noise.clone(), |_, _| {}, || false)
         .unwrap();
-    assert_eq!(pipe.graph_cache_hits(), 1);
+    assert_eq!(pipe.plan_cache_misses(), misses_after_first);
+    assert!(pipe.plan_cache_hits() >= 5);
     assert_eq!(out1.latents_f32, out2.latents_f32);
 
-    // 3. Multi-ref I2I invoke (2 reference grids) -> new geometry miss, finite denoised output.
+    // 3. Multi-ref I2I invoke (2 reference grids) -> new geometry compiles new plans, finite denoised output.
     let ref0 = Ideogram46ReferenceLatent {
         tokens_bf16: make_bf16_bytes(&deterministic_vec(2 * cfg.ref_in_channels, 11, 0.2)),
         grid_h: 1,
@@ -634,16 +815,18 @@ fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
     let out_i2i = pipe
         .denoise(&params, &cond_i2i, init_noise, |_, _| {}, || false)
         .unwrap();
-    assert_eq!(pipe.graph_cache_misses(), 2);
+    assert!(pipe.plan_cache_misses() > misses_after_first);
     assert!(out_i2i.latents_f32.iter().all(|v| v.is_finite()));
-    // Reference conditioning must meaningfully change velocity predictions!
     let ref_impact = out1
         .latents_f32
         .iter()
         .zip(out_i2i.latents_f32.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(ref_impact > 1e-4, "reference latents must influence denoising (diff={ref_impact})");
+    assert!(
+        ref_impact > 1e-4,
+        "reference latents must influence denoising (diff={ref_impact})"
+    );
 }
 
 #[test]
@@ -665,7 +848,6 @@ fn snapback_preserves_unchanged_pixels_and_blends_localized_edit() {
         data: ref_data.clone(),
     };
 
-    // 1. Sub-threshold global drift (+5 per channel < 15.0): snapback restores reference bit-exact!
     let slightly_drifted = RgbImage {
         width: w,
         height: h,
@@ -674,12 +856,8 @@ fn snapback_preserves_unchanged_pixels_and_blends_localized_edit() {
     let snapped_same =
         diff_snapback(&slightly_drifted, &reference, None, None, SnapbackParams::default())
             .unwrap();
-    assert_eq!(
-        snapped_same.data, reference.data,
-        "unchanged image with sub-threshold drift must snap back to exact reference pixels"
-    );
+    assert_eq!(snapped_same.data, reference.data);
 
-    // 2. Localized strong edit in a 32x32 center box + slight +6 global drift outside:
     let mut edited_data: Vec<u8> = ref_data.iter().map(|&v| v.saturating_add(6)).collect();
     for y in 112..144 {
         for x in 112..144 {
@@ -697,25 +875,13 @@ fn snapback_preserves_unchanged_pixels_and_blends_localized_edit() {
     let snapped =
         diff_snapback(&edited, &reference, None, None, SnapbackParams::default()).unwrap();
 
-    // Far corners (distance > 60px from center edit) must equal reference bit-for-bit!
     for &(x, y) in &[(0, 0), (10, 10), (250, 250), (0, 255), (255, 0)] {
         let p = (y * w + x) * 3;
-        assert_eq!(
-            &snapped.data[p..p + 3],
-            &reference.data[p..p + 3],
-            "far unchanged pixel ({x},{y}) must be restored bit-exact"
-        );
+        assert_eq!(&snapped.data[p..p + 3], &reference.data[p..p + 3]);
     }
-
-    // Center edited pixel must closely match the red edit (not the reference gradient!).
     let cp = (128 * w + 128) * 3;
-    assert!(
-        snapped.data[cp] > 200 && snapped.data[cp + 1] < 60,
-        "center edited pixel must keep the edit, got {:?}",
-        &snapped.data[cp..cp + 3]
-    );
+    assert!(snapped.data[cp] > 200 && snapped.data[cp + 1] < 60);
 
-    // 3. Explicit user mask forces pixels into core even when diff == 0.
     let mut mask = vec![0u8; w * h];
     for y in 10..20 {
         for x in 10..20 {
@@ -756,8 +922,6 @@ fn snap_reference_size_and_architecture_smoke() {
 
 #[test]
 fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect() {
-    // 1. Reference snapping keeps 768×1344 (9:16 portrait) and 1344×768 (16:9 landscape) exact,
-    //    and snaps non-32-aligned portrait/landscape sizes without flipping orientation.
     assert_eq!(snap_reference_size(768, 1344), (768, 1344));
     assert_eq!(snap_reference_size(1344, 768), (1344, 768));
     assert_eq!(snapped_reference_tokens(768, 1344), 24 * 42);
@@ -765,9 +929,6 @@ fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect()
     assert_eq!(snap_reference_size(739, 1313), (736, 1312));
     assert_eq!(snap_reference_size(1313, 739), (1312, 736));
 
-    // 2. `resize_rgb8_bicubic` uses zero-stretch cover-crop: a centered 20×20 square inside a
-    //    100×200 portrait image resized to 200×100 landscape remains a ~40×40 square (1:1), never
-    //    stretched to 40×10 (4:1).
     let mut portrait_data = vec![0u8; 100 * 200 * 3];
     for y in 90..110 {
         for x in 40..60 {
@@ -793,20 +954,14 @@ fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect()
     }
     let bw = (max_x - min_x + 1) as f64;
     let bh = (max_y - min_y + 1) as f64;
-    assert!(
-        ((bw / bh) - 1.0).abs() < 0.10,
-        "cover-crop bicubic resize must preserve square aspect ratio, got bbox {bw}x{bh}"
-    );
+    assert!(((bw / bh) - 1.0).abs() < 0.10);
 
-    // 3. Non-square portrait (grid_h=4, grid_w=2) and landscape (grid_h=2, grid_w=4) unpatchify,
-    //    Flux2 BN bridge, and 4×4 reference patchify round-trip without swapping H and W.
     let bn = Ideogram46Flux2VaeBnStats {
         bn_mean: Some((0..128).map(|i| (i as f32 - 64.0) * 0.01).collect()),
         bn_var: Some((0..128).map(|i| 1.5 + (i as f32) * 0.02).collect()),
         bn_eps: 1e-4,
     };
-    for (grid_h, grid_w, want_ref_gh, want_ref_gw) in [(4usize, 2usize, 2usize, 1usize), (2, 4, 1, 2)]
-    {
+    for (grid_h, grid_w, want_ref_gh, want_ref_gw) in [(4usize, 2usize, 2usize, 1usize), (2, 4, 1, 2)] {
         let mut tokens = vec![0.0_f32; grid_h * grid_w * 128];
         for r in 0..grid_h {
             for col in 0..grid_w {
@@ -851,32 +1006,25 @@ fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect()
             .zip(direct_ref.iter())
             .map(|(&a, &b)| (a - b).abs() / b.abs().max(1.0))
             .fold(0.0_f32, f32::max);
-        assert!(
-            max_rel_err < 0.01,
-            "non-square ({grid_h}x{grid_w}) Flux2->Ideogram ref roundtrip err={max_rel_err}"
-        );
+        assert!(max_rel_err < 0.01);
     }
 
-    // 4. Multi-reference MRoPE position IDs keep each reference's own (grid_h, grid_w)
-    //    independent of both sibling references and the output canvas.
     let num_text = 7usize;
-    let ref0_grid = (42usize, 24usize); // 768×1344 portrait
-    let ref1_grid = (24usize, 42usize); // 1344×768 landscape
-    let out_grid = (84usize, 48usize); // 768×1344 portrait output
+    let ref0_grid = (42usize, 24usize);
+    let ref1_grid = (24usize, 42usize);
+    let out_grid = (84usize, 48usize);
     let pos = ideogram46_sequence_position_ids(num_text, &[ref0_grid, ref1_grid], out_grid.0, out_grid.1);
     let ref0_count = ref0_grid.0 * ref0_grid.1;
     let ref1_count = ref1_grid.0 * ref1_grid.1;
     let out_count = out_grid.0 * out_grid.1;
     assert_eq!(pos.len(), num_text + ref0_count + ref1_count + out_count);
 
-    // Ref 0 (portrait 42×24) anchored at t0 = num_text.
     let t0 = num_text as i64;
     assert_eq!(pos[num_text], [t0, t0, t0]);
-    assert_eq!(pos[num_text + 1], [t0, t0, t0 + 1]); // next col
-    assert_eq!(pos[num_text + 24], [t0, t0 + 1, t0]); // next row
+    assert_eq!(pos[num_text + 1], [t0, t0, t0 + 1]);
+    assert_eq!(pos[num_text + 24], [t0, t0 + 1, t0]);
     assert_eq!(pos[num_text + ref0_count - 1], [t0, t0 + 41, t0 + 23]);
 
-    // Ref 1 (landscape 24×42) anchored at t1 = t0 + max(42, 24) + 1 = t0 + 43.
     let ref1_start = num_text + ref0_count;
     let t1 = t0 + 43;
     assert_eq!(pos[ref1_start], [t1, t1, t1]);
@@ -884,11 +1032,176 @@ fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect()
     assert_eq!(pos[ref1_start + 42], [t1, t1 + 1, t1]);
     assert_eq!(pos[ref1_start + ref1_count - 1], [t1, t1 + 23, t1 + 41]);
 
-    // Output (portrait 84×48) anchored at IMAGE_POSITION_OFFSET = 65536.
     let out_start = ref1_start + ref1_count;
     let off = IDEOGRAM46_IMAGE_POSITION_OFFSET;
     assert_eq!(pos[out_start], [off, off, off]);
     assert_eq!(pos[out_start + 1], [off, off, off + 1]);
     assert_eq!(pos[out_start + 48], [off, off + 1, off]);
     assert_eq!(pos[out_start + out_count - 1], [off, off + 83, off + 47]);
+}
+
+struct TinyMockIdeogramTextEncoder {
+    hidden_dim: usize,
+}
+
+impl strassen_model::TextEncoderService for TinyMockIdeogramTextEncoder {
+    fn encode(
+        &self,
+        req: &strassen_model::TextEncodeRequest,
+    ) -> strassen_model::Result<strassen_model::TextEncodeOutput> {
+        let seq = 2usize;
+        let vals: Vec<f32> = (0..seq * self.hidden_dim)
+            .map(|i| (((i + req.prompt.len()) as f32) * 0.03).sin() * 0.25)
+            .collect();
+        Ok(strassen_model::TextEncodeOutput {
+            hidden_states: vals,
+            hidden_states_bf16: None,
+            shape: vec![seq, self.hidden_dim],
+            attention_mask: None,
+            image_pad_mask: None,
+            pooled: None,
+            token_count: seq,
+        })
+    }
+}
+
+fn build_tiny_flux2_vae_32() -> crate::Flux2Vae {
+    let mut cfg = VaeConfig::flux2();
+    cfg.latent_channels = 32;
+    cfg.block_out_channels = vec![8, 8, 8, 8];
+    cfg.decoder_block_out_channels = None;
+    cfg.layers_per_block = 1;
+    cfg.norm_num_groups = 4;
+    cfg.patch_size = 2;
+    cfg.has_batch_norm = false;
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 99);
+    let enc = VaeEncoder::load(cfg.clone(), &loader).expect("tiny encoder");
+    let dec = VaeDecoder::load(cfg.clone(), &loader).expect("tiny decoder");
+    crate::Flux2Vae::new(cfg, Some(enc), Some(dec), None, None).expect("tiny Flux2Vae")
+}
+
+#[test]
+fn ideogram46_plugin_e2e_author_dit_vae_lora_yield_gate_and_cancellation() {
+    let cfg = tiny_config(false);
+    let engine = Engine::cpu(SmArch::Sm120);
+    let vae = Arc::new(build_tiny_flux2_vae_32());
+    let session =
+        Ideogram46Session::synthetic(Arc::clone(&engine), cfg.clone(), 42, DType::Bf16, false)
+            .unwrap();
+    let plugin = Ideogram46Plugin::new().with_graphs(false);
+    assert_eq!(plugin.spec().id, "_/ideogram-4-6");
+
+    let gate = StepYieldGate::new_arc();
+    let handle = gate.request_yield();
+    let waiter = thread::spawn(move || {
+        let outcome = handle.wait_until_yielded();
+        handle.release_yield();
+        outcome
+    });
+
+    let mut harness = LocalRunHarness::new()
+        .with_engine(Arc::clone(&engine))
+        .with_text_encoder(TinyMockIdeogramTextEncoder {
+            hidden_dim: cfg.llm_features_dim,
+        })
+        .with_yield_gate(Arc::clone(&gate))
+        .with_session(Box::new(session))
+        .with_taps_enabled();
+    harness.weights.insert_resource(
+        SHARED_FLUX2_VAE_RESOURCE_KEY,
+        Arc::new(SharedFlux2VaeHandle {
+            vae: Arc::clone(&vae),
+            engine: Arc::clone(&engine),
+        }),
+    );
+
+    let payload = json!({
+        "prompt": "clean typographic poster COZY",
+        "aspect_ratio": "1:1",
+        "megapixels": 0.0625,
+        "steps": 2,
+        "seed": 7
+    });
+
+    // 1. Cold run + StepYieldGate + oracle taps.
+    let (output, report) = {
+        let mut ctx = harness.ctx().unwrap();
+        let out = plugin.run_wire(&mut ctx, "generate", payload.clone()).unwrap();
+        let rep = ctx.oracle_report(plugin.spec().id, "bf16", 7);
+        (out, rep)
+    };
+    assert_eq!(
+        harness.sink.stages,
+        vec!["loading text encoder", "encoding prompt", "denoising", "decoding"]
+    );
+    let outcome = waiter.join().unwrap();
+    assert!(matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }));
+    match output {
+        ModelOutput::Image(img) => {
+            assert_eq!((img.width, img.height), (256, 256));
+            assert_eq!(img.seed, Some(7));
+            assert_eq!(img.format, ImageFormat::Webp);
+            assert!(img.byte_len > 0);
+        }
+        other => panic!("expected ModelOutput::Image, got {other:?}"),
+    }
+    let tap_names: Vec<&str> = report.taps.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tap_names, vec!["text.hidden", "v.step0", "latent.final", "image"]);
+
+    // 2. Warm second run hits cached plans with 0 B pinned movement & reproduces bit-identical taps!
+    let (report_warm, warm_plans, warm_pinned_last) = {
+        let mut ctx = harness.ctx().unwrap();
+        let _ = plugin.run_wire(&mut ctx, "generate", payload.clone()).unwrap();
+        let rep = ctx.oracle_report(plugin.spec().id, "bf16", 7);
+        let sess = ctx.session_as_mut::<Ideogram46Session>().unwrap();
+        (
+            rep,
+            sess.pipeline.cached_plan_count(),
+            sess.pipeline.backend().stats().pinned_bytes_uploaded_last_run,
+        )
+    };
+    assert!(warm_plans >= 2);
+    assert_eq!(warm_pinned_last, 0);
+    assert!(compare_against_oracle(&report, &report_warm, 0.9999, 60.0).unwrap().passed);
+
+    // 3. Hot-swap LoRA via `set_loras` alters output cleanly!
+    let lora_delta = LoraLayerDelta::new(
+        "final_layer.linear",
+        cfg.emb_dim,
+        cfg.in_channels,
+        2,
+        4.0,
+        vec![0.5_f32; 2 * cfg.emb_dim],
+        vec![0.5_f32; cfg.in_channels * 2],
+        None,
+        LoraFormat::DiffusersLora,
+    )
+    .unwrap();
+    let lora_set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "ideogram-test-lora",
+        LoraFormat::DiffusersLora,
+        1.0,
+        vec![lora_delta],
+    )));
+    let report_lora = {
+        let mut ctx = harness.ctx().unwrap();
+        ctx.session_as_mut::<Ideogram46Session>()
+            .unwrap()
+            .set_loras(lora_set)
+            .unwrap();
+        let _ = plugin.run_wire(&mut ctx, "generate", payload.clone()).unwrap();
+        ctx.oracle_report(plugin.spec().id, "bf16", 7)
+    };
+    assert_ne!(
+        report.output_digest, report_lora.output_digest,
+        "LoRA hot-swap must change Ideogram 4.6 output"
+    );
+
+    // 4. Pre-cancelled invocation fails cleanly with ModelError::Cancelled!
+    harness.cancel.store(true, std::sync::atomic::Ordering::Release);
+    let cancel_err = {
+        let mut ctx = harness.ctx().unwrap();
+        plugin.run_wire(&mut ctx, "generate", payload).unwrap_err()
+    };
+    assert!(matches!(cancel_err, ModelError::Cancelled));
 }
