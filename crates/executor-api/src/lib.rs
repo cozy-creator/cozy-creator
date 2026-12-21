@@ -1170,19 +1170,6 @@ pub struct Output {
     pub size_bytes: Option<u64>,
 }
 
-/// A saved output Engine encodes after the reply: its raw spool snapshot, codec and facts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct HostFrame {
-    pub handle: String,
-    pub codec: String,
-    pub raw: String,
-    pub raw_bytes: u64,
-    #[serde(default)]
-    pub media_type: String,
-    #[serde(default)]
-    pub facts: BTreeMap<String, Value>,
-}
-
 /// An invoke reply's `metrics`: its timings, memory peaks and end RSS.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -1299,8 +1286,6 @@ pub struct Frame {
     pub result_ref: Option<ResultRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<Output>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub frames: Vec<HostFrame>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
     #[serde(skip_serializing_if = "String::is_empty")]

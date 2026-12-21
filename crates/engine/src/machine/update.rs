@@ -277,7 +277,6 @@ pub(crate) enum Recovered {
 #[derive(Clone)]
 pub(crate) struct Paths {
     engine: PathBuf,
-    image_wheels: PathBuf,
     /// The machine's `config.toml`, which its one load reads at start.
     pub(crate) config: PathBuf,
     /// Optional explicit destination directories for Strassen executables and shared libraries
@@ -290,20 +289,12 @@ impl Paths {
         let cozy_home = std::env::home_dir()
             .map(|u| platform::paths::Home::under(&u))
             .unwrap_or_else(|| platform::paths::Home::under(root));
-        Self::new_in_home(engine, root, &cozy_home)
+        Self::new_in_home(engine, &cozy_home)
     }
 
-    pub(crate) fn new_in_home(engine: &Path, root: &Path, home: &platform::paths::Home) -> Self {
-        // A development image may vendor this machine's own executor SDK beside the Go agent's.
-        let own = root.join("opt/cozy/machine/wheels");
-        let image_wheels = if own.is_dir() {
-            own
-        } else {
-            root.join("opt/cozy/wheels")
-        };
+    pub(crate) fn new_in_home(engine: &Path, home: &platform::paths::Home) -> Self {
         Self {
             engine: engine.into(),
-            image_wheels,
             config: home.config(),
             strassen_bin: None,
             strassen_lib: None,
@@ -384,15 +375,6 @@ impl Paths {
     }
     fn current_sdk_link(&self) -> PathBuf {
         self.engine.join("sdk/current")
-    }
-    /// The executors' Runtime/TensorFS wheels: the last activated pair, else the image's.
-    pub(crate) fn sdk(&self) -> PathBuf {
-        let link = self.current_sdk_link();
-        match fs::symlink_metadata(&link) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.image_wheels.clone(),
-            // A selected but unavailable SDK is not an instruction to use the image's pair.
-            _ => link,
-        }
     }
 }
 
@@ -1056,7 +1038,6 @@ impl Updates {
     }
 
     /// Stage a `cozy` binary or Strassen runtime binary/bundle: kept as `staged/<sha256>/<file>`.
-    /// Legacy Python wheels (`.whl`) are refused unconditionally with `legacy_python_update_retired`.
     /// Exact per-SM CUDA kernel sidecars (`libstrassen_kernels_sm*.so` / `strassen_kernels_sm*.dll`)
     /// are allowed only when dev-gated (`self.allow_dev_sidecar_upload()` or pushed alongside a
     /// dev `--engine` binary).
@@ -1082,7 +1063,6 @@ impl Updates {
                 format!("strassen_sidecar_protected: Cannot stage protected system file or unsafe path '{file}'."),
             ));
         }
-        refuse_legacy_python_stage(file)?;
         let strassen_file = dev_sidecar_allowed || is_strassen_stage_file(file);
         if file != BINARY && file != ::api::machine::DEV_SOURCE && !strassen_file {
             return Err((
@@ -1849,10 +1829,7 @@ impl Updates {
         let downloads = self.paths.update("downloads");
         match distribution {
             "cozy" => super::release::cozy(&choice.version, &downloads, machine, &stop),
-            other => Err(io::Error::other(Coded {
-                code: "legacy_python_update_retired",
-                message: format!("legacy Python package `{other}` updates are retired; update `--engine` or `--strassen` instead"),
-            })),
+            other => Err(invalid(&format!("`{other}` has no release download: stage its file instead"))),
         }
     }
 
@@ -2372,24 +2349,6 @@ fn server(error: io::Error) -> (u16, String) {
     (500, error.to_string())
 }
 
-/// Unconditionally refuses staging legacy Python wheel files (`.whl`); staging the native `cozy`
-/// binary and Strassen runtime binaries/bundles remains permitted.
-fn refuse_legacy_python_stage(file: &str) -> Result<(), (u16, String)> {
-    if file == BINARY || is_strassen_stage_file(file) {
-        return Ok(());
-    }
-    if file.ends_with(".whl") {
-        return Err((
-            409,
-            format!(
-                "legacy_python_update_retired: staging Python wheel `{file}` is retired; \
-                 only the native `{BINARY}` binary and Strassen runtime binaries/bundles may be staged"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2405,38 +2364,6 @@ mod tests {
             source: None,
             strassen: None,
             notes: vec![],
-        }
-    }
-
-    #[test]
-    fn legacy_python_wheel_staging_is_unconditionally_refused_while_cozy_and_strassen_allowed() {
-        let (code, msg) = refuse_legacy_python_stage(
-            "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-        )
-        .unwrap_err();
-        assert_eq!(code, 409);
-        assert!(msg.contains("legacy_python_update_retired"));
-
-        let (code, _) = refuse_legacy_python_stage(
-            "tensorfs-0.29.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-        )
-        .unwrap_err();
-        assert_eq!(code, 409);
-
-        assert!(refuse_legacy_python_stage(BINARY).is_ok());
-        for allowed in [
-            "cozy-runtime",
-            "cozy-llama",
-            "cozy-llm",
-            "libvarena.so",
-            "libvarena.dylib",
-            "strassen_kernels_apple.metallib",
-            "strassen-bundle.tar.gz",
-        ] {
-            assert!(
-                refuse_legacy_python_stage(allowed).is_ok(),
-                "expected {allowed} to be allowed"
-            );
         }
     }
 

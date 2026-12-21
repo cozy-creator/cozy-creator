@@ -331,8 +331,8 @@ impl NativeDiscovery {
     /// Select the native Rust executor binary for `package` based on its `cozy.package/1`
     /// manifest (`family` field, or exact embedded built-in fallback for older Hub cards).
     ///
-    /// Refuses cleanly with `package_not_runnable` for legacy Python-only packages that declare
-    /// neither a built-in `family` nor a `.wasm` `module`, BEFORE any weights download starts.
+    /// Refuses with `package_not_runnable` a package that declares neither a built-in `family`
+    /// nor a `.wasm` `module`, before any weights download starts.
     pub(crate) fn select_for_manifest(
         &self,
         package: &str,
@@ -387,8 +387,7 @@ pub(crate) fn status_executor_backend() -> &'static str {
 /// Resolve the built-in executor family from a `cozy.package/1` manifest (`family` field),
 /// falling back ONLY to exact built-in registry lookup for older first-party Hub cards.
 ///
-/// Legacy Python-only packages with neither `family` nor `.wasm` `module` are refused loudly
-/// with `package_not_runnable` (`xs-247`, owner decision 2026-12-16).
+/// A package with neither `family` nor `.wasm` `module` is refused with `package_not_runnable`.
 pub(crate) fn classify_from_manifest(
     package: &str,
     interface: &serde_json::Value,
@@ -420,7 +419,7 @@ pub(crate) fn classify_from_manifest(
     Err(NativeRefusal {
         code: "package_not_runnable",
         detail: format!(
-            "package `{package}` declares neither a built-in runtime family nor a `.wasm` module; legacy Python packages are retired"
+            "package `{package}` declares neither a built-in runtime family nor a `.wasm` module, so it cannot run"
         ),
     })
 }
