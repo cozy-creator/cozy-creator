@@ -7762,6 +7762,9 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
     if let Some(mode) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mode.as_deref()) {
         out["plan_verification_mode"] = serde_json::json!(mode);
     }
+    if let Some(planned) = reply.metrics.as_ref().map(|m| &m.planned_kernel_counts).filter(|m| !m.is_empty()) {
+        out["planned_kernel_counts"] = serde_json::json!(planned);
+    }
     out
 }
 

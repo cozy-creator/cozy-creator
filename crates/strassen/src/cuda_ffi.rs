@@ -6135,6 +6135,14 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
+    if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 { return Err(Error::Config(format!("invalid cuDNN SDPA dims (B={batch}, H_q={h_q}, H_kv={h_kv}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"))); }
+    let (has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = bias.map_or((0, 0, 0, 0, 0, 0), |b| (1, b.dims[0], b.dims[1], b.dims[2], b.dims[3], i32::from(b.is_f32)));
+    Ok(StrassenCudnnSdpaDesc { dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 }, batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal), q_batch_stride: strides[0], q_seq_stride: strides[1], k_batch_stride: strides[2], k_seq_stride: strides[3], v_batch_stride: strides[4], v_seq_stride: strides[5], o_batch_stride: strides[6], o_seq_stride: strides[7], has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32 })
+}
+
 /// Advisory live persistent cuDNN shared scratch bytes (`0`: shared per-device cuDNN fallback
 /// scratch was deleted in P0.37; every cuDNN op uses caller-owned workspace/scratch).
 pub fn cudnn_scratch_bytes(_device: i32) -> usize {
@@ -6689,49 +6697,22 @@ impl StrassenKernelOps {
         check_cu("cudnn_sdpa_prepare", rc)
     }
 
-    /// Query exact `cudnn-frontend` SDPA workspace bytes (MHA/GQA, optional row_bias, BF16/FP16)
-    /// with zero GPU alloc. Returns `Ok(None)` when cuDNN is unavailable or declines the shape
-    /// (never fabricates `0`).
+    /// Query exact `cudnn-frontend` SDPA workspace bytes (zero GPU alloc) with eager-identical
+    /// [`StrassenCudnnSdpaDesc`] & [`classify_cudnn_plan_ws_status`] semantics.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_workspace_bytes(
-        &self,
-        batch: i32,
-        h_q: i32,
-        h_kv: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        causal: bool,
-        has_bias: bool,
-        is_f16: bool,
+        &self, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32,
+        strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>, is_f16: bool,
     ) -> Result<Option<u64>> {
-        if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 {
-            return Ok(None);
-        }
-        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let Some(cudnn) = self.sidecar.cudnn() else { return Err(Error::Kernel("cuDNN not loaded: sidecar lacks cuDNN symbols".into())); };
         let _cudnn_tel = CudnnCompileScope::enter(cudnn);
-        let (q_s, kv_s) = (i64::from(h_q) * i64::from(head_dim), i64::from(h_kv) * i64::from(head_dim));
-        if !has_bias && h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
-            // SAFETY: Validated positive dims/strides; sidecar workspace query performs zero GPU allocation.
-            let ws = unsafe { f(batch, h_q, seq_q, seq_k, head_dim, q_s, kv_s, kv_s, q_s, c_int::from(causal)) };
-            return Ok((ws >= 0).then_some(ws as u64));
-        }
-        let desc = StrassenCudnnSdpaDesc {
-            dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 },
-            batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal),
-            q_batch_stride: -1, q_seq_stride: q_s, k_batch_stride: -1, k_seq_stride: kv_s,
-            v_batch_stride: -1, v_seq_stride: kv_s, o_batch_stride: -1, o_seq_stride: q_s,
-            has_bias: i32::from(has_bias),
-            bias_b: i32::from(has_bias),
-            bias_h: i32::from(has_bias),
-            bias_q: i32::from(has_bias),
-            bias_k: if has_bias { seq_k } else { 0 },
-            bias_is_f32: 0,
-        };
+        // SAFETY: Zero-arg pure C probe in `cudnn_fe.cpp` (`strassen_cudnn_loader::ensure_loaded`).
+        if unsafe { (cudnn.sdpa_available)() == 0 } { return Err(Error::Unsupported("cuDNN not loaded (libcudnn.so.9 unavailable)".into())); }
+        let desc = build_cudnn_sdpa_plan_desc(is_f16, batch, h_q, h_kv, seq_q, seq_k, head_dim, strides, causal, bias)?;
         let mut ws: usize = 0;
-        // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU allocation.
+        // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU alloc.
         let rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut ws) };
-        Ok((rc == 0).then_some(ws as u64))
+        classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", rc, ws)
     }
 
     /// Query exact `cudnn-frontend` Conv2d workspace + layout-transpose scratch bytes (zero GPU alloc).
@@ -17322,36 +17303,12 @@ impl StrassenKernelOps {
             None => (std::ptr::null(), 0, 0, 0, 0, 0),
         };
 
-        // Plan & query the exact workspace bytes for this complete SDPA descriptor (GQA,
-        // explicit batch/seq strides, causal, bias shape & dtype) before launching.
-        let desc = StrassenCudnnSdpaDesc {
-            dtype: if is_f16 {
-                StrassenCudnnSdpaDesc::DTYPE_F16
-            } else {
-                StrassenCudnnSdpaDesc::DTYPE_BF16
-            },
-            batch,
-            h_q,
-            h_kv,
-            seq_q,
-            seq_k,
-            head_dim,
-            causal: i32::from(causal),
-            q_batch_stride,
-            q_seq_stride,
-            k_batch_stride,
-            k_seq_stride,
-            v_batch_stride,
-            v_seq_stride,
-            o_batch_stride,
-            o_seq_stride,
-            has_bias: i32::from(bias.is_some()),
-            bias_b,
-            bias_h,
-            bias_q,
-            bias_k,
-            bias_is_f32,
-        };
+        // Plan & query workspace bytes via the single shared Stage-2/eager SDPA descriptor builder.
+        let desc = build_cudnn_sdpa_plan_desc(
+            is_f16, batch, h_q, h_kv, seq_q, seq_k, head_dim,
+            [q_batch_stride, q_seq_stride, k_batch_stride, k_seq_stride, v_batch_stride, v_seq_stride, o_batch_stride, o_seq_stride],
+            causal, bias.map(|(_, k)| k),
+        )?;
         let mut needed_ws: usize = 0;
         // SAFETY: `desc` and `needed_ws` are valid stack values for the duration of the call;
         // `cudnn.sdpa_prepare_desc` performs zero GPU allocations and returns exact workspace bytes.
@@ -18753,6 +18710,19 @@ mod perf_fuse_ffi_tests {
                 .expect_err("non-801 CUDA error must return Err, never Ok(false)");
             assert!(err.to_string().contains(sym), "expected {sym} for CUresult {rc}, got: {err}");
         }
+
+        assert_eq!((classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", 0, 65536).unwrap(), classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", CUDA_ERROR_NOT_SUPPORTED, 0).unwrap()), (Some(65536), None));
+        for rc in [1, CUDA_ERROR_MEMORY_ALLOCATION, 700, 719, 999] { assert!(classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", rc, 0).is_err(), "rc={rc} must return Err"); }
+    }
+    #[test]
+    fn row_bias_plan_tag_builds_identical_cudnn_sdpa_desc_as_eager() {
+        let tag = "sdpa:b=2,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=0,dtype=bf16,bias=1,bias_shape=2x1x4096x4096,bias_dtype=f32,qs=3072,ks=1024,vs=1024,os=3072,qbs=12582912,kbs=4194304,vbs=4194304,obs=12582912,backend=auto";
+        let crate::toolkit::plan::ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } = crate::toolkit::plan::parse_vendor_plan_tag(tag).unwrap() else { unreachable!() };
+        assert!(has_bias && bias_dims == Some([2, 1, 4096, 4096]) && bias_dtype == Some(crate::v1::tensor::DType::F32));
+        let plan_desc = build_cudnn_sdpa_plan_desc(dtype == crate::v1::tensor::DType::Fp16, b, hq, hkv, sq, sk, d, strides, causal, Some(CudnnSdpaBiasKey { dims: bias_dims.unwrap(), is_f32: bias_dtype == Some(crate::v1::tensor::DType::F32) })).unwrap();
+        let eager_desc = build_cudnn_sdpa_plan_desc(false, 2, 24, 8, 4096, 4096, 128, [4096 * 3072, 3072, 4096 * 1024, 1024, 4096 * 1024, 1024, 4096 * 3072, 3072], false, Some(CudnnSdpaBiasKey { dims: [2, 1, 4096, 4096], is_f32: true })).unwrap();
+        let f = |x: &StrassenCudnnSdpaDesc| -> [i64; 22] { [i64::from(x.dtype), i64::from(x.batch), i64::from(x.h_q), i64::from(x.h_kv), i64::from(x.seq_q), i64::from(x.seq_k), i64::from(x.head_dim), i64::from(x.causal), x.q_batch_stride, x.q_seq_stride, x.k_batch_stride, x.k_seq_stride, x.v_batch_stride, x.v_seq_stride, x.o_batch_stride, x.o_seq_stride, i64::from(x.has_bias), i64::from(x.bias_b), i64::from(x.bias_h), i64::from(x.bias_q), i64::from(x.bias_k), i64::from(x.bias_is_f32)] };
+        assert_eq!((f(&plan_desc), plan_desc.bias_is_f32), (f(&eager_desc), 1));
     }
 
     #[test]
