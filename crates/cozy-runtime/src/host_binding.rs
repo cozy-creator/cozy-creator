@@ -449,11 +449,11 @@ pub enum AppOutputs {
         prompt: String,
         width: u32,
         height: u32,
-        steps: usize,
-        guidance_scale: f32,
         seed: u64,
         /// Each picture the model read, in its order (`result.references`).
         references: Vec<crate::media_io::BoundReference>,
+        /// The model's own request fields as the run used them (`steps`, `guidance`), and what else it says of the run.
+        extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
     /// Encoded video artifact (`<spool>/video-0`) with optional sidecar artifacts and metadata.

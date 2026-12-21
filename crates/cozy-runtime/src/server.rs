@@ -10225,12 +10225,11 @@ fn write_invoke_outputs_with_format(
     prompt: &str,
     width: u32,
     height: u32,
-    steps: usize,
-    guidance_scale: f32,
     seed: u64,
     images: &[GeneratedImage],
     format: ImageFormat,
     references: &[crate::media_io::BoundReference],
+    extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     validate_spool_dir(&invoke.spool)?;
     let media_type = format.media_type();
@@ -10295,8 +10294,6 @@ fn write_invoke_outputs_with_format(
     doc.insert("prompt".into(), json!(prompt));
     doc.insert("width".into(), json!(out_width));
     doc.insert("height".into(), json!(out_height));
-    doc.insert("steps".into(), json!(steps));
-    doc.insert("guidance_scale".into(), json!(guidance_scale));
     doc.insert("seed".into(), json!(seed));
     if !references.is_empty() {
         let bound: Vec<Value> = references
@@ -10304,6 +10301,9 @@ fn write_invoke_outputs_with_format(
             .map(|r| json!({"digest": r.digest, "role": r.role.as_str()}))
             .collect();
         doc.insert("references".into(), Value::Array(bound));
+    }
+    for (k, v) in extra_doc_fields {
+        doc.insert(k.clone(), v.clone());
     }
 
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
@@ -10488,10 +10488,9 @@ fn write_plugin_spool_outputs(
             prompt,
             width,
             height,
-            steps,
-            guidance_scale,
             seed,
             references,
+            extra_doc_fields,
             ..
         } => {
             write_invoke_outputs_with_format(
@@ -10501,12 +10500,11 @@ fn write_plugin_spool_outputs(
                 prompt,
                 *width,
                 *height,
-                *steps,
-                *guidance_scale,
                 *seed,
                 images,
                 *format,
                 references,
+                extra_doc_fields,
             )
         }
         AppOutputs::Video {
@@ -20224,6 +20222,33 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         write_plugin_spool_outputs(&inv_s, &OutputSchema::Single("text".into()), "qwen4", &AppOutputs::Text { text: "solo".into(), extra_doc_fields: ex, peak_vram_bytes: 10 }).unwrap();
         let doc_s: Value = serde_json::from_slice(&fs::read(sp_s.join(RESULT_DOCUMENT)).unwrap()).unwrap();
         assert_eq!((&doc_s["text"], &doc_s["finish_reason"], doc_s.get("response_kind")), (&json!("solo"), &json!("stop"), None));
+    }
+
+    /// xs-282: an image result says the request fields its model took, by their names, and no fixed Diffusers field.
+    #[test]
+    fn generated_images_result_echoes_the_models_own_request_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("sp-img");
+        fs::create_dir_all(&spool).unwrap();
+        let invoke = match sample_invoke_command("r-img", &spool) { Command::Invoke(i) => *i, _ => unreachable!() };
+        let mut meta = strassen_model::RunArtifactMeta::default();
+        meta.echo_input("steps", 8usize);
+        meta.echo_input("guidance", 4.0f32);
+        let out = AppOutputs::GeneratedImages {
+            images: vec![GeneratedImage { png_bytes: vec![1, 2, 3], width: 64, height: 64, seed: 7 }],
+            format: ImageFormat::Png,
+            prompt: "a fox".into(),
+            width: 64,
+            height: 64,
+            seed: 7,
+            references: Vec::new(),
+            extra_doc_fields: meta.extra_doc_fields,
+            peak_vram_bytes: 0,
+        };
+        write_plugin_spool_outputs(&invoke, &OutputSchema::Single("image".into()), "flux-2", &out).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!((&doc["steps"], &doc["guidance"], &doc["seed"]), (&json!(8), &json!(4.0), &json!(7)));
+        assert_eq!(doc.get("guidance_scale"), None);
     }
 
     #[test]
