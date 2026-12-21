@@ -31,8 +31,9 @@ pub mod author;
 pub mod exec;
 pub mod toolkit;
 pub use author::{
-    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
-    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
+    AuthorError, AuthorResult, CancelToken, Child, ChildDispatcher, ChildWaitPermit, Children,
+    ComputeHost, DiffusionRunConfig, LocalComputeHost, MemoryWeightResolver, Net, Operation,
+    PendingChild, PermitReleaseGuard, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
     WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{
@@ -70,6 +71,7 @@ pub mod prelude {
         AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
         SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
     };
+    pub use crate::author::{CancelToken, Child, Children, Operation};
     pub use crate::chunking::{ChunkBudget, StripePlan};
     pub use crate::ctx::{Scope, StepCtx};
     pub use crate::custom_kernel::{

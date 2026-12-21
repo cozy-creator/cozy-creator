@@ -15,6 +15,10 @@ use crate::{
     service::Service,
 };
 use serde_json::{json, Value};
+use strassen::author::{
+    AuthorError, AuthorResult, CancelToken, ChildCompleter, ChildDispatcher, ChildWaitPermit,
+    PendingChild,
+};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -101,6 +105,9 @@ impl Parent {
     }
 }
 
+/// Default bounded in-flight child queue capacity per parent attempt (`cr-434` §8).
+pub const DEFAULT_MAX_IN_FLIGHT_CHILDREN: usize = 64;
+
 /// An attempt that may call: its calls' record, kept for the nudges while it lives.
 pub(crate) struct Caller {
     calls: Arc<Calls>,
@@ -111,11 +118,82 @@ impl Caller {
     pub(crate) fn seam(&self, frame: &Frame) -> io::Result<(Answer, Option<File>)> {
         self.calls.seam(&self.parent, frame)
     }
+    #[allow(dead_code)]
+    pub(crate) fn dispatcher(&self) -> Arc<EngineChildDispatcher> {
+        Arc::new(EngineChildDispatcher::new(Arc::clone(&self.calls), Arc::clone(&self.parent)))
+    }
 }
 impl Drop for Caller {
     fn drop(&mut self) {
         self.calls.parents.lock().unwrap().remove(&self.parent.key);
+        for call in self.parent.calls.lock().unwrap().by_index.values_mut() { call.waiter = None; }
     }
+}
+
+/// Real [`ChildDispatcher`] wired directly to `Engine::calls` (`cr-434` §8, `cl-1449`).
+pub struct EngineChildDispatcher {
+    calls: Arc<Calls>,
+    parent: Arc<Parent>,
+    max_in_flight: usize,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+}
+
+impl EngineChildDispatcher {
+    fn new(calls: Arc<Calls>, parent: Arc<Parent>) -> Self {
+        Self { calls, parent, max_in_flight: DEFAULT_MAX_IN_FLIGHT_CHILDREN, wait_permit: None }
+    }
+    pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self { self.max_in_flight = max_in_flight.max(1); self }
+    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(permit); self }
+}
+
+impl ChildDispatcher for EngineChildDispatcher {
+    fn submit(&self, call_index: u64, op_module: &str, op_export: &str, payload_json: String, child_cancel: CancelToken) -> AuthorResult<PendingChild> {
+        if child_cancel.is_cancelled() { return Err(AuthorError::Cancelled); }
+        if self.parent.calls.lock().unwrap().by_index.values().filter(|c| c.waiter.is_some()).count() >= self.max_in_flight {
+            return Err(AuthorError::ChildQueueFull { capacity: self.max_in_flight });
+        }
+        let call = executor_api::ChildCall {
+            call_index, module: op_module.to_owned(), export: op_export.to_owned(),
+            payload: wrap_serving_payload(&payload_json)?, progress_label: format!("{op_module}:{op_export}"), saved: Vec::new(),
+        };
+        let scope = self.parent.key.scope.as_deref();
+        let answer = crate::sealed_vault::within_scope_opt(scope, || self.calls.child_call(&self.parent, 0, &call))
+            .map_err(|(code, detail)| AuthorError::ChildDispatch { code: code.to_owned(), detail })?;
+        if !answer.ok || answer.state != "pending" {
+            return Ok(PendingChild::ready(call_index, child_cancel, answer_to_child_outcome(answer)));
+        }
+        let (calls_c, parent_c) = (Arc::clone(&self.calls), Arc::clone(&self.parent));
+        let (pending, completer) = PendingChild::channel(call_index, child_cancel, move || {
+            crate::sealed_vault::within_scope_opt(parent_c.key.scope.as_deref(), || calls_c.cancel_child(&parent_c, call_index));
+        });
+        if let Some(entry) = self.parent.calls.lock().unwrap().by_index.get_mut(&call_index) { entry.waiter = Some(completer); }
+        crate::sealed_vault::within_scope_opt(scope, || self.calls.settle_waiters(&self.parent));
+        Ok(pending)
+    }
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> { self.wait_permit.clone() }
+}
+
+fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
+    let parsed: Value = serde_json::from_str(payload_json).map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    let env = match parsed {
+        Value::Object(ref m) if m.get("payload").is_some_and(Value::is_object) => parsed,
+        Value::Object(_) => json!({ "payload": parsed, "models": {} }),
+        other => json!({ "payload": { "input": other }, "models": {} }),
+    };
+    serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))
+}
+
+fn answer_to_child_outcome(answer: Answer) -> AuthorResult<String> {
+    if !answer.ok {
+        return Err(if answer.code == "child_canceled" { AuthorError::Cancelled } else {
+            let code = if answer.code.is_empty() { "child_call_failed".to_owned() } else { answer.code };
+            AuthorError::ChildDispatch { code, detail: answer.detail }
+        });
+    }
+    if answer.state == "succeeded" || answer.state == "completed" {
+        return Ok(if answer.result.is_empty() { "null".to_owned() } else { answer.result });
+    }
+    Err(AuthorError::ChildDispatch { code: "child_state_invalid".to_owned(), detail: format!("unexpected state {:?}", answer.state) })
 }
 
 /// What a package's executor may call, sent on its Start.
@@ -145,6 +223,8 @@ struct ChildCall {
     /// The answered result and grants, once the child succeeded (materialized once).
     settled: Option<(String, Vec<ByteGrant>)>,
     progress: (u64, Option<String>),
+    /// Optional async completion sender registered by [`EngineChildDispatcher`].
+    waiter: Option<ChildCompleter>,
 }
 
 #[derive(Clone)]
@@ -311,6 +391,51 @@ impl Calls {
         if let Some(runs) = self.runs.upgrade() {
             runs.end(&key);
         }
+        self.notify_parent_of(id);
+    }
+
+    fn cancel_child(&self, parent: &Parent, call_index: u64) {
+        let child = parent.calls.lock().unwrap().by_index.get(&call_index).map(|c| c.child.clone());
+        if let (Some(child), Some(service)) = (child, self.service.upgrade()) {
+            if let Ok(record) = service.engine.get(&child) {
+                cancel(&service.engine, &record);
+            }
+        }
+    }
+
+    fn settle_waiters(&self, parent: &Parent) {
+        let Some(service) = self.service.upgrade() else { return };
+        let pending: Vec<(u64, String)> = parent
+            .calls
+            .lock()
+            .unwrap()
+            .by_index
+            .iter()
+            .filter_map(|(&idx, c)| c.waiter.as_ref().map(|_| (idx, c.child.clone())))
+            .collect();
+        for (call_index, child_id) in pending {
+            if !service.engine.get(&child_id).is_ok_and(|r| r.state.terminal()) {
+                continue;
+            }
+            let outcome = self
+                .state(parent, 0, call_index)
+                .map_err(|(code, detail)| AuthorError::ChildDispatch { code: code.to_owned(), detail })
+                .and_then(answer_to_child_outcome);
+            let waiter = parent.calls.lock().unwrap().by_index.get_mut(&call_index).and_then(|c| c.waiter.take());
+            if let Some(completer) = waiter {
+                completer.complete(outcome);
+            }
+        }
+    }
+
+    fn notify_parent_of(&self, child_id: &str) {
+        let parents: Vec<Arc<Parent>> = self.parents.lock().unwrap().values().cloned().collect();
+        for parent in parents {
+            let matches = parent.calls.lock().unwrap().by_index.values().any(|c| c.child == child_id && c.waiter.is_some());
+            if matches {
+                crate::sealed_vault::within_scope_opt(parent.key.scope.as_deref(), || self.settle_waiters(&parent));
+            }
+        }
     }
 
     /// A cancel reached a run: its fetches end at once, and when no attempt runs (it was
@@ -403,6 +528,7 @@ impl Calls {
             request: request.clone(),
             settled: None,
             progress: (0, None),
+            waiter: None,
         });
         drop(calls);
         self.state(parent, seq, call.call_index)
@@ -503,18 +629,7 @@ impl Calls {
             Some(Request::ChildCall(call)) => self.child_call(parent, frame.seq, call),
             Some(Request::ChildPoll(poll)) => self.state(parent, frame.seq, poll.call_index),
             Some(Request::ChildCancel(stop)) => {
-                let call = parent
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .by_index
-                    .get(&stop.call_index)
-                    .map(|c| c.child.clone());
-                if let (Some(child), Some(service)) = (call, self.service.upgrade()) {
-                    if let Ok(record) = service.engine.get(&child) {
-                        cancel(&service.engine, &record);
-                    }
-                }
+                self.cancel_child(parent, stop.call_index);
                 let mut answer = Answer::ok(frame.seq);
                 answer.state = "pending".into();
                 Ok(answer)
@@ -1166,12 +1281,22 @@ fn nudge(calls: Weak<Calls>, engine: Arc<Engine>, stopped: Arc<AtomicBool>) {
         let Some(calls) = calls.upgrade() else {
             return;
         };
-        for parent in calls.parents.lock().unwrap().values() {
-            let calls = parent.calls.lock().unwrap();
-            if let (Some(mut watcher), false) = (calls.watcher.as_ref(), calls.by_index.is_empty())
-            {
-                // A full socket already holds a nudge; one is enough.
-                let _ = watcher.write(&[0]);
+        let parents: Vec<Arc<Parent>> = calls.parents.lock().unwrap().values().cloned().collect();
+        for parent in parents {
+            let has_waiters = {
+                let table = parent.calls.lock().unwrap();
+                if let (Some(mut watcher), false) =
+                    (table.watcher.as_ref(), table.by_index.is_empty())
+                {
+                    // A full socket already holds a nudge; one is enough.
+                    let _ = watcher.write(&[0]);
+                }
+                table.by_index.values().any(|c| c.waiter.is_some())
+            };
+            if has_waiters {
+                crate::sealed_vault::within_scope_opt(parent.key.scope.as_deref(), || {
+                    calls.settle_waiters(&parent);
+                });
             }
         }
     }

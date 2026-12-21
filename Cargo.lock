@@ -1651,6 +1651,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "str0m",
+ "strassen",
  "strassen-kernels",
  "strassen-media",
  "tempfile",

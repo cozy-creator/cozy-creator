@@ -6,7 +6,9 @@
 //!   with named weight derivation, eager shape validation, explicit D17 composites, state
 //!   versioning, and multi-slot composition (`net.slot("control")?`).
 //! - [`pipeline`]: Reusable platform execution loops ([`run_tiled_2d`], [`run_diffusion_loop`])
-//!   and the single-machine-first [`Request`] / [`ComputeHost`] (`compute` + `spawn_child`) seam.
+//!   and the single-machine-first [`Request`] / [`ComputeHost`] (`compute` + async `spawn`) seam.
+//! - [`child`]: Typed [`Operation`], downward [`CancelToken`], nonblocking [`ChildDispatcher`],
+//!   [`Child`], [`Children`], and [`PermitReleaseGuard`].
 //! - [`tiling`]: Pure 2D/3D overlapping tile grid geometry, linear feather seam masks, and
 //!   OOM-step-down tile halving.
 //!
@@ -14,20 +16,26 @@
 
 #![forbid(unsafe_code)]
 
+pub mod child;
 pub mod net;
 pub mod pipeline;
 pub mod tiling;
 
+pub use child::{
+    CancelToken, Child, ChildCompleter, ChildDispatcher, ChildFuture, ChildRawOutcome,
+    ChildWaitPermit, Children, NextCompleted, Operation, PendingChild, PermitReleaseGuard,
+    spawn_via_dispatcher,
+};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
 };
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
-    CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule,
-    DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec,
-    StepInput, Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice,
-    run_diffusion_loop, run_tiled_2d,
+    CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
+    DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec, StepInput,
+    Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop,
+    run_tiled_2d,
 };
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
@@ -693,14 +701,29 @@ mod tests {
         );
 
         // Execute through the single-machine `Request` / `LocalComputeHost` seam (`r.compute` +
-        // `r.spawn_child`) and verify exact numerical parity against eager reference!
+        // async `r.spawn`) and verify exact numerical parity against eager reference!
         let x_vals: Vec<f32> = (0..(rows * 8)).map(|i| (i as f32) * 0.1 - 1.0).collect();
         let cond_vals: Vec<f32> = (0..(rows * 8)).map(|i| ((i as f32) * 0.2).cos()).collect();
         let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
         let cond_bytes = encode_f32_slice(&cond_vals, DType::F32).unwrap();
 
+        struct AsyncNormDispatcher;
+        impl ChildDispatcher for AsyncNormDispatcher {
+            fn submit(&self, id: u64, _: &str, _: &str, payload: String, cancel: CancelToken) -> AuthorResult<PendingChild> {
+                let (pending, completer) = PendingChild::channel(id, cancel, || {});
+                std::thread::spawn(move || {
+                    let raw: Vec<u8> = serde_json::from_str(&payload).unwrap();
+                    let norm = decode_f32_slice(&raw, DType::F32).unwrap().iter().map(|v| v * v).sum::<f32>().sqrt();
+                    completer.complete(Ok(serde_json::to_string(&norm).unwrap()));
+                });
+                Ok(pending)
+            }
+        }
+
+        const L2_NORM: Operation<Vec<u8>, f32> = Operation::new("post", "l2_norm");
         let spec = RequestSpec::new(1, OperationId::new("guided", "step"), budget);
-        let mut host = LocalComputeHost::new(spec, backend);
+        let mut host = LocalComputeHost::new(spec, backend)
+            .with_child_dispatcher(std::sync::Arc::new(AsyncNormDispatcher));
         let mut req = Request::new(&mut host);
 
         let out1 = req
@@ -722,16 +745,9 @@ mod tests {
         assert!(out2.cache_hit);
         assert_eq!(out2.graph_fingerprint, out1.graph_fingerprint);
 
-        // Exercise eager must-use `r.spawn_child` seam for independent post-processing.
-        let child = req.spawn_child(
-            OperationId::new("post", "l2_norm"),
-            out2.exec.outputs[&graph.outputs[0]].clone(),
-            |_child_spec, raw| {
-                let vals = decode_f32_slice(&raw, DType::F32)?;
-                Ok(vals.iter().map(|v| v * v).sum::<f32>().sqrt())
-            },
-        );
-        let child_norm = child.join().expect("child join");
+        // Exercise eager nonblocking `r.spawn` seam for independent post-processing.
+        let child = req.spawn(L2_NORM, out2.exec.outputs[&graph.outputs[0]].clone());
+        let child_norm = child::block_on(child).expect("async child join");
         assert!(child_norm > 0.0);
 
         // Exact eager ControlNet + UNet parity check.

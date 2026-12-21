@@ -2430,6 +2430,7 @@ pub struct ExecutorSession {
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
     stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
+    child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
     /// Test-only hooks (simulated VRAM, workspace resolver, parallel caps, admission snapshot).
     #[cfg(test)]
     test_hooks: tests::ExecutorTestHooks,
@@ -2583,6 +2584,7 @@ impl ExecutorSession {
             active_fetcher,
             stage_memo_settings: None,
             stage_memo_ipc: None,
+            child_dispatcher: None,
             #[cfg(test)]
             test_hooks: tests::ExecutorTestHooks::default(),
         }
@@ -2934,6 +2936,8 @@ impl ExecutorSession {
     ) {
         self.stage_memo_ipc = ipc;
     }
+
+    pub fn set_child_dispatcher(&mut self, d: Option<Arc<dyn strassen::author::ChildDispatcher>>) { self.child_dispatcher = d; }
 
     fn has_quantize_entrypoint_for(&self, iface: Option<&Value>) -> bool {
         iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
@@ -7413,6 +7417,12 @@ impl ExecutorSession {
         if let Some(ref pg) = active_pg {
             run_ctx = run_ctx.with_process_group(Arc::clone(pg));
         }
+        if let Some(ref dispatcher) = self.child_dispatcher {
+            run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
+            if let Some(permit) = dispatcher.wait_permit() {
+                run_ctx = run_ctx.with_wait_permit(permit);
+            }
+        }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
@@ -11255,11 +11265,19 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
     ));
+    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(crate::child_dispatch::IpcGpuReleasePermit::new(
+        shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
+    ));
+    let child_dispatcher: Arc<dyn strassen::author::ChildDispatcher> = Arc::new(crate::child_dispatch::IpcChildDispatcher::new(
+        shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
+    ).with_wait_permit(wait_permit));
     session.set_stage_memo_ipc(Some(stage_memo_ipc));
+    session.set_child_dispatcher(Some(child_dispatcher));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
     let yield_sink = shared_writer.frame_sink();
     let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink), recv_slab);
     session.set_stage_memo_ipc(None);
+    session.set_child_dispatcher(None);
     res
 }
 

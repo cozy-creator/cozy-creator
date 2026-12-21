@@ -2459,6 +2459,8 @@ impl PluginHost {
 
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
+            let child_dispatcher = run_ctx.child_dispatcher().cloned();
+            let wait_permit = run_ctx.wait_permit().cloned();
             let yield_gate = crate::server::active_yield_gate(&request_id);
 
             let run_warnings: Vec<Value>;
@@ -2514,6 +2516,12 @@ impl PluginHost {
                 .with_invoke_meta(invoke_meta);
                 if let Some(pg) = active_pg {
                     plugin_ctx = plugin_ctx.with_ulysses(UlyssesContext::new(pg));
+                }
+                if let Some(dispatcher) = child_dispatcher {
+                    plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+                }
+                if let Some(permit) = wait_permit {
+                    plugin_ctx = plugin_ctx.with_wait_permit(permit);
                 }
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
