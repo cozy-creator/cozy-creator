@@ -3307,7 +3307,8 @@ mod tests {
             incarnation: u64,
             multi_gpu: bool,
         ) -> io::Result<Option<SpawnedWorker>> {
-            if let Some(hook) = self.spawn_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation)) {
+            let hook = self.spawn_hooks.lock().unwrap().remove(&(gpu.clone(), incarnation));
+            if let Some(hook) = hook {
                 hook();
             }
             if let Some(err_msg) = self
@@ -3520,7 +3521,9 @@ mod tests {
                                     while !st.0 && !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
                                     if st.1 { (false, "canceled") } else { (true, "succeeded") }
                                 } else {
-                                    if let Some((steps, interval_ms)) = prog_inv_cmd.lock().unwrap().remove(&g_cmd) {
+                                    let prog_steps = prog_inv_cmd.lock().unwrap().remove(&g_cmd);
+                                    let sleep_ms = sleep_inv_cmd.lock().unwrap().remove(&g_cmd);
+                                    if let Some((steps, interval_ms)) = prog_steps {
                                         for step in 1..=steps as u64 {
                                             if !send_frame(&Frame {
                                                 event: Some(WireEvent::Progress), request_id: inv.request_id.clone(),
@@ -3531,7 +3534,7 @@ mod tests {
                                                 std::thread::sleep(Duration::from_millis(interval_ms));
                                             }
                                         }
-                                    } else if let Some(ms) = sleep_inv_cmd.lock().unwrap().remove(&g_cmd) {
+                                    } else if let Some(ms) = sleep_ms {
                                         std::thread::sleep(Duration::from_millis(ms));
                                     } else if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
                                     (true, "succeeded")
