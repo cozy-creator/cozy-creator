@@ -8,6 +8,7 @@
 
 pub mod check;
 pub mod cuda_backend;
+mod cuda_bind;
 pub mod executor;
 pub mod graph;
 pub mod kernels;

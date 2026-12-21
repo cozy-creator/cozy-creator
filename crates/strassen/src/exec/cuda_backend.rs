@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 use crate::exec::check::verify_schedule;
+#[cfg(feature = "cuda")]
+use crate::exec::cuda_bind::bind_cuda_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan};
 #[cfg(feature = "cuda")]
 use crate::exec::graph::GraphFingerprint;
@@ -1029,6 +1031,13 @@ impl ExecBackend for LiveExecBackend {
         let mut total_bytes: u64 = 0;
         for w in weights {
             let data = self.load_host_weight(&w.slot, &w.key)?;
+            if data.len() as u64 != w.bytes {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: format!("streamed weight '{}'", w.key),
+                    expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
+                    actual: data.len(),
+                });
+            }
             total_bytes = total_bytes.saturating_add(data.len() as u64);
             payloads.push(((w.slot.clone(), w.key.clone()), data));
         }
@@ -1335,6 +1344,7 @@ impl LiveExecBackend {
         required_pinned: &BTreeMap<(String, String), WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
     ) -> Result<(), ExecError> {
+        bind_cuda_plan(graph, plan)?;
         let cuda = self
             .engine
             .cuda_inner()
@@ -1427,6 +1437,14 @@ impl LiveExecBackend {
             .expect("cuda_state initialized above");
         let mut uploaded_bytes: u64 = 0;
         for (key, data) in missing_payloads {
+            let declared = required_pinned.get(&key).map_or(0, |w| w.bytes);
+            if data.len() as u64 != declared {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: format!("pinned weight '{}'", key.1),
+                    expected: usize::try_from(declared).unwrap_or(usize::MAX),
+                    actual: data.len(),
+                });
+            }
             let alloc_len = data.len().max(256);
             let buf =
                 DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
@@ -1901,19 +1919,6 @@ impl LiveExecBackend {
                             q_stride, scale, None, None, stream,
                         )
                     }
-                    "strassen_attn_block_sparse_int8_mma" => {
-                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "strassen_attn_block_sparse_int8_mma requires workspace slice"
-                                .to_owned(),
-                        })?;
-                        let ws_ptr = ptr_of(ws)?;
-                        cuda.ops().attn_sol_bf16(
-                            q_ptr, k_ptr, v_ptr, out_ptr, None, ws_ptr, ws.len as usize, batch,
-                            heads, seq_q, seq_k, head_dim, q_stride, kv_stride, kv_stride,
-                            q_stride, scale, 0.0, 0, 0, None, None, stream,
-                        )
-                    }
                     "cudnn_sdpa_fa3_hopper_causal" | "cudnn_sdpa_causal_prepared" => {
                         match q_desc.dtype {
                             DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
@@ -1934,7 +1939,7 @@ impl LiveExecBackend {
                                 Some(cuda.cublas_workspace()),
                                 stream,
                             ),
-                            _ => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
+                            DType::Bf16 => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
                                 q_ptr,
                                 k_ptr,
                                 v_ptr,
@@ -1952,9 +1957,10 @@ impl LiveExecBackend {
                                 Some(cuda.cublas_workspace()),
                                 stream,
                             ),
+                            dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
                         }
                     }
-                    _ => match q_desc.dtype {
+                    "cudnn_sdpa_fa3_hopper" | "cudnn_sdpa_dense_prepared" => match q_desc.dtype {
                         DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
                             q_ptr,
                             k_ptr,
@@ -1973,7 +1979,7 @@ impl LiveExecBackend {
                             Some(cuda.cublas_workspace()),
                             stream,
                         ),
-                        _ => cuda.ops().cudnn_sdpa_bf16_with_workspace(
+                        DType::Bf16 => cuda.ops().cudnn_sdpa_bf16_with_workspace(
                             q_ptr,
                             k_ptr,
                             v_ptr,
@@ -1991,7 +1997,11 @@ impl LiveExecBackend {
                             Some(cuda.cublas_workspace()),
                             stream,
                         ),
+                        dt => Err(Error::Unsupported(format!("cuDNN SDPA on {dt}"))),
                     },
+                    other => Err(Error::Unsupported(format!(
+                        "CUDA attention kernel '{other}'"
+                    ))),
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
