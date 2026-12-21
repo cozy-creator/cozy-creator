@@ -407,7 +407,6 @@ impl LiveExecBackend {
         inputs: &impl PlanInputs,
     ) -> Result<ExecOutput, ExecError> {
         execute_tier(graph, plan, self, inputs, &mut BTreeMap::new(), true)
-            .inspect_err(|_| self.drain_and_release_ephemeral())
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {

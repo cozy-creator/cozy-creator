@@ -164,7 +164,6 @@ pub fn execute_plan<B: ExecBackend>(
     inputs: &impl PlanInputs,
 ) -> Result<ExecOutput, ExecError> {
     execute_tier(graph, plan, backend, inputs, &mut BTreeMap::new(), false)
-        .inspect_err(|_| backend.drain_and_release_ephemeral())
 }
 
 /// All execution paths share the same checker, external input bindings and allocation window.
@@ -251,7 +250,23 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
         }
     }
 
+    // Only preparation and execution can leave work in flight. A preflight refusal
+    // must not invalidate a previous submission's warm weights or graph lease.
+    prepare_and_run(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
+        .inspect_err(|_| backend.drain_and_release_ephemeral())
+}
+
+fn prepare_and_run<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, &[u8]>,
+    allow_graphs: bool,
+    mut tiled_outputs: BTreeMap<ValId, Vec<u8>>,
+    check_receipt: CheckReceipt,
+) -> Result<ExecOutput, ExecError> {
     // 4. Prepare once per tier. Upload only the slices already validated above.
+    let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     backend.prepare(graph, plan)?;
     let allocs_before = backend.allocations_since_ready();
     if !is_tiled {
@@ -558,12 +573,8 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::OutOfMemory { reason },
                     });
-                    backend.drain_and_release_ephemeral();
                 }
-                Err(non_oom) => {
-                    backend.drain_and_release_ephemeral();
-                    return Err(non_oom);
-                }
+                Err(non_oom) => return Err(non_oom),
             }
         }
 
@@ -2981,17 +2992,17 @@ mod tier_tests {
         // Two public output positions can refer to the same computed value.
         graph.outputs.push(value);
         graph.fingerprint = graph.compute_fingerprint();
-        let ladder = cpu_plans(&graph);
+        let ladder = plans_for(&graph, ExecTarget::CpuRef);
         assert!(ladder.plans.len() > 1);
         (graph, ladder, probe)
     }
 
-    fn cpu_plans(graph: &OpGraph) -> PlanLadder {
+    fn plans_for(graph: &OpGraph, target: ExecTarget) -> PlanLadder {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 << 20, vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 5.0,
         };
-        compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap()
+        compile_plan_ladder(graph, target, &budget).unwrap()
     }
 
     fn oom() -> ExecError {
@@ -3064,7 +3075,7 @@ mod tier_tests {
             let x = net.l2_normalize_rows(xs[0], 1e-6)?;
             net.relu(net.bmm_nt(x, x)?)
         }).unwrap();
-        let ladder = cpu_plans(&graph);
+        let ladder = plans_for(&graph, ExecTarget::CpuRef);
         let mut backend = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm89));
         backend.config_mut().enable_cuda_graphs = true;
         let bytes = |values: [f32; 4]| values.map(f32::to_le_bytes).as_flattened().to_vec();
@@ -3084,14 +3095,32 @@ mod tier_tests {
     }
 
     #[test]
-    fn missing_or_malformed_inputs_never_reach_prepare_or_graph_dispatch() {
-        let (graph, ladder, mut probe) = fixture();
+    fn preflight_errors_leave_warm_weights_and_drain_count_untouched() {
+        let (graph, mut ladder, _) = fixture();
+        let mut backend = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm89));
+        backend.config_mut().enable_cuda_graphs = true;
+        for i in 0..6 {
+            backend.insert_weight_f32(format!("layer{i}"), "w", &[1.0, 0.0, 0.0, 1.0]);
+        }
         let id = graph.inputs[0];
-        let mut inputs = BTreeMap::new();
-        assert_eq!(OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err(), ExecError::MissingInput(id));
-        inputs.insert(id, vec![0; 7]);
-        let err = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        let inputs = BTreeMap::from([(id, vec![0; 8])]);
+        let plan = ladder.primary().unwrap();
+        execute_plan(&graph, plan, &mut backend, &inputs).unwrap();
+        assert_eq!(backend.resident_pinned_weight_count(), 6);
+        let warm = backend.stats().clone();
+        let missing = execute_plan(&graph, plan, &mut backend, &BTreeMap::new()).unwrap_err();
+        assert_eq!(missing, ExecError::MissingInput(id));
+        let short = BTreeMap::from([(id, vec![0; 7])]);
+        let err = backend.execute_plan_with_graph_capture(&graph, plan, &short).unwrap_err();
         assert!(matches!(err, ExecError::ByteLengthMismatch { expected: 8, actual: 7, .. }));
-        assert_eq!((probe.cpu.prepare_count, probe.uploads, probe.attempts), (0, 0, 0));
+        let wrong_target = plans_for(&graph, ExecTarget::Sm89);
+        let err = OomStepDownRunner::run(&graph, &wrong_target, &mut backend, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::Backend { context, .. } if context == "execute_tier"));
+        ladder.plans[0].schedule.clear();
+        let err = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::CheckFailed(_)));
+        assert_eq!(backend.stats().drain_count, 0);
+        assert_eq!(backend.stats(), &warm);
+        assert_eq!(backend.resident_pinned_weight_count(), 6);
     }
 }
