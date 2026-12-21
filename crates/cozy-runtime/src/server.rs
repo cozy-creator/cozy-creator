@@ -20158,7 +20158,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(gpu0.snapshot().accounted_free_vram_bytes < 4 * GIB);
         let slab_bytes = 8 * (MIB as usize);
         let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes);
-        let reg_slab = |sha: &str, b: &strassen::internal::weights::GlobalPinnedHostBudget| {
+        let reg_slab = |sha: &str, b: &Arc<strassen::internal::weights::GlobalPinnedHostBudget>| {
             let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
             strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
             s.set(Arc::new(b.try_reserve(slab_bytes).expect("fill host budget")));
