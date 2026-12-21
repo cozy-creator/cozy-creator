@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
@@ -18,6 +17,7 @@ use strassen::nn::{
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen_model::DenoiseLoop;
 
 use crate::SourceImage;
 use crate::pdd::{
@@ -143,20 +143,6 @@ impl QwenImage2Weights {
             blocks,
             dominant_lane: loader.dominant_lane(),
         })
-    }
-
-    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
-    pub fn suspend_vmm_plans(&mut self) {
-        self.blocks.deactivate_plan();
-    }
-
-    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
-    pub fn resume_vmm_plans(
-        &mut self,
-        loras: &Arc<LoraSet>,
-        allow_plan_activate: bool,
-    ) -> strassen::Result<()> {
-        self.blocks.resume_plan(loras, allow_plan_activate)
     }
 }
 
@@ -798,7 +784,6 @@ impl QwenImage2Pipeline {
             }
         }
 
-        let active_loras_for_resume = Arc::clone(&active_loras);
         let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
             .with_cuda_graphs(self.use_graphs)
             .with_quant_policy(quant_policy)
@@ -889,8 +874,6 @@ impl QwenImage2Pipeline {
             .then(|| PrefixKvCache::with_spec(&ctx, kv_spec))
             .transpose()?;
 
-        let _yield_loop_guard = hooks.yield_gate.map(|g| g.enter_loop());
-        let _plan_guard = self.engine.denoise_plan_guard();
         let t_sin_table = {
             let mut all_t_sin = Vec::with_capacity(num_steps * 2 * t_c * 2);
             for win in sigmas.windows(2) {
@@ -899,28 +882,27 @@ impl QwenImage2Pipeline {
             }
             ctx.from_host_bf16(&all_t_sin, [num_steps, 2, t_c])?
         };
-        let mut per_step_ms = Vec::with_capacity(num_steps);
         let prefix_segments = &layout.token_metadata.prefix_segments;
-
-        for (step_idx, win) in sigmas.windows(2).enumerate() {
-            ctx.check_cancelled()?;
-            let step_t0 = Instant::now();
+        let step = |ctx: &mut StepCtx,
+                    blocks: &mut StreamedBlocks<QwenImage2Block>,
+                    step_idx: usize,
+                    sigma: f64,
+                    sigma_next: f64| {
             if let Some(cache) = prefix.as_ref().filter(|_| step_idx > 0) {
                 cache.begin_cached_step(
-                    &mut ctx, step_idx, num_steps,
+                    ctx, step_idx, num_steps,
                     &[&h_target, &mod_buf, rope_target.cos(), rope_target.sin()],
                 )?;
             } else {
                 ctx.begin_step();
             }
 
-            let (sigma, sigma_next) = (win[0], win[1]);
             let dt = (sigma_next - sigma) as f32;
 
             // Step prefix: timestep MLP -> persistent `mod_buf` & `norm_out_all` (stable VAs).
             let step_mod = {
                 #[cfg(feature = "cuda")]
-                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                let _pin = self.weights.pinned.acquire_pin(ctx)?;
 
                 let t_sin = t_sin_table.narrow(0, step_idx, 1)?.squeeze(0)?;
                 ctx.scope(|s| {
@@ -960,7 +942,7 @@ impl QwenImage2Pipeline {
                 }
             };
 
-            self.weights.blocks.for_each_auto(&mut ctx, |c, idx, blk| {
+            blocks.for_each_auto(ctx, |c, idx, blk| {
                 if let Some(cache) = prefix.as_mut().filter(|_| step_idx > 0) {
                     let (k, v) = cache.load_layer(c, idx)?;
                     blk.forward_cached(
@@ -977,7 +959,7 @@ impl QwenImage2Pipeline {
             // Final scale-only LayerNorm + `proj_out` (or per-step PDD F32 head) + Euler step.
             {
                 #[cfg(feature = "cuda")]
-                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                let _pin = self.weights.pinned.acquire_pin(ctx)?;
                 ctx.scope(|s| {
                     let ln_out = LayerNorm::no_affine(d, cfg.eps);
                     let normed =
@@ -1000,39 +982,18 @@ impl QwenImage2Pipeline {
                 })?;
             }
 
-            if opts.sync_per_step {
-                self.engine.sync_compute()?;
-            }
-            if ctx.scratch().cursor() != 0 {
-                return Err(strassen::Error::Schedule(format!(
-                    "Qwen-Image-2 scratch arena leaked {} bytes at end of step {step_idx}",
-                    ctx.scratch().cursor()
-                )));
-            }
-            per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx + 1, num_steps, sigma);
-
-            // Cooperative Tier-2 step-boundary preemption (`xs-262`).
-            if step_idx + 1 < num_steps
-                && let Some(gate) = hooks.yield_gate
-            {
-                let allow_plan_activate = !self.use_graphs || step_idx >= 1;
-                gate.maybe_yield_at_step_boundary_with(
-                    step_idx,
-                    hooks.cancel_flag,
-                    &mut self.weights,
-                    |w| {
-                        self.engine.sync_compute()?;
-                        w.suspend_vmm_plans();
-                        Ok(self.engine.reclaim_own_vmm_weights() as u64)
-                    },
-                    |w| w.resume_vmm_plans(&active_loras_for_resume, allow_plan_activate),
-                )?;
-            }
-        }
-        if !opts.sync_per_step && num_steps > 0 {
-            self.engine.sync_compute()?;
-        }
+            Ok(())
+        };
+        let per_step_ms = DenoiseLoop::run_streamed(
+            &mut ctx,
+            &mut self.weights.blocks,
+            sigmas,
+            cb,
+            hooks.yield_gate,
+            hooks.cancel_flag,
+            opts.sync_per_step,
+            step,
+        )?;
         if let Some(tap_lat) = hooks.on_final_latents.as_deref_mut() {
             let lf = latents.to_host_f32(&ctx)?;
             tap_lat(lf, img_tokens, in_c);
