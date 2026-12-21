@@ -3676,15 +3676,36 @@ mod tests {
             out
         };
 
+        let cos_sim_and_rms = |a: &[f32], b: &[f32]| -> (f64, f64) {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut sq_err = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let xf = f64::from(x);
+                let yf = f64::from(y);
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+                let d = xf - yf;
+                sq_err += d * d;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let rms = (sq_err / (a.len().max(1) as f64)).sqrt();
+            (cos, rms)
+        };
+
         for (name, norm) in [
             ("affine", &norm_w),
             ("zero_center", &norm_zc),
             ("no_affine", &norm_plain),
         ] {
-            // 1. Plain `forward_adaln_int8` vs `forward_adaln`.
+            // 1. Plain `forward_adaln_int8` vs `forward_adaln` (bit-exact H256 INT8 + tight reconstruction).
             let expected_plain = ctx
                 .to_host_f32(&norm.forward_adaln(&ctx, &x, &shift, &scale).unwrap())
                 .unwrap();
+            let (exp_q_plain, exp_s_plain) =
+                super::quantize_int8_h256_cpu(&expected_plain, rows, cols);
             let (q_plain, s_plain) = norm
                 .forward_adaln_int8(&ctx, &x, Some(&shift), Some(&scale))
                 .unwrap();
@@ -3692,18 +3713,15 @@ mod tests {
             assert_eq!(q_plain.dtype(), DType::I8);
             assert_eq!(s_plain.shape(), &[rows]);
             assert_eq!(s_plain.dtype(), DType::F32);
-            let got_plain = dequant_h256(
-                &ctx.to_host_bytes(&q_plain).unwrap(),
-                &ctx.to_host_f32(&s_plain).unwrap(),
-            );
-            let max_err_plain = expected_plain
-                .iter()
-                .zip(got_plain.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let got_q_plain = ctx.to_host_bytes(&q_plain).unwrap();
+            let got_s_plain = ctx.to_host_f32(&s_plain).unwrap();
+            assert_eq!(got_q_plain, exp_q_plain, "forward_adaln_int8 I8 codes mismatch for {name}");
+            assert_eq!(got_s_plain, exp_s_plain, "forward_adaln_int8 scales mismatch for {name}");
+            let got_plain = dequant_h256(&got_q_plain, &got_s_plain);
+            let (cos_plain, rms_plain) = cos_sim_and_rms(&expected_plain, &got_plain);
             assert!(
-                max_err_plain < 0.05,
-                "forward_adaln_int8 reconstruction max_err={max_err_plain} for {name}"
+                cos_plain > 0.999 && rms_plain < 0.025,
+                "forward_adaln_int8 reconstruction cos={cos_plain}, rms={rms_plain} for {name}"
             );
 
             // 2. Residual `forward_residual_adaln_int8` vs `forward_residual_adaln` (Linear & Tanh gates).
@@ -3725,6 +3743,8 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
+                let (exp_q_res, exp_s_res) =
+                    super::quantize_int8_h256_cpu(&expected_res_y, rows, cols);
                 let (q_res, s_res) = norm
                     .forward_residual_adaln_int8(
                         &ctx,
@@ -3742,18 +3762,15 @@ mod tests {
                     ctx.to_host_f32(&res_got).unwrap(),
                     "updated residual mismatch for {name}/{gmode:?}"
                 );
-                let got_res_y = dequant_h256(
-                    &ctx.to_host_bytes(&q_res).unwrap(),
-                    &ctx.to_host_f32(&s_res).unwrap(),
-                );
-                let max_err_res = expected_res_y
-                    .iter()
-                    .zip(got_res_y.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let got_q_res = ctx.to_host_bytes(&q_res).unwrap();
+                let got_s_res = ctx.to_host_f32(&s_res).unwrap();
+                assert_eq!(got_q_res, exp_q_res, "forward_residual_adaln_int8 I8 codes mismatch for {name}/{gmode:?}");
+                assert_eq!(got_s_res, exp_s_res, "forward_residual_adaln_int8 scales mismatch for {name}/{gmode:?}");
+                let got_res_y = dequant_h256(&got_q_res, &got_s_res);
+                let (cos_res, rms_res) = cos_sim_and_rms(&expected_res_y, &got_res_y);
                 assert!(
-                    max_err_res < 0.05,
-                    "forward_residual_adaln_int8 reconstruction max_err={max_err_res} for {name}/{gmode:?}"
+                    cos_res > 0.999 && rms_res < 0.025,
+                    "forward_residual_adaln_int8 reconstruction cos={cos_res}, rms={rms_res} for {name}/{gmode:?}"
                 );
             }
         }
