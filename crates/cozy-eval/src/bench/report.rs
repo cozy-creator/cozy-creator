@@ -15,6 +15,7 @@
 //!    SSIM/MS-SSIM/PSNR + VIEScore delta vs exact `cudnn9` reference, visual side-by-side previews,
 //!    and data-driven fastest exact + quality-gated fastest lossy winner badges).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,39 +46,66 @@ use crate::metrics::video::{
 };
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
-use crate::Result;
+use crate::{EvalError, Result};
 
 /// Optional native & VLM scorers plugged directly into [`generate_report`] to populate
 /// [`BenchEvalScore`] entries via `cozy-eval`'s own scoring pipeline.
+#[derive(Default)]
 pub struct BenchScorers {
-    pub vlm_judge: Option<VieScoreJudge<CozyLlamaJudge>>,
-    pub face_id: Option<NativeFaceIdScorer>,
-    pub clip: Option<NativeClipScorer>,
-    pub dinov2: Option<NativeDinov2Scorer>,
+    vlm_judge: Option<VieScoreJudge<CozyLlamaJudge>>,
+    face_id: Option<NativeFaceIdScorer>,
+    clip: Option<NativeClipScorer>,
+    dinov2: Option<NativeDinov2Scorer>,
+    native_inputs: Vec<String>,
+    // A machine + target or HTTP endpoint does not establish immutable model weights.
+    // Reuse VLM results for this invocation's sweep and report only.
+    judged: RefCell<BTreeMap<String, BenchEvalScore>>,
 }
 
 impl BenchScorers {
-    /// No active scorers (only pre-cached evals and signal stats are used when enabled).
     pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn new(vlm_judge: Option<VieScoreJudge<CozyLlamaJudge>>) -> Self {
         Self {
-            vlm_judge: None,
-            face_id: None,
-            clip: None,
-            dinov2: None,
+            vlm_judge,
+            ..Self::default()
         }
     }
 
-    /// Deterministic tag identifying the active scorer configuration for eval cache keying.
+    pub fn with_native(
+        mut self,
+        face: Option<NativeFaceIdScorer>,
+        clip: Option<NativeClipScorer>,
+        dino: Option<NativeDinov2Scorer>,
+        files: &[&Path],
+        cuda: bool,
+    ) -> Result<Self> {
+        self.face_id = face;
+        self.clip = clip;
+        self.dinov2 = dino;
+        self.native_inputs = files
+            .iter()
+            .map(|p| BenchCache::input_digest(p))
+            .collect::<Result<_>>()?;
+        self.native_inputs.push(if cuda { "cuda" } else { "cpu" }.into());
+        Ok(self)
+    }
+
     pub fn judge_tag(&self) -> String {
-        let vlm = self
-            .vlm_judge
-            .as_ref()
-            .map(|j| j.backend_name().to_owned())
-            .unwrap_or_else(|| "no-vlm".to_owned());
-        let face = if self.face_id.is_some() { "face" } else { "nof" };
-        let clip = if self.clip.is_some() { "clip" } else { "noc" };
-        let dino = if self.dinov2.is_some() { "dino" } else { "nod" };
-        format!("{vlm}|{face}|{clip}|{dino}")
+        json!({
+            "judge": self.vlm_judge.as_ref().map(|j| (
+                j.backend_name(), j.preset().as_str(), j.max_side(), j.max_tokens(),
+                j.supports_native_video(), j.backend().batch_size(),
+            )),
+            "face": self.face_id.is_some(),
+            "clip": self.clip.as_ref().map(|c| c.backend_label()),
+            "dino": self.dinov2.as_ref().map(|c| c.backend_label()),
+            "inputs": self.native_inputs,
+            "frames": VIDEO_IDENTITY_PROTOCOL_FRAMES,
+        })
+        .to_string()
     }
 }
 
@@ -197,64 +225,87 @@ pub fn score_record_if_needed(
         ""
     };
     let resolved_ref_paths = resolve_record_ref_paths(cache, rec, case);
-    let effective_ref_sha256s: Vec<String> = if !rec.ref_sha256s.is_empty()
-        && rec.ref_sha256s.len() == resolved_ref_paths.len()
-        && !rec.ref_sha256s.iter().any(|s| s.starts_with("missing:"))
-    {
-        rec.ref_sha256s.clone()
-    } else {
-        resolved_ref_paths
-            .iter()
-            .map(|p| BenchCache::file_sha256(p))
-            .collect()
-    };
-
-    let resolved_target_paths: Vec<PathBuf> = case
-        .map(|c| {
-            c.expected_outputs
-                .iter()
-                .map(|p| cache.blob_abs_path(p))
-                .filter(|p| p.is_file())
-                .collect()
+    let effective_ref_sha256s = resolved_ref_paths
+        .iter()
+        .map(|p| BenchCache::input_digest(p))
+        .collect::<Result<Vec<_>>>()?;
+    let target_paths = case.map(|c| c.expected_outputs.as_slice()).unwrap_or_default();
+    let resolved_target_paths: Vec<_> = target_paths.iter().map(|p| cache.blob_abs_path(p)).collect();
+    let target_shas = resolved_target_paths
+        .iter()
+        .map(|p| BenchCache::input_digest(p))
+        .collect::<Result<Vec<_>>>()?;
+    if BenchCache::input_digest(&blob_path)? != *sha
+        || resolved_ref_paths.len() < rec.ref_paths.len()
+        || (!rec.ref_sha256s.is_empty() && rec.ref_sha256s != effective_ref_sha256s)
+        || case.is_some_and(|c| {
+            (c.requires_references() && resolved_ref_paths.is_empty())
+                || c.ref_paths.len() > resolved_ref_paths.len()
         })
-        .unwrap_or_default();
-
-    let has_seeded_ocr = scorers.vlm_judge.is_none()
-        && case.is_some_and(|c| !c.expected_text.is_empty())
-        && rec.metadata.contains_key("v010_ocr_text");
-    let mut judge_tag = if has_seeded_ocr {
-        format!("{}|ocr-meta", scorers.judge_tag())
-    } else {
-        scorers.judge_tag()
-    };
-    if !resolved_target_paths.is_empty() {
-        let target_shas: Vec<String> = resolved_target_paths
-            .iter()
-            .map(|p| BenchCache::file_sha256(p))
-            .collect();
-        judge_tag = format!("{judge_tag}|targets={}", target_shas.join(","));
-    }
-    let ekey = eval_cache_key(
-        sha,
-        &rec.case_id,
-        prompt_orig,
-        &effective_ref_sha256s,
-        &judge_tag,
-    )?;
-    if !rescore
-        && let Some(cached) = cache.get_eval(&ekey)?
     {
-        return Ok(Some((cached, false)));
+        return Err(EvalError::Metric(format!(
+            "{}: missing or changed media",
+            rec.cache_key
+        )));
     }
+
+    let seeded = rec.metadata.get("v010_ocr_text").and_then(Value::as_str);
+    let expect_ocr = !is_video
+        && case.is_some_and(|c| !c.expected_text.is_empty())
+        && (scorers.vlm_judge.is_some() || seeded.is_some());
+    let judge_tag = json!({
+        "scorers": scorers.judge_tag(), "case": case, "media": rec.media_kind,
+        "targets": target_shas, "seeded_ocr": seeded,
+    })
+    .to_string();
+    let ekey = eval_cache_key(sha, &rec.case_id, prompt_orig, &effective_ref_sha256s, &judge_tag)?;
+    let has_refs = !resolved_ref_paths.is_empty();
+    let complete = |s: &BenchEvalScore| {
+        (scorers.vlm_judge.is_none() || (s.viescore_o.is_some() && s.viescore_sc.is_some()))
+            && (!expect_ocr || (s.ocr_exact.is_some() && s.ocr_fuzzy.is_some()))
+            && (!is_human_case
+                || scorers.face_id.is_none()
+                || (!is_video && !has_refs)
+                || s.face_id.is_some()
+                || s.failure_flags.iter().any(|f| f == "missing_face"))
+            && (is_video
+                || ((!has_refs
+                    || (s.ssim.is_some()
+                        && (scorers.clip.is_none() || s.clip_i.is_some())
+                        && (scorers.dinov2.is_none() || s.dinov2_i.is_some())))
+                    && (target_paths.is_empty() || s.target_ssim.is_some())))
+    };
+    let judged = scorers.vlm_judge.is_some();
+    if !rescore {
+        let hit = if judged {
+            scorers.judged.borrow().get(&ekey).cloned()
+        } else {
+            cache.get_eval(&ekey)?
+        };
+        if let Some(score) = hit.filter(&complete) {
+            return Ok(Some((score, false)));
+        }
+    }
+    let finish = |score: BenchEvalScore| -> Result<_> {
+        if !complete(&score) {
+            return Err(EvalError::Metric(format!(
+                "{}: missing requested score",
+                rec.cache_key
+            )));
+        }
+        if judged {
+            scorers.judged.borrow_mut().insert(ekey, score.clone());
+        } else {
+            cache.put_eval(&ekey, &score)?;
+        }
+        Ok(Some((score, true)))
+    };
 
     // Decode available reference images once for both video and image scoring paths.
     let mut ref_imgs = Vec::new();
     for p in &resolved_ref_paths {
-        if let Ok((rw, rh, rrgb)) = decode_image_file_rgb(p)
-            && let Ok(img) = RgbImage::new(rw as usize, rh as usize, rrgb)
-        {
-            ref_imgs.push(img);
-        }
+        let (w, h, data) = decode_image_file_rgb(p)?;
+        ref_imgs.push(RgbImage::new(w as usize, h as usize, data)?);
     }
 
     // Native VLM judging + 16-frame multi-ref FaceID & motion check for video blobs.
@@ -341,8 +392,7 @@ pub fn score_record_if_needed(
                 }
             }
         }
-        cache.put_eval(&ekey, &score)?;
-        return Ok(Some((score, true)));
+        return finish(score);
     }
 
     let (w, h, rgb) = match decode_image_file_rgb(&blob_path) {
@@ -413,6 +463,9 @@ pub fn score_record_if_needed(
         {
             let fid = face.score_multi_ref(&ref_imgs, &out_img);
             score.face_id = fid.similarity.map(round4);
+            if fid.status == crate::metrics::face_id::FaceIdStatus::MissingFaceInOutput {
+                score.failure_flags.push("missing_face".into());
+            }
         }
         if let Some(ref clip) = scorers.clip {
             if ref_imgs.len() == 1 {
@@ -430,7 +483,7 @@ pub fn score_record_if_needed(
                         ok_n += 1;
                     }
                 }
-                if ok_n > 0 {
+                if ok_n == ref_imgs.len() {
                     score.clip_i = Some(round4(sum / (ok_n as f64)));
                 }
             }
@@ -455,7 +508,7 @@ pub fn score_record_if_needed(
                         }
                     }
                 }
-                if ok_n > 0 {
+                if ok_n == ref_imgs.len() {
                     score.dinov2_i = Some(round4(sum / (ok_n as f64)));
                 }
             }
@@ -468,9 +521,9 @@ pub fn score_record_if_needed(
         let cp_cfg = CopyPasteConfig::default();
         let mut best_target: Option<CopyPasteReport> = None;
         for tp in &resolved_target_paths {
-            if let Ok((tw, th, trgb)) = decode_image_file_rgb(tp)
-                && let Ok(t_img) = RgbImage::new(tw as usize, th as usize, trgb)
-                && let Ok(cp) = compute_copy_paste_report(&t_img, &out_img, &cp_cfg)
+            let (tw, th, trgb) = decode_image_file_rgb(tp)?;
+            let t_img = RgbImage::new(tw as usize, th as usize, trgb)?;
+            let cp = compute_copy_paste_report(&t_img, &out_img, &cp_cfg)?;
             {
                 let replace = best_target.as_ref().is_none_or(|b| {
                     cp.ssim_luma
@@ -563,7 +616,8 @@ pub fn score_record_if_needed(
     }
 
     // 4. Pure-Rust OCR grading from seeded v0.1.0 extracted text when VLM OCR was not run.
-    if score.ocr_exact.is_none()
+    if !judged
+        && score.ocr_exact.is_none()
         && let Some(c) = case
         && !c.expected_text.is_empty()
         && let Some(extracted) = rec.metadata.get("v010_ocr_text").and_then(Value::as_str)
@@ -574,8 +628,7 @@ pub fn score_record_if_needed(
         score.ocr_text = Some(ocr.extracted_text);
     }
 
-    cache.put_eval(&ekey, &score)?;
-    Ok(Some((score, true)))
+    finish(score)
 }
 
 /// Pair a candidate kernel-sweep record against the exact `cudnn9` reference record on the same
@@ -585,7 +638,7 @@ pub fn score_record_if_needed(
 /// - For exact kernels (`is_lossy == false`), flags [`KernelRefComparison::exact_drift_flagged`]
 ///   when `SSIM < EXACT_KERNEL_MIN_SSIM` (`0.995`).
 /// - For lossy kernels (`is_lossy == true`), evaluates [`KernelRefComparison::meets_quality_floor`]
-///   (`SSIM >= 0.85` and `VIEScore O delta >= -0.3` when VIEScore is present).
+///   (`SSIM >= 0.85` and `VIEScore O delta >= -0.3` with both required).
 /// - Deterministic structural comparisons are cached in `cache/kernel_ref/kref-<24hex>.json`.
 pub fn compute_kernel_ref_comparison(
     cache: &BenchCache,
@@ -610,7 +663,12 @@ pub fn compute_kernel_ref_comparison(
     };
     let ref_path = cache.blob_abs_path(ref_rel);
     let cand_path = cache.blob_abs_path(cand_rel);
-    if !ref_path.is_file() || !cand_path.is_file() {
+    if !ref_path.is_file()
+        || !cand_path.is_file()
+        || ref_rec.media_kind != cand_rec.media_kind
+        || BenchCache::input_digest(&ref_path)? != *ref_sha
+        || BenchCache::input_digest(&cand_path)? != *cand_sha
+    {
         return Ok(None);
     }
 
@@ -621,9 +679,7 @@ pub fn compute_kernel_ref_comparison(
     let cand_kernel = cand_rec.kernel_setting.as_deref().unwrap_or("unknown");
     let kref_key = kernel_ref_cache_key(ref_sha, cand_sha, ref_kernel, cand_kernel)?;
 
-    let (ssim, ms_ssim, psnr_db, video_keyframes_compared) = if ref_sha == cand_sha {
-        (Some(1.0), Some(1.0), Some(99.0), None)
-    } else if !rescore
+    let (ssim, ms_ssim, psnr_db, video_keyframes_compared) = if !rescore
         && let Some(cached) = cache.get_kernel_ref(&kref_key)?
         && cached.ssim.is_some()
     {
@@ -644,8 +700,18 @@ pub fn compute_kernel_ref_comparison(
                 Ok(VideoExtractionOutcome::Extracted(rvid)),
                 Ok(VideoExtractionOutcome::Extracted(cvid)),
             ) => {
-                let n = rvid.keyframes.len().min(cvid.keyframes.len());
-                if n == 0 {
+                let n = rvid.keyframes.len();
+                let r = &rvid.probe;
+                let c = &cvid.probe;
+                if n == 0
+                    || n != cvid.keyframes.len()
+                    || (r.width, r.height) != (c.width, c.height)
+                    || r.fps.is_none()
+                    || r.fps != c.fps
+                    || r.nb_frames != c.nb_frames
+                    || r.video_duration_s != c.video_duration_s
+                    || (r.nb_frames.is_none() && r.video_duration_s.is_none())
+                {
                     (None, None, None, None)
                 } else {
                     let cp_cfg = CopyPasteConfig::default();
@@ -661,7 +727,7 @@ pub fn compute_kernel_ref_comparison(
                             ok_n += 1;
                         }
                     }
-                    if ok_n > 0 {
+                    if ok_n == n {
                         let denom = ok_n as f64;
                         (
                             Some(round4(ssim_sum / denom)),
@@ -683,6 +749,9 @@ pub fn compute_kernel_ref_comparison(
         let Ok((cw, ch, crgb)) = decode_image_file_rgb(&cand_path) else {
             return Ok(None);
         };
+        if (rw, rh) != (cw, ch) {
+            return Ok(None);
+        }
         let ref_img = RgbImage::new(rw as usize, rh as usize, rrgb)?;
         let cand_img = RgbImage::new(cw as usize, ch as usize, crgb)?;
         let cp = compute_copy_paste_report(&ref_img, &cand_img, &CopyPasteConfig::default())?;
@@ -731,10 +800,29 @@ pub fn compute_kernel_ref_comparison(
     };
 
     let is_lossy = cand_spec.is_some_and(|s| s.is_lossy);
-    let exact_drift_flagged = !is_lossy && ssim.is_some_and(|s| s < EXACT_KERNEL_MIN_SSIM);
-    let ssim_ok = ssim.is_some_and(|s| s >= LOSSY_QUALITY_FLOOR_SSIM);
-    let vie_ok = viescore_o_delta.is_none_or(|d| d >= LOSSY_QUALITY_FLOOR_VIE_DELTA);
-    let meets_quality_floor = ssim_ok && vie_ok;
+    let incomplete_reason = if !cand_rec.matches_kernel_reference(ref_rec)
+        || cand_rec
+            .kernel_setting
+            .as_deref()
+            .and_then(find_kernel_setting)
+            .map(|s| s.id)
+            != cand_spec.map(|s| s.id)
+    {
+        Some("unverified dispatch or incomparable runs")
+    } else if ssim.is_none() {
+        Some("no structural comparison")
+    } else if is_lossy && viescore_o_delta.is_none() {
+        Some("structural only")
+    } else {
+        None
+    }
+    .map(str::to_owned);
+    let exact_drift_flagged =
+        incomplete_reason.is_none() && !is_lossy && ssim.is_some_and(|s| s < EXACT_KERNEL_MIN_SSIM);
+    let meets_quality_floor = incomplete_reason.is_none()
+        && is_lossy
+        && ssim.is_some_and(|s| s >= LOSSY_QUALITY_FLOOR_SSIM)
+        && viescore_o_delta.is_some_and(|d| d >= LOSSY_QUALITY_FLOOR_VIE_DELTA);
 
     let cmp = KernelRefComparison {
         ref_kernel: ref_kernel.to_owned(),
@@ -751,9 +839,24 @@ pub fn compute_kernel_ref_comparison(
         ocr_exact_delta,
         ocr_fuzzy_delta,
         exact_drift_flagged,
+        incomplete_reason,
         meets_quality_floor,
     };
-    cache.put_kernel_ref(&kref_key, &cmp)?;
+    // Structural cache identity excludes the judge. Never persist its deltas
+    // or a qualification decision under a reusable media-only key.
+    if cmp.ssim.is_some() {
+        cache.put_kernel_ref(&kref_key, &KernelRefComparison {
+            viescore_sc_delta: None,
+            viescore_pq_delta: None,
+            viescore_o_delta: None,
+            ocr_exact_delta: None,
+            ocr_fuzzy_delta: None,
+            exact_drift_flagged: false,
+            incomplete_reason: Some("structural only".into()),
+            meets_quality_floor: false,
+            ..cmp.clone()
+        })?;
+    }
     Ok(Some(cmp))
 }
 
@@ -789,6 +892,7 @@ pub fn generate_report(
         resolve_versions(&cache_status.cozy_versions, cfg.current_version.as_deref(), cfg.old_version.as_deref());
 
     let mut copied_assets: BTreeSet<String> = BTreeSet::new();
+    let mut integrity_warnings: Vec<String> = Vec::new();
     let mut evals_computed = 0usize;
     let mut eval_by_record_key: BTreeMap<String, BenchEvalScore> = BTreeMap::new();
 
@@ -800,13 +904,15 @@ pub fn generate_report(
             .chain(comfy_records.iter())
         {
             let case = case_map.get(&rec.case_id);
-            if let Ok(Some((score, freshly_computed))) =
-                score_record_if_needed(cache, rec, case, scorers, cfg.rescore)
-            {
-                if freshly_computed {
-                    evals_computed += 1;
+            match score_record_if_needed(cache, rec, case, scorers, cfg.rescore) {
+                Ok(Some((score, fresh))) => {
+                    evals_computed += usize::from(fresh);
+                    eval_by_record_key.insert(rec.cache_key.clone(), score);
                 }
-                eval_by_record_key.insert(rec.cache_key.clone(), score);
+                Ok(None) => {}
+                Err(err) => {
+                    integrity_warnings.push(format!("{}: scoring incomplete ({err})", rec.cache_key))
+                }
             }
         }
     }
@@ -829,7 +935,6 @@ pub fn generate_report(
     // cards, and run a built-in integrity check flagging any `current_version` edit/reference
     // record missing `ref_paths`.
     let mut dropped_current_no_blob = 0usize;
-    let mut integrity_warnings: Vec<String> = Vec::new();
     let card_cozy_records: Vec<CacheRecord> = cozy_records
         .iter()
         .filter(|rec| {
@@ -1148,6 +1253,9 @@ pub fn generate_report(
         if raw_ks.trim().is_empty() {
             continue;
         }
+        if rec.cozy_version.as_deref() != Some(current_version.as_str()) {
+            continue;
+        }
         let ks = normalize_kernel_setting_id(raw_ks);
         let gpu_id = rec
             .gpu_sku
@@ -1159,17 +1267,8 @@ pub fn generate_report(
             .or_default();
         let replace = match slot.get(&ks) {
             None => true,
-            Some(prev) => {
-                let cur_ver_match = rec.cozy_version.as_deref() == Some(current_version.as_str());
-                let prev_ver_match = prev.cozy_version.as_deref() == Some(current_version.as_str());
-                if cur_ver_match != prev_ver_match {
-                    cur_ver_match
-                } else if (rec.status == "ok") != (prev.status == "ok") {
-                    rec.status == "ok"
-                } else {
-                    rec.created_at >= prev.created_at
-                }
-            }
+            Some(prev) if (rec.status == "ok") != (prev.status == "ok") => rec.status == "ok",
+            Some(prev) => rec.created_at >= prev.created_at,
         };
         if replace {
             slot.insert(ks, rec);
@@ -1189,13 +1288,21 @@ pub fn generate_report(
             (idx, k.clone())
         });
 
-        let ref_rec = by_kernel
-            .get(EXACT_REF_KERNEL_ID)
-            .copied()
-            .filter(|r| r.status == "ok");
-        let ref_exec_s = ref_rec.and_then(|r| r.execution_s);
-        let ref_e2e_s = ref_rec.and_then(|r| r.warm_median_s.or(r.wall_s));
-        let ref_primary_s = ref_exec_s.or(ref_e2e_s);
+        let scoring_incomplete = |rec: &CacheRecord| {
+            let face_required = scorers.face_id.is_some() && case_map.get(case_id).is_some_and(|c| c.is_human);
+            !cfg.skip_eval && (scorers.vlm_judge.is_some() || rec.media_kind == "image" || face_required)
+                && !eval_by_record_key.contains_key(&rec.cache_key)
+        };
+        let ref_rec = by_kernel.get(EXACT_REF_KERNEL_ID).copied().filter(|r| {
+            r.kernel_time_against(r).is_some()
+                && r.output_blob
+                    .as_ref()
+                    .zip(r.output_sha256.as_ref())
+                    .is_some_and(|(path, sha)| {
+                        BenchCache::input_digest(&cache.blob_abs_path(path)).is_ok_and(|v| v == *sha)
+                    })
+                && !scoring_incomplete(r)
+        });
         let ref_eval = ref_rec.and_then(|r| eval_by_record_key.get(&r.cache_key));
 
         struct KernelRowEval<'a> {
@@ -1206,6 +1313,7 @@ pub fn generate_report(
             is_ref: bool,
             exec_s: Option<f64>,
             e2e_s: Option<f64>,
+            ranked_s: Option<f64>,
             speedup_exec: Option<f64>,
             speedup_e2e: Option<f64>,
             speedup_vs_cudnn9: Option<f64>,
@@ -1226,33 +1334,13 @@ pub fn generate_report(
             let is_ref = ks == EXACT_REF_KERNEL_ID;
             let exec_s = rec.execution_s;
             let e2e_s = rec.warm_median_s.or(rec.wall_s);
-            let speedup_exec = match (ref_exec_s, exec_s) {
-                (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
-                _ => None,
-            };
-            let speedup_e2e = match (ref_e2e_s, e2e_s) {
-                (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
-                _ => None,
-            };
-            let speedup_vs_cudnn9 = speedup_exec.or(speedup_e2e).or_else(|| {
-                match (ref_primary_s, exec_s.or(e2e_s)) {
-                    (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
-                    _ => None,
-                }
-            });
-
-            let unapplied_pin = rec
-                .metadata
-                .get("unapplied_pin")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || rec.telemetry.warnings.iter().any(|w| {
-                    let lower = w.to_ascii_lowercase();
-                    lower.contains("unapplied_pin") || lower.contains("was never applied")
-                })
-                || (rec.status == "ok"
-                    && rec.telemetry.observability_complete
-                    && spec.is_some_and(|s| !rec.telemetry.pin_matches_setting(s)));
+            let ranked_s = ref_rec.and_then(|r| rec.kernel_time_against(r));
+            let speedup_vs_cudnn9 =
+                ref_rec.and_then(|r| Some(round2(r.kernel_time_against(r)? / ranked_s?)));
+            let speedup_exec =
+                speedup_vs_cudnn9.filter(|_| ref_rec.is_some_and(|r| r.execution_s.is_some()));
+            let speedup_e2e = speedup_vs_cudnn9.filter(|_| speedup_exec.is_none());
+            let unapplied_pin = !rec.verified_pin();
 
             let cand_eval = eval_by_record_key.get(&rec.cache_key);
             let ref_cmp = if !is_ref
@@ -1291,6 +1379,7 @@ pub fn generate_report(
                 is_ref,
                 exec_s,
                 e2e_s,
+                ranked_s,
                 speedup_exec,
                 speedup_e2e,
                 speedup_vs_cudnn9,
@@ -1300,43 +1389,29 @@ pub fn generate_report(
             });
         }
 
-        // Data-Driven Winners:
-        // 1. Fastest exact kernel (`!is_lossy`, `status == "ok"`, `!unapplied_pin`, `!exact_drift_flagged`).
-        // 2. Fastest lossy kernel meeting quality floor (`is_lossy`, `status == "ok"`, `!unapplied_pin`,
-        //    `SSIM >= 0.85` and `VIEScore O delta >= -0.3` when VIEScore is present).
-        let winner_exact_kernel = evaluated
-            .iter()
-            .filter(|e| {
-                !e.is_lossy
-                    && e.rec.status == "ok"
-                    && !e.unapplied_pin
-                    && !e.ref_cmp.as_ref().is_some_and(|c| c.exact_drift_flagged)
-                    && e.exec_s.or(e.e2e_s).is_some()
-            })
-            .min_by(|a, b| {
-                a.exec_s
-                    .or(a.e2e_s)
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&b.exec_s.or(b.e2e_s).unwrap_or(f64::INFINITY))
-            })
-            .map(|e| e.ks.clone());
-
-        let winner_lossy_kernel = evaluated
-            .iter()
-            .filter(|e| {
-                e.is_lossy
-                    && e.rec.status == "ok"
-                    && !e.unapplied_pin
-                    && e.ref_cmp.as_ref().is_some_and(|c| c.meets_quality_floor)
-                    && e.exec_s.or(e.e2e_s).is_some()
-            })
-            .min_by(|a, b| {
-                a.exec_s
-                    .or(a.e2e_s)
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&b.exec_s.or(b.e2e_s).unwrap_or(f64::INFINITY))
-            })
-            .map(|e| e.ks.clone());
+        let winner = |lossy: bool| {
+            evaluated
+                .iter()
+                .filter_map(|e| {
+                    if e.is_lossy != lossy || scoring_incomplete(e.rec) {
+                        return None;
+                    }
+                    let qualified = e.is_ref
+                        || e.ref_cmp.as_ref().is_some_and(|c| {
+                            c.incomplete_reason.is_none()
+                                && if lossy {
+                                    c.meets_quality_floor
+                                } else {
+                                    c.ssim.is_some_and(|v| v >= EXACT_KERNEL_MIN_SSIM)
+                                }
+                        });
+                    qualified.then_some((e.ranked_s?, &e.ks))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id.clone())
+        };
+        let winner_exact_kernel = winner(false);
+        let winner_lossy_kernel = winner(true);
 
         let entries_json: Vec<Value> = evaluated
             .into_iter()
@@ -1356,6 +1431,7 @@ pub fn generate_report(
                     "notes": notes,
                     "is_lossy": e.is_lossy,
                     "is_ref": e.is_ref,
+                    "ranked_s": e.ranked_s,
                     "exec_s": e.exec_s,
                     "e2e_s": e.e2e_s,
                     "speedup_exec": e.speedup_exec,
@@ -2023,9 +2099,11 @@ function renderArmCard(label, rec) {
   }
 
   function renderQualityCell(entry) {
+    if (entry.is_ref && entry.ranked_s == null) return "Incomplete reference";
     if (entry.is_ref) return `<span class="badge accent">EXACT REF</span>`;
     const c = entry.ref_comparison;
     if (!c) return `<span class="sub">No cudnn9 ref</span>`;
+    if (c.incomplete_reason) return '<span class="badge warn">' + esc(c.incomplete_reason) + '</span> SSIM: ' + fmtNum(c.ssim, 4);
     const ssimCls = entry.is_lossy
       ? (c.ssim != null && c.ssim >= 0.85 ? 'win' : 'loss')
       : (c.exact_drift_flagged ? 'loss' : 'win');
@@ -2057,11 +2135,11 @@ function renderArmCard(label, rec) {
       const winLossy = (g.entries || []).find(e => e.kernel_setting === g.winner_lossy_kernel);
       const hasLossy = (g.entries || []).some(e => e.is_lossy);
       const winnerBadges = `
-        ${winExact ? `<span class="badge accent">★ Fastest Exact: ${esc(winExact.kernel_setting)} (${fmtSec(winExact.exec_s ?? winExact.e2e_s)}${winExact.speedup_vs_cudnn9 ? ' · ' + winExact.speedup_vs_cudnn9 + '×' : ''})</span>` : ''}
-        ${winLossy ? `<span class="badge win">★ Fastest Lossy (Floor Pass): ${esc(winLossy.kernel_setting)} (${fmtSec(winLossy.exec_s ?? winLossy.e2e_s)}${winLossy.speedup_vs_cudnn9 ? ' · ' + winLossy.speedup_vs_cudnn9 + '×' : ''})</span>` : (hasLossy ? `<span class="badge warn">No lossy kernel met SSIM &ge; 0.85 / VIE &Delta; &ge; -0.3</span>` : '')}
+        ${winExact ? `<span class="badge accent">★ Fastest Exact: ${esc(winExact.kernel_setting)} (${fmtSec(winExact.ranked_s)}${winExact.speedup_vs_cudnn9 ? ' · ' + winExact.speedup_vs_cudnn9 + '×' : ''})</span>` : ''}
+        ${winLossy ? `<span class="badge win">★ Fastest Lossy (Floor Pass): ${esc(winLossy.kernel_setting)} (${fmtSec(winLossy.ranked_s)}${winLossy.speedup_vs_cudnn9 ? ' · ' + winLossy.speedup_vs_cudnn9 + '×' : ''})</span>` : (hasLossy ? `<span class="badge warn">No lossy kernel met SSIM &ge; 0.85 / VIE &Delta; &ge; -0.3</span>` : '')}
       `;
       const tableRows = entries.map(e => {
-        const sp = e.is_ref
+        const sp = e.is_ref && e.ranked_s != null
           ? `<span class="badge neutral">1.00× (ref)</span>`
           : (e.speedup_vs_cudnn9 != null
               ? `<span class="badge ${e.speedup_vs_cudnn9 >= 1.02 ? 'win' : (e.speedup_vs_cudnn9 < 0.98 ? 'loss' : 'neutral')}">${fmtNum(e.speedup_vs_cudnn9, 2)}×</span>`
@@ -2136,6 +2214,7 @@ function renderArmCard(label, rec) {
 mod tests {
     use super::*;
     use crate::bench::schema::KernelTelemetry;
+    mod qualification;
 
     fn make_test_png(seed: u8) -> Vec<u8> {
         let mut rgb = vec![0u8; 32 * 32 * 3];
