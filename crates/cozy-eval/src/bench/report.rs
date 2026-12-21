@@ -414,7 +414,7 @@ pub fn score_record_if_needed(
     // 2. Evaluate Wang-2004 SSIM / 5-scale MS-SSIM / PSNR / anti-copy-paste guard /
     //    multi-ref FaceID / CLIP-I / DINOv2-I across ALL reference images.
     let check_copy_paste_guard = case.is_some_and(|c| {
-        c.expect_scene_change || c.category.eq_ignore_ascii_case("edit")
+        c.expect_scene_change || (0..ref_imgs.len()).any(|i| c.is_edit_reference(i))
     });
     if !ref_imgs.is_empty() {
         let cp_cfg = CopyPasteConfig::default();
@@ -630,8 +630,8 @@ pub fn score_record_if_needed(
 /// `(gpu_sku, model, case_id)` to compute Wang-2004 SSIM, 5-scale MS-SSIM, PSNR dB, and (when
 /// eval scores are available) VIEScore SC/PQ/O + OCR deltas.
 ///
-/// - For exact kernels (`is_lossy == false`), flags [`KernelRefComparison::exact_drift_flagged`]
-///   when `SSIM < EXACT_KERNEL_MIN_SSIM` (`0.995`).
+/// - Image comparisons without both scores retain structural diagnostics only.
+/// - Exact kernels flag drift for invalid candidates or `SSIM < EXACT_KERNEL_MIN_SSIM` (`0.995`).
 /// - For lossy kernels (`is_lossy == true`), evaluates [`KernelRefComparison::meets_quality_floor`]
 ///   (`SSIM >= 0.85` and `VIEScore O delta >= -0.3` with both required).
 /// - Deterministic structural comparisons are cached in `cache/kernel_ref/kref-<24hex>.json`.
@@ -795,7 +795,7 @@ pub fn compute_kernel_ref_comparison(
     };
 
     let is_lossy = cand_spec.is_some_and(|s| s.is_lossy);
-    let candidate_invalid = cand_eval.is_some_and(|c| invalid_candidate(c, ref_eval));
+    let candidate_invalid = cand_eval.zip(ref_eval).is_some_and(|(c, r)| invalid_candidate(c, r));
     let incomplete_reason = if !cand_rec.matches_kernel_reference(ref_rec)
         || cand_rec
             .kernel_setting
@@ -809,6 +809,8 @@ pub fn compute_kernel_ref_comparison(
         Some("no structural comparison")
     } else if ref_eval.is_some_and(hard_failure) {
         Some("invalid reference output")
+    } else if !ref_rec.media_kind.eq_ignore_ascii_case("video") && (ref_eval.is_none() || cand_eval.is_none()) {
+        Some("missing image score")
     } else if is_lossy && viescore_o_delta.is_none() && !candidate_invalid {
         Some("structural only")
     } else {
@@ -877,8 +879,8 @@ fn missing_face(score: &BenchEvalScore) -> bool {
 
 /// A candidate fails when it is blank, copied, or loses a face its reference kept. A face the
 /// detector also missed in the reference output is not the candidate kernel's fault.
-fn invalid_candidate(cand: &BenchEvalScore, reference: Option<&BenchEvalScore>) -> bool {
-    hard_failure(cand) || (missing_face(cand) && !reference.is_some_and(missing_face))
+fn invalid_candidate(cand: &BenchEvalScore, reference: &BenchEvalScore) -> bool {
+    hard_failure(cand) || (missing_face(cand) && !missing_face(reference))
 }
 
 /// Generate the complete self-contained 5-tab HTML report bundle (`index.html`, `report-data.json`,
@@ -1311,7 +1313,7 @@ pub fn generate_report(
 
         let scoring_incomplete = |rec: &CacheRecord| {
             let face_required = scorers.face_id.is_some() && case_map.get(case_id).is_some_and(|c| c.is_human);
-            !cfg.skip_eval && (scorers.vlm_judge.is_some() || rec.media_kind == "image" || face_required)
+            !cfg.skip_eval && (scorers.vlm_judge.is_some() || !rec.media_kind.eq_ignore_ascii_case("video") || face_required)
                 && !eval_by_record_key.contains_key(&rec.cache_key)
         };
         let ref_rec = by_kernel.get(EXACT_REF_KERNEL_ID).copied().filter(|r| {

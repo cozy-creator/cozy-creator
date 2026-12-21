@@ -370,3 +370,77 @@ fn ev027_skip_eval_is_timing_only() {
     assert!(row["entries"][0]["ranked_s"].is_number());
     assert_eq!(row["entries"][0]["group_exclusion"], "scoring skipped");
 }
+
+#[test]
+fn ev027_edit_role_controls_awards_fresh_and_cached() {
+    use crate::bench::{runners::build_cozy_bench_payload, schema::find_model_spec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+    let version = "0.30.0-rc.2";
+    let model = find_model_spec("flux-2").unwrap();
+    // Both kernels copy the second input. Change only its role, reusing the same cache.
+    let (a, first) = cache.put_blob_bytes(&make_test_png(55), "png").unwrap();
+    let (b, second) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
+    for (id, seconds) in [("cudnn", 1.0), ("flash-attention", 0.25)] {
+        let mut rec = kernel_record(&cache, id, version);
+        rec.ref_paths = vec![first.clone(), second.clone()];
+        rec.ref_sha256s = vec![a.clone(), b.clone()];
+        rec.execution_s = Some(seconds);
+        rec.metadata.insert("warm_exec_times_s".into(), json!([seconds]));
+        cache.put_record(&rec).unwrap();
+    }
+
+    for (role, wire_role, winner) in [
+        ("ref", "reference", json!("flash-attention")),
+        ("EDIT", "edit", Value::Null),
+    ] {
+        let case: PromptCase = serde_json::from_value(json!({
+            "id":"case", "title":"role check", "category":"multi_ref", "prompt":"synthetic prompt",
+            "ref_paths":[first, second], "ref_roles":["ref", role]
+        }))
+        .unwrap();
+        let payload = build_cozy_bench_payload(&model, &case, "raw", &case.prompt);
+        assert_eq!(payload["prompt"]["references"][1]["role"], wire_role);
+        let cfg = BenchReportConfig {
+            current_version: Some(version.into()),
+            cases: vec![case],
+            ..Default::default()
+        };
+        for pass in 1..=2 {
+            let out = dir.path().join(format!("{role}-{pass}"));
+            let summary = generate_report(&cache, &out, &cfg, &BenchScorers::none()).unwrap();
+            assert_eq!(summary.evals_computed == 0, pass == 2);
+            let doc: Value = serde_json::from_slice(&fs::read(summary.data_json).unwrap()).unwrap();
+            let row = &doc["kernel_rows"][0];
+            assert_eq!(row["winner_exact_kernel"], winner, "{role} pass {pass}");
+            assert!(row["entries"][1]["ranked_s"].is_number());
+        }
+    }
+}
+
+#[test]
+fn ev027_missing_image_scores_cannot_establish_drift_or_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(dir.path()).unwrap();
+    let version = "0.30.0-rc.2";
+    let reference = kernel_record(&cache, "cudnn", version);
+    let valid = BenchEvalScore::default();
+    let faceless = BenchEvalScore {
+        failure_flags: vec!["missing_face".into()],
+        ..Default::default()
+    };
+    for id in ["flash-attention", "int8-mma"] {
+        let candidate = kernel_record(&cache, id, version);
+        for (r, c) in [(None, Some(&faceless)), (Some(&valid), None), (None, None)] {
+            let cmp = compute_kernel_ref_comparison(
+                &cache, &reference, &candidate, find_kernel_setting(id), r, c, false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(cmp.ssim, Some(1.0));
+            assert!(cmp.incomplete_reason.is_some(), "{id} {cmp:?}");
+            assert!(!cmp.candidate_invalid && !cmp.exact_drift_flagged && !cmp.meets_quality_floor);
+        }
+    }
+}

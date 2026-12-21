@@ -1394,10 +1394,11 @@ impl KernelSweepArgs {
                                 EXACT_KERNEL_MIN_SSIM,
                             );
                         }
-                        if spec.is_lossy {
-                            if let Some(reason) = &cmp.incomplete_reason {
-                                quality_summary.push_str(&format!(" floor=INCOMPLETE ({reason})"));
-                            } else if cmp.meets_quality_floor {
+                        if let Some(reason) = &cmp.incomplete_reason {
+                            let label = if spec.is_lossy { "floor" } else { "comparison" };
+                            quality_summary.push_str(&format!(" {label}=INCOMPLETE ({reason})"));
+                        } else if spec.is_lossy {
+                            if cmp.meets_quality_floor {
                                 lossy_floor_pass += 1;
                                 quality_summary.push_str(" floor=PASS");
                             } else {

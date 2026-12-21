@@ -1253,16 +1253,11 @@ pub(crate) fn build_cozy_bench_payload(
             .enumerate()
             .map(|(idx, _)| {
                 let name = format!("ref{}", idx + 1);
-                let is_edit = case
-                    .ref_roles
-                    .get(idx)
-                    .is_some_and(|r| r.eq_ignore_ascii_case("edit"))
-                    || (idx == 0 && case.category.eq_ignore_ascii_case("edit"));
                 json!({
                     "key": name,
                     "type": "image",
                     "file": name,
-                    "role": if is_edit { "edit" } else { "reference" },
+                    "role": if case.is_edit_reference(idx) { "edit" } else { "reference" },
                 })
             })
             .collect();

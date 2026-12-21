@@ -434,6 +434,12 @@ fn default_seed() -> u64 {
 }
 
 impl PromptCase {
+    /// The runner and the image copy guard must agree on which inputs require an edit.
+    pub(crate) fn is_edit_reference(&self, index: usize) -> bool {
+        (index == 0 && self.category.eq_ignore_ascii_case("edit"))
+            || self.ref_roles.get(index).is_some_and(|role| role.eq_ignore_ascii_case("edit"))
+    }
+
     /// Map this case's category/media kind to the canonical [`EvalTrack`] used by `cozy-eval`.
     pub fn eval_track(&self) -> EvalTrack {
         if self.media_kind.eq_ignore_ascii_case("video")
