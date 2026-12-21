@@ -157,7 +157,7 @@ async fn native_presence_fixture() {
     for read_first in [true, false] {
         let before = crate::events::snapshot_cursor().unwrap();
         let response = client.post(format!("{base}/v1/projects")).bearer_auth("presence-fixture")
-            .json(&serde_json::json!({"name": if read_first { "cold" } else { "leased" }, "unencrypted": true})).send().await.unwrap();
+            .json(&serde_json::json!({"path": api.machines.user_home.join(if read_first { "cold" } else { "leased" }), "unencrypted": true})).send().await.unwrap();
         let opened: serde_json::Value = response.json().await.unwrap();
         let id = opened["id"].as_str().expect("project created");
         last = id.to_owned();

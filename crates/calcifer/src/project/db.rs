@@ -405,9 +405,10 @@ fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
 /// Its identity, as its rows keep it beside its document.
 pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
     require_current(conn, Path::new(DB)).ok()?;
-    // Never a project with no native document: its row stands beside what it keeps.
-    document_at(conn, Path::new(DB)).ok()?;
-    if let Some(kept) = meta(conn, "id").zip(meta(conn, "name")) {
+    // Never a project with no native document: its cached meta only stands while rows_at matches crdt_document.
+    if rows_kept(conn, Path::new(DB)).ok().flatten().is_some()
+        && let Some(kept) = meta(conn, "id").zip(meta(conn, "name"))
+    {
         return Some(kept);
     }
     let (bytes, heads): (Vec<u8>, String) = conn.query_row("SELECT snapshot, heads FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).ok()?;

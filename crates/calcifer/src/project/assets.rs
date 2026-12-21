@@ -185,7 +185,13 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             return Err(format::name_taken(&Doc::load(folder)?, wanted));
         }
         let name = free;
-        if folder.reading_lock(|lock| lock.has_stale_claim(&name))? {
+        let key = name_key(&name);
+        let stale_claim = folder.reading_lock(|lock| lock.has_stale_claim(&name))?
+            || folder.walk_now().map(|walk| {
+                walk.walk.renames.iter().any(|(was, _)| name_key(was) == key)
+                    || walk.walk.numbered.contains_key(&key)
+            })?;
+        if stale_claim {
             folder.update_lock(|lock| lock.claim(&name))?;
         }
         // What it outputs: what `defaults` fill of it before it has a version. Never pin multi-kind `cozy/auto` to a single kind.
