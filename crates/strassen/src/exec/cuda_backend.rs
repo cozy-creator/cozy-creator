@@ -2488,7 +2488,8 @@ impl LiveExecBackend {
                                 cv.add_residual_f16(out_ptr, a_ptr, b_ptr, numel, stream)
                             }
                             DType::F32 => {
-                                cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)?;
+                                cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cuda.ops().add_f32_inplace(out_ptr, b_ptr, numel as i64, stream)
                             }
                             dt => Err(Error::Unsupported(format!(
@@ -2504,7 +2505,8 @@ impl LiveExecBackend {
                                     context: node.name.clone(),
                                     detail: "CUDA BF16 Sub requires conv_vae ops".to_owned(),
                                 })?;
-                                cv.scale_bf16(b_ptr, out_ptr, -1.0, numel, stream)?;
+                                cv.scale_bf16(b_ptr, out_ptr, -1.0, numel, stream)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cv.add_residual_bf16(out_ptr, a_ptr, out_ptr, numel, stream)
                             }
                             DType::Fp16 => {
@@ -2512,13 +2514,16 @@ impl LiveExecBackend {
                                     context: node.name.clone(),
                                     detail: "CUDA FP16 Sub requires conv_vae ops".to_owned(),
                                 })?;
-                                cv.scale_f16(b_ptr, out_ptr, -1.0, numel, stream)?;
+                                cv.scale_f16(b_ptr, out_ptr, -1.0, numel, stream)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cv.add_residual_f16(out_ptr, a_ptr, out_ptr, numel, stream)
                             }
                             DType::F32 => {
-                                cuda.dtod_async(out_ptr, b_ptr, input_slices[1].1.len as usize)?;
+                                cuda.dtod_async(out_ptr, b_ptr, input_slices[1].1.len as usize)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cuda.ops()
-                                    .scale_f32_inplace(out_ptr, -1.0, numel as i64, stream)?;
+                                    .scale_f32_inplace(out_ptr, -1.0, numel as i64, stream)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cuda.ops().add_f32_inplace(out_ptr, a_ptr, numel as i64, stream)
                             }
                             dt => Err(Error::Unsupported(format!(
@@ -2573,7 +2578,8 @@ impl LiveExecBackend {
                             cv.scale_f16(a_ptr, out_ptr, s.to_f32(), numel, stream)
                         }
                         DType::F32 => {
-                            cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)?;
+                            cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                             cuda.ops()
                                 .scale_f32_inplace(out_ptr, s.to_f32(), numel as i64, stream)
                         }
