@@ -18,16 +18,6 @@
 #include "attention.h"
 #include "kernel_table.hpp"
 
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
-extern "C" int ck_block_sparse_attention_workspace_bytes(
-    int batch,
-    int heads,
-    int seq_q,
-    int seq_k,
-    int head_dim,
-    size_t* out_bytes);
-#endif
-
 namespace strassen_attn {
 namespace {
 
@@ -929,8 +919,12 @@ cudaError_t launch_int8_sol_impl(
 
     // 5. Optional 1-pass cached-score 8-warp cooperative Sol routing.
     if (kSparse) {
-        const int sink_q_end_blk = (sink_q_tokens > 0) ? ceil_div(sink_q_tokens, kSolBlockQ) : 0;
-        const int sink_k_end_blk = (sink_k_tokens > 0) ? ceil_div(sink_k_tokens, kSolBlockK) : 0;
+        const int raw_sink_q_blk = (sink_q_tokens > 0) ? ceil_div(sink_q_tokens, kSolBlockQ) : 0;
+        const int raw_sink_k_blk = (sink_k_tokens > 0) ? ceil_div(sink_k_tokens, kSolBlockK) : 0;
+        const int sink_q_end_blk =
+            (raw_sink_q_blk < layout.num_q_blk) ? raw_sink_q_blk : layout.num_q_blk;
+        const int sink_k_end_blk =
+            (raw_sink_k_blk < layout.num_k_blk) ? raw_sink_k_blk : layout.num_k_blk;
         err = launch_sol_route(
             q_c, k_c, thresh, exact_counts, exact_indices, exact_bitmask,
             batch, heads, eff_q_start, q_cta_start, layout.num_q_cta, layout.num_q_blk,

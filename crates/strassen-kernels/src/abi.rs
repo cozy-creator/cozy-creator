@@ -99,6 +99,71 @@ impl From<SidecarError> for crate::Error {
     }
 }
 
+/// Validated flattened `(outer, a_len, b_len, inner, extent)` geometry for
+/// `tile_blend_linear_bf16` across arbitrary N-D contiguous layouts
+/// (e.g. `[B, C, T, H, W]` or `[B, T, H, W, C]` along temporal, vertical, or horizontal axes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileBlendLinearDims {
+    pub outer: i64,
+    pub a_len: i64,
+    pub b_len: i64,
+    pub inner: i64,
+    pub extent: i64,
+}
+
+impl TileBlendLinearDims {
+    /// Validate `a_shape` and `b_shape` for linear seam blending along `axis` (`0..ndim`)
+    /// with overlap `blend_extent` (clamped to `min(a_len, b_len)`).
+    pub fn from_shapes(
+        a_shape: &[usize],
+        b_shape: &[usize],
+        axis: usize,
+        blend_extent: usize,
+    ) -> Result<Self> {
+        if a_shape.is_empty() || a_shape.len() != b_shape.len() {
+            return Err(Error::Config(format!(
+                "tile_blend_linear rank mismatch: a={a_shape:?}, b={b_shape:?}"
+            )));
+        }
+        if axis >= a_shape.len() {
+            return Err(Error::Config(format!(
+                "tile_blend_linear axis {axis} out of range for rank {}",
+                a_shape.len()
+            )));
+        }
+        for (ax, (&da, &db)) in a_shape.iter().zip(b_shape.iter()).enumerate() {
+            if ax != axis && da != db {
+                return Err(Error::Config(format!(
+                    "tile_blend_linear non-blend axis {ax} mismatch: a={a_shape:?}, b={b_shape:?}"
+                )));
+            }
+        }
+        let outer = a_shape[..axis]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Config("tile_blend_linear outer product overflow".into()))?;
+        let inner = a_shape[axis + 1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Config("tile_blend_linear inner product overflow".into()))?;
+        let a_len = a_shape[axis];
+        let b_len = b_shape[axis];
+        let extent = blend_extent.min(a_len).min(b_len);
+        let to_i64 = |label: &str, v: usize| -> Result<i64> {
+            i64::try_from(v).map_err(|_| {
+                Error::Config(format!("tile_blend_linear {label}={v} exceeds i64::MAX"))
+            })
+        };
+        Ok(Self {
+            outer: to_i64("outer", outer)?,
+            a_len: to_i64("a_len", a_len)?,
+            b_len: to_i64("b_len", b_len)?,
+            inner: to_i64("inner", inner)?,
+            extent: to_i64("extent", extent)?,
+        })
+    }
+}
+
 /// Legacy C-ABI version probe signature (`kernels_abi_version`).
 pub type FnCozyKernelsAbiVersion = unsafe extern "C" fn() -> u32;
 
@@ -701,6 +766,27 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
+    pub fn has_fused_residual_rmsnorm_adaln_int8(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.fused_residual_rmsnorm_adaln_int8.is_some())
+    }
+
+    #[inline]
+    pub fn has_fused_rmsnorm_adaln_int8(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.fused_rmsnorm_adaln_int8.is_some())
+    }
+
+    #[inline]
+    pub fn has_tile_blend_linear_bf16(&self) -> bool {
+        self.vae_3d
+            .as_ref()
+            .is_some_and(|v| v.tile_blend_linear_bf16.is_some())
+    }
+
+    #[inline]
     pub fn has_flash_sdpa_bf16_fp16acc(&self) -> bool {
         self.elementwise
             .as_ref()
@@ -868,6 +954,12 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
+    pub fn has_ck_sol_int8_attn(&self) -> bool {
+        self.attn_sol.ck_sol_workspace_bytes.is_some()
+            && self.attn_sol.ck_sol_int8_bf16.is_some()
+    }
+
+    #[inline]
     pub fn attn_sol(&self) -> &StrassenAttnSolBundle {
         &self.attn_sol
     }
@@ -1001,7 +1093,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 249);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 254);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
@@ -1031,6 +1123,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         assert!(ck_attention_int8_mma_supports_head_dim(128));
         assert!(ck_attention_int8_mma_supports_head_dim(256));
         assert!(!ck_attention_int8_mma_supports_head_dim(80));
+        assert!(ck_block_sparse_attention_int8_mma_supports_head_dim(128));
+        assert!(!ck_block_sparse_attention_int8_mma_supports_head_dim(64));
+        assert!(ck_block_sparse_attention_workspace_bytes_supports_head_dim(128));
         assert!(neighborhood_attention_3d_supports_head_dim(16));
         assert!(neighborhood_attention_3d_supports_head_dim(128));
         assert!(!neighborhood_attention_3d_supports_head_dim(256));
@@ -1088,6 +1183,20 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         assert!(missing_slots.contains(&"strassen_ggml_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_moe_weighted_sum_f32"));
         assert!(missing_slots.contains(&"strassen_ple_gather_conv_f32"));
+        assert!(missing_slots.contains(&"residual_rms_norm_adaln_quantize_int8"));
+        assert!(missing_slots.contains(&"rms_norm_adaln_quantize_int8"));
+        assert!(missing_slots.contains(&"tile_blend_linear_bf16"));
+        assert!(missing_slots.contains(&"ck_block_sparse_attention_int8_mma"));
+        assert!(missing_slots.contains(&"ck_block_sparse_attention_workspace_bytes"));
+
+        let missing_sm103 = empty
+            .validate_required_slots(Some(crate::SmArch::Sm103), false)
+            .unwrap_err();
+        assert!(missing_sm103.contains(&"residual_rms_norm_adaln_quantize_int8"));
+        assert!(missing_sm103.contains(&"rms_norm_adaln_quantize_int8"));
+        assert!(missing_sm103.contains(&"tile_blend_linear_bf16"));
+        assert!(!missing_sm103.contains(&"ck_block_sparse_attention_int8_mma"));
+        assert!(!missing_sm103.contains(&"ck_block_sparse_attention_workspace_bytes"));
 
         assert_eq!(
             expected_arch_from_sidecar_filename(Path::new("/opt/libstrassen_kernels_sm89.so")),
@@ -1733,5 +1842,81 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let verify_sidecar = std::fs::read_to_string(manifest_dir.join("cmake/verify_sidecar.cmake"))
             .expect("failed to read cmake/verify_sidecar.cmake");
         assert!(verify_sidecar.contains("libnvrtc"), "verify_sidecar.cmake must keep forbidding libnvrtc linkage");
+    }
+
+    #[test]
+    fn tile_blend_linear_dims_and_new_kernel_contracts() {
+        // [B, C, T, H, W] vertical (axis=3), horizontal (axis=4), and temporal (axis=2) seams.
+        assert_eq!(
+            TileBlendLinearDims::from_shapes(&[1, 3, 16, 64, 512], &[1, 3, 16, 512, 512], 3, 64)
+                .unwrap(),
+            TileBlendLinearDims {
+                outer: 48,
+                a_len: 64,
+                b_len: 512,
+                inner: 512,
+                extent: 64,
+            }
+        );
+        assert_eq!(
+            TileBlendLinearDims::from_shapes(&[1, 3, 16, 512, 64], &[1, 3, 16, 512, 512], 4, 64)
+                .unwrap(),
+            TileBlendLinearDims {
+                outer: 48 * 512,
+                a_len: 64,
+                b_len: 512,
+                inner: 1,
+                extent: 64,
+            }
+        );
+        assert_eq!(
+            TileBlendLinearDims::from_shapes(&[1, 3, 12, 512, 512], &[1, 3, 16, 512, 512], 2, 8)
+                .unwrap(),
+            TileBlendLinearDims {
+                outer: 3,
+                a_len: 12,
+                b_len: 16,
+                inner: 512 * 512,
+                extent: 8,
+            }
+        );
+        // [B, T, H, W, C] channels-last vertical & horizontal seams with extent clamping.
+        assert_eq!(
+            TileBlendLinearDims::from_shapes(&[1, 16, 32, 512, 3], &[1, 16, 512, 512, 3], 2, 64)
+                .unwrap(),
+            TileBlendLinearDims {
+                outer: 16,
+                a_len: 32,
+                b_len: 512,
+                inner: 512 * 3,
+                extent: 32,
+            }
+        );
+        assert!(TileBlendLinearDims::from_shapes(&[1, 3, 16, 64], &[1, 3, 16, 64, 64], 3, 8).is_err());
+        assert!(TileBlendLinearDims::from_shapes(&[1, 3, 16, 64, 512], &[1, 3, 16, 512, 256], 3, 64).is_err());
+        assert!(TileBlendLinearDims::from_shapes(&[1, 3, 16, 64, 512], &[1, 3, 16, 512, 512], 5, 64).is_err());
+
+        // Static source contract checks for INT8 fusion, Sol protected prefix, and tile blend.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let int8_norm_src = std::fs::read_to_string(
+            manifest_dir.join("csrc/custom/residual_rms_norm_adaln_quantize.cu"),
+        )
+        .expect("read residual_rms_norm_adaln_quantize.cu");
+        assert!(int8_norm_src.contains("residual_rms_norm_adaln_quantize_int8("));
+        assert!(int8_norm_src.contains("rms_norm_adaln_quantize_int8("));
+        assert!(int8_norm_src.contains("h256_rotate_values("));
+        assert!(int8_norm_src.contains("kInt8ConvRotMinScale = 1e-12f"));
+
+        let ck_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/comfy_kitchen.cu"))
+            .expect("read comfy_kitchen.cu");
+        assert!(ck_src.contains("const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;"));
+        assert!(ck_src.contains("const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;"));
+
+        let tile_src = std::fs::read_to_string(manifest_dir.join("csrc/custom/tile_blend.cu"))
+            .expect("read tile_blend.cu");
+        assert!(tile_src.contains("tile_blend_linear_bf16("));
+        assert!(tile_src.contains("tile_blend_linear_bf16_vec8_kernel"));
+        assert!(tile_src.contains("tile_blend_linear_bf16_scalar_kernel"));
+        assert!(tile_src.contains("__fdiv_rn("));
     }
 }
