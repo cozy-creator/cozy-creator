@@ -1157,7 +1157,6 @@ mod tests {
             actor: String::new(),
             devices: String::new(),
             models: vec![Binding {
-                model_class: "Flux2Transformer2DModel".into(),
                 snapshot: "synthetic".into(),
                 ..Default::default()
             }],
@@ -1453,7 +1452,6 @@ mod tests {
             actor: String::new(),
             devices: String::new(),
             models: vec![Binding {
-                model_class: "Flux2Transformer2DModel".into(),
                 snapshot: header_path.to_string_lossy().into_owned(),
                 ..Default::default()
             }],

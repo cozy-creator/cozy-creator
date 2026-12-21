@@ -1081,10 +1081,6 @@ impl Ltx25Model {
         "transformer"
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["LTX2VideoTransformer3DModel"]
-    }
-
     pub fn expected_tensors(&self) -> Vec<Ltx25ExpectedTensor> {
         self.manifest()
             .to_expected_tensors()
@@ -1110,10 +1106,6 @@ impl DitArchitecture for Ltx25Model {
 
     fn component_name(&self) -> &'static str {
         Ltx25Model::component_name(self)
-    }
-
-    fn class_names(&self) -> &'static [&'static str] {
-        Ltx25Model::class_names(self)
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {

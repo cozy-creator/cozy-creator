@@ -12612,7 +12612,6 @@ mod tests {
             actor: String::new(),
             devices: "cuda:0".into(),
             models: vec![Binding {
-                model_class: "Flux2Transformer2DModel".into(),
                 snapshot: header_path.to_string_lossy().into_owned(),
                 ..Default::default()
             }],
@@ -13061,7 +13060,6 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "MiniMaxH3Transformer3DModel".into(),
                     snapshot: h3_path.to_string_lossy().into_owned(),
                     store: String::new(),
                     ..Default::default()
@@ -13114,7 +13112,7 @@ mod tests {
         };
         let comp = tensorfs::format::Component {
             name: arch.component_name().into(),
-            class: tensorfs::format::ClassRef::new("diffusers", "0.36.0", arch.class_names()[0]),
+            class: tensorfs::format::ClassRef::new("diffusers", "0.36.0", arch.family()),
             config: tensorfs::format::Config::new(),
             tensors,
             assets: BTreeMap::new(),
@@ -13751,7 +13749,6 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
                     ..Default::default()
                 }],
@@ -13953,13 +13950,11 @@ mod tests {
                 devices: "cuda:0".into(),
                 models: vec![
                     Binding {
-                        model_class: String::new(),
                         snapshot: ck_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
                     },
                     Binding {
-                        model_class: String::new(),
                         snapshot: upscaler_ck_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
@@ -14150,14 +14145,12 @@ mod tests {
                 models: vec![
                     Binding {
                         model_parameter_name: "model".into(),
-                        model_class: String::new(),
                         snapshot: primary_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
                     },
                     Binding {
                         model_parameter_name: "vae".into(),
-                        model_class: String::new(),
                         snapshot: vae_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
@@ -14263,14 +14256,12 @@ mod tests {
                 models: vec![
                     Binding {
                         model_parameter_name: "face_detector".into(),
-                        model_class: String::new(),
                         snapshot: yunet_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
                     },
                     Binding {
                         model_parameter_name: "model".into(),
-                        model_class: String::new(),
                         snapshot: flux_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
@@ -14305,14 +14296,12 @@ mod tests {
                 models: vec![
                     Binding {
                         model_parameter_name: "face_detector".into(),
-                        model_class: String::new(),
                         snapshot: yunet_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
                     },
                     Binding {
                         model_parameter_name: "face_embedder".into(),
-                        model_class: String::new(),
                         snapshot: arc_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
@@ -15783,7 +15772,6 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
                     ..Default::default()
                 }],
@@ -15914,7 +15902,6 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
                     ..Default::default()
                 }],
@@ -17115,7 +17102,6 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
                     ..Default::default()
                 }],
@@ -17233,7 +17219,6 @@ mod tests {
                     actor: String::new(),
                     devices: "cuda:0".into(),
                     models: vec![Binding {
-                        model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
                         ..Default::default()
                     }],
@@ -17323,7 +17308,6 @@ mod tests {
                     construction: "fibo-2-c".into(),
                     devices: "cuda:0".into(),
                     models: vec![Binding {
-                        model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
                         ..Default::default()
                     }],
@@ -17341,7 +17325,6 @@ mod tests {
                     construction: "qwen-img-c".into(),
                     devices: "cuda:0".into(),
                     models: vec![Binding {
-                        model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
                         ..Default::default()
                     }],
@@ -17407,7 +17390,6 @@ mod tests {
                 construction: "fibo-2-ram".into(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
                     ..Default::default()
                 }],
@@ -17826,7 +17808,6 @@ mod tests {
             models: vec![executor_api::Binding {
                 application: "acme:custom_kernel_pkg".into(),
                 package_interface: custom_iface.display().to_string(),
-                model_class: "CustomDit".into(),
                 model_binding_path: "run.models.m".into(),
                 model_parameter_name: "m".into(),
                 components: vec![],
@@ -18349,7 +18330,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                     actor: String::new(),
                     devices: "cuda:0,cuda:1".into(),
                     models: vec![Binding {
-                        model_class: "BiRefNet".into(),
                         snapshot: biref_path.to_string_lossy().into_owned(),
                         ..Default::default()
                     }],
@@ -20021,7 +20001,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let mk_load = |c: &str, snap: String, leases: &[&str]| Load {
             construction: c.into(), tensorfs: None, actor: String::new(), devices: "cuda:0".into(),
             models: vec![Binding {
-                model_class: "Flux2Transformer2DModel".into(),
                 store: store_root.to_string_lossy().into_owned(),
                 snapshot: snap,
                 ..Binding::default()
@@ -20345,8 +20324,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             start.application = "minimax-h3".into();
             start.gpu_memory_limit = cap;
             assert!(s.handle_command(Command::Start(start)).unwrap().ok);
-            let Command::Load(mut load) = sample_load_command(&h3_hdr) else { unreachable!() };
-            load.models[0].model_class = "MiniMaxH3Transformer3DModel".into();
+            let Command::Load(load) = sample_load_command(&h3_hdr) else { unreachable!() };
             let load_rep = s.handle_command(Command::Load(load)).unwrap();
             assert!(load_rep.ok, "load failed: {load_rep:?}");
             if let Some((comm_gen, rank, world)) = comm {
@@ -20532,8 +20510,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         start.application = "minimax-h3".into();
         assert!(sess.handle_command(Command::Start(start)).unwrap().ok);
-        let Command::Load(mut load) = sample_load_command(&h3_hdr) else { unreachable!() };
-        load.models[0].model_class = "MiniMaxH3Transformer3DModel".into();
+        let Command::Load(load) = sample_load_command(&h3_hdr) else { unreachable!() };
         assert!(sess.handle_command(Command::Load(load)).unwrap().ok);
         let (h3_tape, h3_prof) = sess.build_invoke_admission_tape(
             "c1", 1, 0, Some(&DenoiseGeometry::video(768, 768, 17)), None,
@@ -20678,9 +20655,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         (start.application, start.gpu_memory_limit) = ("minimax-h3".into(), None);
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+        for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
             let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
-            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            load.construction = name.into();
             assert!(session.handle_command(Command::Load(load)).unwrap().ok);
         }
         let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
@@ -20757,9 +20734,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         start.application = "minimax-h3".into();
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        for (name, path, class) in [("model-a", &hdr_a, "MiniMaxH3Transformer3DModel"), ("model-b", &hdr_b, "Flux2Transformer2DModel")] {
+        for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
             let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
-            (load.construction, load.models[0].model_class) = (name.into(), class.into());
+            load.construction = name.into();
             assert!(session.handle_command(Command::Load(load)).unwrap().ok);
         }
         let (sha_a, sha_b) = (
@@ -20812,7 +20789,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         // 2. Load a Cold (unoccupied) sibling model-c, then release model-b: Cold sibling must NOT
         //    block the full sweep, so both model-b AND the orphaned slab are reclaimed to 0.
         let Command::Load(mut load_c) = sample_load_command(&hdr_a) else { unreachable!() };
-        (load_c.construction, load_c.models[0].model_class) = ("model-c".into(), "MiniMaxH3Transformer3DModel".into());
+        load_c.construction = "model-c".into();
         assert!(session.handle_command(Command::Load(load_c)).unwrap().ok);
         assert!(session.constructions["model-c"].warm_runner.residency().is_none());
 

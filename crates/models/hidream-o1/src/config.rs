@@ -763,10 +763,6 @@ impl DitArchitecture for HiDreamO1Model {
         HIDREAM_O1_COMPONENT_NAME
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[HIDREAM_O1_CLASS_NAME]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }

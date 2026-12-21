@@ -1095,7 +1095,6 @@ mod tests {
         let arch = AnimaModel::canonical();
         assert_eq!(arch.family(), "anima");
         assert_eq!(arch.component_name(), "transformer");
-        assert_eq!(arch.class_names(), &["CosmosTransformer3DModel"]);
 
         assert!(anima_quantizable_for_lane(
             "transformer_blocks.0.attn1.to_q.weight",

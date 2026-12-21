@@ -434,10 +434,6 @@ impl DitArchitecture for MossImageModel {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["MOSSImageTransformer"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }

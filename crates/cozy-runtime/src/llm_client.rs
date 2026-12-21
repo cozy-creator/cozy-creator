@@ -5184,7 +5184,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 .map(|c| vec![c.to_owned()])
                 .unwrap_or_default();
             let mut models = vec![Binding {
-                model_class: "CozyLlama".into(),
                 snapshot: snapshot.to_string_lossy().into_owned(),
                 store: model_store
                     .map(|p| p.to_string_lossy().into_owned())
@@ -5198,7 +5197,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                     .map(|c| vec![c.to_owned()])
                     .unwrap_or_default();
                 models.push(Binding {
-                    model_class: "CozyLlamaLora".into(),
                     snapshot: lora_snap.to_string_lossy().into_owned(),
                     store: lora_store
                         .or(model_store)

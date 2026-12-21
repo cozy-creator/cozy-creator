@@ -140,7 +140,6 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert_eq!(model.family(), "moss-image");
     assert_eq!(model.variant_name(), "moss-image-sft");
     assert_eq!(model.component_name(), "transformer");
-    assert_eq!(model.class_names(), &["MOSSImageTransformer"]);
     let geom = DenoiseGeometry::image_1024();
     let spec = model.block_graph_spec(22, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.name, "layers.22");

@@ -860,14 +860,13 @@ pub struct View {
     pub own: Vec<String>,
 }
 
-/// One model's construction: its class, where its weights are, and how to fill them. A
-/// weightless binding names only its release and an empty `model_class`.
+/// One model's construction: where its weights are and how to fill them. A weightless binding
+/// names only its release.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Binding {
     pub application: String,
     pub package_interface: String,
-    pub model_class: String,
     /// `<fn>.models.<param>`
     pub model_binding_path: String,
     pub model_parameter_name: String,
