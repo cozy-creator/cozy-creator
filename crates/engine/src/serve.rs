@@ -85,7 +85,7 @@ fn run(
     // this executable again returns here.
     #[cfg(windows)]
     let ready = supervise::supervise(
-        &update::Paths::new_in_home(&config.grant.layout.engine(), &config.grant.layout.root, &config.grant.home),
+        &update::Paths::new_in_home(&config.grant.layout.engine(), &config.grant.home),
         None,
     )?;
     let grant = &mut config.grant;
@@ -98,7 +98,7 @@ fn run(
             config.provider_api_origin.as_deref(),
         );
     }
-    let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.layout.root, &grant.home);
+    let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.home);
     // An engine before this one that can't exit (cl-977) holds nothing this one waits on.
     identity::hold(&grant.layout, &crate::machine::stuck::current(&paths))?;
     if let Some(key) = grant.developer_key.as_deref() {

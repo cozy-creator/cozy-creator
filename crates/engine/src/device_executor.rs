@@ -733,12 +733,6 @@ pub(crate) fn postprocess(
         outputs: files,
         ..reply.clone()
     };
-    if !reply.frames.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "legacy Python frame-codec is retired; native executors must encode output assets directly",
-        ));
-    }
     let mut bindings = bind(spool, reply)?;
     for tree in &trees {
         bindings.push(tree_binding(spool, tree)?);

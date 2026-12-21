@@ -317,9 +317,6 @@ fn refusal(code: u16, message: String) -> Error {
     if code == 400 && message.starts_with("strassen_sidecar_protected:") {
         return Error::validation("strassen_sidecar_protected", message);
     }
-    if code == 409 && message.starts_with("legacy_python_update_retired:") {
-        return Error::conflict("legacy_python_update_retired", message);
-    }
     if code == 409 && message.starts_with("update_commit_blocked:") {
         return Error::conflict("update_commit_blocked", message);
     }
@@ -460,13 +457,6 @@ mod tests {
         );
         assert_eq!(err.code, "strassen_sidecar_protected");
         assert_eq!(err.kind, api::error::Kind::Validation);
-
-        let err_py = refusal(
-            409,
-            "legacy_python_update_retired: retired".into(),
-        );
-        assert_eq!(err_py.code, "legacy_python_update_retired");
-        assert_eq!(err_py.kind, api::error::Kind::Conflict);
     }
 
     #[test]
