@@ -669,10 +669,13 @@ mod tests {
     #[test]
     fn stage_and_transfer_workflow_inputs_end_to_end() {
         let root = tempfile::tempdir().unwrap();
+        let calcifer_home = root.path().join("calcifer-home");
+        std::fs::create_dir_all(&calcifer_home).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TRANSFER_FIXTURE_TEST, "--nocapture"])
             .env(TRANSFER_FIXTURE_ENV, root.path())
-            .env("TENSORFS_HOME", root.path().join("calcifer-tensorfs"))
+            .env("HOME", &calcifer_home)
+            .env("USERPROFILE", &calcifer_home)
             .output()
             .unwrap();
         assert!(

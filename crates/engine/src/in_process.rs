@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -100,11 +100,37 @@ pub struct InProcessOutput {
 /// A stream of typed items produced by an in-process Engine instance.
 pub type InProcessStream<T> = Pin<Box<dyn Stream<Item = Result<T, InProcessError>> + Send>>;
 
-/// Direct in-process handle to a local engine's [`MachineIdentity`] and [`Runs`].
-#[derive(Clone)]
-pub struct InProcessMachine {
+struct LiveHost {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
+}
+
+#[derive(Clone)]
+enum MachineRef {
+    Hosted(Weak<LiveHost>),
+    #[cfg(test)]
+    Owned(Arc<LiveHost>),
+}
+
+impl MachineRef {
+    fn upgrade(&self) -> Option<Arc<LiveHost>> {
+        match self {
+            Self::Hosted(weak) => weak.upgrade(),
+            #[cfg(test)]
+            Self::Owned(strong) => Some(strong.clone()),
+        }
+    }
+}
+
+/// Direct in-process handle to a local engine's [`MachineIdentity`] and [`Runs`].
+///
+/// Holds only a weak reference to the owning [`InProcessHost`]'s live state so stale or cached
+/// handles never keep `Store` or its exclusive OS `owner.lock` alive past
+/// [`InProcessHost::shutdown`].
+#[derive(Clone)]
+pub struct InProcessMachine {
+    identity_uri: String,
+    target: MachineRef,
     actor: VerifiedActor,
     private: Option<(v1::LocalPrivateStorage, String)>,
 }
@@ -160,7 +186,8 @@ impl Drop for HeldLocks {
 /// thread. Calling [`Self::shutdown`] (or dropping the last `Arc`) stops everything cleanly
 /// without terminating the host process.
 pub struct InProcessHost {
-    machine: InProcessMachine,
+    live: Mutex<Option<Arc<LiveHost>>>,
+    actor_public_key: [u8; 32],
     worker_id: String,
     boot_id: String,
     cert_pin: [u8; 32],
@@ -177,6 +204,7 @@ pub struct InProcessHost {
     /// joined and `agent.lock`/`owner.lock`/`store_claim` are released.
     torn_down: Mutex<bool>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    webrtc: Mutex<Option<crate::api::WebRtcHandle>>,
     remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     lifecycle_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     locks: Mutex<Option<HeldLocks>>,
@@ -204,21 +232,25 @@ impl Drop for ServiceGuard {
 struct AsyncBootGuard {
     service: Option<Arc<crate::service::Service>>,
     tasks: Vec<tokio::task::AbortHandle>,
+    webrtc: Option<crate::api::WebRtcHandle>,
 }
 
 impl AsyncBootGuard {
     fn new(service: Arc<crate::service::Service>) -> Self {
-        Self { service: Some(service), tasks: Vec::new() }
+        Self { service: Some(service), tasks: Vec::new(), webrtc: None }
     }
 
-    fn take_tasks(mut self) -> Vec<tokio::task::AbortHandle> {
+    fn take(mut self) -> (Vec<tokio::task::AbortHandle>, Option<crate::api::WebRtcHandle>) {
         self.service = None;
-        std::mem::take(&mut self.tasks)
+        (std::mem::take(&mut self.tasks), self.webrtc.take())
     }
 }
 
 impl Drop for AsyncBootGuard {
     fn drop(&mut self) {
+        if let Some(webrtc) = self.webrtc.take() {
+            webrtc.close();
+        }
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -633,7 +665,7 @@ impl InProcessHost {
 
         let mut boot_guard = AsyncBootGuard::new(runs.service.clone());
         if let Some(listener) = webrtc_listener {
-            boot_guard.tasks.push(crate::api::spawn_webrtc(
+            boot_guard.webrtc = Some(crate::api::spawn_webrtc(
                 identity.clone(),
                 runs.clone(),
                 listener,
@@ -716,10 +748,11 @@ impl InProcessHost {
                 })?
         };
 
-        let tasks = boot_guard.take_tasks();
-        let machine = InProcessMachine::new(identity, runs, actor_public_key);
+        let (tasks, webrtc) = boot_guard.take();
+        let live = Arc::new(LiveHost { identity, runs });
         let host = Arc::new(Self {
-            machine,
+            live: Mutex::new(Some(live)),
+            actor_public_key,
             worker_id,
             boot_id,
             cert_pin,
@@ -733,6 +766,7 @@ impl InProcessHost {
             stopped,
             torn_down: Mutex::new(false),
             tasks: Mutex::new(tasks),
+            webrtc: Mutex::new(webrtc),
             remote_listener,
             lifecycle_thread: Mutex::new(Some(lifecycle_thread)),
             locks: Mutex::new(Some(locks)),
@@ -742,9 +776,20 @@ impl InProcessHost {
         Ok(host)
     }
 
+    fn live(&self) -> Option<Arc<LiveHost>> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Direct in-process handle to this machine (no HTTP, TLS, SSE, or Cozy-Cap).
     pub fn machine(&self) -> InProcessMachine {
-        self.machine.clone()
+        let weak = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        InProcessMachine::hosted(self.worker_id.clone(), weak, self.actor_public_key)
     }
 
     /// Single shared TensorFS [`tensorfs::store::StoreWriter`] owned by this in-process Engine.
@@ -778,26 +823,30 @@ impl InProcessHost {
     /// All non-loopback candidate `host:port` endpoints where peers can reach this machine
     /// (LAN first, then Tailscale/CGNAT, then optional public address); empty when purely in-process.
     pub fn reach_addresses(&self) -> Vec<String> {
-        self.machine.identity.reach_addresses.read().unwrap().clone()
+        self.live()
+            .map(|live| live.identity.reach_addresses.read().unwrap().clone())
+            .unwrap_or_default()
     }
 
     /// Unix milliseconds until which a pairing offer is open, if any.
     pub fn pairing_open_until_ms(&self) -> Option<i64> {
-        self.machine.identity.pairing.open_until_ms()
+        self.live().and_then(|live| live.identity.pairing.open_until_ms())
     }
 
     /// Removes a peer (by name or base64url public key) from `keys/peers.json`, reloads `Keys`
     /// so its open streams end immediately, and closes the remote listener if no peers or offers
     /// remain.
     pub fn unshare(&self, target: &str) -> Result<bool, InProcessError> {
-        let removed = self
-            .machine
+        let live = self.live().ok_or_else(|| {
+            Error::unavailable("machine_stopped", "this computer's machine is stopped")
+        })?;
+        let removed = live
             .identity
             .pairing
-            .remove_peer_by_name_or_key(target, &self.home, &self.machine.identity.authority.keys)
+            .remove_peer_by_name_or_key(target, &self.home, &live.identity.authority.keys)
             .map_err(|e| Error::internal("unshare_failed", format!("could not update peer allowlist: {e}")))?;
         let _ = self.sync_remote_listener();
-        self.machine.runs.service.engine.notify_activity();
+        live.runs.service.engine.notify_activity();
         Ok(removed)
     }
 
@@ -809,11 +858,14 @@ impl InProcessHost {
         if !self.enable_remote_listener || self.is_stopped() {
             return Ok(());
         }
+        let Some(live) = self.live() else {
+            return Ok(());
+        };
         let mut remote = self
             .remote_listener
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let has_pairing = self.machine.identity.pairing.has_active();
+        let has_pairing = live.identity.pairing.has_active();
         let authorized = crate::machine::grant::authorized(&self.home);
         let want_listener = has_pairing || authorized;
         if !want_listener {
@@ -821,15 +873,14 @@ impl InProcessHost {
                 handle.abort();
             }
             *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.machine
-                .identity
+            live.identity
                 .reach_addresses
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             return Ok(());
         }
-        self.ensure_remote_listener_locked(&mut remote)
+        self.ensure_remote_listener_locked(&live, &mut remote)
     }
 
     /// Ensures the remote pinned-TLS HTTP listener is bound and mints a single-use pairing offer
@@ -845,6 +896,9 @@ impl InProcessHost {
             )
             .into());
         }
+        let live = self.live().ok_or_else(|| {
+            Error::unavailable("machine_stopped", "this computer's machine is stopped")
+        })?;
         let ttl_secs = crate::machine::pair::validate_offer_request(&req)?;
         let offer = {
             let mut remote = self
@@ -852,7 +906,7 @@ impl InProcessHost {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if self.enable_remote_listener {
-                self.ensure_remote_listener_locked(&mut remote)
+                self.ensure_remote_listener_locked(&live, &mut remote)
                     .map_err(|e| {
                         Error::unavailable(
                             "remote_listener_failed",
@@ -862,7 +916,7 @@ impl InProcessHost {
             }
             let addresses = self.reach_addresses();
             let fingerprint = ::api::ids::Digest::from_bytes(self.cert_pin);
-            match self.machine.identity.pairing.create_offer(
+            match live.identity.pairing.create_offer(
                 &req,
                 &self.worker_id,
                 &fingerprint,
@@ -870,15 +924,14 @@ impl InProcessHost {
             ) {
                 Ok(offer) => offer,
                 Err(err) => {
-                    let still_needed = self.machine.identity.pairing.has_active()
+                    let still_needed = live.identity.pairing.has_active()
                         || crate::machine::grant::authorized(&self.home);
                     if !still_needed {
                         if let Some(handle) = remote.take() {
                             handle.abort();
                         }
                         *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        self.machine
-                            .identity
+                        live.identity
                             .reach_addresses
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
@@ -892,11 +945,11 @@ impl InProcessHost {
         // peers are admitted.
         let stopped = self.stopped.clone();
         let home = self.home.clone();
-        let pairing = self.machine.identity.pairing.clone();
+        let pairing = live.identity.pairing.clone();
         let remote_listener = self.remote_listener.clone();
         let reach = self.reach.clone();
-        let reach_addresses = self.machine.identity.reach_addresses.clone();
-        let engine = self.machine.runs.service.engine.clone();
+        let reach_addresses = live.identity.reach_addresses.clone();
+        let engine = Arc::downgrade(&live.runs.service.engine);
         let expiry_task = self
             .runtime
             .spawn(async move {
@@ -912,7 +965,9 @@ impl InProcessHost {
                     &reach,
                     &reach_addresses,
                 ) {
-                    engine.notify_activity();
+                    if let Some(engine) = engine.upgrade() {
+                        engine.notify_activity();
+                    }
                 }
             })
             .abort_handle();
@@ -921,12 +976,13 @@ impl InProcessHost {
             tasks.retain(|handle| !handle.is_finished());
             tasks.push(expiry_task);
         }
-        self.machine.runs.service.engine.notify_activity();
+        live.runs.service.engine.notify_activity();
         Ok(offer)
     }
 
     fn ensure_remote_listener_locked(
         &self,
+        live: &LiveHost,
         remote: &mut Option<tokio::task::AbortHandle>,
     ) -> io::Result<()> {
         if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -946,8 +1002,8 @@ impl InProcessHost {
         listener.set_nonblocking(true)?;
         let _guard = self.runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let identity = self.machine.identity.clone();
-        let runs = self.machine.runs.clone();
+        let identity = live.identity.clone();
+        let runs = live.runs.clone();
         let handle = self
             .runtime
             .spawn(async move {
@@ -958,8 +1014,7 @@ impl InProcessHost {
             .abort_handle();
         *remote = Some(handle);
         *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = reach;
-        *self
-            .machine
+        *live
             .identity
             .reach_addresses
             .write()
@@ -978,10 +1033,17 @@ impl InProcessHost {
     /// TensorFS store claim. Idempotent; concurrent callers wait until teardown finishes.
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.machine.runs.service.engine.notify_activity();
+        if let Some(live) = self.live() {
+            live.runs.service.engine.notify_activity();
+        }
+        crate::activity::status_changed();
         let mut done = self.torn_down.lock().unwrap_or_else(|e| e.into_inner());
         if *done {
             return;
+        }
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(webrtc) = self.webrtc.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            webrtc.close();
         }
         for task in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             task.abort();
@@ -995,14 +1057,15 @@ impl InProcessHost {
             remote.abort();
         }
         *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.machine
-            .identity
-            .reach_addresses
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        if let Err(error) = self.machine.runs.service.force_stop() {
-            tracing::warn!("stopping in-process local machine: {error}");
+        if let Some(live) = &live {
+            live.identity
+                .reach_addresses
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            if let Err(error) = live.runs.service.force_stop() {
+                tracing::warn!("stopping in-process local machine: {error}");
+            }
         }
         if let Some(handle) = self
             .lifecycle_thread
@@ -1012,6 +1075,20 @@ impl InProcessHost {
         {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
+            }
+        }
+        // Drop live Engine/Identity/Runs (and every Arc<Store> / OwnerLock) before releasing
+        // agent.lock and engine/owner.lock so a reboot immediately after shutdown never hits
+        // STORE_BUSY on lingering handles. If a background `look()` / RPC blocking task is just
+        // finishing its read, wait briefly for it to release its cloned `Arc<Runs>`.
+        let weak_runs = live.as_ref().map(|live| Arc::downgrade(&live.runs));
+        drop(live);
+        if let Some(weak_runs) = weak_runs {
+            for _ in 0..50 {
+                if weak_runs.strong_count() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
         let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1064,24 +1141,41 @@ impl InProcessMachine {
         InProcessHost::boot_local(options).await
     }
 
-    /// Wraps a running Engine's identity and runs table for the local owner controller whose
-    /// 32-byte SHA-256 actor key (derived from its FIPS 204 ML-DSA-65 owner key) is `actor_public_key`.
-    pub(crate) fn new(
-        identity: Arc<MachineIdentity>,
-        runs: Arc<Runs>,
-        actor_public_key: [u8; 32],
-    ) -> Self {
+    fn hosted(worker_id: String, live: Weak<LiveHost>, actor_public_key: [u8; 32]) -> Self {
         Self {
-            identity,
-            runs,
+            identity_uri: format!("in-process://{worker_id}"),
+            target: MachineRef::Hosted(live),
             actor: VerifiedActor { public_key: actor_public_key, owner: true },
             private: None,
         }
     }
 
+    /// Wraps a running Engine's identity and runs table for the local owner controller whose
+    /// 32-byte SHA-256 actor key (derived from its FIPS 204 ML-DSA-65 owner key) is `actor_public_key`.
+    #[cfg(test)]
+    pub(crate) fn new(
+        identity: Arc<MachineIdentity>,
+        runs: Arc<Runs>,
+        actor_public_key: [u8; 32],
+    ) -> Self {
+        let identity_uri = format!("in-process://{}", identity.authority.worker_id);
+        Self {
+            identity_uri,
+            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs })),
+            actor: VerifiedActor { public_key: actor_public_key, owner: true },
+            private: None,
+        }
+    }
+
+    fn live(&self) -> Result<Arc<LiveHost>, InProcessError> {
+        self.target.upgrade().ok_or_else(|| {
+            Error::unavailable("machine_stopped", "this computer's machine is stopped").into()
+        })
+    }
+
     /// Stable identifier for this in-process machine instance.
     pub fn identity(&self) -> String {
-        format!("in-process://{}", self.identity.authority.worker_id)
+        self.identity_uri.clone()
     }
 
     /// Returns a handle scoped to a local private project workspace.
@@ -1092,11 +1186,11 @@ impl InProcessMachine {
         }
     }
 
-    async fn ensure_private(&self) -> Result<Option<v1::LocalPrivateStorage>, InProcessError> {
+    async fn ensure_private(&self, live: &LiveHost) -> Result<Option<v1::LocalPrivateStorage>, InProcessError> {
         let Some((descriptor, token)) = &self.private else {
             return Ok(None);
         };
-        if !self.identity.lifecycle.is_local() {
+        if !live.identity.lifecycle.is_local() {
             return Err(Error::forbidden(
                 "local_private_only",
                 "private filesystem execution is supported only by this computer's local machine",
@@ -1113,7 +1207,7 @@ impl InProcessMachine {
         .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
         .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
         if fresh {
-            let runs = self.runs.clone();
+            let runs = live.runs.clone();
             let scope = descriptor.clone();
             let vault_scope = crate::sealed_vault::current_scope();
             tokio::task::spawn_blocking(move || {
@@ -1131,24 +1225,27 @@ impl InProcessMachine {
         Ok(Some(descriptor.clone()))
     }
 
-    async fn scoped<T, F>(&self, work: F) -> Result<T, InProcessError>
+    async fn scoped<T, F, Fut>(&self, work: F) -> Result<T, InProcessError>
     where
-        F: std::future::Future<Output = Result<T, InProcessError>>,
+        F: FnOnce(Arc<LiveHost>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, InProcessError>>,
     {
-        let scope = self.ensure_private().await?;
-        crate::private_io::request_optional(scope, work).await
+        let live = self.live()?;
+        let scope = self.ensure_private(&live).await?;
+        crate::private_io::request_optional(scope, work(live)).await
     }
 
     /// Verifies that the local machine can protect private project execution storage.
     pub async fn probe_private(&self) -> Result<(), InProcessError> {
-        if !self.identity.lifecycle.is_local() {
+        let live = self.live()?;
+        if !live.identity.lifecycle.is_local() {
             return Err(Error::forbidden(
                 "local_private_only",
                 "private filesystem execution is supported only by this computer's local machine",
             )
             .into());
         }
-        self.ensure_private().await?.ok_or_else(|| {
+        self.ensure_private(&live).await?.ok_or_else(|| {
             Error::forbidden("private_storage_scope", "no private workspace was selected")
         })?;
         Ok(())
@@ -1156,7 +1253,8 @@ impl InProcessMachine {
 
     /// Notifies the local machine that project `project`'s folder is gone.
     pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
-        if !self.identity.lifecycle.is_local() {
+        let live = self.live()?;
+        if !live.identity.lifecycle.is_local() {
             return Err(Error::forbidden(
                 "local_private_only",
                 "only this computer's local machine runs its projects",
@@ -1165,7 +1263,7 @@ impl InProcessMachine {
         }
         let project = project.to_owned();
         let actor = actor_id(self.actor);
-        blocking(&self.runs, move |runs| {
+        blocking(&live.runs, move |runs| {
             runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
@@ -1183,7 +1281,8 @@ impl InProcessMachine {
 
     /// Retires runs and executors belonging to a vault view that was locked/removed.
     pub async fn project_gone_at(&self, view: &Path) -> Result<(), InProcessError> {
-        if !self.identity.lifecycle.is_local() {
+        let live = self.live()?;
+        if !live.identity.lifecycle.is_local() {
             return Err(Error::forbidden(
                 "local_private_only",
                 "only this computer's local machine runs its projects",
@@ -1192,7 +1291,7 @@ impl InProcessMachine {
         }
         let view = view.to_owned();
         let actor = actor_id(self.actor);
-        blocking(&self.runs, move |runs| {
+        blocking(&live.runs, move |runs| {
             let projects = runs
                 .service
                 .engine
@@ -1222,12 +1321,13 @@ impl InProcessMachine {
 
     /// Seals and closes the selected private workspace.
     pub async fn close_private(&self) -> Result<(), InProcessError> {
-        let descriptor = self.ensure_private().await?.ok_or_else(|| {
+        let live = self.live()?;
+        let descriptor = self.ensure_private(&live).await?.ok_or_else(|| {
             Error::forbidden("private_storage_scope", "no private workspace was selected")
         })?;
         let actor = actor_id(self.actor);
         crate::private_io::request_optional(Some(descriptor.clone()), async move {
-            blocking(&self.runs, move |runs| {
+            blocking(&live.runs, move |runs| {
                 runs.service.engine.assert_private_idle(&descriptor.project_id).map_err(|_| {
                     Error::conflict(
                         "private_storage_busy",
@@ -1258,16 +1358,16 @@ impl InProcessMachine {
         &self,
         mut batch: v1::RunBatch,
     ) -> Result<(Vec<Result<v1::RunState, InProcessError>>, Option<InProcessStream<v1::RunEvent>>), InProcessError> {
-        self.scoped(async move {
+        let actor = self.actor;
+        self.scoped(move |live| async move {
             for request in &batch.runs {
                 run_id(&request.id)?;
             }
             let follow = batch.runs.iter().position(|run| run.id == batch.follow);
             let followed_id = std::mem::take(&mut batch.follow);
-            let admitted = self.identity.lifecycle.admit()?;
-            let actor = self.actor;
+            let admitted = live.identity.lifecycle.admit()?;
             let carried = std::mem::take(&mut batch.objects);
-            let accepted = blocking(&self.runs, move |runs| {
+            let accepted = blocking(&live.runs, move |runs| {
                 for object in carried {
                     runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
                 }
@@ -1285,12 +1385,12 @@ impl InProcessMachine {
             if !follow.is_some_and(|at| answers[at].is_ok()) {
                 return Ok((answers, None));
             }
-            let events = match machine_runs::follow(self.runs.clone(), actor, followed_id, 0, None).await {
+            let events = match machine_runs::follow(live.runs.clone(), actor, followed_id, 0, None).await {
                 Ok(events) => events,
                 Err(_) => return Ok((answers, None)),
             };
             let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
-                &self.identity,
+                &live.identity,
                 received(events).map(|item| item.map_err(InProcessError::from)),
             ));
             Ok((answers, Some(stream)))
@@ -1307,6 +1407,7 @@ impl InProcessMachine {
             )
             .into());
         }
+        let live = self.live()?;
         run_id(&request.id)?;
         if request.spec.kind != v1::RunKind::Update {
             return Err(Error::validation(
@@ -1316,8 +1417,8 @@ impl InProcessMachine {
             .into());
         }
         let (_, state) = machine_update::submit(
-            self.identity.clone(),
-            self.runs.clone(),
+            live.identity.clone(),
+            live.runs.clone(),
             self.actor,
             request,
         )
@@ -1327,20 +1428,20 @@ impl InProcessMachine {
 
     /// Follows a run's event log after `after`.
     pub async fn events(&self, id: &str, after: u64) -> Result<InProcessStream<v1::RunEvent>, InProcessError> {
-        let id = id.to_owned();
-        self.scoped(async move {
-            let (identity, actor, owned) = (self.identity.clone(), self.actor, id.clone());
-            if blocking(&self.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
-                let events = machine_update::events(self.identity.clone(), id, after).await?;
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            let (identity, owned) = (live.identity.clone(), id.clone());
+            if blocking(&live.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
+                let events = machine_update::events(live.identity.clone(), id, after).await?;
                 let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
-                    &self.identity,
+                    &live.identity,
                     events.map(|item| item.map_err(InProcessError::from)),
                 ));
                 return Ok(stream);
             }
-            let events = machine_runs::follow(self.runs.clone(), self.actor, id, after, None).await?;
+            let events = machine_runs::follow(live.runs.clone(), actor, id, after, None).await?;
             let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
-                &self.identity,
+                &live.identity,
                 received(events).map(|item| item.map_err(InProcessError::from)),
             ));
             Ok(stream)
@@ -1359,13 +1460,13 @@ impl InProcessMachine {
     }
 
     async fn listed(&self, prefix: &'static str, items: Vec<v1::Predicted>) -> Result<(), InProcessError> {
-        self.scoped(async move {
+        let actor = self.actor;
+        self.scoped(move |live| async move {
             for item in &items {
                 run_id(&format!("{prefix}{}", item.key))?;
             }
-            let admitted = self.identity.lifecycle.admit()?;
-            let actor = self.actor;
-            blocking(&self.runs, move |runs| crate::ahead::put(runs, actor, prefix, items, admitted)).await?;
+            let admitted = live.identity.lifecycle.admit()?;
+            blocking(&live.runs, move |runs| crate::ahead::put(runs, actor, prefix, items, admitted)).await?;
             Ok(())
         })
         .await
@@ -1373,9 +1474,9 @@ impl InProcessMachine {
 
     /// Lists runs newest-first before `before`, up to `limit`.
     pub async fn runs(&self, before: u64, limit: u32) -> Result<v1::RunList, InProcessError> {
-        self.scoped(async move {
-            let actor = self.actor;
-            let list = blocking(&self.runs, move |runs| runs.list(actor, before, limit)).await?;
+        let actor = self.actor;
+        self.scoped(move |live| async move {
+            let list = blocking(&live.runs, move |runs| runs.list(actor, before, limit)).await?;
             Ok(list)
         })
         .await
@@ -1383,8 +1484,9 @@ impl InProcessMachine {
 
     /// Fetches the machine's current status frame.
     pub async fn status(&self) -> Result<v1::StatusFrame, InProcessError> {
-        self.scoped(async move {
-            let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+        let actor = self.actor;
+        self.scoped(move |live| async move {
+            let frame = machine_status::frame(&live.identity, &live.runs, actor).await?;
             Ok(frame)
         })
         .await
@@ -1392,12 +1494,14 @@ impl InProcessMachine {
 
     /// Watches status frames whenever the machine's state changes.
     pub async fn watch(&self) -> Result<InProcessStream<v1::StatusFrame>, InProcessError> {
-        let scope = self.ensure_private().await?;
-        let identity = self.identity.clone();
-        let runs = self.runs.clone();
+        let live = self.live()?;
+        let scope = self.ensure_private(&live).await?;
+        let identity = Arc::downgrade(&live.identity);
+        let runs = Arc::downgrade(&live.runs);
         let actor = self.actor;
+        drop(live);
         let frames = crate::private_io::request_optional(scope, async move {
-            machine_status::watch(identity, runs, actor)
+            machine_status::watch_weak(identity, runs, actor)
         })
         .await;
         Ok(Box::pin(frames.map(|item| item.map_err(InProcessError::from))))
@@ -1412,9 +1516,10 @@ impl InProcessMachine {
             )
             .into());
         }
-        let lifecycle = self.identity.lifecycle.clone();
-        blocking(&self.runs, move |_| lifecycle.renew()).await?;
-        let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+        let live = self.live()?;
+        let lifecycle = live.identity.lifecycle.clone();
+        blocking(&live.runs, move |_| lifecycle.renew()).await?;
+        let frame = machine_status::frame(&live.identity, &live.runs, self.actor).await?;
         Ok(frame)
     }
 
@@ -1427,10 +1532,11 @@ impl InProcessMachine {
             )
             .into());
         }
-        let admitted_upcoming = self.identity.lifecycle.admit()?;
-        let admitted_prepare = self.identity.lifecycle.admit()?;
+        let live = self.live()?;
+        let admitted_upcoming = live.identity.lifecycle.admit()?;
+        let admitted_prepare = live.identity.lifecycle.admit()?;
         let actor = self.actor;
-        let evicted = blocking(&self.runs, move |runs| {
+        let evicted = blocking(&live.runs, move |runs| {
             let _ = crate::ahead::put(runs, actor, crate::ahead::UPCOMING, vec![], admitted_upcoming);
             let _ = crate::ahead::put(runs, actor, crate::ahead::PREPARE, vec![], admitted_prepare);
             match runs.service.pool() {
@@ -1449,7 +1555,8 @@ impl InProcessMachine {
         if self.private.is_some() {
             return Err(Error::forbidden("private_storage_operation", "this operation is not part of private project execution").into());
         }
-        Ok(blocking(&self.runs, move |runs| match runs.service.pool() {
+        let live = self.live()?;
+        Ok(blocking(&live.runs, move |runs| match runs.service.pool() {
             Some(pool) => pool.scheduler_replay(from_seq).map_err(|e| Error::internal("scheduler_replay_failed", e.to_string())),
             None => Err(Error::unavailable("scheduler_unavailable", "this machine has no active GPU node scheduler")),
         }).await?)
@@ -1464,6 +1571,7 @@ impl InProcessMachine {
             )
             .into());
         }
+        let live = self.live()?;
         let model = asked.model.trim().to_owned();
         if !tensorfs::format::model_name(&model) || model.contains('@') {
             return Err(Error::validation(
@@ -1472,9 +1580,9 @@ impl InProcessMachine {
             )
             .into());
         }
-        let admitted = self.identity.lifecycle.admit()?;
+        let admitted = live.identity.lifecycle.admit()?;
         let asker = actor_id(self.actor);
-        let removed = blocking(&self.runs, move |runs| {
+        let removed = blocking(&live.runs, move |runs| {
             let reading = runs.reading(&model, &asker)?;
             if !reading.none() {
                 let who = reading.said("and").unwrap_or_else(|| "another render".to_owned());
@@ -1512,7 +1620,7 @@ impl InProcessMachine {
         Ok(removed)
     }
 
-    fn resolve_log(&self, name: &str) -> Result<logs::Log, InProcessError> {
+    fn resolve_log(&self, live: &LiveHost, name: &str) -> Result<logs::Log, InProcessError> {
         if self.private.is_some() {
             return Err(Error::forbidden(
                 "private_storage_operation",
@@ -1521,9 +1629,9 @@ impl InProcessMachine {
             .into());
         }
         match name {
-            "tensorfs-transport" => Ok(logs::Log::rotated(self.identity.store_logs.clone(), "transport.log")),
-            "memory" => Ok(logs::Log::rotated(self.identity.store_logs.clone(), "memory.log")),
-            "engine" => Ok(logs::Log::daily(self.identity.logs.clone(), "engine")),
+            "tensorfs-transport" => Ok(logs::Log::rotated(live.identity.store_logs.clone(), "transport.log")),
+            "memory" => Ok(logs::Log::rotated(live.identity.store_logs.clone(), "memory.log")),
+            "engine" => Ok(logs::Log::daily(live.identity.logs.clone(), "engine")),
             _ => Err(Error::not_found("log_not_found", format!("this machine keeps no log {name}")).into()),
         }
     }
@@ -1535,9 +1643,10 @@ impl InProcessMachine {
         lines: u64,
         since_ms: Option<i64>,
     ) -> Result<Vec<u8>, InProcessError> {
-        let log = self.resolve_log(name)?;
+        let live = self.live()?;
+        let log = self.resolve_log(&live, name)?;
         let unreadable = |e: std::io::Error| Error::internal("log_unreadable", e.to_string());
-        let body = blocking(&self.runs, move |_| {
+        let body = blocking(&live.runs, move |_| {
             let text = log.read(logs::Start::Last(lines)).map_err(unreadable)?;
             let text = since_ms.map_or(text.as_str(), |since| v1::log_since(&text, since));
             Ok(text.as_bytes().to_vec())
@@ -1553,7 +1662,8 @@ impl InProcessMachine {
         lines: u64,
         after: Option<&str>,
     ) -> Result<InProcessStream<v1::LogLines>, InProcessError> {
-        let log = self.resolve_log(name)?;
+        let live = self.live()?;
+        let log = self.resolve_log(&live, name)?;
         let start = match after {
             None => logs::Start::Last(lines),
             Some(id) => logs::Start::After(
@@ -1563,7 +1673,7 @@ impl InProcessMachine {
             ),
         };
         let unreadable = |e: std::io::Error| Error::internal("log_unreadable", e.to_string());
-        let follow = blocking(&self.runs, move |_| match log.follow(start) {
+        let follow = blocking(&live.runs, move |_| match log.follow(start) {
             Ok(follow) => Ok(follow),
             Err(e) if e.is_unsupported() => Err(Error::unavailable("log_follow_unsupported", e.to_string())),
             Err(e) => Err(Error::internal("log_unreadable", e.to_string())),
@@ -1587,12 +1697,13 @@ impl InProcessMachine {
                 Err(e) => Err(InProcessError::from(unreadable(e))),
             }
         });
-        Ok(Box::pin(followed(&self.identity, stream)))
+        Ok(Box::pin(followed(&live.identity, stream)))
     }
 
     /// Streams GPU gauge readings once per second while followed.
     pub async fn follow_gpus(&self) -> Result<InProcessStream<v1::GpuUse>, InProcessError> {
-        let gauges = open_gauges(&self.identity, &self.runs).await?;
+        let live = self.live()?;
+        let gauges = open_gauges(&live.identity, &live.runs).await?;
         let readings = futures_util::stream::unfold((gauges, true), |(gauges, first)| async move {
             if !first {
                 if gauges.is_empty() {
@@ -1611,11 +1722,10 @@ impl InProcessMachine {
 
     /// Returns the run's newest preview, or `None` when none is available yet.
     pub async fn preview(&self, id: &str) -> Result<Option<InProcessPreview>, InProcessError> {
-        let id = id.to_owned();
-        self.scoped(async move {
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
             run_id(&id)?;
-            let actor = self.actor;
-            let Some(preview) = blocking(&self.runs, move |runs| runs.preview(actor, &id)).await? else {
+            let Some(preview) = blocking(&live.runs, move |runs| runs.preview(actor, &id)).await? else {
                 return Ok(None);
             };
             Ok(Some(InProcessPreview {
@@ -1630,14 +1740,14 @@ impl InProcessMachine {
 
     /// Cancels a run (tombstoning an unknown id as canceled).
     pub async fn cancel(&self, id: &str) -> Result<v1::RunState, InProcessError> {
-        let id = id.to_owned();
-        self.scoped(async move {
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
             run_id(&id)?;
-            let (identity, actor, owned) = (self.identity.clone(), self.actor, id.clone());
-            if blocking(&self.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
-                return Ok(machine_update::cancel(&self.identity, &id).await?);
+            let (identity, owned) = (live.identity.clone(), id.clone());
+            if blocking(&live.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
+                return Ok(machine_update::cancel(&live.identity, &id).await?);
             }
-            let state = blocking(&self.runs, move |runs| runs.cancel(actor, &id)).await?;
+            let state = blocking(&live.runs, move |runs| runs.cancel(actor, &id)).await?;
             Ok(state)
         })
         .await
@@ -1646,11 +1756,10 @@ impl InProcessMachine {
     /// Purges a terminal run's artifacts, blobs, staging/scratch, and journal rows from the local
     /// in-process engine (`cl-1331`). Idempotent if already purged.
     pub async fn purge_artifacts(&self, id: &str) -> Result<(), InProcessError> {
-        let id = id.to_owned();
-        self.scoped(async move {
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
             run_id(&id)?;
-            let actor = self.actor;
-            blocking(&self.runs, move |runs| runs.purge_artifacts(actor, &id)).await?;
+            blocking(&live.runs, move |runs| runs.purge_artifacts(actor, &id)).await?;
             Ok(())
         })
         .await
@@ -1661,9 +1770,10 @@ impl InProcessMachine {
         &self,
         request: v1::WorkflowRequest,
     ) -> Result<v1::WorkflowState, InProcessError> {
+        let live = self.live()?;
         let actor = self.actor;
-        let admitted = self.identity.lifecycle.admit()?;
-        let state = blocking(&self.runs, move |runs| {
+        let admitted = live.identity.lifecycle.admit()?;
+        let state = blocking(&live.runs, move |runs| {
             runs.workflows
                 .launch(runs.clone(), actor, request, Some(admitted))
         })
@@ -1673,16 +1783,18 @@ impl InProcessMachine {
 
     /// Lists active and recent detached `.wasm` workflows.
     pub async fn list_workflows(&self) -> Result<v1::WorkflowList, InProcessError> {
+        let live = self.live()?;
         let actor = self.actor;
-        let list = blocking(&self.runs, move |runs| Ok(runs.workflows.list(actor))).await?;
+        let list = blocking(&live.runs, move |runs| Ok(runs.workflows.list(actor))).await?;
         Ok(list)
     }
 
     /// Reads the current snapshot of detached `.wasm` workflow `id`.
     pub async fn get_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
+        let live = self.live()?;
         let actor = self.actor;
         let id = id.to_owned();
-        let state = blocking(&self.runs, move |runs| runs.workflows.get(actor, &id)).await?;
+        let state = blocking(&live.runs, move |runs| runs.workflows.get(actor, &id)).await?;
         Ok(state)
     }
 
@@ -1692,15 +1804,17 @@ impl InProcessMachine {
         id: &str,
         after: u64,
     ) -> Result<InProcessStream<v1::WorkflowEvent>, InProcessError> {
-        let stream = self.runs.workflows.follow(self.actor, id, after)?;
+        let live = self.live()?;
+        let stream = live.runs.workflows.follow(self.actor, id, after)?;
         Ok(Box::pin(stream.map(|item| item.map_err(InProcessError::from))))
     }
 
     /// Cancels detached `.wasm` workflow `id` and propagates cancellation to active child runs.
     pub async fn cancel_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
+        let live = self.live()?;
         let actor = self.actor;
         let id = id.to_owned();
-        let state = blocking(&self.runs, move |runs| runs.workflows.cancel(actor, &id)).await?;
+        let state = blocking(&live.runs, move |runs| runs.workflows.cancel(actor, &id)).await?;
         Ok(state)
     }
 
@@ -1713,10 +1827,11 @@ impl InProcessMachine {
         range: (u64, u64),
         rev: u64,
     ) -> Result<InProcessOutput, InProcessError> {
+        let live = self.live()?;
         let actor = self.actor;
         let id = id.to_owned();
         let name = name.to_owned();
-        let snapshot = blocking(&self.runs, move |runs| {
+        let snapshot = blocking(&live.runs, move |runs| {
             runs.workflows.open_output(runs, actor, &id, &name)
         })
         .await?;
@@ -1729,7 +1844,7 @@ impl InProcessMachine {
                 ),
             ));
         }
-        stream_snapshot(snapshot, range, self.identity.lifecycle.clone())
+        stream_snapshot(snapshot, range, live.identity.lifecycle.clone())
     }
 
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
@@ -1737,9 +1852,9 @@ impl InProcessMachine {
         &self,
         req: v1::ArtifactLeaseRequest,
     ) -> Result<v1::ArtifactLease, InProcessError> {
-        self.scoped(async move {
-            let actor = self.actor;
-            let (_, lease) = blocking(&self.runs, move |runs| runs.lease_artifact(actor, &req)).await?;
+        let actor = self.actor;
+        self.scoped(move |live| async move {
+            let (_, lease) = blocking(&live.runs, move |runs| runs.lease_artifact(actor, &req)).await?;
             Ok(lease)
         })
         .await
@@ -1747,10 +1862,9 @@ impl InProcessMachine {
 
     /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
     pub async fn release_artifact_lease(&self, id: &str) -> Result<(), InProcessError> {
-        let id = id.to_owned();
-        self.scoped(async move {
-            let actor = self.actor;
-            blocking(&self.runs, move |runs| runs.release_artifact_lease(actor, &id)).await?;
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            blocking(&live.runs, move |runs| runs.release_artifact_lease(actor, &id)).await?;
             Ok(())
         })
         .await
@@ -1758,10 +1872,9 @@ impl InProcessMachine {
 
     /// Queries held byte ranges for each digest in `digests`, preserving order.
     pub async fn held_many(&self, digests: &[String]) -> Result<Vec<v1::HeldObject>, InProcessError> {
-        let digests = digests.to_vec();
-        self.scoped(async move {
-            let actor = actor_id(self.actor);
-            let held = blocking(&self.runs, move |runs| {
+        let (digests, actor) = (digests.to_vec(), actor_id(self.actor));
+        self.scoped(move |live| async move {
+            let held = blocking(&live.runs, move |runs| {
                 digests
                     .into_iter()
                     .map(|digest| {
@@ -1792,9 +1905,9 @@ impl InProcessMachine {
         objects: Vec<(String, u64, PathBuf)>,
         background: bool,
     ) -> Result<Vec<v1::HeldObject>, InProcessError> {
-        self.scoped(async move {
-            drop(self.identity.lifecycle.admit()?);
-            let actor = actor_id(self.actor);
+        let actor = actor_id(self.actor);
+        self.scoped(move |live| async move {
+            drop(live.identity.lifecycle.admit()?);
             let mut held = Vec::with_capacity(objects.len());
             for (digest, length, path) in objects {
                 if length > BATCHED_EACH {
@@ -1815,11 +1928,11 @@ impl InProcessMachine {
                     .into());
                 }
                 if !background {
-                    self.identity.lifecycle.transferred();
+                    live.identity.lifecycle.transferred();
                 }
                 let actor_for_call = actor.clone();
                 let digest_for_call = digest.clone();
-                let ranges = blocking(&self.runs, move |runs| {
+                let ranges = blocking(&live.runs, move |runs| {
                     runs.objects.carried(&actor_for_call, &digest_for_call, &data)?;
                     runs.objects.held(&actor_for_call, &digest_for_call).map_err(Error::from)
                 })
@@ -1855,11 +1968,11 @@ impl InProcessMachine {
     ) -> Result<(), InProcessError> {
         let digest = digest.to_owned();
         let path = path.to_owned();
-        self.scoped(async move {
-            drop(self.identity.lifecycle.admit()?);
-            let actor = actor_id(self.actor);
+        let actor = actor_id(self.actor);
+        self.scoped(move |live| async move {
+            drop(live.identity.lifecycle.admit()?);
             let digest_open = digest.clone();
-            let Some(upload) = blocking(&self.runs, move |runs| {
+            let Some(upload) = blocking(&live.runs, move |runs| {
                 runs.objects.upload(&actor, &digest_open, length).map_err(Error::from)
             })
             .await?
@@ -1876,7 +1989,7 @@ impl InProcessMachine {
             progress(0, None);
             let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
             let landing = upload.clone();
-            let runs = self.runs.clone();
+            let runs = live.runs.clone();
             let private = crate::private_io::current();
             let vault_scope = crate::sealed_vault::current_scope();
             let writer = tokio::task::spawn_blocking(move || {
@@ -1924,7 +2037,7 @@ impl InProcessMachine {
                     }
                     Ok(n) => {
                         if !background {
-                            self.identity.lifecycle.transferred();
+                            live.identity.lifecycle.transferred();
                         }
                         if sender.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                             break;
@@ -1973,11 +2086,10 @@ impl InProcessMachine {
         range: (u64, u64),
         rev: u64,
     ) -> Result<InProcessOutput, InProcessError> {
-        let target = target.clone();
-        self.scoped(async move {
-            let actor = self.actor;
+        let (target, actor) = (target.clone(), self.actor);
+        self.scoped(move |live| async move {
             let index = (target.index > 0).then_some(target.index);
-            let snapshot = blocking(&self.runs, move |runs| match target.member.as_str() {
+            let snapshot = blocking(&live.runs, move |runs| match target.member.as_str() {
                 "" => runs.open_output(actor, &target.run, &target.output, index),
                 member => runs.open_member(actor, &target.run, &target.output, index, member),
             })
@@ -1991,7 +2103,7 @@ impl InProcessMachine {
                     ),
                 ));
             }
-            stream_snapshot(snapshot, range, self.identity.lifecycle.clone())
+            stream_snapshot(snapshot, range, live.identity.lifecycle.clone())
         })
         .await
     }
@@ -2749,7 +2861,10 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("cycle {cycle} boot_local failed: {e}"));
 
-            let pool = host.machine.runs.service.pool().expect("in-process pool configured");
+            let live = host.live().expect("in-process host live");
+            let service = live.runs.service.clone();
+            let pool = service.pool().expect("in-process pool configured");
+            drop(live);
 
             let frame = host.machine().status().await.unwrap();
             assert_eq!(frame.node.phase, v1::NodePhase::Ready);
@@ -2759,13 +2874,15 @@ mod tests {
             assert!(host.lifecycle_thread.lock().unwrap().is_none());
             assert!(host.locks.lock().unwrap().is_none());
             assert!(
-                host.machine.runs.service.threads_joined(),
+                service.threads_joined(),
                 "cycle {cycle}: dispatch and reclaim threads must be joined before releasing locks"
             );
             assert!(
                 pool.watchers_joined(),
                 "cycle {cycle}: pool background watcher threads must be joined on shutdown"
             );
+            drop(service);
+            drop(pool);
 
             // Verify both locks are immediately acquirable after shutdown.
             let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
@@ -3121,14 +3238,18 @@ mod tests {
             "home machine must advertise FINGERPRINT_AUTH_V1"
         );
 
+        let live_a = host_a.live().unwrap();
         let mut app_a = crate::api::http::router(
-            host_a.machine.identity.clone(),
-            host_a.machine.runs.clone(),
+            live_a.identity.clone(),
+            live_a.runs.clone(),
         );
+        drop(live_a);
+        let live_b = host_b.live().unwrap();
         let mut app_b = crate::api::http::router(
-            host_b.machine.identity.clone(),
-            host_b.machine.runs.clone(),
+            live_b.identity.clone(),
+            live_b.runs.clone(),
         );
+        drop(live_b);
 
         // 1. Unauthenticated /v1/status and /v1/health on home machine return 401 capability_absent + Date.
         let (st, _, body) = call(&mut app_a, Method::GET, "/v1/status", None, vec![]).await;
@@ -3369,7 +3490,7 @@ mod tests {
             "reach must be Some right after offer2 (reach_addresses={:?}, authorized={}, active={})",
             host_b.reach_addresses(),
             crate::machine::grant::authorized(&home_b),
-            host_b.machine.identity.pairing.has_active(),
+            host_b.live().is_some_and(|l| l.identity.pairing.has_active()),
         );
         let parsed2 = v1::pair::PairingToken::decode(&offer2.token).unwrap();
         let secret2 = parsed2.secret_bytes().unwrap();
@@ -3393,7 +3514,7 @@ mod tests {
             "reach must be Some right after claim2 (reach_addresses={:?}, authorized={}, active={}, is_stopped={})",
             host_b.reach_addresses(),
             crate::machine::grant::authorized(&home_b),
-            host_b.machine.identity.pairing.has_active(),
+            host_b.live().is_some_and(|l| l.identity.pairing.has_active()),
             host_b.is_stopped(),
         );
 

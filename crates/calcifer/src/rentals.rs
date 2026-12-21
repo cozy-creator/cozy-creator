@@ -2840,7 +2840,7 @@ mod tests {
         let new = crate::store::NewRun {
             project: None,
             id: run_id.clone(),
-            kind: api::calcifer::Kind::Here,
+            kind: api::calcifer::Kind::Call,
             target: "_/flux.3/image".into(),
             hub: None,
             machine: Some("rinslet".into()),

@@ -429,9 +429,12 @@ impl Machines {
     /// Stops every task where it stands, shuts down any in-process local engine host, and
     /// clears its cached link.
     pub(crate) fn close(&self) {
+        for (_, (_, _, task)) in lock(&self.watching).drain() {
+            task.abort();
+        }
         lock(&self.tasks).abort_all();
-        self.local.shutdown();
         self.calcifer.clear_link("local");
+        self.local.shutdown();
     }
 
     pub(crate) fn store(&self) -> &Store {
