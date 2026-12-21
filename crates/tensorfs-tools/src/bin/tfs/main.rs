@@ -31,6 +31,8 @@ const VERBS: &[&str] = &[
     "upload <folder> <org/name> --lane <lane>  a new commit of the folder; the token is $TENSORFS_TOKEN",
     "export <ref> <dir> [--safetensors [--decode] | --gguf]",
     "inspect <ref>",
+    "plan <ref> [--scheme <scheme>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--max-buffer-mib <n>]  header-only quantization preview",
+    "measure <ref> [--scheme <scheme>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--max-buffer-mib <n>] [--max-relative-frobenius <f>]  discard encoded tensors",
     "verify <ref>",
     "repack <src-ref> <dst-ref> [--lane <lane>]  lossless CPU repack into block-scoped 64 MiB slabs",
     "table list <repo-dir|ref> [--lane <lane>]   list side-file precomputed tables in tables/index.json",
@@ -391,6 +393,7 @@ async fn run(args: &Args) -> Done {
             doc.insert("files".into(), files.into());
             Ok(Some((Json::Object(doc), human)))
         }
+        ["plan" | "measure", _] => quantize::run(&client, &root, args).await,
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
         ["table", "list", reference] => table::list(&client, args, reference).await,
         ["table", "verify", target] => table::verify(&client, args, target).await,

@@ -192,15 +192,111 @@ fn checked(value: Option<u64>) -> Result<u64> {
     value.ok_or_else(|| invalid("quantization shape or byte count overflows"))
 }
 
+struct Prepared<'a> {
+    pending: Vec<Pending<'a>>,
+    identity: String,
+    reused: usize,
+    output_bytes: u64,
+}
+
+/// Preflight metadata for one selected key, independent of writer state.
+#[derive(Serialize)]
+pub struct PlannedTensor<'a> {
+    pub spec: &'a QuantizeTensor,
+    pub encoded_payload_bytes: u64,
+    pub required_buffer_bytes: usize,
+}
+
+/// A fresh conversion preview. Only measure mode reads the selected weights.
+pub struct Preview<'a> {
+    pub identity: String,
+    pub selected: Vec<PlannedTensor<'a>>,
+    pub encoded_payload_bytes: u64,
+    pub measurements: Vec<MeasuredTensor>,
+}
+
+pub struct MeasuredTensor {
+    pub tensor: QuantizedTensor,
+    pub largest_row_outlier: Option<RowOutlier>,
+}
+
+/// A large weight relative to its own output channel's RMS. This is a
+/// diagnostic, not an estimate of sensitivity to quantization.
+#[derive(Serialize)]
+pub struct RowOutlier {
+    pub row: usize,
+    pub column: usize,
+    pub amax: f64,
+    pub rms: f64,
+    pub peak_to_rms: f64,
+}
+
+fn observe_rows(best: &mut Option<RowOutlier>, start: usize, cols: usize, data: &[u8]) {
+    for (i, bytes) in data.chunks_exact(cols * 4).enumerate() {
+        let mut energy = 0.0;
+        let mut amax = 0.0;
+        let mut column = 0;
+        for (j, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let v = f64::from(f32::from_le_bytes(*raw).abs());
+            energy += v * v;
+            if v > amax {
+                amax = v;
+                column = j;
+            }
+        }
+        let rms = (energy / cols as f64).sqrt();
+        if rms > 0.0
+            && best
+                .as_ref()
+                .is_none_or(|peak| amax / rms > peak.peak_to_rms)
+        {
+            *best = Some(RowOutlier {
+                row: start + i,
+                column,
+                amax,
+                rms,
+                peak_to_rms: amax / rms,
+            });
+        }
+    }
+}
+
+/// Use the same preflight, producer, global NVFP4 maximum and tripwires as a
+/// fresh conversion based on source. No Writer, journal, staging file or commit.
+pub async fn preview_quantization<'a>(
+    source: &Checkpoint,
+    options: &Quantization<'a>,
+    measure: bool,
+) -> Result<Preview<'a>> {
+    let prepared = Writer::prepare(None, source, options)?;
+    let mut preview = Preview {
+        identity: prepared.identity,
+        encoded_payload_bytes: prepared.output_bytes,
+        selected: Vec::with_capacity(prepared.pending.len()),
+        measurements: Vec::new(),
+    };
+    for entry in prepared.pending {
+        options.control.check()?;
+        preview.selected.push(PlannedTensor {
+            spec: entry.spec,
+            encoded_payload_bytes: entry.output_bytes,
+            required_buffer_bytes: entry.required_buffer_bytes,
+        });
+        if measure {
+            preview
+                .measurements
+                .push(Writer::quantize_one(None, source, &entry, options).await?);
+        }
+    }
+    Ok(preview)
+}
+
 impl Writer {
-    /// Encode a full resolved selection. Entries publish one at a time after acceptance;
-    /// this never commits the checkpoint. Cancellation is observed between bounded reads
-    /// and writes, not a promise to interrupt a blocked filesystem syscall.
-    pub async fn quantize(
-        &mut self,
+    fn prepare<'a>(
+        mut writer: Option<&mut Self>,
         source: &Checkpoint,
-        options: &Quantization<'_>,
-    ) -> Result<QuantizationResult> {
+        options: &Quantization<'a>,
+    ) -> Result<Prepared<'a>> {
         if options.tensors.is_empty() || options.max_buffer_bytes == 0 {
             return fail(
                 Kind::Invalid,
@@ -274,6 +370,12 @@ impl Writer {
                 return fail(Kind::Invalid, "native quantization needs a rank-2 matrix");
             };
             if spec.strategy == encode::SVDQ_FIT_STRATEGY {
+                if writer.is_none() {
+                    return fail(
+                        Kind::Unsupported,
+                        "SVDQ fitting requires a calibrated writer",
+                    );
+                }
                 let fit = fitting::preflight(spec, options, active)?;
                 let row_source_bytes = match &source {
                     Source::Plain { width } => checked(cols.checked_mul(*width as u64))?,
@@ -285,10 +387,7 @@ impl Writer {
                 let bytes = parts.iter().try_fold(0u64, |sum, (_, dtype, shape)| {
                     checked(sum.checked_add(checked(dtype.byte_len(shape))?))
                 })?;
-                if active {
-                    self.component_writer(&spec.component)?;
-                }
-                if active && self.has(&spec.component, &spec.key)? {
+                if active && Self::already_written(writer.as_deref_mut(), spec)? {
                     reused += 1;
                 } else if active {
                     output_bytes = checked(output_bytes.checked_add(bytes))?;
@@ -469,10 +568,7 @@ impl Writer {
             })?;
             let chunks = scratch + rows_per_chunk * row_memory;
             let later_in_memory = chunks.saturating_add(later) <= options.max_buffer_bytes as u64;
-            if active {
-                self.component_writer(&spec.component)?; // Validate every executed destination before mutation.
-            }
-            if active && self.has(&spec.component, &spec.key)? {
+            if active && Self::already_written(writer.as_deref_mut(), spec)? {
                 reused += 1;
             } else if active {
                 output_bytes = checked(output_bytes.checked_add(bytes))?;
@@ -511,13 +607,45 @@ impl Writer {
                 quantization_implementation(),
                 source.id(),
                 options.calibration.map(Checkpoint::id),
-                self.base_id(),
+                writer.as_deref().map_or(Some(source.id()), Self::base_id),
                 options.tensors,
                 options.max_relative_frobenius,
             ))
             .map_err(|e| invalid(e.to_string()))?,
         );
-        self.bind_quantization(&identity, &names.into_iter().collect::<Vec<_>>())?;
+        if let Some(writer) = writer {
+            writer.bind_quantization(&identity, &names.into_iter().collect::<Vec<_>>())?;
+        }
+        Ok(Prepared {
+            pending,
+            identity,
+            reused,
+            output_bytes,
+        })
+    }
+
+    fn already_written(writer: Option<&mut Self>, spec: &QuantizeTensor) -> Result<bool> {
+        let Some(writer) = writer else {
+            return Ok(false);
+        };
+        writer.component_writer(&spec.component)?;
+        writer.has(&spec.component, &spec.key)
+    }
+
+    /// Encode a full resolved selection. Entries publish one at a time after acceptance;
+    /// this never commits the checkpoint. Cancellation is observed between bounded reads
+    /// and writes, not a promise to interrupt a blocked filesystem syscall.
+    pub async fn quantize(
+        &mut self,
+        source: &Checkpoint,
+        options: &Quantization<'_>,
+    ) -> Result<QuantizationResult> {
+        let Prepared {
+            pending,
+            identity,
+            reused,
+            ..
+        } = Self::prepare(Some(self), source, options)?;
         let mut result = QuantizationResult {
             identity,
             reused_keys: reused,
@@ -529,7 +657,9 @@ impl Writer {
             let row = if pending.fit.is_some() {
                 self.quantize_fit(source, &pending, options).await?
             } else {
-                self.quantize_one(source, &pending, options).await?
+                Self::quantize_one(Some(self), source, &pending, options)
+                    .await?
+                    .tensor
             };
             result.encoded_keys += 1;
             result.source_bytes_read += row.source_bytes_read;
@@ -552,11 +682,11 @@ impl Writer {
     /// the put, each later one waits for it to end (`Stream`). The tripwire is judged before the
     /// first part's last bytes go, so a lane that trips records nothing.
     async fn quantize_one(
-        &mut self,
+        mut writer: Option<&mut Self>,
         source: &Checkpoint,
         pending: &Pending<'_>,
         options: &Quantization<'_>,
-    ) -> Result<QuantizedTensor> {
+    ) -> Result<MeasuredTensor> {
         let spec = pending.spec;
         let rows = spec.shape[0] as usize;
         let reader = float_reader(source, pending);
@@ -580,15 +710,19 @@ impl Writer {
                 }
             }
         }
-        let later = pending
-            .parts
-            .iter()
-            .skip(1)
-            .map(|_| match pending.later_in_memory {
-                true => Ok(Staged::Memory(std::io::Cursor::new(Vec::new()))),
-                false => self.scratch().map(Staged::File),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let later = if let Some(writer) = writer.as_deref_mut() {
+            pending
+                .parts
+                .iter()
+                .skip(1)
+                .map(|_| match pending.later_in_memory {
+                    true => Ok(Staged::Memory(std::io::Cursor::new(Vec::new()))),
+                    false => writer.scratch().map(Staged::File),
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let stream = RefCell::new(Stream {
             reader,
             pending,
@@ -607,53 +741,74 @@ impl Writer {
             done: false,
             failed: None,
         });
-        let mut readers: Vec<_> = (0..pending.parts.len())
-            .map(|index| PartReader {
-                stream: &stream,
-                index,
-            })
-            .collect();
-        let parts = readers
-            .iter_mut()
-            .zip(&pending.parts)
-            .map(|(reader, (role, dtype, shape))| PartData {
-                role: role.clone(),
-                dtype: dtype.clone(),
-                shape: shape.clone(),
-                data: reader,
-            })
-            .collect();
-        let written = self.component_writer(&spec.component)?.put_encoded(
-            &spec.key,
-            spec.dtype.clone(),
-            &spec.shape,
-            spec.encoding.clone(),
-            parts,
-        );
-        drop(readers);
-        let mut stream = stream.into_inner();
-        if let Some(failure) = stream.failed.take() {
-            return Err(failure);
-        }
-        if written.is_err() {
-            options.control.check()?;
-        }
-        written?;
-        if !stream.done {
-            return fail(Kind::Integrity, "the put ended before the encoded tensor did");
-        }
-        options
-            .control
-            .written_tensors
-            .fetch_add(1, Ordering::Release);
-        Ok(QuantizedTensor {
+        let writing = writer.is_some();
+        let mut largest_row_outlier = None;
+        let stream = if let Some(writer) = writer {
+            let mut readers: Vec<_> = (0..pending.parts.len())
+                .map(|index| PartReader {
+                    stream: &stream,
+                    index,
+                })
+                .collect();
+            let parts = readers
+                .iter_mut()
+                .zip(&pending.parts)
+                .map(|(reader, (role, dtype, shape))| PartData {
+                    role: role.clone(),
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                    data: reader,
+                })
+                .collect();
+            let written = writer.component_writer(&spec.component)?.put_encoded(
+                &spec.key,
+                spec.dtype.clone(),
+                &spec.shape,
+                spec.encoding.clone(),
+                parts,
+            );
+            drop(readers);
+            let mut stream = stream.into_inner();
+            if let Some(failure) = stream.failed.take() {
+                return Err(failure);
+            }
+            if written.is_err() {
+                options.control.check()?;
+            }
+            written?;
+            if !stream.done {
+                return fail(
+                    Kind::Integrity,
+                    "the put ended before the encoded tensor did",
+                );
+            }
+            options
+                .control
+                .written_tensors
+                .fetch_add(1, Ordering::Release);
+            stream
+        } else {
+            let mut stream = stream.into_inner();
+            while stream.next < rows {
+                stream.chunk(|start, cols, data| {
+                    observe_rows(&mut largest_row_outlier, start, cols, data)
+                })?;
+                stream.head = Vec::new();
+            }
+            stream
+        };
+        let tensor = QuantizedTensor {
             component: spec.component.clone(),
             key: spec.key.clone(),
             source_bytes_read: stream.read_bytes,
-            new_bytes_written: pending.output_bytes,
+            new_bytes_written: if writing { pending.output_bytes } else { 0 },
             relative_frobenius: stream.relative,
             measured: stream.measured,
             fit: None,
+        };
+        Ok(MeasuredTensor {
+            tensor,
+            largest_row_outlier,
         })
     }
 }
@@ -693,7 +848,7 @@ impl Stream<'_, '_> {
                 self.done = true;
                 return Ok(0);
             }
-            self.chunk()?;
+            self.chunk(|_, _, _| {})?;
         }
         let n = into.len().min(self.head.len() - self.at);
         into[..n].copy_from_slice(&self.head[self.at..self.at + n]);
@@ -723,13 +878,14 @@ impl Stream<'_, '_> {
             .map_err(|e| super::io_failure("quantization staging", e))
     }
 
-    fn chunk(&mut self) -> Result<()> {
+    fn chunk(&mut self, observe: impl FnOnce(usize, usize, &[u8])) -> Result<()> {
         let pending = self.pending;
         let spec = pending.spec;
         let (rows, cols) = (spec.shape[0] as usize, spec.shape[1] as usize);
         let start = self.next;
         let count = pending.rows_per_chunk.min(rows - start);
         let values = self.reader.read_local(start, count, self.control)?;
+        observe(start, cols, &values);
         self.read_bytes += count as u64 * pending.row_source_bytes;
         let shape = [count as u64, cols as u64];
         let amax = self.maximum.to_le_bytes();
@@ -780,7 +936,7 @@ impl Stream<'_, '_> {
             }
             if index == 0 {
                 head = part.bytes;
-            } else if !shared || start == 0 {
+            } else if !self.later.is_empty() && (!shared || start == 0) {
                 self.later[index - 1]
                     .io()
                     .write_all(&part.bytes)

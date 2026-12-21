@@ -7,9 +7,9 @@ mod writer;
 
 pub use convert::{convert_to_cozytensors, ConversionControl, Convert, ConvertProgress};
 pub use quantize::{
-    quantization_implementation, FitDetails, Normalization, NormalizationResult,
-    NormalizeBf16Tensor, Quantization, QuantizationResult, QuantizeFit, QuantizeTensor,
-    QuantizedTensor,
+    preview_quantization, quantization_implementation, FitDetails, MeasuredTensor, Normalization,
+    NormalizationResult, NormalizeBf16Tensor, PlannedTensor, Preview, Quantization,
+    QuantizationResult, QuantizeFit, QuantizeTensor, QuantizedTensor, RowOutlier,
 };
 pub use writer::{open_writer, ComponentWriter, PartData, Writer, WriterOptions};
 
