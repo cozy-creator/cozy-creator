@@ -293,14 +293,13 @@ pub struct RetakeRequest {
     pub suffix_context: Option<MediaSource>,
 }
 
-/// Validated `minimax-h3/generate` `pickup` continuation (`{ take: { file, latents, own }, out_frame, beats_from }`).
+/// Validated `minimax-h3/generate` `pickup` continuation (`{ take: { file, latents, own }, out_frame }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickupRequest {
     pub take_video: Option<MediaSource>,
     pub latents: Option<MediaSource>,
     pub own: bool,
     pub out_frame: u32,
-    pub beats_from: Option<f64>,
     pub carry_frames: u32,
 }
 
@@ -324,6 +323,8 @@ pub struct MinimaxH3Request {
     pub turbo: bool,
     pub duration_s: u32,
     pub num_frames: u32,
+    /// Whether the caller explicitly pinned `duration_s` / `duration` or `num_frames` / `frames`.
+    pub explicit_duration: bool,
     pub width: u32,
     pub height: u32,
     pub aspect_ratio: Option<String>,
@@ -527,6 +528,28 @@ fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String>
         .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
     let canvas = resolve_canvas_size(w, h).map_err(|e| e.to_string())?;
     Ok((canvas.width, canvas.height))
+}
+
+/// Resolve default `(duration_s, num_frames)` for a plate edit when `duration_s` / `num_frames`
+/// are omitted: probe the plate's 24 fps frame count and clamp onto H3's `17n + 5` grid
+/// (`H3_MIN_FRAMES..=H3_MAX_FRAMES`), falling back to `(H3_MAX_DURATION_S, H3_MAX_FRAMES)` only
+/// when the plate is not yet staged or unreadable.
+pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
+    if let Some((probed_frames, _exact)) =
+        guide_video.and_then(MediaSource::probe_video_24fps_frame_count)
+        && let Ok(probed_u32) = u32::try_from(probed_frames)
+        && probed_u32 > 0
+    {
+        let aligned = align_num_frames(probed_u32)
+            .unwrap_or(H3_MAX_FRAMES)
+            .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+        let dur = (f64::from(probed_u32.min(H3_MAX_FRAMES)) / f64::from(H3_FPS))
+            .round()
+            .clamp(f64::from(H3_MIN_DURATION_S), f64::from(H3_MAX_DURATION_S))
+            as u32;
+        return (dur, aligned);
+    }
+    (H3_MAX_DURATION_S, H3_MAX_FRAMES)
 }
 
 /// Resolve H3 video canvas dimensions `(width, height)` on the 32px grid from arbitrary source
@@ -897,20 +920,6 @@ fn parse_pickup_request(
         .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n >= 1)
         .ok_or_else(|| "minimax-h3 `pickup.out_frame` must be an integer >= 1".to_owned())?;
-    let beats_from = match obj.get("beats_from").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => {
-            let b = v
-                .as_f64()
-                .ok_or_else(|| "minimax-h3 `pickup.beats_from` must be a number".to_owned())?;
-            if !b.is_finite() || b < 0.0 {
-                return Err(format!(
-                    "minimax-h3 `pickup.beats_from` ({b}) must be finite and >= 0"
-                ));
-            }
-            Some(b)
-        }
-    };
     Carry::new(default_carry_frames, true)
         .map_err(|e| format!("invalid pickup carry_frames: {e}"))?;
     Ok(PickupRequest {
@@ -918,7 +927,6 @@ fn parse_pickup_request(
         latents,
         own,
         out_frame,
-        beats_from,
         carry_frames: default_carry_frames,
     })
 }
@@ -1520,6 +1528,140 @@ impl MinimaxH3Request {
         }
 
         let mut warnings: Vec<String> = Vec::new();
+        let retake = if let Some(retake_val) = obj.get("retake").filter(|v| !v.is_null()) {
+            Some(parse_retake_request(
+                retake_val,
+                guide_video.as_ref(),
+                staged_inputs,
+            )?)
+        } else if entrypoint.eq_ignore_ascii_case("retake") {
+            let start_s = obj
+                .get("start_s")
+                .or_else(|| obj.get("start"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "minimax-h3/retake requires numeric `start_s`".to_owned())?;
+            let end_s = obj
+                .get("end_s")
+                .or_else(|| obj.get("end"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "minimax-h3/retake requires numeric `end_s`".to_owned())?;
+            validate_retake_bounds(start_s, end_s)?;
+            let source_video = obj
+                .get("video")
+                .or_else(|| obj.get("source_video"))
+                .filter(|v| !v.is_null())
+                .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "video"))
+                .transpose()?
+                .or_else(|| guide_video.clone())
+                .or_else(|| {
+                    lookup_staged_path(staged_inputs, "video.file")
+                        .or_else(|| lookup_staged_path(staged_inputs, "video"))
+                        .map(MediaSource::Staged)
+                });
+            let suffix_context = obj
+                .get("suffix_av_context")
+                .or_else(|| obj.get("suffix"))
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    parse_media_source(
+                        v,
+                        MediaKindHint::Binary,
+                        staged_inputs,
+                        "suffix_av_context",
+                    )
+                })
+                .transpose()?;
+            Some(RetakeRequest {
+                start_s,
+                end_s,
+                source_video,
+                suffix_context,
+            })
+        } else {
+            None
+        };
+
+        let explicit_frames = obj
+            .get("num_frames")
+            .or_else(|| obj.get("frames"))
+            .filter(|v| !v.is_null());
+        let explicit_duration_val = obj
+            .get("duration_s")
+            .or_else(|| obj.get("duration"))
+            .filter(|v| !v.is_null());
+        let explicit_duration = explicit_frames.is_some() || explicit_duration_val.is_some();
+        let (duration_s, num_frames) = if let Some(fv) = explicit_frames {
+            let raw_f = fv
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`num_frames`/`frames` must be a positive integer".to_owned())?;
+            let aligned = align_num_frames(raw_f).map_err(|e| e.to_string())?;
+            if aligned > H3_MAX_FRAMES {
+                return Err(format!(
+                    "minimax-h3 single-pass generation supports at most {H3_MAX_DURATION_S} s \
+                     ({H3_MAX_FRAMES} aligned frames), got {aligned} frames ({raw_f} requested); \
+                     use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
+                ));
+            }
+            let bounded = if aligned < H3_MIN_FRAMES {
+                warnings.push(format!(
+                    "requested {raw_f} frames is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
+                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+                ));
+                H3_MIN_FRAMES
+            } else {
+                aligned
+            };
+            let dur = bounded.div_ceil(H3_FPS).max(1);
+            (dur, bounded)
+        } else if let Some(v) = explicit_duration_val {
+            let d = v
+                .as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`duration_s` must be a positive number".to_owned())?;
+            if d == 0 || d > H3_MAX_DURATION_S {
+                return Err(format!(
+                    "minimax-h3 single-pass `duration_s` must be in 1..={H3_MAX_DURATION_S} \
+                     (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
+                ));
+            }
+            let aligned = frames_for_duration(d).map_err(|e| e.to_string())?;
+            let bounded = if aligned < H3_MIN_FRAMES {
+                warnings.push(format!(
+                    "requested duration {d} s is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
+                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+                ));
+                H3_MIN_FRAMES
+            } else {
+                aligned
+            };
+            (d, bounded)
+        } else if let Some(ref ret) = retake {
+            let start_f = (ret.start_s * f64::from(H3_FPS)).round() as u32;
+            let end_f = (ret.end_s * f64::from(H3_FPS)).round() as u32;
+            let span_f = end_f.saturating_sub(start_f).max(1);
+            let est = align_num_frames(span_f.saturating_add(RETAKE_PREFIX_FRAMES))
+                .map_err(|e| e.to_string())?;
+            if est > H3_MAX_FRAMES {
+                return Err(format!(
+                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({span_f} frames + \
+                     {RETAKE_PREFIX_FRAMES} prefix) exceeds single-pass ceiling ({H3_MAX_FRAMES} \
+                     frames / {H3_MAX_DURATION_S} s); narrow the retake range",
+                    ret.start_s, ret.end_s
+                ));
+            }
+            let bounded = est.max(H3_MIN_FRAMES);
+            let dur = bounded.div_ceil(H3_FPS).max(1);
+            (dur, bounded)
+        } else if is_plate_edit {
+            resolve_plate_default_frames(guide_video.as_ref())
+        } else {
+            let dur = H3_DEFAULT_DURATION_S;
+            let aligned = frames_for_duration(dur).map_err(|e| e.to_string())?;
+            (dur, aligned)
+        };
+
         let (references, synthesized_prompt) = if !parsed_refs.is_empty() || is_plate_edit {
             let mut story_refs: Vec<StoryReference> = parsed_refs
                 .iter()
@@ -1592,12 +1734,26 @@ impl MinimaxH3Request {
                 && !is_plate_edit
                 && continuation.is_none()
                 && pickup.is_none();
-            let enc = h3_story::encoder_prompt(is_fl2va, &call.prompt);
+            let enc = if is_fl2va {
+                h3_story::fl2va_prompt(
+                    &prompt,
+                    first_frame.is_some(),
+                    last_frame.is_some(),
+                    f64::from(duration_s),
+                )
+            } else {
+                h3_story::encoder_prompt(false, &call.prompt)
+            };
             (final_refs, enc)
         } else {
             let is_fl2va = continuation.is_none() && pickup.is_none();
             let base = if is_fl2va {
-                h3_story::fl2va_text(&prompt)
+                h3_story::fl2va_prompt(
+                    &prompt,
+                    first_frame.is_some(),
+                    last_frame.is_some(),
+                    f64::from(duration_s),
+                )
             } else {
                 let normalized = h3_story::normalize_prompt_headers(&prompt);
                 h3_story::encoder_prompt(false, &normalized)
@@ -1608,59 +1764,6 @@ impl MinimaxH3Request {
         let effective_prompt = match plate {
             Some(mode) => inject_plate_trigger_preserving_sections(&synthesized_prompt, mode),
             None => synthesized_prompt,
-        };
-
-        let retake = if let Some(retake_val) = obj.get("retake").filter(|v| !v.is_null()) {
-            Some(parse_retake_request(
-                retake_val,
-                guide_video.as_ref(),
-                staged_inputs,
-            )?)
-        } else if entrypoint.eq_ignore_ascii_case("retake") {
-            let start_s = obj
-                .get("start_s")
-                .or_else(|| obj.get("start"))
-                .and_then(Value::as_f64)
-                .ok_or_else(|| "minimax-h3/retake requires numeric `start_s`".to_owned())?;
-            let end_s = obj
-                .get("end_s")
-                .or_else(|| obj.get("end"))
-                .and_then(Value::as_f64)
-                .ok_or_else(|| "minimax-h3/retake requires numeric `end_s`".to_owned())?;
-            validate_retake_bounds(start_s, end_s)?;
-            let source_video = obj
-                .get("video")
-                .or_else(|| obj.get("source_video"))
-                .filter(|v| !v.is_null())
-                .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "video"))
-                .transpose()?
-                .or_else(|| guide_video.clone())
-                .or_else(|| {
-                    lookup_staged_path(staged_inputs, "video.file")
-                        .or_else(|| lookup_staged_path(staged_inputs, "video"))
-                        .map(MediaSource::Staged)
-                });
-            let suffix_context = obj
-                .get("suffix_av_context")
-                .or_else(|| obj.get("suffix"))
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    parse_media_source(
-                        v,
-                        MediaKindHint::Binary,
-                        staged_inputs,
-                        "suffix_av_context",
-                    )
-                })
-                .transpose()?;
-            Some(RetakeRequest {
-                start_s,
-                end_s,
-                source_video,
-                suffix_context,
-            })
-        } else {
-            None
         };
 
         let aspect_ratio = match obj.get("aspect_ratio") {
@@ -1708,89 +1811,6 @@ impl MinimaxH3Request {
             (w, h)
         } else {
             (default_w, default_h)
-        };
-
-        let explicit_frames = obj
-            .get("num_frames")
-            .or_else(|| obj.get("frames"))
-            .filter(|v| !v.is_null());
-        let explicit_duration = obj
-            .get("duration_s")
-            .or_else(|| obj.get("duration"))
-            .filter(|v| !v.is_null());
-        let (duration_s, num_frames) = if let Some(fv) = explicit_frames {
-            let raw_f = fv
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`num_frames`/`frames` must be a positive integer".to_owned())?;
-            let aligned = align_num_frames(raw_f).map_err(|e| e.to_string())?;
-            if aligned > H3_MAX_FRAMES {
-                return Err(format!(
-                    "minimax-h3 single-pass generation supports at most {H3_MAX_DURATION_S} s \
-                     ({H3_MAX_FRAMES} aligned frames), got {aligned} frames ({raw_f} requested); \
-                     use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
-                ));
-            }
-            let bounded = if aligned < H3_MIN_FRAMES {
-                warnings.push(format!(
-                    "requested {raw_f} frames is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
-                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
-                ));
-                H3_MIN_FRAMES
-            } else {
-                aligned
-            };
-            let dur = bounded.div_ceil(H3_FPS).max(1);
-            (dur, bounded)
-        } else if let Some(v) = explicit_duration {
-            let d = v
-                .as_u64()
-                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`duration_s` must be a positive number".to_owned())?;
-            if d == 0 || d > H3_MAX_DURATION_S {
-                return Err(format!(
-                    "minimax-h3 single-pass `duration_s` must be in 1..={H3_MAX_DURATION_S} \
-                     (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
-                ));
-            }
-            let aligned = frames_for_duration(d).map_err(|e| e.to_string())?;
-            let bounded = if aligned < H3_MIN_FRAMES {
-                warnings.push(format!(
-                    "requested duration {d} s is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
-                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
-                ));
-                H3_MIN_FRAMES
-            } else {
-                aligned
-            };
-            (d, bounded)
-        } else if let Some(ref ret) = retake {
-            let start_f = (ret.start_s * f64::from(H3_FPS)).round() as u32;
-            let end_f = (ret.end_s * f64::from(H3_FPS)).round() as u32;
-            let span_f = end_f.saturating_sub(start_f).max(1);
-            let est = align_num_frames(span_f.saturating_add(RETAKE_PREFIX_FRAMES))
-                .map_err(|e| e.to_string())?;
-            if est > H3_MAX_FRAMES {
-                return Err(format!(
-                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({span_f} frames + \
-                     {RETAKE_PREFIX_FRAMES} prefix) exceeds single-pass ceiling ({H3_MAX_FRAMES} \
-                     frames / {H3_MAX_DURATION_S} s); narrow the retake range",
-                    ret.start_s, ret.end_s
-                ));
-            }
-            let bounded = est.max(H3_MIN_FRAMES);
-            let dur = bounded.div_ceil(H3_FPS).max(1);
-            (dur, bounded)
-        } else if is_plate_edit {
-            // Preserve the full input plate duration up to MiniMax-H3's 15 s ceiling when the
-            // caller omits `duration_s` / `num_frames`; `plugin_video_exec` trims to the decoded
-            // plate length so >5 s plates are never silently truncated to 5 s.
-            (H3_MAX_DURATION_S, H3_MAX_FRAMES)
-        } else {
-            let dur = H3_DEFAULT_DURATION_S;
-            let aligned = frames_for_duration(dur).map_err(|e| e.to_string())?;
-            (dur, aligned)
         };
 
         let explicit_steps = obj
@@ -1891,6 +1911,7 @@ impl MinimaxH3Request {
             turbo,
             duration_s,
             num_frames,
+            explicit_duration,
             width,
             height,
             aspect_ratio,
@@ -1992,6 +2013,7 @@ impl MinimaxH3Request {
             turbo,
             duration_s,
             num_frames,
+            explicit_duration: true,
             width,
             height,
             aspect_ratio: None,
@@ -2086,9 +2108,6 @@ impl MinimaxH3Request {
         f.insert("has_pickup".into(), json!(self.pickup.is_some()));
         if let Some(ref pick) = self.pickup {
             f.insert("pickup_out_frame".into(), json!(pick.out_frame));
-            if let Some(bf) = pick.beats_from {
-                f.insert("pickup_beats_from".into(), json!(bf));
-            }
         }
         f.insert("has_retake".into(), json!(self.retake.is_some()));
         f.insert("lora_count".into(), json!(self.loras.len()));
@@ -2154,7 +2173,19 @@ impl MinimaxH3Request {
             }
         }
         self.refresh_canvas_from_media();
+        self.refresh_plate_frames_from_media();
         Ok(())
+    }
+
+    /// Re-probe a plate edit's 24 fps frame count once staged media paths are resolved so
+    /// Stage-2 admission plans the actual plate length (clamped to `H3_MIN_FRAMES..=H3_MAX_FRAMES`)
+    /// instead of assuming the 15 s (362-frame) worst case.
+    pub fn refresh_plate_frames_from_media(&mut self) {
+        if !self.explicit_duration && self.retake.is_none() && self.guide_video.is_some() {
+            let (dur, frames) = resolve_plate_default_frames(self.guide_video.as_ref());
+            self.duration_s = dur;
+            self.num_frames = frames;
+        }
     }
 
     pub fn refresh_canvas_from_media(&mut self) {
@@ -2478,27 +2509,17 @@ impl MinimaxH3UpscaleRequest {
 // ============================================================================
 
 /// Detect whether an incoming request targets the `orbit` (`orb360`) turntable orchestrator.
-pub fn is_orbit_request(application: &str, entrypoint: &str, payload: &Value) -> bool {
-    if application.to_ascii_lowercase().contains("orbit") {
+///
+/// Routes strictly by canonical catalog ID (`_/orbit`), built-in application ID (`orbit:app`),
+/// or exact entrypoint (`orbit`) — never by substring heuristics or payload flags.
+pub fn is_orbit_request(application: &str, entrypoint: &str) -> bool {
+    let app = application.trim();
+    if app.eq_ignore_ascii_case(cozy_model_catalog::models::orbit::SPEC.id)
+        || app.eq_ignore_ascii_case(cozy_model_catalog::models::orbit::SPEC.application)
+    {
         return true;
     }
-    let ep = entrypoint.trim().to_ascii_lowercase();
-    if matches!(ep.as_str(), "orbit" | "orb360" | "turntable" | "turn") || ep.contains("orbit") {
-        return true;
-    }
-    if let Some(obj) = payload.as_object() {
-        if obj.get("orbit").and_then(Value::as_bool) == Some(true) {
-            return true;
-        }
-        if obj
-            .get("mode")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("orbit"))
-        {
-            return true;
-        }
-    }
-    false
+    entrypoint.trim().eq_ignore_ascii_case("orbit")
 }
 
 /// Resolve default MiniMax-H3 canvas for an `orbit` turn from the subject image dimensions.
@@ -3181,10 +3202,6 @@ struct OrbitWireRequest {
     seed: Option<Value>,
     #[serde(default)]
     turbo: Option<Value>,
-    #[serde(default)]
-    orbit: Option<Value>,
-    #[serde(default)]
-    mode: Option<Value>,
 }
 
 /// Validate wire fields strictly and parse into [`MinimaxH3PreparedRequest`].
@@ -3205,7 +3222,7 @@ pub fn parse_minimax_h3_wire_request(
         reject_retired_h3_fields(obj)?;
     }
 
-    if is_orbit_request(application, entrypoint, &normalized) {
+    if is_orbit_request(application, entrypoint) {
         let _wire: OrbitWireRequest = serde_json::from_value(normalized.clone())
             .map_err(|e| format!("invalid orbit request: {e}"))?;
         let req = OrbitRequest::from_payload(&normalized, entrypoint, staged)?;
@@ -3391,8 +3408,6 @@ pub const MINIMAX_H3_ORBIT_WIRE_FIELDS: &[InputFieldSpec] = &[
     wf("height"),
     wf("seed"),
     wf("turbo"),
-    wf("orbit"),
-    wf("mode"),
 ];
 
 /// Return the accepted wire fields for any MiniMax-H3 (or Orbit) entrypoint.
@@ -3404,7 +3419,7 @@ pub fn wire_fields_for_h3_entrypoint(entrypoint: &str) -> Option<&'static [Input
         "upscale" | "regenerate" | "regenerate_2k" | "regenerate_shot" => {
             Some(MINIMAX_H3_UPSCALE_WIRE_FIELDS)
         }
-        "orbit" | "orb360" | "turntable" | "turn" => Some(MINIMAX_H3_ORBIT_WIRE_FIELDS),
+        "orbit" => Some(MINIMAX_H3_ORBIT_WIRE_FIELDS),
         "fl2va_segment" => Some(MINIMAX_H3_FL2VA_SEGMENT_WIRE_FIELDS),
         "ref2va_segment" => Some(MINIMAX_H3_REF2VA_SEGMENT_WIRE_FIELDS),
         _ => None,

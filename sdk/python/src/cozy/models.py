@@ -2069,7 +2069,6 @@ class MinimaxH3GeneratePickupTake(TypedDict, total=False):
 class MinimaxH3GeneratePickup(TypedDict, total=False):
     take: MinimaxH3GeneratePickupTake | MediaInput
     out_frame: int
-    beats_from: float | None
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):

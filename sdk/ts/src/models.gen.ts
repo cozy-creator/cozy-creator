@@ -1842,7 +1842,7 @@ export interface MinimaxH3GenerateRequest {
   steps?: number | null;
   carried_frames?: 22 | 39 | 56;
   seed?: number | null;
-  pickup?: null | { take: { latents?: null | ModelMediaInput; own?: boolean } | ModelMediaInput; out_frame: number; beats_from?: number | null };
+  pickup?: null | { take: { latents?: null | ModelMediaInput; own?: boolean } | ModelMediaInput; out_frame: number };
 }
 
 /** Request payload for `minimax-h3/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */

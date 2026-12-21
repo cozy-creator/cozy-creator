@@ -1527,8 +1527,6 @@ pub struct MinimaxH3GeneratePickupTake {
 pub struct MinimaxH3GeneratePickup {
     pub take: MediaOr<MinimaxH3GeneratePickupTake>,
     pub out_frame: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beats_from: Option<f64>,
 }
 
 /// Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.

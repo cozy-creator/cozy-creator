@@ -2540,7 +2540,6 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
     };
     let pkg_short = normalize_pkg_short(package);
     let mut external_packages: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
-    let is_orbit_pkg = pkg_short == "orbit";
 
     let callee_priority = |parent_name: &str, callee_fn: &str| -> u8 {
         let p = parent_name.to_ascii_lowercase();
@@ -2615,17 +2614,15 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         }
 
         // Collect GPU callees transitively from `calls` (same-package AND cross-package built-in
-        // callees like `orbit` -> `minimax-h3::render_shot` -> `ref2va_segment`, cycle-safe via
-        // `visited`). Direct calls preserve their CEL `needs` rule (which references the parent's
-        // request schema); statically disabled direct calls (`needs: "false"`) are skipped.
+        // callees like `orbit` -> `minimax-h3::ref2va_segment`, cycle-safe via `visited`).
+        // Direct calls preserve their CEL `needs` rule (which references the parent's request
+        // schema); statically disabled direct calls (`needs: "false"`) are skipped.
         let mut collected: Vec<(String, Vec<Value>, Option<String>)> = Vec::new();
         let mut visited: HashSet<(String, String)> =
             HashSet::from([(pkg_short.clone(), parent_name.clone())]);
         let mut queue: std::collections::VecDeque<(String, Value, bool)> =
             std::collections::VecDeque::new();
         queue.push_back((pkg_short.clone(), entry.clone(), true));
-
-        let is_orbit_parent = is_orbit_pkg || parent_name.eq_ignore_ascii_case("orbit");
 
         while let Some((cur_pkg_short, cur, is_direct)) = queue.pop_front() {
             let Some(calls) = cur.get("calls").and_then(Value::as_array) else {
@@ -2635,12 +2632,6 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 let call_pkg = call.get("package").and_then(Value::as_str).unwrap_or_default();
                 let call_fn = call.get("function").and_then(Value::as_str).unwrap_or_default();
                 if call_fn.is_empty() {
-                    continue;
-                }
-                // `orbit` always renders under `matlowai/orb360@0.1.1` on MiniMax-H3's
-                // reference-conditioned `ref2va_segment` (`transformer_ref` + `ref2va_turbo`);
-                // skip `fl2va_segment` so `orbit/orbit` never pulls an unused 21 GB `transformer`.
-                if is_orbit_parent && call_fn == "fl2va_segment" {
                     continue;
                 }
                 let target_pkg_short = if call_pkg.is_empty() {

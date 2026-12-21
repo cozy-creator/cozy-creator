@@ -1,4 +1,15 @@
-//! Single-field prompt normalization and Ref2VA prompt synthesis for MiniMax-H3.
+//! Single-field prompt normalization and Ref2VA/Base prompt synthesis for MiniMax-H3.
+//!
+//! Upstream templates & rules:
+//! - Base (T2VA / I2VA / FL2VA / L2VA): `MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc`
+//!   `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md` (`integrated_multimodal_description:`,
+//!   `overall_soundscape:`, `non_diegetic_music:`, plus keyframe alignment instructions).
+//! - Full-reference (Ref2VA): `MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc`
+//!   `docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (6 colon-terminated sections).
+//!
+//! Cozy-specific shorthand: bracketed section headers such as `[summary]` and
+//! `[detailed_description]` are Cozy's own input shorthand (not upstream syntax); they are
+//! accepted gracefully and normalized to canonical upstream colon-terminated labels.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,6 +20,26 @@ use crate::ref2va::{
     RefKind,
 };
 
+/// Upstream source citation for MiniMax-H3's T2VA / I2VA / FL2VA / L2VA prompt guide.
+pub const UPSTREAM_BASE_GUIDE_REF: &str =
+    "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc:docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md";
+
+/// Upstream source citation for MiniMax-H3's Ref2VA 6-section prompt guide.
+pub const UPSTREAM_REF_GUIDE_REF: &str =
+    "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc:docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md";
+
+/// Canonical upstream base-mode core fields (`VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.2).
+pub const BASE_SECTIONS: [&str; 3] = [
+    "integrated_multimodal_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+];
+
+/// Verbatim upstream I2VA first-frame instruction (`VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.1).
+pub const I2VA_ALIGNMENT_INSTRUCTION: &str =
+    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.";
+
+/// Canonical upstream Ref2VA 6-section headers (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` §1).
 pub const STORY_SECTIONS: [&str; 6] = [
     "subject_definitions",
     "summary",
@@ -190,8 +221,9 @@ pub fn starts_with_section_header(text: &str) -> bool {
         .is_some()
 }
 
-/// Normalize `[section]` bracket headers and `integrated_multimodal_description:` into canonical
-/// Ref2VA `<section>:` headers without dropping user text or touching `[Shot N]` / `[task]` tags.
+/// Normalize Cozy's `[section]` bracket shorthand and upstream `integrated_multimodal_description:`
+/// into canonical Ref2VA `<section>:` headers without dropping user text or touching `[Shot N]` /
+/// `[task]` tags.
 pub fn normalize_prompt_headers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
@@ -217,7 +249,59 @@ pub fn normalize_prompt_headers(text: &str) -> String {
     out
 }
 
-/// Final text passed to H3's Qwen3-VL encoder: appends `non_diegetic_music` `N/A` when absent.
+/// Return the highest `[Shot N]` number present in `text`, defaulting to `1` for single-shot prose.
+pub fn final_shot_index(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut max_shot = 1usize;
+    for start in find_shot_markers(text, 0, text.len()) {
+        let mut j = start + 5;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        let d0 = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if let Ok(n) = text[d0..j].parse::<usize>()
+            && n > max_shot
+        {
+            max_shot = n;
+        }
+    }
+    max_shot
+}
+
+/// Build the verbatim upstream keyframe alignment instruction line from
+/// `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §2.1 for I2VA / FL2VA / L2VA (`None` for T2VA).
+pub fn keyframe_alignment_instruction(
+    has_first_frame: bool,
+    has_last_frame: bool,
+    final_shot: usize,
+    duration_s: f64,
+) -> Option<String> {
+    let n = final_shot.max(1);
+    let dur = if duration_s.is_finite() && duration_s > 0.0 {
+        duration_s
+    } else {
+        5.0
+    };
+    match (has_first_frame, has_last_frame) {
+        (false, false) => None,
+        (true, false) => Some(I2VA_ALIGNMENT_INSTRUCTION.to_owned()),
+        (true, true) => Some(format!(
+            "How the reference pictures align with the target video \u{2014} \
+             Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; \
+             Picture 2 (from Shot {n}) aligns with the {dur:.2}-second mark of the target video."
+        )),
+        (false, true) => Some(format!(
+            "How the reference pictures align with the target video \u{2014} \
+             <Picture 1> (from [Shot {n}]) aligns with the {dur:.2}-second mark of the target video."
+        )),
+    }
+}
+
+/// Final text passed to H3's Qwen3-VL encoder: appends `non_diegetic_music` `N/A` when absent
+/// (guarding against invented background score per `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §4.7).
 pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
     if prompt.to_ascii_lowercase().contains("non_diegetic_music")
         || parse_sections(prompt).contains_key("non_diegetic_music")
@@ -229,26 +313,49 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
     if trimmed.is_empty() { line.to_owned() } else { format!("{trimmed}\n\n{line}") }
 }
 
-/// Format a single-field T2VA / FL2VA prompt, stripping Ref2VA-only headings and defaulting absent
-/// `audio:` and `non_diegetic_music:` lines to `N/A`.
+/// Format a single-field base prompt (T2VA / I2VA / FL2VA / L2VA) using upstream
+/// `docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md`:
+/// - Emits the verbatim I2VA / FL2VA / L2VA keyframe alignment instruction line (unless already
+///   present in `text`) using the final `[Shot N]` index and effective `duration_s` (`S.SS`).
+/// - Normalizes Cozy's `[summary]` / `[detailed_description]` / `[overall_soundscape]` bracket
+///   shorthand into canonical upstream colon syntax (`integrated_multimodal_description:`,
+///   `overall_soundscape:`, `non_diegetic_music:`).
+/// - Never forces `overall_soundscape: N/A` (or non-upstream `audio: N/A`) when no explicit
+///   soundscape header is given, since upstream reserves `N/A` strictly for explicit user requests
+///   for complete silence; diegetic audio written in prose is preserved while `non_diegetic_music: N/A`
+///   remains the default guard against unrequested background score.
+pub fn fl2va_prompt(
+    text: &str,
+    has_first_frame: bool,
+    has_last_frame: bool,
+    duration_s: f64,
+) -> String {
+    let stripped = strip_ref2va_headings(text);
+    let (existing_inst, rest) = split_alignment_instruction(&stripped);
+    let body = if rest.is_empty() || has_imd_header(rest) || starts_with_base_audio_header(rest) {
+        rest.to_owned()
+    } else {
+        format!("integrated_multimodal_description: {rest}")
+    };
+    let inst_owned = existing_inst.map(str::to_owned).or_else(|| {
+        keyframe_alignment_instruction(
+            has_first_frame,
+            has_last_frame,
+            final_shot_index(text),
+            duration_s,
+        )
+    });
+    let combined = match (inst_owned, body.is_empty()) {
+        (Some(inst), true) => inst,
+        (Some(inst), false) => format!("{inst}\n\n{body}"),
+        (None, _) => body,
+    };
+    encoder_prompt(true, &combined)
+}
+
+/// Format a single-field T2VA prompt (shorthand for [`fl2va_prompt`] without keyframes).
 pub fn fl2va_text(text: &str) -> String {
-    let mut body = strip_ref2va_headings(text).trim().to_owned();
-    if !has_soundscape_header(&body) {
-        body = if body.is_empty() {
-            "audio: N/A".to_owned()
-        } else if let Some(m) = parse_sections(&body).get("non_diegetic_music").copied() {
-            let prefix = body[..m.header_start].trim_end();
-            let suffix = &body[m.header_start..];
-            if prefix.is_empty() {
-                format!("audio: N/A\n\n{suffix}")
-            } else {
-                format!("{prefix}\n\naudio: N/A\n\n{suffix}")
-            }
-        } else {
-            format!("{}\n\naudio: N/A", body.trim_end())
-        };
-    }
-    encoder_prompt(true, &body)
+    fl2va_prompt(text, false, false, 0.0)
 }
 
 /// Resolve single-field prompt references and synthesize the canonical 6-section Ref2VA prompt
@@ -536,14 +643,16 @@ pub fn segment_call(
 
     let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
     let summary_add = if has_summary { String::new() } else { format!("[{tag}]") };
-    let soundscape_add = if has_soundscape_header(&work) { "" } else { "N/A" };
+    // Per upstream `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §4.6 ("Use `N/A` only when the user
+    // explicitly requests complete silence"), never synthesize `overall_soundscape:\nN/A` when
+    // the prompt omits an explicit soundscape section — leave diegetic audio to prose while
+    // keeping explicit user/Orbit `overall_soundscape: N/A` lines intact.
     let prompt = fill_sections(
         &work,
         &[
             ("subject_definitions", defs.as_str()),
             ("summary", summary_add.as_str()),
             ("retention_analysis", rets.as_str()),
-            ("overall_soundscape", soundscape_add),
         ],
     );
     SegmentCall { prompt, references: used, warnings }
@@ -1046,14 +1155,37 @@ fn strip_ref2va_headings(text: &str) -> String {
     out
 }
 
-fn has_soundscape_header(text: &str) -> bool {
+fn split_alignment_instruction(body: &str) -> (Option<&str>, &str) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (None, "");
+    }
+    let (first_line, rest) = match trimmed.find('\n') {
+        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+        None => (trimmed, ""),
+    };
+    let clean = first_line.strip_suffix('\r').unwrap_or(first_line).trim();
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("for the target video,")
+        || lower.starts_with("how the reference pictures align with the target video")
+    {
+        (Some(clean), rest.trim_start())
+    } else {
+        (None, trimmed)
+    }
+}
+
+fn has_imd_header(text: &str) -> bool {
     text.lines().any(|raw| {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        parse_section_line(line).is_some_and(|p| p.canonical == "overall_soundscape")
-            || line.trim_start_matches([' ', '\t'])
-                .split_once(':')
-                .is_some_and(|(h, _)| h.trim_end_matches([' ', '\t']).eq_ignore_ascii_case("audio"))
+        parse_section_line(raw.strip_suffix('\r').unwrap_or(raw)).is_some_and(|p| p.is_imd)
     })
+}
+
+fn starts_with_base_audio_header(text: &str) -> bool {
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| parse_section_line(l.strip_suffix('\r').unwrap_or(l)))
+        .is_some_and(|p| matches!(p.canonical, "overall_soundscape" | "non_diegetic_music"))
 }
 
 #[cfg(test)]
@@ -1087,18 +1219,97 @@ mod tests {
         assert!(!starts_with_section_header("[reference generation] foo"));
         assert!(!starts_with_section_header("- summary: bulleted"));
 
+        // Cozy `[summary]` shorthand normalizes into upstream `integrated_multimodal_description:`
+        // without injecting `audio: N/A` or `overall_soundscape: N/A`.
         assert_eq!(
             fl2va_text("[summary]\nA quiet mountain lake at dusk."),
-            "A quiet mountain lake at dusk.\n\naudio: N/A\n\nnon_diegetic_music: N/A"
+            "integrated_multimodal_description: A quiet mountain lake at dusk.\n\nnon_diegetic_music: N/A"
         );
         assert_eq!(
             fl2va_text("[Shot 1] Wet cobblestones.\n\nnon_diegetic_music: Solo cello."),
-            "[Shot 1] Wet cobblestones.\n\naudio: N/A\n\nnon_diegetic_music: Solo cello."
+            "integrated_multimodal_description: [Shot 1] Wet cobblestones.\n\nnon_diegetic_music: Solo cello."
         );
         assert_eq!(encoder_prompt(true, "A quiet lake"), "A quiet lake\n\nnon_diegetic_music: N/A");
         assert_eq!(encoder_prompt(false, "A quiet lake"), "A quiet lake\n\nnon_diegetic_music:\nN/A");
         let already = "A quiet lake\n\nNon-Diegetic Music:\nSoft piano";
         assert_eq!(encoder_prompt(false, already), already);
+    }
+
+    #[test]
+    fn t2va_i2va_fl2va_l2va_upstream_templates_and_no_silence_override() {
+        // 1. T2VA with diegetic audio in prose NEVER emits `audio: N/A` or `overall_soundscape: N/A`.
+        let t2va = fl2va_prompt(
+            "[Shot 1] Live-action coastal cliff with waves crashing on rocks under mist.",
+            false,
+            false,
+            5.0,
+        );
+        assert_eq!(
+            t2va,
+            "integrated_multimodal_description: [Shot 1] Live-action coastal cliff with waves crashing on rocks under mist.\n\nnon_diegetic_music: N/A"
+        );
+        assert!(!t2va.contains("audio: N/A"));
+        assert!(!t2va.contains("overall_soundscape"));
+
+        // 2. I2VA emits verbatim upstream first-frame instruction line + core colon fields.
+        let i2va = fl2va_prompt(
+            "[Shot 1] The woman in <Picture 1> listens to waves crashing on rocks.",
+            true,
+            false,
+            5.0,
+        );
+        assert_eq!(
+            i2va,
+            format!(
+                "{I2VA_ALIGNMENT_INSTRUCTION}\n\n\
+                 integrated_multimodal_description: [Shot 1] The woman in <Picture 1> listens to waves crashing on rocks.\n\n\
+                 non_diegetic_music: N/A"
+            )
+        );
+        assert!(!i2va.contains("audio: N/A"));
+        assert!(!i2va.contains("overall_soundscape"));
+
+        // 3. FL2VA emits verbatim upstream first+last alignment line using final Shot N & S.SS.
+        let fl2va = fl2va_prompt(
+            "[Shot 1] Cyclist lifts umbrella as rain patters. [Shot 2] At 00:04.000, she steps under the canopy.",
+            true,
+            true,
+            8.0,
+        );
+        assert!(fl2va.starts_with(
+            "How the reference pictures align with the target video \u{2014} \
+             Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; \
+             Picture 2 (from Shot 2) aligns with the 8.00-second mark of the target video.\n\n\
+             integrated_multimodal_description: [Shot 1]"
+        ));
+        assert!(fl2va.ends_with("\n\nnon_diegetic_music: N/A"));
+        assert!(!fl2va.contains("audio: N/A"));
+        assert!(!fl2va.contains("overall_soundscape"));
+
+        // Already-canonical upstream FL2VA prompt is idempotent (no duplicate instruction/header).
+        assert_eq!(fl2va_prompt(&fl2va, true, true, 8.0), fl2va);
+
+        // 4. L2VA emits verbatim upstream last-frame alignment line with S.SS.
+        let l2va = fl2va_prompt(
+            "[Shot 1] Intact glass tips off the counter and shatters.",
+            false,
+            true,
+            6.0,
+        );
+        assert!(l2va.starts_with(
+            "How the reference pictures align with the target video \u{2014} \
+             <Picture 1> (from [Shot 1]) aligns with the 6.00-second mark of the target video.\n\n\
+             integrated_multimodal_description: [Shot 1]"
+        ));
+        assert!(!l2va.contains("audio: N/A"));
+        assert!(!l2va.contains("overall_soundscape"));
+
+        // 5. Explicit user silence (`overall_soundscape: N/A`) IS preserved verbatim.
+        let silent = fl2va_text("[Shot 1] Empty vacuum of space.\n\noverall_soundscape: N/A");
+        assert_eq!(
+            silent,
+            "integrated_multimodal_description: [Shot 1] Empty vacuum of space.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A"
+        );
     }
 
     #[test]
@@ -1109,20 +1320,49 @@ mod tests {
             StoryReference::new("Unused", StoryReferenceKind::Prop),
         ];
         let call = segment_call(
-            "[summary]\n<Theo> on <Dock>.\n\n[integrated_multimodal_description]\n[Shot 1] <Theo> (S1) waves on <Dock>.",
+            "[summary]\n<Theo> on <Dock>.\n\n[integrated_multimodal_description]\n[Shot 1] <Theo> (S1) waves on <Dock> as waves crashing on rocks echo below.",
             &refs,
             &SegmentCallOptions { keyframes: true, ..Default::default() },
         );
         assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
         assert_eq!(call.references.len(), 3);
         let p = &call.prompt;
-        let pos: Vec<usize> = STORY_SECTIONS.iter().map(|s| p.find(&format!("{s}:")).expect(s)).collect();
+        let present = [
+            "subject_definitions",
+            "summary",
+            "retention_analysis",
+            "detailed_description",
+            "non_diegetic_music",
+        ];
+        let pos: Vec<usize> = present.iter().map(|s| p.find(&format!("{s}:")).expect(s)).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]));
         assert!(p.contains("<Audio 1> is the voice-timbre reference for <Theo> (S1)."));
         assert!(p.contains("[keyframe completion + reference generation + audio reference]"));
         assert!(p.contains(&format!("<Theo>: {KEEP_LOOK_RETENTION}")));
-        assert!(p.contains("overall_soundscape:\nN/A"));
+        assert!(!p.contains("overall_soundscape:\nN/A"));
+        assert!(!p.contains("overall_soundscape: N/A"));
+        assert!(!p.contains("audio: N/A"));
         assert!(p.contains("non_diegetic_music:\nN/A"));
+
+        // Explicit `overall_soundscape:` (diegetic or explicit silence) keeps all 6 sections ordered.
+        let with_sound = segment_call(
+            "[summary]\n<Theo> on <Dock>.\n\n[detailed_description]\n[Shot 1] <Theo> walks.\n\noverall_soundscape:\nWaves crashing on rocks.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        let pos6: Vec<usize> = STORY_SECTIONS
+            .iter()
+            .map(|s| with_sound.prompt.find(&format!("{s}:")).expect(s))
+            .collect();
+        assert!(pos6.windows(2).all(|w| w[0] < w[1]));
+        assert!(with_sound.prompt.contains("Waves crashing on rocks."));
+
+        let explicit_silence = segment_call(
+            "detailed_description:\n[Shot 1] <Theo> on <Dock>.\n\noverall_soundscape:\nN/A",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(explicit_silence.prompt.contains("overall_soundscape:\nN/A"));
 
         let plate_refs = vec![
             StoryReference::new("Plate", StoryReferenceKind::AnchorVideo),
@@ -1155,7 +1395,11 @@ mod tests {
             &[StoryReference::new("Song", StoryReferenceKind::Audio)],
             &SegmentCallOptions::default(),
         );
-        assert!(aud.references.is_empty() && aud.prompt.contains("audio: N/A"));
+        assert!(aud.references.is_empty());
+        assert!(aud.prompt.contains("integrated_multimodal_description:"));
+        assert!(aud.prompt.contains("non_diegetic_music: N/A"));
+        assert!(!aud.prompt.contains("audio: N/A"));
+        assert!(!aud.prompt.contains("overall_soundscape"));
     }
 
     #[test]

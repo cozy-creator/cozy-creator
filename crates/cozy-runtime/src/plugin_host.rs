@@ -4538,20 +4538,42 @@ mod tests {
         assert!(!f3.is_excluded_adapter_slot("detailing_lora"));
 
         // 3. Declarative entrypoint alias hook (`minimax-h3` + `orbit`, None on others).
+        // Routes strictly by catalog ID (`_/orbit`), built-in app ID (`orbit:app`), or exact
+        // entrypoint (`orbit`) — never by substring heuristics or payload flags.
+        assert_eq!(
+            h3.resolve_entrypoint_alias("_/orbit", "generate", &json!({})),
+            Some("orbit")
+        );
         assert_eq!(
             h3.resolve_entrypoint_alias("orbit:app", "generate", &json!({})),
             Some("orbit")
         );
         assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"orbit": true})),
+            h3.resolve_entrypoint_alias("h3:app", "orbit", &json!({})),
             Some("orbit")
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("acme/orbital-cam", "generate", &json!({})),
+            None
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"orbit": true})),
+            None
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"mode": "orbit"})),
+            None
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("h3:app", "turntable", &json!({})),
+            None
         );
         assert_eq!(
             h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"prompt": "cat"})),
             None
         );
         assert_eq!(
-            f3.resolve_entrypoint_alias("orbit:app", "generate", &json!({"orbit": true})),
+            f3.resolve_entrypoint_alias("_/orbit", "orbit", &json!({})),
             None
         );
 
