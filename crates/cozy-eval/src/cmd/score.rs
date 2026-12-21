@@ -622,6 +622,11 @@ impl ScoreArgs {
                                         }
                                     }
                                 } else if !ref_imgs.is_empty() {
+                                    if (item.track == EvalTrack::ImageEdit || item.expect_scene_change)
+                                        && cozy_eval::metrics::edit_probe::verbatim_input_copy(&ref_imgs, &out_img)
+                                    {
+                                        row.extra_metrics.insert("verbatim_input_copy".into(), 1.0);
+                                    }
                                     row.copy_paste = worst_copy_paste_across_refs(
                                         &ref_imgs, &out_img, &cp_cfg,
                                     )?;
@@ -772,6 +777,11 @@ impl ScoreArgs {
             protocol.dinov2_backend = dinov2.backend_label().to_owned();
         }
         protocol.metric_impls = registry.impl_versions();
+        protocol.metric_impls.insert("edit_copy".into(), "exact-rgb-or-judge@1".into());
+        protocol.metric_impls.insert("ocr_exact".into(), "disjoint-spans@1".into());
+        if dinov2_scorer.is_some() {
+            protocol.metric_impls.insert("dinov2_resize".into(), "hf-bit-floor@1".into());
+        }
 
         let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
         let gate = evaluate_gate(

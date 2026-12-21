@@ -9,9 +9,9 @@
 //! 2. **Exact structural & perceptual metrics on unaligned and aligned grids:** PSNR (dB),
 //!    Wang-2004 luminance SSIM, 5-scale MS-SSIM, and mean / p95 CIE76 L*a*b* ΔE against every
 //!    supplied source/reference image.
-//! 3. **Anti-copy-paste / ignored-edit guard:** flags `is_copy_paste = true` whenever SSIM >= 0.97
+//! 3. **Similarity diagnostic:** flags `is_copy_paste = true` whenever SSIM >= 0.97
 //!    or mean CIE76 Lab ΔE < 2.5 against *any* reference image (on either the raw or aligned grid),
-//!    preventing ignored edits or verbatim reference pastes from gaming identity/SSIM metrics.
+//!    including legitimate small edits. This heuristic cannot establish edit failure.
 //! 4. **Unchanged-region preservation & blur detector (ED-1 / ED-2 / R2 / R7):** measures fraction
 //!    of pixels changed outside the edit mask (`ΔE > 5.0`), background Lab ΔE (mean & p95), and
 //!    the Laplacian variance sharpness ratio `laplacian_var(output) / laplacian_var(source)` to
@@ -30,6 +30,15 @@ use crate::metrics::ssim::{
     compute_ssim_luma,
 };
 use crate::{EvalError, Result};
+
+/// An unchanged RGB source is direct evidence of an ignored edit. Global SSIM,
+/// color distance and preservation outside a mask are diagnostics. A VLM can
+/// separately detect an ignored edit even if re-encoding changed the bytes.
+pub fn verbatim_input_copy(references: &[RgbImage], output: &RgbImage) -> bool {
+    references.iter().any(|r| {
+        r.width == output.width && r.height == output.height && r.data == output.data
+    })
+}
 
 /// Default luminance SSIM threshold at or above which an output counts as a copy-paste of a
 /// reference image.
