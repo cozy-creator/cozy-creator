@@ -327,7 +327,7 @@ struct LoadedConstruction {
     /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
     application: String,
     /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
-    /// `Load` or matched via `api::builtins::find_by_application`).
+    /// `Load` or matched via `crate::describe::by_application`).
     package_interface: Option<Value>,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
@@ -2155,9 +2155,9 @@ fn resolve_binding_app_and_interface(
     let package_interface = from_file
         .or_else(|| {
             (!application.is_empty())
-                .then(|| api::builtins::find_by_application(&application))
+                .then(|| crate::describe::by_application(&application))
                 .flatten()
-                .map(|b| b.interface_value())
+                .map(|spec| spec.to_package_manifest_json())
         })
         .or_else(|| fallback_iface.cloned());
 
@@ -3509,8 +3509,8 @@ impl ExecutorSession {
                 }
             };
             self.package_interface = Some(doc);
-        } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
-            self.package_interface = Some(builtin.interface_value());
+        } else if let Some(spec) = crate::describe::by_application(&self.application) {
+            self.package_interface = Some(spec.to_package_manifest_json());
         }
         let wasm_path = start
             .wasm_module
@@ -9955,7 +9955,7 @@ fn send_child_cancel<W: Write>(
     )
 }
 
-/// Resolve a `call-builtin` target strictly against `api::builtins::all()`.
+/// Resolve a `call-builtin` target strictly against the packages this runtime serves.
 ///
 /// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
 /// rejecting any non-builtin or internal callable so a `.wasm` guest can never escape the
@@ -9971,8 +9971,8 @@ pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, Stri
                 "invalid call-builtin target {target:?}; expected `<module>:<export>`"
             ));
         }
-        for builtin in api::builtins::all() {
-            let doc = builtin.interface_value();
+        for spec in crate::describe::packages() {
+            let doc = spec.to_package_manifest_json();
             for entry in api::interface::entrypoints(&doc) {
                 if api::interface::internal(entry) {
                     continue;
@@ -9996,12 +9996,12 @@ pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, Stri
             ));
         }
     };
-    let Some(builtin) = api::builtins::find(&pkg) else {
+    let Some(spec) = crate::describe::by_name(&pkg) else {
         return Err(format!(
             "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
         ));
     };
-    let doc = builtin.interface_value();
+    let doc = spec.to_package_manifest_json();
     for entry in api::interface::entrypoints(&doc) {
         if api::interface::internal(entry) {
             continue;
@@ -10096,7 +10096,7 @@ fn write_text_spool_doc(
 fn is_llm_application(app: &str) -> bool {
     let t = app.trim();
     if t.is_empty() { return false; }
-    if let Some(b) = api::builtins::find_by_application(t) { return b.runtime == api::builtins::BuiltinRuntime::Llm; }
+    if let Some(spec) = crate::describe::by_application(t) { return spec.runtime == cozy_plugin_spec::RuntimeKind::NativeLlm; }
     let lc = t.to_ascii_lowercase();
     lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
 }

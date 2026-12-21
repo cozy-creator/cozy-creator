@@ -1,6 +1,8 @@
 //! `--describe` (cr-426): every package this runtime's model crates serve, read from their static
 //! declarations only. It starts no device and reads no weights, environment or network.
 
+use std::sync::OnceLock;
+
 use cozy_plugin_spec::ModelSpec;
 use serde_json::{Value, json};
 
@@ -24,6 +26,32 @@ fn entry(spec: &ModelSpec) -> Value {
 pub(crate) fn document(registry: &PluginRegistry) -> String {
     let packages: Vec<Value> = registry.packages().into_iter().map(entry).collect();
     json!({ "format": FORMAT, "packages": packages }).to_string()
+}
+
+/// Every package this runtime serves, sorted by id.
+pub(crate) fn packages() -> &'static [&'static ModelSpec] {
+    static PACKAGES: OnceLock<Vec<&'static ModelSpec>> = OnceLock::new();
+    PACKAGES.get_or_init(|| PluginRegistry::default_builtin().packages())
+}
+
+/// A served package by canonical name, short name, versioned ref or alias.
+pub(crate) fn by_name(name: &str) -> Option<&'static ModelSpec> {
+    packages()
+        .iter()
+        .copied()
+        .find(|spec| spec.matches_id(name))
+}
+
+/// A served package by worker application (`flux_2:app`); only `module:attribute` strings match.
+pub(crate) fn by_application(application: &str) -> Option<&'static ModelSpec> {
+    let wanted = application.trim();
+    if !wanted.contains(':') {
+        return None;
+    }
+    packages()
+        .iter()
+        .copied()
+        .find(|spec| spec.application.eq_ignore_ascii_case(wanted))
 }
 
 #[cfg(test)]
@@ -98,5 +126,22 @@ mod tests {
                 b.package
             );
         }
+    }
+
+    #[test]
+    fn runtime_lookups_resolve_every_name_as_builtins_does() {
+        for b in api::builtins::all() {
+            let mut names: Vec<String> = b.aliases.iter().map(|a| (*a).to_owned()).collect();
+            names.push(b.shown());
+            names.push(format!("{}@{}", b.package.to_ascii_uppercase(), b.release));
+            for name in &names {
+                assert_eq!(by_name(name).map(|s| s.id), Some(b.package), "{name}");
+            }
+            assert_eq!(by_application(b.application).map(|s| s.id), Some(b.package));
+            let upper = b.application.to_ascii_uppercase();
+            assert_eq!(by_application(&upper).map(|s| s.id), Some(b.package));
+        }
+        assert!(by_name("nonexistent-model").is_none());
+        assert!(by_application("flux_2").is_none());
     }
 }
