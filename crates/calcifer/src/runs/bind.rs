@@ -512,6 +512,23 @@ impl Binder<'_> {
                 self.place(&parts, value)?;
                 continue;
             }
+            // Catch a structured JSON prompt object passed with `=` before `mentions(raw)` treats
+            // `<a1>` inside the JSON text as a project mention and silently stores it as a string.
+            if !structured
+                && self
+                    .callable
+                    .field(&key)
+                    .is_some_and(|field| matches!(field.ty.plain(), Type::Prompt(_)))
+                && looks_like_structured_prompt_json(raw)
+            {
+                return Err(usage(
+                    "prompt_needs_structured_operator",
+                    format!(
+                        "`{key}=…` received a JSON prompt object as a plain string; use `{key}:=<json>` so its `text` and `references` are parsed."
+                    ),
+                )
+                .remedy(format!("Rewrite `{key}=…` as `{key}:=…`.")));
+            }
             // A mention is the project's box, which its binder fills.
             if !structured && !crate::project::graph::mentions(raw).is_empty() {
                 self.document.insert(key, Value::String(raw.to_owned()));
@@ -530,20 +547,7 @@ impl Binder<'_> {
                 })?
             } else {
                 match self.callable.field(&key) {
-                    Some(field) => {
-                        if matches!(field.ty.plain(), Type::Prompt(_))
-                            && looks_like_structured_prompt_json(raw)
-                        {
-                            return Err(usage(
-                                "prompt_needs_structured_operator",
-                                format!(
-                                    "`{key}=…` received a JSON prompt object as a plain string; use `{key}:=<json>` so its `text` and `references` are parsed."
-                                ),
-                            )
-                            .remedy(format!("Rewrite `{key}=…` as `{key}:=…`.")));
-                        }
-                        self.typed(field, raw)?
-                    }
+                    Some(field) => self.typed(field, raw)?,
                     None => Value::String(raw.to_owned()),
                 }
             };
