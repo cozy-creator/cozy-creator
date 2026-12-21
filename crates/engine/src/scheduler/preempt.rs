@@ -571,10 +571,15 @@ mod tests {
         assert!(c.apply(Tick(14), Event::SubmitJob(same_worker)).is_empty() && !c.is_job_suspended(JobId(1)));
         // (b) Ordinary Normal job queues without preempting.
         assert!(c.apply(Tick(15), Event::SubmitJob(job(3, JobPriority::Normal, "flux2", vec![1], 0))).is_empty() && !c.is_job_suspended(JobId(1)));
-        // (c) Borrower exceeding node host RAM budget (65 GiB > 64 GiB) refuses preemption cleanly.
+        // (c) Borrower exceeding node host RAM budget (65 GiB > 64 GiB) fails upfront without preempting!
         let mut huge_llm = job(4, JobPriority::Interactive, "qwen4-huge", vec![1], 0);
         (huge_llm.independent_borrower_path, huge_llm.per_rank_host_ram_bytes) = (true, 65 * GIB);
-        assert!(c.apply(Tick(16), Event::SubmitJob(huge_llm)).is_empty() && !c.is_job_suspended(JobId(1)));
+        let huge_cmds = c.apply(Tick(16), Event::SubmitJob(huge_llm));
+        assert!(
+            huge_cmds.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(4), reason } if reason.contains("insufficient host RAM")))
+                && !huge_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. } | Command::DispatchGangRank { .. }))
+                && !c.is_job_suspended(JobId(1))
+        );
         // (d) Live reported host RAM usage (56 GiB pinned) blocks a 16 GiB interactive LLM (56 + 16 > 64).
         let _ = c.apply(Tick(17), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 56 * GIB, ..Default::default() } });
         let mut llm16 = job(5, JobPriority::Interactive, "qwen4", vec![1], 0);

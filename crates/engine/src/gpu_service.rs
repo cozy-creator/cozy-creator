@@ -4676,7 +4676,13 @@ impl Pool {
                             .get(&run_id)
                             .is_ok_and(|rec| !rec.state.terminal() && rec.cancel_actor.is_none())
                         {
-                            let code = if reason.contains("no live GPU") { "gpu_lost" } else { "scheduler_failed" };
+                            let code = if reason.contains("no live GPU") {
+                                "gpu_lost"
+                            } else if reason.contains("insufficient host RAM") {
+                                "insufficient_host_ram"
+                            } else {
+                                "scheduler_failed"
+                            };
                             let _ = engine_cb.fail_unstarted(&run_id, code, reason);
                         }
                         if let Some(calls) = &calls_cb {
@@ -5430,19 +5436,45 @@ impl Pool {
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         if let Some(ref g) = grant {
-            // P1-11 / #5158: surgically reclaim only enough idle resident VRAM on the granted GPU
-            // BEFORE launching the standalone worker, leaving warm models resident when both fit.
+            // P1-11 / #5158: surgically reclaim idle resident VRAM (and clean host-RAM weight
+            // caches when host pressure exceeds budget) on the granted GPU BEFORE launching the
+            // standalone worker, leaving warm models resident when both fit in VRAM and host RAM.
             let keep_env = (is_llm && !uses_custom_gpu).then_some(plan.executor.as_str());
-            let incoming_bytes = if keep_env.is_some_and(|env| self.has_standalone_env_on(start, env)) {
+            let reusing_warm_llm =
+                keep_env.is_some_and(|env| self.has_standalone_env_on(start, env));
+            let incoming_bytes = if reusing_warm_llm {
                 0
             } else {
                 plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref())
+            };
+            let incoming_host_bytes = if reusing_warm_llm {
+                0
+            } else {
+                self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref())
+            };
+            let host_limit = self.host_budget.total_budget_bytes();
+            let host_pressure = host_limit > 0
+                && incoming_host_bytes > 0
+                && g.primary_gpu().is_some_and(|gpu| {
+                    self.scheduler
+                        .gpu_status_overlays()
+                        .get(gpu)
+                        .is_some_and(|ov| {
+                            ov.host_ram_used_bytes > 0
+                                && ov.host_ram_used_bytes.saturating_add(incoming_host_bytes)
+                                    > host_limit
+                        })
+                });
+            let evict_target = if host_pressure {
+                EvictTarget::All
+            } else {
+                EvictTarget::FitIncoming(incoming_bytes)
             };
             let (evicted_llm, released_perm) = self.evict_idle_for_grant(
                 g,
                 None,
                 keep_env,
-                EvictTarget::FitIncoming(incoming_bytes),
+                evict_target,
                 false,
             );
             if released_perm > 0 || evicted_llm > 0 {
@@ -9081,8 +9113,8 @@ if __name__ == "__main__":
         assert!(!same_int.independent_borrower_path);
         let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         let llm_small = pool.build_job_spec(&engine, &accept("r-llm-ok", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 8 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
-        assert!(llm_small.independent_borrower_path && llm_small.per_rank_host_ram_bytes == 10 * GIB);
-        let llm_huge = pool.build_job_spec(&engine, &accept("r-llm-oom", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 100 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
+        assert!(llm_small.independent_borrower_path && llm_small.per_rank_host_ram_bytes == 2 * GIB);
+        let llm_huge = pool.build_job_spec(&engine, &accept("r-llm-oom", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 146 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
         assert!(llm_huge.independent_borrower_path && llm_huge.per_rank_host_ram_bytes == 125 * GIB);
 
         // Drive all specs built by production `build_job_spec` through `Core`:
@@ -9135,8 +9167,8 @@ if __name__ == "__main__":
         assert!(s_core.apply(Tick(12), Event::SubmitJob(same_int.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
         // (b) Ordinary non-interactive job queues without preempting.
         assert!(s_core.apply(Tick(13), Event::SubmitJob(normal_w1)).is_empty() && !s_core.is_job_suspended(single_victim.id));
-        // (c) Live reported host RAM exhaustion (120 GiB) blocks a 10 GiB interactive LLM.
-        let _ = s_core.apply(Tick(14), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 120 * GIB, ..Default::default() } });
+        // (c) Live reported host RAM exhaustion (127 GiB) blocks a 2 GiB interactive LLM (127 + 2 > 128).
+        let _ = s_core.apply(Tick(14), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 127 * GIB, ..Default::default() } });
         assert!(s_core.apply(Tick(15), Event::SubmitJob(llm_small.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
         // (d) Once live host RAM drops to 2 GiB, `llm_small` preempts the 1-GPU victim (even with 128 GiB reservation!), completes BEFORE RestoreLender, and restores!
         let sus = s_core.apply(Tick(16), Event::ResidencyReport { gpu: g0.clone(), worker_incarnation: 1, residency: executor_api::GpuResidency { gpu: g0.clone(), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() } });

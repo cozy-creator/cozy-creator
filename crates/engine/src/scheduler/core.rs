@@ -151,7 +151,9 @@ impl Core {
             }
         }
         for (g, r) in &self.gpus {
-            if r.is_live() && r.nvml_free.is_some() && !active_gpus.contains(g) && !reset_idle_gpus.contains(g) {
+            let idle_reclaimable = reset_idle_gpus.contains(g)
+                && matches!(r.state, GpuState::Healthy { .. } | GpuState::DrainingForGang { .. });
+            if r.is_live() && r.nvml_free.is_some() && !active_gpus.contains(g) && !idle_reclaimable {
                 total = total.saturating_add(r.host_used);
             }
         }
@@ -228,6 +230,33 @@ impl Core {
             },
             Event::SubmitJob(mut spec) => if !self.queued.contains_key(&spec.id) && !self.running.contains_key(&spec.id) {
                 if spec.enqueued_at.0 == 0 { spec.enqueued_at = at; }
+                if self.host_budget_limit_bytes > 0 {
+                    let widths = self.effective_widths(&spec);
+                    let fits_host_budget = widths.iter().any(|&w| {
+                        spec.per_rank_host_ram_bytes
+                            .saturating_mul(u64::from(w))
+                            .saturating_add(spec.shared_slab_bytes)
+                            <= self.host_budget_limit_bytes
+                    });
+                    if !widths.is_empty() && !fits_host_budget {
+                        const MIB: u64 = 1 << 20;
+                        let min_w = widths[0];
+                        let required_bytes = spec
+                            .per_rank_host_ram_bytes
+                            .saturating_mul(u64::from(min_w))
+                            .saturating_add(spec.shared_slab_bytes);
+                        cmds.push(Command::FailJob {
+                            job_id: spec.id,
+                            reason: format!(
+                                "insufficient host RAM: job requires {} MiB (width {}) but node host RAM budget is {} MiB",
+                                required_bytes.div_ceil(MIB),
+                                min_w,
+                                self.host_budget_limit_bytes / MIB,
+                            ),
+                        });
+                        return cmds;
+                    }
+                }
                 self.queued.insert(spec.id, QueuedEntry { spec, skips: 0 }); self.pump(at, &mut cmds);
             },
             Event::PlanFailed { job_id, reason } => { self.abort_queued_job(at, job_id, &reason, &mut cmds); self.pump_all(at, &mut cmds); }
@@ -481,10 +510,13 @@ impl Core {
             }
         }
     }
+    /// Check host-RAM fit for placing `spec` at width `w` onto `target_gpus`.
+    /// When `target_gpus` are idle (`GpuState::Healthy` / `DrainingForGang`), their clean
+    /// worker host cache is reclaimed before the incoming job (including standalone LLMs)
+    /// loads; busy/suspended GPUs are never excluded (`committed_host_ram_with`).
     pub(super) fn host_ram_fits_on_gpus(&self, spec: &JobSpec, target_gpus: &[PhysicalGpuId], w: usize) -> bool {
         let delta = slab_key_for(spec).filter(|k| !self.shared_slabs.contains_key(k)).map_or(0, |_| spec.shared_slab_bytes);
-        let reset = if spec.independent_borrower_path { &[][..] } else { target_gpus };
-        self.committed_host_ram_excluding(Some(spec.id), reset)
+        self.committed_host_ram_excluding(Some(spec.id), target_gpus)
             .saturating_add(spec.per_rank_host_ram_bytes.saturating_mul(w as u64))
             .saturating_add(delta)
             <= self.host_budget_limit_bytes
@@ -504,7 +536,7 @@ impl Core {
     }
     fn compute_dispatch_host_credit(&self, spec: &JobSpec, gang_gpus: &[PhysicalGpuId], yielding_victim: Option<JobId>) -> u64 {
         if self.host_budget_limit_bytes == 0 { return 0; }
-        let reset = if spec.independent_borrower_path { &[][..] } else { gang_gpus };
+        let reset = if yielding_victim.is_some() { &[][..] } else { gang_gpus };
         let other = self.committed_host_ram_with(Some(spec.id), yielding_victim, reset);
         let per_rank_cap = self.host_budget_limit_bytes.saturating_sub(other) / (gang_gpus.len().max(1) as u64);
         spec.effective_host_ram_credit_bytes().min(per_rank_cap).max(spec.per_rank_host_ram_bytes)
@@ -1076,5 +1108,83 @@ mod tests {
         assert!(exit_cmds.iter().any(|x| matches!(x, Command::SpawnWorker { gpu: g, next_incarnation: 3 } if *g == gpu(0))));
         let _ = c.apply(Tick(10), Event::WorkerRegistered { gpu: gpu(0), worker_incarnation: 3, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
         assert_eq!(c.gpu_state(&gpu(0)), Some(&GpuState::Healthy { idle_since: Tick(10) }));
+    }
+
+    #[test]
+    fn llm_idle_gpu_host_cache_dispatches_immediately_and_oversized_host_ram_fails_upfront() {
+        const MIB: u64 = 1 << 20;
+
+        // 1. nagyunn repro: 1x 32 GiB RTX 5090 + 22 GiB host budget (~29.3 GiB cgroup RAM * 75%).
+        //    Even when idle GPU-0 reports 16 GiB warm host weight cache, Qwen4 35B-A3B (~6.4 GiB
+        //    spillover + overhead) dispatches immediately without deadlocking in queue!
+        let mut nagyunn = boot(1, PairwiseTopology::SingleGpu, 32, 22);
+        let _ = nagyunn.apply(Tick(2), Event::ResidencyReport {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            residency: GpuResidency {
+                gpu: gpu(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 28 * GIB,
+                varena_reclaimable_bytes: 4 * GIB,
+                host_ram_used_bytes: 16 * GIB,
+                ..Default::default()
+            },
+        });
+        let mut qwen4 = job(10, JobPriority::Interactive, "qwen4-35b-a3b", vec![1]);
+        qwen4.independent_borrower_path = true;
+        qwen4.per_rank_vram_bytes = 24 * GIB;
+        qwen4.per_rank_host_ram_bytes = 6 * GIB + 410 * MIB;
+        let d_qwen = nagyunn.apply(Tick(3), Event::SubmitJob(qwen4));
+        assert_eq!(dispatched(&d_qwen), vec![JobId(10)]);
+        assert_eq!(nagyunn.queued_len(), 0);
+
+        // 2. PRO-46 repro: 6 GiB GPU cap + 32 GiB container (24 GiB host budget). 32B Q8
+        //    requiring 37.5 GiB host RAM fails upfront via Command::FailJob (zero queue deadlock!).
+        let mut pro46 = boot(1, PairwiseTopology::SingleGpu, 6, 24);
+        let mut q8_32b = job(20, JobPriority::Interactive, "qwen-32b-q8", vec![1]);
+        q8_32b.independent_borrower_path = true;
+        q8_32b.per_rank_vram_bytes = 4 * GIB;
+        q8_32b.per_rank_host_ram_bytes = 37 * GIB + 512 * MIB;
+        let fail_cmds = pro46.apply(Tick(4), Event::SubmitJob(q8_32b));
+        assert!(fail_cmds.iter().any(|x| matches!(
+            x,
+            Command::FailJob { job_id: JobId(20), reason }
+                if reason.contains("insufficient host RAM")
+                    && reason.contains("38400 MiB")
+                    && reason.contains("24576 MiB")
+        )));
+        assert_eq!((pro46.queued_len(), pro46.running_len()), (0, 0));
+
+        // 3. Busy GPU host_used is NEVER ignored: 2-GPU node (22 GiB host budget) where GPU-1 is
+        //    actively running with 16 GiB live host_used and GPU-0 is idle with 12 GiB warm cache.
+        //    Incoming 7 GiB LLM must wait while busy GPU-1 holds 16 GiB (16 + 7 > 22) and
+        //    dispatch onto idle GPU-0 as soon as GPU-1's live host_used drops to 2 GiB!
+        let mut dual = boot(2, PairwiseTopology::PcieOnly, 32, 22);
+        let mut bg = job(30, JobPriority::Normal, "flux2", vec![1]);
+        bg.preferred_gpus = vec![gpu(1)];
+        assert_eq!(dispatched(&dual.apply(Tick(5), Event::SubmitJob(bg))), vec![JobId(30)]);
+        let _ = dual.apply(Tick(6), Event::ResidencyReport {
+            gpu: gpu(1),
+            worker_incarnation: 1,
+            residency: GpuResidency { gpu: gpu(1), local_ordinal: 1, worker_incarnation: 1, nvml_free_bytes: 16 * GIB, host_ram_used_bytes: 16 * GIB, ..Default::default() },
+        });
+        let _ = dual.apply(Tick(7), Event::ResidencyReport {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 28 * GIB, host_ram_used_bytes: 12 * GIB, ..Default::default() },
+        });
+        let mut llm7 = job(31, JobPriority::Normal, "qwen4", vec![1]);
+        llm7.independent_borrower_path = true;
+        llm7.per_rank_host_ram_bytes = 7 * GIB;
+        assert!(dual.apply(Tick(8), Event::SubmitJob(llm7)).is_empty());
+        assert_eq!(dual.queued_len(), 1);
+        let drop_cmds = dual.apply(Tick(9), Event::ResidencyReport {
+            gpu: gpu(1),
+            worker_incarnation: 1,
+            residency: GpuResidency { gpu: gpu(1), local_ordinal: 1, worker_incarnation: 1, nvml_free_bytes: 28 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() },
+        });
+        assert_eq!(dispatched(&drop_cmds), vec![JobId(31)]);
+        assert_eq!(dual.queued_len(), 0);
     }
 }

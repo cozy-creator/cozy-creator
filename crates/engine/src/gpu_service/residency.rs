@@ -297,9 +297,14 @@ impl Pool {
     }
 
     /// Minimum working host-RAM overhead (2 GiB) reserved on top of a standalone `cozy-llama`
-    /// checkpoint's stored weight bytes for GGUF staging, KV/context buffers, and `llama.cpp`
-    /// runtime heap (`MG-1`, D2).
+    /// checkpoint's CPU-resident/offloaded weight bytes for GGUF staging, KV/context buffers,
+    /// and `llama.cpp` runtime heap (`MG-1`, D2).
     const COZY_LLAMA_MIN_HOST_OVERHEAD_BYTES: u64 = 2 * (1 << 30);
+
+    /// Conservative GPU VRAM headroom (2 GiB) reserved for CUDA/Metal driver context,
+    /// `llama.cpp` compute scratch, and KV cache when estimating how much of an LLM's weights
+    /// offload onto the GPU (`MG-1`, D2).
+    const COZY_LLAMA_VRAM_HEADROOM_BYTES: u64 = 2 * (1 << 30);
 
     /// Total CPU-resident encoded tensor bytes (e.g. Qwen4 PLE embedding tables) across `plan`'s
     /// eager slots, memoized by `plan.id`.
@@ -346,8 +351,10 @@ impl Pool {
     }
 
     /// Estimated host-RAM footprint (bytes) of an isolated standalone `cozy-llama` process
-    /// serving `plan` (`NativeExecutor::Llm(_)`), including BOTH GPU-eligible weights and
-    /// CPU-resident PLE tables plus 25% (min 2 GiB) runtime headroom (`MG-1`, D2).
+    /// serving `plan` (`NativeExecutor::Llm(_)`): counts CPU weight spillover
+    /// (`plan_gpu_bytes(plan)` minus the largest eligible GPU's offload capacity) plus
+    /// always-CPU-resident PLE tables, plus 25% (min 2 GiB) runtime headroom (`MG-1`, D2,
+    /// matching `executor_api::admit_llm_offload`).
     pub(super) fn plan_llm_host_ram_bytes(
         &self,
         plan: &Plan,
@@ -356,13 +363,35 @@ impl Pool {
         if !matches!(native, Some(crate::native_executor::NativeExecutor::Llm(_))) {
             return 0;
         }
-        let total_weight_bytes =
-            plan_gpu_bytes(plan).saturating_add(self.plan_llm_cpu_resident_bytes(plan));
-        if total_weight_bytes == 0 {
+        let gpu_weight_bytes = plan_gpu_bytes(plan);
+        let cpu_resident_bytes = self.plan_llm_cpu_resident_bytes(plan);
+        if gpu_weight_bytes.saturating_add(cpu_resident_bytes) == 0 {
             return 0;
         }
-        let overhead = (total_weight_bytes / 4).max(Self::COZY_LLAMA_MIN_HOST_OVERHEAD_BYTES);
-        total_weight_bytes.saturating_add(overhead)
+        let gpu_offload_cap = if plan.degree == 0 {
+            0
+        } else {
+            let max_effective_vram = self
+                .devices
+                .iter()
+                .filter_map(|dev| {
+                    let total = memory::row(&dev.entry, &self.config.inventory)
+                        .map_or(0, |r| r.memory_bytes);
+                    let eff = match self.config.gpu_memory_limit.filter(|&l| l > 0) {
+                        Some(cap) if total > 0 => total.min(cap),
+                        Some(cap) => cap,
+                        None => total,
+                    };
+                    (eff > 0).then_some(eff)
+                })
+                .max()
+                .unwrap_or(0);
+            max_effective_vram.saturating_sub(Self::COZY_LLAMA_VRAM_HEADROOM_BYTES)
+        };
+        let cpu_offload = gpu_weight_bytes.saturating_sub(gpu_offload_cap);
+        let cpu_total = cpu_offload.saturating_add(cpu_resident_bytes);
+        let overhead = (cpu_total / 4).max(Self::COZY_LLAMA_MIN_HOST_OVERHEAD_BYTES);
+        cpu_total.saturating_add(overhead)
     }
 
     /// Maximum optional per-rank host-RAM credit ceiling (bytes) for a Strassen (`cozy-runtime`)
@@ -520,5 +549,93 @@ mod tests {
             Some(vec!["model-b".to_owned()])
         );
         pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn plan_llm_host_ram_bytes_accounts_for_gpu_offload_pro46_and_conservative_fallback() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let llm = crate::native_executor::NativeExecutor::Llm(PathBuf::from("/bin/cozy-llama"));
+        let make_plan = |degree: u32, bytes: u64| Plan {
+            id: format!("p-{degree}-{bytes}"),
+            construction: format!("c-{degree}-{bytes}"),
+            executor: String::new(),
+            executor_binary: None,
+            installation: "m".into(),
+            generation: "gen".into(),
+            entrypoint: "ask".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "qwen4:app".into(),
+                    ..Binding::default()
+                },
+                lane: "q4_k_m".into(),
+                precision: "q4_k_m".into(),
+                selected_encoded_bytes: bytes,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree,
+        };
+        let gpu_row = |vram_bytes: u64| crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "RTX 5090".into(),
+            device_uuid: "GPU-rtx5090-0".into(),
+            driver_version: "570.0".into(),
+            memory_bytes: vram_bytes,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        };
+
+        // 1. nagyunn repro: Qwen4 35B-A3B (34.4 GiB) on 32 GiB RTX 5090 (30 GiB offload cap) ->
+        //    ~4.4 GiB CPU spillover + 2 GiB overhead = ~6.4 GiB (NOT 43 GiB!).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg_5090: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("cfg");
+        cfg_5090.inventory = vec![gpu_row(32 * GIB)];
+        let pool_5090 = Pool::new(&dir.path().join("pool-5090"), cfg_5090.clone(), store.clone())
+            .expect("pool 5090");
+        let qwen4_weights = 34 * GIB + 410 * MIB;
+        let qwen4_host = pool_5090.plan_llm_host_ram_bytes(&make_plan(1, qwen4_weights), Some(&llm));
+        assert_eq!(qwen4_host, 6 * GIB + 410 * MIB);
+        // Full-fit 24 GiB LLM on 32 GiB RTX 5090 reserves only the 2 GiB minimum host overhead.
+        assert_eq!(
+            pool_5090.plan_llm_host_ram_bytes(&make_plan(1, 24 * GIB), Some(&llm)),
+            2 * GIB
+        );
+        // Deviceless (degree == 0) stays conservative and counts full weights + 25%.
+        assert_eq!(
+            pool_5090.plan_llm_host_ram_bytes(&make_plan(0, 34 * GIB), Some(&llm)),
+            42 * GIB + 512 * MIB
+        );
+
+        // 2. PRO-46 repro: 32B Q8 (34 GiB) under 6 GiB GPU cap (4 GiB offload cap) ->
+        //    30 GiB CPU spillover + 7.5 GiB overhead = 37.5 GiB (> 32 GiB container budget).
+        let mut cfg_6g = cfg_5090;
+        cfg_6g.gpu_memory_limit = Some(6 * GIB);
+        let pool_6g = Pool::new(&dir.path().join("pool-6g"), cfg_6g, store.clone()).expect("pool 6g");
+        let pro46_host = pool_6g.plan_llm_host_ram_bytes(&make_plan(1, 34 * GIB), Some(&llm));
+        assert_eq!(pro46_host, 37 * GIB + 512 * MIB);
+        assert!(pro46_host > 32 * GIB);
+
+        // 3. Unknown/empty inventory (effective_vram == 0): conservative fallback (gpu_offload_cap = 0).
+        let cfg_unknown: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("cfg");
+        let pool_unknown =
+            Pool::new(&dir.path().join("pool-unknown"), cfg_unknown, store).expect("pool unknown");
+        assert_eq!(
+            pool_unknown.plan_llm_host_ram_bytes(&make_plan(1, 34 * GIB), Some(&llm)),
+            42 * GIB + 512 * MIB
+        );
+
+        pool_5090.stop().expect("stop pool 5090");
+        pool_6g.stop().expect("stop pool 6g");
+        pool_unknown.stop().expect("stop pool unknown");
     }
 }
