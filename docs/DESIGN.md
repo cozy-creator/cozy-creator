@@ -27,7 +27,7 @@ This document is the single authoritative architectural reference for Cozy Creat
 ## Table of Contents
 
 1. [Executive Architecture & Invariants (The 7 Single-Authority Pillars)](#1-executive-architecture--invariants-the-7-single-authority-pillars)
-2. [Strassen v1 Developer API, Single-Declaration Schemas & `ModelPlugin` Stack](#2-strassen-v1-developer-api-single-declaration-schemas--modelplugin-stack)
+2. [Strassen v1 model authoring and the current plugin stack](#2-strassen-v1-model-authoring-and-the-current-plugin-stack)
 3. [Two-Tier Kernel ABI, Precision Isolation & Digest-Pinned Delivery](#3-two-tier-kernel-abi-precision-isolation--digest-pinned-delivery)
 4. [Unified VRAM Management (`varena::GpuMemoryManager`)](#4-unified-vram-management-varenagpumemorymanager)
 5. [Single-Writer TensorFS & `.cozytensors` Storage](#5-single-writer-tensorfs--cozytensors-storage)
@@ -119,9 +119,35 @@ Every Rust file allowed to write `unsafe` across the entire workspace falls into
 
 ---
 
-## 2. Strassen v1 Developer API, Single-Declaration Schemas & `ModelPlugin` Stack
+## 2. Strassen v1 model authoring and the current plugin stack
 
 > *Implemented across `cr-402`, `cr-405`–`cr-410`, `cr-415`, `cr-416`, `cr-419`, `cr-420`.*
+
+### Target interface for new model authors · design only
+
+Use the [model authoring contract](https://github.com/cozy-creator/tracker/blob/master/design/strassen-model-authoring.md) for the next migration. Sections 2.1 onward describe existing machinery and evidence at their cited revisions. The two-function interface and generated bindings are planned. Design approval does not start the deferred execution pilot (D17 static planning, which replaces the D1 planning in §2.4 model by model) or change release gates.
+
+The smallest model crate contains `Cargo.toml` and `src/lib.rs`. Its ordinary author writes a typed entrypoint for the public operation and a forward function for the network. A simple operation can inline the math into its entrypoint. Helpers, configuration types, explicit state, additional public operations and tests can grow with the actual model. No separate schema file, tensor inventory, author-written plugin, dry-run implementation, kernel list or training strategy is required.
+
+| Who owns it | One place to change the behavior |
+|---|---|
+| Model author | Named weight uses, tensor operations, true mathematical constraints, sampling, conditioning and typed input/output behavior |
+| Package tooling | Derive static input and output schemas and registration from those declarations. Project the lightweight catalog, CLI, Canvas and SDKs without linking model execution into metadata readers. Preserve public IDs, aliases, slots and independent package releases. |
+| TensorFS and conversion tools | Normalize external names once. Preserve logical tensor identity through packing and quantization. The caller supplies conversion policy independently. A saved adapter names the targets to apply. |
+| Strassen | Bind weights and validate dimensions and semantics. Record each concrete tensor stage from the same forward definition used for execution. Resolve kernels, workspace, layout and dependencies before launch. |
+| Engine and varena | Choose a feasible placement, own grants and device memory, drain on cancellation and confirm release before crediting reuse. |
+
+An entrypoint can run a host loop and call shared stages. Planning must never re-execute media reads, sample randomness, mutate a shared state cache or emit a result. Plan each reachable execution regime or enforce a checked bound with re-admission at a safe transition. Execute the selected list eagerly or by capture and replay of that list. Changing a layout, precision, adapter, state capacity or device must invalidate any incompatible binding.
+
+For the first Qwen Image slice, prove a change in one weight name or projection shape affects both planning and execution. Keep failure diagnostics, block residency sizes, timing limits and copy fences when [retiring the second block description](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-424-retire-shadow-block-graphs.md). Run an edit and a prefix-reuse control. Preserve existing paths for unmigrated models. Migrate a multi-GPU model only with 2- and 4-GPU parity against its current path. See [cr-402](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-402-strassen-v2-core-and-model-plugin-api.md) and [cr-423](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-423-model-owned-catalog.md).
+
+### Resolving a native package and its checkpoint
+
+Keep public package identity, the chosen callable, stored weights and binary identity separate. The typed public schema is normalized once for binding and description. An explicit native selection names a permitted implementation. Use the current catalog and its slot declarations for unambiguous native transformer bindings. A mismatched primary weight set must refuse before execution. Preserve special handling for shared trunks and separately supplied companion models until each role has its own binding test. Raw checkpoint inspection and unidentified imports still need recognition logic. Never use a foreign class string or an arbitrary repository URL as authority to load executable code.
+
+For a composed adapter view, resolve the exact canonical tensor first. Use a base-layer alias only where the composition declares that convention. Read shape, encoding, payload and planning data from the same physical key. Record incomplete or ambiguous target coverage. Two explicitly different adapter identities cannot supply opposite factors of a single update. External format names and configuration are useful for import and faithful export. Keep model semantics such as RoPE, normalization and tokenizer choices even when the original framework is absent.
+
+The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 
