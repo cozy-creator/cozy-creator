@@ -17,9 +17,10 @@ use cozy_plugin_spec::{
     PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{LoraDelta, LoraSet};
+use strassen::adapter::{LoraDelta, LoraSet, canonicalize_module_key};
 use strassen::author::{
-    AuthorError, MemoryWeightResolver, WeightResolver, decode_f32_slice, encode_f32_slice,
+    AuthorError, MemoryWeightResolver, WeightResolver, checkpoint_weight_encoding, decode_f32_slice,
+    encode_f32_slice, read_checkpoint_weight,
 };
 use strassen::ctx::StepCtx;
 use strassen::diffusion::{FlowMatchShift, TimestepSchedule, f32_to_bf16_bits, img2img_init};
@@ -46,7 +47,6 @@ use strassen_model::{
     VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
     decode_staged_image_rgb,
 };
-use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
@@ -311,9 +311,7 @@ impl WeightByteSource for KleinWeightSource {
         let base_bytes = match &self.base {
             BaseWeightStore::Checkpoint { checkpoint, component, key_map } => {
                 let phys = key_map.get(key).map(String::as_str).unwrap_or(key);
-                checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
-                    context: format!("checkpoint.read({component}/{phys})"), detail: e.to_string(),
-                })?
+                read_checkpoint_weight(checkpoint, component, phys)?
             }
             BaseWeightStore::Memory(map) => map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
                 slot: slot.to_owned(), key: key.to_owned(),
@@ -388,12 +386,7 @@ fn build_checkpoint_source(
     let cfg = Flux3KleinConfig::from_component(comp)?;
     let (mut resolver, mut key_map, mut encodings) = (MemoryWeightResolver::new(), BTreeMap::new(), BTreeMap::new());
     for t in &comp.tensors {
-        let encoding = match t.dtype {
-            CozyDtype::F32 => WeightEncoding::F32,
-            CozyDtype::F16 => WeightEncoding::F16,
-            CozyDtype::BF16 => WeightEncoding::Bf16,
-            _ => continue,
-        };
+        let Some(encoding) = checkpoint_weight_encoding(t).map_err(map_author_err)? else { continue };
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
         resolver.insert_shaped("model", &t.key, shape.clone(), encoding).map_err(map_author_err)?;
         key_map.insert(t.key.clone(), t.key.clone());
@@ -681,6 +674,16 @@ impl ModelSession for Flux3KleinSession {
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
+        // LoRAs merge into the weight's values on the host; a quantized weight's bytes are not those.
+        let quantized = |m: &String| {
+            let w = self.resolver.resolve("model", &format!("{}.weight", canonicalize_module_key(m)));
+            w.is_ok_and(|w| !w.encoding.is_dense())
+        };
+        if let Some(m) = loras.touched_modules().iter().find(|m| quantized(m)) {
+            return Err(ModelError::Weights(format!(
+                "a LoRA on quantized weight '{m}.weight' is not supported yet; use the bf16 lane"
+            )));
+        }
         let _ = self.engine.sync_compute();
         *self.loras.write().unwrap_or_else(|e| e.into_inner()) = loras;
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
@@ -1297,5 +1300,63 @@ mod normalize_and_noise_tests {
         let g1 = prep.geometry.as_ref().unwrap();
         assert!(g1.width > g1.height);
         assert_eq!(g1.reference_tokens, (g1.width / FLUX3_PATCH_PX) * (g1.height / FLUX3_PATCH_PX));
+    }
+}
+
+#[cfg(test)]
+mod quant_lane_tests {
+    use strassen::SmArch;
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+    use tensorfs::format::{Body, ClassRef, Component, Dtype, Encoding, Header, Metadata, Part, Tensor};
+    use tensorfs::store::Store;
+
+    use super::*;
+
+    /// #5305 MF4: an int8.convrot block linear is registered as int8 at its packed size and served as its
+    /// stored parts. It used to be registered as BF16 and decoded on the host on every load.
+    #[test]
+    fn checkpoint_keeps_quantized_weights_encoded_and_refuses_a_lora_merge() {
+        let (module, n, k) = ("single_transformer_blocks.0.attn.to_q", 256usize, 256usize);
+        let key = format!("{module}.weight");
+        let scale: Vec<u8> = (0..n).flat_map(|_| 0.01f32.to_le_bytes()).collect();
+        let mut chunk = vec![3u8; n * k];
+        chunk.extend_from_slice(&scale);
+        let part = |role: &str, dtype, shape: Vec<u64>, offset: usize, length: usize| Part {
+            role: role.into(), dtype, shape, chunk: 0, offset: offset as u64, length: length as u64,
+        };
+        let parts = vec![
+            part("weight", Dtype::I8, vec![n as u64, k as u64], 0, n * k),
+            part("scale", Dtype::F32, vec![n as u64], n * k, n * 4),
+        ];
+        let body = Body::Encoded { encoding: Encoding::int8_convrot(256), parts };
+        let tensor = Tensor { key: key.clone(), dtype: Dtype::BF16, shape: vec![n as u64, k as u64], body };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunks = vec![store.put_bytes(&chunk).unwrap()];
+        let class = ClassRef::new("flux3", "1", "Klein");
+        let comp = Component { name: "transformer".into(), class, tensors: vec![tensor], ..Default::default() };
+        let header = Header::new(chunks, None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint_by_digest(&header_ref.sha256).unwrap());
+
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let (cfg, resolver, source) = build_checkpoint_source(ck, "transformer", Arc::clone(&loras)).unwrap();
+        let meta = resolver.resolve("model", &key).unwrap();
+        assert_eq!(meta.encoding, WeightEncoding::Int8);
+        assert_eq!(Some(meta.bytes), WeightEncoding::Int8.device_bytes(&[n, k]));
+        let served = source.load_weight_bytes("model", &key).unwrap();
+        assert_eq!(served.len() as u64, meta.bytes);
+        assert_eq!((&served[..n * k], &served[n * k..]), (&chunk[..n * k], &scale[..]));
+
+        // A host LoRA merge needs the weight's values: refused when the LoRA is set, not dequantized.
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut session =
+            Flux3KleinSession::from_source(engine, cfg, resolver, source, loras, "fp".into(), DType::Bf16, false);
+        let delta =
+            LoraLayerDelta::new(module, k, n, 1, 1.0, vec![0.0; k], vec![0.0; n], None, LoraFormat::StandardLora)
+                .unwrap();
+        let adapter = LoraAdapter::from_layers("l", LoraFormat::StandardLora, 1.0, vec![delta]);
+        let err = session.set_loras(Arc::new(LoraSet::empty().with_adapter(adapter))).unwrap_err();
+        assert!(err.to_string().contains("quantized weight"), "{err}");
     }
 }

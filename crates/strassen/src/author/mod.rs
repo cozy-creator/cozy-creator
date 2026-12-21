@@ -14,10 +14,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
 pub mod net;
 pub mod pipeline;
 pub mod tiling;
 
+pub use checkpoint::{checkpoint_weight_encoding, read_checkpoint_weight};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,

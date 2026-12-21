@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use strassen::author::{
     AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver,
-    WeightSlot, decode_f32_slice, encode_f32_slice,
+    WeightSlot, checkpoint_weight_encoding, decode_f32_slice, encode_f32_slice,
+    read_checkpoint_weight,
 };
 use strassen::ctx::StepCtx;
 use strassen::diffusion::f32_to_bf16_bits;
@@ -38,7 +39,6 @@ use strassen_components::vae::qwen_image::{
     DecodedImage, QwenImage21Vae, RowStripConfig, postprocess_decoded_nchw_f32,
     preprocess_rgba8_to_nchw_f32,
 };
-use tensorfs::format::{Body, Dtype as CozyDtype};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
@@ -612,39 +612,24 @@ impl Qwen2WeightStore {
         let mut key_map = BTreeMap::new();
         let mut dominant_lane = QuantLane::Bf16;
 
+        let config_err = |e: AuthorError| QwenImage2Error::Config(e.to_string());
         for t in &comp.tensors {
             let canon = strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
-            let (bytes, encoding, lane) = match &t.body {
-                Body::Data(loc) => match t.dtype {
-                    CozyDtype::F32 => (loc.length, WeightEncoding::F32, QuantLane::Bf16),
-                    CozyDtype::F16 => (loc.length, WeightEncoding::F16, QuantLane::Fp16),
-                    CozyDtype::BF16 => (loc.length, WeightEncoding::Bf16, QuantLane::Bf16),
-                    _ => continue,
-                },
-                Body::Encoded { encoding, parts } => {
-                    let len = parts.iter().fold(0u64, |a, p| a.saturating_add(p.length));
-                    let s = encoding.scheme.to_ascii_lowercase();
-                    if s.contains("nvfp4") || s.contains("fp4") {
-                        (len, WeightEncoding::NvFp4, QuantLane::Nvfp4)
-                    } else if s.contains("fp8") {
-                        (len, WeightEncoding::Fp8, QuantLane::Fp8Rowwise)
-                    } else if s.contains("int8") || s.contains("w4a8") {
-                        (len, WeightEncoding::Int8, QuantLane::Int8ConvRot)
-                    } else {
-                        (len, WeightEncoding::Bf16, QuantLane::Bf16)
-                    }
-                }
+            let Some(encoding) = checkpoint_weight_encoding(t).map_err(config_err)? else {
+                continue;
             };
-            if lane != QuantLane::Bf16 && canon.starts_with("transformer_blocks.") {
-                dominant_lane = lane;
+            if canon.starts_with("transformer_blocks.") {
+                match encoding {
+                    WeightEncoding::Int8 => dominant_lane = QuantLane::Int8ConvRot,
+                    WeightEncoding::Fp8 => dominant_lane = QuantLane::Fp8Rowwise,
+                    WeightEncoding::NvFp4 => dominant_lane = QuantLane::Nvfp4,
+                    _ => {}
+                }
             }
             let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            if resolver
+            resolver
                 .insert_shaped(WeightSlot::DEFAULT, &canon, shape, encoding)
-                .is_err()
-            {
-                resolver.insert(WeightSlot::DEFAULT, &canon, bytes, encoding);
-            }
+                .map_err(config_err)?;
             key_map.insert(canon, t.key.clone());
         }
 
@@ -831,10 +816,7 @@ impl WeightByteSource for Qwen2WeightStore {
             && let Some(ref ck) = self.checkpoint
         {
             let actual = self.checkpoint_key_map.get(key).map(String::as_str).unwrap_or(key);
-            return ck.read("transformer", actual).map_err(|e| ExecError::Backend {
-                context: format!("checkpoint read {slot}:{key}"),
-                detail: e.to_string(),
-            });
+            return read_checkpoint_weight(ck, "transformer", actual);
         }
         Err(ExecError::MissingWeight { slot: slot.to_owned(), key: key.to_owned() })
     }
@@ -2167,5 +2149,68 @@ mod tests {
             .unwrap();
         let (decoded, _) = pipe.decode_latents_f32(&lat, 8, 8, None).unwrap();
         assert_eq!((decoded.width, decoded.height), (8, 8));
+    }
+
+    /// #5310 MF1: a published int8.convrot block linear stays int8 at its packed size and is
+    /// served as its stored parts. It used to be labelled int8 but served as decoded BF16.
+    #[test]
+    fn checkpoint_store_serves_int8_parts_under_their_encoding() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Dtype, Encoding, Header, Metadata, Part, Tensor,
+        };
+        use tensorfs::store::Store;
+
+        let key = "transformer_blocks.0.attn.to_q.weight";
+        let (n, k) = (256usize, 256usize);
+        let scale: Vec<u8> = (0..n).flat_map(|_| 0.01f32.to_le_bytes()).collect();
+        let mut chunk = vec![3u8; n * k];
+        chunk.extend_from_slice(&scale);
+        let part = |role: &str, dtype, shape: Vec<u64>, offset: usize, length: usize| Part {
+            role: role.into(),
+            dtype,
+            shape,
+            chunk: 0,
+            offset: offset as u64,
+            length: length as u64,
+        };
+        let parts = vec![
+            part("weight", Dtype::I8, vec![n as u64, k as u64], 0, n * k),
+            part("scale", Dtype::F32, vec![n as u64], n * k, n * 4),
+        ];
+        let body = Body::Encoded {
+            encoding: Encoding::int8_convrot(256),
+            parts,
+        };
+        let tensor = Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![n as u64, k as u64],
+            body,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunks = vec![store.put_bytes(&chunk).unwrap()];
+        let class = ClassRef::new("qwen2", "1", "Dit");
+        let comp = Component {
+            name: "transformer".into(),
+            class,
+            tensors: vec![tensor],
+            ..Default::default()
+        };
+        let header = Header::new(chunks, None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint_by_digest(&header_ref.sha256).unwrap());
+
+        let (_, lane, weights) = Qwen2WeightStore::from_checkpoint(ck).unwrap();
+        assert_eq!(lane, QuantLane::Int8ConvRot);
+        let meta = weights.resolve(WeightSlot::DEFAULT, key).unwrap();
+        assert_eq!(meta.encoding, WeightEncoding::Int8);
+        assert_eq!(Some(meta.bytes), WeightEncoding::Int8.device_bytes(&[n, k]));
+        let served = weights.load_weight_bytes(WeightSlot::DEFAULT, key).unwrap();
+        assert_eq!(served.len() as u64, meta.bytes);
+        assert_eq!(
+            (&served[..n * k], &served[n * k..]),
+            (&chunk[..n * k], &scale[..])
+        );
     }
 }
