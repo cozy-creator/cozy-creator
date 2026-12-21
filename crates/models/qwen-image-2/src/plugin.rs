@@ -1693,17 +1693,9 @@ impl ModelPlugin for QwenImage2Plugin {
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
             let dit_cfg = QwenImage2Config::from_component(dit_comp)
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            let quant_policy = weights
-                .resource::<QuantPolicy>("quant_policy")
-                .map(|q| (*q).clone())
-                .unwrap_or_else(QuantPolicy::auto);
             let dit_loader = strassen_model::open_component_loader(
-                &engine,
-                active_dit,
-                "transformer",
-                quant_policy,
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                &engine, active_dit, "transformer", weights.quant_policy(),
+            )?;
             let dit_weights = QwenImage2Weights::load(&dit_cfg, &dit_loader)?;
 
             let vae_comp = vae_source

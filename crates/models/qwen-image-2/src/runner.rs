@@ -1076,6 +1076,10 @@ mod tests {
     use super::*;
     use crate::{PrefixKvPlacement, QwenImage2Variant};
 
+    fn resident_engine() -> Arc<Engine> {
+        Engine::cpu_with_vram_budget(SmArch::Sm89, u64::MAX)
+    }
+
     fn mini_qwen2_config() -> QwenImage2Config {
         QwenImage2Config {
             variant: QwenImage2Variant::Custom,
@@ -1110,7 +1114,7 @@ mod tests {
         assert_eq!(manifest.weights.len(), 9 + 2 * 9);
         assert_eq!(manifest.groups.len(), 1 + 2);
 
-        let engine = Engine::cpu_with_vram_budget(SmArch::Sm89, u64::MAX);
+        let engine = resident_engine();
         let (width, height) = (32u32, 32u32);
         let (rows, cols) = validate_canvas_dimensions(width, height).unwrap();
         let img_tokens = (rows as usize) * (cols as usize);
@@ -1192,7 +1196,7 @@ mod tests {
     #[test]
     fn interleaved_reference_prefix_block_causal_kv_cache_and_padded_prompt_parity() {
         let cfg = mini_qwen2_config();
-        let engine = Engine::cpu_with_vram_budget(SmArch::Sm89, u64::MAX);
+        let engine = resident_engine();
         let in_c = cfg.packed_in_channels() as usize;
         let ctx_c = cfg.context_in_dim as usize;
 
