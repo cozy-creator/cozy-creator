@@ -20,7 +20,7 @@ use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     DType, ElementwiseOp, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc, ValId, WeightRef,
 };
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
     tiled_tensor_desc,
@@ -40,6 +40,8 @@ pub enum ExecError {
         requested_bytes: u64,
         available_bytes: u64,
     },
+    #[error("cannot reserve {requested_bytes} host bytes for tiled output {output}")]
+    HostOutputAllocation { output: ValId, requested_bytes: u64 },
     #[error("unplanned allocation during Ready->Running window: {count} allocation(s) detected")]
     UnplannedAllocation { count: u64 },
     #[error("missing graph input value {0}")]
@@ -54,6 +56,12 @@ pub enum ExecError {
     },
     #[error("backend execution error at {context}: {detail}")]
     Backend { context: String, detail: String },
+    #[error("kernel '{kernel_id}' refused node '{node}' before launch: {detail}")]
+    KernelRefused {
+        node: String,
+        kernel_id: String,
+        detail: String,
+    },
     #[error("all {attempted} plan ladder tier(s) exhausted after OOM; last error: {last_error}")]
     LadderExhausted {
         attempted: usize,
@@ -87,7 +95,30 @@ pub trait ExecBackend {
     /// Target architecture implemented by this backend.
     fn target(&self) -> ExecTarget;
 
+    /// Workspace bytes `choice` needs for `node`'s shapes, measured by preparing the kernel on
+    /// this backend (D18: vendor plans are built here, never while running). Backends that
+    /// measure nothing refuse, so planning cannot proceed on a guess.
+    fn workspace_bytes(
+        &self,
+        graph: &OpGraph,
+        node: &OpNode,
+        choice: &KernelChoice,
+    ) -> Result<u64, PlanError> {
+        let _ = (graph, node);
+        Err(PlanError::WorkspaceUnresolved {
+            node_id: choice.node_id,
+            kernel_id: choice.kernel_id.clone(),
+            query: choice.workspace_query.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Validate kernel bindings before allocating output storage or changing residency.
+    fn validate_bindings(&self, _graph: &OpGraph, _plan: &CompiledPlan) -> Result<(), ExecError> {
+        Ok(())
+    }
+
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
+    /// Called after [`Self::validate_bindings`]. All preparation errors require cleanup.
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
 
@@ -185,6 +216,8 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
         });
     }
 
+    backend.validate_bindings(graph, plan)?;
+
     // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
@@ -230,10 +263,7 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
     // 3. Reserve one host destination per distinct tiled output before entering Ready.
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
-        for &out_val in &graph.outputs {
-            if tiled_outputs.contains_key(&out_val) {
-                continue;
-            }
+        for out_val in graph.unique_outputs() {
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
                 detail: "missing value descriptor".to_owned(),
@@ -242,21 +272,26 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
                 context: format!("output {out_val}"),
                 detail: e.to_string(),
             })?;
-            let len = usize::try_from(total_bytes).map_err(|_| ExecError::Backend {
-                context: format!("output {out_val}"),
-                detail: "output length exceeds usize".to_owned(),
-            })?;
-            tiled_outputs.insert(out_val, vec![0u8; len]);
+            // A smaller device tier cannot reduce the full host output size.
+            let failure = || ExecError::HostOutputAllocation {
+                output: out_val,
+                requested_bytes: total_bytes,
+            };
+            let len = usize::try_from(total_bytes).map_err(|_| failure())?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len).map_err(|_| failure())?;
+            bytes.resize(len, 0);
+            tiled_outputs.insert(out_val, bytes);
         }
     }
 
-    // Only preparation and execution can leave work in flight. A preflight refusal
-    // must not invalidate a previous submission's warm weights or graph lease.
-    prepare_and_run(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
+    // 4. Only a started attempt owns resources to drain.
+    backend.prepare(graph, plan).inspect_err(|_| backend.drain_and_release_ephemeral())?;
+    run_prepared(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
         .inspect_err(|_| backend.drain_and_release_ephemeral())
 }
 
-fn prepare_and_run<B: ExecBackend>(
+fn run_prepared<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
     backend: &mut B,
@@ -265,9 +300,8 @@ fn prepare_and_run<B: ExecBackend>(
     mut tiled_outputs: BTreeMap<ValId, Vec<u8>>,
     check_receipt: CheckReceipt,
 ) -> Result<ExecOutput, ExecError> {
-    // 4. Prepare once per tier. Upload only the slices already validated above.
+    // Upload only the slices already validated above.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
-    backend.prepare(graph, plan)?;
     let allocs_before = backend.allocations_since_ready();
     if !is_tiled {
         for &inp_val in &graph.inputs {
@@ -287,6 +321,8 @@ fn prepare_and_run<B: ExecBackend>(
         && !compute.is_empty()
         && compute.iter().all(|op| matches!(op, ScheduleOp::ComputeNode { .. }))
         && plan.arena.kernel_choices.iter().all(|choice| choice.capture_safe)
+        // Replaying a state commit could repeat a version update. Reads are safe.
+        && graph.nodes.iter().all(|node| node.state_out.is_empty())
         && backend.try_compute_graph(plan, |b| {
             execute_schedule(graph, compute, b, inputs, &mut tiled_outputs)
         })?
@@ -300,10 +336,7 @@ fn prepare_and_run<B: ExecBackend>(
         tiled_outputs
     } else {
         let mut out = BTreeMap::new();
-        for &out_val in &graph.outputs {
-            if out.contains_key(&out_val) {
-                continue;
-            }
+        for out_val in graph.unique_outputs() {
             let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
                 ExecError::Backend {
                     context: format!("output {out_val}"),
@@ -1304,8 +1337,8 @@ mod tests {
         TensorDesc, WeightEncoding, WeightFidelity,
     };
     use crate::exec::kernels::{
-        EncodingMatch, HeadDimConstraint, KERNEL_TABLE, KernelRow, PlanError, SmMask,
-        WorkspaceRule, select_kernel_from_table, select_kernels_for_graph,
+        DTypeMask, EncodingMatch, HeadDimConstraint, KernelRow, KernelSource, LayoutMask, PlanError,
+        SmMask, WorkspaceRule, select_kernel_from_table, select_kernels_for_graph,
     };
     use crate::exec::planner::{
         HardwareBudget, VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, align_up_checked,
@@ -1410,6 +1443,9 @@ mod tests {
         const MINIMAL_1P_TABLE: &[KernelRow] = &[
             KernelRow {
                 kernel_id: "cpu_1p_rms_norm",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::RmsNorm,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
@@ -1421,17 +1457,23 @@ mod tests {
             },
             KernelRow {
                 kernel_id: "cpu_1p_linear",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::Linear,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
                 head_dim: HeadDimConstraint::Any,
                 effects: PrecisionEffects::EXACT_DENSE_F32,
-                workspace: WorkspaceRule::FixedBytes(64),
+                workspace: WorkspaceRule::Zero,
                 capture_safe: true,
                 priority: 1,
             },
             KernelRow {
                 kernel_id: "cpu_1p_h2d",
+                source: KernelSource::CpuReference,
+                activation: DTypeMask::FLOAT,
+                layouts: LayoutMask::DENSE,
                 op_tag: OpTag::WeightH2D,
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Any,
@@ -1752,7 +1794,7 @@ mod tests {
                 format!("block_{b}"),
                 format!("blocks.{b}.mlp.weight"),
                 block_weight_bytes,
-                WeightEncoding::Int8,
+                WeightEncoding::Bf16,
             );
             cur = gb.linear(
                 format!("blocks.{b}.proj"),
@@ -1761,7 +1803,7 @@ mod tests {
                 1024,
                 w_b,
                 None,
-                PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+                PrecisionReq::exact_dense(),
             );
             gb.block_exit(bid);
         }
@@ -1775,7 +1817,7 @@ mod tests {
             steps: 20,
             block_compute_ms_hint: 15.0,
         };
-        let ladder = compile_plan_ladder(&graph, ExecTarget::Sm120, &budget_32g).expect("plan 50-block");
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_32g).expect("plan 50-block");
         let primary = ladder.primary().expect("primary tier");
 
         let pinned_k = match primary.residency_mode {
@@ -1836,7 +1878,7 @@ mod tests {
             steps: 20,
             block_compute_ms_hint: 15.0,
         };
-        let ladder_80g = compile_plan_ladder(&graph, ExecTarget::Sm120, &budget_80g).unwrap();
+        let ladder_80g = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_80g).unwrap();
         let full = ladder_80g.primary().unwrap();
         assert_eq!(full.residency_mode, ResidencyMode::FullResident);
         assert_eq!(full.bytes_moved_per_step, 0);
@@ -1991,7 +2033,7 @@ mod tests {
             steps: 10,
             block_compute_ms_hint: 10.0,
         };
-        let err = compile_plan_ladder(&graph, ExecTarget::Sm120, &cap_6g)
+        let err = compile_plan_ladder(&graph, ExecTarget::CpuRef, &cap_6g)
             .expect_err("7 GiB single block under 6 GiB cap must be refused upfront");
         match err {
             PlanError::InfeasibleFloor {
@@ -2104,26 +2146,25 @@ mod tests {
         assert_eq!(graph.nodes[0].state_out[0].version, 1);
         assert_eq!(graph.nodes[1].state_in[0].version, 1);
 
-        for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
+        // Exact kernels win even where INT8 is allowed; FA2 runs head_dim 128 only, so the d64 site
+        // goes to cuDNN, whose workspace stays unresolved until preparation queries it.
+        for target in [ExecTarget::Sm86, ExecTarget::Sm90, ExecTarget::Sm120] {
             let choices = select_kernels_for_graph(&graph, target).unwrap();
-            assert_eq!(choices[0].kernel_id, "strassen_flash_attn_d128_causal");
-            assert!(!choices[0].vendor_prepared);
-            assert_eq!(choices[1].kernel_id, "strassen_flash_attn_d128");
-            assert!(!choices[1].vendor_prepared);
-            assert_eq!(choices[2].kernel_id, "strassen_attn_int8_mma");
-            assert!(!choices[2].vendor_prepared);
-            assert_eq!(choices[3].kernel_id, "cudnn_sdpa_dense_prepared");
-            assert!(choices[3].vendor_prepared);
+            let picked: Vec<(&str, Option<u64>)> = choices
+                .iter()
+                .map(|c| (c.kernel_id.as_str(), c.workspace_bytes))
+                .collect();
+            let dense = ("flash_attention_bf16", Some(0));
+            let causal = ("flash_attention_d128_causal", Some(0));
+            assert_eq!(picked, [causal, dense, dense, ("cudnn_sdpa_bf16", None)]);
         }
-
-        // Hopper Sm90 prefers FA3!
-        let sm90 = select_kernels_for_graph(&graph, ExecTarget::Sm90).unwrap();
-        assert_eq!(sm90[0].kernel_id, "cudnn_sdpa_fa3_hopper_causal");
-        assert_eq!(sm90[1].kernel_id, "cudnn_sdpa_fa3_hopper");
 
         // 2. D5 precision refusal: exact F32 accumulation rejects FP16-acc-only table.
         const FP16_ONLY: &[KernelRow] = &[KernelRow {
             kernel_id: "fp16_acc_only",
+            source: KernelSource::Sidecar,
+            activation: DTypeMask::BF16,
+            layouts: LayoutMask::BSHD,
             op_tag: OpTag::Attention,
             sm_mask: SmMask::ALL_CUDA,
             encoding: EncodingMatch::None,
@@ -2203,19 +2244,6 @@ mod tests {
         };
         let direct_ladder = plan_residency_ladder(&graph, &arena, &direct_budget).unwrap();
         assert_eq!(direct_ladder.graph_fingerprint, graph.fingerprint);
-
-        // 5. Complete table coverage check: every OpTag has at least one row for CUDA and CpuRef.
-        for &tag in OpTag::ALL {
-            for &target in ExecTarget::ALL {
-                let has_row = KERNEL_TABLE
-                    .iter()
-                    .any(|r| r.op_tag == tag && r.sm_mask.contains(target));
-                assert!(
-                    has_row,
-                    "KERNEL_TABLE missing coverage for op={tag} target={target}"
-                );
-            }
-        }
     }
 
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):
@@ -2903,6 +2931,7 @@ mod tier_tests {
     #[derive(Default)]
     struct Probe {
         cpu: CpuRefBackend,
+        bind_cuda: bool,
         failure: Option<ExecError>,
         decline: bool,
         attempts: usize,
@@ -2914,6 +2943,12 @@ mod tier_tests {
 
     impl ExecBackend for Probe {
         fn target(&self) -> ExecTarget { self.cpu.target() }
+        fn validate_bindings(&self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+            if self.bind_cuda {
+                crate::exec::cuda_bind::bind_cuda_plan(graph, plan)?;
+            }
+            Ok(())
+        }
         fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
             assert_eq!(self.cpu.prepare_count, self.cpu.drain_count, "retry before drain");
             self.cpu.prepare(graph, plan)
@@ -3095,6 +3130,79 @@ mod tier_tests {
     }
 
     #[test]
+    fn kernel_bind_refusal_preserves_a_warm_backend_but_a_started_attempt_drains() {
+        let (graph, ladder, mut probe) = fixture();
+        let inputs = BTreeMap::from([(graph.inputs[0], vec![0; 8])]);
+        OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+        // The real CUDA binder must reject a CPU plan's kernel IDs without a device.
+        probe.bind_cuda = true;
+        let refused = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        assert!(matches!(refused, ExecError::KernelRefused { .. }));
+        assert_eq!((probe.cpu.prepare_count, probe.uploads, probe.cpu.drain_count), (1, 1, 0));
+
+        // The same error arriving from an execution hook is past the cleanup boundary.
+        let (_, _, mut started) = fixture();
+        started.failure = Some(refused.clone());
+        assert_eq!(OomStepDownRunner::run(&graph, &ladder, &mut started, &inputs).unwrap_err(), refused);
+        assert_eq!((started.cpu.prepare_count, started.uploads, started.cpu.drain_count), (1, 1, 1));
+    }
+
+    #[test]
+    fn tiled_binding_rejection_precedes_any_host_output_reservation() {
+        // One byte above Vec's capacity limit. The allocator never sees this request.
+        let bytes = isize::MAX as u64 + 1;
+        let cols = (bytes / 16) as usize;
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous([4, 1], DType::F32));
+        let w = WeightRef::new("layer", "w", bytes / 4, WeightEncoding::F32);
+        let y = gb.linear("wide", x, 1, cols, w, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: bytes, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 5.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let plan = ladder.primary().unwrap();
+        assert!(matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. }));
+        assert_eq!(graph.value_desc(y).unwrap().byte_len().unwrap(), bytes);
+        let inputs = BTreeMap::from([(x, vec![0; 16])]);
+        let mut probe = Probe { bind_cuda: true, ..Probe::default() };
+        probe.cpu.fault_injector.oom_limit_bytes = Some(0);
+        let err = execute_plan(&graph, plan, &mut probe, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::KernelRefused { .. }));
+        probe.bind_cuda = false;
+        let err = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        assert_eq!(err, ExecError::HostOutputAllocation { output: y, requested_bytes: bytes });
+        assert_eq!((probe.cpu.prepare_count, probe.cpu.drain_count), (0, 0));
+    }
+
+    #[test]
+    fn graph_capture_allows_state_reads_but_skips_state_updates() {
+        for writes in [false, true] {
+            let mut gb = GraphBuilder::new();
+            let desc = TensorDesc::contiguous([1, 2], DType::F32);
+            let x = gb.input("x", desc.clone());
+            let state = gb.declare_state("prefix", crate::exec::StateKind::PrefixReuse, desc.clone());
+            let updates = [state];
+            let y = gb.push_op(
+                "prefix", OpKind::Reshape { target_shape: desc.shape.clone() },
+                vec![x], vec![("out".into(), desc)], PrecisionReq::strict_f32(),
+                &[state], if writes { &updates } else { &[] },
+            )[0];
+            gb.mark_output(y);
+            let graph = gb.finish().unwrap();
+            let ladder = plans_for(&graph, ExecTarget::CpuRef);
+            let inputs = BTreeMap::from([(x, vec![7; 8])]);
+            let mut probe = Probe::default();
+            let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+            assert_eq!(out.outputs[&y], inputs[&x]);
+            assert_eq!(probe.attempts, usize::from(!writes));
+            assert_eq!((probe.nodes, probe.joins), (1, 1));
+        }
+    }
+
+    #[test]
     fn preflight_errors_leave_warm_weights_and_drain_count_untouched() {
         let (graph, mut ladder, _) = fixture();
         let mut backend = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm89));
@@ -3113,8 +3221,14 @@ mod tier_tests {
         let short = BTreeMap::from([(id, vec![0; 7])]);
         let err = backend.execute_plan_with_graph_capture(&graph, plan, &short).unwrap_err();
         assert!(matches!(err, ExecError::ByteLengthMismatch { expected: 8, actual: 7, .. }));
-        let wrong_target = plans_for(&graph, ExecTarget::Sm89);
-        let err = OomStepDownRunner::run(&graph, &wrong_target, &mut backend, &inputs).unwrap_err();
+        // Avoid vendor-workspace queries when constructing a CUDA plan without a device.
+        let scale_only = crate::author::Net::record(
+            &[("x", TensorDesc::contiguous([1, 2], DType::F32))],
+            &crate::author::MemoryWeightResolver::new(),
+            |net, xs| net.scale(xs[0], 2.0),
+        ).unwrap();
+        let wrong_target = plans_for(&scale_only, ExecTarget::Sm89);
+        let err = OomStepDownRunner::run(&scale_only, &wrong_target, &mut backend, &inputs).unwrap_err();
         assert!(matches!(err, ExecError::Backend { context, .. } if context == "execute_tier"));
         ladder.plans[0].schedule.clear();
         let err = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap_err();

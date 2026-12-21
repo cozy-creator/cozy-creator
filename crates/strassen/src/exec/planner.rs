@@ -29,11 +29,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId,
-    WeightRef,
+    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
+    ValId, WeightRef,
 };
 use crate::exec::kernels::{
-    ExecTarget, KERNEL_TABLE, KernelChoice, PlanError, select_kernels_for_graph,
+    ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
@@ -231,13 +231,18 @@ fn allocate_arena_from_byte_lens(
     }
 
     for (idx, choice) in choices.iter().enumerate() {
-        if choice.workspace_bytes > 0 {
-            if choice.workspace_bytes > peak_workspace_bytes {
-                peak_workspace_bytes = choice.workspace_bytes;
-            }
+        let workspace_bytes = choice
+            .workspace_bytes
+            .ok_or_else(|| PlanError::WorkspaceUnresolved {
+                node_id: choice.node_id,
+                kernel_id: choice.kernel_id.clone(),
+                query: choice.workspace_query.clone().unwrap_or_default(),
+            })?;
+        if workspace_bytes > 0 {
+            peak_workspace_bytes = peak_workspace_bytes.max(workspace_bytes);
             items.push(AllocItem {
                 kind: AllocItemKind::Workspace(choice.node_id),
-                len: choice.workspace_bytes,
+                len: workspace_bytes,
                 first_def: idx,
                 last_use: idx,
             });
@@ -658,6 +663,11 @@ fn allocate_tiled_arena(
     if stripes < 2 {
         return Ok(None);
     }
+    // A prepared (vendor-queried) workspace was measured for the untiled shapes; tiled shapes
+    // would need a fresh query, so such graphs get no tiled tier.
+    if untiled_arena.kernel_choices.iter().any(|c| c.workspace_query.is_some()) {
+        return Ok(None);
+    }
     let Some(total_rows) = physically_stripeable_rows(graph)? else {
         return Ok(None);
     };
@@ -688,51 +698,16 @@ fn allocate_tiled_arena(
         })
         .collect();
 
-    let mut tiled_descs: BTreeMap<ValId, TensorDesc> = BTreeMap::new();
     let mut tiled_byte_lens: BTreeMap<ValId, u64> = BTreeMap::new();
     for val in &graph.values {
         let t_desc = tiled_tensor_desc(&val.desc, max_tile_rows)?;
         let len = t_desc
             .byte_len()
             .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
-        tiled_descs.insert(val.id, t_desc);
         tiled_byte_lens.insert(val.id, len);
     }
 
-    // Re-evaluate per-op workspace on exact tiled shapes (FixedBytes / VendorPrepared are preserved
-    // verbatim; only PerRowBytes / OutputMultiple scale with the tiled tensor descriptors).
-    let mut tiled_choices = Vec::with_capacity(untiled_arena.kernel_choices.len());
-    for (node, choice) in graph.nodes.iter().zip(untiled_arena.kernel_choices.iter()) {
-        let in_descs: Vec<&TensorDesc> = node
-            .inputs
-            .iter()
-            .map(|id| {
-                tiled_descs.get(id).ok_or_else(|| {
-                    PlanError::InvalidGraph(format!("missing tiled desc for input {id}"))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let out_descs: Vec<&TensorDesc> = node
-            .outputs
-            .iter()
-            .map(|id| {
-                tiled_descs.get(id).ok_or_else(|| {
-                    PlanError::InvalidGraph(format!("missing tiled desc for output {id}"))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let workspace_bytes = if let Some(row) = KERNEL_TABLE
-            .iter()
-            .find(|r| r.kernel_id == choice.kernel_id)
-        {
-            row.workspace.evaluate(&in_descs, &out_descs)?
-        } else {
-            choice.workspace_bytes
-        };
-        let mut tiled_choice = choice.clone();
-        tiled_choice.workspace_bytes = workspace_bytes;
-        tiled_choices.push(tiled_choice);
-    }
+    let tiled_choices = untiled_arena.kernel_choices.clone();
 
     let tiled_arena = allocate_arena_from_byte_lens(
         graph,
@@ -941,6 +916,20 @@ pub fn compile_plan_ladder(
     hw_budget: &HardwareBudget,
 ) -> Result<PlanLadder, PlanError> {
     let choices = select_kernels_for_graph(graph, target)?;
+    let arena = allocate_arena(graph, &choices)?;
+    plan_residency_ladder(graph, &arena, hw_budget)
+}
+
+/// [`compile_plan_ladder`] for kernels whose workspace preparation measures (D18): `query` runs
+/// the cuDNN / cuBLASLt / `*_workspace_bytes` query for each unresolved node before allocation.
+pub fn compile_plan_ladder_prepared(
+    graph: &OpGraph,
+    target: ExecTarget,
+    hw_budget: &HardwareBudget,
+    query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
+) -> Result<PlanLadder, PlanError> {
+    let mut choices = select_kernels_for_graph(graph, target)?;
+    resolve_workspaces(graph, &mut choices, query)?;
     let arena = allocate_arena(graph, &choices)?;
     plan_residency_ladder(graph, &arena, hw_budget)
 }
@@ -1346,7 +1335,7 @@ fn build_compiled_plan(
     // Account for real host<->device tile input/output transfers on `ActivationStriped` plans.
     if tiles.is_some() {
         let mut tile_io_bytes: u64 = 0;
-        for &val_id in graph.inputs.iter().chain(graph.outputs.iter()) {
+        for val_id in graph.inputs.iter().copied().chain(graph.unique_outputs()) {
             let desc = graph.value_desc(val_id).ok_or_else(|| {
                 PlanError::InvalidGraph(format!("missing value desc for tiled IO {val_id}"))
             })?;
@@ -2182,7 +2171,7 @@ fn emit_tiled_two_stream_schedule(
         }
 
         // 3. Write each graph output's row tile back out to host output bytes.
-        for &out_val in &graph.outputs {
+        for out_val in graph.unique_outputs() {
             let (slice, host_byte_offset) = tile_slice_and_host_off(out_val, tile)?;
             schedule.push(ScheduleOp::TileOutputWrite {
                 stream: StreamKind::Compute,
