@@ -1164,6 +1164,172 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// Read selected top-level rows (`row_ids`) from `component/key`, mapping each
+    /// `row_id * row_bytes` across multi-chunk `header.spans` (so multi-GB embedding tables
+    /// spanning 64 MiB chunk boundaries work identically for every token ID, including rows
+    /// starting in later chunks or straddling a chunk boundary).
+    ///
+    /// Duplicate IDs are deduplicated before positioned I/O and expanded back in the caller's
+    /// exact `row_ids` order. Works for both plain `Body::Data` and `Body::Encoded` tensors.
+    pub fn read_rows(&self, component: &str, key: &str, row_ids: &[u64]) -> Result<Vec<u8>> {
+        let tensor = self.tensor(component, key)?;
+        let Some(&num_rows) = tensor.shape.first() else {
+            return Err(format::Error::Invalid(format!(
+                "{component}/{key}: rank-0 tensor has no rows"
+            ))
+            .into());
+        };
+        for &id in row_ids {
+            if id >= num_rows {
+                return Err(format::Error::Invalid(format!(
+                    "{component}/{key}: row_id {id} out of bounds for {num_rows} rows"
+                ))
+                .into());
+            }
+        }
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let known_row_bytes = tensor.dtype.byte_len(&tensor.shape[1..]);
+        let invalid_row = |msg: String| Error::from(format::Error::Invalid(msg));
+
+        match &tensor.body {
+            Body::Data(base_loc) => {
+                let row_bytes = match known_row_bytes {
+                    Some(rb) => {
+                        if num_rows.checked_mul(rb) != Some(base_loc.length) {
+                            return Err(invalid_row(format!(
+                                "{component}/{key}: data length {} != {num_rows} rows * {rb} B",
+                                base_loc.length
+                            )));
+                        }
+                        rb
+                    }
+                    None if num_rows > 0 && base_loc.length.is_multiple_of(num_rows) => {
+                        base_loc.length / num_rows
+                    }
+                    None => {
+                        return Err(invalid_row(format!(
+                            "{component}/{key}: data length {} not divisible by {num_rows} rows",
+                            base_loc.length
+                        )));
+                    }
+                };
+                if row_bytes == 0 {
+                    return Ok(Vec::new());
+                }
+                let row_bytes_usize = usize::try_from(row_bytes)
+                    .map_err(|_| invalid_row(format!("{component}/{key}: row size overflows")))?;
+                let total_out_bytes = row_ids
+                    .len()
+                    .checked_mul(row_bytes_usize)
+                    .ok_or_else(|| invalid_row(format!("{component}/{key}: output size overflows")))?;
+
+                self.check_location(base_loc)?;
+                let base_spans = self.header.spans(base_loc);
+                let mut span_ends = Vec::with_capacity(base_spans.len());
+                let mut acc = 0u64;
+                for span in &base_spans {
+                    acc = acc.checked_add(span.length).ok_or_else(|| {
+                        invalid_row(format!("{component}/{key}: span length overflow"))
+                    })?;
+                    span_ends.push(acc);
+                }
+
+                let mut unique_ids = row_ids.to_vec();
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+                let already_unique_sorted = unique_ids.len() == row_ids.len()
+                    && row_ids.windows(2).all(|w| w[0] < w[1]);
+
+                let mut locs = Vec::with_capacity(unique_ids.len());
+                for &id in &unique_ids {
+                    let row_offset = id.checked_mul(row_bytes).ok_or_else(|| {
+                        invalid_row(format!("{component}/{key}: row_id {id} offset overflows"))
+                    })?;
+                    let span_idx = span_ends.partition_point(|&end| end <= row_offset);
+                    let span = base_spans.get(span_idx).ok_or_else(|| {
+                        invalid_row(format!(
+                            "{component}/{key}: row_id {id} offset {row_offset} outside spans"
+                        ))
+                    })?;
+                    let span_start = if span_idx == 0 { 0 } else { span_ends[span_idx - 1] };
+                    let chunk_offset = span
+                        .start
+                        .checked_add(row_offset - span_start)
+                        .ok_or_else(|| invalid_row(format!("{component}/{key}: chunk offset overflow")))?;
+                    let chunk = u64::try_from(span.chunk)
+                        .map_err(|_| invalid_row(format!("{component}/{key}: chunk index overflows")))?;
+                    locs.push(Location {
+                        chunk,
+                        offset: chunk_offset,
+                        length: row_bytes,
+                    });
+                }
+
+                let unique_bytes = unique_ids
+                    .len()
+                    .checked_mul(row_bytes_usize)
+                    .ok_or_else(|| invalid_row(format!("{component}/{key}: buffer size overflows")))?;
+                let mut unique_buf = vec![0u8; unique_bytes];
+                {
+                    let mut targets: Vec<(&Location, &mut [u8])> = locs
+                        .iter()
+                        .zip(unique_buf.chunks_exact_mut(row_bytes_usize))
+                        .collect();
+                    self.read_targets_host_for_component(&mut targets, Some(component))?;
+                }
+                if already_unique_sorted {
+                    return Ok(unique_buf);
+                }
+
+                let mut out = vec![0u8; total_out_bytes];
+                for (i, &id) in row_ids.iter().enumerate() {
+                    let u_idx = unique_ids.binary_search(&id).map_err(|_| {
+                        invalid_row(format!("{component}/{key}: missing deduplicated row_id {id}"))
+                    })?;
+                    let src_off = u_idx * row_bytes_usize;
+                    let dst_off = i * row_bytes_usize;
+                    out[dst_off..dst_off + row_bytes_usize]
+                        .copy_from_slice(&unique_buf[src_off..src_off + row_bytes_usize]);
+                }
+                Ok(out)
+            }
+            Body::Encoded { .. } => {
+                let decoded = self.read(component, key)?;
+                let decoded_len = decoded.len() as u64;
+                let row_bytes = match known_row_bytes {
+                    Some(rb) if num_rows.checked_mul(rb) == Some(decoded_len) => rb,
+                    None if num_rows > 0 && decoded_len.is_multiple_of(num_rows) => {
+                        decoded_len / num_rows
+                    }
+                    _ => {
+                        return Err(invalid_row(format!(
+                            "{component}/{key}: decoded length {decoded_len} disagrees with {num_rows} rows"
+                        )));
+                    }
+                };
+                let row_bytes_usize = usize::try_from(row_bytes)
+                    .map_err(|_| invalid_row(format!("{component}/{key}: row size overflows")))?;
+                let total_out_bytes = row_ids
+                    .len()
+                    .checked_mul(row_bytes_usize)
+                    .ok_or_else(|| invalid_row(format!("{component}/{key}: output size overflows")))?;
+                let mut out = vec![0u8; total_out_bytes];
+                for (i, &id) in row_ids.iter().enumerate() {
+                    let src_off = usize::try_from(id)
+                        .ok()
+                        .and_then(|r| r.checked_mul(row_bytes_usize))
+                        .ok_or_else(|| invalid_row(format!("{component}/{key}: row_id {id} overflows")))?;
+                    let dst_off = i * row_bytes_usize;
+                    out[dst_off..dst_off + row_bytes_usize]
+                        .copy_from_slice(&decoded[src_off..src_off + row_bytes_usize]);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// A tensor's logical bytes, in its dtype: encoded parts go through the pure-Rust reference
     /// decoder ([`cozytensors::format::decode`]).
     pub fn read(&self, component: &str, key: &str) -> Result<Vec<u8>> {
@@ -2646,5 +2812,49 @@ mod tests {
         }], BTreeMap::new()).unwrap().to_cbor().unwrap();
         fs::write(bad_dir.join("model.cozytensors"), bad).unwrap();
         assert!(Checkpoint::folder(&bad_dir, None).unwrap_err().to_string().contains("high_first"));
+    }
+
+    #[test]
+    fn read_rows_spans_multi_chunk_boundaries_and_deduplicates_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
+
+        // Three 16 KiB chunks with a BF16 `[70, 300]` table (600 B/row, 42,000 B) starting at
+        // 4 KiB-aligned offset 4096 in chunk 0: row 20 straddles chunk 0->1 (288 B + 312 B),
+        // row 47 straddles chunk 1->2 (472 B + 128 B), and row 69 resides in chunk 2.
+        let chunk_len = 16 * 1024usize;
+        let c0: Vec<u8> = (0..chunk_len).map(|i| ((i.wrapping_mul(17) ^ 0x11) & 0xFF) as u8).collect();
+        let c1: Vec<u8> = (0..chunk_len).map(|i| ((i.wrapping_mul(31) ^ 0x5A) & 0xFF) as u8).collect();
+        let c2: Vec<u8> = (0..chunk_len).map(|i| ((i.wrapping_mul(47) ^ 0xC3) & 0xFF) as u8).collect();
+        let (o0, o1, o2) = (store.put_bytes(&c0).unwrap(), store.put_bytes(&c1).unwrap(), store.put_bytes(&c2).unwrap());
+
+        let (num_rows, hidden, row_bytes) = (70u64, 300u64, 600usize);
+        let loc = Location { chunk: 0, offset: 4096, length: num_rows * row_bytes as u64 };
+        let component = Component {
+            name: "language_model".into(),
+            class: ClassRef::new("test", "1", "Embedding"),
+            config: Default::default(),
+            tensors: vec![Tensor {
+                key: "embed_tokens.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![num_rows, hidden],
+                body: Body::Data(loc),
+            }],
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1, o2], None, vec![component], BTreeMap::new()).unwrap();
+        let ck = store.checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap()).unwrap();
+        let full = ck.read("language_model", "embed_tokens.weight").unwrap();
+
+        for ids in [&[69u64, 0, 20, 30, 20, 47, 69, 60][..], &[0, 20, 21, 47, 48, 69][..]] {
+            let got = ck.read_rows("language_model", "embed_tokens.weight", ids).unwrap();
+            assert_eq!(got.len(), ids.len() * row_bytes);
+            for (i, &id) in ids.iter().enumerate() {
+                let expected = &full[(id as usize) * row_bytes..(id as usize + 1) * row_bytes];
+                assert_eq!(&got[i * row_bytes..(i + 1) * row_bytes], expected, "row {id} mismatch");
+            }
+        }
+        assert!(ck.read_rows("language_model", "embed_tokens.weight", &[]).unwrap().is_empty());
+        assert!(ck.read_rows("language_model", "embed_tokens.weight", &[num_rows]).is_err());
     }
 }
