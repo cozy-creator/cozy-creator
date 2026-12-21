@@ -6022,8 +6022,7 @@ impl PinnedModelWeights {
     /// Immutable byte slice for pinned GGUF tensor `name` if cached.
     pub fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
         let (off, len) = self.tensor_offset_and_len(name)?;
-        let end = off.checked_add(len)?;
-        self.buf.as_slice().get(off..end)
+        self.buf.slice_written(off, len)
     }
 
     /// Immutable byte slice for pageable (non-pinned) PLE / Engram tensor `name` if cached.
@@ -6146,7 +6145,12 @@ impl PinnedModelWeights {
         }
         let header_len = layout.header_bytes.len() as u64;
         let file = std::fs::File::open(path)?;
-        let dst = &mut buf.as_mut_slice()[..data_len];
+        let dst = buf.zero_and_slice_mut(0, data_len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pinned host buffer slice out of bounds for cached GGUF data section",
+            )
+        })?;
         read_file_exact_range(&file, header_len, dst)?;
         Ok(Self {
             buf,
@@ -6367,10 +6371,52 @@ impl PinnedModelWeightsBuilder {
         if len != nbytes {
             return None;
         }
-        let end = off.checked_add(len)?;
         let already_written = self.written.contains(name);
-        let slice = self.buf.as_mut_slice().get_mut(off..end)?;
+        let slice = self.buf.zero_and_slice_mut(off, len)?;
         Some((already_written, slice))
+    }
+
+    /// Look up pinned slot status and `(already_written, offset, len)` for `name` without
+    /// zero-initializing the underlying uninitialized pinned buffer.
+    pub fn slot_meta(&self, name: &str, nbytes: usize) -> Option<(bool, usize, usize)> {
+        let &(off, len) = self.offsets.get(name)?;
+        if len != nbytes {
+            return None;
+        }
+        Some((self.written.contains(name), off, len))
+    }
+
+    /// Copy `src` directly into the pinned slot for `name` at relative `chunk_offset` without
+    /// requiring upfront zeroing of the whole pinned allocation.
+    pub fn write_slot_chunk(&mut self, name: &str, chunk_offset: usize, src: &[u8]) -> Option<()> {
+        let &(off, len) = self.offsets.get(name)?;
+        let end = chunk_offset.checked_add(src.len())?;
+        if end > len {
+            return None;
+        }
+        self.buf
+            .write_from_slice(off.checked_add(chunk_offset)?, src)?;
+        Some(())
+    }
+
+    /// Copy the full tensor payload `src` into the pinned slot for `name` without upfront zeroing,
+    /// returning the initialized pinned byte slice ready for immediate H2D upload.
+    pub fn write_slot(&mut self, name: &str, src: &[u8]) -> Option<&[u8]> {
+        let &(off, len) = self.offsets.get(name)?;
+        if len != src.len() {
+            return None;
+        }
+        self.buf.write_from_slice(off, src)
+    }
+
+    /// Return the already-populated pinned byte slice for `name` (used on retry or after
+    /// chunked `write_slot_chunk` writes).
+    pub fn written_slot_slice(&self, name: &str, nbytes: usize) -> Option<&[u8]> {
+        let &(off, len) = self.offsets.get(name)?;
+        if len != nbytes {
+            return None;
+        }
+        self.buf.slice_written(off, len)
     }
 
     /// Allocate or reuse a 64-byte-aligned, reference-counted pageable buffer for a CPU-resident
@@ -6715,6 +6761,382 @@ where
     Ok(())
 }
 
+// --------------------------------------------------------------------------- bounded parallel tensor lookahead prefetcher
+
+/// Maximum single-tensor byte size eligible for background lookahead prefetching (`256 MiB`).
+/// Covers all 4B / 12B / 32B transformer weights (including ~133 MiB Qwen3-VL-32B Q8_0 FFN
+/// matrices) while leaving multi-hundred-MiB embeddings and 13+ GiB CPU PLE tables to stream
+/// directly into their destination buffer.
+pub const PREFETCH_MAX_TENSOR_BYTES: usize = 256 * 1024 * 1024;
+
+/// Number of tensors scheduled ahead of the consumer's current cursor in `plan.tensors`.
+pub const PREFETCH_LOOKAHEAD_TENSORS: usize = 6;
+
+/// Maximum background lookahead worker threads reading/transcoding into ordinary pageable
+/// `Vec<u8>` buffers (strictly honoring `#4682`: NEVER `pread` into `cuMemHostAlloc` memory).
+pub const PREFETCH_MAX_WORKERS: usize = 4;
+
+/// Compute the bounded host-RAM budget for background lookahead prefetching from live host
+/// admission (`host_ram_budget_and_admission().1`).
+pub const fn compute_prefetch_budget_bytes(host_admission_bytes: i64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    if host_admission_bytes == i64::MAX {
+        return 256 * MIB;
+    }
+    if host_admission_bytes <= 0 {
+        return 0;
+    }
+    let avail = host_admission_bytes as u64;
+    if avail >= 4 * GIB {
+        512 * MIB
+    } else if avail >= GIB {
+        128 * MIB
+    } else {
+        0
+    }
+}
+
+struct PrefetchState {
+    budget_bytes: usize,
+    max_pool_count: usize,
+    queue: std::collections::VecDeque<usize>,
+    scheduled: std::collections::HashSet<usize>,
+    in_progress: std::collections::HashMap<String, usize>,
+    ready: std::collections::HashMap<String, (usize, Result<Vec<u8>>)>,
+    ready_order: std::collections::VecDeque<String>,
+    in_flight_bytes: usize,
+    free_bufs: Vec<Vec<u8>>,
+    pool_bytes: usize,
+    stop: bool,
+}
+
+fn acquire_pageable_buf(st: &mut PrefetchState, nbytes: usize) -> Option<Vec<u8>> {
+    // Reuse a warm recycled pageable buffer of similar capacity to avoid repeated Linux
+    // `mmap`/`munmap` + minor page-fault storms across identical layer tensor shapes.
+    let max_reuse_cap = nbytes
+        .saturating_mul(2)
+        .max(nbytes.saturating_add(1024 * 1024));
+    let mut best_idx: Option<(usize, usize)> = None;
+    for (i, b) in st.free_bufs.iter().enumerate() {
+        let cap = b.capacity();
+        if cap >= nbytes && cap <= max_reuse_cap {
+            if best_idx.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best_idx = Some((i, cap));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_idx {
+        let mut buf = st.free_bufs.swap_remove(idx);
+        st.pool_bytes = st.pool_bytes.saturating_sub(buf.capacity());
+        if buf.len() >= nbytes {
+            buf.truncate(nbytes);
+        } else {
+            buf.resize(nbytes, 0);
+        }
+        return Some(buf);
+    }
+
+    while !st.free_bufs.is_empty() && st.pool_bytes.saturating_add(nbytes) > st.budget_bytes {
+        if let Some(old) = st.free_bufs.pop() {
+            st.pool_bytes = st.pool_bytes.saturating_sub(old.capacity());
+        }
+    }
+
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(nbytes).is_err() {
+        return None;
+    }
+    buf.resize(nbytes, 0);
+    Some(buf)
+}
+
+fn schedule_prefetch_ahead(st: &mut PrefetchState, plan: &GgufMetadataPlan, start_idx: usize) {
+    let end = start_idx
+        .saturating_add(PREFETCH_LOOKAHEAD_TENSORS)
+        .min(plan.tensors.len());
+    for idx in start_idx..end {
+        let t = &plan.tensors[idx];
+        let Ok(nbytes) = usize::try_from(t.nbytes) else {
+            continue;
+        };
+        if nbytes == 0
+            || nbytes > PREFETCH_MAX_TENSOR_BYTES
+            || nbytes > st.budget_bytes
+            || crate::engine::is_ple_embedding_tensor(&t.llama_name)
+        {
+            continue;
+        }
+        if st.scheduled.insert(idx) {
+            st.queue.push_back(idx);
+        }
+    }
+}
+
+/// Bounded, demand-driven parallel tensor prefetcher that reads and transcodes upcoming tensors
+/// into ordinary pageable `Vec<u8>` buffers while the caller uploads the current tensor to GPU.
+///
+/// Runs inside `std::thread::scope` via [`Self::run_scoped`] so workers borrow `&Checkpoint`,
+/// `&GgufMetadataPlan`, and `Option<&LoraOverlay>` with zero cloning and guaranteed deterministic
+/// join on exit or unwind.
+pub struct TensorPrefetcher {
+    workers: usize,
+    budget_bytes: usize,
+    disk_to_host_ns: std::sync::atomic::AtomicU64,
+    state: std::sync::Mutex<PrefetchState>,
+    work_cv: std::sync::Condvar,
+    ready_cv: std::sync::Condvar,
+}
+
+impl TensorPrefetcher {
+    /// Create a prefetcher with explicit worker count and byte budget.
+    pub fn new(workers: usize, budget_bytes: usize) -> Self {
+        let clamped_workers = workers.min(PREFETCH_MAX_WORKERS);
+        Self {
+            workers: clamped_workers,
+            budget_bytes,
+            disk_to_host_ns: std::sync::atomic::AtomicU64::new(0),
+            state: std::sync::Mutex::new(PrefetchState {
+                budget_bytes,
+                max_pool_count: clamped_workers.saturating_mul(2).max(2),
+                queue: std::collections::VecDeque::new(),
+                scheduled: std::collections::HashSet::new(),
+                in_progress: std::collections::HashMap::new(),
+                ready: std::collections::HashMap::new(),
+                ready_order: std::collections::VecDeque::new(),
+                in_flight_bytes: 0,
+                free_bufs: Vec::new(),
+                pool_bytes: 0,
+                stop: false,
+            }),
+            work_cv: std::sync::Condvar::new(),
+            ready_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Create a prefetcher sized from live OS/cgroup host-RAM admission and CPU parallelism.
+    pub fn from_live_host_budget() -> Option<Self> {
+        let (_, admission) = crate::allocator::host_ram_budget_and_admission();
+        let budget = compute_prefetch_budget_bytes(admission);
+        if budget == 0 {
+            return None;
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PREFETCH_MAX_WORKERS);
+        if workers <= 1 {
+            return None;
+        }
+        Some(Self::new(workers, budget))
+    }
+
+    /// Cumulative wall-clock nanoseconds spent reading/transcoding on prefetch worker threads.
+    #[inline]
+    pub fn disk_to_host_ns(&self) -> u64 {
+        self.disk_to_host_ns
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop all prefetch workers immediately and drop any unconsumed prefetched buffers.
+    pub fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop = true;
+        st.queue.clear();
+        st.ready.clear();
+        st.ready_order.clear();
+        st.free_bufs.clear();
+        st.pool_bytes = 0;
+        st.in_flight_bytes = 0;
+        self.work_cv.notify_all();
+        self.ready_cv.notify_all();
+    }
+
+    /// Execute `f` while background worker threads prefetch upcoming tensors in `plan`.
+    /// Workers are guaranteed to stop and join before `run_scoped` returns (even on panic).
+    pub fn run_scoped<R>(
+        &self,
+        ck: &Checkpoint,
+        plan: &GgufMetadataPlan,
+        lora: Option<&crate::lora::LoraOverlay>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct StopGuard<'p>(&'p TensorPrefetcher);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+        if self.workers == 0 || self.budget_bytes == 0 || plan.tensors.len() <= 1 {
+            return f();
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = false;
+            schedule_prefetch_ahead(&mut st, plan, 0);
+            self.work_cv.notify_all();
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..self.workers {
+                scope.spawn(move || self.worker_loop(ck, plan, lora));
+            }
+            let _guard = StopGuard(self);
+            f()
+        })
+    }
+
+    fn worker_loop(
+        &self,
+        ck: &Checkpoint,
+        plan: &GgufMetadataPlan,
+        lora: Option<&crate::lora::LoraOverlay>,
+    ) {
+        loop {
+            let (idx, name, nbytes, mut buf) = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.stop {
+                        return;
+                    }
+                    if let Some(&front_idx) = st.queue.front() {
+                        let t = &plan.tensors[front_idx];
+                        let nbytes = usize::try_from(t.nbytes).unwrap_or(usize::MAX);
+                        if nbytes == 0
+                            || nbytes > PREFETCH_MAX_TENSOR_BYTES
+                            || nbytes > st.budget_bytes
+                        {
+                            st.queue.pop_front();
+                            continue;
+                        }
+                        if st.in_flight_bytes.saturating_add(nbytes) <= st.budget_bytes
+                            || st.in_flight_bytes == 0
+                        {
+                            st.queue.pop_front();
+                            let name = t.llama_name.clone();
+                            let Some(buf) = acquire_pageable_buf(&mut st, nbytes) else {
+                                continue;
+                            };
+                            st.in_flight_bytes = st.in_flight_bytes.saturating_add(nbytes);
+                            st.in_progress.insert(name.clone(), nbytes);
+                            break (front_idx, name, nbytes, buf);
+                        }
+                    }
+                    st = self.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            let t_read = std::time::Instant::now();
+            let res = plan
+                .read_tensor_bytes_with_lora(ck, lora, &name, &mut buf[..nbytes])
+                .map(|()| buf);
+            let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.disk_to_host_ns
+                .fetch_add(read_ns, std::sync::atomic::Ordering::Relaxed);
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_progress.remove(&name);
+            if st.stop {
+                st.in_flight_bytes = st.in_flight_bytes.saturating_sub(nbytes);
+                self.ready_cv.notify_all();
+                return;
+            }
+            match res {
+                Ok(filled) => {
+                    st.ready.insert(name.clone(), (idx, Ok(filled)));
+                    st.ready_order.push_back(name);
+                }
+                Err(err) => {
+                    st.in_flight_bytes = st.in_flight_bytes.saturating_sub(nbytes);
+                    st.ready.insert(name.clone(), (idx, Err(err)));
+                    st.ready_order.push_back(name);
+                }
+            }
+            self.ready_cv.notify_all();
+        }
+    }
+
+    /// Take a prefetched pageable buffer for `name` (waiting only if a worker is already actively
+    /// reading it), or claim `name` out of the queue and return `None` so the caller reads it
+    /// directly without duplicate disk I/O. Advances lookahead past `name` on every call.
+    pub fn take_or_claim(&self, plan: &GgufMetadataPlan, name: &str) -> Option<Result<Vec<u8>>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let plan_idx_opt = plan.tensor_index.get(name).copied();
+        if let Some(plan_idx) = plan_idx_opt {
+            st.scheduled.insert(plan_idx);
+            if let Some(pos) = st.queue.iter().position(|&q| q == plan_idx) {
+                st.queue.remove(pos);
+            }
+            schedule_prefetch_ahead(&mut st, plan, plan_idx.saturating_add(1));
+
+            // Evict stale skipped entries if the consumer jumped past unconsumed tensors.
+            let max_ready = PREFETCH_LOOKAHEAD_TENSORS.saturating_mul(2);
+            while st.ready.len() > max_ready {
+                let Some(old_name) = st.ready_order.pop_front() else {
+                    break;
+                };
+                if old_name == name {
+                    st.ready_order.push_back(old_name);
+                    break;
+                }
+                if let Some((_, old_res)) = st.ready.remove(&old_name)
+                    && let Ok(old_buf) = old_res
+                {
+                    st.in_flight_bytes = st.in_flight_bytes.saturating_sub(old_buf.len());
+                }
+            }
+            self.work_cv.notify_all();
+        }
+
+        if let Some((_, res)) = st.ready.remove(name) {
+            if let Ok(ref buf) = res {
+                st.in_flight_bytes = st.in_flight_bytes.saturating_sub(buf.len());
+                self.work_cv.notify_all();
+            }
+            return Some(res);
+        }
+
+        while st.in_progress.contains_key(name) && !st.stop {
+            st = self.ready_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+
+        if let Some((_, res)) = st.ready.remove(name) {
+            if let Ok(ref buf) = res {
+                st.in_flight_bytes = st.in_flight_bytes.saturating_sub(buf.len());
+                self.work_cv.notify_all();
+            }
+            return Some(res);
+        }
+
+        None
+    }
+
+    /// Return a consumed pageable buffer back to the bounded pool for reuse across layers.
+    pub fn recycle_buf(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > PREFETCH_MAX_TENSOR_BYTES {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stop {
+            return;
+        }
+        while st.free_bufs.len() >= st.max_pool_count
+            || st.pool_bytes.saturating_add(cap) > st.budget_bytes
+        {
+            if let Some(old) = st.free_bufs.pop() {
+                st.pool_bytes = st.pool_bytes.saturating_sub(old.capacity());
+            } else {
+                break;
+            }
+        }
+        if st.free_bufs.len() < st.max_pool_count
+            && st.pool_bytes.saturating_add(cap) <= st.budget_bytes
+        {
+            st.pool_bytes = st.pool_bytes.saturating_add(cap);
+            st.free_bufs.push(buf);
+        }
+    }
+}
+
 // --------------------------------------------------------------------------- live libllama bridge
 
 #[cfg(feature = "llama")]
@@ -6724,14 +7146,14 @@ pub mod live {
 
     use std::ffi::{c_void, CStr, CString};
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tensorfs::store::Checkpoint;
 
     use super::{
         GgufMetadataPlan, GgufScalarType, GgufValue, LoadError, PinnedModelWeights,
-        PinnedModelWeightsBuilder, Result,
+        PinnedModelWeightsBuilder, Result, TensorPrefetcher,
     };
     use crate::allocator::{AlignedHostBuf, AsyncH2dUploader};
     use crate::ffi;
@@ -6788,6 +7210,34 @@ pub mod live {
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (tensor, cuda_buft);
+            None
+        }
+    }
+
+    /// Return `tensor->data` as a writable host pointer iff `tensor` resides directly in the
+    /// ordinary pageable `ggml_backend_cpu_buffer_type()` buffer (NEVER `CUDA_Host` pinned memory
+    /// per `#4682`, NEVER `CPU_REPACK`, NEVER a view tensor).
+    ///
+    /// # Safety
+    /// `tensor` must be null or a valid `ggml_tensor*` allocated inside `llama_model_init_from_user`.
+    #[inline]
+    unsafe fn try_plain_cpu_host_ptr(
+        tensor: *mut ffi::GgmlTensor,
+        cpu_buft: usize,
+    ) -> Option<*mut u8> {
+        if cpu_buft == 0 || tensor.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `tensor` is a valid `ggml_tensor*`.
+        let t = unsafe { &*tensor };
+        if !t.view_src.is_null() || t.data.is_null() || t.buffer.is_null() {
+            return None;
+        }
+        // SAFETY: `t.buffer` is a valid `ggml_backend_buffer_t` backing `tensor`.
+        let buft = unsafe { ffi::ggml_backend_buffer_get_type(t.buffer) } as usize;
+        if buft == cpu_buft {
+            Some(t.data.cast::<u8>())
+        } else {
             None
         }
     }
@@ -7339,26 +7789,30 @@ pub mod live {
 
     #[derive(Default)]
     struct FillState<'a> {
-        staging: Vec<u8>,
-        filled_bytes: u64,
-        disk_to_host_ns: u64,
-        host_to_device_ns: u64,
+        staging_pool: Vec<Vec<u8>>,
         error: Option<String>,
         cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
         pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
         async_uploader: Option<AsyncH2dUploader>,
-        cuda_buft: usize,
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user`.
     ///
-    /// Synchronized internally with a [`Mutex`] so [`fill_tensor_data`] only ever borrows a shared
-    /// `&FillContext` and remains data-race-free even if `libllama` invokes `set_tensor_data`
-    /// concurrently from multiple worker threads.
+    /// Disk reads and transcoding execute completely outside the internal mutex (and overlap with
+    /// GPU uploads via [`TensorPrefetcher`]), while shared bookkeeping (`cache_writer`,
+    /// `pinned_builder`, `async_uploader`, `error`) stays mutex-synchronized so `fill_tensor_data`
+    /// remains data-race-free even if `libllama` invokes callbacks concurrently.
     pub struct FillContext<'a> {
         pub checkpoint: &'a Checkpoint,
         pub plan: &'a GgufMetadataPlan,
         pub lora: Option<&'a crate::lora::LoraOverlay>,
+        cpu_buft: usize,
+        cuda_buft: usize,
+        prefetch: Option<TensorPrefetcher>,
+        filled_bytes: AtomicU64,
+        disk_to_host_ns: AtomicU64,
+        host_to_device_ns: AtomicU64,
+        has_error: AtomicBool,
         state: Mutex<FillState<'a>>,
     }
 
@@ -7430,17 +7884,93 @@ pub mod live {
                 },
                 _ => (None, 0),
             };
+            // SAFETY: `ggml_backend_cpu_buffer_type()` returns a process-static buffer type pointer.
+            let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() as usize };
+            let prefetch = if pinned_builder.is_none() && plan.tensors.len() > 1 {
+                TensorPrefetcher::from_live_host_budget()
+            } else {
+                None
+            };
             Self {
                 checkpoint,
                 plan,
                 lora,
+                cpu_buft,
+                cuda_buft,
+                prefetch,
+                filled_bytes: AtomicU64::new(0),
+                disk_to_host_ns: AtomicU64::new(0),
+                host_to_device_ns: AtomicU64::new(0),
+                has_error: AtomicBool::new(false),
                 state: Mutex::new(FillState {
                     cache_writer,
                     pinned_builder,
                     async_uploader,
-                    cuda_buft,
                     ..FillState::default()
                 }),
+            }
+        }
+
+        /// Run `f` (typically `llama_model_init_from_user`) with background lookahead prefetch
+        /// workers active, guaranteeing clean shutdown and thread join before returning.
+        pub fn run_with_prefetch<R>(&self, f: impl FnOnce() -> R) -> R {
+            if let Some(ref prefetcher) = self.prefetch {
+                prefetcher.run_scoped(self.checkpoint, self.plan, self.lora, f)
+            } else {
+                f()
+            }
+        }
+
+        fn record_error(&self, msg: String) {
+            self.has_error.store(true, Ordering::Release);
+            if let Some(ref prefetcher) = self.prefetch {
+                prefetcher.stop();
+            }
+            match self.state.lock() {
+                Ok(mut st) => {
+                    if st.error.is_none() {
+                        st.error = Some(msg);
+                    }
+                }
+                Err(mut poisoned) => {
+                    let st = poisoned.get_mut();
+                    if st.error.is_none() {
+                        st.error = Some(msg);
+                    }
+                }
+            }
+        }
+
+        fn take_staging(&self, nbytes: usize) -> Vec<u8> {
+            let mut buf = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|mut st| st.staging_pool.pop())
+                .unwrap_or_default();
+            if buf.len() < nbytes {
+                if buf.capacity() < nbytes {
+                    // Drop prior buffer before allocating larger so peak host RSS never doubles.
+                    buf = Vec::new();
+                    if nbytes >= 16 * 1024 * 1024 {
+                        buf.reserve_exact(nbytes);
+                    } else {
+                        buf.reserve(nbytes);
+                    }
+                }
+                buf.resize(nbytes, 0);
+            }
+            buf
+        }
+
+        fn return_staging(&self, buf: Vec<u8>) {
+            if buf.capacity() == 0 || buf.capacity() > super::PREFETCH_MAX_TENSOR_BYTES {
+                return;
+            }
+            if let Ok(mut st) = self.state.lock()
+                && st.staging_pool.len() < 4
+            {
+                st.staging_pool.push(buf);
             }
         }
 
@@ -7483,9 +8013,10 @@ pub mod live {
                 let t_sync = std::time::Instant::now();
                 let res = uploader.synchronize();
                 let sync_ns = u64::try_from(t_sync.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                st.host_to_device_ns = st.host_to_device_ns.saturating_add(sync_ns);
+                self.host_to_device_ns.fetch_add(sync_ns, Ordering::Relaxed);
                 if let Err(code) = res {
                     let msg = format!("cuStreamSynchronize failed during cold H2D upload: {code}");
+                    self.has_error.store(true, Ordering::Release);
                     if st.error.is_none() {
                         st.error = Some(msg.clone());
                     }
@@ -7496,26 +8027,20 @@ pub mod live {
         }
 
         pub fn filled_bytes(&self) -> u64 {
-            match self.state.lock() {
-                Ok(st) => st.filled_bytes,
-                Err(poisoned) => poisoned.into_inner().filled_bytes,
-            }
+            self.filled_bytes.load(Ordering::Acquire)
         }
 
         pub fn disk_to_host_ms(&self) -> f64 {
-            let ns = match self.state.lock() {
-                Ok(st) => st.disk_to_host_ns,
-                Err(poisoned) => poisoned.into_inner().disk_to_host_ns,
-            };
-            (ns as f64) / 1_000_000.0
+            let direct_ns = self.disk_to_host_ns.load(Ordering::Acquire);
+            let prefetch_ns = self
+                .prefetch
+                .as_ref()
+                .map_or(0, TensorPrefetcher::disk_to_host_ns);
+            (direct_ns.saturating_add(prefetch_ns) as f64) / 1_000_000.0
         }
 
         pub fn host_to_device_ms(&self) -> f64 {
-            let ns = match self.state.lock() {
-                Ok(st) => st.host_to_device_ns,
-                Err(poisoned) => poisoned.into_inner().host_to_device_ns,
-            };
-            (ns as f64) / 1_000_000.0
+            (self.host_to_device_ns.load(Ordering::Acquire) as f64) / 1_000_000.0
         }
 
         pub fn error(&self) -> Option<String> {
@@ -7531,9 +8056,16 @@ pub mod live {
     }
 
     /// `set_tensor_data` callback for `llama_model_init_from_user` that streams each tensor's
-    /// bytes straight from TensorFS into `ggml_backend_tensor_set`.
+    /// bytes from TensorFS directly into `tensor` without holding locks during disk I/O.
     ///
-    /// Never unwinds across the C ABI boundary and checks `ggml_get_name` for NULL.
+    /// - Ordinary pageable CPU tensors (`ggml_backend_cpu_buffer_type`, guaranteed non-pinned via
+    ///   `no_host = true` per `#4682`): read TensorFS chunks in parallel straight into
+    ///   `tensor->data` with zero staging allocation and zero extra host memcpy.
+    /// - GPU tensors (when no `PinnedModelWeightsBuilder` is attached): consume overlapped
+    ///   background-prefetched pageable buffers from [`TensorPrefetcher`] and upload directly via
+    ///   `ggml_backend_tensor_set` (zero middle host copy), falling back to bounded 32 MiB chunked
+    ///   streaming for huge direct tensors.
+    /// - Never unwinds across the C ABI boundary and checks `ggml_get_name` for NULL.
     ///
     /// # Safety
     /// `tensor` must be null or a valid `ggml_tensor*`, and `user_data` must be null or point to
@@ -7543,21 +8075,15 @@ pub mod live {
             return;
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: Caller guarantees `user_data` points to a live `FillContext`. Borrowing
-            // immutably (`&FillContext`) with internal mutex synchronization avoids `&mut`
-            // aliasing UB if `libllama` invokes callbacks from multiple threads.
+            // SAFETY: Caller guarantees `user_data` points to a live `FillContext`.
             let ctx = unsafe { &*(user_data as *const FillContext<'_>) };
-            let mut st = match ctx.state.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-            if st.error.is_some() {
+            if ctx.has_error.load(Ordering::Acquire) {
                 return;
             }
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let name_ptr = unsafe { ffi::ggml_get_name(tensor) };
             if name_ptr.is_null() {
-                st.error = Some("ggml_get_name returned null".into());
+                ctx.record_error("ggml_get_name returned null".into());
                 return;
             }
             // SAFETY: `name_ptr` is non-null and NUL-terminated per `ggml_get_name`.
@@ -7567,130 +8093,178 @@ pub mod live {
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
 
-            // Fast path: when a `PinnedModelWeightsBuilder` is attached, read/transcode into
-            // ordinary pageable `st_ref.staging` (so kernel `pread()` NEVER touches
-            // `cuMemHostAlloc` NVIDIA DMA pages, which stalls at ~16 MB/s on cloud VFIO H100s!),
-            // memcpy hot bytes into the page-aligned pinned `slot`, and enqueue async H2D DMA!
-            let st_ref = &mut *st;
-            let mut handled_via_pinned = false;
-            if let Some(builder) = st_ref.pinned_builder.as_deref_mut()
-                && let Some((already_written, slot)) = builder.slot_mut(&name, nbytes)
-            {
+            // Inspect whether an optional `PinnedModelWeightsBuilder` is attached (takes lock
+            // briefly ONLY to inspect metadata — never held during disk I/O).
+            let (pinned_slot_meta, borrowed_ple_status, has_pageable_fallback, has_cache_writer) = {
+                let st = match ctx.state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if st.error.is_some() {
+                    return;
+                }
+                let p_meta = st
+                    .pinned_builder
+                    .as_deref()
+                    .and_then(|b| b.slot_meta(&name, nbytes));
+                let ple_status = if p_meta.is_none() {
+                    st.pinned_builder
+                        .as_deref()
+                        .and_then(|b| b.pageable_aligned_status(&name, nbytes))
+                } else {
+                    None
+                };
+                let pageable_fb = p_meta.is_none()
+                    && ple_status.is_none()
+                    && st
+                        .pinned_builder
+                        .as_deref()
+                        .is_some_and(|b| {
+                            b.pageable_budget_bytes() > 0
+                                && crate::engine::is_ple_embedding_tensor(&name)
+                        });
+                (p_meta, ple_status, pageable_fb, st.cache_writer.is_some())
+            };
+
+            // Path 1: Explicit `PinnedModelWeightsBuilder` attached (writes into uninitialized
+            // pinned slots via pageable staging so kernel `pread()` NEVER touches `cuMemHostAlloc`
+            // pages per `#4682`, releasing the mutex during disk I/O).
+            if let Some((already_written, _, _)) = pinned_slot_meta {
                 if !already_written {
                     if nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
                         && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
                     {
                         let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
-                        if st_ref.staging.len() < chunk_cap {
-                            st_ref.staging.resize(chunk_cap, 0);
-                        }
+                        let mut staging = ctx.take_staging(chunk_cap);
                         let mut disk_ns = 0u64;
                         let mut chunk_start = std::time::Instant::now();
                         let stream_res = ctx.plan.stream_direct_tensor_chunks(
                             ctx.checkpoint,
                             &name,
                             nbytes as u64,
-                            &mut st_ref.staging[..chunk_cap],
+                            &mut staging[..chunk_cap],
                             |offset, slice| {
                                 let read_elapsed = u64::try_from(chunk_start.elapsed().as_nanos())
                                     .unwrap_or(u64::MAX);
                                 disk_ns = disk_ns.saturating_add(read_elapsed);
-                                let start = offset as usize;
-                                slot[start..start + slice.len()].copy_from_slice(slice);
+                                if let Ok(mut st) = ctx.state.lock()
+                                    && let Some(builder) = st.pinned_builder.as_deref_mut()
+                                {
+                                    let _ = builder.write_slot_chunk(&name, offset as usize, slice);
+                                }
                                 chunk_start = std::time::Instant::now();
                                 Ok(())
                             },
                         );
+                        ctx.return_staging(staging);
                         if let Err(err) = stream_res {
-                            st_ref.error = Some(format!("{name}: {err}"));
+                            ctx.record_error(format!("{name}: {err}"));
                             return;
                         }
-                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
-                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                            writer.write_tensor(&name, slot);
+                        ctx.disk_to_host_ns.fetch_add(disk_ns, Ordering::Relaxed);
+                        if has_cache_writer
+                            && let Ok(mut st) = ctx.state.lock()
+                        {
+                            let st_ref = &mut *st;
+                            if let (Some(builder), Some(writer)) = (
+                                st_ref.pinned_builder.as_deref(),
+                                st_ref.cache_writer.as_deref_mut(),
+                            ) && let Some(slot) = builder.written_slot_slice(&name, nbytes)
+                            {
+                                writer.write_tensor(&name, slot);
+                            }
                         }
                     } else {
-                        if st_ref.staging.len() < nbytes {
-                            if st_ref.staging.capacity() < nbytes {
-                                st_ref.staging = Vec::new();
-                                if nbytes >= 16 * 1024 * 1024 {
-                                    st_ref.staging.reserve_exact(nbytes);
-                                } else {
-                                    st_ref.staging.reserve(nbytes);
-                                }
-                            }
-                            st_ref.staging.resize(nbytes, 0);
-                        }
+                        let mut staging = ctx.take_staging(nbytes);
                         let t_read = std::time::Instant::now();
-                        if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                        let read_res = ctx.plan.read_tensor_bytes_with_lora(
                             ctx.checkpoint,
                             ctx.lora,
                             &name,
-                            &mut st_ref.staging[..nbytes],
-                        ) {
-                            st_ref.error = Some(format!("{name}: {err}"));
-                            return;
-                        }
+                            &mut staging[..nbytes],
+                        );
                         let read_ns =
                             u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                            writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+                        ctx.disk_to_host_ns.fetch_add(read_ns, Ordering::Relaxed);
+                        if let Err(err) = read_res {
+                            ctx.return_staging(staging);
+                            ctx.record_error(format!("{name}: {err}"));
+                            return;
                         }
-                        slot.copy_from_slice(&st_ref.staging[..nbytes]);
+                        if let Ok(mut st) = ctx.state.lock() {
+                            let st_ref = &mut *st;
+                            if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                                writer.write_tensor(&name, &staging[..nbytes]);
+                            }
+                            if let Some(builder) = st_ref.pinned_builder.as_deref_mut() {
+                                let _ = builder.write_slot(&name, &staging[..nbytes]);
+                            }
+                        }
+                        ctx.return_staging(staging);
                     }
                 }
                 let t_h2d = std::time::Instant::now();
                 let mut uploaded_async = false;
                 // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
-                let cuda_dst = unsafe { try_cuda_device_ptr(tensor, st_ref.cuda_buft) };
-                if let Some(dst_dev_ptr) = cuda_dst
-                    && !crate::engine::is_ple_embedding_tensor(&name)
-                    && let Some(uploader) = st_ref.async_uploader.as_mut()
-                {
-                    // SAFETY: `dst_dev_ptr` is a valid device allocation on the target CUDA GPU
-                    // of `nbytes` bytes; `slot` is page-locked inside `PinnedModelWeightsBuilder`
-                    // and remains immutable until after `finish_async_uploads()` synchronizes.
-                    match unsafe {
-                        uploader.enqueue_htod(dst_dev_ptr, slot.as_ptr().cast::<c_void>(), nbytes)
-                    } {
-                        Ok(()) => {
-                            uploaded_async = true;
+                let cuda_dst = unsafe { try_cuda_device_ptr(tensor, ctx.cuda_buft) };
+                if let Ok(mut st) = ctx.state.lock() {
+                    let st_ref = &mut *st;
+                    if let Some(builder) = st_ref.pinned_builder.as_deref_mut()
+                        && let Some(slot_ptr) =
+                            builder.written_slot_slice(&name, nbytes).map(|s| s.as_ptr())
+                    {
+                        if let Some(dst_dev_ptr) = cuda_dst
+                            && !crate::engine::is_ple_embedding_tensor(&name)
+                            && let Some(uploader) = st_ref.async_uploader.as_mut()
+                        {
+                            // SAFETY: `dst_dev_ptr` is a valid device allocation on the target
+                            // CUDA GPU of `nbytes` bytes; `slot_ptr` points to `nbytes` page-locked
+                            // bytes inside `PinnedModelWeightsBuilder` that remain immutable until
+                            // after `finish_async_uploads()` synchronizes.
+                            match unsafe {
+                                uploader.enqueue_htod(
+                                    dst_dev_ptr,
+                                    slot_ptr.cast::<c_void>(),
+                                    nbytes,
+                                )
+                            } {
+                                Ok(()) => {
+                                    uploaded_async = true;
+                                }
+                                Err(code) => {
+                                    tracing::warn!(
+                                        tensor = %name,
+                                        code,
+                                        "async H2D enqueue failed during cold load; falling back to synchronous ggml_backend_tensor_set"
+                                    );
+                                    let _ = uploader.synchronize();
+                                    st_ref.async_uploader = None;
+                                }
+                            }
                         }
-                        Err(code) => {
-                            tracing::warn!(
-                                tensor = %name,
-                                code,
-                                "async H2D enqueue failed during cold load; falling back to synchronous ggml_backend_tensor_set"
-                            );
-                            let _ = uploader.synchronize();
-                            st_ref.async_uploader = None;
+                        if !uploaded_async {
+                            // SAFETY: `slot_ptr` points to `nbytes` initialized page-locked bytes.
+                            unsafe {
+                                ffi::ggml_backend_tensor_set(
+                                    tensor,
+                                    slot_ptr.cast(),
+                                    0,
+                                    nbytes,
+                                );
+                            }
                         }
-                    }
-                }
-                if !uploaded_async {
-                    // SAFETY: `slot` is a page-locked slice holding the exact `nbytes` bytes for
-                    // `tensor`.
-                    unsafe {
-                        ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                        builder.mark_written(&name);
                     }
                 }
                 let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
-                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
-                builder.mark_written(&name);
-                handled_via_pinned = true;
+                ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                return;
             }
 
-            // Zero-copy CPU PLE cold-load path: when `BorrowedCpuBuftGuard` already placed
-            // `tensor->data` directly at `builder`'s 64-byte-aligned `Arc<AlignedHostBuf>`
-            // (ordinary page-aligned anonymous mmap + THP, never `cuMemHostAlloc`), read TensorFS
-            // bytes straight into `arc_buf` in one parallel pass — ZERO 32 MiB staging bounce and
-            // ZERO extra 13.4 GiB `memcpy`!
-            if !handled_via_pinned
-                && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
-                && let Some((already_written, arc_buf)) =
-                    builder.pageable_aligned_status(&name, nbytes)
+            // Path 2: Zero-copy CPU PLE cold-load path via `BorrowedCpuBuftGuard` (ordinary
+            // page-aligned anonymous mmap, never `cuMemHostAlloc`; disk I/O runs unlocked).
+            if let Some((already_written, arc_buf)) = borrowed_ple_status
                 && {
                     // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
                     unsafe { (*tensor).data == arc_buf.as_ptr().cast_mut().cast::<c_void>() }
@@ -7699,10 +8273,8 @@ pub mod live {
                 if !already_written {
                     let t_read = std::time::Instant::now();
                     // SAFETY: `arc_buf` owns `nbytes` writable pageable bytes allocated with
-                    // read/write provenance (`mmap` / `alloc_zeroed`). `FillContext`'s mutex
-                    // serializes cold-load initialization, and neither `llama_model` (still under
-                    // construction) nor `PinnedModelWeights` (not yet finalized) reads `arc_buf`
-                    // until after this write completes and `dst` is dropped.
+                    // read/write provenance (`mmap` / `alloc_zeroed`), and neither `llama_model`
+                    // nor `PinnedModelWeights` reads `arc_buf` until after this write completes.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(arc_buf.as_mut_ptr_raw(), nbytes)
                     };
@@ -7712,67 +8284,229 @@ pub mod live {
                         &name,
                         dst,
                     ) {
-                        st_ref.error = Some(format!("{name}: {err}"));
+                        ctx.record_error(format!("{name}: {err}"));
                         return;
                     }
                     let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                        writer.write_tensor(&name, arc_buf.as_slice());
+                    ctx.disk_to_host_ns.fetch_add(read_ns, Ordering::Relaxed);
+                    if let Ok(mut st) = ctx.state.lock() {
+                        let st_ref = &mut *st;
+                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                            writer.write_tensor(&name, arc_buf.as_slice());
+                        }
+                        if let Some(builder) = st_ref.pinned_builder.as_deref_mut() {
+                            builder.mark_pageable_written(&name);
+                        }
                     }
-                    builder.mark_pageable_written(&name);
                 }
-                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
-                handled_via_pinned = true;
+                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                return;
             }
 
-            // Secondary fallback path for CPU-resident PLE / Engram tables when the shim borrowed
-            // CPU buffer type is unavailable: capture in pageable RAM and copy into `tensor`.
-            if !handled_via_pinned
-                && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
-                && let Some((already_written, slot)) = builder.pageable_slot_mut(&name, nbytes)
-            {
-                if !already_written {
-                    let t_read = std::time::Instant::now();
-                    if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
-                        ctx.checkpoint,
-                        ctx.lora,
-                        &name,
-                        slot,
-                    ) {
-                        st_ref.error = Some(format!("{name}: {err}"));
+            // Path 3: Secondary fallback for CPU-resident PLE / Engram tables when the shim
+            // borrowed CPU buffer type is unavailable.
+            if has_pageable_fallback {
+                let mut handled_pageable = false;
+                let mut pageable_err: Option<String> = None;
+                if let Ok(mut st) = ctx.state.lock() {
+                    let st_ref = &mut *st;
+                    if let Some(builder) = st_ref.pinned_builder.as_deref_mut() {
+                        let copy_outcome = if let Some((already_written, slot)) =
+                            builder.pageable_slot_mut(&name, nbytes)
+                        {
+                            if !already_written {
+                                let t_read = std::time::Instant::now();
+                                if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                                    ctx.checkpoint,
+                                    ctx.lora,
+                                    &name,
+                                    slot,
+                                ) {
+                                    Err(format!("{name}: {err}"))
+                                } else {
+                                    let read_ns = u64::try_from(t_read.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
+                                    ctx.disk_to_host_ns.fetch_add(read_ns, Ordering::Relaxed);
+                                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                                        writer.write_tensor(&name, slot);
+                                    }
+                                    let t_h2d = std::time::Instant::now();
+                                    // SAFETY: `slot` is a pageable slice holding `nbytes` bytes.
+                                    unsafe {
+                                        ffi::ggml_backend_tensor_set(
+                                            tensor,
+                                            slot.as_ptr().cast(),
+                                            0,
+                                            nbytes,
+                                        );
+                                    }
+                                    let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
+                                    ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+                                    Ok(true)
+                                }
+                            } else {
+                                let t_h2d = std::time::Instant::now();
+                                // SAFETY: `slot` is a pageable slice holding `nbytes` bytes.
+                                unsafe {
+                                    ffi::ggml_backend_tensor_set(
+                                        tensor,
+                                        slot.as_ptr().cast(),
+                                        0,
+                                        nbytes,
+                                    );
+                                }
+                                let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX);
+                                ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+                                Ok(true)
+                            }
+                        } else {
+                            Ok(false)
+                        };
+                        match copy_outcome {
+                            Ok(true) => {
+                                builder.mark_pageable_written(&name);
+                                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                                handled_pageable = true;
+                            }
+                            Ok(false) => {}
+                            Err(msg) => {
+                                pageable_err = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = pageable_err {
+                    ctx.record_error(err);
+                    return;
+                }
+                if handled_pageable {
+                    return;
+                }
+            }
+
+            // Path 4 (Cold direct-to-CPU-tensor zero-copy fast path): when `tensor` lives in
+            // ordinary pageable `ggml_backend_cpu_buffer_type()` RAM (NEVER `CUDA_Host` pinned
+            // memory per `#4682`, NEVER `CPU_REPACK`), read TensorFS bytes directly into
+            // `tensor->data` in parallel with ZERO staging allocation, ZERO middle copy, and ZERO
+            // mutex held during disk I/O!
+            // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+            if let Some(cpu_ptr) = unsafe { try_plain_cpu_host_ptr(tensor, ctx.cpu_buft) } {
+                if let Some(prefetch_res) = ctx
+                    .prefetch
+                    .as_ref()
+                    .and_then(|p| p.take_or_claim(ctx.plan, &name))
+                {
+                    let buf = match prefetch_res {
+                        Ok(b) => b,
+                        Err(err) => {
+                            ctx.record_error(format!("{name}: {err}"));
+                            return;
+                        }
+                    };
+                    if buf.len() != nbytes {
+                        ctx.record_error(format!(
+                            "{name}: prefetched byte length {} != ggml_nbytes {nbytes}",
+                            buf.len()
+                        ));
                         return;
                     }
-                    let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                        writer.write_tensor(&name, slot);
+                    if has_cache_writer
+                        && let Ok(mut st) = ctx.state.lock()
+                        && let Some(writer) = st.cache_writer.as_deref_mut()
+                    {
+                        writer.write_tensor(&name, &buf[..nbytes]);
                     }
+                    let t_copy = std::time::Instant::now();
+                    // SAFETY: `cpu_ptr` is `tensor->data` in ordinary pageable CPU RAM owning
+                    // `nbytes` writable bytes, disjoint from `buf` (`buf.len() == nbytes`).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), cpu_ptr, nbytes);
+                    }
+                    let copy_ns = u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    ctx.host_to_device_ns.fetch_add(copy_ns, Ordering::Relaxed);
+                    if let Some(ref p) = ctx.prefetch {
+                        p.recycle_buf(buf);
+                    }
+                    ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                    return;
+                }
+
+                let t_read = std::time::Instant::now();
+                // SAFETY: `cpu_ptr` is `tensor->data` in ordinary pageable CPU RAM owning `nbytes`
+                // writable bytes during `llama_model_init_from_user` construction.
+                let dst = unsafe { std::slice::from_raw_parts_mut(cpu_ptr, nbytes) };
+                if let Err(err) =
+                    ctx.plan
+                        .read_tensor_bytes_with_lora(ctx.checkpoint, ctx.lora, &name, dst)
+                {
+                    ctx.record_error(format!("{name}: {err}"));
+                    return;
+                }
+                let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                ctx.disk_to_host_ns.fetch_add(read_ns, Ordering::Relaxed);
+                if has_cache_writer
+                    && let Ok(mut st) = ctx.state.lock()
+                    && let Some(writer) = st.cache_writer.as_deref_mut()
+                {
+                    writer.write_tensor(&name, dst);
+                }
+                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                return;
+            }
+
+            // Path 5 (Cold GPU / generic direct upload with overlapped background prefetch):
+            // Consume prefetched pageable buffer when ready (overlapping NVMe reads + transcoding
+            // with PCIe H2D DMA, ZERO middle host copy!), or read directly without holding any
+            // lock during disk I/O.
+            if let Some(prefetch_res) = ctx
+                .prefetch
+                .as_ref()
+                .and_then(|p| p.take_or_claim(ctx.plan, &name))
+            {
+                let buf = match prefetch_res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        ctx.record_error(format!("{name}: {err}"));
+                        return;
+                    }
+                };
+                if buf.len() != nbytes {
+                    ctx.record_error(format!(
+                        "{name}: prefetched byte length {} != ggml_nbytes {nbytes}",
+                        buf.len()
+                    ));
+                    return;
+                }
+                if has_cache_writer
+                    && let Ok(mut st) = ctx.state.lock()
+                    && let Some(writer) = st.cache_writer.as_deref_mut()
+                {
+                    writer.write_tensor(&name, &buf[..nbytes]);
                 }
                 let t_h2d = std::time::Instant::now();
-                // SAFETY: `slot` is a pageable slice holding the exact `nbytes` bytes for `tensor`.
+                // SAFETY: `buf[..nbytes]` holds the exact initialized bytes for `tensor`.
                 unsafe {
-                    ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                    ffi::ggml_backend_tensor_set(tensor, buf.as_ptr().cast(), 0, nbytes);
                 }
                 let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
-                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
-                builder.mark_pageable_written(&name);
-                handled_via_pinned = true;
+                ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+                if let Some(ref p) = ctx.prefetch {
+                    p.recycle_buf(buf);
+                }
+                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                return;
             }
 
-            if !handled_via_pinned
-                && st_ref.cache_writer.is_none()
+            if !has_cache_writer
                 && nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
                 && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
             {
-                // Bounded-RAM chunked streaming for huge direct tensors (e.g. Qwen4's 20.5 GiB
-                // `per_layer_token_embd.weight`) so `st_ref.staging` stays <= 32 MiB instead of
-                // doubling peak host RSS to 40+ GiB.
+                // Bounded-RAM chunked streaming for huge direct tensors (e.g. >256 MiB embeddings
+                // or Qwen4 PLE on non-plain-CPU buffers) keeping staging <= 32 MiB.
                 let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
-                if st_ref.staging.len() < chunk_cap {
-                    st_ref.staging.resize(chunk_cap, 0);
-                }
+                let mut staging = ctx.take_staging(chunk_cap);
                 let mut disk_ns = 0u64;
                 let mut h2d_ns = 0u64;
                 let mut chunk_start = std::time::Instant::now();
@@ -7780,7 +8514,7 @@ pub mod live {
                     ctx.checkpoint,
                     &name,
                     nbytes as u64,
-                    &mut st_ref.staging[..chunk_cap],
+                    &mut staging[..chunk_cap],
                     |offset, slice| {
                         let read_elapsed =
                             u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -7804,76 +8538,55 @@ pub mod live {
                         Ok(())
                     },
                 );
+                ctx.return_staging(staging);
                 if let Err(err) = stream_res {
-                    st_ref.error = Some(format!("{name}: {err}"));
+                    ctx.record_error(format!("{name}: {err}"));
                     return;
                 }
-                st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
-                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
-                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
-                handled_via_pinned = true;
+                ctx.disk_to_host_ns.fetch_add(disk_ns, Ordering::Relaxed);
+                ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+                ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                return;
             }
 
-            if !handled_via_pinned {
-                if st_ref.staging.len() < nbytes {
-                    if st_ref.staging.capacity() < nbytes {
-                        // Drop the previous staging buffer before allocating a larger one so
-                        // growth never holds both allocations simultaneously or copies stale bytes.
-                        st_ref.staging = Vec::new();
-                        if nbytes >= 16 * 1024 * 1024 {
-                            st_ref.staging.reserve_exact(nbytes);
-                        } else {
-                            st_ref.staging.reserve(nbytes);
-                        }
-                    }
-                    st_ref.staging.resize(nbytes, 0);
-                }
-                let t_read = std::time::Instant::now();
-                if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
-                    ctx.checkpoint,
-                    ctx.lora,
-                    &name,
-                    &mut st_ref.staging[..nbytes],
-                ) {
-                    st_ref.error = Some(format!("{name}: {err}"));
-                    return;
-                }
-                let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-
-                // Tee the transcoded bytes to the optional disk-cache write-through session while
-                // they are already hot in `st.staging` (zero extra RAM, zero duplicate transcoding).
-                if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                    writer.write_tensor(&name, &st_ref.staging[..nbytes]);
-                }
-
-                let t_h2d = std::time::Instant::now();
-                // SAFETY: `st.staging[..nbytes]` holds the exact tensor bytes for `tensor`.
-                unsafe {
-                    ffi::ggml_backend_tensor_set(tensor, st_ref.staging.as_ptr().cast(), 0, nbytes);
-                }
-                let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
-                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
+            let mut staging = ctx.take_staging(nbytes);
+            let t_read = std::time::Instant::now();
+            let read_res = ctx.plan.read_tensor_bytes_with_lora(
+                ctx.checkpoint,
+                ctx.lora,
+                &name,
+                &mut staging[..nbytes],
+            );
+            let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            ctx.disk_to_host_ns.fetch_add(read_ns, Ordering::Relaxed);
+            if let Err(err) = read_res {
+                ctx.return_staging(staging);
+                ctx.record_error(format!("{name}: {err}"));
+                return;
             }
+
+            if has_cache_writer
+                && let Ok(mut st) = ctx.state.lock()
+                && let Some(writer) = st.cache_writer.as_deref_mut()
+            {
+                writer.write_tensor(&name, &staging[..nbytes]);
+            }
+
+            let t_h2d = std::time::Instant::now();
+            // SAFETY: `staging[..nbytes]` holds the exact tensor bytes for `tensor`.
+            unsafe {
+                ffi::ggml_backend_tensor_set(tensor, staging.as_ptr().cast(), 0, nbytes);
+            }
+            let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+            ctx.return_staging(staging);
+            ctx.filled_bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
         }));
         if outcome.is_err() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: `user_data` was verified non-null above and points to `FillContext`.
                 let ctx = unsafe { &*(user_data as *const FillContext<'_>) };
-                match ctx.state.lock() {
-                    Ok(mut st) => {
-                        if st.error.is_none() {
-                            st.error = Some("panic inside fill_tensor_data".into());
-                        }
-                    }
-                    Err(mut poisoned) => {
-                        let st = poisoned.get_mut();
-                        if st.error.is_none() {
-                            st.error = Some("panic inside fill_tensor_data".into());
-                        }
-                    }
-                }
+                ctx.record_error("panic inside fill_tensor_data".into());
             }));
         }
     }
@@ -12860,5 +13573,131 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tensor_prefetcher_parallel_reads_match_direct_reads_byte_exact_and_recycle_buffers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+
+        // Create 12 distinct tensors across 2 chunks (mix of small and multi-KiB shapes).
+        let mut chunk0 = Vec::new();
+        let mut chunk1 = Vec::new();
+        let mut tensors = Vec::new();
+        let mut expected_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        for idx in 0..12usize {
+            let len = if idx % 3 == 0 { 65_536 } else { 16_384 };
+            let payload: Vec<u8> = (0..len)
+                .map(|j| ((idx.wrapping_mul(53) ^ j.wrapping_mul(17) ^ (j >> 5)) & 0xFF) as u8)
+                .collect();
+            let (chunk_id, chunk_buf) = if idx < 6 {
+                (0u64, &mut chunk0)
+            } else {
+                (1u64, &mut chunk1)
+            };
+            let aligned = chunk_buf.len().next_multiple_of(4096);
+            chunk_buf.resize(aligned, 0);
+            let offset = chunk_buf.len() as u64;
+            chunk_buf.extend_from_slice(&payload);
+            let name = format!("blk.{idx}.attn_norm.weight");
+            tensors.push(Tensor {
+                key: name.clone(),
+                dtype: Dtype::F32,
+                shape: vec![(len / 4) as u64],
+                body: Body::Data(Location {
+                    chunk: chunk_id,
+                    offset,
+                    length: len as u64,
+                }),
+            });
+            expected_bytes.insert(name, payload);
+        }
+
+        let c0_ref = store.put_bytes(&chunk0).expect("put chunk0");
+        let c1_ref = store.put_bytes(&chunk1).expect("put chunk1");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            serde_json::json!({"type": "STRING", "value": "qwen3"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(gguf_kv));
+        let header = Header::new(
+            vec![c0_ref, c1_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).expect("checkpoint");
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder")).expect("plan");
+        assert_eq!(plan.tensors.len(), 12);
+
+        // 1. Sequential consumption with 4 background prefetch workers and tight 256 KiB budget.
+        let prefetcher = TensorPrefetcher::new(4, 256 * 1024);
+        prefetcher.run_scoped(&ck, &plan, None, || {
+            for t in &plan.tensors {
+                let nbytes = t.nbytes as usize;
+                let got = match prefetcher.take_or_claim(&plan, &t.llama_name) {
+                    Some(res) => {
+                        let buf = res.expect("prefetched tensor ok");
+                        let copy = buf.clone();
+                        prefetcher.recycle_buf(buf);
+                        copy
+                    }
+                    None => {
+                        let mut direct = vec![0u8; nbytes];
+                        plan.read_tensor_bytes_with_lora(&ck, None, &t.llama_name, &mut direct)
+                            .expect("direct fallback ok");
+                        direct
+                    }
+                };
+                assert_eq!(
+                    got, expected_bytes[&t.llama_name],
+                    "prefetched bytes mismatch for {}",
+                    t.llama_name
+                );
+            }
+        });
+
+        // 2. Reverse / out-of-order consumption must never deadlock and stays byte-exact.
+        let ooo_prefetcher = TensorPrefetcher::new(4, 192 * 1024);
+        ooo_prefetcher.run_scoped(&ck, &plan, None, || {
+            for t in plan.tensors.iter().rev() {
+                let nbytes = t.nbytes as usize;
+                let got = match ooo_prefetcher.take_or_claim(&plan, &t.llama_name) {
+                    Some(res) => {
+                        let buf = res.expect("ooo prefetched ok");
+                        let copy = buf.clone();
+                        ooo_prefetcher.recycle_buf(buf);
+                        copy
+                    }
+                    None => {
+                        let mut direct = vec![0u8; nbytes];
+                        plan.read_tensor_bytes_with_lora(&ck, None, &t.llama_name, &mut direct)
+                            .expect("ooo direct ok");
+                        direct
+                    }
+                };
+                assert_eq!(got, expected_bytes[&t.llama_name]);
+            }
+        });
+
+        // 3. Budget sizing honors host-RAM admission cleanly.
+        let gib = 1024i64 * 1024 * 1024;
+        assert_eq!(compute_prefetch_budget_bytes(8 * gib), 512 * 1024 * 1024);
+        assert_eq!(compute_prefetch_budget_bytes(2 * gib), 128 * 1024 * 1024);
+        assert_eq!(compute_prefetch_budget_bytes(512 * 1024 * 1024), 0);
+        assert_eq!(compute_prefetch_budget_bytes(0), 0);
+        assert_eq!(compute_prefetch_budget_bytes(i64::MAX), 256 * 1024 * 1024);
     }
 }
