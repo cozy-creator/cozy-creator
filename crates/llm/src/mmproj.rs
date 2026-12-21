@@ -1125,6 +1125,9 @@ pub fn ensure_cached_bundled_mmproj(
                         ))
                     })?;
                     staging.resize(nbytes, 0);
+                    let mut targets: Vec<(&Location, &mut [u8])> =
+                        Vec::with_capacity(tensor.sources.len());
+                    let mut rest = staging.as_mut_slice();
                     let mut filled = 0usize;
                     for loc in &tensor.sources {
                         let len = usize::try_from(loc.length).map_err(|_| {
@@ -1133,19 +1136,16 @@ pub fn ensure_cached_bundled_mmproj(
                                 tensor.llama_name
                             ))
                         })?;
-                        let end = filled.checked_add(len).ok_or_else(|| {
-                            MmprojError::Metadata("bundled mmproj tensor length overflow".into())
-                        })?;
-                        if end > staging.len() {
+                        if len > rest.len() {
                             return Err(MmprojError::Metadata(format!(
                                 "bundled mmproj tensor `{}` chunk exceeds expected byte length",
                                 tensor.llama_name
                             )));
                         }
-                        ck.bytes_into(loc, &mut staging[filled..end]).map_err(|e| {
-                            wrap_mmproj_store_err(ck, component, &tensor.llama_name, e)
-                        })?;
-                        filled = end;
+                        let (slot, tail) = rest.split_at_mut(len);
+                        targets.push((loc, slot));
+                        rest = tail;
+                        filled += len;
                     }
                     if filled != nbytes {
                         return Err(MmprojError::Metadata(format!(
@@ -1153,6 +1153,9 @@ pub fn ensure_cached_bundled_mmproj(
                             tensor.llama_name
                         )));
                     }
+                    ck.read_targets_host(&mut targets).map_err(|e| {
+                        wrap_mmproj_store_err(ck, component, &tensor.llama_name, e)
+                    })?;
                     if let Some(heads) = tensor.permute_heads {
                         staging = permute_qk_rows(
                             &staging,
@@ -1236,8 +1239,8 @@ where
     let file = writer
         .into_inner()
         .map_err(|e| MmprojError::Io(format!("finish bundled mmproj writer: {}", e.error())))?;
-    file.sync_data()
-        .map_err(|e| MmprojError::Io(format!("sync bundled mmproj temp file: {e}")))?;
+    // Regenerable cache file backed by TensorFS: flush + atomic rename without blocking on
+    // multi-GB `fdatasync` disk writeback stalls.
     drop(file);
 
     if let Ok(meta) = fs::symlink_metadata(dest)
@@ -3040,9 +3043,15 @@ fn write_mmproj_atomic_with_threads(
     let file = writer
         .into_inner()
         .map_err(|e| MmprojError::Io(format!("finish mmproj writer: {}", e.error())))?;
-    file.sync_data()
-        .map_err(|e| MmprojError::Io(format!("sync mmproj temp file: {e}")))?;
+    // Regenerable cache file backed by TensorFS: verify exact written length in memory and
+    // commit via atomic rename without blocking 1-4 s on `fdatasync`.
     drop(file);
+    let total_written = (header_bytes.len() as u64).saturating_add(written_data);
+    if total_written != expected_total_len {
+        return Err(MmprojError::Io(format!(
+            "synthesized mmproj written length mismatch: expected {expected_total_len}, wrote {total_written}"
+        )));
+    }
 
     // Double-check destination is not a symlink right before rename.
     if let Ok(meta) = fs::symlink_metadata(dest)

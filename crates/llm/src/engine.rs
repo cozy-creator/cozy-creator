@@ -546,19 +546,26 @@ pub fn initial_available_vram_bytes(
 }
 
 /// Returns `true` when `llama_model_params::no_host` should be enabled to skip `llama.cpp`'s
-/// `cudaMallocHost` page-pinning on CPU-offloaded tensors.
+/// `cudaMallocHost` page-pinning on CPU-resident tensors.
 ///
 /// Enabled for:
-/// - Qwen4 / Gemma4 CPU-resident PLE tables (`place_ple_on_cpu == true`), AND
+/// - Qwen4 / Gemma4 CPU-resident PLE tables (`place_ple_on_cpu == true`),
 /// - Warm reloads from `PinnedModelWeights` (`from_pinned_weights == true`), whose weights are
-///   already staged in our own page-locked host cache (avoiding `5.5–6.0 s` of NVIDIA driver
-///   `cudaMallocHost` page-pinning on every partial-offload warm reload).
+///   already staged in our own page-locked host cache,
+/// - Partial CPU layer or MoE-expert offload (`is_partial_cpu_offload == true`), preventing
+///   `llama.cpp` from spending `5.5–6.0 s` calling `cudaHostAlloc` on CPU-offloaded layers
+///   (e.g. `qwen3-vl-32b` on a 32 GiB RTX 5090), AND
+/// - Cold TensorFS streaming loads (`is_tensorfs_stream == true`), keeping `ggml-cpu` buffers
+///   ordinary pageable RAM so `fill_tensor_data` can read straight into `tensor->data` without
+///   touching `cuMemHostAlloc` DMA pages (`#4682`).
 #[inline]
 pub fn should_disable_llama_host_pinning(
     place_ple_on_cpu: bool,
     from_pinned_weights: bool,
+    is_partial_cpu_offload: bool,
+    is_tensorfs_stream: bool,
 ) -> bool {
-    place_ple_on_cpu || from_pinned_weights
+    place_ple_on_cpu || from_pinned_weights || is_partial_cpu_offload || is_tensorfs_stream
 }
 
 /// Returns `Some(block_idx)` when `llama_name` names a routed MoE expert tensor
@@ -4135,30 +4142,36 @@ pub mod live {
                 } else {
                     None
                 };
+                let is_partial_cpu_offload =
+                    (attempt_ngl >= 0 && (attempt_ngl as usize) < budget.n_layers)
+                        || moe_override_pattern.is_some();
                 let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
                     &attempt_cfg,
                     budget.place_ple_on_cpu,
                     false,
                     false,
+                    is_partial_cpu_offload,
                     moe_override_pattern.as_deref(),
                     borrowed_cpu_buft,
                 );
                 let mparams = owned_mparams.as_raw();
 
-                // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
-                // unwind-safe C-ABI callback, `owned_mparams` keeps `tensor_buft_overrides` and
-                // any borrowed-CPU placement buffer type alive, and `fill_ctx` (internally
-                // mutex-synchronized) outlives `llama_model_init_from_user`.
-                let model = unsafe {
-                    ffi::llama_model_init_from_user(
-                        gguf.gguf,
-                        Some(loader::live::fill_tensor_data),
-                        (&fill_ctx as *const loader::live::FillContext<'_>)
-                            .cast::<c_void>()
-                            .cast_mut(),
-                        mparams,
-                    )
-                };
+                let model = fill_ctx.run_with_prefetch(|| {
+                    // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data`
+                    // is an unwind-safe C-ABI callback, `owned_mparams` keeps
+                    // `tensor_buft_overrides` and any borrowed-CPU placement buffer type alive,
+                    // and `fill_ctx` outlives `llama_model_init_from_user`.
+                    unsafe {
+                        ffi::llama_model_init_from_user(
+                            gguf.gguf,
+                            Some(loader::live::fill_tensor_data),
+                            (&fill_ctx as *const loader::live::FillContext<'_>)
+                                .cast::<c_void>()
+                                .cast_mut(),
+                            mparams,
+                        )
+                    }
+                });
                 drop(owned_mparams);
 
                 // Synchronize any pipelined async H2D transfers unconditionally before inspecting
@@ -4387,11 +4400,15 @@ pub mod live {
                     0
                 };
                 budget.admit_llm_attempt(plan, attempt_ngl, attempt_moe_cpu_layers, borrowed)?;
+                let is_partial_cpu_offload =
+                    (attempt_ngl >= 0 && (attempt_ngl as usize) < budget.n_layers)
+                        || moe_override_pattern.is_some();
                 let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
                     &attempt_cfg,
                     budget.place_ple_on_cpu,
                     false,
                     true,
+                    is_partial_cpu_offload,
                     moe_override_pattern.as_deref(),
                     borrowed_cpu_buft,
                 );
@@ -4618,11 +4635,15 @@ pub mod live {
                 );
 
                 budget.admit_llm_attempt(plan, attempt_ngl, attempt_moe_cpu_layers, 0)?;
+                let is_partial_cpu_offload =
+                    (attempt_ngl >= 0 && (attempt_ngl as usize) < budget.n_layers)
+                        || moe_override_pattern.is_some();
                 let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
                     &attempt_cfg,
                     budget.place_ple_on_cpu,
                     true,
                     false,
+                    is_partial_cpu_offload,
                     moe_override_pattern.as_deref(),
                     None,
                 );
@@ -6473,11 +6494,13 @@ pub mod live {
             is_mmap_file: bool,
             from_pinned_weights: bool,
         ) -> Self {
+            let is_partial_cpu_offload = config.n_gpu_layers >= 0;
             Self::new_with_borrowed_cpu_buft(
                 config,
                 place_ple_on_cpu,
                 is_mmap_file,
                 from_pinned_weights,
+                is_partial_cpu_offload,
                 None,
                 None,
             )
@@ -6490,6 +6513,7 @@ pub mod live {
             place_ple_on_cpu: bool,
             is_mmap_file: bool,
             from_pinned_weights: bool,
+            is_partial_cpu_offload: bool,
             moe_override_pattern: Option<&str>,
             borrowed_cpu_buft: Option<loader::live::BorrowedCpuBuftGuard<'a>>,
         ) -> Self {
@@ -6501,7 +6525,13 @@ pub mod live {
             if is_mmap_file {
                 params.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
             }
-            if super::should_disable_llama_host_pinning(place_ple_on_cpu, from_pinned_weights) {
+            let is_tensorfs_stream = !is_mmap_file && !from_pinned_weights;
+            if super::should_disable_llama_host_pinning(
+                place_ple_on_cpu,
+                from_pinned_weights,
+                is_partial_cpu_offload || moe_override_pattern.is_some(),
+                is_tensorfs_stream,
+            ) {
                 params.no_host = true;
             }
 
@@ -8533,19 +8563,57 @@ mod tests {
 
     #[test]
     fn pinned_weight_reload_sets_no_host_while_preserving_ple_policy() {
-        // Warm reload from `PinnedModelWeights` MUST enable `no_host = true` even when PLE CPU
-        // placement is off, skipping `cudaMallocHost` page-pinning on CPU-offloaded layers.
-        assert!(should_disable_llama_host_pinning(false, true));
-        // Qwen4 PLE CPU placement still enables `no_host = true` on non-pinned loads.
-        assert!(should_disable_llama_host_pinning(true, false));
-        assert!(should_disable_llama_host_pinning(true, true));
-        // Regular non-PLE cold/mmap loads keep default `no_host = false`.
-        assert!(!should_disable_llama_host_pinning(false, false));
+        // Warm reload from `PinnedModelWeights` enables `no_host = true`.
+        assert!(should_disable_llama_host_pinning(false, true, false, false));
+        // Qwen4 PLE CPU placement enables `no_host = true`.
+        assert!(should_disable_llama_host_pinning(true, false, false, false));
+        assert!(should_disable_llama_host_pinning(true, true, false, false));
+        // Cold partial CPU offload (e.g. 34 GiB 32B model on 32 GiB RTX 5090) MUST enable
+        // `no_host = true` so `llama.cpp` never runs `cudaHostAlloc` on CPU-offloaded layers.
+        assert!(should_disable_llama_host_pinning(false, false, true, false));
+        // Cold TensorFS streaming loads MUST enable `no_host = true`.
+        assert!(should_disable_llama_host_pinning(false, false, false, true));
+        assert!(should_disable_llama_host_pinning(false, false, true, true));
+        // Only full-GPU mmap `.gguf` file loads with zero CPU offload keep `no_host = false`.
+        assert!(!should_disable_llama_host_pinning(false, false, false, false));
+
+        // Verify realistic 34 GiB 64-layer Qwen3-VL-32B plan on a 32 GiB RTX 5090 (~30 GiB free)
+        // plans partial CPU offload and disables llama host pinning.
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let plan_32b = synthetic_layer_plan("qwen3vl", 64, 520 * mib, 1536 * mib, 8, 128);
+        let cfg_auto = EngineConfig {
+            n_gpu_layers: -1,
+            n_ctx: 4096,
+            ..Default::default()
+        };
+        let budget = GpuLayerBudget::from_plan(&plan_32b, &cfg_auto, Some(30 * gib));
+        let is_partial = budget.planned_ngl >= 0 && (budget.planned_ngl as usize) < budget.n_layers;
+        assert!(
+            is_partial,
+            "34 GiB 32B model on 30 GiB free RTX 5090 must trigger partial offload, got ngl={}",
+            budget.planned_ngl
+        );
+        assert!(should_disable_llama_host_pinning(
+            budget.place_ple_on_cpu,
+            false,
+            is_partial,
+            false,
+        ));
+        assert!(should_disable_llama_host_pinning(
+            budget.place_ple_on_cpu,
+            false,
+            is_partial,
+            true,
+        ));
 
         #[cfg(feature = "llama")]
         {
-            let cfg = EngineConfig::default();
-            let pinned_params = live::OwnedModelParams::new(&cfg, false, false, true);
+            let cfg_full = EngineConfig {
+                n_gpu_layers: -1,
+                ..EngineConfig::default()
+            };
+            let pinned_params = live::OwnedModelParams::new(&cfg_full, false, false, true);
             assert!(
                 pinned_params.as_raw().no_host,
                 "load_from_pinned_weights must set params.no_host = true"
@@ -8555,12 +8623,32 @@ mod tests {
                 "non-PLE pinned load must not attach PLE CPU overrides"
             );
 
-            let ple_params = live::OwnedModelParams::new(&cfg, true, false, false);
+            let ple_params = live::OwnedModelParams::new(&cfg_full, true, false, false);
             assert!(ple_params.as_raw().no_host);
             assert!(!ple_params.as_raw().tensor_buft_overrides.is_null());
 
-            let cold_params = live::OwnedModelParams::new(&cfg, false, false, false);
-            assert!(!cold_params.as_raw().no_host);
+            // Cold TensorFS stream (`is_mmap_file = false`, `from_pinned_weights = false`)
+            // MUST set `no_host = true` even when `n_gpu_layers = -1`.
+            let cold_tensorfs_params = live::OwnedModelParams::new(&cfg_full, false, false, false);
+            assert!(
+                cold_tensorfs_params.as_raw().no_host,
+                "cold TensorFS load must set params.no_host = true"
+            );
+
+            // Cold partial-offload mmap GGUF MUST also set `no_host = true`.
+            let cfg_partial = EngineConfig {
+                n_gpu_layers: 40,
+                ..EngineConfig::default()
+            };
+            let partial_mmap_params = live::OwnedModelParams::new(&cfg_partial, false, true, false);
+            assert!(
+                partial_mmap_params.as_raw().no_host,
+                "partial CPU offload mmap load must set params.no_host = true"
+            );
+
+            // Full-GPU mmap GGUF with `n_gpu_layers = -1` keeps `no_host = false`.
+            let full_mmap_params = live::OwnedModelParams::new(&cfg_full, false, true, false);
+            assert!(!full_mmap_params.as_raw().no_host);
         }
     }
 

@@ -1004,7 +1004,8 @@ impl Checkpoint {
 
     /// Reads multiple `(location, buffer)` host targets in one batched call:
     /// each referenced chunk file is opened once and spans are read in chunk/offset order
-    /// via safe positioned `pread` (`cozytensors::direct::read_file_exact_at`).
+    /// via safe positioned `pread` (`cozytensors::direct::read_file_exact_at`), automatically
+    /// parallelizing multi-MiB batches and large contiguous spans across worker threads.
     pub fn read_targets_host(&self, targets: &mut [(&Location, &mut [u8])]) -> Result<()> {
         self.read_targets_host_for_component(targets, None)
     }
@@ -1014,6 +1015,23 @@ impl Checkpoint {
         targets: &mut [(&Location, &mut [u8])],
         component_hint: Option<&str>,
     ) -> Result<()> {
+        const PARALLEL_HOST_READ_MAX_WORKERS: usize = 8;
+        let max_workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PARALLEL_HOST_READ_MAX_WORKERS);
+        self.read_targets_host_for_component_with_workers(targets, component_hint, max_workers)
+    }
+
+    fn read_targets_host_for_component_with_workers(
+        &self,
+        targets: &mut [(&Location, &mut [u8])],
+        component_hint: Option<&str>,
+        max_workers: usize,
+    ) -> Result<()> {
+        const PARALLEL_HOST_READ_MIN_BYTES: usize = 2 * 1024 * 1024;
+        const PARALLEL_HOST_READ_MIN_SLICE_BYTES: usize = 1024 * 1024;
+        const PARALLEL_HOST_READ_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
         if targets.is_empty() {
             return Ok(());
         }
@@ -1044,24 +1062,119 @@ impl Checkpoint {
             return Ok(());
         }
         spans.sort_by_key(|(chunk, start, _)| (*chunk, *start));
-        let mut files = BTreeMap::new();
+
+        let mut file_spans: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(spans.len());
+        let mut files: BTreeMap<usize, (File, PathBuf)> = BTreeMap::new();
+        let mut total_file_bytes = 0usize;
         for (chunk, start, dst) in spans {
             if let Objects::ReadOnlyMemory { own, .. } = &self.objects {
                 if let Some(bytes) = self.header.chunks.get(chunk).and_then(|o| own.get(&o.sha256)) {
-                    let lo = usize::try_from(start).map_err(|_| invalid("memory", "chunk offset overflows"))?;
-                    let hi = lo.checked_add(dst.len()).filter(|&h| h <= bytes.len()).ok_or_else(|| invalid("memory", "chunk slice out of bounds"))?;
+                    let lo = usize::try_from(start)
+                        .map_err(|_| invalid("memory", "chunk offset overflows"))?;
+                    let hi = lo
+                        .checked_add(dst.len())
+                        .filter(|&h| h <= bytes.len())
+                        .ok_or_else(|| invalid("memory", "chunk slice out of bounds"))?;
                     dst.copy_from_slice(&bytes[lo..hi]);
                     continue;
                 }
             }
-            let file = match files.entry(chunk) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(self.chunk_for_component(chunk, component_hint)?)
+            if let std::collections::btree_map::Entry::Vacant(e) = files.entry(chunk) {
+                let file = self.chunk_for_component(chunk, component_hint)?;
+                e.insert((file, self.chunk_path(chunk)));
+            }
+            total_file_bytes = total_file_bytes.saturating_add(dst.len());
+            file_spans.push((chunk, start, dst));
+        }
+
+        if file_spans.is_empty() {
+            return Ok(());
+        }
+        if max_workers <= 1 || total_file_bytes < PARALLEL_HOST_READ_MIN_BYTES {
+            for (chunk, start, dst) in file_spans {
+                let (file, path) = &files[&chunk];
+                cozytensors::direct::read_file_exact_at(file, dst, start)
+                    .map_err(|e| fail("read", path)(e))?;
+            }
+            return Ok(());
+        }
+
+        let slice_cap = total_file_bytes
+            .div_ceil(max_workers)
+            .clamp(PARALLEL_HOST_READ_MIN_SLICE_BYTES, PARALLEL_HOST_READ_MAX_SLICE_BYTES);
+        let mut tasks: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(file_spans.len());
+        for (chunk, mut start, mut dst) in file_spans {
+            while dst.len() > slice_cap {
+                let (head, tail) = dst.split_at_mut(slice_cap);
+                tasks.push((chunk, start, head));
+                start = start.saturating_add(slice_cap as u64);
+                dst = tail;
+            }
+            if !dst.is_empty() {
+                tasks.push((chunk, start, dst));
+            }
+        }
+        if tasks.len() <= 1 {
+            for (chunk, start, dst) in tasks {
+                let (file, path) = &files[&chunk];
+                cozytensors::direct::read_file_exact_at(file, dst, start)
+                    .map_err(|e| fail("read", path)(e))?;
+            }
+            return Ok(());
+        }
+
+        let worker_count = max_workers.min(tasks.len());
+        let target_per_worker = total_file_bytes.div_ceil(worker_count);
+        let mut buckets: Vec<Vec<(usize, u64, &mut [u8])>> = Vec::with_capacity(worker_count);
+        let mut current_bucket: Vec<(usize, u64, &mut [u8])> = Vec::new();
+        let mut current_bytes = 0usize;
+        for task in tasks {
+            let len = task.2.len();
+            if !current_bucket.is_empty()
+                && current_bytes >= target_per_worker
+                && buckets.len() + 1 < worker_count
+            {
+                buckets.push(std::mem::take(&mut current_bucket));
+                current_bytes = 0;
+            }
+            current_bytes = current_bytes.saturating_add(len);
+            current_bucket.push(task);
+        }
+        if !current_bucket.is_empty() {
+            buckets.push(current_bucket);
+        }
+
+        let files_ref = &files;
+        let first_err: Option<Error> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (chunk, start, dst) in bucket {
+                        let (file, path) = &files_ref[&chunk];
+                        cozytensors::direct::read_file_exact_at(file, dst, start)
+                            .map_err(|e| fail("read", path)(e))?;
+                    }
+                    Ok(())
+                }));
+            }
+            let mut err: Option<Error> = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if err.is_none() => err = Some(e),
+                    Ok(Err(_)) => {}
+                    Err(_) if err.is_none() => {
+                        err = Some(fail("read", PathBuf::from("<parallel-worker>"))(
+                            io::Error::other("parallel checkpoint host read worker panicked"),
+                        ));
+                    }
+                    Err(_) => {}
                 }
-            };
-            cozytensors::direct::read_file_exact_at(file, dst, start)
-                .map_err(|e| fail("read", self.chunk_path(chunk))(e))?;
+            }
+            err
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1645,6 +1758,91 @@ mod tests {
         let oob = Location { chunk: 99, offset: 0, length: 16 };
         let mut oob_buf = vec![0u8; 16];
         assert!(ck.read_targets_host(&mut [(&oob, &mut oob_buf)]).is_err());
+    }
+
+    #[test]
+    fn read_targets_host_parallel_chunk_reads_match_single_threaded_byte_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
+
+        // Two multi-MiB chunks (6 MiB + 4 MiB = 10 MiB total, exceeding both the 2 MiB parallel
+        // threshold and the 4 MiB sub-span split cap) with non-repeating deterministic patterns.
+        let mib = 1024usize * 1024;
+        let c0: Vec<u8> = (0..(6 * mib))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7).wrapping_mul(17) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let c1: Vec<u8> = (0..(4 * mib))
+            .map(|i| ((i.wrapping_mul(47) ^ (i >> 9).wrapping_mul(29) ^ 0xC3) & 0xFF) as u8)
+            .collect();
+        let o0 = store.put_bytes(&c0).unwrap();
+        let o1 = store.put_bytes(&c1).unwrap();
+
+        // Large single-span tensor (5 MiB in chunk 0 -> exercises intra-span splitting),
+        // cross-chunk spanning tensor (1 MiB tail of chunk 0 + 2 MiB head of chunk 1),
+        // and trailing tensor (2 MiB in chunk 1).
+        let l_big = Location { chunk: 0, offset: 0, length: (5 * mib) as u64 };
+        let l_cross = Location { chunk: 0, offset: (5 * mib) as u64, length: (3 * mib) as u64 };
+        let l_tail = Location { chunk: 1, offset: (2 * mib) as u64, length: (2 * mib) as u64 };
+
+        let component = Component {
+            name: "te".into(),
+            class: ClassRef::new("test", "1", "ParallelBatch"),
+            config: Default::default(),
+            tensors: vec![
+                Tensor { key: "big".into(), dtype: Dtype::U8, shape: vec![(5 * mib) as u64], body: Body::Data(l_big) },
+                Tensor { key: "cross".into(), dtype: Dtype::U8, shape: vec![(3 * mib) as u64], body: Body::Data(l_cross) },
+                Tensor { key: "tail".into(), dtype: Dtype::U8, shape: vec![(2 * mib) as u64], body: Body::Data(l_tail) },
+            ],
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1], None, vec![component], BTreeMap::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        let read_with = |workers: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut big = vec![0u8; 5 * mib];
+            let mut cross = vec![0u8; 3 * mib];
+            let mut tail = vec![0u8; 2 * mib];
+            // Pass in unsorted order to exercise sorting + parallel bucket partitioning.
+            ck.read_targets_host_for_component_with_workers(
+                &mut [
+                    (&l_tail, &mut tail),
+                    (&l_big, &mut big),
+                    (&l_cross, &mut cross),
+                ],
+                Some("te"),
+                workers,
+            )
+            .unwrap();
+            (big, cross, tail)
+        };
+
+        let expected = read_with(1);
+        assert_eq!(expected.0, &c0[0..5 * mib]);
+        assert_eq!(&expected.1[..mib], &c0[5 * mib..6 * mib]);
+        assert_eq!(&expected.1[mib..], &c1[0..2 * mib]);
+        assert_eq!(expected.2, &c1[2 * mib..4 * mib]);
+
+        for workers in [2usize, 4, 8] {
+            let got = read_with(workers);
+            assert_eq!(got.0, expected.0, "big tensor mismatch at workers={workers}");
+            assert_eq!(got.1, expected.1, "cross tensor mismatch at workers={workers}");
+            assert_eq!(got.2, expected.2, "tail tensor mismatch at workers={workers}");
+        }
+
+        // Public `read_targets_host` entry point must also match byte-for-byte.
+        let mut pub_big = vec![0u8; 5 * mib];
+        let mut pub_cross = vec![0u8; 3 * mib];
+        let mut pub_tail = vec![0u8; 2 * mib];
+        ck.read_targets_host(&mut [
+            (&l_cross, &mut pub_cross),
+            (&l_tail, &mut pub_tail),
+            (&l_big, &mut pub_big),
+        ])
+        .unwrap();
+        assert_eq!(pub_big, expected.0);
+        assert_eq!(pub_cross, expected.1);
+        assert_eq!(pub_tail, expected.2);
     }
 
     #[test]
