@@ -2030,16 +2030,17 @@ mod tests {
         assert_eq!(graph.nodes[0].state_out[0].version, 1);
         assert_eq!(graph.nodes[1].state_in[0].version, 1);
 
-        // Exact kernels win even where INT8 is allowed; none needs a prepared workspace.
+        // Exact kernels win even where INT8 is allowed; FA2 runs head_dim 128 only, so the d64 site
+        // goes to cuDNN, whose workspace stays unresolved until preparation queries it.
         for target in [ExecTarget::Sm86, ExecTarget::Sm90, ExecTarget::Sm120] {
-            let ids: Vec<String> = select_kernels_for_graph(&graph, target)
-                .unwrap()
-                .into_iter()
-                .inspect(|c| assert_eq!(c.workspace_bytes, Some(0)))
-                .map(|c| c.kernel_id)
+            let choices = select_kernels_for_graph(&graph, target).unwrap();
+            let picked: Vec<(&str, Option<u64>)> = choices
+                .iter()
+                .map(|c| (c.kernel_id.as_str(), c.workspace_bytes))
                 .collect();
-            let dense = "flash_attention_bf16";
-            assert_eq!(ids, ["flash_attention_d128_causal", dense, dense, dense]);
+            let dense = ("flash_attention_bf16", Some(0));
+            let causal = ("flash_attention_d128_causal", Some(0));
+            assert_eq!(picked, [causal, dense, dense, ("cudnn_sdpa_bf16", None)]);
         }
 
         // 2. D5 precision refusal: exact F32 accumulation rejects FP16-acc-only table.

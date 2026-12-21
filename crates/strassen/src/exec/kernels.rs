@@ -14,8 +14,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, PrecisionEffects,
+    PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
 };
 use crate::kernels::SmArch;
 
@@ -364,11 +364,6 @@ const fn int8_attention(sparsity: Sparsity) -> PrecisionEffects {
     }
 }
 
-const FP16_ACCUMULATION: PrecisionEffects = PrecisionEffects {
-    accumulation: Accumulation::F16,
-    ..EXACT
-};
-
 const CUBLASLT_WORKSPACE: WorkspaceRule = WorkspaceRule::Prepared {
     query: "cublasLtMatmulAlgoGetHeuristic",
 };
@@ -436,30 +431,28 @@ const ZERO: WorkspaceRule = WorkspaceRule::Zero;
 /// Every row names a real implementation; see `every_kernel_row_matches_kernels_toml`.
 #[rustfmt::skip]
 pub const KERNEL_TABLE: &[KernelRow] = &[
-    sidecar("rms_norm_bf16", OpTag::RmsNorm, BF16, W_BF16, ZERO),
-    sidecar("rms_norm_f16", OpTag::RmsNorm, F16, W_F16, ZERO),
-    sidecar("rms_norm_f32", OpTag::RmsNorm, F32, W_F32, ZERO),
-    sidecar("layer_norm_bf16", OpTag::LayerNorm, BF16, W_BF16, ZERO),
-    sidecar("layer_norm_f16", OpTag::LayerNorm, F16, W_F16, ZERO),
-    sidecar("layer_norm_f32", OpTag::LayerNorm, F32, W_F32, ZERO),
-    sidecar("group_norm_bf16", OpTag::GroupNorm, BF16, W_BF16, ZERO),
-    sidecar("group_norm_f16", OpTag::GroupNorm, F16, W_F16, ZERO),
+    sidecar("rms_norm_bf16", OpTag::RmsNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("rms_norm_f16", OpTag::RmsNorm, F16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("rms_norm_f32", OpTag::RmsNorm, F32, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_bf16", OpTag::LayerNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_f16", OpTag::LayerNorm, F16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_f32", OpTag::LayerNorm, F32, EncodingMatch::DenseFloat, ZERO),
+    sidecar("group_norm_bf16", OpTag::GroupNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("group_norm_f16", OpTag::GroupNorm, F16, EncodingMatch::DenseFloat, ZERO),
     cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
-    attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, ZERO, 10),
-    attention("flash_attention_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, ZERO, 10),
+    // The CUDA backend launches the FA2 kernels at head_dim 128 only; other head dims go to cuDNN.
+    attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
     attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
     attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
     attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
     attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
     attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("flash_attention_fp16acc", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, FP16_ACCUMULATION, ZERO, 30),
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
-    sidecar("swiglu_bf16", OpTag::SiluMul, BF16, NO_W, ZERO),
     conv2d("cudnn_conv2d_bf16", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
     conv2d("cudnn_conv2d_f16", F16, W_F16, "cudnn_conv2d_f16_workspace_bytes"),
     sidecar("conv3d_bf16", OpTag::Conv3d, BF16, W_BF16, ZERO),
@@ -493,8 +486,11 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     // Ops `CudaExecBackend` lowers without a registry-named row yet.
     backend("cuda_backend::elementwise", OpTag::Elementwise, NO_W),
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
-    backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat),
-    backend("cuda_backend::concat", OpTag::Concat, NO_W),
+    KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
+    backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
+    // F32 conv2d has no cuDNN registry slot; the backend lowers it with a workspace.
+    KernelRow { activation: F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "cudnn_conv2d_workspace_bytes" }, ..backend("cuda_backend::conv2d_f32", OpTag::Conv2d, W_F32) },
     backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::Any),
     backend("cuda_backend::permute", OpTag::Permute, NO_W),
     backend("cuda_backend::pixel_shuffle", OpTag::PixelShuffle, NO_W),
@@ -552,6 +548,8 @@ pub fn select_kernel_from_table(
 ) -> Result<KernelChoice, PlanError> {
     let op_tag = node.op.tag();
     let encoding = node.op.weight_encoding();
+    // Dtype and layout come from the primary input; auxiliary inputs (RoPE cos/sin tables) differ.
+    let primary = input_descs.first();
     let head_dim = match &node.op {
         OpKind::Attention(params) => Some(params.head_dim),
         OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
@@ -578,7 +576,7 @@ pub fn select_kernel_from_table(
             || !candidate.sm_mask.contains(target)
             || !candidate.encoding.matches(encoding)
             || !candidate.head_dim.matches(head_dim)
-            || !input_descs.iter().all(|d| {
+            || !primary.is_none_or(|d| {
                 candidate.activation.contains(d.dtype) && candidate.layouts.contains(d.layout)
             })
         {
@@ -613,10 +611,9 @@ pub fn select_kernel_from_table(
             .chain(output_descs.iter())
             .map(|d| d.shape.clone())
             .collect();
-        let dtypes: Vec<DType> = input_descs.iter().map(|d| d.dtype).collect();
         let detail = if structural_matches == 0 {
             format!(
-                "no kernel table row for op={op_tag}, target={target}, encoding={encoding:?}, head_dim={head_dim:?}, input dtypes={dtypes:?}"
+                "no kernel table row for op={op_tag}, target={target}, encoding={encoding:?}, head_dim={head_dim:?}, primary input={primary:?}"
             )
         } else {
             let reasons: Vec<String> = rejections
@@ -868,13 +865,17 @@ mod tests {
                         "'{id}' must not look like a kernel"
                     );
                     assert_eq!(row.sm_mask, SmMask::ALL_CUDA);
-                    let named = |r: &&KernelRow| {
-                        r.source == KernelSource::Sidecar && r.op_tag == row.op_tag
+                    // A backend lowering must not shadow a registry row for the same op and dtype.
+                    let shadows = |r: &&KernelRow| {
+                        matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)
+                            && r.op_tag == row.op_tag
+                            && dtypes
+                                .iter()
+                                .any(|&d| r.activation.contains(d) && row.activation.contains(d))
                     };
                     assert!(
-                        !KERNEL_TABLE.iter().any(|r| named(&r)),
-                        "{} has registry rows",
-                        row.op_tag
+                        !KERNEL_TABLE.iter().any(|r| shadows(&r)),
+                        "'{id}' shadows a registry row"
                     );
                 }
                 KernelSource::Runtime => {
