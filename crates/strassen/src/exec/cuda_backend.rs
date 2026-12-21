@@ -494,17 +494,18 @@ impl LiveExecBackend {
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        super::cancel::check()?;
         let lookup = (slot.to_owned(), key.to_owned());
-        if let Some(bytes) = self.host_weights.get(&lookup) {
-            return Ok(bytes.clone());
-        }
-        if let Some(src) = &self.weight_source {
-            return src.load_weight_bytes(slot, key);
-        }
-        Err(ExecError::MissingWeight {
-            slot: slot.to_owned(),
-            key: key.to_owned(),
-        })
+        let data = if let Some(bytes) = self.host_weights.get(&lookup) {
+            bytes.clone()
+        } else if let Some(src) = &self.weight_source {
+            src.load_weight_bytes(slot, key)?
+        } else {
+            return Err(ExecError::MissingWeight { slot: lookup.0, key: lookup.1 });
+        };
+        // The provider may have been reading and decoding a large matrix when Cancel arrived.
+        super::cancel::check()?;
+        Ok(data)
     }
 
     fn host_weight_len_hint(&self, w: &WeightRef) -> usize {
@@ -1082,6 +1083,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+        super::cancel::check()?;
         if let Some(limit) = self.config.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
@@ -1151,12 +1153,11 @@ impl ExecBackend for LiveExecBackend {
             if self.cpu_pinned.contains_key(key) {
                 continue;
             }
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
-                self.cpu_pinned.insert(key.clone(), bytes);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-            }
+            let bytes = self.load_host_weight(&key.0, &key.1)?;
+            uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
+            self.cpu_pinned.insert(key.clone(), bytes);
+            self.stats.total_device_allocations =
+                self.stats.total_device_allocations.saturating_add(1);
         }
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
@@ -1215,6 +1216,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+        super::cancel::check()?;
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "write_input".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -1262,6 +1264,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+        super::cancel::check()?;
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "read_output".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -1347,6 +1350,7 @@ impl ExecBackend for LiveExecBackend {
             staged.offsets.clear();
             let mut cursor = 0usize;
             for (key, data) in payloads {
+                super::cancel::check()?;
                 let end = cursor + data.len();
                 if end > staged.capacity_bytes {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
@@ -1465,6 +1469,7 @@ impl ExecBackend for LiveExecBackend {
         workspace_slice: Option<&ArenaSlice>,
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
+        super::cancel::check()?;
         if self.inject_oom_once_at_node == Some(node.id) {
             return Err(ExecError::OutOfMemory {
                 location: format!("execute_node({})", node.id),
@@ -1887,9 +1892,8 @@ impl LiveExecBackend {
             .collect();
         let mut missing_payloads: Vec<((String, String), Vec<u8>)> = Vec::new();
         for key in missing_keys {
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                missing_payloads.push((key, bytes));
-            }
+            let bytes = self.load_host_weight(&key.0, &key.1)?;
+            missing_payloads.push((key, bytes));
         }
 
         let state = self
@@ -1898,6 +1902,7 @@ impl LiveExecBackend {
             .expect("cuda_state initialized above");
         let mut uploaded_bytes: u64 = 0;
         for (key, data) in missing_payloads {
+            super::cancel::check()?;
             let declared = required_pinned.get(&key).map_or(0, |w| w.bytes);
             if data.len() as u64 != declared {
                 return Err(ExecError::ByteLengthMismatch {

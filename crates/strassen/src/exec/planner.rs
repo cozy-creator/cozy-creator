@@ -1082,6 +1082,7 @@ pub fn plan_residency_ladder_with_policy(
                              tier_arena: &ArenaLayout,
                              tiles: Option<&[RowTile]>|
      -> Result<Option<u64>, PlanError> {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
             return Ok(None);
         }

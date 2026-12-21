@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cancel;
 pub mod check;
 pub mod cuda_backend;
 mod cuda_bind;
@@ -14,6 +15,7 @@ pub mod graph;
 pub mod kernels;
 pub mod planner;
 
+pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{
     CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
