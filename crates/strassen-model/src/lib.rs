@@ -20,7 +20,6 @@ pub mod geometry;
 pub mod media;
 pub mod oracle;
 pub mod output;
-pub mod pdd;
 pub mod plugin;
 pub mod prepare;
 pub mod preview;
@@ -31,10 +30,6 @@ pub mod vae_window;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
-pub use crate::pdd::{
-    AdalnPrunedHostTables, BoundPddOutputHeadBank, PddOutputHeadBank, PddPlan,
-    chunked_lora_accumulate_f32, format_f32_hex, parse_f32_hex, pdd_euler_step_f32_in_place, pdd_head_plan,
-};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::vae_window::{
     BlendMode, ReferenceMemo, Rgb8Chunk, SpatialTileConfig, TemporalWindowRunner,
