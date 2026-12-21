@@ -865,10 +865,10 @@ pub fn native_rewriter_for_callable(
         });
     }
 
-    // Only built-ins without a declared `native_rewriter` (or custom/WASM packages) reach here:
-    // if a built-in spec explicitly exists and declares no native rewriter (or excludes this
-    // entrypoint), do not fabricate one from generic slot heuristics.
-    if crate::builtins::find(package).is_some() {
+    // A package that declares prompting names its native rewriter there, or has none for this
+    // entrypoint: never fabricate one. Only a package declaring no prompting at all, built-in or
+    // `.wasm`, gets the generic expander-slot rewriter (cr-426).
+    if !interface.prompting.is_empty() {
         return None;
     }
 

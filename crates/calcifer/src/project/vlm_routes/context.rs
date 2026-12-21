@@ -87,6 +87,7 @@ pub(in crate::project) async fn read(
         schema.as_ref(),
         asked,
         &node::rev_of(&snapshot.heads),
+        &registry,
     )
     .map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
@@ -261,6 +262,7 @@ fn context(
     schema: Option<&Tool>,
     asked: Asked,
     rev: &str,
+    registry: &::api::registry::Registry,
 ) -> Result<Value, Error> {
     let fields = schema.map(|tool| tool.fields.as_slice());
     let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -320,7 +322,7 @@ fn context(
         force: false,
     };
     let tool = inputs.tool(&request);
-    let mut prepared = inputs.prepare(request, tool, schema);
+    let mut prepared = inputs.prepare(request, tool, schema, registry);
     // Redact the CRDT key as well as the request when it embeds a provider URL.
     let private_model = prepared
         .request
@@ -343,7 +345,7 @@ fn context(
     let images: Vec<_> = prepared.image_targets.iter().map(|(sha, _)| sha).collect();
     let choice = crate::rewrite_policy::EnhancementChoice::parse(prepared.rewriter.as_deref(), false)
         .unwrap_or(crate::rewrite_policy::EnhancementChoice::Auto);
-    let resolved_enh = crate::rewrite_policy::resolve_enhancer(&choice, &tool_id, schema, None)
+    let resolved_enh = crate::rewrite_policy::resolve_enhancer(&choice, &tool_id, schema, None, registry)
         .unwrap_or(crate::rewrite_policy::ResolvedEnhancer::Ineligible);
     let (resolved_mode, resolved_id, resolved_label) =
         crate::enhance_prep::resolved_summary(&resolved_enh);
@@ -352,6 +354,7 @@ fn context(
         &tool_id,
         schema,
         None,
+        registry,
     )
     .unwrap_or(crate::rewrite_policy::ResolvedEnhancer::Ineligible);
     let (_, auto_id, auto_label) = crate::enhance_prep::resolved_summary(&auto_enh);
@@ -386,7 +389,7 @@ fn context(
         "request": prepared.request,
         // The reference labels a rewrite must keep, or it is refused.
         "preserve": prepared.labels,
-        "image_digests": images, "image_limit": crate::vlm::picture_limit(crate::vlm::QWEN4_ASK),
+        "image_digests": images, "image_limit": crate::vlm::picture_limit(crate::vlm::QWEN4_ASK, registry),
         "messages": { "system": prepared.system, "user": prepared.user },
         "temperature": prepared.profile.temperature, "max_tokens": prepared.max_tokens,
     });
@@ -570,13 +573,14 @@ mod tests {
                     source: Source::Active,
                 },
                 "rev",
+                crate::rewrite::test_registry(),
             )
             .unwrap();
             let live = serde_json::from_value(json!({
                 "asset": "shot", "tool": tool, "field": field, "prompt": draft, "aspect_ratio": "16:9", "mode": "auto"
             }))
             .unwrap();
-            let prepared = project.prepare(live, tool.into(), Some(&schema));
+            let prepared = project.prepare(live, tool.into(), Some(&schema), crate::rewrite::test_registry());
             assert_eq!(saved["tool"], tool);
             assert_eq!(saved["supports_negative"], prepared.request.supports_negative);
             assert_eq!(saved["messages"]["system"], prepared.system);
@@ -660,6 +664,7 @@ mod tests {
                     source: Source::Active,
                 },
                 "rev",
+                crate::rewrite::test_registry(),
             )
         };
         let saved = get("prompt").unwrap();
@@ -794,6 +799,7 @@ mod tests {
                 source: Source::Enhanced,
             },
             "rev",
+            crate::rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(saved["tool"], "sdxl/image");
@@ -834,7 +840,7 @@ mod tests {
             "mode": "polish"
         }))
         .unwrap();
-        let prepared = project.prepare(live, "sdxl/image".into(), Some(&sdxl_schema));
+        let prepared = project.prepare(live, "sdxl/image".into(), Some(&sdxl_schema), crate::rewrite::test_registry());
         assert_eq!(saved["messages"]["system"], prepared.system);
         assert_eq!(saved["messages"]["user"], prepared.user);
         assert_eq!(saved["request"], json!(prepared.request));
@@ -850,6 +856,7 @@ mod tests {
                 source: Source::Active,
             },
             "rev",
+            crate::rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(qwen_saved["model_key"], "qwen-image-2/image");
@@ -934,6 +941,7 @@ mod tests {
                 source: Source::Active,
             },
             "rev",
+            crate::rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(saved["tool"], "cozy/auto");
@@ -974,6 +982,7 @@ mod tests {
                 source: Source::Enhanced,
             },
             "rev",
+            crate::rewrite::test_registry(),
         )
         .unwrap_err();
         assert_eq!(err.code, "prompt_enhanced_missing");

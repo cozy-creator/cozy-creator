@@ -353,6 +353,53 @@ mod tests {
     }
 
     #[test]
+    fn only_packages_declaring_no_prompting_get_the_generic_expander_rewriter() {
+        // Built-ins carry only the rewriters they declare, as when `builtins::find` decided.
+        for builtin in crate::builtins::all() {
+            let iface = builtin.interface();
+            for tool in builtin.tools() {
+                if tool.native_rewriter.is_some() {
+                    let declared = crate::prompt_compiler::resolve_native_rewriter_config(
+                        Some(&iface),
+                        &tool.function,
+                    );
+                    assert!(
+                        declared.is_some(),
+                        "{} fabricated a native rewriter",
+                        tool.id
+                    );
+                }
+            }
+        }
+        // The same declarations under another name: prompting without a rewriter gets none, and
+        // no prompting at all gets the generic expander-slot rewriter.
+        let mut doc = crate::builtins::find("minimax-h3-image")
+            .unwrap()
+            .interface_value();
+        doc["package"] = "acme/custom".into();
+        for set in doc["prompting"].as_object_mut().unwrap().values_mut() {
+            for dialect in set.as_object_mut().unwrap().values_mut() {
+                dialect.as_object_mut().unwrap().remove("native_rewriter");
+            }
+        }
+        let declared = Interface::parse(&doc).unwrap();
+        let tools = tool::tools_of("acme/custom", "0.1.0", &declared, "Custom");
+        assert!(!tools.is_empty());
+        assert!(tools.iter().all(|t| t.native_rewriter.is_none()));
+        doc.as_object_mut().unwrap().remove("prompting");
+        for function in doc["functions"].as_array_mut().unwrap() {
+            function.as_object_mut().unwrap().remove("prompting");
+        }
+        let bare = Interface::parse(&doc).unwrap();
+        let tools = tool::tools_of("acme/custom", "0.1.0", &bare, "Custom");
+        assert!(tools.iter().any(|t| {
+            t.native_rewriter
+                .as_ref()
+                .is_some_and(|r| r.slots.iter().any(|s| s == "expander"))
+        }));
+    }
+
+    #[test]
     fn refuses_a_name_or_application_owned_twice_and_a_foreign_format() {
         let base = builtins().packages;
         let twin = |aliases: Vec<String>, application: &str| {

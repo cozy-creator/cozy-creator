@@ -472,7 +472,7 @@ async fn execute_prep_spec(
         Some(plan) => (plan.target.clone(), plan.rewriter_label.clone()),
         None => (vlm::QWEN4_ASK.to_owned(), "Qwen-4".to_owned()),
     };
-    if let Some(limit) = vlm::picture_limit(&target)
+    if let Some(limit) = vlm::picture_limit(&target, &spec.registry)
         && spec.images.len() > limit
     {
         return Err(

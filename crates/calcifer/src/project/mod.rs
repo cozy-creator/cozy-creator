@@ -6363,7 +6363,9 @@ impl Walk {
                 crate::toolbox::tool_of(&self.host.api(), &effective_with, &self.folder().dir)
                     .await
                     .ok();
-            let is_known_generative = api::builtins::find(&package.name).is_some()
+            let host_api = self.host.api();
+            let registry = host_api.registry.known(&host_api.calcifer).await;
+            let is_known_generative = registry.find(&package.name).is_some()
                 || resolved_tool_meta
                     .as_ref()
                     .is_some_and(|t| t.native_rewriter.is_some());
@@ -6375,6 +6377,7 @@ impl Walk {
                     &effective_with,
                     resolved_tool_meta.as_ref(),
                     Some(callable_has_prompt),
+                    &registry,
                 )?
             } else {
                 crate::rewrite_policy::ResolvedEnhancer::Ineligible

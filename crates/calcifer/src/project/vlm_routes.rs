@@ -517,6 +517,7 @@ impl<'a> RewriteProject<'a> {
         asked: RewriteHttpRequest,
         tool: String,
         resolved_tool: Option<&Tool>,
+        registry: &::api::registry::Registry,
     ) -> PreparedRewrite {
         let doc = self.doc;
         let asset_idx = asked.asset.as_deref().and_then(|name| doc.find(name));
@@ -579,13 +580,13 @@ impl<'a> RewriteProject<'a> {
 
         let supports_negative = asked.supports_negative.unwrap_or_else(|| match resolved_tool {
             Some(held) => held.fields.iter().any(|f| f.field == "negative_prompt"),
-            None => rewrite::supports_negative_fallback(&tool),
+            None => rewrite::supports_negative_fallback(&tool, registry),
         });
         let supports_aspect_ratio = match resolved_tool {
             Some(held) => held.fields.iter().any(|f| {
                 f.field == "aspect_ratio" || f.ty == ::api::calcifer::tool::FieldType::Shape
             }),
-            None => ::api::builtins::tool_of(&tool).is_some_and(|t| {
+            None => registry.tool_of(&tool).is_some_and(|t| {
                 t.fields.iter().any(|f| {
                     f.field == "aspect_ratio" || f.ty == ::api::calcifer::tool::FieldType::Shape
                 })
@@ -730,10 +731,12 @@ pub(super) async fn prepare_asset_enhancement(
         speculative: false,
         force: false,
     };
+    let registry = api.registry.known(&api.calcifer).await;
     let prepared = RewriteProject::new(api, &project.folder, doc, lock).prepare(
         asked,
         effective_tool.to_owned(),
         resolved_tool,
+        &registry,
     );
 
     let image_sizes: Vec<Option<(u32, u32)>> = prepared
@@ -791,7 +794,7 @@ pub(super) async fn prepare_asset_enhancement(
             &project.root,
             Some(&project.id),
         )),
-        registry: api.registry.known(&api.calcifer).await,
+        registry,
     };
     let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;
     Ok((prepared.model_key, outcome))
@@ -853,6 +856,7 @@ pub(super) async fn rewrite_prompt(
         .and_then(|name| doc.find(name))
         .map(|i| doc.inputs_of(i));
 
+    let registry = api.registry.known(&api.calcifer).await;
     let PreparedRewrite {
         request,
         source_is_enhanced,
@@ -870,6 +874,7 @@ pub(super) async fn rewrite_prompt(
         asked,
         tool,
         resolved_tool.as_ref(),
+        &registry,
     );
 
     let choice = crate::rewrite_policy::EnhancementChoice::parse(rewriter.as_deref(), false)
@@ -887,6 +892,7 @@ pub(super) async fn rewrite_prompt(
             &request.tool,
             resolved_tool.as_ref(),
             None,
+            &registry,
         )
         .map_err(Refusal)?;
         if !resolved_enh.is_active() {
@@ -933,7 +939,7 @@ pub(super) async fn rewrite_prompt(
     // route through the unified `EnhancePrep` coordinator so typing & Render share exact results.
     if speculative || (!force && !source_is_enhanced && api.enhance_prep.get_cached(&prep_key).is_some()) {
         let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
-        let picture_limit = crate::vlm::picture_limit(crate::vlm::QWEN4_ASK);
+        let picture_limit = crate::vlm::picture_limit(crate::vlm::QWEN4_ASK, &registry);
         let spec = crate::enhance_prep::PrepSpec {
             key: prep_key,
             backend,
@@ -954,7 +960,7 @@ pub(super) async fn rewrite_prompt(
                 &project.root,
                 Some(&project.id),
             )),
-            registry: api.registry.known(&api.calcifer).await,
+            registry: registry.clone(),
         };
         return match api.enhance_prep.prepare_or_join(spec, speculative).await {
             Ok(outcome) => {
@@ -989,7 +995,6 @@ pub(super) async fn rewrite_prompt(
             )),
         };
     }
-    let registry = api.registry.known(&api.calcifer).await;
     let native_plan = rewrite::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
@@ -1022,7 +1027,7 @@ pub(super) async fn rewrite_prompt(
         Some(plan) => (plan.target.clone(), plan.rewriter_label.clone()),
         None => (crate::vlm::QWEN4_ASK.to_owned(), "Qwen-4".to_owned()),
     };
-    let picture_limit = crate::vlm::picture_limit(&target);
+    let picture_limit = crate::vlm::picture_limit(&target, &registry);
     if let Some(limit) = picture_limit.filter(|&limit| image_targets.len() > limit) {
         return Err(Refusal(
             Error::new(

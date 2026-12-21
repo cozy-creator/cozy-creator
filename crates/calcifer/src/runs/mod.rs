@@ -552,7 +552,8 @@ async fn maybe_enhance_headless_submit(
     }
 
     let (pkg, _) = crate::rewrite_policy::split_tool_id(&submit.target);
-    let is_known_generative = ::api::builtins::find(&pkg).is_some();
+    let registry = api.registry.known(&api.calcifer).await;
+    let is_known_generative = registry.find(&pkg).is_some();
     if !is_known_generative && matches!(choice, crate::rewrite_policy::EnhancementChoice::Auto) {
         return Ok(());
     }
@@ -573,12 +574,13 @@ async fn maybe_enhance_headless_submit(
         return Ok(());
     };
 
-    let resolved_tool = ::api::builtins::tool_of(&submit.target);
+    let resolved_tool = registry.tool_of(&submit.target);
     let resolved_enh = crate::rewrite_policy::resolve_enhancer(
         &choice,
         &submit.target,
         resolved_tool.as_ref(),
         Some(true),
+        &registry,
     )?;
     if !resolved_enh.is_active() {
         return Ok(());
@@ -633,7 +635,7 @@ async fn maybe_enhance_headless_submit(
         .map(|m| m.model.clone())
         .filter(|s| !s.trim().is_empty());
     let supports_negative = resolved_tool.as_ref().map_or_else(
-        || crate::rewrite::supports_negative_fallback(&submit.target),
+        || crate::rewrite::supports_negative_fallback(&submit.target, &registry),
         |t| t.fields.iter().any(|f| f.field == "negative_prompt"),
     );
     let hub = if submit.hub.trim().is_empty() {
@@ -718,7 +720,7 @@ async fn maybe_enhance_headless_submit(
         image_sizes,
         labels: Vec::new(),
         cancel: Some(api.stop_signal()),
-        registry: api.registry.known(&api.calcifer).await,
+        registry: registry.clone(),
     };
 
     let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;

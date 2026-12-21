@@ -33,10 +33,10 @@ use crate::{api::Api, store::RunJournal};
 /// Cozy's own VLM callable: chat, captions, routing and the Qwen-4 prompt enhancer.
 pub(crate) const QWEN4_ASK: &str = "qwen4/ask";
 
-/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its built-in card declares (`images.max_length`).
-pub(crate) fn picture_limit(target: &str) -> Option<usize> {
+/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its package's interface declares (`images.max_length`).
+pub(crate) fn picture_limit(target: &str, registry: &::api::registry::Registry) -> Option<usize> {
     let (package, function) = target.split_once('/')?;
-    let card = ::api::builtins::find(package)?.interface();
+    let card = ::api::interface::Interface::parse(&registry.find(package)?.interface).ok()?;
     let ask = card.callables.into_iter().find(|callable| callable.name == function)?;
     let images = ask.request.fields.into_iter().find(|field| field.name == "images")?;
     images.constraints.max_length.and_then(|max| usize::try_from(max).ok())

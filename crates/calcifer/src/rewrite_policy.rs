@@ -20,6 +20,7 @@ use ::api::{
     calcifer::tool::{self, Tool, ToolRewriter},
     error::{Error, Kind},
     model_ref::{self, ModelRef},
+    registry::Registry,
 };
 
 /// Parsed user/node/request preference for prompt enhancement.
@@ -162,8 +163,9 @@ pub(crate) fn tool_capability(
     tool_id: &str,
     resolved_tool: Option<&Tool>,
     has_prompt_field_override: Option<bool>,
+    registry: &Registry,
 ) -> (bool, Option<ToolRewriter>) {
-    let builtin_tool = ::api::builtins::tool_of(tool_id);
+    let builtin_tool = registry.tool_of(tool_id);
     let effective_tool = resolved_tool.or(builtin_tool.as_ref());
     let (pkg, func) = split_tool_id(tool_id);
     let native = resolved_tool
@@ -173,8 +175,7 @@ pub(crate) fn tool_capability(
             // Also check non-UI built-in callables (e.g. `ideogram-4-6/generate` when only
             // `ideogram-4-6/image` carries a `tool` card) so headless `cozy run` uses the exact
             // same official native enhancer as the Canvas tool.
-            let bp = ::api::builtins::find(&pkg)?;
-            let iface = bp.interface();
+            let iface = ::api::interface::Interface::parse(&registry.find(&pkg)?.interface).ok()?;
             let callable = iface
                 .callables
                 .iter()
@@ -209,11 +210,12 @@ pub(crate) fn resolve_enhancer(
     tool_id: &str,
     resolved_tool: Option<&Tool>,
     has_prompt_field_override: Option<bool>,
+    registry: &Registry,
 ) -> Result<ResolvedEnhancer, Error> {
     if matches!(choice, EnhancementChoice::Off) {
         return Ok(ResolvedEnhancer::Disabled);
     }
-    let (eligible, native) = tool_capability(tool_id, resolved_tool, has_prompt_field_override);
+    let (eligible, native) = tool_capability(tool_id, resolved_tool, has_prompt_field_override, registry);
     if !eligible {
         return Ok(ResolvedEnhancer::Ineligible);
     }
@@ -268,29 +270,29 @@ mod tests {
             "ideogram-4-6/generate",
             "qwen-image-2/image",
         ] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None, crate::rewrite::test_registry()).unwrap();
             assert!(
                 matches!(resolved, ResolvedEnhancer::Native(_)),
                 "expected native enhancer for {tool_id}, got {resolved:?}"
             );
             // Explicit Qwen-4 override is honored on native-capable tools.
-            let q4 = resolve_enhancer(&EnhancementChoice::Qwen4, tool_id, None, None).unwrap();
+            let q4 = resolve_enhancer(&EnhancementChoice::Qwen4, tool_id, None, None, crate::rewrite::test_registry()).unwrap();
             assert_eq!(q4, ResolvedEnhancer::Qwen4);
             // Opt-out disables enhancement.
-            let off = resolve_enhancer(&EnhancementChoice::Off, tool_id, None, None).unwrap();
+            let off = resolve_enhancer(&EnhancementChoice::Off, tool_id, None, None, crate::rewrite::test_registry()).unwrap();
             assert_eq!(off, ResolvedEnhancer::Disabled);
         }
 
         // MiniMax H3 VIDEO and SDXL have no official native enhancer -> Auto falls back to Qwen-4 (cl-1428).
         for tool_id in ["minimax-h3/generate", "minimax-h3/edit", "sdxl/image"] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None, crate::rewrite::test_registry()).unwrap();
             assert_eq!(
                 resolved,
                 ResolvedEnhancer::Qwen4,
                 "expected Qwen-4 fallback for {tool_id}"
             );
             // Requesting native explicitly on a tool without one fails loudly.
-            assert!(resolve_enhancer(&EnhancementChoice::Native, tool_id, None, None).is_err());
+            assert!(resolve_enhancer(&EnhancementChoice::Native, tool_id, None, None, crate::rewrite::test_registry()).is_err());
         }
 
         // Utility / VLM / non-prompt tools are ineligible (never recursively enhanced).
@@ -303,7 +305,7 @@ mod tests {
             "minimax-h3/quantize",
             "hunyuan-image-3/think",
         ] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None, crate::rewrite::test_registry()).unwrap();
             assert_eq!(
                 resolved,
                 ResolvedEnhancer::Ineligible,

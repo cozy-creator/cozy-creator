@@ -300,22 +300,32 @@ pub(crate) fn model_key(tool: &str, models_field: Option<&serde_json::Value>) ->
     plain_tool.to_owned()
 }
 
-/// Declarative fallback for whether `tool` declares a plain-text `negative_prompt` field when its
-/// package interface metadata is unavailable (reads directly from [`ModelSpec`], zero hardcoded switches).
-pub(crate) fn supports_negative_fallback(tool: &str) -> bool {
+/// Declarative fallback for whether `tool` declares a plain-text `negative_prompt` field when no
+/// resolved tool is at hand: its package's interface in the local machine's registry (cr-426).
+pub(crate) fn supports_negative_fallback(tool: &str, registry: &::api::registry::Registry) -> bool {
     let (pkg, func) = parse_tool_parts(tool);
-    let Some(spec) = ::api::builtins::find(&pkg).map(|b| b.spec) else {
+    let Some(interface) = registry
+        .find(&pkg)
+        .and_then(|entry| ::api::interface::Interface::parse(&entry.interface).ok())
+    else {
         return false;
     };
-    if spec.prompting.dialect == "json" {
-        return false;
-    }
-    let ep = if func.is_empty() {
-        spec.entrypoints.iter().find(|e| !e.internal)
+    let callable = if func.is_empty() {
+        interface.callables.iter().find(|c| !c.internal)
     } else {
-        spec.entrypoint(&func)
+        interface.callables.iter().find(|c| c.name == func)
     };
-    ep.is_some_and(|e| e.fields.iter().any(|f| f.name == "negative_prompt"))
+    let Some(callable) = callable else {
+        return false;
+    };
+    let json = callable
+        .prompting
+        .as_deref()
+        .or_else(|| interface.prompting.keys().next().map(String::as_str))
+        .and_then(|set| interface.prompting.get(set))
+        .and_then(|set| set.get("default"))
+        .is_some_and(|dialect| dialect.dialect == "json");
+    !json && callable.field("negative_prompt").is_some()
 }
 
 /// Generous runaway-safety token ceiling used when Qwen-4 thinking is enabled so `<think>`
@@ -1590,7 +1600,8 @@ pub(crate) fn resolve_rewriter_override(
     use crate::rewrite_policy::{EnhancementChoice, ResolvedEnhancer};
 
     let choice = EnhancementChoice::parse(rewriter, false)?;
-    let resolved = crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true))?;
+    let resolved =
+        crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true), registry)?;
     let builtin_tool = registry.tool_of(tool);
     let (pkg, entrypoint) = parse_tool_parts(tool);
     let interface = registry
@@ -2213,20 +2224,20 @@ mod tests {
 
     #[test]
     fn supports_negative_fallback_and_max_tokens_match_cfg_models() {
-        assert!(supports_negative_fallback("sdxl/image"));
-        assert!(supports_negative_fallback("_/sdxl/generate@0.2.0"));
-        assert!(supports_negative_fallback("anima/image"));
-        assert!(supports_negative_fallback("moss-image/image"));
-        assert!(!supports_negative_fallback("fibo-2/generate"));
-        assert!(supports_negative_fallback("flux.3-klein/generate"));
-        assert!(supports_negative_fallback("flux-3-klein/generate"));
-        assert!(!supports_negative_fallback("fibo-2/image"));
-        assert!(!supports_negative_fallback("flux.3-klein/image"));
-        assert!(!supports_negative_fallback("flux-3-klein/image"));
-        assert!(!supports_negative_fallback("flux-2/image"));
-        assert!(!supports_negative_fallback("qwen-image-2/image"));
-        assert!(!supports_negative_fallback("ideogram-4-6/image"));
-        assert!(!supports_negative_fallback("minimax-h3/generate"));
+        assert!(supports_negative_fallback("sdxl/image", test_registry()));
+        assert!(supports_negative_fallback("_/sdxl/generate@0.2.0", test_registry()));
+        assert!(supports_negative_fallback("anima/image", test_registry()));
+        assert!(supports_negative_fallback("moss-image/image", test_registry()));
+        assert!(!supports_negative_fallback("fibo-2/generate", test_registry()));
+        assert!(supports_negative_fallback("flux.3-klein/generate", test_registry()));
+        assert!(supports_negative_fallback("flux-3-klein/generate", test_registry()));
+        assert!(!supports_negative_fallback("fibo-2/image", test_registry()));
+        assert!(!supports_negative_fallback("flux.3-klein/image", test_registry()));
+        assert!(!supports_negative_fallback("flux-3-klein/image", test_registry()));
+        assert!(!supports_negative_fallback("flux-2/image", test_registry()));
+        assert!(!supports_negative_fallback("qwen-image-2/image", test_registry()));
+        assert!(!supports_negative_fallback("ideogram-4-6/image", test_registry()));
+        assert!(!supports_negative_fallback("minimax-h3/generate", test_registry()));
 
         let sdxl = profile_for("sdxl/image", None, &[], false);
         assert!(!thinking_enabled_for(&sdxl));
@@ -3884,5 +3895,25 @@ mod tests {
         assert_eq!(normalize_recommended_aspect_ratio("0:9"), None);
         assert_eq!(normalize_recommended_aspect_ratio("10:1"), None);
         assert_eq!(normalize_recommended_aspect_ratio("16:9."), Some("16:9".to_owned()));
+    }
+
+    #[test]
+    fn supports_negative_fallback_reads_interfaces_as_model_specs_did() {
+        for b in ::api::builtins::all() {
+            let spec = b.spec;
+            let mut funcs: Vec<&str> = spec.entrypoints.iter().map(|e| e.name).collect();
+            funcs.push("");
+            for func in funcs {
+                let tool = if func.is_empty() { b.shown() } else { format!("{}/{func}", b.shown()) };
+                let ep = if func.is_empty() {
+                    spec.entrypoints.iter().find(|e| !e.internal)
+                } else {
+                    spec.entrypoint(func)
+                };
+                let expected = spec.prompting.dialect != "json"
+                    && ep.is_some_and(|e| e.fields.iter().any(|f| f.name == "negative_prompt"));
+                assert_eq!(supports_negative_fallback(&tool, test_registry()), expected, "{tool}");
+            }
+        }
     }
 }
