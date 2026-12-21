@@ -30,7 +30,7 @@ use api::{
 use tensorfs::{
     err::Code,
     format::ObjectRef,
-    store::{Partial, ReadOnlyStore, Store, StoreWriter},
+    store::{Partial, ReadOnlyStore, Store, StoreWriter, WriterHandle},
 };
 
 use crate::api::{Api, Refusal};
@@ -51,17 +51,21 @@ fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { SHARED_WRI
 #[derive(Clone)]
 pub(crate) struct StoreHandle {
     writer: engine::in_process::SharedStoreWriter,
-    store: Arc<Store>,
+    handle: WriterHandle,
 }
 
 impl StoreHandle {
     fn from_shared(writer: engine::in_process::SharedStoreWriter) -> Self {
-        let store = Arc::new(writer.lock().unwrap_or_else(|e| e.into_inner()).store().clone());
-        Self { writer, store }
+        let handle = writer.lock().unwrap_or_else(|e| e.into_inner()).handle();
+        Self { writer, handle }
     }
 
     pub(crate) fn root(&self) -> &Path {
-        self.store.root()
+        self.handle.root()
+    }
+
+    fn store(&self) -> &Store {
+        self.handle.store()
     }
 }
 
@@ -72,8 +76,8 @@ fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
         .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
         .map_err(|e| unusable(e.to_string()))?;
     let _ = platform::durable::set_mode(writer.root(), 0o700);
-    let store = Arc::new(writer.store().clone());
-    Ok(StoreHandle { writer: Arc::new(Mutex::new(writer)), store })
+    let handle = writer.handle();
+    Ok(StoreHandle { writer: Arc::new(Mutex::new(writer)), handle })
 }
 
 #[derive(serde::Deserialize)]
@@ -119,7 +123,7 @@ fn read_only_held(root: &Path, digest: &Digest) -> Option<PathBuf> {
 pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
     let existing = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
     let in_private = match existing {
-        Some(handle) => held_in(&handle.store, digest),
+        Some(handle) => held_in(handle.store(), digest),
         None => read_only_held(&root.join(".vault-uploads"), digest),
     };
     in_private.or_else(|| held(digest))
@@ -219,7 +223,7 @@ impl Upload {
         self.ended.store(true, Ordering::Release);
         let partial = self.partial.lock().expect("partial lock").take().expect("an upload has its partial until it ends");
         let object = object(&self.digest, self.length);
-        let named = partial.commit().and_then(|()| self.storage.store.used(&object.sha256, [&object]).map_err(|e| e.refusal()));
+        let named = partial.commit().and_then(|()| self.storage.store().used(&object.sha256, [&object]).map_err(|e| e.refusal()));
         // Until it is named, a write or a look at the same file finds this upload and waits for this settle; only then does one
         // start afresh. A second sender answered before the first had named it, and an update then found no file (cl-864).
         UPLOADS.lock().expect("uploads lock").remove(&(self.storage.root().to_owned(), self.digest));
@@ -237,18 +241,23 @@ fn whole(length: u64) -> Ranges {
 
 pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
     if let Some(w) = shared_writer() {
-        return held_in(w.lock().unwrap_or_else(|e| e.into_inner()).store(), digest);
+        let store = w.lock().unwrap_or_else(|e| e.into_inner()).store().clone();
+        return held_in(&store, digest);
     }
     read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
 }
 
-pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
+fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {
     let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
-    let handle = store()?;
-    let mut w = handle.writer.lock().unwrap_or_else(|e| e.into_inner());
-    let obj = w.put_bytes(bytes).map_err(unwritable)?;
-    w.used(&obj.sha256, [&obj]).map_err(unwritable)?;
+    // Use the clonable `WriterHandle` strictly outside `Mutex<StoreWriter>` so `Store::maintain`
+    // -> `on_short` -> `Service::reclaim_for` can never deadlock on the shared writer mutex.
+    let obj = handle.handle.put_bytes(bytes).map_err(unwritable)?;
+    handle.handle.used(&obj.sha256, [&obj]).map_err(unwritable)?;
     Ok(Digest::of(bytes))
+}
+
+pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
+    hold_with(&store()?, bytes)
 }
 
 /// `bytes` as a file the runs of `project` read, held where its uploads are (`project_put`): a Responses request's pictures and videos
@@ -256,12 +265,7 @@ pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
 pub(crate) fn hold_in(api: &Arc<Api>, project: &str, bytes: &[u8]) -> Result<Digest, Error> {
     let root = crate::project::private_upload_root(api, project)?
         .ok_or_else(|| Error::new(Kind::Conflict, "project_storage_required", "The project's storage isn't available right now."))?;
-    let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
-    let handle = private_store(&root)?;
-    let mut w = handle.writer.lock().unwrap_or_else(|e| e.into_inner());
-    let object = w.put_bytes(bytes).map_err(unwritable)?;
-    w.used(&object.sha256, [&object]).map_err(unwritable)?;
-    Ok(Digest::of(bytes))
+    hold_with(&private_store(&root)?, bytes)
 }
 
 /// `digest`'s upload as `length` bytes: going, or begun from what the store kept of an earlier one.
@@ -276,8 +280,9 @@ fn open(storage: StoreHandle, digest: Digest, length: u64, project: Option<PathB
         }
         return Ok(upload);
     }
-    let partial = storage.writer.lock().unwrap_or_else(|e| e.into_inner())
-        .partial(&object(&digest, length)).map_err(|e| refused(e.refusal()))?;
+    // Call `partial()` through `WriterHandle` strictly outside `Mutex<StoreWriter>` so short-disk
+    // `maintain()` -> `on_short` -> `Service::reclaim_for` never deadlocks.
+    let partial = storage.handle.partial(&object(&digest, length)).map_err(|e| refused(e.refusal()))?;
     let _uploading = project.as_deref().map(crate::project::vault::uploading);
     let upload = Arc::new(Upload { storage, digest, length, partial: Mutex::new(Some(partial)), settling: Mutex::default(), ended: AtomicBool::new(false), _uploading });
     uploads.insert(key, (length, Arc::downgrade(&upload)));
@@ -353,7 +358,7 @@ async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Bo
         let file = file(digest, path)?;
         Ok((status, [held_header(&whole(file.length))], Json(file)).into_response())
     };
-    if let Some(path) = held_in(&storage.store, &digest) {
+    if let Some(path) = held_in(storage.store(), &digest) {
         let held = file(digest, &path)?;
         if held.length != length {
             return Err(Refusal(Error::new(Kind::Conflict, "file_length_conflict", format!("Cozy already has {digest} as {} bytes, not {length}.", held.length))));
@@ -438,7 +443,7 @@ async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Bo
         Settled::Partly(held) => Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response()),
         Settled::Whole | Settled::Held => {
             let status = if matches!(settled, Settled::Whole) { StatusCode::CREATED } else { StatusCode::OK };
-            let path = held_in(&storage.store, &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
+            let path = held_in(storage.store(), &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
             answer(status, &path)
         }
     }
@@ -511,7 +516,7 @@ async fn held_of(storage: &StoreHandle, digest: Digest) -> Result<(Option<PathBu
     let upload = match begun {
         Some((_, Some(upload))) => Some(upload),
         // Looked at under its caller's read of the project: it lets go of nothing while it's open.
-        Some((length, None)) if held_in(&storage.store, &digest).is_none() => Some(opened(storage.clone(), digest, length, None).await?),
+        Some((length, None)) if held_in(storage.store(), &digest).is_none() => Some(opened(storage.clone(), digest, length, None).await?),
         _ => None,
     };
     let ranges = match upload {
@@ -526,7 +531,7 @@ async fn held_of(storage: &StoreHandle, digest: Digest) -> Result<(Option<PathBu
         Some(upload) => upload.held(),
         None => vec![],
     };
-    Ok((held_in(&storage.store, &digest), ranges))
+    Ok((held_in(storage.store(), &digest), ranges))
 }
 
 fn named(name: &str) -> Result<Digest, Refusal> {
@@ -581,5 +586,146 @@ mod writer_ownership_tests {
         let ro_path = held_for(&root, &digest).expect("held_for must read via ReadOnlyStore");
         assert_eq!(std::fs::read(&ro_path).unwrap(), payload);
         drop(exclusive);
+    }
+
+    #[tokio::test]
+    async fn in_process_short_disk_upload_does_not_deadlock_store_writer() {
+        use api::machine::capability::MlDsa65Keypair;
+        use engine::in_process::{InProcessMachine, LocalBootOptions};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
+        home.open().unwrap();
+        let owner = MlDsa65Keypair::from_seed(&[77_u8; 32]).unwrap();
+        std::fs::create_dir_all(home.owner_key().parent().unwrap()).unwrap();
+        std::fs::write(home.owner_key(), owner.to_pkcs8_pem().unwrap().as_bytes()).unwrap();
+
+        let mut cfg = api::config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("store"));
+        cfg.machine.visible_devices = Some(String::new());
+        cfg.machine.listen_host = None;
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config: cfg,
+            actor_public_key: owner.verifying_key().actor_bytes(),
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot_local");
+
+        let writer = host.store_writer().expect("in-process host must expose store_writer");
+        let handle = StoreHandle::from_shared(writer.clone());
+        let space = platform::durable::space(handle.root()).expect("measure store disk");
+        let oversized_len = space.free.saturating_add(1 << 20);
+        let oversized_digest = Digest::of(b"oversized-short-disk-trigger");
+
+        // Trigger the exact desktop upload path: `open` -> `partial` -> `take_room` -> `maintain`
+        // -> `on_short` -> `Service::reclaim_for` -> `Service::sweep` -> `reclaim::sweep`.
+        // Bounded timeout converts a self-deadlock into an immediate test failure.
+        let (tx, rx) = mpsc::channel();
+        let handle_for_open = handle.clone();
+        let worker = std::thread::spawn(move || {
+            let res = open(handle_for_open, oversized_digest, oversized_len, None);
+            let _ = tx.send(res.map(|_| ()));
+        });
+        let outcome = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Avoid hanging in `InProcessHost::drop` waiting on `machine-reclaim` if a
+                // regression ever deadlocks `SWEEPING` / `StoreWriter` again.
+                std::mem::forget(host);
+                panic!(
+                    "DEADLOCK: in-process upload partial() -> on_short -> Service::reclaim_for -> \
+                     reclaim::sweep hung for >5s holding StoreWriter mutex"
+                );
+            }
+        };
+        worker.join().unwrap();
+
+        let refusal = outcome.expect_err("oversized upload on short disk must be refused with disk_full");
+        assert_eq!(refusal.0.code, "disk_full", "unexpected refusal: {:?}", refusal.0);
+
+        // Writer mutex must remain unblocked for subsequent worker lease acquisition & release.
+        let (lease_tx, lease_rx) = mpsc::channel();
+        let writer_for_lease = writer.clone();
+        let digest_hex = hex::encode(Digest::of(b"post-reclaim-lease-check").bytes());
+        let lease_worker = std::thread::spawn(move || {
+            let mut w = writer_for_lease.lock().unwrap();
+            let id = w.acquire_lease([digest_hex], "test-worker-pid-1").unwrap();
+            let released = w.release_lease(&id).unwrap();
+            let _ = lease_tx.send(released);
+        });
+        let released = lease_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("DEADLOCK: subsequent StoreWriter::acquire_lease/release_lease hung");
+        lease_worker.join().unwrap();
+        assert!(released, "acquired lease must release cleanly");
+
+        // Normal upload/hold through the same shared StoreHandle succeeds cleanly afterwards.
+        let payload = b"post-short-disk-hold-payload";
+        let held_digest = hold_with(&handle, payload).expect("hold_with after short-disk refusal");
+        let found = held_in(handle.store(), &held_digest).expect("held_in must locate stored file");
+        assert_eq!(std::fs::read(&found).unwrap(), payload);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn reentrant_on_short_locking_store_writer_does_not_deadlock_open_or_hold() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw_writer = StoreWriter::open_exclusive(dir.path()).unwrap();
+        raw_writer
+            .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+        let writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw_writer));
+        let handle = StoreHandle::from_shared(writer.clone());
+
+        // Simulate `Service::reclaim_for` -> `free_executor_holds` -> `release_store_leases`,
+        // which genuinely acquires `Mutex<StoreWriter>` inside `Store::on_short`.
+        let on_short_calls = Arc::new(AtomicUsize::new(0));
+        let on_short_calls_cb = Arc::clone(&on_short_calls);
+        let writer_cb = Arc::clone(&writer);
+        let pin = hex::encode(Digest::of(b"reentrant-lease-pin").bytes());
+        handle.store().on_short(move |_incoming| {
+            on_short_calls_cb.fetch_add(1, Ordering::AcqRel);
+            let mut w = writer_cb.lock().unwrap();
+            let id = w.acquire_lease([pin.clone()], "executor-pid-42").unwrap();
+            assert!(w.release_lease(&id).unwrap());
+            false
+        });
+
+        let space = platform::durable::space(handle.root()).unwrap();
+        let oversized_len = space.free.saturating_add(1 << 20);
+        let oversized_digest = Digest::of(b"reentrant-on-short-trigger");
+
+        let (tx, rx) = mpsc::channel();
+        let handle_bg = handle.clone();
+        let thread = std::thread::spawn(move || {
+            let res = open(handle_bg, oversized_digest, oversized_len, None);
+            let _ = tx.send(res.map(|_| ()));
+        });
+        let refusal = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("DEADLOCK: open() held StoreWriter mutex across on_short lease release")
+            .expect_err("oversized upload must fail with disk_full");
+        thread.join().unwrap();
+        assert_eq!(refusal.0.code, "disk_full");
+        assert!(on_short_calls.load(Ordering::Acquire) >= 1, "on_short must have fired");
+
+        // Normal `hold_with` also works while `Mutex<StoreWriter>` is held by another caller.
+        let _held_writer = writer.lock().unwrap();
+        let payload = b"hold-while-writer-mutex-locked";
+        let d = hold_with(&handle, payload).unwrap();
+        assert_eq!(std::fs::read(held_in(handle.store(), &d).unwrap()).unwrap(), payload);
     }
 }

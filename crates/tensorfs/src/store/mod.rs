@@ -30,7 +30,7 @@ pub mod retention;
 pub mod writer;
 pub use writer::{
     BudgetCategory, DiskBudget, LeaseId, LeaseRecord, ReconciliationReport, StoreWriter,
-    StoreWriterOptions, WriterState, OWNER_LOCK,
+    StoreWriterOptions, WriterHandle, WriterState, OWNER_LOCK,
 };
 
 pub use checkpoint::{
@@ -44,7 +44,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard,
     RwLockWriteGuard, TryLockError, Weak,
@@ -226,6 +226,9 @@ pub struct Store {
     reclaim: Arc<OnceLock<Reclaim>>,
     /// Shared boot-reconciliation gate, durable worker leases, and in-process holds.
     leases: Arc<Mutex<writer::LeaseGate>>,
+    /// Lock-free mirror of `WriterState::Reconciling` so `reclaim::sweep` and `Store` checks
+    /// never acquire the outer `Mutex<StoreWriter>`.
+    reconciling: Arc<AtomicBool>,
     /// Shared OS exclusive `owner.lock` guard held by this writable store and every clone until
     /// the last writable handle (`StoreWriter`, `Store`, `Admission`, `Partial`) drops.
     _owner_lock: Arc<writer::OwnerLock>,
@@ -238,6 +241,7 @@ struct LegacyShared {
     uses_lock: Weak<Mutex<()>>,
     active: Weak<Mutex<ActiveOps>>,
     leases: Weak<Mutex<writer::LeaseGate>>,
+    reconciling: Weak<AtomicBool>,
 }
 
 static LEGACY_OPEN: LazyLock<Mutex<HashMap<PathBuf, LegacyShared>>> = LazyLock::new(Mutex::default);
@@ -264,15 +268,16 @@ impl Store {
         let mut table = LEGACY_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
         table.retain(|_, s| s.owner_lock.strong_count() > 0);
         if let Some(shared) = table.get(&real) {
-            if let (Some(owner), Some(gc), Some(refs), Some(uses), Some(active), Some(leases)) = (
+            if let (Some(owner), Some(gc), Some(refs), Some(uses), Some(active), Some(leases), Some(reconciling)) = (
                 shared.owner_lock.upgrade(),
                 shared.gc_lock.upgrade(),
                 shared.refs_lock.upgrade(),
                 shared.uses_lock.upgrade(),
                 shared.active.upgrade(),
                 shared.leases.upgrade(),
+                shared.reconciling.upgrade(),
             ) {
-                return Self::open_initialized(real, gc, refs, uses, active, leases, owner);
+                return Self::open_initialized(real, gc, refs, uses, active, leases, reconciling, owner);
             }
         }
         let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
@@ -281,6 +286,7 @@ impl Store {
         let uses = Arc::new(Mutex::new(()));
         let active = Arc::new(Mutex::new(ActiveOps::default()));
         let leases = Arc::new(Mutex::new(writer::LeaseGate::active()));
+        let reconciling = Arc::new(AtomicBool::new(false));
         let store = Self::open_initialized(
             real.clone(),
             Arc::clone(&gc),
@@ -288,6 +294,7 @@ impl Store {
             Arc::clone(&uses),
             Arc::clone(&active),
             Arc::clone(&leases),
+            Arc::clone(&reconciling),
             Arc::clone(&owner),
         )?;
         table.insert(real, LegacyShared {
@@ -297,6 +304,7 @@ impl Store {
             uses_lock: Arc::downgrade(&uses),
             active: Arc::downgrade(&active),
             leases: Arc::downgrade(&leases),
+            reconciling: Arc::downgrade(&reconciling),
         });
         Ok(store)
     }
@@ -304,6 +312,7 @@ impl Store {
     pub(crate) fn open_with_gate(
         root: impl Into<PathBuf>,
         leases: Arc<Mutex<writer::LeaseGate>>,
+        reconciling: Arc<AtomicBool>,
         owner_lock: Arc<writer::OwnerLock>,
     ) -> Result<Store> {
         let root = root.into();
@@ -316,10 +325,12 @@ impl Store {
             Arc::new(Mutex::new(())),
             Arc::new(Mutex::new(ActiveOps::default())),
             leases,
+            reconciling,
             owner_lock,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_initialized(
         root: PathBuf,
         gc_lock: Arc<RwLock<u64>>,
@@ -327,6 +338,7 @@ impl Store {
         uses_lock: Arc<Mutex<()>>,
         active: Arc<Mutex<ActiveOps>>,
         leases: Arc<Mutex<writer::LeaseGate>>,
+        reconciling: Arc<AtomicBool>,
         _owner_lock: Arc<writer::OwnerLock>,
     ) -> Result<Store> {
         let record = root.join("format");
@@ -366,6 +378,7 @@ impl Store {
             active,
             reclaim: Arc::default(),
             leases,
+            reconciling,
             _owner_lock,
         };
         store.convert_legacy_refs()?;
@@ -382,8 +395,17 @@ impl Store {
         self.gc_lock.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Lock-free check of whether the owning [`StoreWriter`] is still reconciling boot leases.
+    pub fn is_reconciling(&self) -> bool {
+        self.reconciling.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_active(&self) {
+        self.reconciling.store(false, Ordering::Release);
+    }
+
     pub(super) fn ensure_not_reconciling(&self) -> Result<()> {
-        if self.leases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_reconciling() {
+        if self.is_reconciling() {
             return Err(Error::Reconciling { path: self.root.clone() });
         }
         Ok(())

@@ -157,8 +157,6 @@ pub(crate) struct Caches<'a> {
     pub bound: &'a HashSet<String>,
     pub kernels: Option<&'a KernelCaches>,
     pub memo: Option<&'a crate::memo::Memo>,
-    /// Single daemon-owned StoreWriter gating orphan-staging sweeps while `Reconciling`.
-    pub store_writer: Option<&'a crate::storage::SharedStoreWriter>,
     /// The filesystem the machine's state is on (`measure`; a test's own).
     pub disk: &'a dyn Fn() -> io::Result<Disk>,
 }
@@ -417,7 +415,10 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     let filesystem = FileId::at(root).or_else(|_| FileId::at(run_root))?.dev;
     let run_filesystem = FileId::at(run_root).map_or(filesystem, |id| id.dev);
     let open = open_files();
-    let reconciling = caches.store_writer.is_some_and(|w| w.lock().unwrap_or_else(PoisonError::into_inner).is_reconciling());
+    // Lock-free atomic read of StoreWriter's reconciling gate (`tfs-316`): `reclaim::sweep` can
+    // be invoked reentrantly from `Store::on_short` -> `Service::reclaim_for` and MUST never
+    // acquire the outer `Mutex<StoreWriter>`.
+    let reconciling = caches.engine.store.is_reconciling();
     // Spools of settled or unknown runs are leftovers of a crash; blocked while Reconciling (tfs-316).
     if let Ok(staging) = if reconciling { Err(io::Error::other("reconciling")) } else { fs::read_dir(run_root.join("staging")) } {
         for entry in staging.flatten() {
@@ -755,7 +756,12 @@ pub(crate) fn make_room_via_writer(
     incoming: u64,
 ) -> tensorfs::store::Result<tensorfs::store::Collected> {
     match store_writer {
-        Some(w) => w.lock().unwrap_or_else(PoisonError::into_inner).make_room(incoming),
+        Some(w) => {
+            // Clone lightweight WriterHandle under a brief lock so full GC / budget walks run
+            // outside `Mutex<StoreWriter>` and never stall Load/Invoke worker lease calls.
+            let handle = w.lock().unwrap_or_else(PoisonError::into_inner).handle();
+            handle.make_room(incoming)
+        }
         None => store.make_room(incoming),
     }
 }
@@ -785,8 +791,11 @@ pub(crate) fn measure_usage(
         (environments, runtime)
     });
     let free = measure(store).ok().map(|disk| disk.available);
-    let models = store_writer
-        .and_then(|w| w.lock().unwrap_or_else(PoisonError::into_inner).disk_budget().ok())
+    // Obtain a clonable WriterHandle under a brief lock and compute `disk_budget()` strictly
+    // outside `Mutex<StoreWriter>` so Load/Invoke lease operations never stall behind blob walks.
+    let budget_handle = store_writer.map(|w| w.lock().unwrap_or_else(PoisonError::into_inner).handle());
+    let models = budget_handle
+        .and_then(|h| h.disk_budget().ok())
         .map_or_else(|| du(store, &[]), |b| b.model_bytes.saturating_add(b.partial_bytes).saturating_add(b.derived_bytes));
     let usage = Usage { models, environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable };
     let before = USAGE.lock().unwrap().replace(usage);
@@ -881,6 +890,69 @@ mod tests {
                 wake_latency < Duration::from_millis(250),
                 "wake_all latency too high: {wake_latency:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sweep_and_budget_respect_reconciling_without_acquiring_store_writer_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, store) = crate::storage::open_writer(&dir.path().join("store"), false, None).unwrap();
+        let engine_dir = dir.path().join("engine");
+        let generations = engine_dir.join("generations");
+        let engine = Engine::open(&engine_dir.join("execution"), Arc::clone(&store)).unwrap();
+        let catalog = Catalog::new(&generations).unwrap();
+        let bound = HashSet::new();
+
+        // Seed an orphan staging spool to prove `reclaim::sweep` obeys `Reconciling -> Active`.
+        let orphan_spool = engine.run_data_root().join("staging").join("orphan-run-spool");
+        fs::create_dir_all(&orphan_spool).unwrap();
+        fs::write(orphan_spool.join("part.bin"), vec![0xABu8; 4096]).unwrap();
+
+        let disk = || Ok(Disk { capacity: 100 << 30, available: 50 << 30, inodes: 0, available_inodes: 0 });
+
+        // 1. While Reconciling AND `Mutex<StoreWriter>` is held by the caller, `reclaim::sweep`
+        //    must neither deadlock nor sweep the orphan staging spool.
+        {
+            let _held = writer.lock().unwrap();
+            assert!(store.is_reconciling());
+            let swept = sweep(&Caches {
+                engine: &engine,
+                catalog: &catalog,
+                bound: &bound,
+                kernels: None,
+                memo: None,
+                disk: &disk,
+            })
+            .unwrap();
+            assert!(swept.is_empty(), "sweep must skip orphan staging while reconciling: {swept}");
+            assert!(orphan_spool.exists(), "orphan staging spool must remain while reconciling");
+        }
+
+        // 2. Complete reconciliation -> Active. Re-lock `Mutex<StoreWriter>` continuously;
+        //    `reclaim::sweep` must still complete lock-free and now sweep the orphan staging spool,
+        //    while `WriterHandle::disk_budget()` and `WriterHandle::make_room()` also run without
+        //    touching `Mutex<StoreWriter>`.
+        let budget_handle = {
+            let mut w = writer.lock().unwrap();
+            w.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+            w.handle()
+        };
+        {
+            let _held = writer.lock().unwrap();
+            assert!(!store.is_reconciling());
+            let swept = sweep(&Caches {
+                engine: &engine,
+                catalog: &catalog,
+                bound: &bound,
+                kernels: None,
+                memo: None,
+                disk: &disk,
+            })
+            .unwrap();
+            assert!(!orphan_spool.exists(), "orphan staging spool must be swept once Active");
+            assert!(!swept.is_empty());
+            let _budget = budget_handle.disk_budget().unwrap();
+            let _collected = budget_handle.make_room(0).unwrap();
         }
     }
 }

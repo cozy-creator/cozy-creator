@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,7 +95,6 @@ impl LeaseGate {
     fn reconciling(leases: BTreeMap<LeaseId, LeaseRecord>) -> Self {
         Self { state: WriterState::Reconciling, boot_leases: leases.keys().cloned().collect(), leases, in_process_holds: BTreeMap::new() }
     }
-    pub(crate) fn is_reconciling(&self) -> bool { self.state == WriterState::Reconciling }
     pub(crate) fn leased_digests(&self) -> BTreeSet<String> { self.leases.values().flat_map(|r| r.digests.iter().cloned()).collect() }
     pub(crate) fn insert_hold(&mut self, digests: BTreeSet<String>) -> u64 {
         static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
@@ -121,13 +120,94 @@ impl LeaseGate {
     }
 }
 
+/// Clonable, lock-free-to-use I/O and disk-budget handle cloned from a [`StoreWriter`].
+///
+/// Shares the owning [`StoreWriter`]'s OS `owner.lock` guard (`Arc<OwnerLock>`), atomic
+/// boot-reconciliation flag, `LeaseGate`, and staging directory list. Callers that wrap
+/// [`StoreWriter`] in a `Mutex` MUST clone a [`WriterHandle`] (or [`Store`]) and drop the
+/// `StoreWriter` mutex before invoking `Store` I/O (`put_bytes`, `partial`, `used`, `make_room`,
+/// `disk_budget`) so `on_short` callbacks (`Service::reclaim_for`) and worker lease operations
+/// can never deadlock or stall behind disk walks or GC.
+#[derive(Clone, Debug)]
+pub struct WriterHandle {
+    store: Store,
+    budget_limit_bytes: Option<u64>,
+    derived_dir: Option<PathBuf>,
+    staging_dirs: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl WriterHandle {
+    pub fn root(&self) -> &Path { self.store.root() }
+    pub fn store(&self) -> &Store { &self.store }
+    pub fn is_reconciling(&self) -> bool { self.store.is_reconciling() }
+
+    pub fn disk_budget(&self) -> Result<DiskBudget> {
+        let model_bytes = self.store.objects()?.values().map(|(len, _)| *len).sum();
+        let (mut partial_bytes, mut staging_bytes) = (0u64, 0u64);
+        for entry in list(&self.root().join("tmp"))? {
+            if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
+                if let Ok(m) = fs::symlink_metadata(&entry) { if m.is_file() { partial_bytes = partial_bytes.saturating_add(m.len()); } }
+            } else { staging_bytes = staging_bytes.saturating_add(tree_bytes(&entry)); }
+        }
+        let staging_dirs = self.staging_dirs.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for dir in &staging_dirs { staging_bytes = staging_bytes.saturating_add(tree_bytes(dir)); }
+        let derived_bytes = self.derived_dir.as_deref().map_or_else(|| crate::derived::usage_on(self.root()), crate::derived::dir_bytes);
+        Ok(DiskBudget { model_bytes, partial_bytes, staging_bytes, derived_bytes, limit_bytes: self.budget_limit_bytes })
+    }
+
+    pub fn make_room(&self, incoming: u64) -> Result<Collected> {
+        self.store.ensure_not_reconciling()?;
+        let mut all = self.store.make_room(incoming)?;
+        if self.budget_shortfall(incoming)? > 0 { self.store.sweep_tmp()?; }
+        if self.budget_shortfall(incoming)? > 0 { self.store.drop_partials()?; }
+        let need = self.budget_shortfall(incoming)?;
+        if need > 0 { if let Some(d) = &self.derived_dir { crate::derived::give_back_dir(d, need); } else { crate::derived::give_back(self.root(), need); } }
+        let need = self.budget_shortfall(incoming)?;
+        if need > 0 { all.add(self.store.collect_garbage(need, Duration::ZERO)?); }
+        Ok(all)
+    }
+
+    fn budget_shortfall(&self, incoming: u64) -> Result<u64> {
+        match self.budget_limit_bytes {
+            None => Ok(0),
+            Some(cap) => Ok(self.disk_budget()?.total_bytes().saturating_add(incoming).saturating_sub(cap)),
+        }
+    }
+
+    fn enforce_budget(&self, incoming: u64) -> Result<()> {
+        if self.budget_shortfall(incoming)? == 0 { return Ok(()); }
+        if !self.is_reconciling() { let _ = self.make_room(incoming)?; }
+        if self.budget_shortfall(incoming)? > 0 { return Err(Error::Full { op: "budget", path: self.root().to_path_buf() }); }
+        Ok(())
+    }
+
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> {
+        let obj = ObjectRef::of(bytes);
+        if !self.store.holds(&obj) { self.enforce_budget(obj.length)?; }
+        self.store.put_bytes(bytes)
+    }
+
+    pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
+        let existing = self.root().join("tmp").join(format!("partial-{}", object.sha256));
+        let already = fs::symlink_metadata(&existing).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+        self.enforce_budget(object.length.saturating_sub(already))?;
+        self.store.partial(object)
+    }
+
+    pub fn used<'a>(&self, name: &str, objects: impl IntoIterator<Item = &'a ObjectRef>) -> Result<()> {
+        self.store.used(name, objects)
+    }
+}
+
 /// Single-writer authority for a TensorFS store root (`!Clone`; wrap in `Arc<Mutex<_>>` only at
 /// the single daemon owner). Shares its exclusive OS `owner.lock` guard (`Arc<OwnerLock>`) with
-/// its [`Store`] handle so no cloned writable handle can ever outlive OS lock exclusivity.
+/// its [`Store`] and [`WriterHandle`] handles so no cloned writable handle can ever outlive OS
+/// lock exclusivity. Callers sharing a `Mutex<StoreWriter>` MUST obtain a [`WriterHandle`] and
+/// drop the mutex before performing `Store` I/O, GC, or disk-budget walks.
 #[derive(Debug)]
 pub struct StoreWriter {
     store: Store, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
-    budget_limit_bytes: Option<u64>, derived_dir: Option<PathBuf>, staging_dirs: Vec<PathBuf>,
+    budget_limit_bytes: Option<u64>, derived_dir: Option<PathBuf>, staging_dirs: Arc<Mutex<Vec<PathBuf>>>,
     _owner_lock: Arc<OwnerLock>,
 }
 
@@ -145,31 +225,32 @@ impl StoreWriter {
             load_persisted_leases(&dir)?
         };
         let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
-        let store = Store::open_with_gate(&real, Arc::clone(&gate), Arc::clone(&owner_lock))?;
-        Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Vec::new(), _owner_lock: owner_lock })
+        let reconciling = Arc::new(AtomicBool::new(true));
+        let store = Store::open_with_gate(&real, Arc::clone(&gate), reconciling, Arc::clone(&owner_lock))?;
+        Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Arc::new(Mutex::new(Vec::new())), _owner_lock: owner_lock })
     }
 
     fn gate(&self) -> MutexGuard<'_, LeaseGate> { self.gate.lock().unwrap_or_else(PoisonError::into_inner) }
     pub fn root(&self) -> &Path { self.store.root() }
     pub fn store(&self) -> &Store { &self.store }
+    pub fn handle(&self) -> WriterHandle {
+        WriterHandle {
+            store: self.store.clone(),
+            budget_limit_bytes: self.budget_limit_bytes,
+            derived_dir: self.derived_dir.clone(),
+            staging_dirs: Arc::clone(&self.staging_dirs),
+        }
+    }
     pub fn state(&self) -> WriterState { self.gate().state }
-    pub fn is_reconciling(&self) -> bool { self.state() == WriterState::Reconciling }
+    pub fn is_reconciling(&self) -> bool { self.store.is_reconciling() }
     pub fn active_lease_ids(&self) -> BTreeSet<LeaseId> { self.gate().leases.keys().cloned().collect() }
     pub fn leased_digests(&self) -> BTreeSet<String> { self.gate().leased_digests() }
-    pub fn add_staging_dir(&mut self, dir: PathBuf) { if !self.staging_dirs.contains(&dir) { self.staging_dirs.push(dir); } }
-
-    pub fn disk_budget(&self) -> Result<DiskBudget> {
-        let model_bytes = self.store.objects()?.values().map(|(len, _)| *len).sum();
-        let (mut partial_bytes, mut staging_bytes) = (0u64, 0u64);
-        for entry in list(&self.root().join("tmp"))? {
-            if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
-                if let Ok(m) = fs::symlink_metadata(&entry) { if m.is_file() { partial_bytes = partial_bytes.saturating_add(m.len()); } }
-            } else { staging_bytes = staging_bytes.saturating_add(tree_bytes(&entry)); }
-        }
-        for dir in &self.staging_dirs { staging_bytes = staging_bytes.saturating_add(tree_bytes(dir)); }
-        let derived_bytes = self.derived_dir.as_deref().map_or_else(|| crate::derived::usage_on(self.root()), crate::derived::dir_bytes);
-        Ok(DiskBudget { model_bytes, partial_bytes, staging_bytes, derived_bytes, limit_bytes: self.budget_limit_bytes })
+    pub fn add_staging_dir(&mut self, dir: PathBuf) {
+        let mut dirs = self.staging_dirs.lock().unwrap_or_else(PoisonError::into_inner);
+        if !dirs.contains(&dir) { dirs.push(dir); }
     }
+
+    pub fn disk_budget(&self) -> Result<DiskBudget> { self.handle().disk_budget() }
 
     pub fn acquire_lease(&mut self, digests: impl IntoIterator<Item = String>, worker_id: impl Into<String>) -> Result<LeaseId> {
         let mut normalized = BTreeSet::new();
@@ -207,6 +288,7 @@ impl StoreWriter {
             for id in gate.leases.keys() { if gate.boot_leases.contains(id) && !live_leases.contains(id) { o.push(id.clone()); } else { r.push(id.clone()); } }
             for id in &o { gate.leases.remove(id); }
             gate.boot_leases.clear(); gate.state = WriterState::Active;
+            self.store.mark_active();
             (o, r)
         };
         self.complete_reconciliation_cleanup(orphaned, live_partials, retained)
@@ -214,41 +296,9 @@ impl StoreWriter {
 
     pub fn gc(&mut self, need: u64, older_than: Duration) -> Result<Collected> { self.store.ensure_not_reconciling()?; self.store.collect_garbage(need, older_than) }
 
-    pub fn make_room(&mut self, incoming: u64) -> Result<Collected> {
-        self.store.ensure_not_reconciling()?;
-        let mut all = self.store.make_room(incoming)?;
-        if self.budget_shortfall(incoming)? > 0 { self.store.sweep_tmp()?; }
-        if self.budget_shortfall(incoming)? > 0 { self.store.drop_partials()?; }
-        let need = self.budget_shortfall(incoming)?;
-        if need > 0 { if let Some(d) = &self.derived_dir { crate::derived::give_back_dir(d, need); } else { crate::derived::give_back(self.root(), need); } }
-        let need = self.budget_shortfall(incoming)?;
-        if need > 0 { all.add(self.store.collect_garbage(need, Duration::ZERO)?); }
-        Ok(all)
-    }
-
-    fn budget_shortfall(&self, incoming: u64) -> Result<u64> {
-        match self.budget_limit_bytes {
-            None => Ok(0),
-            Some(cap) => Ok(self.disk_budget()?.total_bytes().saturating_add(incoming).saturating_sub(cap)),
-        }
-    }
-    fn enforce_budget(&mut self, incoming: u64) -> Result<()> {
-        if self.budget_shortfall(incoming)? == 0 { return Ok(()); }
-        if !self.is_reconciling() { let _ = self.make_room(incoming)?; }
-        if self.budget_shortfall(incoming)? > 0 { return Err(Error::Full { op: "budget", path: self.root().to_path_buf() }); }
-        Ok(())
-    }
-    pub fn put_bytes(&mut self, bytes: &[u8]) -> Result<ObjectRef> {
-        let obj = ObjectRef::of(bytes);
-        if !self.store.holds(&obj) { self.enforce_budget(obj.length)?; }
-        self.store.put_bytes(bytes)
-    }
-    pub fn partial(&mut self, object: &ObjectRef) -> Result<Partial> {
-        let existing = self.root().join("tmp").join(format!("partial-{}", object.sha256));
-        let already = fs::symlink_metadata(&existing).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
-        self.enforce_budget(object.length.saturating_sub(already))?;
-        self.store.partial(object)
-    }
+    pub fn make_room(&mut self, incoming: u64) -> Result<Collected> { self.handle().make_room(incoming) }
+    pub fn put_bytes(&mut self, bytes: &[u8]) -> Result<ObjectRef> { self.handle().put_bytes(bytes) }
+    pub fn partial(&mut self, object: &ObjectRef) -> Result<Partial> { self.handle().partial(object) }
     pub fn used<'a>(&mut self, name: &str, objects: impl IntoIterator<Item = &'a ObjectRef>) -> Result<()> { self.store.used(name, objects) }
     pub fn publish_header(&mut self, header_bytes: &[u8]) -> Result<ObjectRef> {
         crate::ExecLayout::validate_header(&Header::from_cbor(header_bytes)?)?;
@@ -691,5 +741,73 @@ mod tests {
         let _n4 = w2.put_bytes(&vec![0x54u8; 64 << 10]).unwrap();
         assert!(!w2.store().holds(&model_obj), "category 4 (LRU Model) must be evicted last");
         assert!(w2.disk_budget().unwrap().total_bytes() <= cap);
+    }
+
+    #[test]
+    fn writer_handle_runs_io_and_budget_outside_writer_mutex_and_survives_reentrant_on_short() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Arc::new(Mutex::new(StoreWriter::open_exclusive(dir.path()).unwrap()));
+        let handle = writer.lock().unwrap().handle();
+
+        // Atomic reconciling state mirrors StoreWriter without acquiring writer mutex.
+        {
+            let _held_writer = writer.lock().unwrap();
+            assert!(handle.is_reconciling());
+            assert!(handle.store().is_reconciling());
+        }
+        writer
+            .lock()
+            .unwrap()
+            .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
+            .unwrap();
+
+        // Hold writer mutex continuously while WriterHandle runs disk_budget(), make_room(),
+        // put_bytes(), and used(): none may block on Mutex<StoreWriter>.
+        {
+            let _held_writer = writer.lock().unwrap();
+            assert!(!handle.is_reconciling());
+            let obj = handle.put_bytes(b"written-outside-writer-mutex").unwrap();
+            handle.used(&obj.sha256, [&obj]).unwrap();
+            let budget = handle.disk_budget().unwrap();
+            assert_eq!(budget.model_bytes, obj.length);
+            let _ = handle.make_room(0).unwrap();
+        }
+
+        // Install an `on_short` callback that re-locks the SAME `Mutex<StoreWriter>` to acquire
+        // and release a lease (modeling `Service::reclaim_for` -> `free_executor_holds` ->
+        // `release_store_leases`). Calling `handle.partial()` with length > disk free triggers
+        // `on_short` synchronously and must complete without deadlocking.
+        let on_short_calls = Arc::new(AtomicUsize::new(0));
+        let on_short_calls_cb = Arc::clone(&on_short_calls);
+        let writer_cb = Arc::clone(&writer);
+        let pin_sha = ObjectRef::of(b"on-short-lease-pin").sha256;
+        handle.store().on_short(move |_incoming| {
+            on_short_calls_cb.fetch_add(1, Ordering::AcqRel);
+            let mut w = writer_cb.lock().unwrap();
+            let id = w.acquire_lease([pin_sha.clone()], "reclaim-worker-pid-1").unwrap();
+            assert!(w.release_lease(&id).unwrap());
+            false
+        });
+
+        let space = platform::durable::space(handle.root()).unwrap();
+        let oversized = ObjectRef {
+            sha256: ObjectRef::of(b"oversized-partial-trigger").sha256,
+            length: space.free.saturating_add(1 << 20),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle_bg = handle.clone();
+        let thread = std::thread::spawn(move || {
+            let err = handle_bg.partial(&oversized).err();
+            let _ = tx.send(err);
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("DEADLOCK: WriterHandle::partial -> on_short -> Mutex<StoreWriter> hung")
+            .expect("oversized partial must fail with Error::Short");
+        thread.join().unwrap();
+        assert!(matches!(err, Error::Short { .. }), "expected Error::Short, got {err:?}");
+        assert!(on_short_calls.load(Ordering::Acquire) >= 1, "on_short callback must have run");
     }
 }
