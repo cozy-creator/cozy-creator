@@ -43,3 +43,32 @@ fn valid_state_in_a_submodule_advances_only_its_own_version() {
     )
     .unwrap();
 }
+
+#[test]
+fn attention_reads_dependencies_but_cannot_invent_new_state_values() {
+    let d = TensorDesc::contiguous(vec![1, 1, 1, 64], DType::Bf16);
+    Net::record(&[("x", d)], &MemoryWeightResolver::new(), |net, xs| {
+        let params = || AttentionParams {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 64,
+            mask: crate::exec::AttentionMask::Dense,
+            scale: None,
+        };
+        let history = net.declare_state(
+            "history",
+            StateKind::RecurrentState,
+            TensorDesc::contiguous(vec![1], DType::F32),
+        );
+        let x = xs[0];
+        let rejected = net.attention_with_state("bad", x, x, x, params(), &[], &[history]);
+        assert!(matches!(rejected, Err(AuthorError::InvalidOp { .. })));
+        assert_eq!(net.state_version(history)?, 0);
+        let prefix = net.declare_state("k", StateKind::PrefixReuse, net.desc(x)?);
+        let (k, version) = net.state_out("store", x, prefix)?;
+        let y = net.attention_with_state("ok", x, k, x, params(), &[prefix], &[])?;
+        assert_eq!(net.state_in(prefix)?, version);
+        Ok(y)
+    })
+    .unwrap();
+}

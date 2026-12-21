@@ -1231,7 +1231,9 @@ impl<'p> Net<'p> {
         self.attention_with_state("attn", q, k, v, params, &[], &[])
     }
 
-    /// Scaled dot-product attention with explicit KV-cache / prefix-reuse state dependencies.
+    /// Attention reads explicit KV-cache dependencies. Use [`Self::state_out`]
+    /// for writes. The update list must be empty because attention provides no
+    /// separate result tensor to commit to those states.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_with_state(
         &self,
@@ -1243,6 +1245,12 @@ impl<'p> Net<'p> {
         state_reads: &[State<'p>],
         state_updates: &[State<'p>],
     ) -> AuthorResult<Value<'p>> {
+        if !state_updates.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: self.scoped_op_name(name),
+                detail: "attention cannot commit state without a value. Use Net::state_out to write each tensor".into(),
+            });
+        }
         let q_desc = self.desc(q)?;
         let k_desc = self.desc(k)?;
         let v_desc = self.desc(v)?;
@@ -1283,7 +1291,7 @@ impl<'p> Net<'p> {
             vec![(format!("{op_name}.out"), q_desc)],
             prec,
             &state_reads.iter().map(|s| s.id).collect::<Vec<_>>(),
-            &state_updates.iter().map(|s| s.id).collect::<Vec<_>>(),
+            &[],
         );
         Ok(self.wrap_val(outs[0]))
     }
