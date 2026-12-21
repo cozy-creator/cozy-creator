@@ -1,12 +1,6 @@
-//! Strassen v1 [`ModelPlugin`] implementation for **BiRefNet** (`_/birefnet`,
-//! `Swin-L + ASPPDeformable DCNv2 + BiRefNetDecoder`, `cr-409` Wave 4).
-//!
-//! Preserves 100% of production background-removal behavior:
-//! - Strict FP32 [`BiRefNet`] loaded from `cozytensors/1` with audited eval keys.
-//! - Canonical 1024×1024 ImageNet preprocessing -> Swin-L + ASPPDeformable + BiRefNetDecoder ->
-//!   bilinear alpha matte back to original resolution -> RGBA transparent cutout, white composite
-//!   (default), custom RGB composite, or grayscale alpha matte.
-//! - Pure-Rust RGBA/RGB PNG or lossless WebP encoding, `GraphKey`, and `TapRecorder`.
+//! Thin [`ModelPlugin`] adapter for **BiRefNet** (`_/birefnet`,
+//! `Swin-L + ASPPDeformable DCNv2 + BiRefNetDecoder`) delegating 100% of graph execution,
+//! plan caching, verification, and OOM step-down to `strassen::author` + `CudaExecBackend`.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -23,19 +17,11 @@ use cozy_plugin_spec::{
     ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey};
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
-use strassen_media::image::{
-    decode_image_file_rgb, rgb8_to_rgba8,
-};
+use strassen_media::image::{decode_image_file_rgb, rgb8_to_rgba8};
 use strassen_model::{
-    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    NormalizedModelPlugin, WeightSlots, emit_rgba8_image,
+    ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin, PrepareMeta, PreparedInvocation,
+    Result, RunCtx, WeightSlots, emit_rgba8_image,
 };
 
 use crate::config::{
@@ -142,34 +128,16 @@ fn consume_inputs(inputs: RemoveBackgroundInput) -> Result<NormalizedBiRefNetReq
     })
 }
 
-/// Deterministic [`GraphKey`] for BiRefNet's fixed `input_size × input_size` FP32 network graph.
-pub fn build_birefnet_graph_key(device: i32, cfg: &BiRefNetConfig) -> GraphKey {
-    let regime = ExecutionRegime::new(format!(
-        "birefnet:dev{device}:{}x{}:d{}",
-        cfg.input_size, cfg.input_size, cfg.embed_dim
-    ));
-    GraphKey::builder(0, 0).regime(&regime).build()
-}
-
-/// Resident warm GPU/CPU session for `birefnet`.
-///
-/// Returns `supports_host_ram_demotion() == false` because BiRefNet weights are non-VMM FP32
-/// allocations that must be dropped to free GPU VRAM on host-RAM demotion.
+/// Thin warm session owning the `strassen::author` [`BiRefNet`] and its [`CudaExecBackend`].
 pub struct BiRefNetSession {
     engine: Arc<Engine>,
     model: BiRefNet,
-    step_ctx: StepCtx,
 }
 
 impl BiRefNetSession {
     /// Construct a session from a pre-loaded [`BiRefNet`].
     pub fn from_model(engine: Arc<Engine>, model: BiRefNet) -> Result<Self> {
-        let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-        Ok(Self {
-            engine,
-            model,
-            step_ctx,
-        })
+        Ok(Self { engine, model })
     }
 
     /// Borrow the loaded [`BiRefNet`] model.
@@ -188,8 +156,7 @@ impl ModelSession for BiRefNetSession {
     }
 
     fn release_scratch(&mut self) {
-        let _ = self.step_ctx.release_idle_run_leases();
-        self.engine.release_ephemeral_buffers();
+        self.model.drain_ephemeral();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -197,7 +164,7 @@ impl ModelSession for BiRefNetSession {
     }
 }
 
-/// Strassen v1 [`ModelPlugin`] for **BiRefNet** (`_/birefnet`).
+/// Thin [`ModelPlugin`] adapter for **BiRefNet** (`_/birefnet`).
 #[derive(Debug, Default)]
 pub struct BiRefNetPlugin;
 
@@ -221,15 +188,13 @@ impl BiRefNetPlugin {
         })?;
         let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
-        let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
-
-        let _lease_guard = session_ref.engine.idle_run_lease_guard();
-        let alpha = session_ref.model.predict_alpha(&session_ref.step_ctx, &rgb_img)?;
-        let peak_vram_bytes = session_ref
-            .step_ctx
-            .engine()
-            .mem_info()
-            .map_or(0, |(used, _)| used);
+        let vram_cap = ctx.invoke_meta().vram_cap_bytes;
+        let (alpha, peak_vram_bytes) = {
+            let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
+            let alpha = session_ref.model.predict_alpha(&rgb_img, vram_cap)?;
+            let peak_vram_bytes = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+            (alpha, peak_vram_bytes)
+        };
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -271,7 +236,14 @@ impl BiRefNetPlugin {
         };
 
         let artifact = emit_rgba8_image(
-            ctx, &rgba, iw, ih, req.output_format, None, None, has_alpha,
+            ctx,
+            &rgba,
+            iw,
+            ih,
+            req.output_format,
+            None,
+            None,
+            has_alpha,
         )?;
 
         let meta = ctx.run_meta_mut();
@@ -340,21 +312,14 @@ impl ModelPlugin for BiRefNetPlugin {
                 )
             })?;
         let (cfg, key_prefix) = infer_birefnet_config_from_component(comp)?;
-
-        #[cfg(feature = "cuda")]
-        {
-            let loader = open_component_loader(&engine, ckpt, &comp.name, QuantPolicy::force_bf16())?
-                .pp(&key_prefix);
-            let model = BiRefNet::from_loader(&loader, cfg)?;
-            Ok(Box::new(BiRefNetSession::from_model(engine, model)?))
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (cfg, key_prefix);
-            Err(ModelError::Execution(
-                "BiRefNet live checkpoint loading requires a CUDA build (`--features cuda`)".into(),
-            ))
-        }
+        let model = BiRefNet::from_checkpoint(
+            Arc::clone(&engine),
+            Arc::clone(ckpt),
+            &comp.name,
+            &key_prefix,
+            cfg,
+        )?;
+        Ok(Box::new(BiRefNetSession::from_model(engine, model)?))
     }
 
     fn prepare(
@@ -377,10 +342,7 @@ impl ModelPlugin for BiRefNetPlugin {
         let inputs = self.parse_inputs::<RemoveBackgroundInput>(normalize_wire_payload(payload))?;
         let req = consume_inputs(inputs)?;
         let mut features = BTreeMap::new();
-        features.insert(
-            "output_mode".into(),
-            Value::from(req.output_mode.as_str()),
-        );
+        features.insert("output_mode".into(), Value::from(req.output_mode.as_str()));
         features.insert(
             "output_format".into(),
             Value::from(req.output_format.as_str()),
@@ -419,14 +381,17 @@ impl ModelPlugin for BiRefNetPlugin {
 #[cfg(test)]
 mod tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
+    use strassen::author::Net;
+    use strassen::exec::TensorDesc;
     use strassen::weights::WeightLoader;
-    use strassen::{QuantLane, SmArch};
+    use strassen::{DType, Layout, QuantLane, SmArch};
     use strassen_model::{ErasedModelPlugin, LocalRunHarness, compare_against_oracle};
 
     use super::*;
+    use crate::model::birefnet_alpha_forward;
 
     #[test]
-    fn birefnet_spec_inputs_parity_and_graph_key() {
+    fn birefnet_spec_inputs_parity_and_graph_fingerprint() {
         let plugin = BiRefNetPlugin::new();
         let spec = plugin.spec();
         assert_eq!(spec.id, "_/birefnet");
@@ -444,16 +409,26 @@ mod tests {
             );
         }
 
-        // GraphKey determinism.
+        // OpGraph GraphFingerprint determinism (replaces legacy GraphKey).
+        let engine = Engine::cpu(SmArch::Sm120);
         let cfg = BiRefNetConfig::tiny_test();
-        assert_eq!(
-            build_birefnet_graph_key(0, &cfg),
-            build_birefnet_graph_key(0, &cfg)
-        );
-        assert_ne!(
-            build_birefnet_graph_key(0, &cfg),
-            build_birefnet_graph_key(0, &BiRefNetConfig::canonical_swin_l())
-        );
+        let m1 = BiRefNet::synthetic(Arc::clone(&engine), cfg.clone(), 1).unwrap();
+        let in32 = TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw);
+        let in64 = TensorDesc::new(vec![1, 3, 64, 64], DType::Bf16, Layout::Nchw);
+        let g1 = Net::record(&[("image", in32.clone())], m1.resolver(), |net, ins| {
+            birefnet_alpha_forward(net, ins[0], &cfg, true)
+        })
+        .unwrap();
+        let g2 = Net::record(&[("image", in32)], m1.resolver(), |net, ins| {
+            birefnet_alpha_forward(net, ins[0], &cfg, true)
+        })
+        .unwrap();
+        let g3 = Net::record(&[("image", in64)], m1.resolver(), |net, ins| {
+            birefnet_alpha_forward(net, ins[0], &cfg, true)
+        })
+        .unwrap();
+        assert_eq!(g1.fingerprint, g2.fingerprint);
+        assert_ne!(g1.fingerprint, g3.fingerprint);
 
         // Missing image and unknown / non-catalog fields fail loudly.
         let meta = PrepareMeta::default();
@@ -519,7 +494,7 @@ mod tests {
         let emitted = ctx.emitted_images();
         assert_eq!(emitted.len(), 1);
         assert_eq!(&emitted[0].bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        assert_eq!(emitted[0].bytes[25], 6); // RGBA PNG!
+        assert_eq!(emitted[0].bytes[25], 6); // RGBA PNG
 
         let report = ctx.oracle_report(plugin.spec().id, "f32", 0);
         assert_eq!(report.taps.len(), 2);
@@ -541,12 +516,7 @@ mod tests {
         .unwrap();
 
         let engine = Engine::cpu(SmArch::Sm120);
-        let wl = Arc::new(WeightLoader::synthetic_on(
-            Arc::clone(&engine),
-            QuantLane::Bf16,
-            74,
-        ));
-        let model = BiRefNet::from_loader(&wl, BiRefNetConfig::tiny_test()).unwrap();
+        let model = BiRefNet::synthetic(Arc::clone(&engine), BiRefNetConfig::tiny_test(), 74).unwrap();
         let session = BiRefNetSession::from_model(Arc::clone(&engine), model).unwrap();
 
         let mut staged = StagedInputs::new();

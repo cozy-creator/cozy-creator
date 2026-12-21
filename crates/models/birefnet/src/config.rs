@@ -6,10 +6,9 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
-
-use crate::model::BiRefNet;
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
 pub const COMPONENT_NAME: &str = "model";
@@ -575,15 +574,278 @@ impl BiRefNetConfig {
         keys
     }
 
-    /// Build the canonical eval [`WeightManifest`] via dry-run `WeightLoader::manifest()`.
+    /// Declarative `(key, shape, dtype)` specification for every eval-mode weight tensor in this
+    /// BiRefNet configuration (excluding training-only `conv_ms_spvn_*` and `gdt_convs_pred_*`).
+    ///
+    /// Matches upstream `BiRefNet-general` (`zhengpeng7/birefnet@0.1.0`): `Conv2d`, `Linear`, and
+    /// `LayerNorm` weights use `DType::Bf16`, while eval `BatchNorm2d` buffers and Swin
+    /// `relative_position_bias_table` use `DType::F32`.
+    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, DType)>> {
+        self.validate()?;
+        let mut specs = Vec::new();
+
+        let push = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                    key: String,
+                    shape: Vec<usize>,
+                    dtype: DType| {
+            specs.push((key, shape, dtype));
+        };
+        let push_ln = |specs: &mut Vec<(String, Vec<usize>, DType)>, prefix: &str, dim: usize| {
+            push(specs, format!("{prefix}.weight"), vec![dim], DType::Bf16);
+            push(specs, format!("{prefix}.bias"), vec![dim], DType::Bf16);
+        };
+        let push_bn = |specs: &mut Vec<(String, Vec<usize>, DType)>, prefix: &str, ch: usize| {
+            push(specs, format!("{prefix}.weight"), vec![ch], DType::F32);
+            push(specs, format!("{prefix}.bias"), vec![ch], DType::F32);
+            push(specs, format!("{prefix}.running_mean"), vec![ch], DType::F32);
+            push(specs, format!("{prefix}.running_var"), vec![ch], DType::F32);
+        };
+        let push_conv = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                         prefix: &str,
+                         in_c: usize,
+                         out_c: usize,
+                         k: usize,
+                         has_bias: bool| {
+            push(
+                specs,
+                format!("{prefix}.weight"),
+                vec![out_c, in_c, k, k],
+                DType::Bf16,
+            );
+            if has_bias {
+                push(specs, format!("{prefix}.bias"), vec![out_c], DType::Bf16);
+            }
+        };
+        let push_linear = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                           prefix: &str,
+                           in_f: usize,
+                           out_f: usize,
+                           has_bias: bool| {
+            push(
+                specs,
+                format!("{prefix}.weight"),
+                vec![out_f, in_f],
+                DType::Bf16,
+            );
+            if has_bias {
+                push(specs, format!("{prefix}.bias"), vec![out_f], DType::Bf16);
+            }
+        };
+        let push_dcn = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                        prefix: &str,
+                        in_c: usize,
+                        out_c: usize,
+                        k: usize,
+                        has_bias: bool| {
+            let k2 = k * k;
+            push_conv(specs, &format!("{prefix}.offset_conv"), in_c, 2 * k2, k, true);
+            push_conv(specs, &format!("{prefix}.modulator_conv"), in_c, k2, k, true);
+            push_conv(specs, &format!("{prefix}.regular_conv"), in_c, out_c, k, has_bias);
+        };
+        let push_aspp_mod = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                             prefix: &str,
+                             in_c: usize,
+                             planes: usize,
+                             k: usize,
+                             use_bn: bool| {
+            push_dcn(specs, &format!("{prefix}.atrous_conv"), in_c, planes, k, false);
+            if use_bn {
+                push_bn(specs, &format!("{prefix}.bn"), planes);
+            }
+        };
+        let push_aspp = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                         prefix: &str,
+                         in_c: usize,
+                         out_c: usize| {
+            let mid = self.aspp_mid_channels;
+            let use_bn = self.use_batch_norm;
+            push_aspp_mod(specs, &format!("{prefix}.aspp1"), in_c, mid, 1, use_bn);
+            for (idx, &k) in self.aspp_parallel_block_sizes.iter().enumerate() {
+                push_aspp_mod(
+                    specs,
+                    &format!("{prefix}.aspp_deforms.{idx}"),
+                    in_c,
+                    mid,
+                    k,
+                    use_bn,
+                );
+            }
+            push_conv(specs, &format!("{prefix}.global_avg_pool.1"), in_c, mid, 1, false);
+            if use_bn {
+                push_bn(specs, &format!("{prefix}.global_avg_pool.2"), mid);
+            }
+            let cat_c = mid * (2 + self.aspp_parallel_block_sizes.len());
+            push_conv(specs, &format!("{prefix}.conv1"), cat_c, out_c, 1, false);
+            if use_bn {
+                push_bn(specs, &format!("{prefix}.bn1"), out_c);
+            }
+        };
+        let push_dec_blk = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                            prefix: &str,
+                            in_c: usize,
+                            out_c: usize|
+         -> Result<()> {
+            let inter = self.decoder_inter_channels(in_c)?;
+            push_conv(specs, &format!("{prefix}.conv_in"), in_c, inter, 3, true);
+            if self.use_batch_norm {
+                push_bn(specs, &format!("{prefix}.bn_in"), inter);
+            }
+            if self.dec_att == DecoderAttention::AsppDeformable {
+                push_aspp(specs, &format!("{prefix}.dec_att"), inter, inter);
+            }
+            push_conv(specs, &format!("{prefix}.conv_out"), inter, out_c, 3, true);
+            if self.use_batch_norm {
+                push_bn(specs, &format!("{prefix}.bn_out"), out_c);
+            }
+            Ok(())
+        };
+
+        // 1. Swin Transformer backbone (`bb.*`)
+        let stage_dims = self.backbone_stage_dims()?;
+        push_conv(
+            &mut specs,
+            "bb.patch_embed.proj",
+            self.in_channels,
+            self.embed_dim,
+            self.patch_size,
+            true,
+        );
+        if self.patch_norm {
+            push_ln(&mut specs, "bb.patch_embed.norm", self.embed_dim);
+        }
+        let table_side = 2 * self.window_size - 1;
+        let table_rows = table_side * table_side;
+        for (stage, &dim) in stage_dims.iter().enumerate() {
+            let depth = self.depths[stage];
+            let heads = self.num_heads[stage];
+            let mlp_hidden = ((dim as f64) * self.mlp_ratio) as usize;
+            for b_idx in 0..depth {
+                let p = format!("bb.layers.{stage}.blocks.{b_idx}");
+                push_ln(&mut specs, &format!("{p}.norm1"), dim);
+                push(
+                    &mut specs,
+                    format!("{p}.attn.relative_position_bias_table"),
+                    vec![table_rows, heads],
+                    DType::F32,
+                );
+                push_linear(&mut specs, &format!("{p}.attn.qkv"), dim, 3 * dim, self.qkv_bias);
+                push_linear(&mut specs, &format!("{p}.attn.proj"), dim, dim, true);
+                push_ln(&mut specs, &format!("{p}.norm2"), dim);
+                push_linear(&mut specs, &format!("{p}.mlp.fc1"), dim, mlp_hidden, true);
+                push_linear(&mut specs, &format!("{p}.mlp.fc2"), mlp_hidden, dim, true);
+            }
+            if stage < 3 {
+                let ds = format!("bb.layers.{stage}.downsample");
+                push_linear(&mut specs, &format!("{ds}.reduction"), 4 * dim, 2 * dim, false);
+                push_ln(&mut specs, &format!("{ds}.norm"), 4 * dim);
+            }
+        }
+        for (stage, &dim) in stage_dims.iter().enumerate() {
+            push_ln(&mut specs, &format!("bb.norm{stage}"), dim);
+        }
+
+        // 2. Squeeze module (`squeeze_module.*`)
+        let ch = self.lateral_channels()?;
+        let squeeze_in = self.squeeze_in_channels()?;
+        let squeeze_out = ch[0];
+        match self.squeeze_block {
+            SqueezeBlock::None => {}
+            SqueezeBlock::BasicDecBlk(count) => {
+                for idx in 0..count {
+                    let blk_in = if idx == 0 { squeeze_in } else { squeeze_out };
+                    push_dec_blk(&mut specs, &format!("squeeze_module.{idx}"), blk_in, squeeze_out)?;
+                }
+            }
+            SqueezeBlock::AsppDeformable(count) => {
+                for idx in 0..count {
+                    let blk_in = if idx == 0 { squeeze_in } else { squeeze_out };
+                    push_aspp(&mut specs, &format!("squeeze_module.{idx}"), blk_in, squeeze_out);
+                }
+            }
+        }
+
+        // 3. BiRefNet decoder (`decoder.*`)
+        let ipt_dims = self.ipt_block_channels()?;
+        if self.dec_ipt {
+            for (idx, stage) in [5usize, 4, 3, 2, 1].into_iter().enumerate() {
+                let (in_c, out_c) = ipt_dims[idx];
+                push_conv(
+                    &mut specs,
+                    &format!("decoder.ipt_blk{stage}.conv1"),
+                    in_c,
+                    self.ipt_inter_channels,
+                    3,
+                    true,
+                );
+                push_conv(
+                    &mut specs,
+                    &format!("decoder.ipt_blk{stage}.conv_out"),
+                    self.ipt_inter_channels,
+                    out_c,
+                    3,
+                    true,
+                );
+            }
+        }
+        let ipt_out = |idx: usize| if self.dec_ipt { ipt_dims[idx].1 } else { 0 };
+        push_dec_blk(&mut specs, "decoder.decoder_block4", ch[0] + ipt_out(0), ch[1])?;
+        push_dec_blk(&mut specs, "decoder.decoder_block3", ch[1] + ipt_out(1), ch[2])?;
+        push_dec_blk(&mut specs, "decoder.decoder_block2", ch[2] + ipt_out(2), ch[3])?;
+        push_dec_blk(&mut specs, "decoder.decoder_block1", ch[3] + ipt_out(3), ch[3] / 2)?;
+
+        push_conv(&mut specs, "decoder.lateral_block4.conv", ch[1], ch[1], 1, true);
+        push_conv(&mut specs, "decoder.lateral_block3.conv", ch[2], ch[2], 1, true);
+        push_conv(&mut specs, "decoder.lateral_block2.conv", ch[3], ch[3], 1, true);
+
+        if self.out_ref {
+            for (stage, in_c) in [(4usize, ch[1]), (3, ch[2]), (2, ch[3])] {
+                push_conv(
+                    &mut specs,
+                    &format!("decoder.gdt_convs_{stage}.0"),
+                    in_c,
+                    self.gdt_channels,
+                    3,
+                    true,
+                );
+                if self.use_batch_norm {
+                    push_bn(&mut specs, &format!("decoder.gdt_convs_{stage}.1"), self.gdt_channels);
+                }
+                push_conv(
+                    &mut specs,
+                    &format!("decoder.gdt_convs_attn_{stage}.0"),
+                    self.gdt_channels,
+                    1,
+                    1,
+                    true,
+                );
+            }
+        }
+        push_conv(
+            &mut specs,
+            "decoder.conv_out1.0",
+            ch[3] / 2 + ipt_out(4),
+            1,
+            1,
+            true,
+        );
+
+        Ok(specs)
+    }
+
+    /// Build the canonical eval [`WeightManifest`] via declarative [`Self::weight_specs`].
     ///
     /// Contains every eval-required backbone, squeeze, ASPPDeformable, lateral, SimpleConvs,
-    /// gradient attention, and final output weight, and excludes eval-unused training heads
-    /// (`conv_ms_spvn_*`, `gdt_convs_pred_*`).
+    /// gradient attention, and final output weight in pinned group `"birefnet"`, and excludes
+    /// eval-unused training heads (`conv_ms_spvn_*`, `gdt_convs_pred_*`).
     pub fn canonical_manifest(&self) -> Result<WeightManifest> {
-        self.validate()?;
+        let specs = self.weight_specs()?;
         let wl = WeightLoader::manifest();
-        let _ = BiRefNet::from_loader(&wl, self.clone())?;
+        wl.pinned_group("birefnet", |g| {
+            for (key, shape, dtype) in &specs {
+                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
+            }
+            Ok(())
+        })?;
         Ok(wl.finish_manifest())
     }
 

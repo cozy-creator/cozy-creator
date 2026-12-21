@@ -661,6 +661,57 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
 
     row("marker_block_enter", OpTag::BlockEnter, SmMask::ALL, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 0),
     row("marker_block_exit", OpTag::BlockExit, SmMask::ALL, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 0),
+
+    // --- Vision / Spatial / Windowed Attention / Deformable Conv Ops (DAT2, BiRefNet, VAEs) ---
+    row("strassen_weight_const_cuda", OpTag::WeightConst, SmMask::ALL_CUDA, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_weight_const", OpTag::WeightConst, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_permute_cuda", OpTag::Permute, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_permute", OpTag::Permute, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_pixel_shuffle_cuda", OpTag::PixelShuffle, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_pixel_shuffle", OpTag::PixelShuffle, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_pad_2d_cuda", OpTag::Pad2d, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_pad_2d", OpTag::Pad2d, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_batch_norm_2d_cuda", OpTag::BatchNorm2d, SmMask::ALL_CUDA, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_batch_norm_2d", OpTag::BatchNorm2d, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_adaptive_avg_pool_2d_cuda", OpTag::AdaptiveAvgPool2d, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_interpolate_2d_bilinear_cuda", OpTag::Interpolate2dBilinear, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_window_partition_shift_cuda", OpTag::WindowPartitionShift, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_window_partition_shift", OpTag::WindowPartitionShift, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_window_attention_cuda", OpTag::WindowAttention, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_window_attention", OpTag::WindowAttention, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_window_unpartition_unshift_cuda", OpTag::WindowUnpartitionUnshift, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_deform_conv2d_bf16", OpTag::DeformConv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
+    row("strassen_deform_conv2d_f16", OpTag::DeformConv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
+    row("strassen_deform_conv2d_f32", OpTag::DeformConv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
+    row("cpu_ref_deform_conv2d", OpTag::DeformConv2d, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_mul_spatial_gate_cuda", OpTag::MulSpatialGate, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_mul_spatial_gate", OpTag::MulSpatialGate, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_l2_normalize_rows_cuda", OpTag::L2NormalizeRows, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_l2_normalize_rows", OpTag::L2NormalizeRows, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_bmm_nt_cuda", OpTag::BmmNT, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_bmm_nt", OpTag::BmmNT, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_scale_softmax_rows_cuda", OpTag::ScaleSoftmaxRows, SmMask::ALL_CUDA, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_scale_softmax_rows", OpTag::ScaleSoftmaxRows, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+
+    row("strassen_aim_gate_fuse_cuda", OpTag::AimGateFuse, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
+    row("cpu_ref_aim_gate_fuse", OpTag::AimGateFuse, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent

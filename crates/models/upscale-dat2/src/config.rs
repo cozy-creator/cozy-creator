@@ -493,6 +493,161 @@ impl Dat2Config {
         cfg.verify_rpe_biases_last(rpe_biases_last)?;
         Ok(cfg)
     }
+
+    /// Declarative list of `(key, shape, dtype)` for every weight tensor belonging to this DAT2
+    /// architecture (single source of truth for checkpoint manifest registration and test fixtures).
+    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, strassen::DType)>> {
+        use strassen::DType;
+        self.validate()?;
+        let dim = self.embed_dim;
+        let ffn_hidden = self.ffn_hidden_dim();
+        let half_ffn = ffn_hidden / 2;
+        let half_c = dim / 2;
+        let pos_dim = self.pos_dim();
+        let ci_mid = dim / 8;
+        let si_mid = dim / 16;
+
+        let mut specs = Vec::new();
+        let push_conv = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                         name: &str,
+                         out_c: usize,
+                         in_c_per_g: usize,
+                         kh: usize,
+                         kw: usize| {
+            specs.push((format!("{name}.weight"), vec![out_c, in_c_per_g, kh, kw], DType::F32));
+            specs.push((format!("{name}.bias"), vec![out_c], DType::F32));
+        };
+        let push_ln = |specs: &mut Vec<(String, Vec<usize>, DType)>, name: &str, d: usize| {
+            specs.push((format!("{name}.weight"), vec![d], DType::F32));
+            specs.push((format!("{name}.bias"), vec![d], DType::F32));
+        };
+        let push_bn = |specs: &mut Vec<(String, Vec<usize>, DType)>, name: &str, c: usize| {
+            specs.push((format!("{name}.weight"), vec![c], DType::F32));
+            specs.push((format!("{name}.bias"), vec![c], DType::F32));
+            specs.push((format!("{name}.running_mean"), vec![c], DType::F32));
+            specs.push((format!("{name}.running_var"), vec![c], DType::F32));
+        };
+        let push_linear = |specs: &mut Vec<(String, Vec<usize>, DType)>,
+                           name: &str,
+                           out_f: usize,
+                           in_f: usize,
+                           bias: bool| {
+            specs.push((format!("{name}.weight"), vec![out_f, in_f], DType::F32));
+            if bias {
+                specs.push((format!("{name}.bias"), vec![out_f], DType::F32));
+            }
+        };
+
+        // Shallow conv + pre-body LayerNorm
+        push_conv(&mut specs, "conv_first", dim, self.in_chans, 3, 3);
+        push_ln(&mut specs, "before_RG.1", dim);
+
+        // Residual groups
+        for rg in 0..self.num_layers() {
+            let heads = self.num_heads[rg];
+            for b in 0..self.depth[rg] {
+                let p = format!("layers.{rg}.blocks.{b}");
+                push_ln(&mut specs, &format!("{p}.norm1"), dim);
+                push_linear(&mut specs, &format!("{p}.attn.qkv"), dim * 3, dim, self.qkv_bias);
+                push_linear(&mut specs, &format!("{p}.attn.proj"), dim, dim, true);
+
+                if b.is_multiple_of(2) {
+                    let branch_heads = heads / 2;
+                    for (branch_idx, (h_sp, w_sp)) in [
+                        (self.split_size.0, self.split_size.1),
+                        (self.split_size.1, self.split_size.0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let bp = format!("{p}.attn.attns.{branch_idx}");
+                        let num_rpe = (2 * h_sp - 1) * (2 * w_sp - 1);
+                        let win_n = h_sp * w_sp;
+                        push_linear(&mut specs, &format!("{bp}.pos.pos_proj"), pos_dim, 2, true);
+                        push_ln(&mut specs, &format!("{bp}.pos.pos1.0"), pos_dim);
+                        push_linear(&mut specs, &format!("{bp}.pos.pos1.2"), pos_dim, pos_dim, true);
+                        push_ln(&mut specs, &format!("{bp}.pos.pos2.0"), pos_dim);
+                        push_linear(&mut specs, &format!("{bp}.pos.pos2.2"), pos_dim, pos_dim, true);
+                        push_ln(&mut specs, &format!("{bp}.pos.pos3.0"), pos_dim);
+                        push_linear(&mut specs, &format!("{bp}.pos.pos3.2"), branch_heads, pos_dim, true);
+                        specs.push((format!("{bp}.rpe_biases"), vec![num_rpe, 2], DType::F32));
+                        specs.push((
+                            format!("{bp}.relative_position_index"),
+                            vec![win_n, win_n],
+                            DType::I64,
+                        ));
+                    }
+                } else {
+                    specs.push((format!("{p}.attn.temperature"), vec![heads, 1, 1], DType::F32));
+                }
+
+                // AIM branch (shared across DSTB and DCTB)
+                push_conv(&mut specs, &format!("{p}.attn.dwconv.0"), dim, 1, 3, 3);
+                push_bn(&mut specs, &format!("{p}.attn.dwconv.1"), dim);
+                push_conv(&mut specs, &format!("{p}.attn.channel_interaction.1"), ci_mid, dim, 1, 1);
+                push_bn(&mut specs, &format!("{p}.attn.channel_interaction.2"), ci_mid);
+                push_conv(&mut specs, &format!("{p}.attn.channel_interaction.4"), dim, ci_mid, 1, 1);
+                push_conv(&mut specs, &format!("{p}.attn.spatial_interaction.0"), si_mid, dim, 1, 1);
+                push_bn(&mut specs, &format!("{p}.attn.spatial_interaction.1"), si_mid);
+                push_conv(&mut specs, &format!("{p}.attn.spatial_interaction.3"), 1, si_mid, 1, 1);
+
+                // SGFN
+                push_ln(&mut specs, &format!("{p}.norm2"), dim);
+                push_linear(&mut specs, &format!("{p}.ffn.fc1"), ffn_hidden, dim, true);
+                push_ln(&mut specs, &format!("{p}.ffn.sg.norm"), half_ffn);
+                push_conv(&mut specs, &format!("{p}.ffn.sg.conv"), half_ffn, 1, 3, 3);
+                push_linear(&mut specs, &format!("{p}.ffn.fc2"), dim, half_ffn, true);
+            }
+
+            match self.resi_connection {
+                ResiConnection::OneConv => {
+                    push_conv(&mut specs, &format!("layers.{rg}.conv"), dim, dim, 3, 3)
+                }
+                ResiConnection::ThreeConv => {
+                    let mid = dim / 4;
+                    push_conv(&mut specs, &format!("layers.{rg}.conv.0"), mid, dim, 3, 3);
+                    push_conv(&mut specs, &format!("layers.{rg}.conv.2"), mid, mid, 1, 1);
+                    push_conv(&mut specs, &format!("layers.{rg}.conv.4"), dim, mid, 3, 3);
+                }
+            }
+        }
+
+        // Body tail
+        push_ln(&mut specs, "norm", dim);
+        match self.resi_connection {
+            ResiConnection::OneConv => push_conv(&mut specs, "conv_after_body", dim, dim, 3, 3),
+            ResiConnection::ThreeConv => {
+                let mid = dim / 4;
+                push_conv(&mut specs, "conv_after_body.0", mid, dim, 3, 3);
+                push_conv(&mut specs, "conv_after_body.2", mid, mid, 1, 1);
+                push_conv(&mut specs, "conv_after_body.4", dim, mid, 3, 3);
+            }
+        }
+
+        // Upsample head
+        let _ = half_c;
+        match self.upsampler {
+            Upsampler::PixelShuffle => {
+                let nf = self.num_feat;
+                push_conv(&mut specs, "conv_before_upsample.0", nf, dim, 3, 3);
+                if self.scale.is_power_of_two() {
+                    let num_stages = self.scale.trailing_zeros() as usize;
+                    for k in 0..num_stages {
+                        push_conv(&mut specs, &format!("upsample.{}", k * 2), 4 * nf, nf, 3, 3);
+                    }
+                } else if self.scale == 3 {
+                    push_conv(&mut specs, "upsample.0", 9 * nf, nf, 3, 3);
+                }
+                push_conv(&mut specs, "conv_last", self.in_chans, nf, 3, 3);
+            }
+            Upsampler::PixelShuffleDirect => {
+                let out_c = self.scale * self.scale * self.in_chans;
+                push_conv(&mut specs, "upsample.0", out_c, dim, 3, 3);
+            }
+        }
+
+        Ok(specs)
+    }
 }
 
 /// Infer `(H_sp, W_sp)` (`H_sp <= W_sp`) from `rpe_biases` shape `[(2h-1)(2w-1), 2]` and

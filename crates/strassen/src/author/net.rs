@@ -1477,6 +1477,725 @@ impl<'p> Net<'p> {
         self.unary_ew("scale", ElementwiseOp::Scale(CanonicalF32::new(factor)), x)
     }
 
+    /// Elementwise ReLU activation `max(x, 0)`.
+    pub fn relu(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("relu", ElementwiseOp::Relu, x)
+    }
+
+    /// Elementwise LeakyReLU activation `x >= 0 ? x : x * negative_slope`.
+    pub fn leaky_relu(&self, x: Value<'p>, negative_slope: f32) -> AuthorResult<Value<'p>> {
+        self.unary_ew(
+            "leaky_relu",
+            ElementwiseOp::LeakyRelu(CanonicalF32::new(negative_slope)),
+            x,
+        )
+    }
+
+    /// Elementwise Sigmoid activation `1 / (1 + exp(-x))`.
+    pub fn sigmoid(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("sigmoid", ElementwiseOp::Sigmoid, x)
+    }
+
+    /// Elementwise `2 * sigmoid(x)` activation (DCNv2 modulation gate).
+    pub fn two_sigmoid(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("two_sigmoid", ElementwiseOp::TwoSigmoid, x)
+    }
+
+    /// Elementwise exact `GELU(approximate="none")` (`0.5 * x * (1 + erf(x / sqrt(2)))`).
+    pub fn gelu_erf(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("gelu_erf", ElementwiseOp::GeluErf, x)
+    }
+
+    /// Materialize a named checkpoint weight tensor into a scoped [`Value`] (e.g. `rpe_biases`,
+    /// `relative_position_bias_table`) while tracking residency through `OpGraph`.
+    pub fn weight_tensor(
+        &self,
+        local_key: &str,
+        shape: &[usize],
+        dtype: DType,
+    ) -> AuthorResult<Value<'p>> {
+        let weight = self.resolve_weight_checked(local_key, Some(shape))?;
+        let out_desc = TensorDesc::contiguous(shape.to_vec(), dtype);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let op_name = self.scoped_op_name(local_key);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WeightConst { weight },
+            vec![],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// General N-dimensional axis permutation (`dims` is a permutation of `0..rank`).
+    pub fn permute(&self, x: Value<'p>, dims: &[usize]) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("permute");
+        let rank = x_desc.shape.len();
+        if dims.len() != rank {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("permute dims {dims:?} length != rank {rank}"),
+            });
+        }
+        let mut seen = vec![false; rank];
+        let mut out_shape = Vec::with_capacity(rank);
+        for &ax in dims {
+            if ax >= rank || seen[ax] {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!("permute dims {dims:?} is not a valid permutation of 0..{rank}"),
+                });
+            }
+            seen[ax] = true;
+            out_shape.push(x_desc.shape[ax]);
+        }
+        let out_desc = TensorDesc::contiguous(out_shape, x_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Permute {
+                dims: dims.to_vec(),
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 2D PixelShuffle (`[B, C * r * r, H, W] -> [B, C, H * r, W * r]`).
+    pub fn pixel_shuffle_2d(&self, x: Value<'p>, factor: usize) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("pixel_shuffle");
+        if x_desc.shape.len() != 4 || factor == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("pixel_shuffle_2d requires 4D NCHW input and factor >= 1, got {:?}, factor={factor}", x_desc.shape),
+            });
+        }
+        let r2 = factor.checked_mul(factor).ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "pixel_shuffle factor^2 overflow".to_owned(),
+        })?;
+        let [b, c_in, h, w] = [
+            x_desc.shape[0],
+            x_desc.shape[1],
+            x_desc.shape[2],
+            x_desc.shape[3],
+        ];
+        if !c_in.is_multiple_of(r2) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("pixel_shuffle channels {c_in} not divisible by factor^2 ({r2})"),
+            });
+        }
+        let out_desc = TensorDesc::new(
+            vec![b, c_in / r2, h * factor, w * factor],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::PixelShuffle { factor },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Zero-pad NCHW `[B, C, H, W]` on bottom and right.
+    pub fn pad_2d(
+        &self,
+        x: Value<'p>,
+        pad_bottom: usize,
+        pad_right: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("pad_2d");
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("pad_2d requires 4D NCHW input, got {:?}", x_desc.shape),
+            });
+        }
+        if pad_bottom == 0 && pad_right == 0 {
+            return Ok(x);
+        }
+        let out_desc = TensorDesc::new(
+            vec![
+                x_desc.shape[0],
+                x_desc.shape[1],
+                x_desc.shape[2] + pad_bottom,
+                x_desc.shape[3] + pad_right,
+            ],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Pad2d {
+                pad_bottom,
+                pad_right,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Eval-mode 2D BatchNorm on NCHW `[B, C, H, W]` resolving `weight`, `bias`, `running_mean`,
+    /// `running_var` under `"{prefix}.{name}.*"` (or `"{prefix}.*"` when `name` is empty).
+    pub fn batch_norm_2d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        eps: f32,
+        abs_var: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.scoped_op_name(if name.is_empty() { "bn" } else { name });
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("batch_norm_2d requires 4D NCHW input, got {:?}", x_desc.shape),
+            });
+        }
+        let channels = x_desc.shape[1];
+        let key_of = |leaf: &str| {
+            if name.is_empty() {
+                leaf.to_owned()
+            } else {
+                format!("{name}.{leaf}")
+            }
+        };
+        let weight = self.resolve_weight_checked(&key_of("weight"), Some(&[channels]))?;
+        let bias = self.resolve_weight_checked(&key_of("bias"), Some(&[channels]))?;
+        let running_mean =
+            self.resolve_weight_checked(&key_of("running_mean"), Some(&[channels]))?;
+        let running_var =
+            self.resolve_weight_checked(&key_of("running_var"), Some(&[channels]))?;
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::BatchNorm2d {
+                eps: CanonicalF32::new(eps),
+                abs_var,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W] -> [B, C, 1, 1]`.
+    pub fn adaptive_avg_pool2d_1x1(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("adaptive_avg_pool2d");
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("adaptive_avg_pool2d_1x1 requires 4D NCHW input, got {:?}", x_desc.shape),
+            });
+        }
+        let out_desc = TensorDesc::new(
+            vec![x_desc.shape[0], x_desc.shape[1], 1, 1],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::AdaptiveAvgPool2d,
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// PyTorch-exact 2D bilinear spatial interpolation on NCHW `[B, C, H, W] -> [B, C, out_h, out_w]`.
+    pub fn interpolate_2d_bilinear(
+        &self,
+        x: Value<'p>,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("interpolate_bilinear");
+        if x_desc.shape.len() != 4 || out_h == 0 || out_w == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "interpolate_2d_bilinear requires 4D NCHW input and positive target ({out_h},{out_w}), got {:?}",
+                    x_desc.shape
+                ),
+            });
+        }
+        if x_desc.shape[2] == out_h && x_desc.shape[3] == out_w {
+            return Ok(x);
+        }
+        let out_desc = TensorDesc::new(
+            vec![x_desc.shape[0], x_desc.shape[1], out_h, out_w],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Interpolate2dBilinear {
+                out_h,
+                out_w,
+                align_corners,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused zero-pad, cyclic shift, and 2D window partition `[B, H*W, C] -> [B*nW, h_sp*w_sp, C]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_partition_shift(
+        &self,
+        x: Value<'p>,
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("window_partition");
+        if x_desc.shape.len() != 3
+            || x_desc.shape[1] != h * w
+            || h_sp == 0
+            || w_sp == 0
+            || !hp.is_multiple_of(h_sp)
+            || !wp.is_multiple_of(w_sp)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "window_partition_shift invalid geometry: x={:?}, hw=({h},{w}), padded=({hp},{wp}), win=({h_sp},{w_sp})",
+                    x_desc.shape
+                ),
+            });
+        }
+        let n_w = (hp / h_sp) * (wp / w_sp);
+        let out_desc = TensorDesc::contiguous(
+            vec![x_desc.shape[0] * n_w, h_sp * w_sp, x_desc.shape[2]],
+            x_desc.dtype,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WindowPartitionShift {
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused 2D windowed multi-head attention on packed QKV `[B*nW, h_sp*w_sp, 3*C]` with optional
+    /// F32 relative position bias table and cyclic shift boundary masking (`-100.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention(
+        &self,
+        qkv: Value<'p>,
+        rpb: Option<Value<'p>>,
+        num_heads: usize,
+        h_sp: usize,
+        w_sp: usize,
+        hp: usize,
+        wp: usize,
+        shift_h: usize,
+        shift_w: usize,
+        scale: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let qkv_desc = self.desc(qkv)?;
+        let op_name = self.anon_op_name("window_attn");
+        if qkv_desc.shape.len() != 3 || !qkv_desc.shape[2].is_multiple_of(3) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("window_attention expects [B*nW, win_n, 3*C], got {:?}", qkv_desc.shape),
+            });
+        }
+        let c = qkv_desc.shape[2] / 3;
+        if num_heads == 0 || !c.is_multiple_of(num_heads) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("window_attention channels {c} not divisible by num_heads {num_heads}"),
+            });
+        }
+        let mut inputs = vec![qkv.id];
+        if let Some(r) = rpb {
+            inputs.push(r.id);
+        }
+        let out_desc = TensorDesc::contiguous(
+            vec![qkv_desc.shape[0], qkv_desc.shape[1], c],
+            qkv_desc.dtype,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WindowAttention {
+                num_heads,
+                h_sp,
+                w_sp,
+                hp,
+                wp,
+                shift_h,
+                shift_w,
+                scale: CanonicalF32::new(scale),
+            },
+            inputs,
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused 2D window unpartition, reverse cyclic shift, and crop `[B*nW, h_sp*w_sp, C] -> [B, H*W, C]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_unpartition_unshift(
+        &self,
+        x: Value<'p>,
+        batch: usize,
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("window_unpartition");
+        if x_desc.shape.len() != 3 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("window_unpartition_unshift expects 3D input, got {:?}", x_desc.shape),
+            });
+        }
+        let out_desc = TensorDesc::contiguous(vec![batch, h * w, x_desc.shape[2]], x_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WindowUnpartitionUnshift {
+                batch,
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Modulated deformable 2D convolution (`DCNv2`) deriving `"{prefix}.{name}.weight"` and
+    /// optional `"{prefix}.{name}.bias"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deform_conv2d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        offset: Value<'p>,
+        mask: Option<Value<'p>>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.scoped_op_name(name);
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("deform_conv2d requires 4D NCHW input, got {:?}", x_desc.shape),
+            });
+        }
+        let [batch, in_channels, h_in, w_in] = [
+            x_desc.shape[0],
+            x_desc.shape[1],
+            x_desc.shape[2],
+            x_desc.shape[3],
+        ];
+        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("deform_conv2d invalid groups={groups} for {in_channels}->{out_channels}"),
+            });
+        }
+        let eff_kh = dilation[0] * (kernel[0].saturating_sub(1)) + 1;
+        let eff_kw = dilation[1] * (kernel[1].saturating_sub(1)) + 1;
+        let h_out = conv_out_dim(h_in, eff_kh, stride[0], padding[0], &op_name)?;
+        let w_out = conv_out_dim(w_in, eff_kw, stride[1], padding[1], &op_name)?;
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[out_channels, in_channels / groups, kernel[0], kernel[1]]),
+        )?;
+        let bias = self.resolve_bias(name, out_channels, bias_mode)?;
+        let mut inputs = vec![x.id, offset.id];
+        let has_mask = if let Some(m) = mask {
+            inputs.push(m.id);
+            true
+        } else {
+            false
+        };
+        let out_desc = TensorDesc::new(
+            vec![batch, out_channels, h_out, w_out],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::DeformConv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                dilation,
+                groups,
+                has_mask,
+                weight,
+                bias,
+            },
+            inputs,
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Broadcast-multiply NCHW `[B, C, H, W]` feature map by `[B, 1, H, W]` spatial gate.
+    pub fn mul_spatial_gate(&self, x: Value<'p>, gate: Value<'p>) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let gate_desc = self.desc(gate)?;
+        let op_name = self.anon_op_name("mul_spatial_gate");
+        if x_desc.shape.len() != 4
+            || gate_desc.shape.len() != 4
+            || gate_desc.shape[0] != x_desc.shape[0]
+            || gate_desc.shape[1] != 1
+            || gate_desc.shape[2] != x_desc.shape[2]
+            || gate_desc.shape[3] != x_desc.shape[3]
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "mul_spatial_gate mismatch: x={:?}, gate={:?}",
+                    x_desc.shape, gate_desc.shape
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::MulSpatialGate,
+            vec![x.id, gate.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Strict-FP32 row-wise L2 normalization along the last dimension (`x / max(||x||_2, eps)`).
+    pub fn l2_normalize_rows(&self, x: Value<'p>, eps: f32) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("l2_norm");
+        if x_desc.shape.is_empty() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: "l2_normalize_rows requires rank >= 1".to_owned(),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::L2NormalizeRows {
+                eps: CanonicalF32::new(eps),
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Batched strict-FP32 matrix multiply `a[..., M, K] @ b[..., N, K]^T -> [..., M, N]`.
+    pub fn bmm_nt(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+        let a_desc = self.desc(a)?;
+        let b_desc = self.desc(b)?;
+        let op_name = self.anon_op_name("bmm_nt");
+        let rank = a_desc.shape.len();
+        if rank < 2
+            || b_desc.shape.len() != rank
+            || a_desc.shape[..rank - 2] != b_desc.shape[..rank - 2]
+            || a_desc.shape[rank - 1] != b_desc.shape[rank - 1]
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("bmm_nt incompatible shapes: a={:?}, b={:?}", a_desc.shape, b_desc.shape),
+            });
+        }
+        let mut out_shape = a_desc.shape.clone();
+        out_shape[rank - 1] = b_desc.shape[rank - 2];
+        let out_desc = TensorDesc::contiguous(out_shape, a_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::BmmNT,
+            vec![a.id, b.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Strict-FP32 per-head temperature scaling + row-wise softmax over `[B, H, R, C]`.
+    pub fn scale_softmax_rows(
+        &self,
+        x: Value<'p>,
+        scales_key: Option<&str>,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = match scales_key {
+            Some(k) => self.scoped_op_name(k),
+            None => self.anon_op_name("softmax"),
+        };
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("scale_softmax_rows expects 4D [B, H, R, C], got {:?}", x_desc.shape),
+            });
+        }
+        let num_heads = x_desc.shape[1];
+        let scales = match scales_key {
+            Some(k) => Some(self.resolve_weight_checked(k, Some(&[num_heads, 1, 1]))?),
+            None => None,
+        };
+        let prec = self.precision.unwrap_or_else(|| match &scales {
+            Some(s) => PrecisionReq::for_weight_encoding(s.encoding),
+            None => PrecisionReq::exact_dense(),
+        });
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::ScaleSoftmaxRows { scales },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused DAT2 AIM dual-gate merge (`attened_blc`, `conv_nchw`, `c_map`, `s_map`).
+    pub fn aim_gate_fuse(
+        &self,
+        attened_blc: Value<'p>,
+        conv_nchw: Value<'p>,
+        c_map: Value<'p>,
+        s_map: Value<'p>,
+        swapped: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let att_desc = self.desc(attened_blc)?;
+        let conv_desc = self.desc(conv_nchw)?;
+        let op_name = self.anon_op_name("aim_gate_fuse");
+        if att_desc.shape.len() != 3 || conv_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "aim_gate_fuse rank mismatch: att={:?}, conv={:?}",
+                    att_desc.shape, conv_desc.shape
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::AimGateFuse { swapped },
+            vec![attened_blc.id, conv_nchw.id, c_map.id, s_map.id],
+            vec![(format!("{op_name}.out"), att_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Elementwise dtype conversion (`F32` <-> `Bf16` <-> `Fp16`).
     pub fn cast(&self, x: Value<'p>, target: DType) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;

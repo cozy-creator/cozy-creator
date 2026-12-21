@@ -1113,6 +1113,16 @@ impl ExecBackend for CpuRefBackend {
                             0.5_f32 * a * (1.0_f32 + (c * (a + 0.044_715_f32 * a * a * a)).tanh())
                         }
                         ElementwiseOp::Scale(s) => a * s.to_f32(),
+                        ElementwiseOp::Relu => a.max(0.0_f32),
+                        ElementwiseOp::LeakyRelu(s) => {
+                            if a >= 0.0_f32 { a } else { a * s.to_f32() }
+                        }
+                        ElementwiseOp::Sigmoid => 1.0_f32 / (1.0_f32 + (-a).exp()),
+                        ElementwiseOp::TwoSigmoid => 2.0_f32 / (1.0_f32 + (-a).exp()),
+                        ElementwiseOp::GeluErf => {
+                            let c = (2.0_f32 / std::f32::consts::PI).sqrt();
+                            0.5_f32 * a * (1.0_f32 + (c * (a + 0.044_715_f32 * a * a * a)).tanh())
+                        }
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;
                 }
