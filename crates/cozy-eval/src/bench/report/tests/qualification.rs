@@ -400,6 +400,14 @@ fn ev027_edit_role_controls_awards_fresh_and_cached() {
             rec.execution_s = Some(seconds);
             rec.metadata.insert("warm_exec_times_s".into(), json!([seconds]));
             cache.put_record(&rec).unwrap();
+            if id == "flash-attention" && role == "ref" {
+                // A later sweep changed the second input's role. Returning to
+                // the original suite must still select the matching record.
+                rec.cache_key = "later-edit".into();
+                rec.created_at = "2026-12-20T00:00:00Z".into();
+                rec.metadata.insert("edit_roles".into(), json!([false, true]));
+                cache.put_record(&rec).unwrap();
+            }
         }
         let payload = build_cozy_bench_payload(&model, &case, "raw", &case.prompt);
         assert_eq!(payload["prompt"]["references"][1]["role"], wire_role);

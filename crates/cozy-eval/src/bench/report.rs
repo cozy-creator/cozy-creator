@@ -919,6 +919,17 @@ pub fn generate_report(
     let mut evals_computed = 0usize;
     let mut eval_by_record_key: BTreeMap<String, BenchEvalScore> = BTreeMap::new();
 
+    // A filtered suite still sees old records. Keep timings for diagnostics,
+    // but only qualify renders with the requested reference roles.
+    let matches_roles = |rec: &CacheRecord| {
+        let case = case_map.get(&rec.case_id);
+        rec.kernel_setting.is_none()
+            || rec.media_kind.eq_ignore_ascii_case("video")
+            || (rec.ref_paths.is_empty() && case.is_none_or(|c| c.ref_paths.is_empty()))
+            || case.is_some_and(|c| c.ref_paths.len() == rec.ref_paths.len()
+                && rec.metadata.get("edit_roles") == Some(&json!(c.edit_roles())))
+    };
+
     // Run `cozy-eval` scoring (or load cached evals) across all media-bearing records.
     if !cfg.skip_eval {
         for rec in fal_records
@@ -927,13 +938,7 @@ pub fn generate_report(
             .chain(comfy_records.iter())
         {
             let case = case_map.get(&rec.case_id);
-            // A filtered suite still sees old records. Without the matching
-            // case and original roles, keep timing but withhold qualification.
-            if rec.kernel_setting.is_some() && !rec.media_kind.eq_ignore_ascii_case("video")
-                && (!rec.ref_paths.is_empty() || case.is_some_and(|c| !c.ref_paths.is_empty()))
-                && !case.is_some_and(|c| c.ref_paths.len() == rec.ref_paths.len()
-                    && rec.metadata.get("edit_roles") == Some(&json!(c.edit_roles())))
-            {
+            if !matches_roles(rec) {
                 integrity_warnings.push(format!("{}: missing or mismatched reference roles", rec.cache_key));
                 continue;
             }
@@ -1298,8 +1303,10 @@ pub fn generate_report(
         let slot = kernel_groups_map
             .entry((gpu_id, rec.model.clone(), rec.case_id.clone()))
             .or_default();
+        // Prefer a matching render over a newer record for another workload.
         let replace = match slot.get(&ks) {
             None => true,
+            Some(prev) if matches_roles(rec) != matches_roles(prev) => matches_roles(rec),
             Some(prev) if (rec.status == "ok") != (prev.status == "ok") => rec.status == "ok",
             Some(prev) => rec.created_at >= prev.created_at,
         };
