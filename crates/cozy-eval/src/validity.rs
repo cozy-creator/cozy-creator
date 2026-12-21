@@ -30,6 +30,9 @@ pub const PRESERVATION_GATE_MIN_VLM_SC: f64 = 8.0;
 /// rejecting clips that are substantially blank).
 pub const MAX_BLANK_FRAME_RATIO: f64 = 0.20;
 
+/// Required audio must be audible for at least this long; a click on a silent track fails.
+pub const MIN_AUDIBLE_REQUIRED_AUDIO_S: f64 = 0.25;
+
 /// Return `true` when an evaluated item passes the success gate (`VLM SC >= 8.0 && !vlm_cp`)
 /// required for preservation/identity aggregation so ignored no-op edits and copy-pastes cannot
 /// inflate `Edit SSIM`, non-paired-parity `PSNR`, `CLIP-I`, `DINOv2-I`, `Subject Sim`, or `FaceID`.
@@ -321,7 +324,17 @@ impl ItemEvalScore {
                     }
                     Some(a) => {
                         match a.silence_ratio {
-                            Some(ratio) if (0.0..1.0).contains(&ratio) => {}
+                            Some(ratio) if (0.0..1.0).contains(&ratio) => {
+                                match a.audio_duration_s {
+                                    Some(d) if (1.0 - ratio) * d >= MIN_AUDIBLE_REQUIRED_AUDIO_S => {}
+                                    Some(_) => {
+                                        flags.insert(FailureFlag::SilentRequiredAudio);
+                                    }
+                                    None => {
+                                        flags.insert(FailureFlag::AudioEvidenceUnavailable);
+                                    }
+                                }
+                            }
                             Some(1.0) => {
                                 // The decoder bounds audio length. Silent samples prove
                                 // absence of audible sound only for the covered interval.
@@ -1265,12 +1278,12 @@ pub fn evaluate_gate(
                         t.track
                     ));
                 } else if let Some(ref psnr) = t.paired_native_psnr_db
-                    && psnr.mean < thresholds.min_paired_psnr_db
+                    && psnr.min < thresholds.min_paired_psnr_db
                 {
                     any_fail = true;
                     reasons.push(format!(
-                        "{model}/{}: full-resolution paired PSNR {:.2} dB < min {:.2} dB",
-                        t.track, psnr.mean, thresholds.min_paired_psnr_db
+                        "{model}/{}: worst full-resolution paired PSNR {:.2} dB < min {:.2} dB",
+                        t.track, psnr.min, thresholds.min_paired_psnr_db
                     ));
                 }
             }

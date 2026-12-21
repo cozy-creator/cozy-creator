@@ -267,6 +267,7 @@ pub fn score_record_if_needed(
                 || scorers.face_id.is_none()
                 || (!is_video && !has_refs)
                 || s.face_id.is_some()
+                || s.face_detection_coverage.is_some()
                 || s.failure_flags.iter().any(|f| f == "missing_face"))
             && (is_video
                 || ((!has_refs
