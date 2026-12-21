@@ -2888,7 +2888,6 @@ impl CozyLlamaClient<LocalStream> {
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
 /// Maximum acceptable residual VRAM left in a `cozy-llama` process after `Map(Level::Ram)` soft
 /// unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Authoritative 1:1 soft-unload verifier:
@@ -4230,6 +4229,76 @@ impl SharedLlmClientCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Report live GPU VRAM bytes held by an idle `cozy-llama` child or shared multi-client daemon
+    /// that `on_release` / `LlmSidecarVramDonor` can immediately reclaim (`cl-1443`).
+    ///
+    /// Returns `0` while any text-encoding RPC is in flight or when the last RPC snapshot already
+    /// confirmed zero live model weights (and NVML shows `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`).
+    pub fn idle_reclaimable_vram_bytes(&self, probe: impl Fn(u32) -> Option<u64>) -> u64 {
+        if self.in_flight.load(Ordering::Acquire) > 0
+            || self.preserve_matching_te.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let direct_pid = self.child_pid.load(Ordering::Acquire);
+        let (pid, detached_shared) = if direct_pid != 0 {
+            (direct_pid, false)
+        } else if let Some((_, spid)) = self.shared_daemon_target() {
+            (spid, true)
+        } else {
+            return 0;
+        };
+        if pid == 0 {
+            return 0;
+        }
+        let rpc_bytes = self
+            .last_memory_snapshot()
+            .and_then(|s| s.authoritative_vram_bytes());
+        let probed = probe(pid);
+        if rpc_bytes == Some(0)
+            && probed.is_none_or(|b| b <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)
+        {
+            return 0;
+        }
+        match probed {
+            // `None` or `Some(0)`: `varena::nvml_process_used_bytes` returns `Some(0)` whenever a
+            // container-namespaced PID is absent from host-PID NVML (`varena/src/backend.rs:367`).
+            // Verify liveness before falling back to authoritative RPC / tracked weight bytes.
+            None | Some(0) => {
+                if detached_shared {
+                    #[cfg(unix)]
+                    {
+                        let exists = self
+                            .shared_daemon_target()
+                            .is_some_and(|(ep, _)| ep.exists());
+                        if !exists {
+                            return 0;
+                        }
+                    }
+                }
+                rpc_bytes.unwrap_or_else(|| self.loaded_vram_bytes.load(Ordering::Acquire))
+            }
+            Some(bytes) => {
+                if bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+                    // Warm idle CUDA context residual only; soft-unload frees 0 bytes and
+                    // `reclaim_idle_if_above(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)` will not kill it.
+                    0
+                } else if let Some(rpc) = rpc_bytes
+                    && rpc > 0
+                    && bytes.saturating_sub(rpc) <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                {
+                    // `bytes` is just our known RPC weight bytes + warm CUDA context residual;
+                    // soft-unload frees `rpc` bytes while leaving the warm context.
+                    rpc.min(bytes)
+                } else {
+                    // Either no RPC snapshot or a sibling reloaded the shared daemon above our
+                    // stale RPC snapshot: full bare-metal NVML footprint is reclaimable.
+                    bytes
+                }
+            }
+        }
     }
 
     /// Close and return the cached IPC client while keeping any remembered shared-daemon

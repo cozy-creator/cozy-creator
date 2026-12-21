@@ -121,7 +121,7 @@ impl Core {
             if let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
                 let r = &self.gpus[g];
                 let vram_ok = r.nvml_free.is_some() && {
-                    let avail = r.avail_vram();
+                    let avail = r.busy_avail_vram();
                     if borrower_vram > 0 { r.total_vram >= need && avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
                 };
                 r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
