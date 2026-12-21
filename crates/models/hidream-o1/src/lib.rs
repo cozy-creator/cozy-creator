@@ -1,15 +1,15 @@
-//! HiDream-O1-Image (Full & Dev) 8B pixel-space Qwen3-VL Unified Transformer on Strassen v1.
+//! HiDream-O1-Image (Full & Dev) 8B pixel-space Qwen3-VL Unified Transformer on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Strictly `#![forbid(unsafe_code)]`:
 //! - [`config`]: [`HiDreamO1Config`], [`HiDreamO1Model`] (`DitArchitecture`), checkpoint detection,
 //!   and `int8.convrot` partial quant-lane policy (`q/k/gate/up` quantized, `v/o/down` BF16).
-//! - [`vision`]: [`Qwen3VlVision`] (`patch_embed` reshaped as `Linear(1536 -> 1152)`,
-//!   `fast_pos_embed_interpolate`, 27 ViT blocks with 2D RoPE + `gelu_tanh`, 3 DeepStack mergers
-//!   at layers `8, 16, 24`, final `merger`).
-//! - [`model`]: [`HiDreamO1Weights`] (`758` loaded keys, skipping unused `lm_head.weight`),
-//!   stage-scoped `embed_tokens` & `visual` [`PinnedModule`]s, pinned denoise heads, and `36`
-//!   streamed decoder layers (`KvCacheOp::Extract` + `KvCacheOp::StaticPrefix`, `StepGraph`
-//!   capturable).
+//! - [`vision`]: [`vision_forward`] & [`record_vision_graph`] (`patch_embed` linear,
+//!   `fast_pos_embed_interpolate`, 27 ViT blocks with 2D SplitHalf RoPE + `gelu`, 3 DeepStack
+//!   mergers at layers `8, 16, 24`, final `merger` with exact `gelu_erf`).
+//! - [`model`]: [`hidream_prefix_forward`], [`hidream_denoise_forward`], [`derive_hidream_manifest`]
+//!   (`758` loaded keys, skipping unused `lm_head.weight`), compact GQA prefix `StateOut`/`StateIn`,
+//!   and `36` decoder layers.
 //! - [`sampling`]: [`UniPCSampler`] (`bh2`, order 2, double-shifted sigmas), [`FlashSampler`]
 //!   (`s_noise = 7.5, clip = 2.5`), [`DevEulerSampler`], and [`noise_stream`] (`seed + 1`).
 //! - [`layout`]: `[3.52, 4.0] MP` sizing, `keep_original_aspect`, top-5 layout box canvas
@@ -49,24 +49,26 @@ pub use layout::{
     HiDreamSequence, LAYOUT_COLOURS, NormalizedBox, PixelBox, PlacedReference, PreparedLayout,
     area_resize, build_interleaved_mrope_cos_sin, build_placed_references, build_sequence,
     canvas_box, chw_to_patch_rows, condition_image, condition_image_with_side, fit_size_to_grid,
-    get_rope_index_fix_point,
-    grid_size, patch_rows_to_chw, patch_rows_to_rgb_image, prepare_layout, reference_size,
-    rgb_image_to_patch_rows, t2i_default_size,
+    get_rope_index_fix_point, grid_size, patch_rows_to_chw, patch_rows_to_rgb_image,
+    prepare_layout, reference_size, rgb_image_to_patch_rows, t2i_default_size,
 };
-pub use model::{HiDreamDenoiseHeads, HiDreamEmbedTokens, HiDreamLayer, HiDreamO1Weights};
+pub use model::{
+    derive_hidream_manifest, hidream_denoise_forward, hidream_prefix_forward,
+    record_denoise_graph, record_prefix_graph, sinusoidal_timestep_bf16,
+};
 pub use pipeline::{
-    HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps,
-    build_branch_graph_key,
+    HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamO1WeightStore,
+    HiDreamParityTaps,
 };
 pub use plugin::{
     HiDreamGenerateTurboInputs, HiDreamGenerateTurboInputsFields, HiDreamO1Plugin,
-    HiDreamO1Session, build_hidream_o1_graph_key,
+    HiDreamO1Session,
 };
 pub use sampling::{
     DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamSampler, HiDreamSamplerRecipe,
     UniPCSampler, noise_stream, unipc_schedule,
 };
 pub use vision::{
-    Qwen3VlPatchMerger, Qwen3VlVision, Qwen3VlVisionBlock, VisionInputs, VisionOutputs,
-    build_vision_2d_rope_cos_sin, fast_pos_embed_interpolate, preprocess_condition_images,
+    VisionInputs, VisionOutputBytes, build_vision_2d_rope_cos_sin, fast_pos_embed_interpolate,
+    preprocess_condition_images, record_vision_graph, vision_forward,
 };

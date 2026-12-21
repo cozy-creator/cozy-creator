@@ -6,7 +6,6 @@ use face_detailer::{
     cosine_similarity,
 };
 use strassen::{QuantLane, SmArch};
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::weights::WeightLoader;
 use strassen_media::RgbImage;
@@ -585,13 +584,144 @@ fn adain_latent_swapper_strassen_forward() {
         "distinct 512-D identity embeddings must modulate AdaIN swapper output"
     );
 
-    // Also test direct StepCtx forward shape invariant.
-    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm90), 32 * 1024 * 1024).unwrap();
-    let out_ctx = backend
+    // Direct `AdaInSwapperNet::swap_aligned` hits warm plan cache and produces bit-identical RGB.
+    let out_direct = backend
         .model()
-        .swap_with_ctx(&ctx, &target_crop, &emb_1)
-        .expect("swap_with_ctx");
-    assert_eq!(out_ctx.data, out_1.data);
+        .swap_aligned(&target_crop, &emb_1)
+        .expect("swap_aligned");
+    assert_eq!(out_direct.data, out_1.data);
+}
+
+// ============================================================================
+// 4b. `strassen::author` Warm Cache, OOM Step-Down & Cancellation Tests
+// ============================================================================
+
+#[test]
+fn face_swap_author_warm_cache_zero_allocs_and_oom_stepdown() {
+    use std::collections::BTreeMap;
+    use strassen::author::Net;
+    use strassen::exec::{
+        HardwareBudget, LiveBackendConfig, LiveExecBackend, OomStepDownRunner, ResidencyMode,
+        TensorDesc, compile_plan_ladder,
+    };
+    use strassen::{DType, Layout};
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let arc_cfg = ArcFaceConfig::tiny();
+    let arc = ArcFaceResNet::synthetic(engine.clone(), arc_cfg.clone(), 101).unwrap();
+    let crop = make_gradient_canvas(112, 112);
+
+    // 1. ArcFace warm plan-cache hit + 0 B warm pinned weight movement.
+    let nchw = crate::embedder::preprocess_arcface_112(&crop, arc_cfg.input_size).unwrap();
+    let (e1, o1) = arc.forward_nchw(&nchw, 1, None).unwrap();
+    assert!(!o1.cache_hit);
+    assert_eq!(o1.exec.allocations_during_run, 0);
+    let pinned_after_cold = arc.backend_stats().pinned_bytes_uploaded_total;
+    assert!(pinned_after_cold > 0);
+
+    let (e2, o2) = arc.forward_nchw(&nchw, 1, None).unwrap();
+    assert!(o2.cache_hit);
+    assert_eq!(o2.graph_fingerprint, o1.graph_fingerprint);
+    assert_eq!(o2.exec.allocations_during_run, 0);
+    assert_eq!(arc.backend_stats().pinned_bytes_uploaded_total, pinned_after_cold);
+    assert_eq!(arc.backend_stats().pinned_bytes_uploaded_last_run, 0);
+    assert_eq!(e1, e2);
+
+    // 2. AdaIN swapper warm cache + bit-identical repeat execution.
+    let swp_cfg = AdaInSwapperConfig::tiny("cozy-adain-stepdown");
+    let swp = AdaInSwapperNet::synthetic(engine.clone(), swp_cfg.clone(), 202).unwrap();
+    let mut emb = vec![0.0_f32; swp_cfg.embedding_dim];
+    emb[0] = 1.0;
+    let swp_nchw = vec![0.25_f32; 3 * swp_cfg.input_size * swp_cfg.input_size];
+    let (y1, so1) = swp.forward_nchw(&swp_nchw, &emb, 1, None).unwrap();
+    let (y2, so2) = swp.forward_nchw(&swp_nchw, &emb, 1, None).unwrap();
+    assert!(so2.cache_hit);
+    assert_eq!(so2.graph_fingerprint, so1.graph_fingerprint);
+    assert_eq!(y1, y2);
+
+    // Build an explicit PlanLadder on ArcFace (4 residual blocks) and force OOM step-down from
+    // tier 0 (FullResident) to a lower-VRAM residency tier; verify bit-identical embeddings!
+    let in_desc = TensorDesc::new(
+        vec![1, 3, arc_cfg.input_size, arc_cfg.input_size],
+        DType::F32,
+        Layout::Nchw,
+    );
+    let graph = Net::record(&[("image", in_desc)], arc.resolver(), |net, ins| {
+        crate::embedder::arcface_forward(net, ins[0], &arc_cfg, true)
+    })
+    .unwrap();
+    let open_budget = HardwareBudget {
+        usable_vram_bytes: 512 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
+    let ladder =
+        compile_plan_ladder(&graph, strassen::exec::ExecTarget::CpuRef, &open_budget).unwrap();
+    assert!(ladder.plans.len() >= 2, "expected multi-tier ladder, got {}", ladder.plans.len());
+    let full_peak = ladder.plans[0].peak_total_vram_bytes;
+    let fallback_tier = ladder
+        .plans
+        .iter()
+        .skip(1)
+        .find(|p| p.residency_mode != ResidencyMode::FullResident && p.peak_total_vram_bytes < full_peak)
+        .expect("ladder must include a lower-VRAM fallback residency tier");
+
+    let mut oom_be = LiveExecBackend::with_config(
+        engine,
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: Some(fallback_tier.peak_total_vram_bytes),
+        },
+    );
+    for (k, sh) in arc_cfg.weight_specs().unwrap() {
+        oom_be.insert_weight_bytes("model", &k, crate::embedder::deterministic_f32_bytes(&k, &sh, 101));
+    }
+    let mut ins = BTreeMap::new();
+    ins.insert(
+        graph.inputs[0],
+        strassen::author::encode_f32_slice(&nchw, DType::F32).unwrap(),
+    );
+    let (oom_exec, receipt) = OomStepDownRunner::run(&graph, &ladder, &mut oom_be, &ins).unwrap();
+    assert!(receipt.step_downs >= 1);
+    assert_ne!(receipt.winning_mode, ResidencyMode::FullResident);
+    assert_eq!(oom_exec.allocations_during_run, 0);
+    let oom_emb = strassen::author::decode_f32_slice(
+        oom_exec.outputs.values().next().unwrap(),
+        DType::F32,
+    )
+    .unwrap();
+    assert_eq!(oom_emb, e1, "OOM step-down must be bit-identical to FullResident");
+
+    // 3. Cancellation short-circuits FaceIdentityPlugin cleanly before executing models.
+    let tmp = tempfile::tempdir().unwrap();
+    let img_path = tmp.path().join("face.png");
+    std::fs::write(&img_path, b"not-decoded-when-cancelled").unwrap();
+    let mut staged = cozy_plugin_spec::StagedInputs::new();
+    staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+        "face_img",
+        cozy_plugin_spec::MediaKind::Image,
+        img_path,
+    ));
+
+    let plugin = crate::plugin::FaceIdentityPlugin::new();
+    let mut harness = strassen_model::LocalRunHarness::new()
+        .with_engine(Engine::cpu(SmArch::Sm120))
+        .with_staged_inputs(staged);
+    harness.cancel.store(true, Ordering::Release);
+    let mut ctx = harness.ctx().unwrap();
+    let err = strassen_model::ErasedModelPlugin::run_wire(
+        &plugin,
+        &mut ctx,
+        "swap_face",
+        serde_json::json!({ "image": "face_img", "references": ["face_img"] }),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, strassen_model::ModelError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
 }
 
 // ============================================================================

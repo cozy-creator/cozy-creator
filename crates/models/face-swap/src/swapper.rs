@@ -3,29 +3,42 @@
 //! Provides two competing native implementations of [`FaceSwapBackend`]:
 //! 1. [`DiffusionFaceSwapBackend`]: wraps any native multi-ref Strassen diffusion refiner for
 //!    masked aligned-crop inpainting (photoreal + anime/painterly).
-//! 2. [`AdaInLatentSwapper`] (`HyperSwap-256` / `InSwapper-128` class): native Strassen U-Net
-//!    encoder + AdaIN residual identity-injection blocks (conditioned on L2-normalized 512-D
-//!    identity embedding `W_id(e) -> (gamma, beta)`) + upsampling decoder + `tanh` RGB output.
+//! 2. [`AdaInLatentSwapper`] (`HyperSwap-256` / `InSwapper-128` class): pure
+//!    `strassen::author::Net` U-Net encoder + AdaIN residual identity-injection blocks
+//!    (conditioned on L2-normalized 512-D identity embedding `W_id(e) -> (gamma, beta)`) +
+//!    upsampling decoder + `tanh` RGB output, backed by `LocalComputeHost<CudaExecBackend>` +
+//!    `OomStepDownRunner`.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use face_detailer::FeatheredMask;
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
+use strassen::author::{
+    AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
+    Net, OperationId, Request, RequestSpec, Value, WeightSlot, decode_f32_slice, encode_f32_slice,
+};
 use strassen::engine::Engine;
-use strassen::nn::{self, Conv2dConfig};
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, LiveBackendStats, LiveExecBackend, OomStepDownRunner, TensorDesc,
+    WeightByteSource, compile_plan_ladder,
+};
+use strassen::tensor::{DType, Layout};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_media::{
     RgbImage, RoundingMode, nchw_f32_to_rgb8, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1,
 };
+use tensorfs::store::Checkpoint;
 
 use crate::align::AlignTemplate;
-use crate::embedder::{l2_normalize_vec, load_conv2d_f32, load_linear_f32};
+use crate::embedder::{
+    CheckpointF32WeightSource, ManifestProbeResolver, MapWeightSource, deterministic_f32_bytes,
+    extract_graph_weight_specs, hardware_budget_for_engine, l2_normalize_vec, map_author_err,
+};
 use crate::occluder::{OccluderMaskConfig, build_landmark_hull_mask};
 use crate::{FaceSwapError, Result};
 
-const DEFAULT_SWAPPER_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
 const LEAKY_RELU_SLOPE: f32 = 0.1;
 
 // ============================================================================
@@ -313,295 +326,521 @@ impl AdaInSwapperConfig {
         Ok(())
     }
 
-    /// Build the canonical dry-run [`WeightManifest`] for this configuration.
-    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
+    /// Derive every `(key, shape)` FP32 weight specification from ONE recording of
+    /// [`adain_swapper_forward`].
+    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>)>> {
         self.validate()?;
+        let img_desc = TensorDesc::new(
+            vec![1, 3, self.input_size, self.input_size],
+            DType::F32,
+            Layout::Nchw,
+        );
+        let emb_desc = TensorDesc::contiguous(vec![1, self.embedding_dim], DType::F32);
+        let graph = Net::record(
+            &[("target", img_desc), ("id_emb", emb_desc)],
+            &ManifestProbeResolver,
+            |net, ins| adain_swapper_forward(net, ins[0], ins[1], self),
+        )
+        .map_err(map_author_err)?;
+        Ok(extract_graph_weight_specs(&graph))
+    }
+
+    /// Build the canonical [`WeightManifest`] for this configuration directly from
+    /// [`adain_swapper_forward`].
+    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
+        let specs = self.weight_specs()?;
         let wl = WeightLoader::manifest();
-        let _ = AdaInSwapperNet::from_loader(&wl, self.clone())?;
+        wl.pinned_group("adain_swapper", |g| {
+            for (key, shape) in &specs {
+                let _ = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
+            }
+            Ok(())
+        })?;
         Ok(wl.finish_manifest())
+    }
+}
+
+// ============================================================================
+// Pure `strassen::author::Net` AdaIN + Swapper U-Net Graph
+// ============================================================================
+
+/// Replicate a `[R, 1]` column `count` times along axis 1 via `O(log2(count))` `concat` so every
+/// elementwise op operates on exact matching `[R, count]` operands on both CPU and CUDA.
+fn broadcast_cols<'p>(net: &Net<'p>, col: Value<'p>, count: usize) -> AuthorResult<Value<'p>> {
+    if count <= 1 {
+        return Ok(col);
+    }
+    let (mut parts, mut cur, mut rem) = (Vec::new(), col, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], 1)?;
+        }
+    }
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, 1)
     }
 }
 
 /// Apply 2D per-instance channel normalization + Adaptive Instance Normalization (AdaIN):
 /// `out[b, c, h, w] = (1 + gamma[b, c]) * ((x[b, c, h, w] - mean[b, c]) / sqrt(var[b, c] + eps)) + beta[b, c]`
 /// where `style_gamma_beta` has shape `[B, 2 * C]` (`[gamma | beta]`).
-fn adain_2d_nchw(
-    ctx: &StepCtx,
-    x: &Tensor,
-    style_gamma_beta: &Tensor,
+pub fn adain_2d_nchw<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    style_gamma_beta: Value<'p>,
     eps: f32,
-) -> strassen::Result<Tensor> {
-    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if style_gamma_beta.ndim() != 2
-        || style_gamma_beta.dim(0)? != b
-        || style_gamma_beta.dim(1)? != 2 * c
-    {
-        return Err(strassen::Error::Config(format!(
-            "adain_2d_nchw style shape {:?} != expected [{b}, {}]",
-            style_gamma_beta.shape(),
-            2 * c
-        )));
+) -> AuthorResult<Value<'p>> {
+    let xs = net.shape(x)?;
+    if xs.len() != 4 {
+        return Err(AuthorError::InvalidShape {
+            op: "adain_2d_nchw".to_owned(),
+            detail: format!("expected 4D NCHW tensor, got {xs:?}"),
+        });
+    }
+    let [b, c, h, w] = [xs[0], xs[1], xs[2], xs[3]];
+    let ss = net.shape(style_gamma_beta)?;
+    if ss.len() != 2 || ss[0] != b || ss[1] != 2 * c {
+        return Err(AuthorError::InvalidShape {
+            op: "adain_2d_nchw".to_owned(),
+            detail: format!("style shape {ss:?} != expected [{b}, {}]", 2 * c),
+        });
     }
     let hw = h * w;
-    if b == 0 || c == 0 || hw == 0 {
-        return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    let bc = b * c;
+    // InstanceNorm2d on NCHW [B, C, H, W] == non-affine LayerNorm over [B * C, H * W].
+    let x_2d = net.reshape(x, [bc, hw])?;
+    let normed = net.layer_norm("in", x_2d, eps, false)?;
+    let normed_4d = net.reshape(normed, [bc, hw, 1, 1])?;
+
+    let gamma = net.slice(style_gamma_beta, 1, 0, c)?;
+    let gamma_4d = net.reshape(gamma, [bc, 1, 1, 1])?;
+    let scaled_4d = net.mul_spatial_gate(normed_4d, gamma_4d)?;
+    let mod_2d = net.reshape(net.add(normed_4d, scaled_4d)?, [bc, hw])?;
+
+    let beta = net.slice(style_gamma_beta, 1, c, c)?;
+    let beta_bc = broadcast_cols(net, net.reshape(beta, [bc, 1])?, hw)?;
+    let out_2d = net.add(mod_2d, beta_bc)?;
+    net.reshape(out_2d, [b, c, h, w])
+}
+
+/// Elementwise exact `tanh(x) = 2 * sigmoid(2 * x) - 1` mapping raw decoder logits to `[-1, 1]`.
+pub fn tanh_nchw<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
+    let two_sig = net.two_sigmoid(net.scale(x, 2.0)?)?;
+    // `2 * sigmoid(0) == 1.0` identically across every element with exact matching shape.
+    let ones = net.two_sigmoid(net.scale(x, 0.0)?)?;
+    net.subtract(two_sig, ones)
+}
+
+fn adain_res_block_forward<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    id_emb: Value<'p>,
+    channels: usize,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let s1 = blk.linear_bias("style1", id_emb, 2 * channels)?;
+    let mut h = adain_2d_nchw(blk, x, s1, eps)?;
+    h = blk.leaky_relu(h, LEAKY_RELU_SLOPE)?;
+    h = blk.conv2d_grouped(
+        "conv1",
+        h,
+        channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+
+    let s2 = blk.linear_bias("style2", id_emb, 2 * channels)?;
+    h = adain_2d_nchw(blk, h, s2, eps)?;
+    h = blk.leaky_relu(h, LEAKY_RELU_SLOPE)?;
+    h = blk.conv2d_grouped(
+        "conv2",
+        h,
+        channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+
+    blk.add(h, x)
+}
+
+/// Complete pure-math U-Net + AdaIN latent face-swapper forward pass on `strassen::author::Net`:
+/// `target_nchw: [B, 3, S, S]` in `[-1, 1]`, `id_emb: [B, embedding_dim]` L2-normalized ->
+/// swapped RGB `[B, 3, S, S]` in `[-1, 1]` (`tanh`).
+pub fn adain_swapper_forward<'p>(
+    net: &Net<'p>,
+    target_nchw: Value<'p>,
+    id_emb: Value<'p>,
+    cfg: &AdaInSwapperConfig,
+) -> AuthorResult<Value<'p>> {
+    let xs = net.shape(target_nchw)?;
+    if xs.len() != 4 || xs[1] != 3 || xs[2] != cfg.input_size || xs[3] != cfg.input_size {
+        return Err(AuthorError::InvalidShape {
+            op: "AdaInSwapperNet".to_owned(),
+            detail: format!(
+                "expected [B, 3, {s}, {s}], got {xs:?}",
+                s = cfg.input_size
+            ),
+        });
     }
-    Ok(ctx
-        .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
-            let x_c = nn::contiguous(s, x)?;
-            let s_c = nn::contiguous(s, style_gamma_beta)?;
-            let bc = b * c;
-            // InstanceNorm2d on NCHW [B, C, H, W] == non-affine LayerNorm over [B * C, H * W].
-            let normed = nn::LayerNorm::no_affine(hw, eps).forward(s, &x_c.view([bc, hw])?)?;
-            let normed_4d = normed.view([bc, hw, 1, 1])?;
-            let gamma_4d = nn::contiguous(s, &s_c.narrow(1, 0, c)?)?.view([bc, 1, 1, 1])?;
-            // (1 + gamma) * normed = normed + gamma * normed.
-            let mut modulated = nn::mul_spatial_gate_nchw(s, &normed_4d, &gamma_4d)?;
-            nn::add_in_place(s, &mut modulated, &normed_4d)?;
-            let mut out_nchw = modulated.view([b, c, h, w])?.with_layout(Layout::Nchw);
-            let beta = nn::contiguous(s, &s_c.narrow(1, c, c)?)?;
-            nn::broadcast_channel_add_in_place(s, &mut out_nchw, &beta)?;
-            nn::copy_into(s, &out_nchw, dst)
-        })?
-        .with_layout(Layout::Nchw))
-}
-
-/// Elementwise exact `tanh(x)` mapping raw decoder logits to RGB `[-1.0, 1.0]`.
-fn tanh_nchw(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    let numel = x.numel();
-    if numel == 0 {
-        return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    let b = xs[0];
+    let es = net.shape(id_emb)?;
+    if es.len() != 2 || es[0] != b || es[1] != cfg.embedding_dim {
+        return Err(AuthorError::InvalidShape {
+            op: "AdaInSwapperNet".to_owned(),
+            detail: format!(
+                "expected id_emb [{b}, {}], got {es:?}",
+                cfg.embedding_dim
+            ),
+        });
     }
-    Ok(ctx
-        .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
-            // Exact identity: tanh(x) = 2 * sigmoid(2 * x) - 1.
-            let mut two_x = s.alloc_like(x)?;
-            nn::copy_into(s, x, &mut two_x)?;
-            nn::scale_in_place(s, &mut two_x, 2.0)?;
-            let two_sig = nn::unary(s, &two_x, nn::UnaryOp::TwoSigmoid)?;
-            let mut flat = two_sig.view([1, 1, numel, 1])?.with_layout(Layout::Nhwc);
-            let neg_one = s.from_host_f32(&[-1.0_f32], [1, 1])?;
-            let neg_one = nn::to_dtype(s, &neg_one, x.dtype())?;
-            nn::broadcast_channel_add_in_place(s, &mut flat, &neg_one)?;
-            let out = flat.view([b, c, h, w])?.with_layout(Layout::Nchw);
-            nn::copy_into(s, &out, dst)
-        })?
-        .with_layout(Layout::Nchw))
-}
 
-/// AdaIN-modulated residual identity-injection block (`W_id(e) -> (gamma, beta)`):
-/// `AdaIN(x, e) -> LeakyReLU -> Conv3x3 -> AdaIN(., e) -> LeakyReLU -> Conv3x3 + x`.
-#[derive(Debug, Clone)]
-pub struct AdaInResBlock {
-    pub style1: nn::Linear,
-    pub conv1: nn::Conv2d,
-    pub style2: nn::Linear,
-    pub conv2: nn::Conv2d,
-    pub eps: f32,
-}
+    let x_f32 = if net.dtype(target_nchw)? == DType::F32 {
+        target_nchw
+    } else {
+        net.cast(target_nchw, DType::F32)?
+    };
+    let e_f32 = if net.dtype(id_emb)? == DType::F32 {
+        id_emb
+    } else {
+        net.cast(id_emb, DType::F32)?
+    };
 
-impl AdaInResBlock {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        channels: usize,
-        embedding_dim: usize,
-        eps: f32,
-    ) -> strassen::Result<Self> {
-        let style1 = load_linear_f32(wl, "style1", embedding_dim, 2 * channels, true)?;
-        let conv1 = load_conv2d_f32(
-            wl,
-            "conv1",
-            Conv2dConfig::new(channels, channels, (3, 3)).with_padding((1, 1)),
+    let enc_chs = cfg.encoder_channels();
+    let bottleneck_c = *enc_chs.last().unwrap_or(&cfg.base_channels);
+
+    let enc = net.sub("encoder");
+    let mut h = enc.conv2d_grouped(
+        "stem",
+        x_f32,
+        enc_chs[0],
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+    h = enc.leaky_relu(h, LEAKY_RELU_SLOPE)?;
+
+    let down_net = enc.sub("down");
+    let mut skips = Vec::with_capacity(cfg.num_downsamples);
+    for i in 0..cfg.num_downsamples {
+        skips.push(h);
+        h = down_net.conv2d_grouped(
+            &i.to_string(),
+            h,
+            enc_chs[i + 1],
+            [3, 3],
+            [2, 2],
+            [1, 1],
+            1,
+            BiasMode::Required,
         )?;
-        let style2 = load_linear_f32(wl, "style2", embedding_dim, 2 * channels, true)?;
-        let conv2 = load_conv2d_f32(
-            wl,
-            "conv2",
-            Conv2dConfig::new(channels, channels, (3, 3)).with_padding((1, 1)),
+        h = down_net.leaky_relu(h, LEAKY_RELU_SLOPE)?;
+    }
+
+    for i in 0..cfg.num_adain_blocks {
+        let blk_x = h;
+        h = net.block(i, "bottleneck", |blk| {
+            adain_res_block_forward(blk, blk_x, e_f32, bottleneck_c, cfg.adain_eps)
+        })?;
+    }
+
+    let dec = net.sub("decoder");
+    let up_net = dec.sub("up");
+    for (rev_idx, &skip) in skips.iter().rev().enumerate() {
+        let stage = cfg.num_downsamples - 1 - rev_idx;
+        let skip_shape = dec.shape(skip)?;
+        let up = dec.interpolate_2d_bilinear(h, skip_shape[2], skip_shape[3], false)?;
+        let cat = dec.concat(&[up, skip], 1)?;
+        h = up_net.conv2d_grouped(
+            &rev_idx.to_string(),
+            cat,
+            enc_chs[stage],
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            BiasMode::Required,
         )?;
-        Ok(Self {
-            style1,
-            conv1,
-            style2,
-            conv2,
-            eps,
-        })
+        h = up_net.leaky_relu(h, LEAKY_RELU_SLOPE)?;
     }
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, id_emb: &Tensor) -> strassen::Result<Tensor> {
-        let s1 = self.style1.forward(ctx, id_emb)?;
-        let mut h = adain_2d_nchw(ctx, x, &s1, self.eps)?;
-        h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;
-        h = self.conv1.forward(ctx, &h)?;
-
-        let s2 = self.style2.forward(ctx, id_emb)?;
-        h = adain_2d_nchw(ctx, &h, &s2, self.eps)?;
-        h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;
-        h = self.conv2.forward(ctx, &h)?;
-
-        nn::add_in_place(ctx, &mut h, x)?;
-        Ok(h)
-    }
+    let rgb_logits = dec.conv2d_grouped(
+        "out_conv",
+        h,
+        3,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+    tanh_nchw(net, rgb_logits)
 }
 
-#[derive(Debug, Clone)]
-struct AdaInSwapperInner {
-    enc_stem: nn::Conv2d,
-    enc_downs: Vec<nn::Conv2d>,
-    adain_blocks: Vec<AdaInResBlock>,
-    dec_ups: Vec<nn::Conv2d>,
-    out_conv: nn::Conv2d,
-}
+// ============================================================================
+// Complete Native Strassen `AdaInSwapperNet` & `AdaInLatentSwapper`
+// ============================================================================
 
-/// Complete native Strassen U-Net + AdaIN latent face-swapper network.
-#[derive(Debug, Clone)]
+/// Complete native Strassen U-Net + AdaIN latent face-swapper network on
+/// `strassen::author` + `LocalComputeHost<CudaExecBackend>` + `OomStepDownRunner`.
+#[derive(Clone)]
 pub struct AdaInSwapperNet {
     pub config: AdaInSwapperConfig,
-    inner: PinnedModule<Box<AdaInSwapperInner>>,
+    resolver: MemoryWeightResolver,
+    source: Arc<dyn WeightByteSource>,
+    host: Arc<Mutex<LocalComputeHost<CudaExecBackend>>>,
+}
+
+impl fmt::Debug for AdaInSwapperNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdaInSwapperNet")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl AdaInSwapperNet {
-    /// Load all weights from a `strassen::v1::weights::WeightLoader`.
-    pub fn from_loader(wl: &WeightLoader, config: AdaInSwapperConfig) -> Result<Self> {
+    /// Load a live TensorFS `cozytensors/1` AdaIN swapper checkpoint onto `engine` (CPU or CUDA).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        key_prefix: &str,
+        config: AdaInSwapperConfig,
+    ) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        for (key, shape) in specs {
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, &key, shape)
+                .map_err(map_author_err)?;
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(CheckpointF32WeightSource::new(
+            checkpoint,
+            component,
+            key_prefix,
+        )?);
+        Self::from_source(engine, config, resolver, source)
+    }
+
+    /// Construct a deterministic synthetic [`AdaInSwapperNet`] on `engine` for fast offline tests.
+    pub fn synthetic(engine: Arc<Engine>, config: AdaInSwapperConfig, seed: u64) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        let mut weights = BTreeMap::new();
+        for (key, shape) in specs {
+            let bytes = deterministic_f32_bytes(&key, &shape, seed);
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, &key, shape)
+                .map_err(map_author_err)?;
+            weights.insert(key, bytes);
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(weights));
+        Self::from_source(engine, config, resolver, source)
+    }
+
+    /// Construct from an explicit [`MemoryWeightResolver`] and [`WeightByteSource`].
+    pub fn from_source(
+        engine: Arc<Engine>,
+        config: AdaInSwapperConfig,
+        resolver: MemoryWeightResolver,
+        source: Arc<dyn WeightByteSource>,
+    ) -> Result<Self> {
         config.validate()?;
-        let enc_chs = config.encoder_channels();
-        let bottleneck_c = *enc_chs.last().unwrap_or(&config.base_channels);
-
-        let inner = wl.pinned_group("adain_swapper", |g| {
-            let enc_stem = load_conv2d_f32(
-                g,
-                "encoder.stem",
-                Conv2dConfig::new(3, enc_chs[0], (3, 3)).with_padding((1, 1)),
-            )?;
-            let mut enc_downs = Vec::with_capacity(config.num_downsamples);
-            for i in 0..config.num_downsamples {
-                enc_downs.push(load_conv2d_f32(
-                    &g.pp("encoder.down"),
-                    &i.to_string(),
-                    Conv2dConfig::new(enc_chs[i], enc_chs[i + 1], (3, 3))
-                        .with_stride((2, 2))
-                        .with_padding((1, 1)),
-                )?);
-            }
-
-            let mut adain_blocks = Vec::with_capacity(config.num_adain_blocks);
-            for i in 0..config.num_adain_blocks {
-                adain_blocks.push(AdaInResBlock::from_loader(
-                    &g.pp("bottleneck").pp(i.to_string()),
-                    bottleneck_c,
-                    config.embedding_dim,
-                    config.adain_eps,
-                )?);
-            }
-
-            let mut dec_ups = Vec::with_capacity(config.num_downsamples);
-            for rev_idx in 0..config.num_downsamples {
-                let stage = config.num_downsamples - 1 - rev_idx;
-                let in_c = enc_chs[stage + 1] + enc_chs[stage];
-                let out_c = enc_chs[stage];
-                dec_ups.push(load_conv2d_f32(
-                    &g.pp("decoder.up"),
-                    &rev_idx.to_string(),
-                    Conv2dConfig::new(in_c, out_c, (3, 3)).with_padding((1, 1)),
-                )?);
-            }
-
-            let out_conv = load_conv2d_f32(
-                g,
-                "decoder.out_conv",
-                Conv2dConfig::new(enc_chs[0], 3, (3, 3)).with_padding((1, 1)),
-            )?;
-
-            Ok(Box::new(AdaInSwapperInner {
-                enc_stem,
-                enc_downs,
-                adain_blocks,
-                dec_ups,
-                out_conv,
-            }))
-        })?;
-        Ok(Self { config, inner })
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.bind_weight_source(Arc::clone(&source));
+        let budget = hardware_budget_for_engine(&engine, None);
+        let spec = RequestSpec::new(1, OperationId::new("face_swap", "adain_swapper"), budget);
+        let host = LocalComputeHost::new(spec, backend);
+        Ok(Self {
+            config,
+            resolver,
+            source,
+            host: Arc::new(Mutex::new(host)),
+        })
     }
 
-    /// Execute the full U-Net + AdaIN forward pass:
-    /// `target_nchw: [B, 3, S, S]` in `[-1, 1]`, `id_emb: [B, embedding_dim]` L2-normalized
-    /// -> swapped RGB `[B, 3, S, S]` in `[-1, 1]` (`tanh`).
-    pub fn forward(&self, ctx: &StepCtx, target_nchw: &Tensor, id_emb: &Tensor) -> Result<Tensor> {
-        if target_nchw.ndim() != 4 {
-            return Err(FaceSwapError::Geometry(format!(
-                "AdaInSwapperNet expects 4D NCHW input, got {:?}",
-                target_nchw.shape()
-            )));
-        }
-        let [b, c, h, w] = [
-            target_nchw.dim(0)?,
-            target_nchw.dim(1)?,
-            target_nchw.dim(2)?,
-            target_nchw.dim(3)?,
-        ];
-        if c != 3 || h != self.config.input_size || w != self.config.input_size {
-            return Err(FaceSwapError::Geometry(format!(
-                "AdaInSwapperNet expects [B, 3, {s}, {s}], got [{b}, {c}, {h}, {w}]",
-                s = self.config.input_size
-            )));
-        }
-        if id_emb.ndim() != 2 || id_emb.dim(0)? != b || id_emb.dim(1)? != self.config.embedding_dim
-        {
-            return Err(FaceSwapError::Geometry(format!(
-                "AdaInSwapperNet expects id_emb [{b}, {}], got {:?}",
-                self.config.embedding_dim,
-                id_emb.shape()
-            )));
-        }
+    /// Load all weights from a [`WeightLoader`] (manifest, synthetic, host-bytes, or checkpoint).
+    pub fn from_loader(wl: &WeightLoader, config: AdaInSwapperConfig) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        let mut loaded_map = BTreeMap::new();
 
-        let x_f32 = if target_nchw.dtype() == DType::F32 {
-            target_nchw.clone()
-        } else {
-            nn::to_dtype(ctx, target_nchw, DType::F32)?
-        };
-        let e_f32 = if id_emb.dtype() == DType::F32 {
-            id_emb.clone()
-        } else {
-            nn::to_dtype(ctx, id_emb, DType::F32)?
-        };
-
-        let out = self.inner.with_pinned(ctx, |m| {
-            let mut h = m.enc_stem.forward(ctx, &x_f32)?;
-            h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;
-
-            let mut skips = Vec::with_capacity(m.enc_downs.len());
-            for down in &m.enc_downs {
-                skips.push(h.clone());
-                h = down.forward(ctx, &h)?;
-                h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;
+        wl.pinned_group("adain_swapper", |g| {
+            for (key, shape) in &specs {
+                let wt = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
+                if let Some(vals) = g.read_weight_f32(&wt) {
+                    let mut bytes = Vec::with_capacity(vals.len() * 4);
+                    for v in vals {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    loaded_map.insert(key.clone(), bytes);
+                }
             }
-
-            for blk in &m.adain_blocks {
-                h = blk.forward(ctx, &h, &e_f32)?;
-            }
-
-            for (up_conv, skip) in m.dec_ups.iter().zip(skips.iter().rev()) {
-                let target_h = skip.dim(2)?;
-                let target_w = skip.dim(3)?;
-                let up = nn::interpolate_2d_bilinear(ctx, &h, target_h, target_w, false)?;
-                let cat = nn::cat(ctx, &[&up, skip], 1)?;
-                h = up_conv.forward(ctx, &cat)?;
-                h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;
-            }
-
-            let rgb_logits = m.out_conv.forward(ctx, &h)?;
-            tanh_nchw(ctx, &rgb_logits)
+            Ok(())
         })?;
-        Ok(out)
+
+        let synth_seed = wl.synthetic_seed();
+        for (key, shape) in &specs {
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, key, shape.clone())
+                .map_err(map_author_err)?;
+            if !loaded_map.contains_key(key)
+                && let Some(seed) = synth_seed
+            {
+                loaded_map.insert(key.clone(), deterministic_f32_bytes(key, shape, seed));
+            }
+        }
+
+        let engine = Engine::cpu(wl.target_arch());
+        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(loaded_map));
+        Self::from_source(engine, config, resolver, source)
     }
 
-    /// Run an aligned RGB face swap with a caller-owned [`StepCtx`].
-    pub fn swap_with_ctx(
+    /// Rebind this model onto `engine` (no-op clone if already bound to `engine`).
+    pub fn with_engine(&self, engine: Arc<Engine>) -> Self {
+        let same_engine = {
+            let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::ptr_eq(guard.backend().engine(), &engine)
+        };
+        if same_engine {
+            return self.clone();
+        }
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.bind_weight_source(Arc::clone(&self.source));
+        let budget = hardware_budget_for_engine(&engine, None);
+        let spec = RequestSpec::new(1, OperationId::new("face_swap", "adain_swapper"), budget);
+        let host = LocalComputeHost::new(spec, backend);
+        Self {
+            config: self.config.clone(),
+            resolver: self.resolver.clone(),
+            source: Arc::clone(&self.source),
+            host: Arc::new(Mutex::new(host)),
+        }
+    }
+
+    /// Borrow the [`MemoryWeightResolver`] for direct graph recording/fingerprinting.
+    #[inline]
+    pub fn resolver(&self) -> &MemoryWeightResolver {
+        &self.resolver
+    }
+
+    /// Snapshot live backend residency / warm-cache telemetry.
+    pub fn backend_stats(&self) -> LiveBackendStats {
+        let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        guard.backend().stats().clone()
+    }
+
+    /// Release ephemeral arena/staging buffers via `ExecBackend::drain_and_release_ephemeral`.
+    pub fn drain_ephemeral(&self) {
+        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        guard.backend_mut().drain_and_release_ephemeral();
+    }
+
+    /// Execute the full U-Net + AdaIN forward pass on NCHW `[batch, 3, S, S]` and
+    /// `id_emb: [batch, embedding_dim]`, returning swapped NCHW `[-1, 1]` FP32 + telemetry.
+    pub fn forward_nchw(
         &self,
-        ctx: &StepCtx,
+        target_nchw: &[f32],
+        id_emb: &[f32],
+        batch: usize,
+        vram_cap: Option<u64>,
+    ) -> Result<(Vec<f32>, ComputeOutcome)> {
+        let s = self.config.input_size;
+        let expected_x = batch.saturating_mul(3 * s * s);
+        let expected_e = batch.saturating_mul(self.config.embedding_dim);
+        if batch == 0 || target_nchw.len() != expected_x {
+            return Err(FaceSwapError::Geometry(format!(
+                "AdaInSwapperNet expects [{batch}, 3, {s}, {s}] ({expected_x} elems), got len {}",
+                target_nchw.len()
+            )));
+        }
+        if id_emb.len() != expected_e {
+            return Err(FaceSwapError::Geometry(format!(
+                "AdaInSwapperNet expects id_emb [{batch}, {}] ({expected_e} elems), got len {}",
+                self.config.embedding_dim,
+                id_emb.len()
+            )));
+        }
+
+        let x_desc = TensorDesc::new(vec![batch, 3, s, s], DType::F32, Layout::Nchw);
+        let e_desc = TensorDesc::contiguous(vec![batch, self.config.embedding_dim], DType::F32);
+        let x_bytes = encode_f32_slice(target_nchw, DType::F32).map_err(map_author_err)?;
+        let e_bytes = encode_f32_slice(id_emb, DType::F32).map_err(map_author_err)?;
+        let cfg = &self.config;
+
+        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = if vram_cap.is_none() {
+            let mut req = Request::new(&mut *guard);
+            req.compute(
+                &[("target", x_desc), ("id_emb", e_desc)],
+                &[x_bytes, e_bytes],
+                &self.resolver,
+                |net, ins| adain_swapper_forward(net, ins[0], ins[1], cfg),
+            )
+            .map_err(map_author_err)?
+        } else {
+            let graph = Net::record(
+                &[("target", x_desc), ("id_emb", e_desc)],
+                &self.resolver,
+                |net, ins| adain_swapper_forward(net, ins[0], ins[1], cfg),
+            )
+            .map_err(map_author_err)?;
+            let budget = hardware_budget_for_engine(guard.backend().engine(), vram_cap);
+            let ladder = compile_plan_ladder(&graph, guard.backend().target(), &budget)
+                .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
+            let mut map = BTreeMap::new();
+            map.insert(graph.inputs[0], x_bytes);
+            map.insert(graph.inputs[1], e_bytes);
+            let (exec, step_down) =
+                OomStepDownRunner::run(&graph, &ladder, guard.backend_mut(), &map)
+                    .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
+            ComputeOutcome {
+                exec,
+                step_down,
+                graph_fingerprint: graph.fingerprint,
+                cache_hit: false,
+            }
+        };
+
+        let out_bytes = outcome
+            .exec
+            .outputs
+            .values()
+            .next()
+            .ok_or_else(|| FaceSwapError::Backend("AdaInSwapperNet graph returned no output".into()))?;
+        let vals = decode_f32_slice(out_bytes, DType::F32).map_err(map_author_err)?;
+        Ok((vals, outcome))
+    }
+
+    /// Run an aligned RGB face swap directly on this model's `strassen::author` backend.
+    pub fn swap_aligned(
+        &self,
         target_aligned: &RgbImage,
         source_embedding: &[f32],
+    ) -> Result<RgbImage> {
+        self.swap_aligned_with_vram_cap(target_aligned, source_embedding, None)
+    }
+
+    /// Run an aligned RGB face swap with an optional software VRAM cap.
+    pub fn swap_aligned_with_vram_cap(
+        &self,
+        target_aligned: &RgbImage,
+        source_embedding: &[f32],
+        vram_cap: Option<u64>,
     ) -> Result<RgbImage> {
         if target_aligned.width == 0 || target_aligned.height == 0 {
             return Err(FaceSwapError::Geometry(
@@ -635,18 +874,7 @@ impl AdaInSwapperNet {
             rgb8_to_nchw_neg1_1(&resized, s_u32, s_u32)?
         };
 
-        let out_nchw = ctx.scope(|sc| {
-            let x = sc
-                .from_host_f32(&work_nchw, [1, 3, s, s])?
-                .with_layout(Layout::Nchw);
-            let e = sc.from_host_f32(&unit_emb, [1, self.config.embedding_dim])?;
-            let y = self.forward(sc, &x, &e).map_err(|err| match err {
-                FaceSwapError::Strassen(se) => se,
-                other => strassen::Error::Config(other.to_string()),
-            })?;
-            sc.to_host_f32(&nn::contiguous(sc, &y)?)
-        })?;
-
+        let (out_nchw, _) = self.forward_nchw(&work_nchw, &unit_emb, 1, vram_cap)?;
         let rgb_bytes = nchw_neg1_1_to_rgb8(&out_nchw, s, s)?;
         if target_aligned.width == s && target_aligned.height == s {
             Ok(RgbImage::new(s, s, rgb_bytes)?)
@@ -678,27 +906,25 @@ pub(crate) fn nchw_neg1_1_to_rgb8(nchw: &[f32], width: usize, height: usize) -> 
     Ok(nchw_f32_to_rgb8(&scaled, width, height)?)
 }
 
-/// Ready-to-use [`FaceSwapBackend`] wrapping a native Strassen [`AdaInSwapperNet`] and [`Engine`].
+/// Ready-to-use [`FaceSwapBackend`] wrapping a native Strassen [`AdaInSwapperNet`] on an [`Engine`].
 #[derive(Debug, Clone)]
 pub struct AdaInLatentSwapper {
     model: AdaInSwapperNet,
-    engine: Arc<Engine>,
-    scratch_bytes: usize,
+    vram_cap: Option<u64>,
 }
 
 impl AdaInLatentSwapper {
-    /// Wrap an [`AdaInSwapperNet`] and [`Engine`] with default scratch budget (`128 MiB`).
+    /// Wrap an [`AdaInSwapperNet`] bound onto `engine`.
     pub fn new(model: AdaInSwapperNet, engine: Arc<Engine>) -> Self {
         Self {
-            model,
-            engine,
-            scratch_bytes: DEFAULT_SWAPPER_SCRATCH_BYTES,
+            model: model.with_engine(engine),
+            vram_cap: None,
         }
     }
 
-    /// Override the scratch arena size used per swap call.
-    pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
-        self.scratch_bytes = scratch_bytes;
+    /// Configure an optional software VRAM cap forwarded to `OomStepDownRunner`.
+    pub fn with_vram_cap(mut self, vram_cap: Option<u64>) -> Self {
+        self.vram_cap = vram_cap;
         self
     }
 
@@ -727,8 +953,8 @@ impl FaceSwapBackend for AdaInLatentSwapper {
         source_embedding: &[f32],
         _source_crop: &RgbImage,
     ) -> Result<RgbImage> {
-        let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)?;
-        self.model.swap_with_ctx(&ctx, target_aligned, source_embedding)
+        self.model
+            .swap_aligned_with_vram_cap(target_aligned, source_embedding, self.vram_cap)
     }
 }
 
@@ -741,7 +967,6 @@ mod unit_tests {
     #[test]
     fn adain_2d_nchw_and_tanh_nchw_match_scalar_reference() {
         let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
         let (b, c, h, w) = (2usize, 3usize, 2usize, 3usize);
         let hw = h * w;
         let eps = 1e-5_f32;
@@ -753,10 +978,29 @@ mod unit_tests {
             .map(|i| ((i as f32) * 0.21).sin() * 0.4)
             .collect();
 
-        let x_t = ctx.from_host_f32(&x_vals, [b, c, h, w]).unwrap().with_layout(Layout::Nchw);
-        let s_t = ctx.from_host_f32(&style_vals, [b, 2 * c]).unwrap();
+        let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
+        let s_bytes = encode_f32_slice(&style_vals, DType::F32).unwrap();
+        let x_desc = TensorDesc::new(vec![b, c, h, w], DType::F32, Layout::Nchw);
+        let s_desc = TensorDesc::contiguous(vec![b, 2 * c], DType::F32);
+        let resolver = MemoryWeightResolver::new();
+        let budget = hardware_budget_for_engine(&engine, None);
 
-        let adain_out = ctx.to_host_f32(&adain_2d_nchw(&ctx, &x_t, &s_t, eps).unwrap()).unwrap();
+        let mut host = LocalComputeHost::new(
+            RequestSpec::new(1, OperationId::new("face_swap", "adain_test"), budget),
+            LiveExecBackend::new(Arc::clone(&engine)),
+        );
+        let mut req = Request::new(&mut host);
+        let adain_res = req
+            .compute(
+                &[("x", x_desc.clone()), ("style", s_desc)],
+                &[x_bytes.clone(), s_bytes],
+                &resolver,
+                |net, ins| adain_2d_nchw(net, ins[0], ins[1], eps),
+            )
+            .unwrap();
+        let adain_out =
+            decode_f32_slice(adain_res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
+
         for bi in 0..b {
             let srow = &style_vals[bi * 2 * c..(bi + 1) * 2 * c];
             for ci in 0..c {
@@ -785,7 +1029,13 @@ mod unit_tests {
             }
         }
 
-        let tanh_out = ctx.to_host_f32(&tanh_nchw(&ctx, &x_t).unwrap()).unwrap();
+        let tanh_res = req
+            .compute(&[("x", x_desc)], &[x_bytes], &resolver, |net, ins| {
+                tanh_nchw(net, ins[0])
+            })
+            .unwrap();
+        let tanh_out =
+            decode_f32_slice(tanh_res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
         for (i, (&got, &x)) in tanh_out.iter().zip(x_vals.iter()).enumerate() {
             let expected = x.tanh();
             assert!(
