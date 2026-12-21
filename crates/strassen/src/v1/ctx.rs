@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
 use crate::toolkit::plan::{
-    DynamicBound, StepVerificationMode, StepVerificationReport, StepVerifier, VerificationFailure,
+    CudaSdpaCaps, DynamicBound, PlannedSdpaBindings, SdpaKernelDesc, SelectedCudaSdpaKernel,
+    StepVerificationMode, StepVerificationReport, StepVerifier, VerificationFailure,
+    resolve_planned_or_select_cuda_sdpa_kernel,
 };
 use crate::toolkit::quant_cache::QuantActCache;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
@@ -638,6 +640,7 @@ pub struct StepCtx {
     /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
     last_slab_epoch: AtomicU64,
     step_verification_mode: StepVerificationMode,
+    planned_sdpa: Option<Arc<PlannedSdpaBindings>>,
     active_schedule_step: AtomicU64,
     verifier_active: AtomicBool,
     verifier_op_depth: AtomicUsize,
@@ -674,6 +677,7 @@ impl StepCtx {
             active_step_geom_hash: Arc::new(Mutex::new(None)), timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes, last_slab_epoch: AtomicU64::new(slab_epoch),
             step_verification_mode,
+            planned_sdpa: None,
             active_schedule_step: AtomicU64::new(u64::MAX),
             verifier_active: AtomicBool::new(false), verifier_op_depth: AtomicUsize::new(0),
             verifier: Mutex::new(None),
@@ -879,6 +883,15 @@ impl StepCtx {
         } else {
             StepVerificationMode::ObserveOnly
         }
+    }
+
+    /// Bind Stage-2 [`PlannedSdpaBindings`] so eager SDPA obeys the admitted plan (`B1`).
+    pub fn with_planned_sdpa_bindings(mut self, bindings: Option<Arc<PlannedSdpaBindings>>) -> Self { self.planned_sdpa = bindings; self }
+    pub fn set_planned_sdpa_bindings(&mut self, bindings: Option<Arc<PlannedSdpaBindings>>) { self.planned_sdpa = bindings; }
+    pub fn planned_sdpa_bindings(&self) -> Option<Arc<PlannedSdpaBindings>> { self.engine.planned_sdpa_bindings().or_else(|| self.planned_sdpa.clone()) }
+    pub fn resolve_cuda_sdpa_kernel(&self, desc: &SdpaKernelDesc, caps: &CudaSdpaCaps) -> Result<SelectedCudaSdpaKernel> {
+        let planned = self.planned_sdpa_bindings();
+        resolve_planned_or_select_cuda_sdpa_kernel(planned.as_deref(), desc, caps).map_err(Error::Unsupported)
     }
 
     /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording

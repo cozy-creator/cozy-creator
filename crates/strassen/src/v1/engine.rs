@@ -16,7 +16,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ use crate::v1::adapter::{
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
 };
 use crate::toolkit::plan::{
-    DryRunTape, DynamicBound, ScratchArenaEvent, StepVerificationMode, TapeOp,
+    DryRunTape, DynamicBound, PlannedSdpaBindings, ScratchArenaEvent, StepVerificationMode, TapeOp,
 };
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
@@ -1817,6 +1817,7 @@ pub struct Engine {
     /// Live [`StepVerificationMode`] propagated to all `StepCtx`s and model pipelines backed by
     /// this [`Engine`] (`0` = `ObserveOnly`, `1` = `Strict`, wired from typed `--verify-plan`).
     step_verification_mode: AtomicU8,
+    planned_sdpa: RwLock<Option<Arc<PlannedSdpaBindings>>>,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
@@ -1840,6 +1841,7 @@ impl Engine {
             engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
             step_verification_mode: AtomicU8::new(0),
+            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
         })
@@ -2066,6 +2068,7 @@ impl Engine {
                 step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
                     config.step_verification_mode,
                 )),
+                planned_sdpa: RwLock::new(None),
                 weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                     lora_cache: Mutex::new(HashMap::new()),
@@ -2141,6 +2144,7 @@ impl Engine {
             step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
                 config.step_verification_mode,
             )),
+            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -2188,6 +2192,14 @@ impl Engine {
     pub fn set_step_verification_mode(&self, mode: StepVerificationMode) {
         self.step_verification_mode
             .store(Self::encode_step_verification_mode(mode), Ordering::Release);
+    }
+
+    /// Bind or query Stage-2 [`PlannedSdpaBindings`] so eager attention obeys the admitted plan (`B1`).
+    pub fn set_planned_sdpa_bindings(&self, bindings: Option<Arc<PlannedSdpaBindings>>) {
+        *self.planned_sdpa.write().unwrap_or_else(|e| e.into_inner()) = bindings;
+    }
+    pub fn planned_sdpa_bindings(&self) -> Option<Arc<PlannedSdpaBindings>> {
+        self.planned_sdpa.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[inline]
@@ -2373,13 +2385,10 @@ impl Engine {
         let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
         use crate::toolkit::plan::{ParsedVendorPlanTag, cuda_conv2d_fallback_workspace_bytes, cuda_conv3d_fallback_workspace_bytes};
         match *tag {
-            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, dtype, .. } => {
-                let is_f16 = match dtype {
-                    DType::Bf16 => false,
-                    DType::Fp16 => true,
-                    other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")),
-                };
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, has_bias, is_f16).map_err(|e| e.to_string())
+            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } => {
+                let is_f16 = match dtype { DType::Bf16 => false, DType::Fp16 => true, other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")) };
+                let bias = has_bias.then(|| crate::cuda_ffi::CudnnSdpaBiasKey { dims: bias_dims.unwrap_or([1, 1, 1, sk]), is_f32: bias_dtype == Some(DType::F32) });
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, strides, causal, bias, is_f16).map_err(|e| e.to_string())
             }
             ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
                 if groups != 1 || dtype == DType::F32 {

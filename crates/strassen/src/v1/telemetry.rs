@@ -11,13 +11,14 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 /// Snapshot of cumulative GPU kernel & graph dispatch counters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchSnapshot {
     // Attention kernels actually executed
     pub attn_cudnn9: u64,
@@ -74,6 +75,9 @@ pub struct DispatchSnapshot {
     pub cudnn_compiles: u64,
     pub cudnn_cache_hits: u64,
     pub cudnn_disk_hits: u64,
+    /// Stage-2 planned vendor/SDPA kernel counts bound to the active invocation (`B1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub planned_kernel_counts: BTreeMap<String, usize>,
 }
 
 /// Subset of `DispatchSnapshot` representing GPU kernels inside a captured `StepGraph`
@@ -263,6 +267,7 @@ struct AtomicCounters {
     cudnn_compiles: AtomicU64,
     cudnn_cache_hits: AtomicU64,
     cudnn_disk_hits: AtomicU64,
+    planned_kernel_counts: Mutex<BTreeMap<String, usize>>,
 }
 
 impl AtomicCounters {
@@ -316,6 +321,7 @@ impl AtomicCounters {
             cudnn_compiles: AtomicU64::new(0),
             cudnn_cache_hits: AtomicU64::new(0),
             cudnn_disk_hits: AtomicU64::new(0),
+            planned_kernel_counts: Mutex::new(BTreeMap::new()),
         }
     }
     fn snapshot(&self) -> DispatchSnapshot {
@@ -368,6 +374,7 @@ impl AtomicCounters {
             cudnn_compiles: self.cudnn_compiles.load(Ordering::Relaxed),
             cudnn_cache_hits: self.cudnn_cache_hits.load(Ordering::Relaxed),
             cudnn_disk_hits: self.cudnn_disk_hits.load(Ordering::Relaxed),
+            planned_kernel_counts: self.planned_kernel_counts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 }
@@ -565,6 +572,7 @@ impl DispatchSnapshot {
             cudnn_compiles: self.cudnn_compiles.saturating_sub(before.cudnn_compiles),
             cudnn_cache_hits: self.cudnn_cache_hits.saturating_sub(before.cudnn_cache_hits),
             cudnn_disk_hits: self.cudnn_disk_hits.saturating_sub(before.cudnn_disk_hits),
+            planned_kernel_counts: self.planned_kernel_counts,
         }
     }
 
@@ -922,6 +930,16 @@ pub(crate) fn inc_stepcache_hit() {
 pub(crate) fn inc_stepcache_miss() {
     bump_counter(|c| &c.stepcache_misses, 1);
 }
+/// Record admitted Stage-2 `planned_kernel_counts` in the active telemetry scope (`B1`).
+pub fn record_planned_kernel_counts(counts: &BTreeMap<String, usize>) {
+    if counts.is_empty() { return; }
+    ACTIVE_SCOPE.with(|cell| {
+        if let Some(ref scope) = *cell.borrow() {
+            *scope.planned_kernel_counts.lock().unwrap_or_else(|e| e.into_inner()) = counts.clone();
+        }
+    });
+}
+
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn record_ulysses_exchange_us(us: u64) {
@@ -950,7 +968,7 @@ mod tests {
         assert_eq!((warm.cudnn_compile_ms(), warm.cudnn_cache_hits, warm.cudnn_compiles), (0.0, 1, 0));
         record_cudnn_compile(12_500, 1, 0, 0); let cold = scope.snapshot();
         assert!((cold.cudnn_compile_ms() - 12.5).abs() < 1e-6 && cold.cudnn_compiles == 1);
-        CapturedKernelOps::from_delta(warm, cold).credit_replay();
+        CapturedKernelOps::from_delta(warm.clone(), cold.clone()).credit_replay();
         let other = std::thread::spawn(|| { let s = enter_scope(); record_cudnn_compile(50_000, 0, 0, 1); s.snapshot() }).join().unwrap();
         assert!((other.cudnn_compile_ms() - 50.0).abs() < 1e-6 && other.cudnn_disk_hits == 1 && scope.snapshot().cudnn_compile_us == cold.cudnn_compile_us);
     }

@@ -6595,6 +6595,7 @@ impl ExecutorSession {
                 .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
+        let mut admitted_planned_sdpa: Option<Arc<strassen::plan::PlannedSdpaBindings>> = None;
         let admitted_plan_and_guard = if !target_devs.is_empty() {
             let (mut tape, mut profile) = match self.build_invoke_admission_tape(
                 &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
@@ -6655,6 +6656,9 @@ impl ExecutorSession {
             let _ = profile;
             match admit_res {
                 Ok((plan, reservation, guard, regimes, full_plan)) => {
+                    strassen::telemetry::record_planned_kernel_counts(&plan.planned_kernel_counts);
+                    let bindings = plan.sdpa_bindings();
+                    if !bindings.is_empty() { admitted_planned_sdpa = Some(Arc::new(bindings)); }
                     #[cfg(test)]
                     {
                         self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
@@ -7008,6 +7012,7 @@ impl ExecutorSession {
             attention_backend: effective_attention_backend,
             quant_policy,
             step_verification_mode,
+            planned_sdpa: admitted_planned_sdpa,
         };
         let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
         struct NcclInvokeGuard {
@@ -7478,38 +7483,28 @@ impl ExecutorSession {
         #[cfg(not(all(feature = "metal", not(feature = "cuda"))))] { Box::new(OfflineUnknownResolver) }
     }
 
-    fn resolve_workspace_resolver_for_tape(&self, construction: &str, primary_dev: i32, tape: &DryRunTape) -> Box<dyn WorkspaceResolver> {
+    fn resolve_workspace_resolver_for_tape(
+        &self, construction: &str, primary_dev: i32, tape: &DryRunTape,
+    ) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
         #[cfg(test)]
-        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return r; }
+        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return Ok(r); }
         #[cfg(feature = "cuda")]
         {
             let find_eng = |c: &LoadedConstruction| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev);
-            if let Some(eng) = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng)) {
-                return Box::new(CudaWorkspaceResolver::new(&eng));
-            }
-            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) {
-                return Box::new(CudaFallbackWorkspaceResolver);
-            }
-            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
-                && let Some(loaded) = self.constructions.get(construction)
-                && let Ok((dev, sidecar)) = probe_plugin_device(loaded, &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref())
-                && let Ok(eng) = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes))
-            {
-                self.pin_loaded_sidecar_from_engine(&eng);
-                return Box::new(CudaWorkspaceResolver::new(&eng));
-            }
+            let warm = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng))
+                .map(|eng| Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver>);
+            let loaded = self.constructions.get(construction);
+            return resolve_cuda_workspace_resolver_with(
+                construction, primary_dev, tape, warm, loaded.is_some(),
+                || probe_plugin_device(loaded.expect("checked"), &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref()).map_err(|e| e.to_string()),
+                |dev, sc| strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(sc).with_optional_vram_budget_bytes(self.vram_cap_bytes))
+                    .map(|eng| { self.pin_loaded_sidecar_from_engine(&eng); Box::new(CudaWorkspaceResolver::new(&eng)) as Box<dyn WorkspaceResolver> }).map_err(|e| e.to_string()),
+            );
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        {
-            let _ = (construction, primary_dev, tape);
-            Box::new(MetalWorkspaceResolver)
-        }
-        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
-        {
-            #[cfg(not(feature = "cuda"))]
-            let _ = (construction, primary_dev, tape);
-            Box::new(OfflineUnknownResolver)
-        }
+        { let _ = (construction, primary_dev, tape); Ok(Box::new(MetalWorkspaceResolver)) }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        { let _ = (construction, primary_dev, tape); Ok(Box::new(OfflineUnknownResolver)) }
     }
 
     fn admit_plan_with_busy_retry(
@@ -7541,8 +7536,19 @@ impl ExecutorSession {
         &mut self, tape: &DryRunTape, profile: RegimeWeightProfile, target_devs: &[i32],
         logical_world_size: usize, logical_rank: usize, construction: &str, request_id: &str,
     ) -> std::result::Result<(DevicePrepPlan, AdmissionReservation, GangVramReservation, Vec<varena::RegimeDecision>, DevicePrepPlan), (DeviceAdmissionError, DevicePrepPlan, DevicePrepPlan)> {
-        let resolver = self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape);
         let eff_world = logical_world_size.max(target_devs.len()).max(1);
+        let resolver = match self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape) {
+            Ok(r) => r,
+            Err(init_err) => {
+                struct InitErrResolver(String);
+                impl WorkspaceResolver for InitErrResolver {
+                    fn resolve_workspace(&self, _: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { strassen::plan::WorkspaceResolution::Unknown { reason: self.0.clone() } }
+                }
+                let mut full_plan = DevicePrepPlan::prepare(tape, &InitErrResolver(init_err.to_string()), eff_world);
+                for u in &mut full_plan.unknowns { u.category = "cuda_resolver_init".to_owned(); }
+                return Err((DeviceAdmissionError { kind: AdmissionError::UnresolvedUnknowns { unknowns: full_plan.unknowns.clone() }, gpu_id: target_devs.first().copied(), gpu_uuid: None }, full_plan.clone(), full_plan));
+            }
+        };
         let full_plan = DevicePrepPlan::prepare(tape, resolver.as_ref(), eff_world);
         if full_plan.is_quarantined() {
             tracing::warn!(
@@ -7600,6 +7606,22 @@ fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConst
 fn invoke_settled_failed_or_cancelled(frame: &Frame) -> bool {
     !frame.poisoned.is_empty()
         || frame.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum CudaWorkspaceResolverError {
+    #[error("no CUDA engine: construction `{construction}` is not loaded to probe cuda:{device}")] MissingConstruction { construction: String, device: i32 },
+    #[error("CUDA device probe failed for `{construction}` on cuda:{device}: {detail}")] ProbeFailed { construction: String, device: i32, detail: String },
+    #[error("CUDA engine initialization failed for `{construction}` on cuda:{device}: {detail}")] EngineInitFailed { construction: String, device: i32, detail: String },
+}
+#[cfg(any(feature = "cuda", test))]
+fn resolve_cuda_workspace_resolver_with(construction: &str, primary_dev: i32, tape: &DryRunTape, warm_resolver: Option<Box<dyn WorkspaceResolver>>, has_loaded: bool, probe_dev: impl FnOnce() -> std::result::Result<(i32, PathBuf), String>, init_engine: impl FnOnce(i32, &Path) -> std::result::Result<Box<dyn WorkspaceResolver>, String>) -> std::result::Result<Box<dyn WorkspaceResolver>, CudaWorkspaceResolverError> {
+    if let Some(resolver) = warm_resolver { return Ok(resolver); }
+    if !tape.ops.iter().any(|op| op.vendor_plan_tag.is_some()) || CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Ok(Box::new(CudaFallbackWorkspaceResolver)); }
+    if !has_loaded { return Err(CudaWorkspaceResolverError::MissingConstruction { construction: construction.to_owned(), device: primary_dev }); }
+    let (dev, sidecar) = probe_dev().map_err(|detail| CudaWorkspaceResolverError::ProbeFailed { construction: construction.to_owned(), device: primary_dev, detail })?;
+    init_engine(dev, &sidecar).map_err(|detail| CudaWorkspaceResolverError::EngineInitFailed { construction: construction.to_owned(), device: dev, detail })
 }
 
 fn execution_regime_name(regime: varena::ExecutionRegime) -> &'static str {
@@ -7970,6 +7992,12 @@ enum InvokeError {
     ExecutionFailed(String),
 }
 
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
+    }
+}
+
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
@@ -8287,6 +8315,13 @@ fn attach_invoke_telemetry(
     }
 
     let mut obs: Vec<Value> = Vec::new();
+    for (k, &calls) in &delta.planned_kernel_counts {
+        obs.push(match strassen::plan::SdpaKernelChoice::parse(k) {
+            Some(c) => json!({ "name": "attention.planned", "value": c.telemetry_key(), "fields": { "component": family, "planned": k, "telemetry_key": c.telemetry_key(), "calls": calls } }),
+            None => json!({ "name": "kernel.planned", "value": k, "fields": { "component": family, "planned": k, "calls": calls } }),
+        });
+    }
+    if !delta.planned_kernel_counts.is_empty() { frame.metrics.get_or_insert_with(Metrics::default).planned_kernel_counts = delta.planned_kernel_counts.clone(); }
     for &(name, calls) in &attn_counts {
         obs.push(json!({
             "name": "attention.selected",
@@ -17469,6 +17504,19 @@ mod tests {
         );
         assert_eq!(frame.fields["unresolved_count"], json!(64));
         assert_eq!(frame.fields["unresolved_summary"], json!(summary));
+    }
+
+    #[test]
+    fn cuda_resolver_returns_typed_error_and_telemetry_records_planned_kernels() {
+        let mut tape = DryRunTape::new("sdpa-needs-cuda");
+        tape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], strassen::tensor::DType::Bf16).with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
+        assert!(matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, false, || unreachable!(), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::MissingConstruction { .. })) && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Err("no sidecar".into()), |_, _| unreachable!()), Err(CudaWorkspaceResolverError::ProbeFailed { ref detail, .. }) if detail == "no sidecar") && matches!(resolve_cuda_workspace_resolver_with("c1", 0, &tape, None, true, || Ok((0, PathBuf::from("sm120.so"))), |_, _| Err("cuCtxCreate OOM".into())), Err(CudaWorkspaceResolverError::EngineInitFailed { ref detail, .. }) if detail == "cuCtxCreate OOM") && resolve_cuda_workspace_resolver_with("c1", 0, &DryRunTape::new("empty"), None, false, || unreachable!(), |_, _| unreachable!()).is_ok());
+        let (scope, planned, mut frame) = (strassen::telemetry::enter_scope(), BTreeMap::from([("flash_attention_d128_causal".into(), 32usize), ("cudnn_conv2d".into(), 2usize)]), Frame::default());
+        strassen::telemetry::record_planned_kernel_counts(&planned);
+        let snap = scope.snapshot();
+        attach_invoke_telemetry(&mut frame, "req-b1", "qwen", "generate", "", Some(0), &[0], None, SmArch::Sm120, &snap, &[], &[], 12.0);
+        let obs = frame.observations.as_array().expect("observations");
+        assert!(snap.planned_kernel_counts == planned && frame.metrics.as_ref().unwrap().planned_kernel_counts == planned && obs.iter().any(|o| o["name"] == "attention.planned" && o["value"] == "flash-attention-d128-causal" && o["fields"]["calls"] == 32) && obs.iter().any(|o| o["name"] == "kernel.planned" && o["value"] == "cudnn_conv2d" && o["fields"]["calls"] == 2));
     }
 
     #[test]
