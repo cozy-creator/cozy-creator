@@ -126,6 +126,9 @@ pub struct ReferenceAugmentOutput {
     pub references: Vec<AugmentedReference>,
     /// Newly extracted tight face crops (also present at the tail of `references`).
     pub extracted_crops: Vec<ExtractedReferenceFace>,
+    /// Total faces detected across all references above `min_face_score` and `min_face_size_px`
+    /// (before `max_face_area_fraction` close-up filtering).
+    pub faces_detected: usize,
 }
 
 /// Strategy A (Pass-1 input augmentation): detect faces in wide/full-body reference images and
@@ -140,6 +143,7 @@ pub fn augment_references_with_face_crops(
 
     let mut augmented = Vec::with_capacity(references.len() + cfg.max_total_augmented_crops);
     let mut extracted_crops = Vec::new();
+    let mut faces_detected = 0usize;
 
     for (ref_idx, ref_img) in references.iter().enumerate() {
         augmented.push(AugmentedReference {
@@ -153,6 +157,7 @@ pub fn augment_references_with_face_crops(
         return Ok(ReferenceAugmentOutput {
             references: augmented,
             extracted_crops,
+            faces_detected,
         });
     }
 
@@ -164,7 +169,11 @@ pub fn augment_references_with_face_crops(
         faces.retain(|f| {
             f.score >= cfg.min_face_score
                 && f.width().min(f.height()) >= cfg.min_face_size_px
-                && f.area_fraction(ref_img.width, ref_img.height) < cfg.max_face_area_fraction
+        });
+        faces_detected += faces.len();
+        faces.retain(|f| {
+            cfg.max_face_area_fraction >= 1.0
+                || f.area_fraction(ref_img.width, ref_img.height) < cfg.max_face_area_fraction
         });
         // Prefer highest-confidence (then largest) faces when capping per-reference crops.
         faces.sort_by(|a, b| {
@@ -199,6 +208,7 @@ pub fn augment_references_with_face_crops(
     Ok(ReferenceAugmentOutput {
         references: augmented,
         extracted_crops,
+        faces_detected,
     })
 }
 
@@ -215,6 +225,8 @@ pub struct FaceRefineRequest<'a> {
     pub mask: &'a FeatheredMask,
     /// Tight reference face crop matched to this target face.
     pub reference_face: &'a RgbImage,
+    /// Detected face bounding box and 5-point landmarks inside `reference_face`.
+    pub reference_face_in_crop: &'a DetectedFace,
     /// Geometry plan mapping `tile` back to the generated canvas.
     pub plan: &'a DetailerTilePlan,
     /// Bipartite match metadata (`ref_index`, `target_index`, `similarity`, `score`).
@@ -522,6 +534,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceDetailerPipeline<D, E> {
                 tile: &tile.tile_image,
                 mask: &tile.mask,
                 reference_face: &ref_crop.image,
+                reference_face_in_crop: &ref_crop.face_in_crop,
                 plan: &tile.plan,
                 match_info: &m,
             };

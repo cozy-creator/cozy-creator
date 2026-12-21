@@ -391,7 +391,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "face-identity",
         "function": "extract_faces",
         "title": "Face Identity",
-        "summary": "Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected).",
+        "summary": "Detect faces in reference images and return cropped, upscaled face portraits.",
         "runtime": "strassen",
         "output": "multi",
         "internal": False,
@@ -1441,7 +1441,7 @@ class BirefnetRemoveBackgroundRequest(TypedDict, total=False):
 
 
 class FaceIdentityExtractFacesRequest(TypedDict, total=False):
-    """Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected)."""
+    """Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits."""
 
     references: Sequence[MediaInput]
     max_crops_per_reference: int
@@ -3071,7 +3071,7 @@ class FaceIdentityModels:
 
     def extract_faces(
         self,
-        request: FaceIdentityExtractFacesRequest | None = None,
+        request: FaceIdentityExtractFacesRequest,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,

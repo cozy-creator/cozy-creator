@@ -654,3 +654,53 @@ async fn prompt_binds_canonically_and_retired_instructions_and_multibeat_fail_lo
         assert_eq!(err.code, "option_retired", "minimax-h3/generate must refuse {retired_key}: {err:?}");
     }
 }
+
+#[tokio::test]
+async fn unbound_file_parameter_and_json_prompt_scalar_fail_loudly() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = api::ids::Digest::of(b"portrait-webp");
+    let handle = api::ids::artifact_handle(&digest);
+    let resolved = crate::artifacts::ResolvedArtifact {
+        digest, length: 256, media_type: "image/webp".into(), project_id: None,
+        machine: Some("pod-a".into()), run_id: None, sent_id: None, output: None, lease_id: None, local_path: None,
+    };
+    let mk_terms = |inputs: Vec<String>, assets: Vec<FileTerm>| Terms {
+        input: None, inputs, input_text: None, assets, fidelities: vec![], loras: vec![],
+        key: "p1-10-bind".into(), paths: BTreeMap::new(), digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None, artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
+    };
+
+    // 1. `extract_faces` / `refine_faces`: reject unbound `--file image=...` and missing `references`.
+    let face_iface = api::builtins::find("face-identity").unwrap().interface();
+    let extract_fn = face_iface.callables.iter().find(|c| c.name == "extract_faces").unwrap();
+    let refine_fn = face_iface.callables.iter().find(|c| c.name == "refine_faces").unwrap();
+    for (uri, callable, assets, code, needle) in [
+        ("_/face-identity/extract_faces", extract_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "file_field_unknown", "image"),
+        ("_/face-identity/extract_faces", extract_fn, vec![], "request_payload_invalid", "references"),
+        ("_/face-identity/refine_faces", refine_fn, vec![FileTerm { name: Some("image".into()), file: handle.clone() }], "request_payload_invalid", "references"),
+    ] {
+        let err = bind(uri, None, "", &face_iface, callable, &mk_terms(vec![], assets)).await.unwrap_err();
+        assert_eq!(err.code, code, "{uri}: {err:?}");
+        assert!(err.message.contains(needle), "{uri}: {err:?}");
+    }
+    let bound_ref = bind("_/face-identity/extract_faces", None, "", &face_iface, extract_fn,
+        &mk_terms(vec![], vec![FileTerm { name: Some("references".into()), file: handle.clone() }])).await.unwrap();
+    assert_eq!(bound_ref.payload["references"], json!([digest.to_string()]));
+    assert_eq!(bound_ref.files.len(), 1);
+
+    // 2. Unbound `--file unknown_param=...` and JSON `prompt=` (missing `:=`) both fail loudly.
+    let mm_iface = api::builtins::find("minimax-h3-image").unwrap().interface();
+    let mm_fn = mm_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+    for (inputs, assets, code, needle) in [
+        (vec!["prompt=a fox".into()], vec![FileTerm { name: Some("unknown_param".into()), file: handle }], "file_field_unknown", "unknown_param"),
+        (vec![r#"prompt={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"a1"}]}"#.into()], vec![], "prompt_needs_structured_operator", ":="),
+    ] {
+        let err = bind("_/minimax-h3-image/generate", None, "", &mm_iface, mm_fn, &mk_terms(inputs, assets)).await.unwrap_err();
+        assert_eq!(err.code, code, "{err:?}");
+        assert!(err.message.contains(needle), "{err:?}");
+    }
+    let ok_prose = bind("_/minimax-h3-image/generate", None, "", &mm_iface, mm_fn,
+        &mk_terms(vec!["prompt=a portrait in {studio} light".into()], vec![])).await.unwrap();
+    assert_eq!(ok_prose.payload["prompt"], json!("a portrait in {studio} light"));
+}

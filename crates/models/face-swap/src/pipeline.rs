@@ -48,6 +48,12 @@ pub struct FaceSwapConfig {
     pub composite: CompositeConfig,
     /// Video temporal tracker & EMA landmark smoothing config.
     pub temporal: TemporalTrackerConfig,
+    /// When `true` and strict embedding matching finds zero pairs despite non-empty `sources`
+    /// and `detected_targets`, retry matching without a similarity floor (`min_similarity = -1.0`)
+    /// so explicit cross-identity face swaps succeed while preserving bystander protection when
+    /// same-identity matches exist (default `false`).
+    #[serde(default)]
+    pub allow_cross_identity_fallback: bool,
 }
 
 impl Default for FaceSwapConfig {
@@ -64,6 +70,7 @@ impl Default for FaceSwapConfig {
             occluder_blur_sigma: 1.5,
             composite: CompositeConfig::default(),
             temporal: TemporalTrackerConfig::default(),
+            allow_cross_identity_fallback: false,
         }
     }
 }
@@ -306,13 +313,27 @@ impl<D: FaceDetector, E: FaceEmbedder, B: FaceSwapBackend> FaceSwapPipeline<D, E
             .map(|f| (f.center()[0] / canvas_w).clamp(0.0, 1.0))
             .collect();
 
-        let match_report = match_faces_with_embeddings(
+        let mut match_report = match_faces_with_embeddings(
             &ref_embeddings,
             &target_embeddings,
             None,
             Some(&target_x_positions),
             &cfg.matcher,
         )?;
+
+        if match_report.matches.is_empty() && cfg.allow_cross_identity_fallback {
+            let unconditional = MatcherConfig {
+                min_similarity: -1.0,
+                spatial_tiebreak_weight: cfg.matcher.spatial_tiebreak_weight,
+            };
+            match_report = match_faces_with_embeddings(
+                &ref_embeddings,
+                &target_embeddings,
+                None,
+                Some(&target_x_positions),
+                &unconditional,
+            )?;
+        }
 
         if match_report.matches.is_empty() {
             return Ok(FaceSwapOutput {
