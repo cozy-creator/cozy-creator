@@ -45,27 +45,77 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Its App, `module:attribute` (legacy) or resolved from canonical `cozy.package/1` `package` / `module`.
+/// The application label for an already selected executor. A package can use another
+/// name for an existing native implementation without becoming a built-in package.
 pub fn application(document: &Value) -> Option<&str> {
-    if let Some(app) = document["application"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(app);
+    let canonical = document["format"] == crate::package_manifest::FORMAT;
+    let legacy = document["application"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if canonical && legacy.is_some() {
+        return None;
     }
-    if let Some(pkg) = document["package"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(builtin) = crate::builtins::find(pkg)
-    {
+    if !document["module"].is_null() {
+        return (document["module"].is_object() && document["family"].is_null()).then_some("wasm:app");
+    }
+    if legacy.is_some() {
+        return legacy;
+    }
+    let package = document["package"].as_str()?;
+    if let Some(builtin) = crate::builtins::find(package) {
+        if canonical && !document["family"].is_null() && document["family"] != builtin.spec.family_name() {
+            return None;
+        }
         return Some(builtin.application);
     }
-    if document.get("module").is_some_and(Value::is_object) {
-        return Some("wasm:app");
+    if !canonical || crate::model_ref::ModelId::parse(package).ok()?.to_string() != package {
+        return None;
     }
-    None
+    renamed_native_application(document)
+}
+
+/// Require an unambiguous embedded Strassen implementation. Never guess between
+/// shared families (H3 / Orbit, LLMs), or reinterpret a module as native code.
+fn renamed_native_application(document: &Value) -> Option<&'static str> {
+    let family = document["family"].as_str()?;
+    let mut candidates = crate::builtins::all().iter().filter(|b| b.model_family == Some(family));
+    let builtin = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    PackageManifest::validate_for_publish(document).ok()?;
+    if let Some(req) = cozy_req(document) {
+        crate::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION")).ok()?;
+    }
+    let parsed = Interface::parse(document).ok()?;
+    if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
+        return None;
+    }
+    let supported = builtin.interface();
+    for function in &parsed.callables {
+        let native = supported.callables.iter().find(|c| c.name == function.name)?;
+        let spec = builtin.spec.entrypoint(&function.name)?;
+        let declared = entrypoint(document, &function.name)?;
+        if (native.internal && !function.internal)
+            || (function.accelerator == Some(false) && native.accelerator != Some(false))
+            || declared.get("module").is_some_and(|m| m.as_str() != spec.module)
+            || declared.get("export").is_some_and(|e| e != spec.export.unwrap_or(spec.name))
+            || spec.fields.iter().any(|f| f.required && function.field(f.name).is_none())
+            || native.models.iter().any(|m| !m.on_demand && !function.models.iter().any(|s| s.param == m.param))
+        {
+            return None;
+        }
+        for field in &function.request.fields {
+            if native.field(&field.name)?.ty != field.ty {
+                return None;
+            }
+        }
+        for slot in &function.models {
+            let expected = native.models.iter().find(|m| m.param == slot.param)?;
+            if slot.class != expected.class || slot.weights != expected.weights || (slot.on_demand && !expected.on_demand) {
+                return None;
+            }
+        }
+    }
+    Some(builtin.application)
 }
 
 /// Every entrypoint/function it declares, in its order (reads `functions` in `cozy.package/1` or `entrypoints`).

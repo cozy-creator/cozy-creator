@@ -1,0 +1,132 @@
+//! Application resolution has no authority to choose code from a checkpoint.
+use api::{builtins, interface::application, package_manifest::PackageManifest};
+use serde_json::{Value, json};
+
+fn renamed(original: &str, package: &str) -> Value {
+    let mut card = builtins::find(original).unwrap().interface_value();
+    card["package"] = json!(package);
+    card
+}
+
+#[test]
+fn renamed_klein_uses_the_same_application_across_releases() {
+    let mut card = renamed("_/flux.3-klein", "_/klein-preview");
+    for release in ["0.13.2", "1.0.1"] {
+        card["release"] = json!(release);
+        PackageManifest::validate_for_publish(&card).unwrap();
+        assert_eq!(application(&card), Some("flux_3_klein:app"));
+    }
+}
+
+#[test]
+fn separate_recipe_package_selects_the_same_native_converter() {
+    let card = json!({
+        "format": "cozy.package/1", "family":"flux2", "cozy":">=0.29.0",
+        "package":"acme/flux-conversions", "release":"1.0.0",
+        "functions":[{
+            "name":"quantize","accelerator":false,
+            "models":[{"slot":"source","class":"Model","weights":true,"required":true}],
+            "weights_outputs":[{"output_id":"int8"}],"result":{"input":"model"},
+            "request":{"fields":[{"name":"lane","type":"str"},{"name":"package","type":"str"},
+                       {"name":"release","type":"str"},{"name":"recipe","type":"str","default":"","wire":"optional"}]}
+        }],
+        "recipes":[{"name":"klein_int8","lane":"int8","model":{"class":"Flux2","component_use":{"denoise":["transformer"]}},
+                    "plan":{"kind":"quantization","encoding":"int8.convrot","components":["transformer"],
+                    "include":["transformer.transformer_blocks.*.attn.*.weight"]}}]
+    });
+    PackageManifest::validate_for_publish(&card).unwrap();
+    assert_eq!(application(&card), Some("flux_2:app"));
+    assert!(!builtins::is_builtin("acme/flux-conversions"));
+}
+
+#[test]
+fn no_guess_for_ambiguous_unknown_or_ineligible_native_implementations() {
+    for original in ["_/orbit", "_/minimax-h3", "_/qwen3"] {
+        assert_eq!(application(&renamed(original, "acme/preview")), None);
+    }
+    let base = renamed("_/flux.3-klein", "_/klein-preview");
+    for (key, value) in [
+        ("format", "cozy.package/2"),
+        ("format", "cozy.package.interface/1"),
+        ("package", "klein-preview"),
+        ("package", "acme/a/b"),
+        ("package", "acme/A"),
+        ("package", "acme/x@1.0.0"),
+        ("family", "unknown"),
+        ("family", "llm"),
+        ("family", " flux3-klein "),
+        ("release", "broken"),
+        ("cozy", ">=9999.0.0"),
+        ("application", "legacy:app"),
+    ] {
+        let mut doc = base.clone();
+        doc[key] = json!(value);
+        assert_eq!(application(&doc), None, "{key}={value}");
+    }
+    let mut mixed = base.clone();
+    mixed["module"] = json!({});
+    assert_eq!(application(&mixed), None);
+    let mut untrusted = base;
+    untrusted["kernels"] = json!([{"name":"foreign"}]);
+    assert_eq!(application(&untrusted), None);
+}
+
+#[test]
+fn conflicting_declarations_never_select_a_different_native_executor() {
+    let mismatched = renamed("_/flux.3-klein", "_/sdxl");
+    assert_eq!(application(&mismatched), None);
+    let base = renamed("_/flux.3-klein", "acme/preview");
+    for (path, value) in [
+        ("/functions/0/name", json!("unknown")),
+        ("/functions/0/module", json!("other")),
+        ("/functions/0/export", json!("other")),
+        ("/functions/0/models/0/class", json!("Other")),
+        ("/functions/0/models", json!([])),
+        ("/functions/0/request/fields/0/name", json!("bogus_field")),
+        ("/functions/0/request/fields/0/type", json!("int")),
+        ("/functions", json!([])),
+    ] {
+        let mut doc = base.clone();
+        *doc.pointer_mut(path).unwrap() = value;
+        assert_eq!(application(&doc), None, "{path}");
+    }
+}
+
+#[test]
+fn preserve_old_only_application_and_module_routing() {
+    assert_eq!(
+        application(&json!({"schema":"cozy.package.interface/1","application":"original:app"})),
+        Some("original:app")
+    );
+    assert_eq!(
+        application(&json!({"package":"_/flux-3-klein"})),
+        Some("flux_3_klein:app")
+    );
+    let mut module = json!({"format":"cozy.package/1","package":"_/flux-2","module":{"world":"cozy:plugin@0.2.0"}});
+    assert_eq!(application(&module), Some("wasm:app"));
+    module["family"] = json!("flux2");
+    assert_eq!(application(&module), None);
+    for b in builtins::all() {
+        assert_eq!(
+            application(&b.interface_value()),
+            Some(b.application),
+            "{}",
+            b.package
+        );
+    }
+}
+
+#[test]
+fn alternate_manifest_cannot_expose_an_internal_callable() {
+    let mut doc = renamed("_/moss-image", "acme/moss-preview");
+    let mut internal = doc["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["internal"] == true)
+        .unwrap()
+        .clone();
+    internal["internal"] = json!(false);
+    doc["functions"] = json!([internal]);
+    assert_eq!(application(&doc), None);
+}
