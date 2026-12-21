@@ -3522,12 +3522,14 @@ mod tests {
                                 } else {
                                     if let Some((steps, interval_ms)) = prog_inv_cmd.lock().unwrap().remove(&g_cmd) {
                                         for step in 1..=steps as u64 {
-                                            std::thread::sleep(Duration::from_millis(interval_ms));
                                             if !send_frame(&Frame {
                                                 event: Some(WireEvent::Progress), request_id: inv.request_id.clone(),
                                                 phase: Some(executor_api::StagePhase::Denoise), position: Some(step), total: Some(steps as u64),
                                                 ..Frame::default()
                                             }) { break; }
+                                            if step < steps as u64 {
+                                                std::thread::sleep(Duration::from_millis(interval_ms));
+                                            }
                                         }
                                     } else if let Some(ms) = sleep_inv_cmd.lock().unwrap().remove(&g_cmd) {
                                         std::thread::sleep(Duration::from_millis(ms));
@@ -5015,14 +5017,15 @@ mod tests {
         let sched = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
 
-        // 1. Healthy 2-rank gang: rank 0 emits progress every 70ms while rank 1 spins CPU silently
-        //    for 750ms (> 300ms busy_without_progress_kill_after) -> completes cleanly, zero kills!
-        sp.progress_steps_on_next_invoke.lock().unwrap().insert(gpu_id(0), (10, 70));
-        sp.sleep_ms_on_next_invoke.lock().unwrap().insert(gpu_id(1), 750);
+        // 1. Healthy 2-rank gang: rank 0 emits step 1 immediately and then every 50ms for 1200ms
+        //    while rank 1 spins CPU silently for 900ms (> 500ms busy_without_progress_kill_after)
+        //    -> completes cleanly, zero kills even under 2-vCPU CI scheduling jitter!
+        sp.progress_steps_on_next_invoke.lock().unwrap().insert(gpu_id(0), (25, 50));
+        sp.sleep_ms_on_next_invoke.lock().unwrap().insert(gpu_id(1), 900);
         let progress_seen = Arc::new(AtomicU64::new(0));
         let ps = Arc::clone(&progress_seen);
         let mut ok_payload = make_gang_payload("cr422-gang-progress-ok", "minimax-h3");
-        ok_payload.liveness_override = Some((Duration::from_millis(50), Duration::from_secs(60), Duration::from_millis(300)));
+        ok_payload.liveness_override = Some((Duration::from_millis(50), Duration::from_secs(60), Duration::from_millis(500)));
         ok_payload.on_progress = Some(Arc::new(move |_, _| { ps.fetch_add(1, Ordering::AcqRel); }));
         let frame = submit_c2_job(&sched, 1, 2, vec![gpu_id(0), gpu_id(1)], ok_payload, false).expect("healthy 2-rank gang must NOT kill silent nonzero rank while rank 0 progresses");
         assert!(frame.ok && progress_seen.load(Ordering::Acquire) >= 8);
