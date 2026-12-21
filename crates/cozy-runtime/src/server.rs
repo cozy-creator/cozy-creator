@@ -11993,10 +11993,6 @@ mod tests {
     }
 
     fn build_synthetic_flux2_header_cbor() -> Vec<u8> {
-        build_synthetic_flux2_header_cbor_named("transformer")
-    }
-
-    fn build_synthetic_flux2_header_cbor_named(component: &str) -> Vec<u8> {
         let model = Flux2Model::dev();
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
@@ -12022,7 +12018,7 @@ mod tests {
             length: cursor,
         };
         let comp = Component {
-            name: component.into(),
+            name: "transformer".into(),
             class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
             config: Config::new(),
             tensors,
@@ -12059,9 +12055,7 @@ mod tests {
             assert_eq!(session.constructions.contains_key("c1"), expected_ok);
         }
         // Hunyuan Image 3's Canvas image tool binds only `image.models.full` when turbo is off.
-        // Foreign weights under its `model` component must not fall through to detection.
-        let path = dir.path().join("renamed.cozytensors");
-        fs::write(&path, build_synthetic_flux2_header_cbor_named("model")).unwrap();
+        // Before the fix it fell through to detection, which loaded these FLUX.2 weights.
         let mut session = ExecutorSession::new(ServerConfig::default());
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         start.application = "hunyuan_image_3:app".into();
@@ -12074,6 +12068,7 @@ mod tests {
         binding.components = vec!["model".into()];
         let reply = session.handle_command(Command::Load(load)).unwrap();
         assert!(!reply.ok, "Hunyuan Image 3 `full` accepted FLUX.2 weights");
+        assert!(reply.detail.contains("requires component model"), "{}", reply.detail);
         assert!(!session.constructions.contains_key("c1"));
     }
 
