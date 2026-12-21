@@ -66,6 +66,35 @@ jobs:
           set -euo pipefail
           case $BRANCH in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           VER="${BRANCH#rc/}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::RC branch '$BRANCH' must match rc/X.Y.Z (got VER='$VER'); keep sync/scratch branches out of rc/*"
+            exit 1
+          fi
+          ws_version="$(awk '
+            /^[[:space:]]*\[/ {
+              line = $0
+              sub(/^[[:space:]]+/, "", line)
+              sub(/[[:space:]]*(#.*)?$/, "", line)
+              in_sec = (line == "[workspace.package]")
+              next
+            }
+            in_sec && /^[[:space:]]*version[[:space:]]*=/ {
+              val = $0
+              sub(/^[^=]*=[[:space:]]*"/, "", val)
+              sub(/".*$/, "", val)
+              print val
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$ws_version" ]; then
+            echo "::error::failed to read [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+          ws_base="${ws_version%-dev}"
+          if [ "$ws_base" != "$VER" ]; then
+            echo "::error::RC branch '$BRANCH' (VER='$VER') does not match Cargo.toml [workspace.package].version='$ws_version' (expected '${VER}' or '${VER}-dev')"
+            exit 1
+          fi
           if release_ref_out=$(gh api "repos/$REPO/git/ref/tags/v${VER}" 2>&1); then
             if jq -e --arg ref "refs/tags/v${VER}" 'type == "object" and .ref == $ref' >/dev/null 2>&1 <<< "$release_ref_out"; then
               echo "::error::Release tag v${VER} already exists; refuse building ${VER}-rc.N. Roll to the next rc/X.Y+1.0 branch."
@@ -243,6 +272,10 @@ jobs:
           set -euo pipefail
           case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           VER="${BRANCH#rc/}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::RC branch '$BRANCH' must match rc/X.Y.Z (got VER='$VER'); keep sync/scratch branches out of rc/*"
+            exit 1
+          fi
           if release_ref_out=$(gh api "repos/$REPO/git/ref/tags/v${VER}" 2>&1); then
             if jq -e --arg ref "refs/tags/v${VER}" 'type == "object" and .ref == $ref' >/dev/null 2>&1 <<< "$release_ref_out"; then
               echo "::error::Release tag v${VER} already exists; refuse building ${VER}-rc.N. Roll to the next rc/X.Y+1.0 branch."
@@ -321,6 +354,10 @@ jobs:
           set -euo pipefail
           case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           VER="${BRANCH#rc/}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::RC branch '$BRANCH' must match rc/X.Y.Z (got VER='$VER'); keep sync/scratch branches out of rc/*"
+            exit 1
+          fi
           tag="rc-${VER}"
           mkdir -p up
           cozy_asset=""
