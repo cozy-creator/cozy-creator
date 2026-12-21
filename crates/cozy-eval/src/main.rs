@@ -35,6 +35,8 @@ enum Commands {
     Score(cmd::score::ScoreArgs),
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
+    /// Rank numerical sensitivity on full, matched F32 captures without running inference.
+    Sensitivity(cmd::sensitivity::SensitivityArgs),
     /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
     /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) across Track 1 (T2I), Track 2 (Image-Edit),
     /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
@@ -53,6 +55,7 @@ impl Commands {
             Self::Run(args) => args.run(),
             Self::Score(args) => args.run(),
             Self::Compare(args) => args.run(),
+            Self::Sensitivity(args) => args.run(),
             Self::PromptExpander(args) => args.run(),
             Self::Bench(args) => args.run(),
         }

@@ -16,7 +16,7 @@ fn tensor(dir: &Path, name: &str, values: &[f32]) -> String {
 
 fn capture(input: &str, reference: &str, candidate: &str, layer: &str) -> Value {
     json!({
-        "split":"calibration", "probe":"operator", "task":"edit", "conditioning":"reference",
+        "split":"calibration", "case_id":"case", "probe":"operator", "task":"edit", "conditioning":"reference",
         "step":3, "seed":42, "layer":layer, "input_shape":[1,2], "output_shape":[1,2],
         "reference":{"input":input,"output":reference}, "candidate":{"input":input,"output":candidate}
     })
@@ -63,10 +63,12 @@ fn equal_weight_errors_have_different_activation_impact() {
     let mut hold = capture(&y, &y, &tensor(dir, "hold", &[2., 10.]), "a");
     hold["split"] = json!("held-out");
     hold["seed"] = json!(43);
+    hold["case_id"] = json!("held-out-case");
     let report = measure(dir, vec![b, a, hold]);
     let rows = report["measurements"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["layer"], "a");
+    assert_eq!(rows[0]["candidate_capture"]["output"], "first.f32");
     assert_eq!(rows[1]["layer"], "b");
     let high = rows[0]["candidate"]["relative_l2"].as_f64().unwrap();
     let low = rows[1]["candidate"]["relative_l2"].as_f64().unwrap();
@@ -128,6 +130,7 @@ fn reject_mismatch_nonfinite_sketch_and_split_leakage() {
     nonfinite["candidate"]["output"] = json!(tensor(dir, "nan", &[f32::NAN, 1.]));
     let mut held = row.clone();
     held["split"] = json!("held-out");
+    held["case_id"] = json!("other-id-same-input");
     for bad in [
         vec![mismatch],
         vec![short],
@@ -136,7 +139,32 @@ fn reject_mismatch_nonfinite_sketch_and_split_leakage() {
         vec![row.clone(), row.clone()],
         vec![row, held],
     ] {
-        assert!(!run(dir, bad).status.success());
+        let output = run(dir, bad);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
         assert!(!dir.join("result.json").exists());
     }
+}
+
+#[test]
+fn missed_percentile_sample_still_contributes_to_full_tensor_metrics() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let mut values = vec![1.; 8192];
+    let reference = tensor(dir, "reference", &values);
+    // Only odd rows enter the 4096 midpoint samples.
+    values[2000] = 65.;
+    let output = tensor(dir, "output", &values);
+    let mut row = capture(&output, &reference, &output, "block");
+    row["input_shape"] = json!([8192, 1]);
+    row["output_shape"] = json!([8192, 1]);
+    let report = measure(dir, vec![row]);
+    let r = &report["measurements"][0];
+    assert_eq!(r["input"]["peak_row"], 2000);
+    let err = &r["candidate"];
+    assert_eq!(err["max_abs_error"], 64.);
+    assert_eq!(err["worst_row"], 2000);
+    assert_eq!(err["percentile_rows"], 4096);
+    assert_eq!(err["p99_row_rms"], 0.);
+    assert!((err["relative_l2"].as_f64().unwrap() - 0.5f64.sqrt()).abs() < 1e-12);
 }

@@ -28,6 +28,7 @@ pub(crate) mod list_models;
 pub(crate) mod prompt_expander;
 pub(crate) mod run;
 pub(crate) mod score;
+pub(crate) mod sensitivity;
 
 /// Shared dataset / manifest arguments used by `run` and `score`.
 #[derive(Debug, Args)]
