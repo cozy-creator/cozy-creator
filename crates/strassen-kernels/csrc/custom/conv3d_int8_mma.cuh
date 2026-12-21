@@ -42,11 +42,17 @@ template <> struct Out2<__nv_bfloat16> {
   using type = __nv_bfloat162;
   static __device__ __forceinline__ type pack(float a, float b) { return __floats2bfloat162_rn(a, b); }
   static __device__ __forceinline__ float2 unpack(type v) { return __bfloat1622float2(v); }
+  static __device__ __forceinline__ float2 unpack_u32(uint32_t bits) {
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&bits));
+  }
 };
 template <> struct Out2<__half> {
   using type = __half2;
   static __device__ __forceinline__ type pack(float a, float b) { return __floats2half2_rn(a, b); }
   static __device__ __forceinline__ float2 unpack(type v) { return __half22float2(v); }
+  static __device__ __forceinline__ float2 unpack_u32(uint32_t bits) {
+    return __half22float2(*reinterpret_cast<const __half2 *>(&bits));
+  }
 };
 
 __device__ __forceinline__ uint32_t smem_u32(const void *p) {
@@ -330,55 +336,65 @@ inline cudaError_t launch_conv(const ConvParams &p, cudaStream_t stream) {
 
 // ---------------------------------------------------------------- GroupNorm statistics
 
+template <typename InT>
+__device__ __forceinline__ void accum_pair_u32(uint32_t bits, float &s, float &ss) {
+  const float2 f = Out2<InT>::unpack_u32(bits);
+  s += f.x + f.y;
+  ss += f.x * f.x + f.y * f.y;
+}
+
 // Deterministic two-pass GroupNorm statistics (`05 P0.38`): zero float/double `atomicAdd`.
 // Pass 1 reduces each CTA's strided voxels in thread registers, stages per-thread sums into
 // static shared memory, and sums each group in strict ascending (row, channel-lane) order into
 // FP64 per-block workspace slots `partials[n][g][blockIdx.x][2]`.
+// Explicit `minBlocks=2`, host-hoisted divisors, unsigned `tid / lanes`, and rolled inner loops
+// keep `ptxas` register usage flat with 0B stack frame / 0B spills across `sm_80..sm_121`.
 template <typename InT>
-__global__ void __launch_bounds__(256) group_norm_stats_pass1_kernel(
-    const InT *__restrict__ x, double *__restrict__ partials, int64_t V, int C, int G) {
+__global__ void __launch_bounds__(256, 2) group_norm_stats_pass1_kernel(
+    const InT *__restrict__ x, double *__restrict__ partials, int64_t V, int C, int G,
+    int lanes, int rows, int lanes_per_group) {
   __shared__ float s_sum[256];
   __shared__ float s_sq[256];
 
-  const int n = blockIdx.y;
-  const int lanes = C / 8;
-  const int rows = 256 / lanes;  // active voxels processed concurrently per CTA
-  const int tid = threadIdx.x;
-  const int col = tid % lanes;
-  const int row = tid / lanes;
-  const int lanes_per_group = (C / G) / 8;
+  const int tid = static_cast<int>(threadIdx.x);
+  const uint32_t utid = static_cast<uint32_t>(tid);
+  const uint32_t ulanes = static_cast<uint32_t>(lanes);
+  const uint32_t urow = utid / ulanes;
+  const int row = static_cast<int>(urow);
+  const int col = static_cast<int>(utid - urow * ulanes);
 
   float s = 0.f, ss = 0.f;
   if (row < rows) {
-    const InT *base = x + (int64_t)n * V * C + col * 8;
-    for (int64_t v = (int64_t)blockIdx.x * rows + row; v < V; v += (int64_t)gridDim.x * rows) {
+    const InT *base = x + (int64_t)blockIdx.y * V * C + col * 8;
+    const int64_t v_step = (int64_t)gridDim.x * rows;
+#pragma unroll 1
+    for (int64_t v = (int64_t)blockIdx.x * rows + row; v < V; v += v_step) {
       const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(base + v * C));
-      const typename Out2<InT>::type *h2 = reinterpret_cast<const typename Out2<InT>::type *>(&raw);
-#pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        const float2 f = Out2<InT>::unpack(h2[k]);
-        s += f.x + f.y;
-        ss += f.x * f.x + f.y * f.y;
-      }
+      accum_pair_u32<InT>(raw.x, s, ss);
+      accum_pair_u32<InT>(raw.y, s, ss);
+      accum_pair_u32<InT>(raw.z, s, ss);
+      accum_pair_u32<InT>(raw.w, s, ss);
     }
   }
 
-  s_sum[tid] = (row < rows) ? s : 0.f;
-  s_sq[tid] = (row < rows) ? ss : 0.f;
+  s_sum[tid] = s;
+  s_sq[tid] = ss;
   __syncthreads();
 
-  for (int g = tid; g < G; g += 256) {
+  if (tid < G) {
     double gs = 0.0;
     double gss = 0.0;
-    const int col_base = g * lanes_per_group;
+    const int col_base = tid * lanes_per_group;
+#pragma unroll 1
     for (int r = 0; r < rows; ++r) {
       const int row_base = r * lanes + col_base;
+#pragma unroll 1
       for (int j = 0; j < lanes_per_group; ++j) {
         gs += static_cast<double>(s_sum[row_base + j]);
         gss += static_cast<double>(s_sq[row_base + j]);
       }
     }
-    const int64_t out_idx = (((int64_t)n * G + g) * gridDim.x + blockIdx.x) * 2;
+    const int64_t out_idx = (((int64_t)blockIdx.y * G + tid) * gridDim.x + blockIdx.x) * 2;
     partials[out_idx] = gs;
     partials[out_idx + 1] = gss;
   }
@@ -386,7 +402,7 @@ __global__ void __launch_bounds__(256) group_norm_stats_pass1_kernel(
 
 // Pass 2 reduces `partials[n][g][0..blocks-1][2]` in strict fixed thread/tree order in FP64
 // and accumulates (`+=`) into `acc[(n * G + g) * 2 + {0, 1}]`.
-static __global__ void __launch_bounds__(256) group_norm_stats_pass2_kernel(
+static __global__ void __launch_bounds__(256, 2) group_norm_stats_pass2_kernel(
     const double *__restrict__ partials, double *__restrict__ acc, int G, int blocks) {
   __shared__ double sh_s[256];
   __shared__ double sh_ss[256];
@@ -398,6 +414,7 @@ static __global__ void __launch_bounds__(256) group_norm_stats_pass2_kernel(
   const double *base = partials + ((int64_t)n * G + g) * blocks * 2;
   double s = 0.0;
   double ss = 0.0;
+#pragma unroll 1
   for (int b = tid; b < blocks; b += 256) {
     s += base[(int64_t)b * 2];
     ss += base[(int64_t)b * 2 + 1];
@@ -449,9 +466,12 @@ inline cudaError_t launch_gn_stats(const InT *x, double *acc, void *workspace, s
   if (V == 0) {
     return cudaSuccess;
   }
-  if (C / 8 > 256) {
+  const int lanes = C / 8;
+  if (lanes > 256 || G > 256) {
     return cudaErrorNotSupported;
   }
+  const int rows = 256 / lanes;
+  const int lanes_per_group = (C / G) / 8;
   const int blocks = gn_stats_blocks(V, C, sms);
   const size_t needed = gn_stats_workspace_bytes(N, V, C, G, sms);
   if (x == nullptr || acc == nullptr || workspace == nullptr || workspace_bytes < needed ||
@@ -459,7 +479,8 @@ inline cudaError_t launch_gn_stats(const InT *x, double *acc, void *workspace, s
     return cudaErrorInvalidValue;
   }
   auto *partials = static_cast<double *>(workspace);
-  group_norm_stats_pass1_kernel<InT><<<dim3(blocks, N), 256, 0, stream>>>(x, partials, V, C, G);
+  group_norm_stats_pass1_kernel<InT><<<dim3(blocks, N), 256, 0, stream>>>(
+      x, partials, V, C, G, lanes, rows, lanes_per_group);
   const cudaError_t err1 = cudaGetLastError();
   if (err1 != cudaSuccess) return err1;
   group_norm_stats_pass2_kernel<<<dim3(G, N), 256, 0, stream>>>(partials, acc, G, blocks);
