@@ -87,7 +87,7 @@ use crate::scheduler::{
     SdxlSchedulerConfig, build_sdxl_schedule, euler_discrete_step_f32, scale_model_input_factor,
     sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
 };
-use crate::vae::{VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig};
+use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig};
 use crate::{SDXL_DEFAULT_TEXT_TOKENS, SDXL_LATENT_SCALE, SdxlConfig, SdxlStepState, SdxlUnet};
 
 pub use strassen_components::fixture::deterministic_gaussian_f32;

@@ -18,7 +18,6 @@ pub mod ip_adapter;
 pub mod options;
 pub mod plugin;
 pub mod scheduler;
-pub mod vae;
 
 pub use crate::plugin::{
     SDXL_DEFAULT_REFERENCE_STRENGTH, SDXL_DEFAULT_STRENGTH, SDXL_DEFAULT_UPSCALE_DENOISE,
@@ -85,10 +84,6 @@ pub use crate::ip_adapter::{
 pub use crate::scheduler::{
     DdimScheduler, DdimSchedulerConfig, DdimStepCoeffs, DpmSolverMultistepConfig,
     DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
-};
-pub use crate::vae::{
-    VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
-    VaeVariant, check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
 };
 
 #[cfg(test)]
@@ -2256,7 +2251,9 @@ mod tests {
         euler_discrete_step_f32, scale_model_input_factor, sdxl_added_time_embeds_f32,
         sdxl_cfg_blend, sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
     };
-    use crate::vae::{VaeConfig, VaeDecoder, VaeDecoderModel, VaeVariant, flux2_unpatchify_bn_f32};
+    use strassen_components::vae::autoencoder_kl::{
+        VaeConfig, VaeDecoder, VaeDecoderModel, VaeVariant, flux2_unpatchify_bn_f32,
+    };
 
     fn load_family_keys(family: &str, component: &str) -> BTreeMap<String, Vec<u64>> {
         let path = format!("{}/../../tensorfs-tools/families/{family}.json", env!("CARGO_MANIFEST_DIR"));
