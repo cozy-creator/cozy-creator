@@ -375,7 +375,7 @@ pub fn window_attention_net<'p>(
                 net.concat(&v_list, 0)?,
             )
         };
-        let y_b = net.attention(q_b, k_b, v_b, params)?;
+        let y_b = net.attention(q_b, k_b, v_b, params.clone())?;
 
         for (t_idx, &(yi, xi)) in coords.iter().enumerate() {
             let yg = &y_groups[yi];
@@ -721,7 +721,7 @@ pub fn local_attention_net<'p>(
         };
         let k_b = expand_kv_heads_net(net, k_b_hk, hq, hk)?;
         let v_b = expand_kv_heads_net(net, v_b_hk, hq, hk)?;
-        let y_b = net.attention(q_b, k_b, v_b, params)?;
+        let y_b = net.attention(q_b, k_b, v_b, params.clone())?;
 
         for (t_idx, &(yi, xi)) in coords.iter().enumerate() {
             let yg = &y_groups[yi];
