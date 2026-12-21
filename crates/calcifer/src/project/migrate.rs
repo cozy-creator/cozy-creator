@@ -14,7 +14,6 @@ use super::{
     written::{Boxed, Written},
 };
 
-pub(super) const MIGRATION_META_KEY: &str = "prompt_migration_v1";
 pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
 
 const INSTRUCTIONS: &str = "instructions";
@@ -38,16 +37,17 @@ pub(super) struct MigrationOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Runs the one-shot, undoable legacy prompt migration when opening `folder`.
-/// Zero-op (no write lock, no commit, no history entry) if clean or already migrated/undone.
+/// Runs the undoable legacy prompt migration when opening `folder`.
+/// Zero-op (no write lock, no commit, no history entry) if clean or while a migration Undo is
+/// still active on the Redo stack.
 pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
-    if !folder.reading_boxes(has_legacy_fields)? || folder.meta(MIGRATION_META_KEY)?.is_some() {
+    if !folder.reading_boxes(has_legacy_fields)?
+        || history::has_active_undone_tag(folder, MIGRATION_EDIT_TAG)
+    {
         return Ok(vec![]);
     }
     let committed = folder.act(|| {
-        if folder.meta(MIGRATION_META_KEY)?.is_some()
-            || history::has_edit_tag(folder, MIGRATION_EDIT_TAG)
-        {
+        if history::has_active_undone_tag(folder, MIGRATION_EDIT_TAG) {
             return Ok(None);
         }
         let before = folder.written()?;
@@ -66,7 +66,6 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
             &outcome.after,
         )?;
         folder.replace_written(outcome.after)?;
-        folder.set_meta_in_act(MIGRATION_META_KEY, Some("1"))?;
         Ok(Some((entries, outcome.warnings)))
     })?;
     let Some((entries, warnings)) = committed else {
@@ -84,24 +83,30 @@ pub(super) fn has_legacy_fields(written: &Written) -> bool {
     })
 }
 
-fn is_builtin_tool(tool: &str) -> bool {
-    let plain = api::calcifer::node::plain(tool.trim());
-    if plain.is_empty() {
-        return false;
-    }
-    let pkg = api::target::Published::parse(plain).map_or_else(|_| plain.to_owned(), |p| p.package);
-    api::builtins::find(&pkg).is_some()
+fn is_local_or_internal(tool: &str) -> bool {
+    format::made_here(tool) || api::target::written_as_path(tool) || tool.ends_with(".py")
 }
 
 fn is_migratable_for_h3(tool: &str) -> bool {
     let t = tool.trim();
-    t.is_empty() || api::calcifer::tool::is_auto(t) || is_builtin_tool(t)
+    if is_local_or_internal(t) {
+        return false;
+    }
+    t.is_empty()
+        || api::calcifer::tool::is_auto(t)
+        || LEGACY_H3_FIELDS
+            .iter()
+            .any(|field| api::builtins::retired_field_reason(t, field).is_some())
 }
 
 fn is_migratable_for_instructions(tool: &str) -> bool {
     let t = tool.trim();
-    is_migratable_for_h3(t)
-        || (!format::made_here(t) && !api::target::written_as_path(t) && !t.ends_with(".py"))
+    if is_local_or_internal(t) {
+        return false;
+    }
+    t.is_empty()
+        || api::calcifer::tool::is_auto(t)
+        || api::builtins::retired_field_reason(t, INSTRUCTIONS).is_some()
 }
 
 fn box_tool(boxed: &Boxed) -> &str {
@@ -193,6 +198,36 @@ fn format_beat_line(shot_num: usize, start_ms: u64, desc: &str) -> String {
     }
 }
 
+/// Non-destructively merges `incoming_text` and `incoming_refs` into an existing non-empty
+/// `prompt` value without dropping or duplicating content. Returns `(merged, added)` where
+/// `added` is `true` iff new text or references were appended.
+fn merge_prompt(existing: &Value, incoming_text: &str, incoming_refs: &[Value]) -> (Value, bool) {
+    let mut refs = Vec::new();
+    let existing_text = extract_prompt_part(existing, &mut refs);
+    let refs_before = refs.len();
+    for item in incoming_refs {
+        let key = canonical(item);
+        if !refs.iter().any(|held| canonical(held) == key) {
+            refs.push(item.clone());
+        }
+    }
+    let added_refs = refs.len() > refs_before;
+    let incoming_trimmed = incoming_text.trim();
+    let added_text = !incoming_trimmed.is_empty() && incoming_trimmed != existing_text;
+    let merged_text = match (existing_text.is_empty(), added_text) {
+        (true, true) => incoming_trimmed.to_owned(),
+        (false, true) => format!("{existing_text}\n\n{incoming_trimmed}"),
+        _ => existing_text,
+    };
+    let mut value = if refs.is_empty() {
+        Value::String(merged_text)
+    } else {
+        json!({ "text": merged_text, "references": refs })
+    };
+    end_trimmed(&mut value);
+    (value, added_text || added_refs)
+}
+
 pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
     let mut after = before.clone();
     let (mut migrated_names, mut warnings) = (Vec::new(), Vec::new());
@@ -203,9 +238,24 @@ pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
             migrated_names.push(boxed.name.clone());
         } else if boxed.get(INSTRUCTIONS).is_some() && is_migratable_for_instructions(&tool) {
             let instr = boxed.get(INSTRUCTIONS).cloned();
-            if !value_has_content(boxed.get(PROMPT))
-                && let Some(mut val) = instr.filter(|v| value_has_content(Some(v)))
+            if let Some(existing) = boxed
+                .get(PROMPT)
+                .filter(|v| value_has_content(Some(v)))
+                .cloned()
             {
+                if let Some(val) = instr.filter(|v| value_has_content(Some(v))) {
+                    let mut instr_refs = Vec::new();
+                    let instr_text = extract_prompt_part(&val, &mut instr_refs);
+                    let (merged, added) = merge_prompt(&existing, &instr_text, &instr_refs);
+                    if added {
+                        boxed.set(PROMPT, merged);
+                        warnings.push(format!(
+                            "{}: already had `prompt`, so legacy `instructions` text was appended to `prompt` to preserve it.",
+                            boxed.name,
+                        ));
+                    }
+                }
+            } else if let Some(mut val) = instr.filter(|v| value_has_content(Some(v))) {
                 end_trimmed(&mut val);
                 boxed.set(PROMPT, val);
             }
@@ -218,6 +268,11 @@ pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
 
 fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
     let mut refs = Vec::new();
+    let had_summary = value_has_content(boxed.get("summary"));
+    let had_instr = value_has_content(boxed.get(INSTRUCTIONS));
+    let had_soundscape = value_has_content(boxed.get("soundscape"));
+    let had_music = value_has_content(boxed.get("music"));
+
     let part = |k: &str, refs: &mut Vec<Value>| {
         boxed.get(k).map(|v| extract_prompt_part(v, refs)).unwrap_or_default()
     };
@@ -226,8 +281,8 @@ fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
     let soundscape_txt = part("soundscape", &mut refs);
     let music_txt = part("music", &mut refs);
 
-    let (mut beat_lines, mut total_dur_s, mut cumulative_ms, mut has_beats) =
-        (Vec::new(), 0.0_f64, 0.0_f64, false);
+    let (mut beat_lines, mut total_dur_s, mut cumulative_ms, mut has_beats, mut had_beats_content) =
+        (Vec::new(), 0.0_f64, 0.0_f64, false, false);
     if let Some(beats) = boxed.get("beats").and_then(Value::as_array)
         && !beats.is_empty()
     {
@@ -241,7 +296,11 @@ fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
                 _ => H3_DEFAULT_BEAT_DURATION_S,
             };
             if let Some(desc_val) = bmap.get("description") {
+                let refs_before = refs.len();
                 let desc = extract_prompt_part(desc_val, &mut refs);
+                if !desc.is_empty() || refs.len() > refs_before {
+                    had_beats_content = true;
+                }
                 if !desc.is_empty() {
                     beat_lines.push(format_beat_line(
                         beat_lines.len() + 1,
@@ -255,7 +314,14 @@ fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
         }
     }
 
-    let lead = if !summary_txt.is_empty() { summary_txt } else { instr_txt };
+    let (lead, combined_lead) = match (summary_txt.is_empty(), instr_txt.is_empty()) {
+        (false, false) if summary_txt != instr_txt => {
+            (format!("{summary_txt}\n\n{instr_txt}"), true)
+        }
+        (false, _) => (summary_txt, false),
+        (true, false) => (instr_txt, false),
+        (true, true) => (String::new(), false),
+    };
     let has_other = !beat_lines.is_empty() || !soundscape_txt.is_empty() || !music_txt.is_empty();
     let mut sections = Vec::new();
     if !lead.is_empty() {
@@ -276,14 +342,42 @@ fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
     }
 
     let composed = sections.join("\n\n");
-    if !value_has_content(boxed.get(PROMPT)) && (!composed.is_empty() || !refs.is_empty()) {
-        let mut prompt_val = if refs.is_empty() {
-            Value::String(composed)
+    if !composed.is_empty() || !refs.is_empty() {
+        if let Some(existing) = boxed
+            .get(PROMPT)
+            .filter(|v| value_has_content(Some(v)))
+            .cloned()
+        {
+            let (merged, added) = merge_prompt(&existing, &composed, &refs);
+            if added {
+                boxed.set(PROMPT, merged);
+                let mut sources = Vec::new();
+                if had_summary { sources.push("`summary`"); }
+                if had_instr { sources.push("`instructions`"); }
+                if had_beats_content { sources.push("`beats`"); }
+                if had_soundscape { sources.push("`soundscape`"); }
+                if had_music { sources.push("`music`"); }
+                warnings.push(format!(
+                    "{}: already had `prompt`, so legacy {} text was appended to `prompt` to preserve it.",
+                    boxed.name,
+                    history::listing(&sources),
+                ));
+            }
         } else {
-            json!({ "text": composed, "references": refs })
-        };
-        end_trimmed(&mut prompt_val);
-        boxed.set(PROMPT, prompt_val);
+            let mut prompt_val = if refs.is_empty() {
+                Value::String(composed)
+            } else {
+                json!({ "text": composed, "references": refs })
+            };
+            end_trimmed(&mut prompt_val);
+            boxed.set(PROMPT, prompt_val);
+            if combined_lead {
+                warnings.push(format!(
+                    "{}: had both legacy `summary` and `instructions`, so both were preserved in `prompt`.",
+                    boxed.name,
+                ));
+            }
+        }
     }
 
     if has_beats && boxed.get("duration_s").is_none_or(Value::is_null) {

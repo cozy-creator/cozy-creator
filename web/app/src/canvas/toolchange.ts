@@ -4,7 +4,7 @@ import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoint
 import { fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
-import { mentionsIn, textsIn } from "./text"
+import { mentionsIn, rowsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
 
 // What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
@@ -25,39 +25,161 @@ export interface ToolStep {
   lost: string[]
 }
 
-const said = (value: unknown) => typeof value === "string" && value.trim() !== ""
-/** Where a box of `tool` holds its words, when it holds any: its main text (`mainText`), falling back to a held legacy
- *  `instructions` field if the canonical field is empty so tool swaps fold it into `prompt` instead of silently deleting it. */
-function wordsIn(fields: Fields, tool: Tool | undefined): string | undefined {
-  const field = mainText(tool ? tool.fields : fromFields(fields))?.field
-  if (field !== undefined && said(fields[field])) return field
-  if (said(fields.instructions)) return "instructions"
-  return undefined
+const LEGACY_H3_FIELDS = ["summary", "beats", "soundscape", "music"] as const
+const LEGACY_H3_SET: ReadonlySet<string> = new Set(LEGACY_H3_FIELDS)
+const H3_HEADERS = new Set([
+  "subject_definitions", "summary", "retention_analysis", "detailed_description",
+  "overall_soundscape", "non_diegetic_music", "integrated_multimodal_description",
+])
+
+const asObj = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+const promptTextOf = (value: unknown): string => {
+  if (typeof value === "string") return value.trim()
+  const text = asObj(value)?.text
+  return typeof text === "string" ? text.trim() : ""
 }
-/** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
-function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool): Fields {
-  const held = wordsIn(fields, from)
-  const reads = mainText(tool.fields)?.field ?? "prompt"
-  return held && held !== reads ? { [held]: null, [reads]: fields[held] } : {}
+const promptRefsOf = (value: unknown): unknown[] => {
+  const refs = asObj(value)?.references
+  return Array.isArray(refs) ? refs : []
+}
+const hasPromptContent = (value: unknown): boolean => promptTextOf(value) !== "" || promptRefsOf(value).length > 0
+
+function canonicalKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalKey).join(",")}]`
+  const obj = asObj(value)
+  if (!obj) return JSON.stringify(value)
+  return `{${Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${JSON.stringify(k)}:${canonicalKey(v)}`).join(",")}}`
+}
+
+function appendUniqueRefs(into: unknown[], items: readonly unknown[]): void {
+  const seen = new Set(into.map(canonicalKey))
+  for (const item of items) {
+    const key = canonicalKey(item)
+    if (!seen.has(key)) { seen.add(key); into.push(item) }
+  }
+}
+
+function mergePromptValues(existing: unknown, incomingText: string, incomingRefs: readonly unknown[]): unknown {
+  const existingText = promptTextOf(existing)
+  const refs: unknown[] = []
+  appendUniqueRefs(refs, promptRefsOf(existing))
+  appendUniqueRefs(refs, incomingRefs)
+  const incoming = incomingText.trim()
+  const merged = !existingText ? incoming : !incoming || incoming === existingText ? existingText : `${existingText}\n\n${incoming}`
+  return refs.length > 0 ? { text: merged, references: refs } : merged
+}
+
+function formatBeatLine(shotNum: number, startMs: number, desc: string): string {
+  const total = Math.max(0, Math.round(startMs))
+  const ts = `${String(Math.floor(total / 60_000)).padStart(2, "0")}:${String(Math.floor((total % 60_000) / 1_000)).padStart(2, "0")}.${String(total % 1_000).padStart(3, "0")}`
+  const match = /^(\[shot[ \t]+\d+\])([\s\S]*)$/i.exec(desc)
+  if (!match) return `[Shot ${shotNum}] At ${ts}, ${desc}`
+  const rest = match[2].trimStart()
+  if (/^at /i.test(rest)) return desc
+  return rest ? `${match[1]} At ${ts}, ${rest}` : `${match[1]} At ${ts}`
+}
+
+function startsWithH3Header(text: string): boolean {
+  const first = text.split("\n").find((line) => line.trim() !== "")?.trim()
+  if (!first) return false
+  const close = first.startsWith("[") ? first.indexOf("]") : -1
+  const token = close > 0 ? first.slice(1, close) : first.includes(":") ? first.slice(0, first.indexOf(":")) : ""
+  return token !== "" && H3_HEADERS.has(token.trim().toLowerCase().replace(/[\s-]+/g, "_"))
+}
+
+function composeLegacyH3(fields: Fields, foldKeys: readonly string[], includeInstructions: boolean): { text: string; refs: unknown[]; durationS?: number } {
+  const refs: unknown[] = []
+  const part = (key: string): string => {
+    if (!foldKeys.includes(key) && !(key === "instructions" && includeInstructions)) return ""
+    const value = fields[key]
+    if (value == null) return ""
+    appendUniqueRefs(refs, promptRefsOf(value))
+    return promptTextOf(value)
+  }
+  const [summaryTxt, instrTxt, soundscapeTxt, musicTxt] = [part("summary"), part("instructions"), part("soundscape"), part("music")]
+  const beatLines: string[] = []
+  let [totalDurS, cumulativeMs, hasBeats] = [0, 0, false]
+  if (foldKeys.includes("beats")) {
+    const beats = rowsIn(fields.beats)
+    if (beats.length > 0) {
+      hasBeats = true
+      for (const beat of beats) {
+        const durS = typeof beat.duration === "number" && Number.isFinite(beat.duration) && beat.duration >= 0 ? beat.duration : 15
+        if (beat.description != null) {
+          appendUniqueRefs(refs, promptRefsOf(beat.description))
+          const desc = promptTextOf(beat.description)
+          if (desc) beatLines.push(formatBeatLine(beatLines.length + 1, cumulativeMs, desc))
+        }
+        cumulativeMs += durS * 1_000
+        totalDurS += durS
+      }
+    }
+  }
+  const lead = summaryTxt && instrTxt && summaryTxt !== instrTxt ? `${summaryTxt}\n\n${instrTxt}` : summaryTxt || instrTxt
+  const hasOther = beatLines.length > 0 || Boolean(soundscapeTxt) || Boolean(musicTxt)
+  const sections: string[] = []
+  if (lead) sections.push(!hasOther || startsWithH3Header(lead) ? lead : `summary:\n${lead}`)
+  if (beatLines.length > 0) sections.push(`detailed_description:\n${beatLines.join("\n")}`)
+  if (soundscapeTxt) sections.push(`overall_soundscape:\n${soundscapeTxt}`)
+  if (musicTxt) sections.push(`non_diegetic_music:\n${musicTxt}`)
+  return { text: sections.join("\n\n"), refs, durationS: hasBeats ? Math.min(15, Math.max(5, Math.round(totalDurS))) : undefined }
 }
 
 /**
- * Migrates the Original prompt across primary prompt field names (and folds any held legacy `instructions`
- * into the target primary prompt field) whenever `fromField !== toField`, `fromVal` is a non-empty string,
- * and `toVal` is empty/unset. Clears `[fromField]: null` so it never lingers as a read-only `HeldLine`,
- * and never touches `enhanced`.
+ * Moves/folds a box's primary text and any unmigrated legacy prompt fields (`instructions`,
+ * MiniMax-H3 `summary`/`beats`/`soundscape`/`music`) into `toField` without dropping existing
+ * content. Clears folded source keys to `null` while leaving fields declared by `targetAsks` intact.
+ */
+function promptTransfer(fields: Fields, from: Tool | undefined, toField: string, targetAsks?: ReadonlySet<string>, overrideFromPrimary?: string): Fields {
+  const fromPrimary = overrideFromPrimary ?? mainText(from ? from.fields : fromFields(fields))?.field
+  const foldH3 = LEGACY_H3_FIELDS.filter((key) => key !== toField && !targetAsks?.has(key) && key in fields && fields[key] != null)
+  const foldInstructions = toField !== "instructions" && !targetAsks?.has("instructions") && "instructions" in fields && fields.instructions != null
+  const out: Fields = {}
+  let current: unknown = hasPromptContent(fields[toField]) ? fields[toField] : undefined
+  let changed = false
+
+  const mergeIn = (text: string, refs: readonly unknown[]) => {
+    if (!text && refs.length === 0) return
+    const next = current !== undefined ? mergePromptValues(current, text, refs) : refs.length > 0 ? { text, references: [...refs] } : text
+    if (current === undefined || canonicalKey(next) !== canonicalKey(current)) { current = next; changed = true }
+  }
+
+  if (fromPrimary && fromPrimary !== toField && fromPrimary !== "instructions" && !LEGACY_H3_SET.has(fromPrimary) && fields[fromPrimary] != null && !targetAsks?.has(fromPrimary)) {
+    if (hasPromptContent(fields[fromPrimary])) mergeIn(promptTextOf(fields[fromPrimary]), promptRefsOf(fields[fromPrimary]))
+    out[fromPrimary] = null
+  }
+  if (foldH3.length > 0) {
+    const composed = composeLegacyH3(fields, foldH3, foldInstructions)
+    mergeIn(composed.text, composed.refs)
+    for (const key of foldH3) out[key] = null
+    if (foldInstructions) out.instructions = null
+    if (composed.durationS !== undefined) {
+      if (targetAsks?.has("duration_s") && fields.duration_s == null) out.duration_s = composed.durationS
+      else if (targetAsks?.has("duration") && fields.duration == null) out.duration = composed.durationS
+    }
+  } else if (foldInstructions) {
+    if (hasPromptContent(fields.instructions)) mergeIn(promptTextOf(fields.instructions), promptRefsOf(fields.instructions))
+    out.instructions = null
+  }
+  if (changed && current !== undefined) out[toField] = current
+  return out
+}
+
+/** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
+function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFromPrimary?: string): Fields {
+  const reads = mainText(tool.fields)?.field ?? "prompt"
+  return promptTransfer(fields, from, reads, new Set(tool.fields.map((field) => field.field)), overrideFromPrimary)
+}
+
+/**
+ * Migrates the Original prompt across primary prompt field names and folds any unmigrated legacy
+ * prompt fields (`instructions`, MiniMax-H3 `summary`/`beats`/`soundscape`/`music`) into the target
+ * primary prompt field without silently dropping existing text. Clears folded source keys to `null`
+ * so they never linger as read-only `HeldLine`s, and never touches `enhanced`.
  */
 export function migratePromptField(fields: Fields, from: Tool | undefined, to: Tool | undefined): Fields {
-  if (!to) return {}
-  const fromField = wordsIn(fields, from)
-  const toField = mainText(to.fields)?.field ?? "prompt"
-  if (!fromField || fromField === toField) return {}
-  const fromVal = fields[fromField]
-  const toVal = fields[toField]
-  if (said(fromVal) && !said(toVal)) {
-    return { [toField]: fromVal, [fromField]: null }
-  }
-  return {}
+  return to ? wordsTo(fields, from, to) : {}
 }
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
@@ -98,10 +220,14 @@ export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string
   const field = readsFrom(tool, kind, able)
   if (field?.type === "slot") return fields[field.field] === undefined ? { [field.field]: own } : {}
   if (!field) return {}
-  const words = typeof fields[field.field] === "string" ? (fields[field.field] as string) : ""
+  const existing = fields[field.field]
+  const words = typeof existing === "string" ? existing : promptTextOf(existing)
+  const refs = promptRefsOf(existing)
   const plain = own.replace(/^<edit:/i, "<")
   const edit = plain.replace(/^</, "<edit:")
-  return words.includes(own) || words.includes(plain) || words.includes(edit) ? {} : { [field.field]: words ? `${own} ${words}` : own }
+  if (words.includes(own) || words.includes(plain) || words.includes(edit)) return {}
+  const nextText = words ? `${own} ${words}` : own
+  return { [field.field]: refs.length > 0 ? { text: nextText, references: refs } : nextText }
 }
 
 /** Whether `tool`, let go on a box of another kind, makes a new box of its own kind beside it that reads it (Calcifer's `reads`, xs-204): an LLM on a
@@ -132,11 +258,22 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const target = readsFrom(tool, asset.kind)
     const hasEdit = textsIn(fields).flatMap(mentionsIn).some(isEditMention)
     const own = target?.type === "slot" || hasEdit ? `<self.${number}>` : `<edit:self.${number}>`
-    const words = startsFrom(tool, asset.kind, fields, own)
-    back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
-    return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, node_kind: tool.makes }, back, lost: [] }
+    const migrated = wordsTo(fields, undefined, tool, "prompt")
+    const hasMigrated = Object.keys(migrated).length > 0
+    const words = startsFrom(tool, asset.kind, hasMigrated ? { ...fields, ...migrated } : fields, own)
+    const sentFields: Fields = hasMigrated
+      ? { ...initial, ...migrated, ...words, node_kind: tool.makes }
+      : { ...initial, node_kind: tool.makes }
+    const shown = Object.fromEntries(
+      Object.entries({ ...fields, ...initial, ...migrated, ...words, node_kind: tool.makes }).filter(([, value]) => value !== null),
+    )
+    back.fields = {
+      ...back.fields,
+      ...Object.fromEntries(Object.keys({ ...migrated, ...words }).map((field) => [field, fields[field] ?? null])),
+    }
+    return { row: { ...row, ...numbered, fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
   }
-  // A swap: what the new tool asks of keeps, and so do its words, in the field it reads them from.
+  // A swap: what the new tool asks of keeps, and so do its words (including any unmigrated legacy fields), in the field it reads them from.
   const asks = new Set(tool.fields.map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
   const send: Fields = { ...initial, node_kind: tool.makes }
@@ -149,33 +286,48 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   return { row: { ...row, fields: shown }, tool: tool.id, fields: send, back, lost }
 }
 
-/** Its tool coming off leaves the box's kind and its words: where `from`, that tool, held them, or on a box of words as its text. */
+/** Its tool coming off leaves the box's kind and its words: where `from`, that tool, held them (folding any legacy fields into `prompt`), or on a box of words as its text. */
 export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined): ToolStep {
-  const words = wordsIn(fields, from)
-  const target = words === "instructions" ? "prompt" : words
-  // Named in what's sent, they stay as the rest of what the tool asked goes (folding legacy `instructions` into `prompt`).
+  const primary = mainText(from ? from.fields : fromFields(fields))?.field
+  const target =
+    asset.kind === "text"
+      ? "text"
+      : !primary || primary === "instructions" || LEGACY_H3_SET.has(primary)
+        ? "prompt"
+        : primary
+  const transferred = promptTransfer(fields, from, target)
+  const finalWords = target in transferred ? transferred[target] : fields[target]
+  const hasWords = hasPromptContent(finalWords)
+  // Named in what's sent, they stay as the rest of what the tool asked goes (folding legacy fields into `prompt`/`text`).
   const kept: Fields =
-    words && target && asset.kind !== "text"
-      ? target === words
-        ? { [words]: fields[words] }
-        : { [target]: fields[words], [words]: null }
-      : {}
-  const shownKept: Fields = words && target && asset.kind !== "text" ? { [target]: fields[words] } : {}
-  const own = { ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))), ...shownKept, node_kind: asset.kind }
+    asset.kind !== "text"
+      ? { ...transferred, ...(hasWords ? { [target]: finalWords } : {}) }
+      : { ...transferred, ...(hasWords && !(target in transferred) ? { text: finalWords } : {}) }
+  const shownKept: Fields = hasWords && asset.kind !== "text" ? { [target]: finalWords } : {}
+  const own = {
+    ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))),
+    ...shownKept,
+    node_kind: asset.kind,
+  }
   const gone = Object.keys(fields).filter((field) => !OWN.includes(field))
-  const back = {
+  const back: ToolStep["back"] = {
     row: rowBack(asset),
     tool: asset.tool ?? "",
     fields: {
-      ...(target && words && target !== words && asset.kind !== "text" ? { [target]: fields[target] ?? null } : {}),
+      ...Object.fromEntries(Object.keys(kept).map((field) => [field, fields[field] ?? null])),
       ...Object.fromEntries(gone.map((field) => [field, fields[field]])),
       node_kind: fields.node_kind ?? null,
     },
   }
   if (holdsPictures(asset)) return { row: { tool: undefined, standing: "current", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
   if (asset.kind !== "text") return { row: { tool: undefined, kind: asset.kind, noun: asset.noun, standing: "missing", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
-  const text: Fields = words ? { [words]: null, text: fields[words] } : {}
-  return { row: { tool: undefined, kind: "text", noun: "version", standing: "current", fields: { ...own, text: words ? fields[words] : "" } }, tool: "", fields: text, back: { ...back, fields: { ...back.fields, text: null } }, lost: [] }
+  return {
+    row: { tool: undefined, kind: "text", noun: "version", standing: "current", fields: { ...own, text: hasWords ? finalWords : "" } },
+    tool: "",
+    fields: kept,
+    back: { ...back, fields: { ...back.fields, text: fields.text ?? null } },
+    lost: [],
+  }
 }
 
 /** What a tool can't use, in words. */
