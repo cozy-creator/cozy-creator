@@ -27,11 +27,17 @@ pub(crate) mod metal_ggml;
 mod tokenizer_regex;
 mod v1;
 
+pub mod author;
 pub mod exec;
 pub mod toolkit;
+pub use author::{
+    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
+    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
+    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
+};
 pub use exec::{
-    CompiledPlan, ExecTarget, GraphBuilder, HardwareBudget, OomStepDownRunner, OpGraph, PlanLadder,
-    ResidencyMode,
+    CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
+    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
