@@ -1472,7 +1472,7 @@ struct StreamedBlockPlan {
 }
 
 struct ExplicitSlotState {
-    weight_slot_name: String,
+    weight: WeightRef,
     slot_ref: SlotRef,
     free_event: Option<EventId>,
     last_reader_node: Option<usize>,
@@ -1565,7 +1565,7 @@ fn emit_two_stream_schedule(
                     .op
                     .weight_refs()
                     .iter()
-                    .any(|w| w.slot == weight.slot)
+                    .any(|w| *w == weight)
                 {
                     last_reader = Some(next_idx);
                 }
@@ -1656,7 +1656,7 @@ fn emit_two_stream_schedule(
                 explicit_slots.insert(
                     *slot,
                     ExplicitSlotState {
-                        weight_slot_name: weight.slot.clone(),
+                        weight: weight.clone(),
                         slot_ref,
                         free_event,
                         last_reader_node: last_reader,
@@ -1760,7 +1760,7 @@ fn emit_two_stream_schedule(
                     if !state.freed
                         && node_weights
                             .iter()
-                            .any(|w| w.slot == state.weight_slot_name)
+                            .any(|w| **w == state.weight)
                     {
                         matched_explicit_slot = Some(slot_id);
                         break;
@@ -1870,7 +1870,7 @@ fn emit_tiled_two_stream_schedule(
                     .op
                     .weight_refs()
                     .iter()
-                    .any(|w| w.slot == weight.slot)
+                    .any(|w| *w == weight)
                 {
                     last_reader = Some(next_idx);
                 }
@@ -2018,7 +2018,7 @@ fn emit_tiled_two_stream_schedule(
                     explicit_slots.insert(
                         *slot,
                         ExplicitSlotState {
-                            weight_slot_name: weight.slot.clone(),
+                            weight: weight.clone(),
                             slot_ref,
                             free_event,
                             last_reader_node: last_reader,
@@ -2122,7 +2122,7 @@ fn emit_tiled_two_stream_schedule(
                         if !state.freed
                             && node_weights
                                 .iter()
-                                .any(|w| w.slot == state.weight_slot_name)
+                                .any(|w| **w == state.weight)
                         {
                             matched_explicit_slot = Some(slot_id);
                             break;
@@ -2201,4 +2201,62 @@ fn emit_tiled_two_stream_schedule(
     });
 
     Ok(schedule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::check::verify_schedule;
+    use crate::exec::graph::{DType, GraphBuilder, PrecisionReq, TensorDesc, WeightEncoding};
+
+    #[test]
+    fn staged_weights_bind_to_the_slot_holding_that_tensor() {
+        // Two tensors of one component, staged into different slots: binding by component name
+        // read `a.weight` for `use_b`, and the builder also pinned both staged tensors.
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![2, 4], DType::F32));
+        let a = WeightRef::new("transformer", "a.weight", 64, WeightEncoding::F32);
+        let b = WeightRef::new("transformer", "b.weight", 64, WeightEncoding::F32);
+        gb.weight_h2d("stage_a", a.clone(), SlotId(0));
+        gb.weight_h2d("stage_b", b.clone(), SlotId(1));
+        let ya = gb.linear("use_a", x, 4, 4, a.clone(), None, PrecisionReq::strict_f32());
+        let yb = gb.linear("use_b", ya, 4, 4, b.clone(), None, PrecisionReq::strict_f32());
+        gb.mark_output(yb);
+        let graph = gb.finish().expect("graph");
+        assert!(graph.pinned_weights.is_empty(), "staged tensors must not be pinned");
+        assert_eq!(graph.pinned_weight_bytes, 0);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan");
+        let plan = ladder.primary().expect("tier 0");
+        let mut staged: BTreeMap<SlotRef, Vec<WeightRef>> = BTreeMap::new();
+        let mut bound: BTreeMap<String, (SlotRef, Vec<WeightRef>)> = BTreeMap::new();
+        for op in &plan.schedule {
+            match op {
+                ScheduleOp::WeightH2D { slot, weights, .. } => {
+                    staged.insert(*slot, weights.clone());
+                }
+                ScheduleOp::ComputeNode {
+                    node_id,
+                    weight_slot: Some(slot),
+                    ..
+                } => {
+                    let node = graph.node(*node_id).expect("node");
+                    bound.insert(node.name.clone(), (*slot, staged[slot].clone()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(bound["use_a"].0.slot, SlotId(0));
+        assert_eq!(bound["use_a"].1, vec![a]);
+        assert_eq!(bound["use_b"].0.slot, SlotId(1));
+        assert_eq!(bound["use_b"].1, vec![b]);
+        verify_schedule(&graph, plan).expect("identity-bound schedule verifies");
+    }
 }

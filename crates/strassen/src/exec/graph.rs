@@ -1725,6 +1725,8 @@ pub struct GraphBuilder {
     blocks: Vec<BlockSummary>,
     open_blocks: Vec<OpenBlock>,
     pinned_weights: BTreeMap<(String, String), WeightRef>,
+    /// `(slot, key)` of tensors an explicit `WeightH2D` stages; consumers read them from the slot.
+    staged_weights: BTreeSet<(String, String)>,
     errors: Vec<String>,
 }
 
@@ -1936,9 +1938,18 @@ impl GraphBuilder {
             .collect();
 
         // Register weight references into either the open block or the pinned non-block set.
-        // Explicit `WeightH2D` nodes stage weights dynamically into a slot rather than pinning them.
-        if !matches!(op, OpKind::WeightH2D { .. }) {
-            let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
+        // Tensors an explicit `WeightH2D` staged live in that slot, so they are neither pinned nor
+        // streamed with the block.
+        if let OpKind::WeightH2D { weight, .. } = &op {
+            self.staged_weights
+                .insert((weight.slot.clone(), weight.key.clone()));
+        } else {
+            let weights: Vec<WeightRef> = op
+                .weight_refs()
+                .into_iter()
+                .filter(|w| !self.staged_weights.contains(&(w.slot.clone(), w.key.clone())))
+                .cloned()
+                .collect();
             if let Some(open) = self.open_blocks.last_mut() {
                 for w in weights {
                     open.weights.entry((w.slot.clone(), w.key.clone())).or_insert(w);
