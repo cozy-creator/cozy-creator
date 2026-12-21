@@ -791,7 +791,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
                 id: format!("take-{number}"), number, inputs: inputs.clone(), tool: Some(k6.into()),
                 files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
                 // Legacy versions captured every inherited field, even one the binder ignored.
-                fields: Some(if number == 1 { doc.inputs_of(i) } else { doc.authoring_fields(i) }), ..Default::default()
+                fields: Some(if number == 1 { doc.assets[i].inputs.clone() } else { doc.authoring_fields(i) }), ..Default::default()
             };
             folder.update_lock(|lock| lock.asset_mut("piano", "video").list(version)).unwrap();
             inputs
@@ -804,7 +804,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
         let past_key = past.stand(&folder.lock().unwrap())[0].inputs.clone().unwrap();
         folder.update_lock(|lock| lock.asset_mut("piano", "video").discarded.push(Version {
             id: "past".into(), number: 3, inputs: past_key.clone(), tool: Some(k6.into()),
-            fields: Some(past.inputs_of(0)), ..Default::default()
+            fields: Some(past.assets[0].inputs.clone()), ..Default::default()
         })).unwrap();
         migrate::on_open(&folder).unwrap();
         let doc = Doc::load(&folder).unwrap();
