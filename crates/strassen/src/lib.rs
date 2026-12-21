@@ -29,7 +29,11 @@ mod v1;
 
 pub mod author;
 pub mod exec;
+pub mod prelude;
 pub mod toolkit;
+
+#[doc(hidden)]
+pub use cozy_plugin_spec;
 pub use author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
     CheckpointWeightStore, CompiledForward, ComputeHost, DiffusionRunConfig, ExecReceipt,
@@ -65,45 +69,6 @@ pub use crate::yield_gate::{
     StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
     YieldWaitOutcome,
 };
-
-/// Convenient prelude of core `strassen` types and traits.
-pub mod prelude {
-    pub use crate::adapter::{
-        AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
-        SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
-    };
-    pub use crate::chunking::{ChunkBudget, StripePlan};
-    pub use crate::ctx::{Scope, StepCtx};
-    pub use crate::custom_kernel::{
-        CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
-    };
-    pub use crate::dist::{SequenceShard, UlyssesScratch};
-    pub use crate::engine::{Engine, EngineConfig};
-    pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
-    pub use crate::internal::kernels::{QuantLane, SmArch};
-    pub use crate::model::RunCallbacks;
-    pub use crate::nn::{PrefixKvCache, PrefixKvCacheSpec, PrefixKvPlacement};
-    pub use crate::tensor::{DType, Layout, Tensor};
-    pub use crate::toolkit::diffusion::{
-        CfgArgs, DiffusionSolver, DpmPlusPlus2M, Euler, EulerAncestral, FlashSampler,
-        FlowMatchEuler, FlowMatchShift, PredictionKind, SchedulerSpec, SdxlSigmaSpacing, ShiftLaw,
-        SigmaScheduleSpec, SolverKind, TimestepSchedule, UniPc, cfg_blend_f32,
-        cfg_blend_f32_or_bf16, img2img_init, sinusoidal_timestep_embedding,
-    };
-    pub use crate::toolkit::graph_cache::{
-        ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,
-    };
-    pub use crate::toolkit::noise::Noise;
-    pub use crate::toolkit::{VMM_PAGE_GRANULARITY_BYTES, round_up_vmm_page};
-    pub use crate::weights::{
-        PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
-    };
-    pub use crate::yield_gate::{
-        StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
-        YieldWaitOutcome,
-    };
-    pub use crate::{Error, Result};
-}
 
 /// Internal low-level runtime, FFI, and v0 compatibility modules.
 ///

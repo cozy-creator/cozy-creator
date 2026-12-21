@@ -6,8 +6,7 @@
 
 use std::sync::Arc;
 
-use strassen::nn;
-use strassen::prelude::*;
+use strassen::{Engine, QuantLane, Result, SmArch, StepCtx, Tensor, WeightLoader, nn};
 
 struct Mlp {
     fc1: nn::Linear,
