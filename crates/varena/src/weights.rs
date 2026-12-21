@@ -2066,6 +2066,11 @@ impl Drop for FillSession {
 // Belady LoopPlan & Background Lookahead Worker
 // ---------------------------------------------------------------------------
 
+/// Blocks the lookahead worker fills ahead of the block in use. A plan's prefix keeps
+/// `AHEAD_DEPTH + 1` stream slots free (the pinned block plus its prefetch), so prefetch always
+/// finds a tail victim and never needs Rung 3 when the plan fits.
+pub(crate) const AHEAD_DEPTH: usize = 1;
+
 struct LoopPhase {
     name: String,
     group_id: u64,
@@ -2162,7 +2167,9 @@ impl LoopPlan {
             .find(|p| p.name == name)
             .ok_or(Error::Invalid("unknown phase in LoopPlan"))?;
         let ids: Vec<u64> = phase.regions.iter().map(|r| r.id()).collect();
-        Ok(self.manager.pin_loop_prefix(&ids, budget_bytes))
+        Ok(self
+            .manager
+            .pin_loop_prefix_with_stream_slots(&ids, budget_bytes, AHEAD_DEPTH + 1))
     }
 
     /// Activate phase `name` on this plan's [`GpuMemoryManager`].
@@ -2190,7 +2197,7 @@ impl LoopPlan {
                     phase.group_id,
                     &phase.regions,
                     available_weight_budget,
-                    1,
+                    AHEAD_DEPTH + 1,
                 );
             }
         }
@@ -2231,7 +2238,7 @@ impl LoopPlan {
         Some(dist)
     }
 
-    /// Return the next unmapped region up to 4 positions ahead of `region_id` in `phase_idx`.
+    /// Return the next unmapped region up to [`AHEAD_DEPTH`] positions ahead of `region_id`.
     pub(crate) fn next_upcoming_after(
         &self,
         phase_idx: usize,
@@ -2243,7 +2250,7 @@ impl LoopPlan {
         if len <= 1 {
             return None;
         }
-        let horizon = 4.min(len - 1);
+        let horizon = AHEAD_DEPTH.min(len - 1);
         for step in 1..=horizon {
             let idx = (pos + step) % len;
             let cand = &phase.regions[idx];
@@ -2368,6 +2375,14 @@ impl AheadWorker {
     pub(crate) fn has_running_or_wanted(&self) -> bool {
         let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.running.is_some() || slot.wanted.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_settled(&self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.running.is_some() || slot.wanted.is_some() {
+            slot = self.settled.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub(crate) fn stop_and_wait_for_ids(&self, ids: &BTreeSet<u64>) {
