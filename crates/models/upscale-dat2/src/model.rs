@@ -21,7 +21,7 @@ use strassen::author::{
 };
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner,
-    TensorDesc, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::model::{NoopCallbacks, RunCallbacks};
 use strassen::weights::WeightLoader;
@@ -832,7 +832,7 @@ impl Dat2Model {
 
         let budget = hardware_budget_for_engine(self.backend.engine(), vram_cap);
         let ladder =
-            compile_plan_ladder(&graph, self.backend.target(), &budget).map_err(|e| Error::Runtime(e.to_string()))?;
+            strassen::author::compile_plan_for(&graph, &self.backend, &budget).map_err(|e| Error::Runtime(e.to_string()))?;
         let mut inputs = BTreeMap::new();
         inputs.insert(
             graph.inputs[0],

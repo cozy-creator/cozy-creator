@@ -27,7 +27,7 @@ use strassen::exec::{
     AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
     GraphFingerprint, HardwareBudget, LiveBackendConfig, LiveBackendStats, OomStepDownRunner,
     OpGraph, OpKind, PlanLadder, ResidencyMode, StateKind, StepDownAttempt, StepDownOutcome,
-    StepDownReceipt, TensorDesc, ValId, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    StepDownReceipt, TensorDesc, ValId, WeightByteSource, WeightEncoding,
 };
 use strassen::model::RunCallbacks;
 use strassen::models::BlockGroupKind;
@@ -1314,7 +1314,7 @@ impl QwenImage2Pipeline {
             record_timestep_graph(&cfg, DType::Bf16, &effective_adapters, self.store.as_ref())
                 .map_err(map_author_err)?;
         let timestep_ladder =
-            compile_plan_ladder(&timestep_graph, self.timestep_backend.target(), &hw_budget)
+            strassen::author::compile_plan_for(&timestep_graph, &self.timestep_backend, &hw_budget)
                 .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
 
         let mut cached_prefix = (!opts.bypass_prefix_cache)
@@ -1540,7 +1540,7 @@ impl QwenImage2Pipeline {
         if let Some(ladder) = self.plan_cache.get(&key) {
             return Ok((ladder.clone(), true));
         }
-        let ladder = compile_plan_ladder(graph, self.backend.target(), hw_budget)
+        let ladder = strassen::author::compile_plan_for(graph, &self.backend, hw_budget)
             .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
         self.plan_cache.insert(key, ladder.clone());
         Ok((ladder, false))
