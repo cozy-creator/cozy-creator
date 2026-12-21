@@ -29,13 +29,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId, WeightEncoding,
-    WeightRef,
+    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc, ValId,
+    WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
-    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, state_vmm_bytes, tiled_tensor_desc,
 };
 
 /// Classification of an overlapping arena byte-range hazard.
@@ -55,6 +55,15 @@ pub enum AliasHazard {
 /// Typed schedule-verification failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckError {
+    #[error("state {state} needs a {required_bytes} B reservation")]
+    MissingStateReservation { state: StateId, required_bytes: u64 },
+    #[error("node {node_id} uses state {state} version {found}, expected {expected:?}")]
+    StaleStateVersion {
+        node_id: NodeId,
+        state: StateId,
+        expected: Option<u64>,
+        found: u64,
+    },
     #[error("plan graph fingerprint {actual} does not match graph fingerprint {expected}")]
     GraphFingerprintMismatch {
         expected: GraphFingerprint,
@@ -361,6 +370,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut has_pinned_non_block_res = false;
     let mut pinned_block_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
     let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
+    let mut state_backing: BTreeMap<StateId, u64> = BTreeMap::new();
 
     for res in &plan.vmm_reservations {
         if !seen_handles.insert(res.handle_id) {
@@ -415,6 +425,59 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     });
                 }
             }
+            VmmHandleRole::State(state) => {
+                if state_backing.insert(state, res.aligned_bytes).is_some() {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: format!("duplicate State({state}) reservation"),
+                    });
+                }
+            }
+        }
+    }
+
+    // Every declared state has its own reservation, and compute reads only its live version.
+    for state in &graph.states {
+        let required_bytes = state_vmm_bytes(state).map_err(|e| CheckError::InvalidVmmReservation {
+            context: e.to_string(),
+        })?;
+        if state_backing.get(&state.id).copied().unwrap_or(0) < required_bytes {
+            return Err(CheckError::MissingStateReservation {
+                state: state.id,
+                required_bytes,
+            });
+        }
+    }
+    let mut live_version: BTreeMap<StateId, u64> =
+        graph.states.iter().map(|s| (s.id, s.initial_version)).collect();
+    for op in &plan.schedule {
+        let ScheduleOp::ComputeNode { node_id, .. } = op else {
+            continue;
+        };
+        let Some(node) = graph.node(*node_id) else {
+            continue;
+        };
+        for used in &node.state_in {
+            let expected = live_version.get(&used.state).copied();
+            if expected != Some(used.version) {
+                return Err(CheckError::StaleStateVersion {
+                    node_id: *node_id,
+                    state: used.state,
+                    expected,
+                    found: used.version,
+                });
+            }
+        }
+        for produced in &node.state_out {
+            let current = live_version.get(&produced.state).copied();
+            if current.is_none_or(|v| produced.version <= v) {
+                return Err(CheckError::StaleStateVersion {
+                    node_id: *node_id,
+                    state: produced.state,
+                    expected: current.map(|v| v + 1),
+                    found: produced.version,
+                });
+            }
+            live_version.insert(produced.state, produced.version);
         }
     }
 
@@ -1703,4 +1766,98 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         slots_verified: copy_slots.len(),
         peak_verified_arena_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::graph::{
+        AttentionMask, AttentionParams, DType, GraphBuilder, PrecisionReq, StateKind,
+    };
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+    const MIB: u64 = 1 << 20;
+
+    /// Two independent attention steps that both append to one 8 MiB KV cache (v0 -> v1 -> v2).
+    fn kv_graph() -> (OpGraph, StateId) {
+        let mut gb = GraphBuilder::new();
+        let desc = TensorDesc::contiguous(vec![1, 16, 2, 64], DType::Bf16);
+        let (q, k, v) = (gb.input("q", desc.clone()), gb.input("k", desc.clone()), gb.input("v", desc));
+        let cache = TensorDesc::contiguous(vec![1, 4096, 8, 128], DType::Bf16);
+        let kv = gb.declare_state("kv_cache", StateKind::KvCache, cache);
+        let params = AttentionParams {
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 64,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+        for step in 0..2 {
+            let out = gb.attention(
+                format!("step{step}"),
+                q,
+                k,
+                v,
+                params.clone(),
+                PrecisionReq::exact_dense(),
+                &[kv],
+                &[kv],
+            );
+            gb.mark_output(out);
+        }
+        (gb.finish().expect("graph"), kv)
+    }
+
+    fn plan(graph: &OpGraph) -> CompiledPlan {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(graph, crate::exec::ExecTarget::CpuRef, &budget).unwrap();
+        ladder.primary().expect("tier 0").clone()
+    }
+
+    #[test]
+    fn kv_cache_is_reserved_and_charged_to_the_plan() {
+        let (graph, kv) = kv_graph();
+        let plan = plan(&graph);
+        let state = plan.vmm_reservations.iter().find(|r| r.role == VmmHandleRole::State(kv));
+        assert_eq!(state.expect("KV cache reservation").aligned_bytes, 8 * MIB);
+        assert!(plan.peak_total_vram_bytes >= plan.arena.vmm_window_bytes + 8 * MIB);
+        verify_schedule(&graph, &plan).expect("planned schedule verifies");
+
+        let mut unreserved = plan.clone();
+        unreserved.vmm_reservations.retain(|r| r.role != VmmHandleRole::State(kv));
+        assert!(matches!(
+            verify_schedule(&graph, &unreserved),
+            Err(CheckError::MissingStateReservation { required_bytes, .. }) if required_bytes == 8 * MIB
+        ));
+    }
+
+    #[test]
+    fn checker_rejects_reading_a_stale_state_version() {
+        // The steps share no data, so only the state versions order them.
+        let (graph, kv) = kv_graph();
+        let mut swapped = plan(&graph);
+        let compute: Vec<usize> = swapped
+            .schedule
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, ScheduleOp::ComputeNode { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        swapped.schedule.swap(compute[0], compute[1]);
+        match verify_schedule(&graph, &swapped) {
+            Err(CheckError::StaleStateVersion {
+                state,
+                expected,
+                found,
+                ..
+            }) => assert_eq!((state, expected, found), (kv, Some(0), 1)),
+            other => panic!("expected StaleStateVersion, got {other:?}"),
+        }
+    }
 }

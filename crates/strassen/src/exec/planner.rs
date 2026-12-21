@@ -29,8 +29,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId,
-    WeightRef,
+    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, SlotId, StateDecl, StateId, TensorDesc,
+    ValId, WeightRef,
 };
 use crate::exec::kernels::{
     ExecTarget, KERNEL_TABLE, KernelChoice, PlanError, select_kernels_for_graph,
@@ -517,6 +517,8 @@ pub enum VmmHandleRole {
     PinnedNonBlockWeights,
     PinnedBlock(BlockId),
     RingSlot(SlotId),
+    /// One request-lifetime buffer per declared mutable state (KV cache, recurrent state).
+    State(StateId),
 }
 
 /// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
@@ -892,6 +894,15 @@ pub fn select_lookahead_residency_mode(
     })
 }
 
+/// VMM-rounded bytes of one declared state buffer.
+pub fn state_vmm_bytes(state: &StateDecl) -> Result<u64, PlanError> {
+    let bytes = state
+        .desc
+        .byte_len()
+        .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+    round_vmm_window(bytes)
+}
+
 fn compute_tier_peak_vram(
     arena_vmm: u64,
     pinned_non_block_vmm: u64,
@@ -997,6 +1008,12 @@ pub fn plan_residency_ladder(
         explicit_slots_total_vmm =
             checked_add_u64(explicit_slots_total_vmm, aligned, "explicit WeightH2D slot VMM")?;
     }
+    // Mutable state (KV cache, recurrent state) lives for the whole request: every tier reserves it.
+    let mut fixed_reserved_vmm = explicit_slots_total_vmm;
+    for state in &graph.states {
+        fixed_reserved_vmm =
+            checked_add_u64(fixed_reserved_vmm, state_vmm_bytes(state)?, "state VMM")?;
+    }
 
     // Build REAL physically-tiled `ArenaLayout` candidates (never divide the untiled estimate).
     let mut tiled_candidates: Vec<(usize, ArenaLayout, Vec<RowTile>)> = Vec::new();
@@ -1022,8 +1039,8 @@ pub fn plan_residency_ladder(
             pinned_non_block_vmm,
             "min_floor + pinned",
         )?,
-        explicit_slots_total_vmm,
-        "min_floor + explicit_slots",
+        fixed_reserved_vmm,
+        "min_floor + explicit_slots + states",
     )?;
 
     if min_floor_bytes > cap {
@@ -1039,8 +1056,8 @@ pub fn plan_residency_ladder(
     let num_blocks = graph.blocks.len();
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
-        explicit_slots_total_vmm,
-        "arena + pinned + explicit_slots",
+        fixed_reserved_vmm,
+        "arena + pinned + explicit_slots + states",
     )?;
 
     let mut plans: Vec<CompiledPlan> = Vec::new();
@@ -1083,7 +1100,7 @@ pub fn plan_residency_ladder(
         let peak_total = compute_tier_peak_vram(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
-            explicit_slots_total_vmm,
+            fixed_reserved_vmm,
             &block_vmm_bytes,
             pinned_prefix,
             effective_ring_slots,
@@ -1411,6 +1428,17 @@ fn build_compiled_plan(
             vmm_reservations.push(VmmReservation {
                 handle_id: next_handle,
                 role: VmmHandleRole::RingSlot(slot_id),
+                aligned_bytes: aligned,
+            });
+            next_handle += 1;
+        }
+    }
+    for state in &graph.states {
+        let aligned = state_vmm_bytes(state)?;
+        if aligned > 0 {
+            vmm_reservations.push(VmmReservation {
+                handle_id: next_handle,
+                role: VmmHandleRole::State(state.id),
                 aligned_bytes: aligned,
             });
             next_handle += 1;
