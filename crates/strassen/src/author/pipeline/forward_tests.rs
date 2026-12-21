@@ -95,3 +95,33 @@ fn one_recording_replays_fresh_inputs_and_retains_result_aliases() {
     assert!(matches!(pass.run(&[[0u8; 8]]), Err(AuthorError::Cancelled)));
     assert_eq!(host.backend().prepare_count(), 2);
 }
+
+#[test]
+fn aliased_results_keep_graph_positions_after_replay_and_host_drop() {
+    let run = || {
+        let mut host = LocalComputeHost::new(spec(), crate::exec::CpuRefBackend::new());
+        let mut req = Request::new(&mut host);
+        let mut pass = req
+            .record(
+                &[("x", TensorDesc::contiguous(vec![1], DType::F32))],
+                &MemoryWeightResolver::new(),
+                |net, inputs| {
+                    let first = net.scale(inputs[0], 2.)?;
+                    let second = net.scale(inputs[0], 3.)?;
+                    Ok(vec![second, second, first])
+                },
+            )
+            .unwrap();
+        let a = pass.run(&[2f32.to_le_bytes()]).unwrap();
+        let b = pass.run(&[5f32.to_le_bytes()]).unwrap();
+        (a, b)
+    };
+    let (a, b) = run();
+    for (out, values) in [(a, [6f32, 4.]), (b, [15f32, 10.])] {
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.outcome.exec.outputs.len(), 2);
+        assert_eq!(out.get(0).unwrap(), values[0].to_le_bytes());
+        assert!(std::ptr::eq(out.get(0).unwrap(), out.get(1).unwrap()));
+        assert_eq!(out.get(2).unwrap(), values[1].to_le_bytes());
+    }
+}

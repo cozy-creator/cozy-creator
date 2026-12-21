@@ -806,27 +806,26 @@ impl<O> Drop for ChildHandle<O> {
 pub struct RecordedForward<'a, H: ComputeHost> {
     host: &'a mut H,
     graph: OpGraph,
-    order: Arc<[ValId]>,
 }
 
 /// Results in the forward's declared order. Repeated values borrow the same storage.
 #[derive(Debug)]
 pub struct ForwardValues {
-    order: Arc<[ValId]>,
+    outputs: Arc<[ValId]>,
     pub outcome: ComputeOutcome,
 }
 
 impl ForwardValues {
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.outputs.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.outputs.is_empty()
     }
 
     pub fn get(&self, position: usize) -> Option<&[u8]> {
-        self.outcome.exec.outputs.get(self.order.get(position)?).map(Vec::as_slice)
+        self.outcome.exec.outputs.get(self.outputs.get(position)?).map(Vec::as_slice)
     }
 }
 
@@ -852,17 +851,27 @@ impl<H: ComputeHost> RecordedForward<'_, H> {
     /// Run with fresh data. The executor borrows the inputs through any OOM
     /// retries. The plan cache holds no references to the caller's data.
     pub fn run(&mut self, inputs: &[impl AsRef<[u8]>]) -> AuthorResult<ForwardValues> {
+        let outcome = self.execute(inputs)?;
+        // The result may outlive the recording. Keep only its returned IDs,
+        // including aliases, without retaining the graph or request.
+        Ok(ForwardValues {
+            outputs: Arc::from(self.graph.outputs.as_slice()),
+            outcome,
+        })
+    }
+
+    fn execute(&mut self, inputs: &[impl AsRef<[u8]>]) -> AuthorResult<ComputeOutcome> {
         Request::new(self.host).check_cancelled()?;
         check_arity(self.graph.inputs.len(), inputs.len())?;
         let bound = InputSlices { ids: &self.graph.inputs, data: inputs };
         let outcome = self.host.run_graph(&self.graph, &bound)?;
-        if let Some(id) = self.order.iter().find(|id| !outcome.exec.outputs.contains_key(id)) {
+        if let Some(id) = self.graph.outputs.iter().find(|id| !outcome.exec.outputs.contains_key(id)) {
             return Err(AuthorError::InvalidOp {
                 op: "RecordedForward::run".into(),
                 detail: format!("execution omitted declared result {id}"),
             });
         }
-        Ok(ForwardValues { order: Arc::clone(&self.order), outcome })
+        Ok(outcome)
     }
 }
 
@@ -940,7 +949,7 @@ impl<'a, H: ComputeHost> Request<'a, H> {
         let mut recorded = self.record(input_descs, resolver, |net, inputs| {
             Ok(vec![forward(net, inputs)?])
         })?;
-        Ok(recorded.run(input_bytes)?.outcome)
+        recorded.execute(input_bytes)
     }
 
     /// Record one multi-result calculation for repeated evaluation within
@@ -955,13 +964,8 @@ impl<'a, H: ComputeHost> Request<'a, H> {
         F: for<'p> FnOnce(&Net<'p>, &[Value<'p>]) -> AuthorResult<Vec<Value<'p>>>,
     {
         self.check_cancelled()?;
-        let mut order = Vec::new();
-        let graph = Net::record_multi(input_descs, resolver, |net, inputs| {
-            let outputs = forward(net, inputs)?;
-            order.extend(outputs.iter().map(|value| value.id()));
-            Ok(outputs)
-        })?;
-        Ok(RecordedForward { host: self.host, graph, order: order.into() })
+        let graph = Net::record_multi(input_descs, resolver, forward)?;
+        Ok(RecordedForward { host: self.host, graph })
     }
 
     /// Eagerly spawn a typed child operation under the current request tree (`r.spawn_child(...)`),
