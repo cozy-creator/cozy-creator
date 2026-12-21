@@ -20017,10 +20017,10 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                     &dir.path().join("spool-ok"),
                 ))
                 .unwrap();
-            assert_ne!(
-                inv_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
-                Some("refused"),
-                "feasible 24 GiB request must NOT be refused by live admission"
+            assert_eq!(
+                inv_reply.outcome.as_ref().map(|o| o.code.as_str()),
+                Some("cuda_kernels_unavailable"),
+                "feasible 24 GiB request must pass live admission and reach device probe (not device_out_of_memory)"
             );
         }
     }
