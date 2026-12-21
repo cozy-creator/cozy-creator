@@ -1967,6 +1967,9 @@ impl BackgroundPrewarmCoordinator {
             return;
         }
 
+        let Ok(declared) = crate::plugin_host::DeclaredTransformer::selections(&bindings, "") else {
+            return;
+        };
         // Open checkpoints and resolve primary DiT model + optional text encoder companion.
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
@@ -1977,6 +1980,9 @@ impl BackgroundPrewarmCoordinator {
             }
             let slot_name = binding_slot_name(binding, idx);
             let Ok(ck) = open_binding_checkpoint(binding, &slot_name, ctx.root.as_deref()) else {
+                if declared.contains_key(&idx) {
+                    return;
+                }
                 continue;
             };
             let ck = Arc::new(ck);
@@ -1999,9 +2005,13 @@ impl BackgroundPrewarmCoordinator {
                 text_encoder_binding =
                     Some((snap, store_path.clone(), comp.to_owned(), Arc::clone(&ck)));
             }
-            if primary.is_none()
-                && let Ok(resolved) = resolve_checkpoint(ck.header())
-            {
+            if let Some(selection) = declared.get(&idx) {
+                match selection.bind(ck.header(), &binding.components, primary.is_some()) {
+                    Ok(Some(model)) => primary = Some((ck, model)),
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            } else if declared.is_empty() && primary.is_none() && let Ok(resolved) = resolve_checkpoint(ck.header()) {
                 primary = Some((ck, resolved));
             }
         }
@@ -3817,6 +3827,10 @@ impl ExecutorSession {
             .iter()
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
+        let declared = match crate::plugin_host::DeclaredTransformer::selections(&bindings, &construction_application) {
+            Ok(declared) => declared,
+            Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+        };
         if bindings.is_empty() {
             if self.has_quantize_entrypoint_for(construction_interface.as_ref()) {
                 self.weightless_constructions.insert(
@@ -4086,7 +4100,14 @@ impl ExecutorSession {
             let primary_is_llm = primary
                 .as_ref()
                 .is_some_and(|(_, m)| m.family() == "llm");
-            if !is_explicit_vae_slot
+            if let Some(selection) = declared.get(&idx) {
+                match selection.bind(ck.header(), &binding.components, primary.is_some()) {
+                    Ok(Some(model)) => primary = Some((Arc::clone(&ck), model)),
+                    Ok(None) => {}
+                    Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+                }
+            } else if declared.is_empty()
+                && !is_explicit_vae_slot
                 && !is_explicit_te_for_non_llm
                 && (primary.is_none() || primary_is_face_identity || primary_is_llm)
             {
@@ -12415,6 +12436,155 @@ mod tests {
         };
         let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
         header.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_refuses_cross_family_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.cozytensors");
+        fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
+        for (application, component, expected_ok) in [
+            ("flux_2:app", "transformer", true),
+            ("flux_3_klein:app", "transformer", false),
+            ("flux_2:app", "vae", false),
+            ("flux_3_klein:app", "vae", false),
+        ] {
+            let mut session = ExecutorSession::new(ServerConfig::default());
+            let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+            start.application = application.into();
+            assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+            let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+            let binding = &mut load.models[0];
+            binding.application = application.into();
+            binding.model_parameter_name = "model".into();
+            binding.model_binding_path = "generate.models.model".into();
+            binding.components = vec![component.into()];
+            let reply = session.handle_command(Command::Load(load)).unwrap();
+            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Flux 2 weights");
+            assert_eq!(session.constructions.contains_key("c1"), expected_ok);
+        }
+        // Hunyuan Image 3's Canvas image tool binds only `image.models.full` when turbo is off.
+        // Before the fix it fell through to detection, which loaded these FLUX.2 weights.
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "hunyuan_image_3:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+        let binding = &mut load.models[0];
+        binding.application = "hunyuan_image_3:app".into();
+        binding.model_parameter_name = "full".into();
+        binding.model_binding_path = "image.models.full".into();
+        binding.components = vec!["model".into()];
+        let reply = session.handle_command(Command::Load(load)).unwrap();
+        assert!(!reply.ok, "Hunyuan Image 3 `full` accepted FLUX.2 weights");
+        assert!(reply.detail.contains("requires component model"), "{}", reply.detail);
+        assert!(!session.constructions.contains_key("c1"));
+    }
+
+    fn load_declared_fixture(application: &str, specs: &[(&str, &str, &Path)]) -> Frame {
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = application.into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let Command::Load(mut load) = sample_load_command(specs[0].2) else { unreachable!() };
+        load.models = specs.iter().map(|&(path, component, snapshot)| Binding {
+            application: application.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap().into(),
+            model_binding_path: path.into(),
+            components: vec![component.into()],
+            snapshot: snapshot.to_string_lossy().into_owned(),
+            ..Default::default()
+        }).collect();
+        let reply = session.handle_command(Command::Load(load)).unwrap();
+        assert_eq!(reply.ok, session.constructions.contains_key("c1"));
+        reply
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_skips_applied_adapter_before_krea_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("krea.cozytensors");
+        let edit = dir.path().join("edit.cozytensors");
+        fs::write(&model, build_header_cbor_for_dit(&krea_2::Krea2Model::raw())).unwrap();
+        // A companion can have a transformer component without being a Krea DiT.
+        fs::write(&edit, build_synthetic_flux2_header_cbor()).unwrap();
+        let reply = load_declared_fixture("krea_2:app", &[
+            ("generate.models.edit", "transformer", &edit),
+            ("generate.models.model", "transformer", &model),
+        ]);
+        assert!(reply.ok, "{}", reply.detail);
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_never_inspects_a_lone_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = dir.path().join("edit.cozytensors");
+        fs::write(&edit, build_synthetic_flux2_header_cbor()).unwrap();
+        let reply = load_declared_fixture("krea_2:app", &[
+            ("image.models.edit", "transformer", &edit),
+        ]);
+        assert_eq!(reply.code, "weight_validation_failed", "{}", reply.detail);
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_prewarm_never_detects_a_companion_as_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flux.cozytensors");
+        fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
+        for (app, binding_path, resolved) in [
+            ("flux_2:app", "generate.models.model", true),
+            ("krea_2:app", "image.models.vae", false),
+        ] {
+            let session = ExecutorSession::new(ServerConfig::default());
+            let coord = session.prewarm_coordinator();
+            let ctx = coord.ctx.lock().unwrap().clone();
+            let prewarm = executor_api::Prewarm {
+                construction: "probe".into(),
+                models: vec![Binding {
+                    application: app.into(),
+                    model_binding_path: binding_path.into(),
+                    snapshot: path.to_string_lossy().into_owned(),
+                    ..Binding::default()
+                }],
+                level: executor_api::Level::Ram,
+                ..Default::default()
+            };
+            coord.run_prewarm(0, prewarm, ctx, Arc::new(AtomicBool::new(false)));
+            assert_eq!(coord.is_resolved("probe"), resolved, "{binding_path}");
+        }
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_checks_promoted_moss_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("flux.cozytensors");
+        fs::write(&foreign, build_synthetic_flux2_header_cbor()).unwrap();
+        for path in ["generate.models.model", "image.models.model"] {
+            let reply = load_declared_fixture("moss_image:app", &[(path, "transformer", &foreign)]);
+            assert_eq!(reply.code, "weight_validation_failed", "{path}: {}", reply.detail);
+        }
+    }
+
+    #[test]
+    fn declared_checkpoint_binding_checks_both_populated_klein_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.cozytensors");
+        let turbo = dir.path().join("turbo.cozytensors");
+        let foreign = dir.path().join("flux.cozytensors");
+        fs::write(&base, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::base())).unwrap();
+        fs::write(&turbo, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::distilled())).unwrap();
+        fs::write(&foreign, build_synthetic_flux2_header_cbor()).unwrap();
+        for (name, first, second) in [("full", &base, &turbo), ("model", &turbo, &base)] {
+            let paths = if name == "full" { ["image.models.full", "image.models.model"] }
+                else { ["image.models.model", "image.models.full"] };
+            let load = |other: &Path| load_declared_fixture("flux_3_klein:app", &[
+                (paths[0], "transformer", first), (paths[1], "transformer", other),
+            ]);
+            let positive = load(second);
+            assert!(positive.ok, "{}", positive.detail);
+            let invalid = load(&foreign);
+            assert_eq!(invalid.code, "weight_validation_failed", "{name}: {}", invalid.detail);
+        }
     }
 
     fn sample_start_command() -> Command {

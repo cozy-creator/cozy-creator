@@ -3967,6 +3967,22 @@ mod tests {
     }
 
     #[test]
+    fn renamed_moss_resolves_after_engine_promotes_real_child_models() {
+        let mut doc = api::builtins::find("_/moss-image").unwrap().interface_value();
+        let package = "acme/preview";
+        doc["package"] = json!(package);
+        let native = NativeExecutor::Strassen("cozy-runtime".into());
+        assert_eq!(api::interface::application(&doc), Some("moss_image:app"));
+        let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
+        for function in ["generate", "image"] {
+            let entry = api::interface::entrypoint(&promoted, function).unwrap();
+            let slots = api::interface::models(entry);
+            assert!(slots.iter().any(|s| s["slot"] == "model" && s["source_path"].is_string()));
+        }
+        assert_eq!(api::interface::application(&promoted), Some("moss_image:app"));
+    }
+
+    #[test]
     fn promoted_minimax_h3_generate_preserves_ref2va_components_and_needs_selectivity() {
         use crate::gpu_service::{Plan, PlanSlot};
 
