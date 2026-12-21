@@ -1,14 +1,24 @@
 # Cozy Creator — Strassen v1 Architecture & Engineering Design
 
-> **Living Architectural Authority (`rc/0.29.0` @ `d79645e8a8`, `kernel-blobs-b6f54c6054c4`)**
+> **Living Architectural Authority (`rc/0.30.0` @ `dc790bbca6b4`, `kernel-blobs-d6d00c633387`)**
 >
 > **Owner Decisions (2026-12-18):**
 > - **Strassen v1 Greenfield Hardcut (`xs-273`, `cr-402`–`cr-410`):** Zero legacy `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`, zero hand-maintained `crates/api/builtins/*.json`, digest-pinned `KERNEL_PINS` on immutable Sigstore-attested `kernel-blobs-<hash12>` (zero separate `strassen-*` channels), and zero Python inference or CI harnesses.
 > - **D1 (3-Stage Memory Planning — `cr-415`):** `DryRunTape` (`DynamicBound`) -> `DevicePrepPlan` -> `StepVerifier`.
 > - **D2 (Option B Multi-GPU & Single Host Budget — `cl-1443`–`1445`, `var-047`, `tfs-316`):** One zero-CUDA `Engine::NodeScheduler` + permanent per-GPU workers, on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`, and one node `HostMemoryBudget`.
-> - **D3 (Native LLM Cutover Gate — `cr-401`, `cr-421`):** Pure-Rust `qwen-lm` over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs; retain `cozy-llama` in its isolated OS process until native `qwen-lm` matches or beats stock `llama.cpp` + MTP per `model × GPU class × platform`.
-> - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.29.0` compiles green on every commit) with parity proofs before deleting replaced layers.
-> - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 17-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites in `ci.yaml`, `cozy-eval`, and the append-only benchmark ledger.
+> - **D3 (Native LLM Cutover Gate — `cr-401`, `cr-421`):** Pure-Rust `qwen-lm` (target rename `strassen-llm`) over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs; retain `cozy-llama` in its isolated OS process until native matches within the **5–10% parity band** of stock `llama.cpp` + MTP per `model × GPU class × platform`. (**M0 cutover remains unstamped / HELD.**)
+> - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
+> - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 17-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
+>
+> **Owner Decisions (2026-12-20 & 2026-12-21 — Binding Across `rc/0.30.0`):**
+> - **Off-Critical-Path Runtime Compilation Allowed (`cr-413`, `cr-414`):** `"we can allow for compilation. There's nothing wrong with compilation at all; remove any rule / constraint that says 'no runtime compilation'. The only problem with compilation is if it blocks the crtiical path of inference, i.e., we're waiting on something to compile while the job is ready to run"` — cuDNN 9 runtime-compiled SDPA engines + bundled NVRTC are shipped, pre-warmed off the hot step path, and persisted on disk (`--kernel-cache`) with zero global lock across compiles, while preserving caller-owned workspace, 256 MiB cap, denied numerical notes, and clean native FlashAttention fallback when NVRTC is absent. Live Triton codegen remains prohibited.
+> - **Multi-GPU Is a Release Gate (2026-12-21, `cr-422`, `cl-1444`):** `"no I want multi-GPU parallelism to work, otherwise it doesn't count as working or finished"` — zero single-GPU fallback for `0.30.0`; Option B cross-process Ulysses must qualify end-to-end on 2 and 4 GPUs (matching 1-GPU output, faster wall-clock than 1 GPU, clean cancel & rank-kill recovery, and `cr-422` 4× 24 GB H3 15 s completion).
+> - **Single-GPU-Only Preemption (`cl-1443`, `cl-1445`):** `"pausing a 4-GPU run, to have 3 GPUs be idle, and 1 do LLM-inference, is a bad idea generally … If there were a single GPU, pre-empting its long run with a short interactive run might be important"` — interactive requests never pause a running multi-GPU gang (route to a free GPU or queue); single-GPU long runs yield at step boundaries.
+> - **6 GiB VRAM Target & Hybrid OOM Architecture (`cr-415`, `var-043`, `cr-422`):** Realistic upfront planning refuses upfront when the minimum viable floor genuinely exceeds the VRAM cap, paired with `varena` on-the-fly weight auto-eviction and a bounded step-level OOM fallback ladder (`StepVerifier` fatal in production only past the reserved total; strict under `--verify-plan`).
+> - **Keep `cozy-llama` Alive Until Native Qualifies (`cr-401`, `cr-421`):** `"we can keep cozy-llama (the llama.cpp-linked version) alive in the codebase for now, until we can get our native version to work roughly as well"` — `NATIVE_TE_QUALIFIED_ARCHES = &[]`, native Qwen4Exp production cutover disabled, and **M0** remains unstamped.
+> - **Unified `prompt` & Single H3 Text Field (`cr-408`, `cr-410`):** Unified primary text field `prompt` across all models (hard-cut `instructions`, loud `option_retired` refusal); MiniMax-H3 single text field using `[summary]` template (multi-beat retired).
+> - **Release Flow & `rc/0.30.0` (`xs-280`):** Active RC is `rc/0.30.0` (`v0.29.0` already tagged); RCs merge into `master` before cutting releases; `strassen-dev` D17 execution pilot & W-series (`#5126`–`#5137`) remain **PAUSED** pending owner pilot-entry approval.
+> - **PR Review Gate (2026-12-21):** PRs touching runtime, engine/scheduler, kernels, memory planning, storage, or eval gates wait for an independent agent review (`Review (<agent>): approve`) before merge; docs-, test-, tracker-, and CI-only PRs are exempt.
 
 This document is the single authoritative architectural reference for Cozy Creator. It consolidates and supersedes the former `KERNEL-ARCHITECTURE.md`, `remote-development.md`, `VERSIONING.md`, `canvas-migration.md`, and `external-agent-trial.md`.
 
@@ -627,45 +637,42 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 
 **Benchmark Ledger & `cozy-eval`:** `journeys.yaml` snapshots `cozy-creator/tracker:benchmarks/<SKU>/<YYYY-MM>.jsonl` (historical baseline templates and seeds are archived in [`docs/benchmarks/`](benchmarks/) alongside [`BENCHMARKS.md`](../BENCHMARKS.md)), runs `cozy-journeys bench-judge` (10% warm-latency regression ceiling), and appends verified rows. Dataset-backed VLM/CLIP/DINOv2/SSIM quality suites and head-to-head Cozy vs ComfyUI (8-bit vs 8-bit) benchmarks live in [`crates/cozy-eval`](../crates/cozy-eval/).
 
-### 8.3 Measured Verification & Benchmark Table (`rc/0.29.0` @ `63c9d28762` / `d79645e8a8`, `kernel-blobs-b6f54c6054c4`)
+### 8.3 Measured Verification & Benchmark Table (`rc/0.30.0` @ `dc790bbca6b4`, `kernel-blobs-d6d00c633387`)
 
-#### A. Strassen v1 `ModelPlugin` Real-GPU Verification — Blackwell RTX 5090 (`sm_120`)
+Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc-0.30.0/dc790bbca6b4fbefa9b68a2d7051f64fa8dfe6d5/` (all 7/7 D5 CI shards green in run `50796687119`: `3,368 passed, 0 failed`; CPU journeys `50796687158` green; all 20/20 cross-platform kernel blobs in `kernel-blobs-d6d00c633387` with `64/64` `flash_attention` instantiations `0 bytes spill`; RC binary `cozy-0.30.0-rc.55+gdc790bbc-linux-x86_64`, `dev: true`).
 
-All 17 rewritten `ModelPlugin`s visually verified end-to-end with zero OOMs and zero Xid faults:
+#### A. Unified-SHA `dc790bbc` Single-GPU RTX 5090 (`sm_120`, `porco`, `sidecar_sha256 = 940d84b7...`)
 
-| Model Plugin | Workload / Configuration | Measured Runtime | Real-GPU Verification Proof |
+| Workload / Verification Cell | Measured Runtime / Peak | Real-GPU Verification Proof |
+|---|---|---|
+| `qwen-image-2` 40-step 1024×1024 (`seed=42`, `--verify-plan`) | **48.87 s cold / 6.47 s warm** | Warm **`2.39×` faster than ComfyUI `15.46 s`** (`compile_ms = 0.0`, 1,240 INT8-MMA calls, `mismatches = 0`); structured ref edit `18.23 s`; B5 `Qwen → Klein → Qwen` return `7.04 s` (`fills = 65`, `13.0 GiB` H2D, `peak_driver = 16.9 GB`) |
+| `flux.3-klein` T2I + real ref edit | **16.77 s T2I / 7.48 s edit** | Structured ref edit preserves subject identity; `mismatches = 0` |
+| `p-h3-image` 4 MP real edit | **146.44 s** | `checked_steps = 1, mismatches = 0`, subject identity preserved |
+| `minimax-h3` 15 s (1344×768, 362f Turbo + audio, `--verify-plan`) | **344.63 s cold / 298.12 s warm** | Non-silent audio (`-32.5 dB`), `mismatches = 0` (vs ComfyUI `275.56 s` single-GPU) |
+| `--gpu-memory-limit 6GiB` (`qwen-image-2` Turbo & `minimax-h3` 5 s) | **60.12 s (`5,969 MiB`) / 848.00 s (`5,824 MiB`)** | H3 6 GiB uses `block-sparse-int8-mma` (`720` calls), `checked_steps = 2, mismatches = 0`, matches 32 GiB scene (`SSIM 0.716 / PSNR 17.89 dB`) |
+| Face pipeline (`P1.10`) + B2 isolation | `extract 448 ms` / `refine 1.79 s` / `swap 729 ms` | Zero pale cheek blotches; negative landscape fails cleanly (`execution_failed`, `240 ms`) with zero cross-project log leak |
+| `P1.6` / `P1.7` / `P1.9` / `P1.2` / 1-GPU Preemption | Verified live on `porco` | Persistent `.ubjson` cache (`disk_hits = 21` post-`SIGKILL`); NVRTC-absent driver-only fallback (`47.65 s`); `flash_attention_d128_causal` `3/3` GPU gate + forced live E2E (`4.57 s`, `PSNR 40.35 dB` vs cuDNN); cancel VRAM `12.9 → 1.1 GiB` + host RAM `113.9 → 62.3 GiB`; 1-GPU H3 + interactive `qwen4/ask` preemption |
+
+#### B. Unified-SHA `dc790bbc` Option B Multi-GPU Ulysses (`cr-422`, `pasan` 1× 4090 vs `sakujun` 4× 4090, `sm_89`, `sidecar_sha256 = 3f285247...`)
+
+| Model / Cell | 1× RTX 4090 (`pasan`) | Multi-GPU (`sakujun`) | Speedup & Output Parity |
+|---|---:|---:|---|
+| **`ltx-2.5` 10 s 720p (`seed=42`, 241f + audio)** | `161.75 s` (`w=1`) | **`106.89 s`** (`w=2`) | **`1.51×` speedup**, **`PSNR 32.04 dB / SSIM 0.9332`** |
+| **`minimax-h3` 15 s 1344×768 (`cr-422`, 362f Turbo + audio)** | `384.95 s` (`w=1`) | **`261.64 s` cold / `202.76 s` warm** (`w=4`) | **`1.47×` cold / `1.90×` warm speedup** (bit-exact cold==warm, **`1.47×` faster than 1× RTX 5090**), `PSNR 19.04 dB / SSIM 0.6336` |
+| **`minimax-h3` 5 s 1344×768 (`seed=42`, 124f + audio)** | `156.10 s` (`w=1`) | `170.21 s` cold (`w=2`, 300 W vs 480 W cap) | **`PSNR 27.03 dB / SSIM 0.9151`** |
+| **Gang Cancel (`#5247`) & `SIGKILL` Rank-1 Recovery** | — | Verified live (`w=2`) | Clean `status=canceled` dropping GPU 0 (`21.6 → 1.2 GiB`) & GPU 1 (`23.6 → 0.7 GiB`); `kill -9` rank-1 respawns at `incarnation 2`, watchdog cleanly settles rank-0 collective, follow-up renders succeed |
+| **`kandinsky-6`** | — | `REF_NOT_FOUND` | External catalog blocker (`kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0` unpublished on TensorHub) |
+
+#### C. `tfs-321` Paired FP32 `latent_4d` H3 Image VAE Decoder Precision (`porco`, RTX 5090, `dc790bbc`)
+
+All 3 compressed lanes (`int8`, `nvfp4`, `w4a8`) share bit-identical `vae_decoder` binary payloads (`raw_bytes_sha = e6528747...`, 144 `int8.convrot` tensors = `99.69%` of elements). Against identical captured 4 MP FP32 `latent_4d` (`A1 == A2` noise floor `inf dB`), INT8 ConvRot `decoded_bf16` matches plain BF16 at **`51.72–54.61 dB` RGB8 PSNR** (visually indistinguishable at 1:1 native crops, `0` nonfinites) and runs `144` CPU dequants once at load (`0` during decode), **but** saves `0 MiB` VRAM and `0 MiB` H2D (`768.9 MiB`) while costing **`8,524.4 ms` vs `4.6 ms` cold load (`1,853×` slower)** and **`+1,036.2 MiB` host RSS** vs `0.0 MiB` for plain BF16 (`DirectChunkPlan`).
+
+#### D. Pure-Rust Strassen `qwen-lm` (`cr-401`, D3 CLOSED — `cozy-llama` Retained in Production)
+
+| Engine / Model | Quant / Footprint | Measured Decode (RTX 5090) | Honest Qualification Status (D3 CLOSED) |
 |---|---|---|---|
-| `flux.3-klein` | 16-step cold / 50-step warm (3/3) | **16.0 s** / **50.25 s** | 3/3 warm replays, 0 Xid 31 (`ScratchArena` VA safety verified) |
-| `flux-2` | Warm generate | **14.35 s** | Single-image output & deferred `input_not_staged` parity |
-| `sdxl` | Warm generate | **13.6 s** | Dual CLIP + component-scoped LoRA parity |
-| `anima` | Generate | **17.1 s** | Native T5 Unigram tokenizer + Qwen3 TE |
-| `hidream-o1` | Generate | **32.5 s** | Visually verified on Strassen v1 `ModelPlugin` |
-| `minimax-h3-image` | Generate | **38.8 s** | Live `PluginHost` cutover verified |
-| `qwen-image-2` | Generate | **40.0 s** | Multimodal prompt + edit chain parity |
-| `ideogram-4-6` | Generate | **47.5 s** | Descending `TimestepSchedule` parity |
-| `fibo-2` | Generate (`+rmbg-3`) | **53.0 s** | Structured prompt + matting cutover |
-| `p-h3-image` | Generate | **57.2 s** | Live `PluginHost` cutover verified |
-| `moss-image` | Generate | **66.3 s** | Single-image output & deferred staging parity |
-| `krea-2` | Warm generate (2/2) | **120.5 s** | 2/2 warm replays, fixed named `CfgArgs` |
-| `minimax-h3` | 5.17 s clip (124f @ 24 fps, 1344×768 + stereo AAC) | **Verified AV MP4** | Real AV MP4 + 32 kHz stereo audio + `av_context.safetensors` v3; PR #4976 fixed 6 GiB 15s striping `-844 MiB` peak VRAM |
-| `ltx-2.5` | Video+audio (121.9 GiB weights) | **86.5 s** | Full VMM streaming of 121.9 GiB checkpoint without OOM |
-| `birefnet` | Background removal | **949 ms** | Sub-second matte output |
-| `relayvsr` | Video super-resolution | **2.96 s** | Visually verified upscaled clip |
-| `upscale-dat2` | 4× tiled image upscale | **42.7 s** | Seamless tiled output |
-
-#### B. Pure-Rust Strassen `qwen-lm` (`cr-401` M2E) & Native TE — Blackwell RTX 5090 (`sm_120`)
-
-| Engine / Model | Quant / Footprint | Decode Throughput | Telemetry & Parity Proof |
-|---|---|---|---|
-| **Strassen `qwen-lm` — `Qwen3-8B`** | `q8_0` (9.2 GB) | **`150.98 tok/s`** (`6.62 ms/tok`) | **`1,389 GB/s` effective HBM3e BW (97.5% pure `mmvq`)**, prefill **`1,794.1 tok/s`**, `argmax = 15.4 µs`, `graph_segments = 1`, `graph_max_abs_diff = 0.0`, peak **10.08 GiB** |
-| **Strassen `qwen-lm` — `Qwen3-0.6B`** | `q8_0` (749 MB) | **`510.76 tok/s`** (`1.96 ms/tok`) | `graph_segments = 1`, `graph_max_abs_diff = 0.0`, peak **2.21 GiB** |
-| **Strassen `NativeTextEncoderService` (`Qwen3-8B`)** | `q8_0` | **`61.7 ms`** end-to-end | `[1, 14, 8192]` hidden states, layers `[-2, -1]`, exact GGUF parity |
-| **Stock `cozy-llama` baseline (`qwen4-35b-a3b`)** | `q4_k_m` (22.8 GB) | **`181.71 tok/s`** | D3 MoE+MTP cutover target baseline |
-
-#### C. Multi-GPU Ada (`2× RTX 4060 Ti`, `sm_89`) & CPU/UI Verification
-
-- **Ada `2× RTX 4060 Ti` (`sm_89`):** `KERNEL_PINS` `sm_89` verified; 2 concurrent per-GPU worker processes under ONE zero-CUDA `NodeScheduler` launched within **1 ms** (`67.8 s` + `69.5 s` parallel 2048×2048 `--raw` SDXL renders); offline SQLite `cozy machine replay` verified deterministically. Live 16 GiB warm-run testing caught and fixed `SdxlCoresident`'s retained `vae_ctx` + untiled 2048×2048 decode (PR #4976). Running two concurrent non-`--raw` renders with auto prompt enhancement on a 65 GB host still surfaced concurrent 23 GB `cozy-llama` `qwen4-35b-a3b` rewriter host-RAM contention, reinforcing the single-node `HostMemoryBudget` + single-process `qwen-lm` consolidation (`cr-421`).
-- **Live Playwright Canvas UI (`UI-1`, `UI-2`, `UI-5`) + CLI CPU Journeys (`J1`, `J2`, `J7a`):** **100% green** locally and in GitHub Actions `journeys.yaml` ($0/day on `ubuntu-24.04`).
+| **Strassen `qwen-lm` — `Qwen3-8B`** | `q8_0` (9.2 GB) | `150.98 tok/s` (`6.62 ms/tok`, non-MTP) | `graph_segments = 1, max_abs_diff = 0.0`; stock reaches `201.0 tok/s` w/ MTP |
+| **Strassen `qwen-lm` — `Qwen3.5-0.8B` MTP** | `q8_0` | `1,185 tok/s` (1K) / `1,060 tok/s` (16K) on repeated prompt; `793 tok/s` MTP vs `817` undrafted on ordinary prompts | `all_gates_passed: false` vs stock; 16K peak VRAM `2,531–3,412 MiB` vs `1,768 MiB` stock; 35B MoE & Qwen4Exp hyper-connection backbone remain open — **`NATIVE_TE_QUALIFIED_ARCHES = &[]`, `cozy-llama` stays active** |
 
 ---
 
