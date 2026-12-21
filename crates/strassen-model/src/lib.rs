@@ -26,8 +26,6 @@ pub mod prepare;
 pub mod preview;
 pub mod session;
 pub mod text_encoder;
-pub mod vae;
-pub mod vae_window;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
@@ -36,10 +34,6 @@ pub use crate::pdd::{
     chunked_lora_accumulate_f32, format_f32_hex, parse_f32_hex, pdd_euler_step_f32_in_place, pdd_head_plan,
 };
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
-pub use crate::vae_window::{
-    BlendMode, ReferenceMemo, Rgb8Chunk, SpatialTileConfig, TemporalWindowRunner,
-    TemporalWindowSlice, TiledVideoVae, WindowedVaeDecoder,
-};
 pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 
 pub use crate::session::{GraphSessionState, VmmDenoiseSession};
@@ -53,11 +47,6 @@ pub use crate::ctx::{
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
-pub use crate::vae::{
-    FluxVaeAdapter, ImageVae, LatentNorm, QwenImageVaeAdapter, SdxlAutoencoderKlAdapter,
-    VaeExecutionHelper, VaeHandle, VaeTileStep, tensor_neg1_1_to_rgb_image,
-    tensor_neg1_1_to_rgba_image,
-};
 pub use crate::media::{DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb};
 pub use crate::output::{MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output, mux_rgb8_mp4};
 pub use crate::oracle::{
