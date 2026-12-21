@@ -9345,6 +9345,18 @@ impl StrassenKernelOps {
         self.sidecar.has_fused_blocks()
     }
 
+    /// Whether the loaded sidecar exports `residual_rms_norm_adaln_quantize_int8` (`#5260`).
+    #[inline]
+    pub fn has_fused_residual_rmsnorm_adaln_int8(&self) -> bool {
+        self.sidecar.has_fused_residual_rmsnorm_adaln_int8()
+    }
+
+    /// Whether the loaded sidecar exports `rms_norm_adaln_quantize_int8` (`#5260`).
+    #[inline]
+    pub fn has_fused_rmsnorm_adaln_int8(&self) -> bool {
+        self.sidecar.has_fused_rmsnorm_adaln_int8()
+    }
+
     /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
     #[inline]
     pub fn has_vae_3d(&self) -> bool {
@@ -10522,6 +10534,117 @@ impl StrassenKernelOps {
                 rows_per_gate,
                 rows_per_mod,
                 gate_mode,
+                i32::from(zero_center),
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// GQ-2 / cr-389 (`#5260`): Single-pass gated residual + exact FP32 RMSNorm + AdaLN +
+    /// regular Hadamard-256 rotation + per-row INT8 quantization (+ optional BF16 output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_residual_rmsnorm_adaln_int8(
+        &self,
+        updated_res_out: Option<CuDevicePtr>,
+        int8_out: CuDevicePtr,
+        row_scales_out: CuDevicePtr,
+        bf16_out_opt: Option<CuDevicePtr>,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        rows_per_mod: i64,
+        gate_mode: i32,
+        zero_center: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_residual_rmsnorm_adaln_int8 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing residual_rms_norm_adaln_quantize_int8; rebuild sidecar"
+                    .into(),
+            ));
+        };
+        let upd_ptr = updated_res_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let bf16_ptr = bf16_out_opt.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let g_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid 16B-aligned BF16 inputs, 8B-aligned INT8 output
+        // `[rows, cols]`, and FP32 row scales `[rows]`.
+        check_cu("residual_rms_norm_adaln_quantize_int8", unsafe {
+            func(
+                upd_ptr,
+                int8_out as *mut i8,
+                row_scales_out as *mut f32,
+                bf16_ptr,
+                residual as *const c_void,
+                x as *const c_void,
+                g_ptr,
+                w_ptr,
+                sh_ptr,
+                sc_ptr,
+                rows,
+                cols,
+                rows_per_gate,
+                rows_per_mod,
+                gate_mode,
+                i32::from(zero_center),
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// GQ-2 / cr-389 (`#5260`): Single-pass exact FP32 RMSNorm + AdaLN + regular Hadamard-256
+    /// rotation + per-row INT8 quantization (+ optional BF16 output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rmsnorm_adaln_int8(
+        &self,
+        int8_out: CuDevicePtr,
+        row_scales_out: CuDevicePtr,
+        bf16_out_opt: Option<CuDevicePtr>,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_mod: i64,
+        zero_center: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_rmsnorm_adaln_int8 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing rms_norm_adaln_quantize_int8; rebuild sidecar".into(),
+            ));
+        };
+        let bf16_ptr = bf16_out_opt.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid 16B-aligned BF16 inputs, 8B-aligned INT8 output
+        // `[rows, cols]`, and FP32 row scales `[rows]`.
+        check_cu("rms_norm_adaln_quantize_int8", unsafe {
+            func(
+                int8_out as *mut i8,
+                row_scales_out as *mut f32,
+                bf16_ptr,
+                x as *const c_void,
+                w_ptr,
+                sh_ptr,
+                sc_ptr,
+                rows,
+                cols,
+                rows_per_mod,
                 i32::from(zero_center),
                 eps,
                 stream.raw(),

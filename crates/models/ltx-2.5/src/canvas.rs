@@ -972,6 +972,9 @@ pub struct Ltx25TwoStageRequest {
     pub seed: u64,
     pub i2v: bool,
     pub decode_audio: bool,
+    /// When `true`, skips allocating/downloading host FP32 decoded video and outputs interleaved
+    /// RGB8 bytes directly in `Ltx25TwoStageOutput::decoded_video_rgb8` (4× less PCIe traffic).
+    pub skip_host_f32_video: bool,
     pub quant_policy: QuantPolicy,
     pub attn_policy: AttentionPolicy,
     pub scratch_bytes: usize,
@@ -984,6 +987,7 @@ impl Ltx25TwoStageRequest {
             seed,
             i2v: false,
             decode_audio: true,
+            skip_host_f32_video: false,
             quant_policy: QuantPolicy::default(),
             attn_policy: AttentionPolicy::default(),
             scratch_bytes: 64 * 1024 * 1024,
@@ -992,7 +996,8 @@ impl Ltx25TwoStageRequest {
 }
 
 /// Full output of [`run_two_stage_av_extended`] covering Stage 1, 2× latent upscale, Stage 2 refine,
-/// decoded video RGB pixels (`[-1, 1]` FP32), and optional decoded stereo waveform (`48 kHz` BWE).
+/// decoded video pixels (`decoded_video_rgb8` when `skip_host_f32_video` is enabled, otherwise
+/// `[-1, 1]` FP32 in `decoded_video_f32`), and optional decoded stereo waveform (`48 kHz` BWE).
 #[derive(Debug, Clone)]
 pub struct Ltx25TwoStageOutput {
     pub stage1_video_latents_5d: Vec<f32>,
@@ -1001,6 +1006,7 @@ pub struct Ltx25TwoStageOutput {
     pub final_audio_latents_4d: Vec<f32>,
     pub decoded_video_shape: [usize; 5],
     pub decoded_video_f32: Vec<f32>,
+    pub decoded_video_rgb8: Vec<u8>,
     pub decoded_audio_shape: Option<[usize; 3]>,
     pub decoded_audio_waveform_f32: Option<Vec<f32>>,
     pub audio_output_sample_rate: u32,
@@ -1333,9 +1339,9 @@ fn rebuild_dfr_carry_plane_lanczos_x2(
     h_lat: usize,
     w_lat: usize,
 ) -> Result<Vec<f32>> {
-    // Verbatim `dfr_stages.py:753-793`: decode single-frame plane, quantize to RGB8, stretch 2x
+    // Verbatim `dfr_stages.py:753-793`: decode single-frame plane directly to RGB8, stretch 2x
     // with Lanczos-3 (TiesToEven matching Pillow LANCZOS), convert to [-1, 1], and re-encode.
-    let (px_shape, px_f32) = {
+    let (px_shape, rgb8) = {
         let denorm_host = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
             let norm_t = s.from_host_f32_as_bf16(plane_norm_5d, [1, channels, 1, h_lat, w_lat])?;
             let denorm_t = match video_vae.denormalize_latents(s, &norm_t) {
@@ -1344,7 +1350,7 @@ fn rebuild_dfr_carry_plane_lanczos_x2(
             };
             Ok(Ok(s.to_host_f32(&denorm_t)?))
         })??;
-        video_vae.decode_denormalized_host_f32_adaptive(
+        video_vae.decode_denormalized_host_rgb8_adaptive(
             ctx,
             &denorm_host,
             [1, channels, 1, h_lat, w_lat],
@@ -1354,16 +1360,6 @@ fn rebuild_dfr_carry_plane_lanczos_x2(
     };
     let h_px = px_shape[3];
     let w_px = px_shape[4];
-
-    let hw = h_px * w_px;
-    let mut rgb8 = Vec::with_capacity(hw * 3);
-    for idx in 0..hw {
-        for ch in 0..3 {
-            let v = px_f32[ch * hw + idx];
-            let u = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgb8.push(u);
-        }
-    }
     let dst_w = w_px * 2;
     let dst_h = h_px * 2;
     let rgb2x = resize_lanczos3_rgb8(&rgb8, w_px, h_px, dst_w, dst_h, RoundingMode::TiesToEven)?;
@@ -1778,14 +1774,25 @@ pub fn run_two_stage_av_extended(
             })?;
         s.to_host_f32(&v_denorm_t)
     })?;
-    let (decoded_video_shape, decoded_video_f32) = video_vae
-        .decode_denormalized_host_f32_adaptive(
+    let (decoded_video_shape, decoded_video_f32, decoded_video_rgb8) = if req.skip_host_f32_video {
+        let (shape, rgb8) = video_vae.decode_denormalized_host_rgb8_adaptive(
             &ctx,
             &final_video_latents_5d,
             v_shape,
             DType::Bf16,
             None,
         )?;
+        (shape, Vec::new(), rgb8)
+    } else {
+        let (shape, f32_px) = video_vae.decode_denormalized_host_f32_adaptive(
+            &ctx,
+            &final_video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )?;
+        (shape, f32_px, Vec::new())
+    };
 
     let keep_source_audio = inputs.audio_input.as_ref().is_some_and(|a| a.freeze_in_stage2);
     let (
@@ -1845,6 +1852,7 @@ pub fn run_two_stage_av_extended(
         final_audio_latents_4d,
         decoded_video_shape,
         decoded_video_f32,
+        decoded_video_rgb8,
         decoded_audio_shape,
         decoded_audio_waveform_f32,
         audio_output_sample_rate,
@@ -1866,6 +1874,9 @@ pub struct Ltx25DfrRequest {
     pub seed: u64,
     pub i2v: bool,
     pub decode_audio: bool,
+    /// When `true`, skips allocating/downloading host FP32 decoded video and outputs interleaved
+    /// RGB8 bytes directly in `Ltx25TwoStageOutput::decoded_video_rgb8` (4× less PCIe traffic).
+    pub skip_host_f32_video: bool,
     pub stage1_sigmas: Vec<f64>,
     pub stage2_sigmas: Vec<f64>,
     /// `reference_downscale_factor` declared by the detailing IC-LoRA (default `2`).
@@ -1890,6 +1901,7 @@ impl Ltx25DfrRequest {
             seed,
             i2v: false,
             decode_audio: true,
+            skip_host_f32_video: false,
             stage1_sigmas: build_ltx25_schedule(&Ltx25ScheduleKind::DistilledStage1),
             stage2_sigmas: build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine),
             detailing_downscale_factor: 2,
@@ -2513,14 +2525,25 @@ pub fn run_dfr_av(
             })?;
         s.to_host_f32(&v_denorm_t)
     })?;
-    let (decoded_video_shape, decoded_video_f32) = video_vae
-        .decode_denormalized_host_f32_adaptive(
+    let (decoded_video_shape, decoded_video_f32, decoded_video_rgb8) = if req.skip_host_f32_video {
+        let (shape, rgb8) = video_vae.decode_denormalized_host_rgb8_adaptive(
             &ctx,
             &final_video_latents_5d,
             v_shape,
             DType::Bf16,
             None,
         )?;
+        (shape, Vec::new(), rgb8)
+    } else {
+        let (shape, f32_px) = video_vae.decode_denormalized_host_f32_adaptive(
+            &ctx,
+            &final_video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )?;
+        (shape, f32_px, Vec::new())
+    };
 
     let (
         final_audio_latents_4d,
@@ -2580,6 +2603,7 @@ pub fn run_dfr_av(
         final_audio_latents_4d,
         decoded_video_shape,
         decoded_video_f32,
+        decoded_video_rgb8,
         decoded_audio_shape,
         decoded_audio_waveform_f32,
         audio_output_sample_rate,

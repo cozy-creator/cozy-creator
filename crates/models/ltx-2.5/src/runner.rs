@@ -21,7 +21,7 @@ use strassen::nn::{
 };
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 use strassen::yield_gate::StepYieldGate;
 pub use strassen_components::fixture::deterministic_bf16_vec;
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
@@ -831,6 +831,7 @@ pub struct Ltx25Weights {
     pub config: Ltx25Config,
     pub pinned: PinnedModule<Ltx25Pinned>,
     pub blocks: StreamedBlocks<Ltx25Block>,
+    pub manifest: WeightManifest,
 }
 
 impl Ltx25Weights {
@@ -1041,10 +1042,12 @@ impl Ltx25Weights {
             })
         })?;
 
+        let manifest = loader.finish_manifest();
         Ok(Self {
             config: cfg.clone(),
             pinned,
             blocks,
+            manifest,
         })
     }
 }
@@ -1438,6 +1441,14 @@ impl Ltx25Pipeline {
 
     pub fn config(&self) -> &Ltx25Config {
         &self.weights.config
+    }
+
+    /// Dominant execution [`QuantLane`] across the loaded DiT weights (drives lane-aware
+    /// [`AttentionPolicy::from_table_for_lane`] selection so INT8 DiTs enable `Int8Mma` attention
+    /// on `sm_89`/`sm_120`).
+    #[inline]
+    pub fn dominant_lane(&self) -> QuantLane {
+        self.weights.manifest.dominant_lane()
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
