@@ -1,0 +1,2169 @@
+//! Concrete single-recording logical op graph (`strassen::exec::graph`, D0/D5/D8/D17/D19).
+//!
+//! Records concrete-shape operations in a flat, deterministic DAG with typed [`OpKind`] variants
+//! (zero string parsing), explicit D5 independent [`PrecisionReq`] effect constraints, explicit
+//! [`StateUse`] versioning for KV caches / recurrent state / prefix reuse, block region markers,
+//! and a canonical deterministic [`GraphFingerprint`] for plan caching.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::tensor::{DType, Layout};
+
+/// Scoped value handle local to one [`OpGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ValId(pub u32);
+
+impl ValId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for ValId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+/// Scoped operation node handle local to one [`OpGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub u32);
+
+impl NodeId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "n{}", self.0)
+    }
+}
+
+/// Scoped transformer/layer block handle local to one [`OpGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BlockId(pub u32);
+
+impl BlockId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "b{}", self.0)
+    }
+}
+
+/// Scoped staging/ring weight slot handle local to one [`OpGraph`] / schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SlotId(pub u32);
+
+impl SlotId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "slot{}", self.0)
+    }
+}
+
+/// Scoped mutable state handle (KV cache, recurrent state, or prefix reuse buffer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StateId(pub u32);
+
+impl StateId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for StateId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "st{}", self.0)
+    }
+}
+
+/// Canonicalized IEEE-754 `f32` bit pattern (`-0.0 -> +0.0`, canonical quiet NaN) so op
+/// parameters support total `Eq`, `Hash`, and deterministic [`GraphFingerprint`] hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CanonicalF32(u32);
+
+impl CanonicalF32 {
+    /// Construct from an `f32`, normalizing `-0.0` to `+0.0` and NaNs to canonical quiet NaN.
+    #[inline]
+    pub fn new(value: f32) -> Self {
+        if value == 0.0 {
+            Self(0)
+        } else if value.is_nan() {
+            Self(0x7fc0_0000)
+        } else {
+            Self(value.to_bits())
+        }
+    }
+
+    /// Construct directly from raw IEEE-754 bits.
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Convert back to `f32`.
+    #[inline]
+    pub const fn to_f32(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+
+    /// Raw canonical bit pattern.
+    #[inline]
+    pub const fn to_bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<f32> for CanonicalF32 {
+    #[inline]
+    fn from(value: f32) -> Self {
+        Self::new(value)
+    }
+}
+
+impl fmt::Display for CanonicalF32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_f32())
+    }
+}
+
+/// Typed errors emitted while constructing or validating an [`OpGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GraphError {
+    #[error("invalid tensor descriptor for {context}: {reason}")]
+    InvalidTensor { context: String, reason: String },
+    #[error("unknown value handle {0}")]
+    UnknownValue(ValId),
+    #[error("unknown block handle {0}")]
+    UnknownBlock(BlockId),
+    #[error("unknown state handle {0}")]
+    UnknownState(StateId),
+    #[error("block nesting mismatch: expected to exit {expected}, got {got}")]
+    BlockMismatch { expected: BlockId, got: BlockId },
+    #[error("cannot exit block {0}: no block is currently open")]
+    BlockNotOpen(BlockId),
+    #[error("unclosed block(s) at graph finish: {0:?}")]
+    UnclosedBlocks(Vec<BlockId>),
+    #[error("state {state} version mismatch: expected {expected}, got {got}")]
+    StateVersionMismatch {
+        state: StateId,
+        expected: u64,
+        got: u64,
+    },
+    #[error("empty precision intersection on field '{field}': no kernel can satisfy both constraints")]
+    EmptyPrecisionIntersection { field: &'static str },
+    #[error("deferred graph builder errors ({count}): {summary}")]
+    DeferredErrors { count: usize, summary: String },
+}
+
+/// Concrete tensor shape, element type, and logical layout.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TensorDesc {
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub layout: Layout,
+}
+
+impl TensorDesc {
+    /// Construct a descriptor with an explicit layout.
+    pub fn new(shape: impl Into<Vec<usize>>, dtype: DType, layout: Layout) -> Self {
+        Self {
+            shape: shape.into(),
+            dtype,
+            layout,
+        }
+    }
+
+    /// Construct a contiguous row-major descriptor.
+    pub fn contiguous(shape: impl Into<Vec<usize>>, dtype: DType) -> Self {
+        Self {
+            shape: shape.into(),
+            dtype,
+            layout: Layout::Contiguous,
+        }
+    }
+
+    /// Checked total element count (`1` for a scalar `[]`).
+    pub fn numel(&self) -> Result<usize, GraphError> {
+        let mut total: usize = 1;
+        for &dim in &self.shape {
+            total = total.checked_mul(dim).ok_or_else(|| GraphError::InvalidTensor {
+                context: format!("shape {:?}", self.shape),
+                reason: "element count overflows usize".to_owned(),
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Checked dense byte length in `u64`.
+    pub fn byte_len(&self) -> Result<u64, GraphError> {
+        let elements = self.numel()? as u64;
+        let elem_bytes = self.dtype.byte_size() as u64;
+        elements
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| GraphError::InvalidTensor {
+                context: format!("shape {:?} dtype {}", self.shape, self.dtype),
+                reason: "byte length overflows u64".to_owned(),
+            })
+    }
+
+    /// Leading row count (product of all dimensions except the last, or `1` for rank <= 1).
+    pub fn leading_rows(&self) -> Result<u64, GraphError> {
+        if self.shape.len() <= 1 {
+            return Ok(1);
+        }
+        let mut rows: u64 = 1;
+        for &dim in &self.shape[..self.shape.len() - 1] {
+            rows = rows
+                .checked_mul(dim as u64)
+                .ok_or_else(|| GraphError::InvalidTensor {
+                    context: format!("shape {:?}", self.shape),
+                    reason: "leading rows overflow u64".to_owned(),
+                })?;
+        }
+        Ok(rows)
+    }
+}
+
+/// On-device storage encoding of a weight tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightEncoding {
+    Bf16,
+    F16,
+    F32,
+    Int8,
+    Fp8,
+    NvFp4,
+    GgmlQ8_0,
+    GgmlQ4K,
+}
+
+impl WeightEncoding {
+    /// All supported weight encodings in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Bf16,
+        Self::F16,
+        Self::F32,
+        Self::Int8,
+        Self::Fp8,
+        Self::NvFp4,
+        Self::GgmlQ8_0,
+        Self::GgmlQ4K,
+    ];
+
+    /// Canonical wire/diagnostic string.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::Int8 => "int8",
+            Self::Fp8 => "fp8",
+            Self::NvFp4 => "nvfp4",
+            Self::GgmlQ8_0 => "ggml_q8_0",
+            Self::GgmlQ4K => "ggml_q4k",
+        }
+    }
+
+    /// Corresponding D5 [`WeightFidelity`] effect tag for this weight encoding.
+    #[inline]
+    pub const fn fidelity(self) -> WeightFidelity {
+        match self {
+            Self::Bf16 | Self::F16 | Self::F32 => WeightFidelity::Exact,
+            Self::Int8 => WeightFidelity::Int8,
+            Self::Fp8 => WeightFidelity::Fp8,
+            Self::NvFp4 => WeightFidelity::NvFp4,
+            Self::GgmlQ8_0 => WeightFidelity::GgmlQ8_0,
+            Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
+        }
+    }
+}
+
+impl fmt::Display for WeightEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative reference to a named weight tensor and its exact device byte footprint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WeightRef {
+    pub slot: String,
+    pub key: String,
+    pub bytes: u64,
+    pub encoding: WeightEncoding,
+}
+
+impl WeightRef {
+    pub fn new(
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        bytes: u64,
+        encoding: WeightEncoding,
+    ) -> Self {
+        Self {
+            slot: slot.into(),
+            key: key.into(),
+            bytes,
+            encoding,
+        }
+    }
+}
+
+/// D5 independent effect field: operand (activation) quantization performed by a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperandQuant {
+    Full,
+    Fp8,
+    Int8,
+    NvFp4,
+}
+
+impl OperandQuant {
+    #[inline]
+    pub const fn mask(self) -> OperandQuantMask {
+        match self {
+            Self::Full => OperandQuantMask::FULL,
+            Self::Fp8 => OperandQuantMask::FP8,
+            Self::Int8 => OperandQuantMask::INT8,
+            Self::NvFp4 => OperandQuantMask::NVFP4,
+        }
+    }
+}
+
+/// Bitmask of allowed [`OperandQuant`] effects (no total order assumed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OperandQuantMask(u8);
+
+impl OperandQuantMask {
+    pub const FULL: Self = Self(1 << 0);
+    pub const FP8: Self = Self(1 << 1);
+    pub const INT8: Self = Self(1 << 2);
+    pub const NVFP4: Self = Self(1 << 3);
+    pub const ANY: Self = Self(0b1111);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, value: OperandQuant) -> bool {
+        (self.0 & value.mask().0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// D5 independent effect field: weight fidelity consumed by a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightFidelity {
+    Exact,
+    Fp8,
+    Int8,
+    NvFp4,
+    GgmlQ8_0,
+    GgmlQ4K,
+}
+
+impl WeightFidelity {
+    #[inline]
+    pub const fn mask(self) -> WeightFidelityMask {
+        match self {
+            Self::Exact => WeightFidelityMask::EXACT,
+            Self::Fp8 => WeightFidelityMask::FP8,
+            Self::Int8 => WeightFidelityMask::INT8,
+            Self::NvFp4 => WeightFidelityMask::NVFP4,
+            Self::GgmlQ8_0 => WeightFidelityMask::GGML_Q8_0,
+            Self::GgmlQ4K => WeightFidelityMask::GGML_Q4K,
+        }
+    }
+}
+
+/// Bitmask of allowed [`WeightFidelity`] effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WeightFidelityMask(u8);
+
+impl WeightFidelityMask {
+    pub const EXACT: Self = Self(1 << 0);
+    pub const FP8: Self = Self(1 << 1);
+    pub const INT8: Self = Self(1 << 2);
+    pub const NVFP4: Self = Self(1 << 3);
+    pub const GGML_Q8_0: Self = Self(1 << 4);
+    pub const GGML_Q4K: Self = Self(1 << 5);
+    pub const ANY: Self = Self(0b0011_1111);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, value: WeightFidelity) -> bool {
+        (self.0 & value.mask().0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// D5 independent effect field: internal accumulation precision of a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accumulation {
+    F32,
+    F16,
+    Bf16,
+    I32,
+}
+
+impl Accumulation {
+    #[inline]
+    pub const fn mask(self) -> AccumulationMask {
+        match self {
+            Self::F32 => AccumulationMask::F32,
+            Self::F16 => AccumulationMask::F16,
+            Self::Bf16 => AccumulationMask::BF16,
+            Self::I32 => AccumulationMask::I32,
+        }
+    }
+}
+
+/// Bitmask of allowed [`Accumulation`] precisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccumulationMask(u8);
+
+impl AccumulationMask {
+    pub const F32: Self = Self(1 << 0);
+    pub const F16: Self = Self(1 << 1);
+    pub const BF16: Self = Self(1 << 2);
+    pub const I32: Self = Self(1 << 3);
+    pub const F32_OR_I32: Self = Self((1 << 0) | (1 << 3));
+    pub const ANY: Self = Self(0b1111);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, value: Accumulation) -> bool {
+        (self.0 & value.mask().0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// D5 independent effect field: transcendental / elementary math approximation class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approximation {
+    Exact,
+    FastMath,
+}
+
+/// D5 independent effect field: sparsity / attention masking class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sparsity {
+    Dense,
+    Causal,
+    BlockSparse,
+}
+
+impl Sparsity {
+    #[inline]
+    pub const fn mask(self) -> SparsityMask {
+        match self {
+            Self::Dense => SparsityMask::DENSE,
+            Self::Causal => SparsityMask::CAUSAL,
+            Self::BlockSparse => SparsityMask::BLOCK_SPARSE,
+        }
+    }
+}
+
+/// Bitmask of allowed [`Sparsity`] effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SparsityMask(u8);
+
+impl SparsityMask {
+    pub const DENSE: Self = Self(1 << 0);
+    pub const CAUSAL: Self = Self(1 << 1);
+    pub const BLOCK_SPARSE: Self = Self(1 << 2);
+    pub const ANY: Self = Self(0b0111);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, value: Sparsity) -> bool {
+        (self.0 & value.mask().0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// D5 independent effect field: determinism guarantee across identical invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Determinism {
+    Deterministic,
+    NonDeterministic,
+}
+
+/// Concrete numerical effect profile declared by one kernel table row (D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrecisionEffects {
+    pub operand_quant: OperandQuant,
+    pub weight_fidelity: WeightFidelity,
+    pub accumulation: Accumulation,
+    pub approximation: Approximation,
+    pub sparsity: Sparsity,
+    pub determinism: Determinism,
+}
+
+impl PrecisionEffects {
+    /// Exact F32-accumulated dense deterministic kernel effects.
+    pub const EXACT_DENSE_F32: Self = Self {
+        operand_quant: OperandQuant::Full,
+        weight_fidelity: WeightFidelity::Exact,
+        accumulation: Accumulation::F32,
+        approximation: Approximation::Exact,
+        sparsity: Sparsity::Dense,
+        determinism: Determinism::Deterministic,
+    };
+}
+
+/// One field-level mismatch between a site's [`PrecisionReq`] and a candidate kernel's
+/// [`PrecisionEffects`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrecisionMismatch {
+    OperandQuant {
+        kernel: OperandQuant,
+        allowed: OperandQuantMask,
+    },
+    WeightFidelity {
+        kernel: WeightFidelity,
+        allowed: WeightFidelityMask,
+    },
+    Accumulation {
+        kernel: Accumulation,
+        allowed: AccumulationMask,
+    },
+    Approximation {
+        kernel: Approximation,
+    },
+    Sparsity {
+        kernel: Sparsity,
+        allowed: SparsityMask,
+    },
+    Determinism {
+        kernel: Determinism,
+    },
+}
+
+impl fmt::Display for PrecisionMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OperandQuant { kernel, allowed } => {
+                write!(f, "operand_quant={kernel:?} not in allowed mask 0x{:02x}", allowed.0)
+            }
+            Self::WeightFidelity { kernel, allowed } => {
+                write!(
+                    f,
+                    "weight_fidelity={kernel:?} not in allowed mask 0x{:02x}",
+                    allowed.0
+                )
+            }
+            Self::Accumulation { kernel, allowed } => {
+                write!(
+                    f,
+                    "accumulation={kernel:?} not in allowed mask 0x{:02x}",
+                    allowed.0
+                )
+            }
+            Self::Approximation { kernel } => {
+                write!(f, "approximation={kernel:?} disallowed (exact math required)")
+            }
+            Self::Sparsity { kernel, allowed } => {
+                write!(f, "sparsity={kernel:?} not in allowed mask 0x{:02x}", allowed.0)
+            }
+            Self::Determinism { kernel } => {
+                write!(f, "determinism={kernel:?} disallowed (deterministic kernel required)")
+            }
+        }
+    }
+}
+
+/// Per-site numerical contract (D5: independent effect constraints, no total order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrecisionReq {
+    pub allowed_operand_quant: OperandQuantMask,
+    pub allowed_weight_fidelity: WeightFidelityMask,
+    pub allowed_accumulation: AccumulationMask,
+    pub allow_fast_math: bool,
+    pub allowed_sparsity: SparsityMask,
+    pub require_deterministic: bool,
+}
+
+impl PrecisionReq {
+    /// Strict exact dense F32 accumulation, deterministic, no fast-math approximations.
+    pub const fn strict_f32() -> Self {
+        Self {
+            allowed_operand_quant: OperandQuantMask::FULL,
+            allowed_weight_fidelity: WeightFidelityMask::EXACT,
+            allowed_accumulation: AccumulationMask::F32,
+            allow_fast_math: false,
+            allowed_sparsity: SparsityMask::DENSE,
+            require_deterministic: true,
+        }
+    }
+
+    /// Standard exact dense contract (full operands, exact weights, F32 accumulation, exact math).
+    pub const fn exact_dense() -> Self {
+        Self {
+            allowed_operand_quant: OperandQuantMask::FULL,
+            allowed_weight_fidelity: WeightFidelityMask::EXACT,
+            allowed_accumulation: AccumulationMask::F32,
+            allow_fast_math: false,
+            allowed_sparsity: SparsityMask::DENSE,
+            require_deterministic: false,
+        }
+    }
+
+    /// Default site contract tailored to a declared [`WeightEncoding`].
+    pub const fn for_weight_encoding(encoding: WeightEncoding) -> Self {
+        let allowed_operand_quant = match encoding {
+            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
+                OperandQuantMask::FULL
+            }
+            WeightEncoding::Int8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
+            WeightEncoding::Fp8 => OperandQuantMask::FULL.union(OperandQuantMask::FP8),
+            WeightEncoding::NvFp4 => OperandQuantMask::FULL.union(OperandQuantMask::NVFP4),
+            WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ4K => {
+                OperandQuantMask::FULL.union(OperandQuantMask::INT8)
+            }
+        };
+        let allowed_accumulation = match encoding {
+            WeightEncoding::Int8 | WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ4K => {
+                AccumulationMask::F32_OR_I32
+            }
+            _ => AccumulationMask::F32,
+        };
+        Self {
+            allowed_operand_quant,
+            allowed_weight_fidelity: encoding.fidelity().mask(),
+            allowed_accumulation,
+            allow_fast_math: false,
+            allowed_sparsity: SparsityMask::DENSE,
+            require_deterministic: false,
+        }
+    }
+
+    /// Permissive contract accepting any declared kernel effect.
+    pub const fn permissive() -> Self {
+        Self {
+            allowed_operand_quant: OperandQuantMask::ANY,
+            allowed_weight_fidelity: WeightFidelityMask::ANY,
+            allowed_accumulation: AccumulationMask::ANY,
+            allow_fast_math: true,
+            allowed_sparsity: SparsityMask::ANY,
+            require_deterministic: false,
+        }
+    }
+
+    /// Override allowed sparsity mask.
+    pub const fn with_sparsity(mut self, mask: SparsityMask) -> Self {
+        self.allowed_sparsity = mask;
+        self
+    }
+
+    /// Override allowed accumulation mask.
+    pub const fn with_accumulation(mut self, mask: AccumulationMask) -> Self {
+        self.allowed_accumulation = mask;
+        self
+    }
+
+    /// Override allowed operand quantization mask.
+    pub const fn with_operand_quant(mut self, mask: OperandQuantMask) -> Self {
+        self.allowed_operand_quant = mask;
+        self
+    }
+
+    /// Override determinism requirement.
+    pub const fn with_deterministic(mut self, require_deterministic: bool) -> Self {
+        self.require_deterministic = require_deterministic;
+        self
+    }
+
+    /// Intersect two site precision contracts; fails loudly if any independent field becomes empty.
+    pub fn intersect(&self, other: &Self) -> Result<Self, GraphError> {
+        let allowed_operand_quant = self
+            .allowed_operand_quant
+            .intersect(other.allowed_operand_quant);
+        if allowed_operand_quant.is_empty() {
+            return Err(GraphError::EmptyPrecisionIntersection {
+                field: "operand_quant",
+            });
+        }
+        let allowed_weight_fidelity = self
+            .allowed_weight_fidelity
+            .intersect(other.allowed_weight_fidelity);
+        if allowed_weight_fidelity.is_empty() {
+            return Err(GraphError::EmptyPrecisionIntersection {
+                field: "weight_fidelity",
+            });
+        }
+        let allowed_accumulation = self
+            .allowed_accumulation
+            .intersect(other.allowed_accumulation);
+        if allowed_accumulation.is_empty() {
+            return Err(GraphError::EmptyPrecisionIntersection {
+                field: "accumulation",
+            });
+        }
+        let allowed_sparsity = self.allowed_sparsity.intersect(other.allowed_sparsity);
+        if allowed_sparsity.is_empty() {
+            return Err(GraphError::EmptyPrecisionIntersection { field: "sparsity" });
+        }
+        Ok(Self {
+            allowed_operand_quant,
+            allowed_weight_fidelity,
+            allowed_accumulation,
+            allow_fast_math: self.allow_fast_math && other.allow_fast_math,
+            allowed_sparsity,
+            require_deterministic: self.require_deterministic || other.require_deterministic,
+        })
+    }
+
+    /// Verify a candidate kernel's declared [`PrecisionEffects`] against every independent axis.
+    pub fn check_effects(&self, effects: &PrecisionEffects) -> Result<(), Vec<PrecisionMismatch>> {
+        let mut mismatches = Vec::new();
+        if !self.allowed_operand_quant.contains(effects.operand_quant) {
+            mismatches.push(PrecisionMismatch::OperandQuant {
+                kernel: effects.operand_quant,
+                allowed: self.allowed_operand_quant,
+            });
+        }
+        if !self.allowed_weight_fidelity.contains(effects.weight_fidelity) {
+            mismatches.push(PrecisionMismatch::WeightFidelity {
+                kernel: effects.weight_fidelity,
+                allowed: self.allowed_weight_fidelity,
+            });
+        }
+        if !self.allowed_accumulation.contains(effects.accumulation) {
+            mismatches.push(PrecisionMismatch::Accumulation {
+                kernel: effects.accumulation,
+                allowed: self.allowed_accumulation,
+            });
+        }
+        if !self.allow_fast_math && matches!(effects.approximation, Approximation::FastMath) {
+            mismatches.push(PrecisionMismatch::Approximation {
+                kernel: effects.approximation,
+            });
+        }
+        if !self.allowed_sparsity.contains(effects.sparsity) {
+            mismatches.push(PrecisionMismatch::Sparsity {
+                kernel: effects.sparsity,
+                allowed: self.allowed_sparsity,
+            });
+        }
+        if self.require_deterministic
+            && matches!(effects.determinism, Determinism::NonDeterministic)
+        {
+            mismatches.push(PrecisionMismatch::Determinism {
+                kernel: effects.determinism,
+            });
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(mismatches)
+        }
+    }
+}
+
+impl Default for PrecisionReq {
+    fn default() -> Self {
+        Self::exact_dense()
+    }
+}
+
+/// Attention masking mode for [`OpKind::Attention`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionMask {
+    Dense,
+    Causal,
+    BlockSparse { block_size: usize },
+    RowBias,
+}
+
+impl AttentionMask {
+    /// Required [`Sparsity`] effect class for this attention mask.
+    #[inline]
+    pub const fn required_sparsity(self) -> Sparsity {
+        match self {
+            Self::Dense | Self::RowBias => Sparsity::Dense,
+            Self::Causal => Sparsity::Causal,
+            Self::BlockSparse { .. } => Sparsity::BlockSparse,
+        }
+    }
+}
+
+/// Concrete attention configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttentionParams {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub mask: AttentionMask,
+    pub scale: Option<CanonicalF32>,
+}
+
+/// Typed elementwise operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementwiseOp {
+    Add,
+    Sub,
+    Mul,
+    Silu,
+    Gelu,
+    Scale(CanonicalF32),
+}
+
+/// Compact `Copy` discriminant for [`OpKind`], used as lookup key in `const KERNEL_TABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpTag {
+    RmsNorm,
+    LayerNorm,
+    GroupNorm,
+    Linear,
+    Attention,
+    RoPE,
+    QkNormRope,
+    ModulateLinear,
+    SiluMul,
+    Conv2d,
+    Conv3d,
+    Elementwise,
+    Cast,
+    Reshape,
+    Slice,
+    Concat,
+    AllToAll,
+    WeightH2D,
+    BlockEnter,
+    BlockExit,
+}
+
+impl OpTag {
+    /// All supported operation tags in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::RmsNorm,
+        Self::LayerNorm,
+        Self::GroupNorm,
+        Self::Linear,
+        Self::Attention,
+        Self::RoPE,
+        Self::QkNormRope,
+        Self::ModulateLinear,
+        Self::SiluMul,
+        Self::Conv2d,
+        Self::Conv3d,
+        Self::Elementwise,
+        Self::Cast,
+        Self::Reshape,
+        Self::Slice,
+        Self::Concat,
+        Self::AllToAll,
+        Self::WeightH2D,
+        Self::BlockEnter,
+        Self::BlockExit,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RmsNorm => "rms_norm",
+            Self::LayerNorm => "layer_norm",
+            Self::GroupNorm => "group_norm",
+            Self::Linear => "linear",
+            Self::Attention => "attention",
+            Self::RoPE => "rope",
+            Self::QkNormRope => "qk_norm_rope",
+            Self::ModulateLinear => "modulate_linear",
+            Self::SiluMul => "silu_mul",
+            Self::Conv2d => "conv2d",
+            Self::Conv3d => "conv3d",
+            Self::Elementwise => "elementwise",
+            Self::Cast => "cast",
+            Self::Reshape => "reshape",
+            Self::Slice => "slice",
+            Self::Concat => "concat",
+            Self::AllToAll => "all_to_all",
+            Self::WeightH2D => "weight_h2d",
+            Self::BlockEnter => "block_enter",
+            Self::BlockExit => "block_exit",
+        }
+    }
+}
+
+impl fmt::Display for OpTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Strongly-typed operation descriptor (zero string parsing, explicit composites per D17).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpKind {
+    RmsNorm {
+        eps: CanonicalF32,
+        weight: Option<WeightRef>,
+    },
+    LayerNorm {
+        eps: CanonicalF32,
+        affine: bool,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+    },
+    GroupNorm {
+        groups: usize,
+        eps: CanonicalF32,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+    },
+    Linear {
+        in_features: usize,
+        out_features: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    Attention(AttentionParams),
+    RoPE {
+        head_dim: usize,
+        interleaved: bool,
+        theta: CanonicalF32,
+    },
+    /// Explicit fused composite: Q/K RMSNorm + RoPE (no fusion pass — D17).
+    QkNormRope {
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        eps: CanonicalF32,
+        interleaved: bool,
+        q_weight: WeightRef,
+        k_weight: WeightRef,
+    },
+    /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17).
+    ModulateLinear {
+        in_features: usize,
+        out_features: usize,
+        eps: CanonicalF32,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
+    SiluMul,
+    Conv2d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    Conv3d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        groups: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    Elementwise(ElementwiseOp),
+    Cast {
+        target: DType,
+    },
+    Reshape {
+        target_shape: Vec<usize>,
+    },
+    Slice {
+        axis: usize,
+        start: usize,
+        len: usize,
+    },
+    Concat {
+        axis: usize,
+    },
+    AllToAll {
+        world_size: usize,
+        scatter_axis: usize,
+        gather_axis: usize,
+        comm_gen: u64,
+    },
+    WeightH2D {
+        weight: WeightRef,
+        slot: SlotId,
+        block: Option<BlockId>,
+    },
+    BlockEnter(BlockId),
+    BlockExit(BlockId),
+}
+
+impl OpKind {
+    /// Return the compact [`OpTag`] discriminant for table lookup.
+    pub const fn tag(&self) -> OpTag {
+        match self {
+            Self::RmsNorm { .. } => OpTag::RmsNorm,
+            Self::LayerNorm { .. } => OpTag::LayerNorm,
+            Self::GroupNorm { .. } => OpTag::GroupNorm,
+            Self::Linear { .. } => OpTag::Linear,
+            Self::Attention(_) => OpTag::Attention,
+            Self::RoPE { .. } => OpTag::RoPE,
+            Self::QkNormRope { .. } => OpTag::QkNormRope,
+            Self::ModulateLinear { .. } => OpTag::ModulateLinear,
+            Self::SiluMul => OpTag::SiluMul,
+            Self::Conv2d { .. } => OpTag::Conv2d,
+            Self::Conv3d { .. } => OpTag::Conv3d,
+            Self::Elementwise(_) => OpTag::Elementwise,
+            Self::Cast { .. } => OpTag::Cast,
+            Self::Reshape { .. } => OpTag::Reshape,
+            Self::Slice { .. } => OpTag::Slice,
+            Self::Concat { .. } => OpTag::Concat,
+            Self::AllToAll { .. } => OpTag::AllToAll,
+            Self::WeightH2D { .. } => OpTag::WeightH2D,
+            Self::BlockEnter(_) => OpTag::BlockEnter,
+            Self::BlockExit(_) => OpTag::BlockExit,
+        }
+    }
+
+    /// Primary weight tensor driving kernel encoding dispatch (if any).
+    pub fn primary_weight(&self) -> Option<&WeightRef> {
+        match self {
+            Self::RmsNorm { weight, .. }
+            | Self::LayerNorm { weight, .. }
+            | Self::GroupNorm { weight, .. } => weight.as_ref(),
+            Self::Linear { weight, .. }
+            | Self::ModulateLinear { weight, .. }
+            | Self::Conv2d { weight, .. }
+            | Self::Conv3d { weight, .. }
+            | Self::WeightH2D { weight, .. } => Some(weight),
+            Self::QkNormRope { q_weight, .. } => Some(q_weight),
+            Self::Attention(_)
+            | Self::RoPE { .. }
+            | Self::SiluMul
+            | Self::Elementwise(_)
+            | Self::Cast { .. }
+            | Self::Reshape { .. }
+            | Self::Slice { .. }
+            | Self::Concat { .. }
+            | Self::AllToAll { .. }
+            | Self::BlockEnter(_)
+            | Self::BlockExit(_) => None,
+        }
+    }
+
+    /// All weight tensors referenced by this op.
+    pub fn weight_refs(&self) -> Vec<&WeightRef> {
+        let mut out = Vec::new();
+        match self {
+            Self::RmsNorm { weight, .. } => {
+                if let Some(w) = weight {
+                    out.push(w);
+                }
+            }
+            Self::LayerNorm { weight, bias, .. } | Self::GroupNorm { weight, bias, .. } => {
+                if let Some(w) = weight {
+                    out.push(w);
+                }
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
+            Self::Linear { weight, bias, .. }
+            | Self::ModulateLinear { weight, bias, .. }
+            | Self::Conv2d { weight, bias, .. }
+            | Self::Conv3d { weight, bias, .. } => {
+                out.push(weight);
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
+            Self::QkNormRope {
+                q_weight, k_weight, ..
+            } => {
+                out.push(q_weight);
+                out.push(k_weight);
+            }
+            Self::WeightH2D { weight, .. } => out.push(weight),
+            Self::Attention(_)
+            | Self::RoPE { .. }
+            | Self::SiluMul
+            | Self::Elementwise(_)
+            | Self::Cast { .. }
+            | Self::Reshape { .. }
+            | Self::Slice { .. }
+            | Self::Concat { .. }
+            | Self::AllToAll { .. }
+            | Self::BlockEnter(_)
+            | Self::BlockExit(_) => {}
+        }
+        out
+    }
+
+    /// Encoding of the primary weight tensor (if any).
+    pub fn weight_encoding(&self) -> Option<WeightEncoding> {
+        self.primary_weight().map(|w| w.encoding)
+    }
+
+    /// Whether this op supports token/spatial activation striping without altering semantics.
+    pub const fn is_stripeable(&self) -> bool {
+        match self {
+            Self::RmsNorm { .. }
+            | Self::LayerNorm { .. }
+            | Self::Linear { .. }
+            | Self::RoPE { .. }
+            | Self::QkNormRope { .. }
+            | Self::ModulateLinear { .. }
+            | Self::SiluMul
+            | Self::Elementwise(_)
+            | Self::Cast { .. }
+            | Self::WeightH2D { .. }
+            | Self::BlockEnter(_)
+            | Self::BlockExit(_) => true,
+            Self::GroupNorm { .. }
+            | Self::Attention(_)
+            | Self::Conv2d { .. }
+            | Self::Conv3d { .. }
+            | Self::Reshape { .. }
+            | Self::Slice { .. }
+            | Self::Concat { .. }
+            | Self::AllToAll { .. } => false,
+        }
+    }
+}
+
+/// Kind of versioned mutable state carried across steps or requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateKind {
+    KvCache,
+    RecurrentState,
+    PrefixReuse,
+}
+
+/// Static declaration of one versioned state buffer in an [`OpGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StateDecl {
+    pub id: StateId,
+    pub name: String,
+    pub kind: StateKind,
+    pub desc: TensorDesc,
+    pub initial_version: u64,
+}
+
+/// Explicit state version read (`state_in`) or produced (`state_out`) by an [`OpNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StateUse {
+    pub state: StateId,
+    pub version: u64,
+}
+
+/// Summary of one logical block (`BlockEnter(id) .. BlockExit(id)`) in an [`OpGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockSummary {
+    pub id: BlockId,
+    pub name: String,
+    pub enter_node: NodeId,
+    pub exit_node: NodeId,
+    /// Deduplicated total byte size of all weights referenced inside this block.
+    pub weight_bytes: u64,
+    /// Deduplicated weights referenced inside this block.
+    pub weights: Vec<WeightRef>,
+    /// True when every op inside this block supports activation striping.
+    pub is_stripeable: bool,
+}
+
+/// One recorded value slot in an [`OpGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueInfo {
+    pub id: ValId,
+    pub name: String,
+    pub desc: TensorDesc,
+    pub producer: Option<NodeId>,
+}
+
+/// One concrete recorded operation node in an [`OpGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpNode {
+    pub id: NodeId,
+    pub name: String,
+    pub op: OpKind,
+    pub inputs: Vec<ValId>,
+    pub outputs: Vec<ValId>,
+    pub precision: PrecisionReq,
+    pub state_in: Vec<StateUse>,
+    pub state_out: Vec<StateUse>,
+    pub block: Option<BlockId>,
+}
+
+/// Deterministic 256-bit structural fingerprint of a concrete [`OpGraph`] for plan caching.
+///
+/// Computed by length-prefixed canonical encoding over four domain-separated 64-bit mixing lanes
+/// (non-cryptographic structural cache key, zero external dependencies, zero global interners).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GraphFingerprint(pub [u64; 4]);
+
+impl fmt::Display for GraphFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:016x}{:016x}{:016x}{:016x}",
+            self.0[0], self.0[1], self.0[2], self.0[3]
+        )
+    }
+}
+
+struct CanonicalHasher([u64; 4]);
+
+impl CanonicalHasher {
+    const SEEDS: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x8422_2325_cbf2_9ce4,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+    ];
+    const PRIMES: [u64; 4] = [
+        0x0000_0100_0000_01b3,
+        0x0000_0100_0000_01c9,
+        0x0000_0100_0000_01df,
+        0x0000_0100_0000_01f3,
+    ];
+
+    fn new() -> Self {
+        Self(Self::SEEDS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let v = u64::from(b);
+            for lane in 0..4 {
+                self.0[lane] ^= v.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9));
+                self.0[lane] = self.0[lane].wrapping_mul(Self::PRIMES[lane]);
+                self.0[lane] = self.0[lane].rotate_left(7 + (lane as u32) * 3);
+            }
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write_bytes(&[v]);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_usize(s.len());
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn write_tensor_desc(&mut self, desc: &TensorDesc) {
+        self.write_usize(desc.shape.len());
+        for &dim in &desc.shape {
+            self.write_usize(dim);
+        }
+        self.write_str(desc.dtype.as_str());
+        let layout_tag: u8 = match desc.layout {
+            Layout::Contiguous => 1,
+            Layout::Nchw => 2,
+            Layout::Nhwc => 3,
+            Layout::Bshd => 4,
+            Layout::Bhsd => 5,
+            Layout::Strided => 6,
+        };
+        self.write_u8(layout_tag);
+    }
+
+    fn write_weight_ref(&mut self, w: &WeightRef) {
+        self.write_str(&w.slot);
+        self.write_str(&w.key);
+        self.write_u64(w.bytes);
+        self.write_str(w.encoding.as_str());
+    }
+
+    fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
+        match w {
+            Some(wr) => {
+                self.write_u8(1);
+                self.write_weight_ref(wr);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_precision_req(&mut self, p: &PrecisionReq) {
+        self.write_u8(p.allowed_operand_quant.0);
+        self.write_u8(p.allowed_weight_fidelity.0);
+        self.write_u8(p.allowed_accumulation.0);
+        self.write_u8(u8::from(p.allow_fast_math));
+        self.write_u8(p.allowed_sparsity.0);
+        self.write_u8(u8::from(p.require_deterministic));
+    }
+
+    fn write_op_kind(&mut self, op: &OpKind) {
+        self.write_str(op.tag().as_str());
+        match op {
+            OpKind::RmsNorm { eps, weight } => {
+                self.write_u32(eps.to_bits());
+                self.write_opt_weight(weight.as_ref());
+            }
+            OpKind::LayerNorm {
+                eps,
+                affine,
+                weight,
+                bias,
+            } => {
+                self.write_u32(eps.to_bits());
+                self.write_u8(u8::from(*affine));
+                self.write_opt_weight(weight.as_ref());
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::GroupNorm {
+                groups,
+                eps,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*groups);
+                self.write_u32(eps.to_bits());
+                self.write_opt_weight(weight.as_ref());
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_features);
+                self.write_usize(*out_features);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::Attention(p) => {
+                self.write_usize(p.heads);
+                self.write_usize(p.kv_heads);
+                self.write_usize(p.head_dim);
+                match p.mask {
+                    AttentionMask::Dense => self.write_u8(1),
+                    AttentionMask::Causal => self.write_u8(2),
+                    AttentionMask::BlockSparse { block_size } => {
+                        self.write_u8(3);
+                        self.write_usize(block_size);
+                    }
+                    AttentionMask::RowBias => self.write_u8(4),
+                }
+                match p.scale {
+                    Some(s) => {
+                        self.write_u8(1);
+                        self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+            }
+            OpKind::RoPE {
+                head_dim,
+                interleaved,
+                theta,
+            } => {
+                self.write_usize(*head_dim);
+                self.write_u8(u8::from(*interleaved));
+                self.write_u32(theta.to_bits());
+            }
+            OpKind::QkNormRope {
+                heads,
+                kv_heads,
+                head_dim,
+                eps,
+                interleaved,
+                q_weight,
+                k_weight,
+            } => {
+                self.write_usize(*heads);
+                self.write_usize(*kv_heads);
+                self.write_usize(*head_dim);
+                self.write_u32(eps.to_bits());
+                self.write_u8(u8::from(*interleaved));
+                self.write_weight_ref(q_weight);
+                self.write_weight_ref(k_weight);
+            }
+            OpKind::ModulateLinear {
+                in_features,
+                out_features,
+                eps,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_features);
+                self.write_usize(*out_features);
+                self.write_u32(eps.to_bits());
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::SiluMul => {}
+            OpKind::Conv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                groups,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel.iter().chain(stride.iter()).chain(padding.iter()) {
+                    self.write_usize(v);
+                }
+                self.write_usize(*groups);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::Conv3d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                groups,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel.iter().chain(stride.iter()).chain(padding.iter()) {
+                    self.write_usize(v);
+                }
+                self.write_usize(*groups);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::Elementwise(ew) => match ew {
+                ElementwiseOp::Add => self.write_u8(1),
+                ElementwiseOp::Sub => self.write_u8(2),
+                ElementwiseOp::Mul => self.write_u8(3),
+                ElementwiseOp::Silu => self.write_u8(4),
+                ElementwiseOp::Gelu => self.write_u8(5),
+                ElementwiseOp::Scale(s) => {
+                    self.write_u8(6);
+                    self.write_u32(s.to_bits());
+                }
+            },
+            OpKind::Cast { target } => self.write_str(target.as_str()),
+            OpKind::Reshape { target_shape } => {
+                self.write_usize(target_shape.len());
+                for &d in target_shape {
+                    self.write_usize(d);
+                }
+            }
+            OpKind::Slice { axis, start, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*start);
+                self.write_usize(*len);
+            }
+            OpKind::Concat { axis } => self.write_usize(*axis),
+            OpKind::AllToAll {
+                world_size,
+                scatter_axis,
+                gather_axis,
+                comm_gen,
+            } => {
+                self.write_usize(*world_size);
+                self.write_usize(*scatter_axis);
+                self.write_usize(*gather_axis);
+                self.write_u64(*comm_gen);
+            }
+            OpKind::WeightH2D {
+                weight,
+                slot,
+                block,
+            } => {
+                self.write_weight_ref(weight);
+                self.write_u32(slot.0);
+                match block {
+                    Some(b) => {
+                        self.write_u8(1);
+                        self.write_u32(b.0);
+                    }
+                    None => self.write_u8(0),
+                }
+            }
+            OpKind::BlockEnter(b) | OpKind::BlockExit(b) => self.write_u32(b.0),
+        }
+    }
+
+    fn finish(mut self) -> GraphFingerprint {
+        // Final SplitMix64 avalanche per lane.
+        for lane in 0..4 {
+            let mut z = self.0[lane];
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            self.0[lane] = z;
+        }
+        GraphFingerprint(self.0)
+    }
+}
+
+/// Immutable concrete-shape recorded DAG ready for kernel selection, liveness allocation,
+/// residency planning, verification, and execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpGraph {
+    pub values: Vec<ValueInfo>,
+    pub inputs: Vec<ValId>,
+    pub outputs: Vec<ValId>,
+    pub states: Vec<StateDecl>,
+    pub nodes: Vec<OpNode>,
+    pub blocks: Vec<BlockSummary>,
+    /// Deduplicated non-block (always-pinned) weights referenced outside any block region.
+    pub pinned_weights: Vec<WeightRef>,
+    /// Total deduplicated bytes of [`Self::pinned_weights`].
+    pub pinned_weight_bytes: u64,
+    /// True when every compute op in the graph supports activation striping.
+    pub is_stripeable: bool,
+    /// Canonical deterministic structural fingerprint for plan caching.
+    pub fingerprint: GraphFingerprint,
+}
+
+impl OpGraph {
+    /// Look up the [`TensorDesc`] of a recorded value.
+    pub fn value_desc(&self, id: ValId) -> Option<&TensorDesc> {
+        self.values.get(id.index()).map(|v| &v.desc)
+    }
+
+    /// Look up an [`OpNode`] by [`NodeId`].
+    pub fn node(&self, id: NodeId) -> Option<&OpNode> {
+        self.nodes.get(id.index())
+    }
+
+    /// Total deduplicated weight bytes across all blocks.
+    pub fn total_block_weight_bytes(&self) -> u64 {
+        self.blocks
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.weight_bytes))
+    }
+
+    /// Recompute the canonical deterministic [`GraphFingerprint`] from graph structure.
+    pub fn compute_fingerprint(&self) -> GraphFingerprint {
+        let mut h = CanonicalHasher::new();
+        h.write_str("strassen.exec.op_graph.v1");
+
+        h.write_usize(self.values.len());
+        for v in &self.values {
+            h.write_u32(v.id.0);
+            h.write_tensor_desc(&v.desc);
+        }
+
+        h.write_usize(self.inputs.len());
+        for &inp in &self.inputs {
+            h.write_u32(inp.0);
+        }
+
+        h.write_usize(self.outputs.len());
+        for &out in &self.outputs {
+            h.write_u32(out.0);
+        }
+
+        h.write_usize(self.states.len());
+        for st in &self.states {
+            h.write_u32(st.id.0);
+            h.write_str(&st.name);
+            let kind_tag: u8 = match st.kind {
+                StateKind::KvCache => 1,
+                StateKind::RecurrentState => 2,
+                StateKind::PrefixReuse => 3,
+            };
+            h.write_u8(kind_tag);
+            h.write_tensor_desc(&st.desc);
+            h.write_u64(st.initial_version);
+        }
+
+        h.write_usize(self.nodes.len());
+        for node in &self.nodes {
+            h.write_u32(node.id.0);
+            h.write_op_kind(&node.op);
+            h.write_usize(node.inputs.len());
+            for &v in &node.inputs {
+                h.write_u32(v.0);
+            }
+            h.write_usize(node.outputs.len());
+            for &v in &node.outputs {
+                h.write_u32(v.0);
+            }
+            h.write_precision_req(&node.precision);
+            h.write_usize(node.state_in.len());
+            for su in &node.state_in {
+                h.write_u32(su.state.0);
+                h.write_u64(su.version);
+            }
+            h.write_usize(node.state_out.len());
+            for su in &node.state_out {
+                h.write_u32(su.state.0);
+                h.write_u64(su.version);
+            }
+            match node.block {
+                Some(b) => {
+                    h.write_u8(1);
+                    h.write_u32(b.0);
+                }
+                None => h.write_u8(0),
+            }
+        }
+
+        h.finish()
+    }
+}
+
+struct OpenBlock {
+    id: BlockId,
+    name: String,
+    enter_node: NodeId,
+    weights: BTreeMap<(String, String), WeightRef>,
+    is_stripeable: bool,
+}
+
+/// Concrete single-recording builder for [`OpGraph`].
+///
+/// Records every operation in execution order with concrete shapes and typed [`OpKind`]s;
+/// builder errors are deferred and fail loudly at [`Self::finish`].
+#[derive(Default)]
+pub struct GraphBuilder {
+    values: Vec<ValueInfo>,
+    inputs: Vec<ValId>,
+    outputs: Vec<ValId>,
+    states: Vec<StateDecl>,
+    state_versions: BTreeMap<StateId, u64>,
+    nodes: Vec<OpNode>,
+    blocks: Vec<BlockSummary>,
+    open_blocks: Vec<OpenBlock>,
+    pinned_weights: BTreeMap<(String, String), WeightRef>,
+    errors: Vec<String>,
+}
+
+impl GraphBuilder {
+    /// Create an empty graph builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_error(&mut self, msg: impl Into<String>) {
+        const MAX_DEFERRED_ERRORS: usize = 32;
+        if self.errors.len() < MAX_DEFERRED_ERRORS {
+            self.errors.push(msg.into());
+        }
+    }
+
+    fn alloc_value(&mut self, name: impl Into<String>, desc: TensorDesc, producer: Option<NodeId>) -> ValId {
+        if let Err(err) = desc.byte_len() {
+            self.record_error(err.to_string());
+        }
+        let id = ValId(self.values.len() as u32);
+        self.values.push(ValueInfo {
+            id,
+            name: name.into(),
+            desc,
+            producer,
+        });
+        id
+    }
+
+    fn current_block(&self) -> Option<BlockId> {
+        self.open_blocks.last().map(|b| b.id)
+    }
+
+    /// Declare an external graph input tensor.
+    pub fn input(&mut self, name: impl Into<String>, desc: TensorDesc) -> ValId {
+        let id = self.alloc_value(name, desc, None);
+        self.inputs.push(id);
+        id
+    }
+
+    /// Declare a versioned state buffer (KV cache, recurrent state, or prefix reuse).
+    pub fn declare_state(
+        &mut self,
+        name: impl Into<String>,
+        kind: StateKind,
+        desc: TensorDesc,
+    ) -> StateId {
+        if let Err(err) = desc.byte_len() {
+            self.record_error(err.to_string());
+        }
+        let id = StateId(self.states.len() as u32);
+        self.states.push(StateDecl {
+            id,
+            name: name.into(),
+            kind,
+            desc,
+            initial_version: 0,
+        });
+        self.state_versions.insert(id, 0);
+        id
+    }
+
+    /// Query the current version of a declared state.
+    pub fn state_version(&self, state: StateId) -> Option<u64> {
+        self.state_versions.get(&state).copied()
+    }
+
+    /// Mark an existing value as a graph output.
+    pub fn mark_output(&mut self, val: ValId) {
+        if val.index() >= self.values.len() {
+            self.record_error(GraphError::UnknownValue(val).to_string());
+            return;
+        }
+        if !self.outputs.contains(&val) {
+            self.outputs.push(val);
+        }
+    }
+
+    /// Open a block region (`OpKind::BlockEnter`). All ops recorded until the matching
+    /// [`Self::block_exit`] belong to this block for residency planning and streaming.
+    pub fn block_enter(&mut self, name: impl Into<String>) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32 + self.open_blocks.len() as u32);
+        let name_str = name.into();
+        let node_id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(OpNode {
+            id: node_id,
+            name: format!("block_enter:{name_str}"),
+            op: OpKind::BlockEnter(id),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            precision: PrecisionReq::strict_f32(),
+            state_in: Vec::new(),
+            state_out: Vec::new(),
+            block: Some(id),
+        });
+        self.open_blocks.push(OpenBlock {
+            id,
+            name: name_str,
+            enter_node: node_id,
+            weights: BTreeMap::new(),
+            is_stripeable: true,
+        });
+        id
+    }
+
+    /// Close the matching block region (`OpKind::BlockExit`).
+    pub fn block_exit(&mut self, block: BlockId) {
+        let Some(open) = self.open_blocks.pop() else {
+            self.record_error(GraphError::BlockNotOpen(block).to_string());
+            return;
+        };
+        if open.id != block {
+            self.record_error(
+                GraphError::BlockMismatch {
+                    expected: open.id,
+                    got: block,
+                }
+                .to_string(),
+            );
+            return;
+        }
+        let exit_node = NodeId(self.nodes.len() as u32);
+        self.nodes.push(OpNode {
+            id: exit_node,
+            name: format!("block_exit:{}", open.name),
+            op: OpKind::BlockExit(block),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            precision: PrecisionReq::strict_f32(),
+            state_in: Vec::new(),
+            state_out: Vec::new(),
+            block: Some(block),
+        });
+        let mut weight_bytes: u64 = 0;
+        let weights: Vec<WeightRef> = open.weights.into_values().collect();
+        for w in &weights {
+            weight_bytes = weight_bytes.saturating_add(w.bytes);
+        }
+        self.blocks.push(BlockSummary {
+            id: open.id,
+            name: open.name,
+            enter_node: open.enter_node,
+            exit_node,
+            weight_bytes,
+            weights,
+            is_stripeable: open.is_stripeable,
+        });
+    }
+
+    /// Record a general operation node with explicit inputs, output descriptors, precision contract,
+    /// and state reads/updates.
+    pub fn push_op(
+        &mut self,
+        name: impl Into<String>,
+        op: OpKind,
+        inputs: Vec<ValId>,
+        output_descs: Vec<(String, TensorDesc)>,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> Vec<ValId> {
+        for &inp in &inputs {
+            if inp.index() >= self.values.len() {
+                self.record_error(GraphError::UnknownValue(inp).to_string());
+            }
+        }
+
+        let mut state_in = Vec::new();
+        let mut state_out = Vec::new();
+        let mut seen_read = BTreeSet::new();
+        for &st in state_reads {
+            match self.state_versions.get(&st).copied() {
+                Some(ver) => {
+                    if seen_read.insert(st) {
+                        state_in.push(StateUse {
+                            state: st,
+                            version: ver,
+                        });
+                    }
+                }
+                None => self.record_error(GraphError::UnknownState(st).to_string()),
+            }
+        }
+        for &st in state_updates {
+            match self.state_versions.get(&st).copied() {
+                Some(ver) => {
+                    if seen_read.insert(st) {
+                        state_in.push(StateUse {
+                            state: st,
+                            version: ver,
+                        });
+                    }
+                    let next_ver = ver.saturating_add(1);
+                    self.state_versions.insert(st, next_ver);
+                    state_out.push(StateUse {
+                        state: st,
+                        version: next_ver,
+                    });
+                }
+                None => self.record_error(GraphError::UnknownState(st).to_string()),
+            }
+        }
+
+        let node_id = NodeId(self.nodes.len() as u32);
+        let outputs: Vec<ValId> = output_descs
+            .into_iter()
+            .map(|(out_name, desc)| self.alloc_value(out_name, desc, Some(node_id)))
+            .collect();
+
+        // Register weight references into either the open block or the pinned non-block set.
+        // Explicit `WeightH2D` nodes stage weights dynamically into a slot rather than pinning them.
+        if !matches!(op, OpKind::WeightH2D { .. }) {
+            let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
+            if let Some(open) = self.open_blocks.last_mut() {
+                for w in weights {
+                    open.weights.entry((w.slot.clone(), w.key.clone())).or_insert(w);
+                }
+                if !op.is_stripeable() {
+                    open.is_stripeable = false;
+                }
+            } else {
+                for w in weights {
+                    self.pinned_weights
+                        .entry((w.slot.clone(), w.key.clone()))
+                        .or_insert(w);
+                }
+            }
+        }
+
+        let block = self.current_block();
+        self.nodes.push(OpNode {
+            id: node_id,
+            name: name.into(),
+            op,
+            inputs,
+            outputs: outputs.clone(),
+            precision,
+            state_in,
+            state_out,
+            block,
+        });
+        outputs
+    }
+
+    /// Record an [`OpKind::RmsNorm`] node preserving input shape/dtype/layout.
+    pub fn rms_norm(
+        &mut self,
+        name: impl Into<String>,
+        input: ValId,
+        eps: f32,
+        weight: Option<WeightRef>,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(input.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        let outs = self.push_op(
+            name.clone(),
+            OpKind::RmsNorm {
+                eps: CanonicalF32::new(eps),
+                weight,
+            },
+            vec![input],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        );
+        outs[0]
+    }
+
+    /// Record an [`OpKind::Linear`] node replacing the last dimension with `out_features`.
+    pub fn linear(
+        &mut self,
+        name: impl Into<String>,
+        input: ValId,
+        in_features: usize,
+        out_features: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = if let Some(v) = self.values.get(input.index()) {
+            let mut shape = v.desc.shape.clone();
+            if let Some(last) = shape.last_mut() {
+                if *last != in_features {
+                    self.record_error(format!(
+                        "linear '{name}': input last dim {} != in_features {in_features}",
+                        *last
+                    ));
+                }
+                *last = out_features;
+            } else {
+                self.record_error(format!("linear '{name}': rank-0 input not allowed"));
+            }
+            TensorDesc::new(shape, v.desc.dtype, v.desc.layout)
+        } else {
+            TensorDesc::contiguous(vec![out_features], DType::F32)
+        };
+        let outs = self.push_op(
+            name.clone(),
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            },
+            vec![input],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        );
+        outs[0]
+    }
+
+    /// Record an [`OpKind::SiluMul`] composite node (`silu(gate) * up`).
+    pub fn silu_mul(
+        &mut self,
+        name: impl Into<String>,
+        gate: ValId,
+        up: ValId,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(gate.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        let outs = self.push_op(
+            name.clone(),
+            OpKind::SiluMul,
+            vec![gate, up],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        );
+        outs[0]
+    }
+
+    /// Record an [`OpKind::Attention`] node (`q, k, v -> out`).
+    pub fn attention(
+        &mut self,
+        name: impl Into<String>,
+        q: ValId,
+        k: ValId,
+        v: ValId,
+        params: AttentionParams,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(q.index())
+            .map(|val| val.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        let outs = self.push_op(
+            name.clone(),
+            OpKind::Attention(params),
+            vec![q, k, v],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            state_reads,
+            state_updates,
+        );
+        outs[0]
+    }
+
+    /// Record an explicit [`OpKind::WeightH2D`] transfer into a staging/ring slot.
+    pub fn weight_h2d(
+        &mut self,
+        name: impl Into<String>,
+        weight: WeightRef,
+        slot: SlotId,
+    ) -> NodeId {
+        let block = self.current_block();
+        let node_id = NodeId(self.nodes.len() as u32);
+        let precision = PrecisionReq::for_weight_encoding(weight.encoding);
+        let _ = self.push_op(
+            name,
+            OpKind::WeightH2D {
+                weight,
+                slot,
+                block,
+            },
+            Vec::new(),
+            Vec::new(),
+            precision,
+            &[],
+            &[],
+        );
+        node_id
+    }
+
+    /// Finalize and validate the recorded [`OpGraph`], computing its canonical [`GraphFingerprint`].
+    pub fn finish(mut self) -> Result<OpGraph, GraphError> {
+        if !self.open_blocks.is_empty() {
+            let unclosed: Vec<BlockId> = self.open_blocks.iter().map(|b| b.id).collect();
+            return Err(GraphError::UnclosedBlocks(unclosed));
+        }
+        if !self.errors.is_empty() {
+            let count = self.errors.len();
+            let summary = self.errors.join("; ");
+            return Err(GraphError::DeferredErrors { count, summary });
+        }
+
+        // Sort blocks by BlockId for deterministic canonical order.
+        self.blocks.sort_by_key(|b| b.id);
+
+        let pinned_weights: Vec<WeightRef> = self.pinned_weights.into_values().collect();
+        let mut pinned_weight_bytes: u64 = 0;
+        for w in &pinned_weights {
+            pinned_weight_bytes = pinned_weight_bytes.saturating_add(w.bytes);
+        }
+
+        let is_stripeable = self.nodes.iter().all(|n| n.op.is_stripeable());
+
+        let mut graph = OpGraph {
+            values: self.values,
+            inputs: self.inputs,
+            outputs: self.outputs,
+            states: self.states,
+            nodes: self.nodes,
+            blocks: self.blocks,
+            pinned_weights,
+            pinned_weight_bytes,
+            is_stripeable,
+            fingerprint: GraphFingerprint([0; 4]),
+        };
+        graph.fingerprint = graph.compute_fingerprint();
+        Ok(graph)
+    }
+}

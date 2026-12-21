@@ -1,0 +1,1320 @@
+//! Liveness arena allocator, optimistic lookahead memory-movement residency planner, and
+//! hybrid OOM-catch step-down ladder (`strassen::exec::planner`, D2/D16/D17).
+//!
+//! Architecture (Owner decision 2026-12-21):
+//! 1. **Checked liveness allocator (`allocate_arena`, `ggml_gallocr`-style):** computes exact
+//!    `[first_def, last_use]` intervals for every `ValId` and per-op workspace slice, assigning
+//!    checked aligned starts `start = align_up(base + end, align) - base` and rounding VMM windows
+//!    to [`VMM_PAGE_GRANULARITY_BYTES`] (2 MiB).
+//! 2. **Optimistic lookahead + minimal memory movement (`plan_residency_ladder`):** refuses upfront
+//!    ONLY when the true minimum viable floor (`min_activations + largest_single_block + pinned`)
+//!    cannot fit under cap. Otherwise emits an ordered [`PlanLadder`] ranked by lowest latency and
+//!    lowest memory movement:
+//!    - `FullResident` (0 B/step, 0 B warm-to-warm)
+//!    - `PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }` (pins prefix `0..K`
+//!      permanently across steps and warm requests; streams only tail `K..B` on an async 2-slot
+//!      double-buffered ring, eliminating naive LRU Belady thrashing!)
+//!    - `FullDoubleBuffered { ring_slots: 2 }`
+//!    - `SingleSlot`
+//!    - `ActivationStriped { stripes: 2 | 4 }` (when graph ops are stripeable)
+//! 3. **Coarse VMM reservations:** every residency plan declares coarse contiguous VMM handles
+//!    (1 handle per pinned block, 1 per ring slot, 1 for pinned non-block weights, 1 for arena)
+//!    rather than 2 MiB slab loops.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::exec::graph::{
+    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, ValId, WeightRef,
+};
+use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError, select_kernels_for_graph};
+
+/// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
+pub const DEFAULT_TENSOR_ALIGN_BYTES: u64 = 256;
+
+/// VMM physical backing page granularity (2 MiB on CUDA VMM).
+pub const VMM_PAGE_GRANULARITY_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Checked power-of-two round-up with zero wrap-around.
+pub fn align_up_checked(value: u64, align: u64) -> Result<u64, PlanError> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(PlanError::InvalidAlignment { align });
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: format!("align_up({value}, {align})"),
+        })
+}
+
+/// D2 exact aligned start relative to `base`: `start = align_up(base + end, align) - base`.
+pub fn aligned_offset_from_base(base: u64, end: u64, align: u64) -> Result<u64, PlanError> {
+    let abs_end = base
+        .checked_add(end)
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: format!("base({base}) + end({end})"),
+        })?;
+    let abs_aligned = align_up_checked(abs_end, align)?;
+    abs_aligned
+        .checked_sub(base)
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: format!("aligned({abs_aligned}) - base({base})"),
+        })
+}
+
+/// Round an independently backed VMM window up to [`VMM_PAGE_GRANULARITY_BYTES`] (0 stays 0).
+pub fn round_vmm_window(bytes: u64) -> Result<u64, PlanError> {
+    if bytes == 0 {
+        return Ok(0);
+    }
+    align_up_checked(bytes, VMM_PAGE_GRANULARITY_BYTES)
+}
+
+/// Checked byte slice within the static activation/workspace arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaSlice {
+    pub offset: u64,
+    pub len: u64,
+    pub align: u64,
+    pub first_def: usize,
+    pub last_use: usize,
+}
+
+impl ArenaSlice {
+    /// Checked exclusive end offset (`offset + len`).
+    pub fn end(&self) -> Result<u64, PlanError> {
+        self.offset
+            .checked_add(self.len)
+            .ok_or_else(|| PlanError::ArithmeticOverflow {
+                context: format!("ArenaSlice end ({} + {})", self.offset, self.len),
+            })
+    }
+
+    /// True if two non-empty slices overlap in physical byte offsets `[offset, end)`.
+    pub fn overlaps_bytes(&self, other: &Self) -> Result<bool, PlanError> {
+        if self.len == 0 || other.len == 0 {
+            return Ok(false);
+        }
+        let self_end = self.end()?;
+        let other_end = other.end()?;
+        Ok(self.offset < other_end && other.offset < self_end)
+    }
+
+    /// True if two liveness intervals `[first_def, last_use]` overlap inclusively.
+    #[inline]
+    pub const fn overlaps_lifetime(&self, other: &Self) -> bool {
+        self.first_def <= other.last_use && other.first_def <= self.last_use
+    }
+}
+
+/// Exact static liveness arena assignment produced by [`allocate_arena`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaLayout {
+    pub base_va: u64,
+    pub align_bytes: u64,
+    pub target: ExecTarget,
+    pub kernel_choices: Vec<KernelChoice>,
+    pub value_slices: BTreeMap<ValId, ArenaSlice>,
+    pub workspace_slices: BTreeMap<NodeId, ArenaSlice>,
+    pub peak_activation_bytes: u64,
+    pub peak_workspace_bytes: u64,
+    pub total_arena_bytes: u64,
+    pub vmm_window_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum AllocItemKind {
+    Value(ValId),
+    Workspace(NodeId),
+}
+
+struct AllocItem {
+    kind: AllocItemKind,
+    len: u64,
+    first_def: usize,
+    last_use: usize,
+}
+
+/// Allocate checked, aligned, non-overlapping static arena offsets for every value and per-op
+/// workspace slice in `graph` (`ggml_gallocr`-style liveness pass with D2 checked alignment).
+pub fn allocate_arena(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
+    allocate_arena_with_base(graph, choices, 0, DEFAULT_TENSOR_ALIGN_BYTES)
+}
+
+/// Allocate static arena offsets relative to an explicit `base_va` and `align_bytes`.
+pub fn allocate_arena_with_base(
+    graph: &OpGraph,
+    choices: &[KernelChoice],
+    base_va: u64,
+    align_bytes: u64,
+) -> Result<ArenaLayout, PlanError> {
+    if choices.len() != graph.nodes.len() {
+        return Err(PlanError::InvalidGraph(format!(
+            "kernel choices count {} does not match graph node count {}",
+            choices.len(),
+            graph.nodes.len()
+        )));
+    }
+    // Validate alignment upfront.
+    let _ = align_up_checked(0, align_bytes)?;
+
+    let target = choices
+        .first()
+        .map(|c| c.target)
+        .unwrap_or(ExecTarget::CpuRef);
+    let num_nodes = graph.nodes.len();
+
+    // 1. Compute exact [first_def, last_use] liveness intervals for every ValId.
+    let mut intervals: BTreeMap<ValId, (usize, usize)> = BTreeMap::new();
+    for &inp in &graph.inputs {
+        intervals.insert(inp, (0, 0));
+    }
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        for &inp in &node.inputs {
+            let entry = intervals.entry(inp).or_insert((0, idx));
+            if idx > entry.1 {
+                entry.1 = idx;
+            }
+        }
+        for &out in &node.outputs {
+            intervals.entry(out).or_insert((idx, idx));
+        }
+    }
+    // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    for &out in &graph.outputs {
+        let entry = intervals.entry(out).or_insert((0, num_nodes));
+        entry.1 = num_nodes;
+    }
+
+    // 2. Collect all allocation requests (values + non-zero per-op workspaces).
+    let mut items = Vec::with_capacity(graph.values.len() + choices.len());
+    let mut peak_workspace_bytes: u64 = 0;
+
+    for val in &graph.values {
+        let len = val
+            .desc
+            .byte_len()
+            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+        let (first_def, last_use) = intervals.get(&val.id).copied().unwrap_or((0, 0));
+        items.push(AllocItem {
+            kind: AllocItemKind::Value(val.id),
+            len,
+            first_def,
+            last_use,
+        });
+    }
+
+    for (idx, choice) in choices.iter().enumerate() {
+        if choice.workspace_bytes > 0 {
+            if choice.workspace_bytes > peak_workspace_bytes {
+                peak_workspace_bytes = choice.workspace_bytes;
+            }
+            items.push(AllocItem {
+                kind: AllocItemKind::Workspace(choice.node_id),
+                len: choice.workspace_bytes,
+                first_def: idx,
+                last_use: idx,
+            });
+        }
+    }
+
+    // Order deterministically: earliest birth first, then largest size first for low fragmentation.
+    items.sort_by(|a, b| {
+        a.first_def
+            .cmp(&b.first_def)
+            .then_with(|| b.len.cmp(&a.len))
+            .then_with(|| a.last_use.cmp(&b.last_use))
+    });
+
+    // 3. Best-fit interval coloring in 1D checked byte space.
+    let mut placed: Vec<ArenaSlice> = Vec::with_capacity(items.len());
+    let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
+    let mut workspace_slices: BTreeMap<NodeId, ArenaSlice> = BTreeMap::new();
+    let mut peak_activation_bytes: u64 = 0;
+    let mut total_arena_bytes: u64 = 0;
+
+    for item in items {
+        let probe = ArenaSlice {
+            offset: 0,
+            len: item.len,
+            align: align_bytes,
+            first_def: item.first_def,
+            last_use: item.last_use,
+        };
+
+        let mut active: Vec<(u64, u64)> = Vec::new();
+        for existing in &placed {
+            if existing.len > 0 && existing.overlaps_lifetime(&probe) {
+                active.push((existing.offset, existing.end()?));
+            }
+        }
+        active.sort_unstable_by_key(|&(start, end)| (start, end));
+
+        let offset = if item.len == 0 {
+            aligned_offset_from_base(base_va, 0, align_bytes)?
+        } else {
+            let mut cursor: u64 = 0;
+            let mut best_fit: Option<(u64 /* slack */, u64 /* offset */)> = None;
+
+            for (busy_start, busy_end) in active {
+                let candidate = aligned_offset_from_base(base_va, cursor, align_bytes)?;
+                let candidate_end =
+                    candidate
+                        .checked_add(item.len)
+                        .ok_or_else(|| PlanError::ArithmeticOverflow {
+                            context: "arena slice end during gap scan".to_owned(),
+                        })?;
+                if candidate_end <= busy_start {
+                    let slack = busy_start - candidate_end;
+                    let take = match best_fit {
+                        None => true,
+                        Some((best_slack, best_off)) => (slack, candidate) < (best_slack, best_off),
+                    };
+                    if take {
+                        best_fit = Some((slack, candidate));
+                    }
+                }
+                if busy_end > cursor {
+                    cursor = busy_end;
+                }
+            }
+
+            match best_fit {
+                Some((_, off)) => off,
+                None => aligned_offset_from_base(base_va, cursor, align_bytes)?,
+            }
+        };
+
+        let slice = ArenaSlice {
+            offset,
+            len: item.len,
+            align: align_bytes,
+            first_def: item.first_def,
+            last_use: item.last_use,
+        };
+        let end = slice.end()?;
+        if end > total_arena_bytes {
+            total_arena_bytes = end;
+        }
+        placed.push(slice);
+
+        match item.kind {
+            AllocItemKind::Value(val_id) => {
+                if end > peak_activation_bytes {
+                    peak_activation_bytes = end;
+                }
+                value_slices.insert(val_id, slice);
+            }
+            AllocItemKind::Workspace(node_id) => {
+                workspace_slices.insert(node_id, slice);
+            }
+        }
+    }
+
+    let vmm_window_bytes = round_vmm_window(total_arena_bytes)?;
+
+    Ok(ArenaLayout {
+        base_va,
+        align_bytes,
+        target,
+        kernel_choices: choices.to_vec(),
+        value_slices,
+        workspace_slices,
+        peak_activation_bytes,
+        peak_workspace_bytes,
+        total_arena_bytes,
+        vmm_window_bytes,
+    })
+}
+
+/// Hardware VRAM, cap, bandwidth, and compute-overlap hints driving lookahead residency planning.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HardwareBudget {
+    pub usable_vram_bytes: u64,
+    pub vram_cap_bytes: Option<u64>,
+    pub pcie_h2d_gbps: f64,
+    pub steps: usize,
+    pub block_compute_ms_hint: f64,
+}
+
+impl HardwareBudget {
+    /// Effective upper memory ceiling (`min(usable_vram_bytes, vram_cap_bytes)`).
+    #[inline]
+    pub fn effective_cap_bytes(&self) -> u64 {
+        match self.vram_cap_bytes {
+            Some(cap) => self.usable_vram_bytes.min(cap),
+            None => self.usable_vram_bytes,
+        }
+    }
+
+    fn transfer_ms(&self, bytes: u64) -> f64 {
+        if bytes == 0 || self.pcie_h2d_gbps <= 0.0 || !self.pcie_h2d_gbps.is_finite() {
+            return 0.0;
+        }
+        // 1 GB/s = 1e9 B/s = 1e6 B/ms.
+        (bytes as f64) / (self.pcie_h2d_gbps * 1_000_000.0)
+    }
+}
+
+/// Weight residency & activation granularity tier in a [`PlanLadder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ResidencyMode {
+    /// All weights + activations fit resident (`0 B/step`, `0 B` warm-to-warm).
+    FullResident,
+    /// Prefix blocks `0..pinned_prefix_blocks` stay permanently pinned across steps and warm
+    /// requests; tail blocks `K..B` stream asynchronously through a double-buffered ring.
+    PartialResidentPin {
+        pinned_prefix_blocks: usize,
+        tail_ring_slots: usize,
+    },
+    /// All blocks stream asynchronously through a 2-slot double-buffered ring.
+    FullDoubleBuffered { ring_slots: usize },
+    /// Strict single-slot demand streaming (1 block resident at a time).
+    SingleSlot,
+    /// Single-slot weight streaming paired with activation striping (`stripes = 2 | 4`).
+    ActivationStriped { stripes: usize },
+}
+
+/// Scoped cross-stream synchronization event identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EventId(pub u32);
+
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ev{}", self.0)
+    }
+}
+
+/// Versioned reference to a specific staging/ring slot generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SlotRef {
+    pub slot: SlotId,
+    pub generation: u64,
+}
+
+impl fmt::Display for SlotRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@gen{}", self.slot, self.generation)
+    }
+}
+
+/// Execution stream owning a [`ScheduleOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Compute,
+    Copy,
+}
+
+/// One lowered operation in the explicit two-stream schedule consumed by both the verifier
+/// (`check::verify_schedule`) and the executor (`executor::execute_plan`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ScheduleOp {
+    WeightH2D {
+        stream: StreamKind,
+        node_id: Option<NodeId>,
+        block: Option<BlockId>,
+        weights: Vec<WeightRef>,
+        slot: SlotRef,
+        bytes: u64,
+    },
+    SignalCopyReady {
+        stream: StreamKind,
+        event: EventId,
+        slot: SlotRef,
+    },
+    WaitCopyReady {
+        stream: StreamKind,
+        event: EventId,
+        slot: SlotRef,
+    },
+    ComputeNode {
+        stream: StreamKind,
+        node_id: NodeId,
+        kernel_id: String,
+        input_slices: Vec<(ValId, ArenaSlice)>,
+        output_slices: Vec<(ValId, ArenaSlice)>,
+        workspace_slice: Option<ArenaSlice>,
+        weight_slot: Option<SlotRef>,
+    },
+    SignalCopyFree {
+        stream: StreamKind,
+        event: EventId,
+        slot: SlotRef,
+    },
+    WaitCopyFree {
+        stream: StreamKind,
+        event: EventId,
+        slot: SlotRef,
+    },
+    TerminalJoin {
+        stream: StreamKind,
+        drain_events: Vec<EventId>,
+    },
+}
+
+/// Coarse contiguous VMM handle role (1 handle per block/ring-slot/arena, never 2 MiB slab loops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum VmmHandleRole {
+    ActivationArena,
+    PinnedNonBlockWeights,
+    PinnedBlock(BlockId),
+    RingSlot(SlotId),
+}
+
+/// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmmReservation {
+    pub handle_id: u32,
+    pub role: VmmHandleRole,
+    pub aligned_bytes: u64,
+}
+
+/// Complete, immutable, self-contained execution plan for one residency tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledPlan {
+    pub graph_fingerprint: GraphFingerprint,
+    pub target: ExecTarget,
+    pub residency_mode: ResidencyMode,
+    pub arena: ArenaLayout,
+    pub vmm_reservations: Vec<VmmReservation>,
+    pub bytes_moved_per_step: u64,
+    pub warm_request_bytes_moved: u64,
+    pub estimated_transfer_stall_ms: f64,
+    pub peak_total_vram_bytes: u64,
+    pub pinned_prefix_blocks: usize,
+    pub ring_slots: usize,
+    pub schedule: Vec<ScheduleOp>,
+}
+
+/// Ordered ladder of feasible [`CompiledPlan`]s ranked fastest/lowest-movement first, with
+/// lower-VRAM step-down rungs for hybrid runtime OOM recovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanLadder {
+    pub graph_fingerprint: GraphFingerprint,
+    pub min_floor_bytes: u64,
+    pub effective_cap_bytes: u64,
+    pub plans: Vec<CompiledPlan>,
+}
+
+impl PlanLadder {
+    /// Fastest optimistic tier (tier 0).
+    pub fn primary(&self) -> Option<&CompiledPlan> {
+        self.plans.first()
+    }
+}
+
+fn checked_add_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
+    a.checked_add(b)
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: ctx.to_owned(),
+        })
+}
+
+fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
+    a.checked_mul(b)
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: ctx.to_owned(),
+        })
+}
+
+fn striped_arena_vmm_bytes(arena: &ArenaLayout, stripes: usize) -> Result<u64, PlanError> {
+    let s = stripes.max(1) as u64;
+    let striped_act = arena.peak_activation_bytes.div_ceil(s);
+    let combined = checked_add_u64(
+        striped_act,
+        arena.peak_workspace_bytes,
+        "striped arena activation + workspace",
+    )?;
+    round_vmm_window(combined)
+}
+
+/// End-to-end convenience planner: selects kernels, allocates static liveness arena, and builds
+/// the optimistic lookahead + OOM step-down residency ladder.
+pub fn compile_plan_ladder(
+    graph: &OpGraph,
+    target: ExecTarget,
+    hw_budget: &HardwareBudget,
+) -> Result<PlanLadder, PlanError> {
+    let choices = select_kernels_for_graph(graph, target)?;
+    let arena = allocate_arena(graph, &choices)?;
+    plan_residency_ladder(graph, &arena, hw_budget)
+}
+
+/// Plan the ordered [`PlanLadder`] for `graph` and its static [`ArenaLayout`] under `hw_budget`.
+///
+/// Refuses upfront ONLY if the minimum viable floor (`min_activations + largest_single_block +
+/// pinned_non_block`) exceeds `hw_budget.effective_cap_bytes()`.
+pub fn plan_residency_ladder(
+    graph: &OpGraph,
+    arena: &ArenaLayout,
+    hw_budget: &HardwareBudget,
+) -> Result<PlanLadder, PlanError> {
+    if arena.kernel_choices.len() != graph.nodes.len() {
+        return Err(PlanError::InvalidGraph(format!(
+            "arena kernel choices count {} != graph nodes {}",
+            arena.kernel_choices.len(),
+            graph.nodes.len()
+        )));
+    }
+
+    let cap = hw_budget.effective_cap_bytes();
+    let pinned_non_block_vmm = round_vmm_window(graph.pinned_weight_bytes)?;
+
+    let mut block_vmm_bytes = Vec::with_capacity(graph.blocks.len());
+    let mut largest_single_block_vmm: u64 = 0;
+    for b in &graph.blocks {
+        let aligned = round_vmm_window(b.weight_bytes)?;
+        block_vmm_bytes.push(aligned);
+        if aligned > largest_single_block_vmm {
+            largest_single_block_vmm = aligned;
+        }
+    }
+
+    let min_activation_vmm = if graph.is_stripeable {
+        striped_arena_vmm_bytes(arena, 4)?
+    } else {
+        arena.vmm_window_bytes
+    };
+
+    let min_floor_bytes = checked_add_u64(
+        checked_add_u64(
+            min_activation_vmm,
+            largest_single_block_vmm,
+            "min_activations + largest_block",
+        )?,
+        pinned_non_block_vmm,
+        "min_floor + pinned",
+    )?;
+
+    if min_floor_bytes > cap {
+        return Err(PlanError::InfeasibleFloor {
+            min_floor_bytes,
+            cap_bytes: cap,
+            min_activation_bytes: min_activation_vmm,
+            largest_block_bytes: largest_single_block_vmm,
+            pinned_bytes: pinned_non_block_vmm,
+        });
+    }
+
+    let num_blocks = graph.blocks.len();
+    let base_fixed_unstriped =
+        checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?;
+
+    let mut plans = Vec::new();
+    let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
+
+    // Helper closure to build and push a candidate tier if feasible under `cap`.
+    let mut try_push_tier = |mode: ResidencyMode,
+                             pinned_prefix: usize,
+                             ring_slots: usize,
+                             arena_vmm: u64|
+     -> Result<bool, PlanError> {
+        let mode_key = match mode {
+            ResidencyMode::FullResident => (0, 0, 0),
+            ResidencyMode::PartialResidentPin {
+                pinned_prefix_blocks,
+                tail_ring_slots,
+            } => (1, pinned_prefix_blocks, tail_ring_slots),
+            ResidencyMode::FullDoubleBuffered { ring_slots } => (2, 0, ring_slots),
+            ResidencyMode::SingleSlot => (3, 0, 1),
+            ResidencyMode::ActivationStriped { stripes } => (4, stripes, ring_slots),
+        };
+        if !seen_modes.insert(mode_key) {
+            return Ok(false);
+        }
+
+        let mut pinned_blocks_vmm: u64 = 0;
+        for &b_bytes in block_vmm_bytes.iter().take(pinned_prefix) {
+            pinned_blocks_vmm =
+                checked_add_u64(pinned_blocks_vmm, b_bytes, "pinned prefix VMM bytes")?;
+        }
+        let max_tail_vmm = block_vmm_bytes
+            .iter()
+            .skip(pinned_prefix)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let effective_ring_slots = if pinned_prefix < num_blocks {
+            ring_slots.min(num_blocks - pinned_prefix)
+        } else {
+            0
+        };
+        let ring_vmm = checked_mul_u64(
+            max_tail_vmm,
+            effective_ring_slots as u64,
+            "tail ring slot VMM bytes",
+        )?;
+
+        let peak_total = checked_add_u64(
+            checked_add_u64(arena_vmm, pinned_non_block_vmm, "arena + pinned")?,
+            checked_add_u64(pinned_blocks_vmm, ring_vmm, "pinned_blocks + ring")?,
+            "peak total VRAM",
+        )?;
+        if peak_total > cap {
+            return Ok(false);
+        }
+
+        let compiled = build_compiled_plan(
+            graph,
+            arena,
+            hw_budget,
+            mode,
+            pinned_prefix,
+            effective_ring_slots,
+            arena_vmm,
+            pinned_non_block_vmm,
+            &block_vmm_bytes,
+            max_tail_vmm,
+            peak_total,
+        )?;
+        plans.push(compiled);
+        Ok(true)
+    };
+
+    // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
+    let full_resident_fit = try_push_tier(
+        ResidencyMode::FullResident,
+        num_blocks,
+        0,
+        arena.vmm_window_bytes,
+    )?;
+
+    // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
+    // Maximizes permanently pinned prefix 0..K to eliminate LRU Belady thrashing!
+    if num_blocks >= 3 && base_fixed_unstriped <= cap {
+        let block_budget = cap - base_fixed_unstriped;
+        let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
+        if full_resident_fit {
+            // FullResident already fits; emit a strictly smaller step-down rung (requires
+            // pinned_prefix + 2 ring slots < num_blocks, i.e., num_blocks >= 4) so runtime OOM
+            // under external pressure steps down cleanly without LRU thrashing.
+            if num_blocks >= 4 {
+                let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3);
+                let k = stepdown_k.min(max_k);
+                if k >= 1 && k + 2 < num_blocks {
+                    let _ = try_push_tier(
+                        ResidencyMode::PartialResidentPin {
+                            pinned_prefix_blocks: k,
+                            tail_ring_slots: 2,
+                        },
+                        k,
+                        2,
+                        arena.vmm_window_bytes,
+                    )?;
+                }
+            }
+        } else if max_k >= 1 && num_blocks - max_k >= 2 {
+            let _ = try_push_tier(
+                ResidencyMode::PartialResidentPin {
+                    pinned_prefix_blocks: max_k,
+                    tail_ring_slots: 2,
+                },
+                max_k,
+                2,
+                arena.vmm_window_bytes,
+            )?;
+        }
+    }
+
+    // Tier 3: FullDoubleBuffered { ring_slots: 2 }.
+    if num_blocks >= 2 {
+        let _ = try_push_tier(
+            ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
+            0,
+            2,
+            arena.vmm_window_bytes,
+        )?;
+    }
+
+    // Tier 4: SingleSlot (1 block resident at a time).
+    if num_blocks >= 1 {
+        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena.vmm_window_bytes)?;
+    }
+
+    // Tier 5: ActivationStriped { stripes: 2 | 4 } (when graph is stripeable).
+    if graph.is_stripeable {
+        let ring_for_striped = usize::from(num_blocks >= 1);
+        for stripes in [2usize, 4usize] {
+            let striped_vmm = striped_arena_vmm_bytes(arena, stripes)?;
+            if striped_vmm < arena.vmm_window_bytes || plans.is_empty() {
+                let _ = try_push_tier(
+                    ResidencyMode::ActivationStriped { stripes },
+                    0,
+                    ring_for_striped,
+                    striped_vmm,
+                )?;
+            }
+        }
+    }
+
+    if plans.is_empty() {
+        return Err(PlanError::InfeasibleFloor {
+            min_floor_bytes,
+            cap_bytes: cap,
+            min_activation_bytes: min_activation_vmm,
+            largest_block_bytes: largest_single_block_vmm,
+            pinned_bytes: pinned_non_block_vmm,
+        });
+    }
+
+    Ok(PlanLadder {
+        graph_fingerprint: graph.fingerprint,
+        min_floor_bytes,
+        effective_cap_bytes: cap,
+        plans,
+    })
+}
+
+/// Find the largest prefix `K` (`0 <= K <= B - tail_slots`) such that
+/// `sum(blocks[0..K]) + tail_slots * max(blocks[K..B]) <= block_budget`.
+fn find_max_pinned_prefix(
+    block_vmm_bytes: &[u64],
+    block_budget: u64,
+    tail_slots: usize,
+) -> Result<usize, PlanError> {
+    let n = block_vmm_bytes.len();
+    if n <= tail_slots {
+        return Ok(0);
+    }
+
+    // Precompute suffix maximums so each candidate K is evaluated in O(1).
+    let mut suffix_max = vec![0u64; n + 1];
+    for i in (0..n).rev() {
+        suffix_max[i] = suffix_max[i + 1].max(block_vmm_bytes[i]);
+    }
+
+    let mut prefix_sum: u64 = 0;
+    let mut best_k: usize = 0;
+    let max_candidate = n - tail_slots;
+    for k in 1..=max_candidate {
+        prefix_sum = checked_add_u64(
+            prefix_sum,
+            block_vmm_bytes[k - 1],
+            "prefix sum during PartialResidentPin search",
+        )?;
+        let ring_bytes = checked_mul_u64(
+            suffix_max[k],
+            tail_slots as u64,
+            "tail ring bytes during PartialResidentPin search",
+        )?;
+        let total = checked_add_u64(prefix_sum, ring_bytes, "prefix + tail ring")?;
+        if total <= block_budget {
+            best_k = k;
+        } else {
+            break;
+        }
+    }
+    Ok(best_k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compiled_plan(
+    graph: &OpGraph,
+    arena: &ArenaLayout,
+    hw_budget: &HardwareBudget,
+    mode: ResidencyMode,
+    pinned_prefix_blocks: usize,
+    ring_slots: usize,
+    arena_vmm: u64,
+    pinned_non_block_vmm: u64,
+    block_vmm_bytes: &[u64],
+    max_tail_vmm: u64,
+    peak_total_vram_bytes: u64,
+) -> Result<CompiledPlan, PlanError> {
+    let num_blocks = graph.blocks.len();
+    let steps = hw_budget.steps.max(1) as u64;
+
+    // 1. Compute exact memory-movement and uncovered transfer stall metrics.
+    let mut bytes_moved_per_step: u64 = 0;
+    let mut estimated_transfer_stall_ms: f64 = 0.0;
+
+    for (idx, block) in graph.blocks.iter().enumerate().skip(pinned_prefix_blocks) {
+        bytes_moved_per_step = checked_add_u64(
+            bytes_moved_per_step,
+            block.weight_bytes,
+            "streamed block bytes per step",
+        )?;
+        let xfer_ms = hw_budget.transfer_ms(block.weight_bytes);
+        let overlap_ms = match mode {
+            ResidencyMode::FullResident => xfer_ms,
+            ResidencyMode::PartialResidentPin { .. } => {
+                // Pinned prefix block K-1 overlaps prefetch of block K, and ring overlaps K+1..B.
+                hw_budget.block_compute_ms_hint.max(0.0)
+            }
+            ResidencyMode::FullDoubleBuffered { .. } => {
+                if idx == pinned_prefix_blocks {
+                    0.0 // Cold start for block 0 on step 0.
+                } else {
+                    hw_budget.block_compute_ms_hint.max(0.0)
+                }
+            }
+            ResidencyMode::SingleSlot | ResidencyMode::ActivationStriped { .. } => 0.0,
+        };
+        estimated_transfer_stall_ms += (xfer_ms - overlap_ms).max(0.0);
+    }
+
+    // Account for any explicit WeightH2D ops declared directly in the graph.
+    let mut explicit_h2d_bytes: u64 = 0;
+    for node in &graph.nodes {
+        if let OpKind::WeightH2D { weight, .. } = &node.op {
+            explicit_h2d_bytes =
+                checked_add_u64(explicit_h2d_bytes, weight.bytes, "explicit WeightH2D bytes")?;
+        }
+    }
+    bytes_moved_per_step = checked_add_u64(
+        bytes_moved_per_step,
+        explicit_h2d_bytes,
+        "total bytes moved per step",
+    )?;
+    let warm_request_bytes_moved = checked_mul_u64(
+        bytes_moved_per_step,
+        steps,
+        "warm request bytes moved across steps",
+    )?;
+
+    // 2. Build coarse VMM reservations (1 contiguous handle per pinned block & ring slot).
+    let mut ring_slot_base: u32 = 0;
+    for node in &graph.nodes {
+        if let OpKind::WeightH2D { slot, .. } = &node.op {
+            ring_slot_base = ring_slot_base.max(slot.0.saturating_add(1));
+        }
+    }
+
+    let mut vmm_reservations = Vec::new();
+    let mut next_handle: u32 = 0;
+    if arena_vmm > 0 {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::ActivationArena,
+            aligned_bytes: arena_vmm,
+        });
+        next_handle += 1;
+    }
+    if pinned_non_block_vmm > 0 {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::PinnedNonBlockWeights,
+            aligned_bytes: pinned_non_block_vmm,
+        });
+        next_handle += 1;
+    }
+    for (idx, block) in graph.blocks.iter().enumerate().take(pinned_prefix_blocks) {
+        let aligned = block_vmm_bytes[idx];
+        if aligned > 0 {
+            vmm_reservations.push(VmmReservation {
+                handle_id: next_handle,
+                role: VmmHandleRole::PinnedBlock(block.id),
+                aligned_bytes: aligned,
+            });
+            next_handle += 1;
+        }
+    }
+    for s in 0..ring_slots {
+        if max_tail_vmm > 0 {
+            vmm_reservations.push(VmmReservation {
+                handle_id: next_handle,
+                role: VmmHandleRole::RingSlot(SlotId(ring_slot_base + s as u32)),
+                aligned_bytes: max_tail_vmm,
+            });
+            next_handle += 1;
+        }
+    }
+
+    // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
+    let schedule = emit_two_stream_schedule(
+        graph,
+        arena,
+        pinned_prefix_blocks,
+        ring_slots,
+        ring_slot_base,
+        num_blocks,
+    )?;
+
+    Ok(CompiledPlan {
+        graph_fingerprint: graph.fingerprint,
+        target: arena.target,
+        residency_mode: mode,
+        arena: arena.clone(),
+        vmm_reservations,
+        bytes_moved_per_step,
+        warm_request_bytes_moved,
+        estimated_transfer_stall_ms,
+        peak_total_vram_bytes,
+        pinned_prefix_blocks,
+        ring_slots,
+        schedule,
+    })
+}
+
+struct StreamedBlockPlan {
+    block_idx: usize,
+    slot_ref: SlotRef,
+    ready_event: EventId,
+    free_event: EventId,
+}
+
+struct ExplicitSlotState {
+    weight_slot_name: String,
+    slot_ref: SlotRef,
+    free_event: Option<EventId>,
+    last_reader_node: Option<usize>,
+    freed: bool,
+}
+
+fn emit_two_stream_schedule(
+    graph: &OpGraph,
+    arena: &ArenaLayout,
+    pinned_prefix_blocks: usize,
+    ring_slots: usize,
+    ring_slot_base: u32,
+    num_blocks: usize,
+) -> Result<Vec<ScheduleOp>, PlanError> {
+    let mut schedule = Vec::new();
+    let mut next_event_id: u32 = 0;
+    let mut alloc_event = || -> EventId {
+        let ev = EventId(next_event_id);
+        next_event_id = next_event_id.saturating_add(1);
+        ev
+    };
+
+    // Assign ring slots, generations, and ready/free event IDs to streamed tail blocks K..B.
+    let mut streamed_blocks: BTreeMap<BlockId, StreamedBlockPlan> = BTreeMap::new();
+    let mut tail_plans: Vec<(BlockId, StreamedBlockPlan)> = Vec::new();
+    if ring_slots > 0 && pinned_prefix_blocks < num_blocks {
+        for block_idx in pinned_prefix_blocks..num_blocks {
+            let block = &graph.blocks[block_idx];
+            let tail_pos = block_idx - pinned_prefix_blocks;
+            let slot = SlotId(ring_slot_base + (tail_pos % ring_slots) as u32);
+            let generation = (tail_pos / ring_slots) as u64 + 1;
+            let ready_event = alloc_event();
+            let free_event = alloc_event();
+            let plan = StreamedBlockPlan {
+                block_idx,
+                slot_ref: SlotRef { slot, generation },
+                ready_event,
+                free_event,
+            };
+            streamed_blocks.insert(
+                block.id,
+                StreamedBlockPlan {
+                    block_idx: plan.block_idx,
+                    slot_ref: plan.slot_ref,
+                    ready_event: plan.ready_event,
+                    free_event: plan.free_event,
+                },
+            );
+            tail_plans.push((block.id, plan));
+        }
+    }
+
+    // Track the most recent Copy-stream SignalCopyReady event for terminal drain.
+    let mut last_copy_ready_event: Option<EventId> = None;
+
+    // Issue initial lookahead prefetches for the first `ring_slots` tail blocks on Copy stream.
+    for (block_id, plan) in tail_plans.iter().take(ring_slots) {
+        let block = &graph.blocks[plan.block_idx];
+        schedule.push(ScheduleOp::WeightH2D {
+            stream: StreamKind::Copy,
+            node_id: None,
+            block: Some(*block_id),
+            weights: block.weights.clone(),
+            slot: plan.slot_ref,
+            bytes: block.weight_bytes,
+        });
+        schedule.push(ScheduleOp::SignalCopyReady {
+            stream: StreamKind::Copy,
+            event: plan.ready_event,
+            slot: plan.slot_ref,
+        });
+        last_copy_ready_event = Some(plan.ready_event);
+    }
+
+    // Pre-scan explicit OpKind::WeightH2D nodes to determine each staging generation's last reader.
+    let mut explicit_last_reader: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if let OpKind::WeightH2D { weight, slot, .. } = &node.op {
+            let mut last_reader = None;
+            for (next_idx, next_node) in graph.nodes.iter().enumerate().skip(idx + 1) {
+                if let OpKind::WeightH2D {
+                    slot: next_slot, ..
+                } = &next_node.op
+                {
+                    if next_slot == slot {
+                        break;
+                    }
+                }
+                if next_node
+                    .op
+                    .weight_refs()
+                    .iter()
+                    .any(|w| w.slot == weight.slot)
+                {
+                    last_reader = Some(next_idx);
+                }
+            }
+            explicit_last_reader.insert(idx, last_reader);
+        }
+    }
+
+    let mut explicit_slots: BTreeMap<SlotId, ExplicitSlotState> = BTreeMap::new();
+    let mut active_streamed_block: Option<(BlockId, SlotRef, EventId, usize)> = None;
+
+    for (node_idx, node) in graph.nodes.iter().enumerate() {
+        let choice = &arena.kernel_choices[node_idx];
+
+        match &node.op {
+            OpKind::WeightH2D {
+                weight,
+                slot,
+                block,
+            } => {
+                // If this slot already held a previous generation, ensure Compute freed it and
+                // Copy waits on that copy-free event before overwriting the slot.
+                let next_generation = if let Some(prev) = explicit_slots.get_mut(slot) {
+                    let free_ev = if let Some(ev) = prev.free_event {
+                        ev
+                    } else {
+                        let ev = alloc_event();
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: ev,
+                            slot: prev.slot_ref,
+                        });
+                        prev.free_event = Some(ev);
+                        prev.freed = true;
+                        ev
+                    };
+                    schedule.push(ScheduleOp::WaitCopyFree {
+                        stream: StreamKind::Copy,
+                        event: free_ev,
+                        slot: prev.slot_ref,
+                    });
+                    prev.slot_ref.generation.saturating_add(1)
+                } else {
+                    1
+                };
+
+                let slot_ref = SlotRef {
+                    slot: *slot,
+                    generation: next_generation,
+                };
+                let ready_ev = alloc_event();
+
+                schedule.push(ScheduleOp::WeightH2D {
+                    stream: StreamKind::Copy,
+                    node_id: Some(node.id),
+                    block: *block,
+                    weights: vec![weight.clone()],
+                    slot: slot_ref,
+                    bytes: weight.bytes,
+                });
+                schedule.push(ScheduleOp::SignalCopyReady {
+                    stream: StreamKind::Copy,
+                    event: ready_ev,
+                    slot: slot_ref,
+                });
+                last_copy_ready_event = Some(ready_ev);
+
+                schedule.push(ScheduleOp::WaitCopyReady {
+                    stream: StreamKind::Compute,
+                    event: ready_ev,
+                    slot: slot_ref,
+                });
+
+                let last_reader = explicit_last_reader.get(&node_idx).copied().flatten();
+                let mut free_event = None;
+                let mut freed = false;
+                if last_reader.is_none() {
+                    let ev = alloc_event();
+                    schedule.push(ScheduleOp::SignalCopyFree {
+                        stream: StreamKind::Compute,
+                        event: ev,
+                        slot: slot_ref,
+                    });
+                    free_event = Some(ev);
+                    freed = true;
+                }
+
+                explicit_slots.insert(
+                    *slot,
+                    ExplicitSlotState {
+                        weight_slot_name: weight.slot.clone(),
+                        slot_ref,
+                        free_event,
+                        last_reader_node: last_reader,
+                        freed,
+                    },
+                );
+            }
+            OpKind::BlockEnter(block_id) => {
+                if let Some(plan) = streamed_blocks.get(block_id) {
+                    schedule.push(ScheduleOp::WaitCopyReady {
+                        stream: StreamKind::Compute,
+                        event: plan.ready_event,
+                        slot: plan.slot_ref,
+                    });
+                    active_streamed_block =
+                        Some((*block_id, plan.slot_ref, plan.free_event, plan.block_idx));
+                }
+                schedule.push(ScheduleOp::ComputeNode {
+                    stream: StreamKind::Compute,
+                    node_id: node.id,
+                    kernel_id: choice.kernel_id.clone(),
+                    input_slices: Vec::new(),
+                    output_slices: Vec::new(),
+                    workspace_slice: None,
+                    weight_slot: None,
+                });
+            }
+            OpKind::BlockExit(block_id) => {
+                schedule.push(ScheduleOp::ComputeNode {
+                    stream: StreamKind::Compute,
+                    node_id: node.id,
+                    kernel_id: choice.kernel_id.clone(),
+                    input_slices: Vec::new(),
+                    output_slices: Vec::new(),
+                    workspace_slice: None,
+                    weight_slot: None,
+                });
+                if let Some((active_id, slot_ref, free_ev, block_idx)) = active_streamed_block {
+                    if active_id == *block_id {
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: free_ev,
+                            slot: slot_ref,
+                        });
+                        active_streamed_block = None;
+
+                        // Lookahead prefetch `block_idx + ring_slots` into the newly freed slot.
+                        let next_block_idx = block_idx + ring_slots;
+                        if next_block_idx < num_blocks {
+                            let next_block = &graph.blocks[next_block_idx];
+                            if let Some(next_plan) = streamed_blocks.get(&next_block.id) {
+                                schedule.push(ScheduleOp::WaitCopyFree {
+                                    stream: StreamKind::Copy,
+                                    event: free_ev,
+                                    slot: slot_ref,
+                                });
+                                schedule.push(ScheduleOp::WeightH2D {
+                                    stream: StreamKind::Copy,
+                                    node_id: None,
+                                    block: Some(next_block.id),
+                                    weights: next_block.weights.clone(),
+                                    slot: next_plan.slot_ref,
+                                    bytes: next_block.weight_bytes,
+                                });
+                                schedule.push(ScheduleOp::SignalCopyReady {
+                                    stream: StreamKind::Copy,
+                                    event: next_plan.ready_event,
+                                    slot: next_plan.slot_ref,
+                                });
+                                last_copy_ready_event = Some(next_plan.ready_event);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut input_slices = Vec::with_capacity(node.inputs.len());
+                for &val_id in &node.inputs {
+                    let slice = arena.value_slices.get(&val_id).copied().ok_or_else(|| {
+                        PlanError::InvalidGraph(format!(
+                            "missing arena slice for input value {val_id}"
+                        ))
+                    })?;
+                    input_slices.push((val_id, slice));
+                }
+                let mut output_slices = Vec::with_capacity(node.outputs.len());
+                for &val_id in &node.outputs {
+                    let slice = arena.value_slices.get(&val_id).copied().ok_or_else(|| {
+                        PlanError::InvalidGraph(format!(
+                            "missing arena slice for output value {val_id}"
+                        ))
+                    })?;
+                    output_slices.push((val_id, slice));
+                }
+                let workspace_slice = arena.workspace_slices.get(&node.id).copied();
+
+                // Bind weight slot: explicit staged slot takes precedence, then streamed block slot.
+                let mut matched_explicit_slot: Option<SlotId> = None;
+                let node_weights = node.op.weight_refs();
+                for (&slot_id, state) in &explicit_slots {
+                    if !state.freed
+                        && node_weights
+                            .iter()
+                            .any(|w| w.slot == state.weight_slot_name)
+                    {
+                        matched_explicit_slot = Some(slot_id);
+                        break;
+                    }
+                }
+
+                let weight_slot = if let Some(slot_id) = matched_explicit_slot {
+                    explicit_slots.get(&slot_id).map(|s| s.slot_ref)
+                } else if !node_weights.is_empty() {
+                    active_streamed_block.map(|(_, slot_ref, _, _)| slot_ref)
+                } else {
+                    None
+                };
+
+                schedule.push(ScheduleOp::ComputeNode {
+                    stream: StreamKind::Compute,
+                    node_id: node.id,
+                    kernel_id: choice.kernel_id.clone(),
+                    input_slices,
+                    output_slices,
+                    workspace_slice,
+                    weight_slot,
+                });
+
+                // If this node was the final consumer of an explicit staged slot, free it immediately.
+                if let Some(slot_id) = matched_explicit_slot {
+                    if let Some(state) = explicit_slots.get_mut(&slot_id) {
+                        if state.last_reader_node == Some(node_idx) && !state.freed {
+                            let ev = alloc_event();
+                            schedule.push(ScheduleOp::SignalCopyFree {
+                                stream: StreamKind::Compute,
+                                event: ev,
+                                slot: state.slot_ref,
+                            });
+                            state.free_event = Some(ev);
+                            state.freed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure every remaining explicit staging slot is explicitly freed before TerminalJoin.
+    for state in explicit_slots.values_mut() {
+        if !state.freed {
+            let ev = alloc_event();
+            schedule.push(ScheduleOp::SignalCopyFree {
+                stream: StreamKind::Compute,
+                event: ev,
+                slot: state.slot_ref,
+            });
+            state.free_event = Some(ev);
+            state.freed = true;
+        }
+    }
+
+    let drain_events = last_copy_ready_event.into_iter().collect();
+    schedule.push(ScheduleOp::TerminalJoin {
+        stream: StreamKind::Compute,
+        drain_events,
+    });
+
+    Ok(schedule)
+}
