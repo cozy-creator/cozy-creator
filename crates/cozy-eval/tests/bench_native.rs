@@ -119,3 +119,23 @@ fn native_only_mode_cannot_silently_drop_an_explicit_judge() {
         "{error}"
     );
 }
+
+#[test]
+fn discovered_weights_must_be_nonempty_before_a_render() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("yunet.safetensors"), b"fixture").unwrap();
+    fs::write(dir.path().join("auraface.safetensors"), []).unwrap();
+    for verb in ["rc", "report"] {
+        let out = bench(dir.path(), verb)
+            .args(["--face-id-dir", "."])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("auraface.safetensors") && error.contains("non-empty"),
+            "{error}"
+        );
+        assert!(!dir.path().join("cache").exists());
+    }
+}

@@ -42,7 +42,7 @@ use crate::metrics::ssim::{
 };
 use crate::metrics::video::{
     VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome,
-    compute_video_face_id_report_multi_ref, extract_video_data,
+    compute_video_face_id_report_multi_ref, compute_video_motion_amplitude, extract_video_data,
 };
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
@@ -57,6 +57,7 @@ pub struct BenchScorers {
     clip: Option<NativeClipScorer>,
     dinov2: Option<NativeDinov2Scorer>,
     native_inputs: Vec<String>,
+    native_device: Option<&'static str>,
     // A machine + target or HTTP endpoint does not establish immutable model weights.
     // Reuse VLM results for this invocation's sweep and report only.
     judged: RefCell<BTreeMap<String, BenchEvalScore>>,
@@ -89,7 +90,9 @@ impl BenchScorers {
             .iter()
             .map(|p| BenchCache::input_digest(p))
             .collect::<Result<_>>()?;
-        self.native_inputs.push(if cuda { "cuda" } else { "cpu" }.into());
+        if !self.native_inputs.is_empty() {
+            self.native_device = Some(if cuda { "cuda" } else { "cpu" });
+        }
         Ok(self)
     }
 
@@ -99,13 +102,32 @@ impl BenchScorers {
                 j.backend_name(), j.preset().as_str(), j.max_side(), j.max_tokens(),
                 j.supports_native_video(), j.backend().batch_size(),
             )),
-            "face": self.face_id.is_some(),
+            "face": self.face_id.as_ref().map(|_| "reference-coverage-v2"),
             "clip": self.clip.as_ref().map(|c| c.backend_label()),
             "dino": self.dinov2.as_ref().map(|c| c.backend_label()),
             "inputs": self.native_inputs,
+            "device": self.native_device,
             "frames": VIDEO_IDENTITY_PROTOCOL_FRAMES,
         })
         .to_string()
+    }
+
+    fn coverage(&self, scores: &BTreeMap<String, BenchEvalScore>, skipped: bool) -> Value {
+        // One count per distinct scored record, irrespective of how many tabs display it.
+        // A detector miss or a missing reference never contributes a fabricated zero.
+        let metric = |configured: bool, get: fn(&BenchEvalScore) -> Option<f64>| {
+            let measured = scores.values().filter_map(get).filter(|v| v.is_finite()).count();
+            json!({"configured": configured, "measured_records": measured})
+        };
+        json!({
+            "skipped": skipped,
+            "vlm_enabled": self.vlm_judge.is_some(),
+            "native_device": self.native_device,
+            "native_input_sha256s": self.native_inputs,
+            "face_id": metric(self.face_id.is_some(), |s| s.face_id),
+            "clip_i": metric(self.clip.is_some(), |s| s.clip_i),
+            "dinov2_i": metric(self.dinov2.is_some(), |s| s.dinov2_i),
+        })
     }
 }
 
@@ -265,7 +287,7 @@ pub fn score_record_if_needed(
             && (!expect_ocr || (s.ocr_exact.is_some() && s.ocr_fuzzy.is_some()))
             && (!is_human_case
                 || scorers.face_id.is_none()
-                || (!is_video && !has_refs)
+                || !has_refs
                 || s.face_id.is_some()
                 || s.face_detection_coverage.is_some()
                 || s.failure_flags.iter().any(|f| f == "missing_face"))
@@ -323,17 +345,22 @@ pub fn score_record_if_needed(
             if let Ok(VideoExtractionOutcome::Extracted(vdata)) =
                 extract_video_data(&blob_path, &vcfg)
             {
-                let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
-                score.face_id = vf.coverage_weighted_similarity;
-                score.face_detection_coverage = Some(vf.face_detection_coverage);
-                score.video_motion_amplitude = Some(vf.motion_amplitude);
-                if vf.is_static_video {
+                let (motion, is_static) = if ref_imgs.is_empty() {
+                    // The first-frame fallback measures self-consistency, not reference identity.
+                    let motion = compute_video_motion_amplitude(&vdata.keyframes)?;
+                    (motion.motion_amplitude, motion.is_static_video)
+                } else {
+                    let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
+                    score.face_id = vf.coverage_weighted_similarity;
+                    score.face_detection_coverage = Some(vf.face_detection_coverage);
+                    if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
+                        score.failure_flags.push("low_face_detection_coverage".to_owned());
+                    }
+                    (vf.motion_amplitude, vf.is_static_video)
+                };
+                score.video_motion_amplitude = Some(motion);
+                if is_static {
                     score.failure_flags.push("static_video".to_owned());
-                }
-                if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
-                    score
-                        .failure_flags
-                        .push("low_face_detection_coverage".to_owned());
                 }
             }
         }
@@ -1498,6 +1525,7 @@ pub fn generate_report(
         "old_version": old_version,
         "target_gpus": target_gpus,
         "kernel_settings_catalog": KERNEL_SETTINGS,
+        "scoring": scorers.coverage(&eval_by_record_key, cfg.skip_eval),
         "summary": {
             "fal_pairs": fal_rows.len(),
             "regression_cases": reg_rows.len(),
@@ -1936,6 +1964,11 @@ function renderArmCard(label, rec) {
     ? DATA.kernel_alerts.map(a => `<div class="card"><span class="badge warn">KERNEL ALERT</span> <b>${esc(a.model)}</b> (${esc(a.gpu_sku)}) — ${esc(a.message)}</div>`).join('')
     : `<div class="card"><span class="badge win">OK</span> No kernel fallback or StepGraph eager-drop alerts recorded in cached runs.</div>`;
 
+  const nativeSummary = DATA.scoring.skipped ? 'Scoring skipped' :
+    [['FaceID', 'face_id'], ['CLIP-I', 'clip_i'], ['DINOv2-I', 'dinov2_i']].map(([label, key]) => {
+      const metric = DATA.scoring[key];
+      return label + ' — ' + (metric.configured ? metric.measured_records + ' measured' : 'off');
+    }).join(' · ');
   document.getElementById('tab-overview').innerHTML = `
     <div class="kpis">
       <div class="kpi"><div class="label">Cozy vs fal.ai Pairs</div><div class="val">${s.fal_pairs}</div></div>
@@ -1945,6 +1978,7 @@ function renderArmCard(label, rec) {
       <div class="kpi"><div class="label">Kernel Sweep Runs</div><div class="val">${s.kernel_sweep_runs || 0}</div></div>
       <div class="kpi"><div class="label">Cached Blobs / Evals</div><div class="val">${s.cache.counts.blobs} / ${s.cache.counts.eval}</div></div>
     </div>
+    <p>${esc(nativeSummary)}</p>
     <h2>Cozy vs ComfyUI Speed Matrix (Cozy / ComfyUI warm median)</h2>
     ${matrixHtml}
     <h2>Kernel Dispatch &amp; Residency Alerts</h2>

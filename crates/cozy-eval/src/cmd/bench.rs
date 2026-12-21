@@ -81,7 +81,7 @@ pub(crate) struct BenchArgs {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum BenchCommand {
-    /// All-in-one RC benchmark: pull dataset, run Cozy on a pod, judge all outputs via VLM, and build the HTML report.
+    /// All-in-one RC benchmark: run Cozy on a pod, score outputs, and build the HTML report.
     Rc(BenchRcArgs),
     /// Import verified v0.1.0 live outputs into the persistent content-addressed cache.
     SeedCache(SeedCacheArgs),
@@ -161,6 +161,11 @@ struct BenchRcArgs {
     /// VLM evaluation rubric preset (`viescore`, `vlm-reward-rubric`, `vlm-aesthetic-rubric`).
     #[arg(long, default_value = "viescore")]
     vlm_preset: String,
+    /// Disable the VLM judge. Native scorers still run when their weights are supplied.
+    #[arg(long, conflicts_with_all = ["vlm_machine", "vlm_target", "vlm_preset", "vlm_batch_size", "project_dir"])]
+    no_vlm: bool,
+    #[command(flatten)]
+    native: BenchNativeArgs,
     /// Isolated scratch Cozy project directory for VLM judging.
     #[arg(long)]
     project_dir: Option<PathBuf>,
@@ -182,7 +187,7 @@ struct BenchRcArgs {
     /// Abort immediately after N consecutive failed cells (`0` disables abort-early).
     #[arg(long, default_value_t = DEFAULT_MAX_CONSECUTIVE_FAILURES)]
     max_consecutive_failures: usize,
-    /// Plan runs without executing remote GPU jobs or VLM judging.
+    /// Plan runs without executing GPU jobs or loading scorers.
     #[arg(long)]
     dry_run: bool,
     /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`) and fail
@@ -403,16 +408,96 @@ struct BenchReportArgs {
     #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
     vlm_model: String,
     #[command(flatten)]
+    native: BenchNativeArgs,
+}
+
+#[derive(Debug, Args)]
+struct BenchNativeArgs {
+    #[command(flatten)]
     native_scorers: NativeScorerArgs,
-    /// Path to native Strassen YuNet face detector `.safetensors` weights.
+    /// Local path to native Strassen YuNet face detector `.safetensors` weights.
     #[arg(long)]
     yunet_model: Option<PathBuf>,
-    /// Path to native Strassen ArcFace embedder `.safetensors` weights.
+    /// Local path to native Strassen ArcFace embedder `.safetensors` weights.
     #[arg(long)]
     arcface_model: Option<PathBuf>,
     /// Directory containing `yunet*.safetensors` and `arcface*.safetensors` for auto-discovery.
     #[arg(long)]
     face_id_dir: Option<PathBuf>,
+}
+
+impl BenchNativeArgs {
+    // Check explicit paths before remote work. Defer model allocation until after rendering.
+    fn prepare(mut self, skip: bool) -> Result<Self> {
+        self.native_scorers.validate_retired_flags()?;
+        if skip {
+            return Ok(self);
+        }
+        if let Some(dir) = &self.face_id_dir
+            && (self.yunet_model.is_none() || self.arcface_model.is_none())
+        {
+            let (detector, embedder) = discover_face_id_weights(dir)?;
+            self.yunet_model.get_or_insert(detector);
+            self.arcface_model.get_or_insert(embedder);
+        }
+        let weights = [
+            ("--yunet-model", self.yunet_model.as_deref()),
+            ("--arcface-model", self.arcface_model.as_deref()),
+            ("--clip-vision-model", self.native_scorers.clip_vision_model.as_deref()),
+            ("--dinov2-weights", self.native_scorers.dinov2_weights.as_deref()),
+        ];
+        if self.yunet_model.is_some() != self.arcface_model.is_some() {
+            let (given, missing) = if self.yunet_model.is_some() {
+                ("--yunet-model", "--arcface-model")
+            } else {
+                ("--arcface-model", "--yunet-model")
+            };
+            return Err(EvalError::Config(format!(
+                "{given} requires {missing} (or --face-id-dir)"
+            )));
+        }
+        for (flag, path) in weights {
+            if let Some(p) = path
+                && (!p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+                    || std::fs::File::open(p).is_err())
+            {
+                return Err(EvalError::Config(format!(
+                    "{flag} requires a readable, non-empty weight file at {}", p.display()
+                )));
+            }
+        }
+        Ok(self)
+    }
+
+    fn load(self, judge: Option<VieScoreJudge<CozyLlamaJudge>>) -> Result<BenchScorers> {
+        let mut engine = None;
+        let yunet = self.yunet_model.as_deref();
+        let arcface = self.arcface_model.as_deref();
+        // Discovery already ran in prepare. Hash exactly the files used by these loaders.
+        let face = load_optional_face_id_scorer(yunet, arcface, None, &mut engine)?;
+        let native = self.native_scorers.load(&mut engine)?;
+        let clip = self.native_scorers.clip_vision_model.as_deref();
+        let config = clip
+            .map(|p| p.with_file_name("config.json"))
+            .filter(|p| p.is_file());
+        let files: Vec<_> = [
+            yunet,
+            arcface,
+            clip,
+            config.as_deref(),
+            self.native_scorers.dinov2_weights.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        BenchScorers::new(judge).with_native(
+            face,
+            native.clip,
+            native.dinov2,
+            &files,
+            engine.is_some_and(|e| e.is_cuda()),
+        )
+    }
 }
 
 #[derive(Debug, Args)]
@@ -444,6 +529,7 @@ impl BenchArgs {
 
 impl BenchRcArgs {
     fn run(self) -> Result<ExitCode> {
+        let native = self.native.prepare(self.dry_run)?;
         let parsed_preset: VlmRubricPreset = self.vlm_preset.parse()?;
         let vlm_machine = self.vlm_machine.unwrap_or_else(|| self.machine.clone());
         validate_vlm_machine(&vlm_machine)?;
@@ -688,6 +774,8 @@ impl BenchRcArgs {
 
         let scorers = if self.dry_run {
             BenchScorers::none()
+        } else if self.no_vlm {
+            native.load(None)?
         } else {
             let proj_dir = self
                 .project_dir
@@ -700,7 +788,7 @@ impl BenchRcArgs {
                 proj_dir,
             )
             .with_batch_size(batch_size);
-            BenchScorers::new(Some(VieScoreJudge::new(backend).with_preset(parsed_preset)))
+            native.load(Some(VieScoreJudge::new(backend).with_preset(parsed_preset)))?
         };
 
         let cfg = BenchReportConfig {
@@ -1452,7 +1540,7 @@ impl KernelSweepArgs {
 
 impl BenchReportArgs {
     fn run(self) -> Result<ExitCode> {
-        self.native_scorers.validate_retired_flags()?;
+        let native = self.native.prepare(self.skip_eval)?;
         let parsed_preset = self.vlm.parse_preset()?;
         let cache = BenchCache::open(&self.cache_dir)?;
 
@@ -1468,45 +1556,7 @@ impl BenchReportArgs {
                 self.vlm
                     .connect(self.cozy_bin, self.project_dir, self.vlm_model, None)?;
             let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_preset));
-            let mut shared_engine = None;
-            // Resolve once so the exact files used by the loaders are fingerprinted.
-            let mut yunet = self.yunet_model;
-            let mut arcface = self.arcface_model;
-            if let Some(dir) = &self.face_id_dir
-                && (yunet.is_none() || arcface.is_none())
-            {
-                let (y, a) = discover_face_id_weights(dir)?;
-                yunet.get_or_insert(y);
-                arcface.get_or_insert(a);
-            }
-            let face_id = load_optional_face_id_scorer(
-                yunet.as_deref(),
-                arcface.as_deref(),
-                None,
-                &mut shared_engine,
-            )?;
-            let native = self.native_scorers.load(&mut shared_engine)?;
-            let clip = self.native_scorers.clip_vision_model.as_deref();
-            let config = clip
-                .map(|p| p.with_file_name("config.json"))
-                .filter(|p| p.is_file());
-            let files: Vec<_> = [
-                yunet.as_deref(),
-                arcface.as_deref(),
-                clip,
-                config.as_deref(),
-                self.native_scorers.dinov2_weights.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            BenchScorers::new(vlm_judge).with_native(
-                face_id,
-                native.clip,
-                native.dinov2,
-                &files,
-                shared_engine.is_some_and(|e| e.is_cuda()),
-            )?
+            native.load(vlm_judge)?
         };
 
         let cfg = BenchReportConfig {
