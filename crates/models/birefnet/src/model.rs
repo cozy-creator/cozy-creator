@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use strassen::author::{
     AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
-    Net, OperationId, Request, RequestSpec, Value, WeightSlot, decode_f32_slice, encode_f32_slice,
+    Net, OperationId, RequestSpec, Value, WeightSlot, decode_f32_slice, encode_f32_slice,
 };
 use strassen::exec::{
-    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner,
+    CudaExecBackend, ExecBackend, ExecError, LiveExecBackend,
     TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::tensor::DType;
@@ -771,20 +771,7 @@ impl WeightByteSource for CheckpointBiRefNetWeightSource {
     }
 }
 
-fn hardware_budget_for_engine(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let usable_vram_bytes = match engine.mem_info() {
-        Some((used, total)) if total > used => total - used,
-        Some((_, total)) if total > 0 => total,
-        _ => 16 * 1024 * 1024 * 1024,
-    };
-    HardwareBudget {
-        usable_vram_bytes,
-        vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
-        steps: 1,
-        block_compute_ms_hint: 5.0,
-    }
-}
+pub(crate) const REMOVE_BACKGROUND: OperationId = OperationId::new("birefnet", "remove_background");
 
 fn map_author_err(err: AuthorError) -> Error {
     match err {
@@ -799,7 +786,6 @@ pub struct BiRefNet {
     pub config: BiRefNetConfig,
     resolver: MemoryWeightResolver,
     host: LocalComputeHost<CudaExecBackend>,
-    cached_vram_cap: Option<u64>,
     abs_var: bool,
 }
 
@@ -868,14 +854,11 @@ impl BiRefNet {
         abs_var: bool,
     ) -> Result<Self> {
         config.validate()?;
-        let budget = hardware_budget_for_engine(backend.engine(), None);
-        let spec = RequestSpec::new(1, OperationId::new("birefnet", "remove_background"), budget);
-        let host = LocalComputeHost::new(spec, backend);
+        let host = LocalComputeHost::new(RequestSpec::standalone(backend.engine(), REMOVE_BACKGROUND, None), backend);
         Ok(Self {
             config,
             resolver,
             host,
-            cached_vram_cap: None,
             abs_var,
         })
     }
@@ -968,7 +951,7 @@ impl BiRefNet {
         h: usize,
         w: usize,
         out_dtype: DType,
-        vram_cap: Option<u64>,
+        spec: RequestSpec,
         forward: F,
     ) -> Result<(Vec<f32>, ComputeOutcome)>
     where
@@ -984,35 +967,12 @@ impl BiRefNet {
         let in_desc = TensorDesc::new(vec![1, c, h, w], DType::Bf16, Layout::Nchw);
         let in_bytes = encode_f32_slice(nchw, DType::Bf16).map_err(map_author_err)?;
 
-        let outcome = if vram_cap == self.cached_vram_cap {
-            let mut req = Request::new(&mut self.host);
-            req.compute(
-                &[("image", in_desc)],
-                &[in_bytes],
-                &self.resolver,
-                |net, ins| forward(net, ins[0]),
-            )
-            .map_err(map_author_err)?
-        } else {
-            let graph = Net::record(&[("image", in_desc)], &self.resolver, |net, ins| {
-                forward(net, ins[0])
-            })
-            .map_err(map_author_err)?;
-            let budget = hardware_budget_for_engine(self.host.backend().engine(), vram_cap);
-            let ladder = strassen::author::compile_plan_for(&graph, self.host.backend(), &budget)
-                .map_err(|e| Error::Runtime(e.to_string()))?;
-            let mut map = BTreeMap::new();
-            map.insert(graph.inputs[0], in_bytes);
-            let (exec, step_down) =
-                OomStepDownRunner::run(&graph, &ladder, self.host.backend_mut(), &map)
-                    .map_err(|e| Error::Runtime(e.to_string()))?;
-            ComputeOutcome {
-                exec,
-                step_down,
-                graph_fingerprint: graph.fingerprint,
-                cache_hit: false,
-            }
-        };
+        let outcome = self.host.begin_request(spec).compute(
+            &[("image", in_desc)],
+            &[in_bytes],
+            &self.resolver,
+            |net, ins| forward(net, ins[0]),
+        ).map_err(map_author_err)?;
 
         let out_bytes = outcome
             .exec
@@ -1034,7 +994,8 @@ impl BiRefNet {
     ) -> Result<(Vec<f32>, ComputeOutcome)> {
         let cfg = self.config.clone();
         let abs_var = self.abs_var;
-        self.run_nchw_graph(nchw, h, w, DType::Bf16, vram_cap, move |net, x| {
+        let spec = RequestSpec::standalone(self.backend().engine(), REMOVE_BACKGROUND, vram_cap);
+        self.run_nchw_graph(nchw, h, w, DType::Bf16, spec, move |net, x| {
             birefnet_logits_forward(net, x, &cfg, abs_var)
         })
     }
@@ -1048,10 +1009,32 @@ impl BiRefNet {
         w: usize,
         vram_cap: Option<u64>,
     ) -> Result<(Vec<f32>, ComputeOutcome)> {
+        let spec = RequestSpec::standalone(self.backend().engine(), REMOVE_BACKGROUND, vram_cap);
+        self.alpha_for_request(nchw, h, w, spec)
+    }
+
+    fn alpha_for_request(
+        &mut self,
+        nchw: &[f32],
+        h: usize,
+        w: usize,
+        spec: RequestSpec,
+    ) -> Result<(Vec<f32>, ComputeOutcome)> {
         let cfg = self.config.clone();
         let abs_var = self.abs_var;
-        self.run_nchw_graph(nchw, h, w, DType::F32, vram_cap, move |net, x| {
+        self.run_nchw_graph(nchw, h, w, DType::F32, spec, move |net, x| {
             birefnet_alpha_forward(net, x, &cfg, abs_var)
+        })
+    }
+
+    pub(crate) fn predict_alpha_for_request(
+        &mut self,
+        image: &RgbImage,
+        spec: RequestSpec,
+    ) -> Result<AlphaMatte> {
+        let cfg = self.config.clone();
+        predict_alpha_with_fn(image, &cfg, |nchw, s| {
+            self.alpha_for_request(nchw, s, s, spec).map(|(alpha, _)| alpha)
         })
     }
 
@@ -1299,11 +1282,8 @@ pub fn predict_alpha(
     image: &RgbImage,
     vram_cap: Option<u64>,
 ) -> Result<AlphaMatte> {
-    let cfg = model.config.clone();
-    predict_alpha_with_fn(image, &cfg, |nchw, s| {
-        let (alpha, _outcome) = model.forward_alpha_nchw(nchw, s, s, vram_cap)?;
-        Ok(alpha)
-    })
+    let spec = RequestSpec::standalone(model.backend().engine(), REMOVE_BACKGROUND, vram_cap);
+    model.predict_alpha_for_request(image, spec)
 }
 
 /// End-to-end background removal pipeline parameterized by an alpha-prediction callback.

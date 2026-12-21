@@ -188,10 +188,14 @@ impl BiRefNetPlugin {
         })?;
         let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
-        let vram_cap = ctx.invoke_meta().vram_cap_bytes;
+        let spec = ctx.author_request_spec(
+            strassen::author::RequestSpec::next_local_id(),
+            crate::model::REMOVE_BACKGROUND,
+            1,
+        );
         let (alpha, peak_vram_bytes) = {
             let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
-            let alpha = session_ref.model.predict_alpha(&rgb_img, vram_cap)?;
+            let alpha = session_ref.model.predict_alpha_for_request(&rgb_img, spec)?;
             let peak_vram_bytes = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
             (alpha, peak_vram_bytes)
         };
@@ -541,5 +545,90 @@ mod tests {
         let emitted = ctx.emitted_images();
         assert_eq!(&emitted[0].bytes[..4], b"RIFF");
         assert_eq!(&emitted[0].bytes[8..12], b"WEBP");
+    }
+
+    #[test]
+    fn warm_session_honors_worker_limit_saved_cap_and_live_cancellation() {
+        use strassen::author::ComputeHost;
+        use strassen_model::{
+            InvokeMeta, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.png");
+        std::fs::write(
+            &path,
+            strassen_media::image::encode_png_rgb(&[22, 44, 66], 1, 1).unwrap(),
+        )
+        .unwrap();
+        let engine = Engine::cpu(SmArch::Sm120);
+        let model =
+            BiRefNet::synthetic(Arc::clone(&engine), BiRefNetConfig::tiny_test(), 74).unwrap();
+        let session = BiRefNetSession::from_model(Arc::clone(&engine), model).unwrap();
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path(
+            "image",
+            MediaKind::Image,
+            path,
+        ));
+        let mut harness = LocalRunHarness::new()
+            .with_engine(engine)
+            .with_staged_inputs(staged)
+            .with_session(Box::new(session));
+        let plugin = BiRefNetPlugin::new();
+        for (worker, saved, live, expected) in [
+            (16u64 << 20, 10u64 << 20, 32u64 << 20, 10u64 << 20),
+            (1, 10 << 20, 32 << 20, 1),
+            (16 << 20, 1, 32 << 20, 1),
+            (16 << 20, 10 << 20, 1, 1),
+        ] {
+            harness
+                .weights
+                .insert_resource(VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(worker));
+            harness
+                .weights
+                .insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(saved));
+            let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+                vram_cap_bytes: Some(live),
+                ..Default::default()
+            });
+            let result = plugin.run_wire(&mut ctx, "remove_background", json!({"image":"image"}));
+            if expected == 1 {
+                assert!(result.is_err(), "one byte cannot hold this graph");
+            } else {
+                result.unwrap();
+            }
+            let token = Arc::clone(ctx.cancellation());
+            let host = ctx
+                .session_as_mut::<BiRefNetSession>()
+                .unwrap()
+                .model
+                .host();
+            assert_eq!(
+                host.request_spec().hw_budget.effective_cap_bytes(),
+                expected
+            );
+            assert!(Arc::ptr_eq(&host.request_spec().cancel, &token));
+            assert_eq!(host.cached_plan_count(), 1);
+        }
+    }
+
+    #[test]
+    fn repeated_capped_requests_hit_the_local_plan_cache_and_a_lower_grant_replans() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = BiRefNetConfig::tiny_test();
+        let s = cfg.input_size;
+        let mut model = BiRefNet::synthetic(engine, cfg, 42).unwrap();
+        let pixels = vec![0.; 3 * s * s];
+        let mut apply = |cap| {
+            model
+                .forward_alpha_nchw(&pixels, s, s, Some(cap))
+                .unwrap()
+                .1
+                .cache_hit
+        };
+        assert!(!apply(16 << 20));
+        assert!(apply(16 << 20));
+        assert!(!apply(10 << 20));
+        assert!(apply(10 << 20));
     }
 }

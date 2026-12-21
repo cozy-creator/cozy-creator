@@ -31,6 +31,14 @@ use crate::toolkit::diffusion::{TimestepSchedule, bf16_bits_to_f32, f32_to_bf16_
 use crate::toolkit::noise::TorchCpuRng;
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
+// Clamp an already net caller grant against the independent backend ceiling.
+fn plan_budget(mut budget: HardwareBudget, capacity: Option<u64>) -> HardwareBudget {
+    if let Some(bytes) = capacity {
+        budget.usable_vram_bytes = budget.usable_vram_bytes.min(bytes);
+    }
+    budget
+}
+
 /// Plan `graph` for `backend`, asking the backend to prepare each kernel whose workspace only
 /// preparation can measure (cuDNN / cuBLASLt plans, D18) instead of planning on a guess.
 pub fn compile_plan_for<B: ExecBackend>(
@@ -38,10 +46,11 @@ pub fn compile_plan_for<B: ExecBackend>(
     backend: &B,
     hw_budget: &HardwareBudget,
 ) -> Result<PlanLadder, PlanError> {
+    let budget = plan_budget(*hw_budget, backend.plan_capacity_bytes());
     compile_plan_ladder_prepared(
         graph,
         backend.target(),
-        hw_budget,
+        &budget,
         |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
     )
 }
@@ -877,6 +886,36 @@ impl RequestSpec {
         }
     }
 
+    /// One process-local request ID for standalone hosts without a scheduler ID.
+    /// Allocation is independent of the plan cache and the engine's job IDs.
+    pub fn next_local_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Standalone invocations have no worker grant. Use the configured engine ceiling
+    /// so that the same backend's warm weights are never deducted twice.
+    pub fn standalone(engine: &crate::Engine, operation: OperationId, cap: Option<u64>) -> Self {
+        Self::for_limits(Self::next_local_id(), operation, engine.vram_budget_bytes(), cap, 1)
+    }
+
+    /// Planning estimates shared by live invocation and standalone callers.
+    pub fn for_limits(
+        request_id: u64,
+        operation: OperationId,
+        usable_vram_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+        steps: usize,
+    ) -> Self {
+        Self::new(request_id, operation, HardwareBudget {
+            usable_vram_bytes,
+            vram_cap_bytes,
+            pcie_h2d_gbps: 25.0,
+            steps: steps.max(1),
+            block_compute_ms_hint: 5.0,
+        })
+    }
+
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = cancel;
         self
@@ -1148,17 +1187,20 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
             return Err(AuthorError::Cancelled);
         }
         let target = self.backend.target();
-        let budget = self.spec.hw_budget;
+        let budget = plan_budget(self.spec.hw_budget, self.backend.plan_capacity_bytes());
         let fingerprint = graph.fingerprint;
         let hit = self.plan_cache.iter().position(|cached| {
             cached.fingerprint == fingerprint && cached.target == target && cached.budget == budget
         });
         let cached = match hit.and_then(|pos| self.plan_cache.remove(pos)) {
             Some(cached) => cached,
-            None => CachedPlan {
-                fingerprint, target, budget,
-                ladder: compile_plan_for(graph, &self.backend, &budget)?,
-            },
+            None => {
+                let prepared = compile_plan_for(graph, &self.backend, &budget);
+                // Workspace queries may have blocked. A cancelled request must
+                // not evict a hot plan or start preparing device allocations.
+                Request::new(self).check_cancelled()?;
+                CachedPlan { fingerprint, target, budget, ladder: prepared? }
+            }
         };
         if self.plan_cache.len() == HOT_PLANS {
             self.plan_cache.pop_back();

@@ -712,16 +712,14 @@ impl<'a> RunCtx<'a> {
         let worker_limit = resource(crate::VRAM_BUDGET_BYTES_RESOURCE_KEY);
         let cap = self.invoke_meta().vram_cap_bytes.into_iter()
             .chain(resource(crate::VRAM_CAP_BYTES_RESOURCE_KEY)).min();
-        let budget = strassen::exec::HardwareBudget {
-            usable_vram_bytes: engine_limit.min(worker_limit.unwrap_or(engine_limit)),
-            vram_cap_bytes: cap,
-            steps: steps.max(1),
-            // Existing planning estimates. These affect transfer cost only.
-            pcie_h2d_gbps: 25.0,
-            block_compute_ms_hint: 5.0,
-        };
-        strassen::author::RequestSpec::new(request_id, operation, budget)
-            .with_cancel(Arc::clone(self.cancellation()))
+        strassen::author::RequestSpec::for_limits(
+            request_id,
+            operation,
+            engine_limit.min(worker_limit.unwrap_or(engine_limit)),
+            cap,
+            steps,
+        )
+        .with_cancel(Arc::clone(self.cancellation()))
     }
 
     /// Active inference precision profile (`Exact`, `Quality`, `Fast`, `Aggressive`).

@@ -54,3 +54,16 @@ fn variable_shapes_bound_metadata_and_keep_a_hot_shape() {
     assert!(run(&mut host, 1).unwrap().cache_hit);
     assert!(!run(&mut host, 2).unwrap().cache_hit);
 }
+
+#[test]
+fn permanent_backend_costs_clamp_total_capacity_without_charging_net_grants_again() {
+    // A 106 MiB ceiling with 32 MiB reserved for engine-owned scratch.
+    let net = 74 << 20;
+    for (request, expected) in [(106, 74), (74, 74), (40, 40), (0, 0)] {
+        let mut budget = spec(1, request << 20).hw_budget;
+        budget.usable_vram_bytes = 106 << 20;
+        let adjusted = plan_budget(budget, Some(net));
+        assert_eq!(adjusted.effective_cap_bytes(), expected << 20);
+        assert_eq!(plan_budget(budget, None), budget);
+    }
+}

@@ -823,11 +823,90 @@ fn ring_slot_reservations(plan: &CompiledPlan) -> Result<BTreeMap<SlotId, usize>
     Ok(slots)
 }
 
+/// Reconcile a warm backend's device buffers with a new plan. A changed
+/// reservation of zero drops the arena, while None keeps its current backing.
+#[cfg(any(feature = "cuda", test))]
+struct WarmBuffers<'a, B, S> {
+    arena: &'a mut Option<B>,
+    pinned: &'a mut BTreeMap<(String, String), B>,
+    staged: &'a mut BTreeMap<SlotId, S>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B, S> WarmBuffers<'_, B, S> {
+    fn prepare(
+        self,
+        new_arena: Option<usize>,
+        keep_pin: impl Fn(&(String, String)) -> bool,
+        keep_slot: impl Fn(&SlotId, &S) -> bool,
+        retire_graph: impl FnOnce() -> Result<(), ExecError>,
+        allocate: impl FnOnce(usize) -> Result<B, ExecError>,
+    ) -> Result<(), ExecError> {
+        let release = (new_arena.is_some() && self.arena.is_some())
+            || self.pinned.keys().any(|key| !keep_pin(key))
+            || self.staged.iter().any(|(id, slot)| !keep_slot(id, slot));
+        if release {
+            retire_graph()?;
+            self.pinned.retain(|key, _| keep_pin(key));
+            self.staged.retain(|id, slot| keep_slot(id, slot));
+        }
+        if let Some(bytes) = new_arena {
+            *self.arena = None;
+            if bytes != 0 {
+                *self.arena = Some(allocate(bytes)?);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
     use crate::author::{MemoryWeightResolver, Net};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+
+    #[test]
+    fn shrinking_grant_retires_stale_pins_and_ring_before_larger_arena() {
+        use std::cell::Cell;
+
+        // A strict allocator charges old and new buffers while both live.
+        struct Charge<'a>(&'a Cell<usize>, usize);
+        impl Drop for Charge<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - self.1);
+            }
+        }
+        let used = Cell::new(0);
+        let charged = |bytes| {
+            used.set(used.get() + bytes);
+            Charge(&used, bytes)
+        };
+        let mut arena = Some(charged(1));
+        let key = |k: &str| ("model".to_owned(), k.to_owned());
+        let mut pinned = BTreeMap::from([(key("shared"), charged(3)), (key("stale"), charged(7))]);
+        let mut staged = BTreeMap::from([(SlotId(0), charged(1)), (SlotId(1), charged(2))]);
+        let released = Cell::new(false);
+        WarmBuffers { arena: &mut arena, pinned: &mut pinned, staged: &mut staged }.prepare(
+            Some(4),
+            |k| k.1 == "shared",
+            |id, _| *id == SlotId(0),
+            || {
+                assert_eq!(used.get(), 14, "retire replay before dropping any address");
+                released.set(true);
+                Ok(())
+            },
+            |bytes| {
+                assert!(used.get() + bytes <= 8, "next arena exceeds the new grant");
+                assert!(released.get());
+                Ok(charged(bytes))
+            },
+        ).unwrap();
+        assert_eq!(used.get(), 8);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(staged.len(), 1);
+    }
 
     /// #5290 MF4: device backing is the plan's reservations, never sized from host bytes.
     #[test]
@@ -1061,6 +1140,18 @@ impl ExecBackend for LiveExecBackend {
         } else {
             ExecTarget::CpuRef
         }
+    }
+
+    fn plan_capacity_bytes(&self) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = self.engine.cuda_inner() {
+            let mgr = cuda.varena_device();
+            // This allocation lives for the engine's lifetime, outside the plan arena.
+            // varena already removes driver and library overhead plus safety slack.
+            let persistent = cuda.cublas_workspace().bytes().next_multiple_of(mgr.granularity());
+            return Some(mgr.usable_capacity_bytes().saturating_sub(persistent) as u64);
+        }
+        None
     }
 
     fn workspace_bytes(
@@ -1851,35 +1942,43 @@ impl LiveExecBackend {
             .cuda_state
             .get_or_insert_with(CudaExecState::new);
 
-        // 1. Back exactly the plan's ActivationArena reservation (`verify_schedule` proves every
-        //    slice fits it), reallocating when a tier reserves a different size.
+        // Check all reservations before disturbing warm state. Release obsolete
+        // pins and ring slots before allocating a potentially larger arena.
         let arena_bytes = arena_reservation(plan)?;
-        if state.arena.as_ref().map_or(0, DeviceBuf::bytes) != arena_bytes {
-            state.captured_plan = None;
-            state.arena = None;
-            if arena_bytes > 0 {
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    arena_bytes,
-                    compute_stream,
-                )
-                .map_err(|e| map_strassen_err("prepare_cuda_arena", arena_bytes as u64, e))?;
-                state.arena = Some(buf);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
+        let slot_bytes = ring_slot_reservations(plan)?;
+        for (slot, &need) in slot_max_bytes {
+            if slot_bytes.get(slot).is_none_or(|&cap| need > cap) {
+                return Err(ExecError::UnplannedAllocation { count: 1 });
             }
         }
+        let replace = state.arena.as_ref().map_or(0, DeviceBuf::bytes) != arena_bytes;
+        WarmBuffers {
+            arena: &mut state.arena,
+            pinned: &mut state.pinned,
+            staged: &mut state.staged,
+        }.prepare(
+            replace.then_some(arena_bytes),
+            |key| required_pinned.contains_key(key),
+            |id, slot| slot_bytes.get(id) == Some(&slot.capacity_bytes),
+            || {
+                cuda.sync_compute_stream()
+                    .and_then(|()| self.engine.sync_copy())
+                    .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
+                if let Some(captured) = state.captured_plan.take() {
+                    self.engine.destroy_graph_slots(&[captured.lease]);
+                }
+                Ok(())
+            },
+            |bytes| {
+                let buf = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, bytes, compute_stream)
+                    .map_err(|e| map_strassen_err("prepare_cuda_arena", bytes as u64, e))?;
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
+                Ok(buf)
+            },
+        )?;
 
-        // 2. Retain warm pinned prefix weights (0 B movement!) and upload only missing ones.
-        let had_stale = state.pinned.keys().any(|k| !required_pinned.contains_key(k));
-        if had_stale {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
-            state.pinned.retain(|k, _| required_pinned.contains_key(k));
-            state.captured_plan = None;
-        }
-
+        // 2. Retain warm pinned prefix weights and upload only missing ones.
         let missing_keys: Vec<(String, String)> = required_pinned
             .keys()
             .filter(|k| !state.pinned.contains_key(*k))
@@ -1930,17 +2029,7 @@ impl LiveExecBackend {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
 
-        // 3. Back each RingSlot reservation at its reserved size; a transfer into a slot the plan
-        //    never reserved is refused rather than sized from host bytes.
-        let slot_bytes = ring_slot_reservations(plan)?;
-        for (slot, &need) in slot_max_bytes {
-            if slot_bytes.get(slot).is_none_or(|&cap| need > cap) {
-                return Err(ExecError::UnplannedAllocation { count: 1 });
-            }
-        }
-        state
-            .staged
-            .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
+        // 3. Back missing ring slots at the already validated reservation size.
         for (&slot_id, &alloc_len) in &slot_bytes {
             if !state.staged.contains_key(&slot_id) {
                 let buf =

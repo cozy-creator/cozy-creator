@@ -81,6 +81,12 @@ pub trait ExecBackend {
     /// Target architecture implemented by this backend.
     fn target(&self) -> ExecTarget;
 
+    /// Total device capacity available to a plan after permanent backend costs.
+    /// Retained weights and arena storage are already accounted for in the plan.
+    fn plan_capacity_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Workspace bytes `choice` needs for `node`'s shapes, measured by preparing the kernel on
     /// this backend (D18: vendor plans are built here, never while running). Backends that
     /// measure nothing refuse, so planning cannot proceed on a guess.
