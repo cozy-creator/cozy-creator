@@ -218,7 +218,7 @@ pub enum FailureFlag {
     AudioEvidenceUnavailable,
     /// Audio could not be inspected or yielded no usable measurements.
     AudioInspectionError,
-    /// VLM judge failed or returned an unparseable response for this item.
+    /// A requested scorer failed or returned an unparseable response.
     JudgeError,
     /// Population outputs collapsed into near-identical structure/color across prompts.
     ModeCollapse,
@@ -1227,7 +1227,7 @@ pub fn evaluate_gate(
         if judge_err_count > 0 {
             any_fail = true;
             reasons.push(format!(
-                "{model}: VLM judge failed/unparseable on {judge_err_count}/{} item(s); refusing parsed-only VIEScore average",
+                "{model}: requested scorer failed on {judge_err_count}/{} item(s)",
                 agg.ok
             ));
         } else if !protocol.vlm_judge.is_empty()
