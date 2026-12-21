@@ -1473,7 +1473,7 @@ pub const H3_LOW_VRAM_ACTIVATION_CAP_BYTES: u64 = 5 * (1u64 << 29);
 
 /// Tighter preferred ceiling (`1.75 GiB`) for peak simultaneous live DiT activations under a
 /// `<= 6.5 GiB` VRAM cap so 15s 768p runs reserve ample headroom for CUDA/cuBLAS/cuDNN baseline
-/// overhead, `varena` safety slack, VMM scratch growth cushion, and double-buffered DiT blocks.
+/// overhead, GPU memory pool safety slack, VMM scratch growth cushion, and double-buffered DiT blocks.
 pub const H3_TIGHT_6G_ACTIVATION_CAP_BYTES: u64 = 1792 * 1024 * 1024;
 
 /// Configuration for algorithmic low-VRAM DiT activation striping/tiling (`cr-408` Finding #15):

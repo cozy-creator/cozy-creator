@@ -564,12 +564,13 @@ impl CozyRunner {
             case.height,
         )?;
 
-        let base_qwen = model.id == "qwen-image-2" && model.default_steps == Some(40);
+        let expected_steps = model.default_steps;
         if !self.cfg.refresh
             && let Some(hit) = cache.get_record("cozy", &cache_key)?
             && hit.status == "ok"
-            // Old results copied the requested 40 into .steps even on a 4-step run.
-            && (!base_qwen || hit.metadata.get("observed_steps") == Some(&json!(40)))
+            // Require cached records for models with a declared step schedule to carry a
+            // matching observed receipt step count rather than trusting requested steps (#5077).
+            && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
         {
             return Ok(hit);
         }
@@ -657,8 +658,8 @@ impl CozyRunner {
         let mut active_cli_lane: Option<String> = requested_lane.clone();
         let mut fallback_reason: Option<String> = fp8_arch_fallback
             .then(|| "gpu does not support fp8; fell back to bf16".to_owned());
-        let mut last_steps = if base_qwen { None } else { model.default_steps };
-        let mut observed_steps = None;
+        let mut last_steps: Option<u32> = None;
+        let mut observed_steps: Option<u32> = None;
         let mut last_err: Option<String> = None;
 
         let cli_attention_pin: Option<String> = kernel_setting_norm.as_ref().map(|ks| {
@@ -752,17 +753,13 @@ impl CozyRunner {
                 last_run_id = Some(run_id.clone());
                 if let Ok(show_val) = self.fetch_run_show_in(&run_id, Some(scratch_proj.path())) {
                     observed_steps = receipt_steps(&show_val);
-                    if base_qwen && (show_val["id"] != run_id || show_val["status"] != "completed"
-                        || show_val.pointer("/memo/memoized") == Some(&Value::Bool(true)))
+                    if let Err(err) = verify_fresh_completed_receipt(&model.id, &run_id, &show_val)
                     {
-                        last_err = Some("expected a fresh completed Qwen Image run".into());
+                        last_err = Some(err);
                         break;
                     }
                     if observed_steps.is_some() {
                         last_steps = observed_steps;
-                    } else if !base_qwen && let Some(n) = show_val.pointer("/metadata/steps")
-                        .and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
-                        last_steps = Some(n);
                     }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
                     if let Some(ms) = show_val
@@ -822,10 +819,8 @@ impl CozyRunner {
                     }
                 }
             }
-            if base_qwen && observed_steps != Some(40) {
-                last_err = Some(format!(
-                    "Qwen Image benchmark needs a 40-step receipt, observed {observed_steps:?}"
-                ));
+            if let Err(err) = verify_observed_steps(&model.id, expected_steps, observed_steps) {
+                last_err = Some(err);
                 break;
             }
 
@@ -1003,6 +998,42 @@ fn receipt_steps(show: &Value) -> Option<u32> {
     show.pointer("/result/steps")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
+}
+
+fn cached_metadata_matches_expected_steps(
+    metadata: &BTreeMap<String, Value>,
+    expected_steps: Option<u32>,
+) -> bool {
+    expected_steps.is_none_or(|exp| metadata.get("observed_steps") == Some(&json!(exp)))
+}
+
+fn verify_fresh_completed_receipt(
+    model_id: &str,
+    run_id: &str,
+    show_val: &Value,
+) -> std::result::Result<(), String> {
+    if show_val["id"] != run_id
+        || show_val["status"] != "completed"
+        || show_val.pointer("/memo/memoized") == Some(&Value::Bool(true))
+    {
+        return Err(format!("expected a fresh completed {model_id} run"));
+    }
+    Ok(())
+}
+
+fn verify_observed_steps(
+    model_id: &str,
+    expected_steps: Option<u32>,
+    observed_steps: Option<u32>,
+) -> std::result::Result<(), String> {
+    if let Some(exp) = expected_steps
+        && observed_steps != Some(exp)
+    {
+        return Err(format!(
+            "{model_id} benchmark needs a {exp}-step receipt, observed {observed_steps:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn completion_id(stdout: &str) -> Option<String> {
@@ -2759,6 +2790,89 @@ mod tests {
             assert_eq!(request["turbo"], json!(false), "must override the public turbo default");
             assert!(request.get("steps").is_none(), "the public tool selects steps by preset");
         }
+    }
+
+    #[test]
+    fn all_diffusion_models_enforce_observed_receipt_steps_and_fresh_non_memoized_runs() {
+        for (model_id, expected, wrong) in [
+            ("qwen-image-2", 40, 4),
+            ("fibo-2", 50, 8),
+            ("fibo-2-turbo", 8, 50),
+            ("flux-2", 8, 28),
+            ("flux.3-klein", 4, 28),
+            ("sdxl", 30, 4),
+        ] {
+            let spec = find_model_spec(model_id).unwrap();
+            assert_eq!(spec.default_steps, Some(expected));
+
+            // Matching receipt steps pass; mismatched or missing receipt steps fail loudly.
+            assert!(verify_observed_steps(model_id, spec.default_steps, Some(expected)).is_ok());
+            let err_wrong =
+                verify_observed_steps(model_id, spec.default_steps, Some(wrong)).unwrap_err();
+            assert!(
+                err_wrong.contains(model_id) && err_wrong.contains(&format!("{expected}-step")),
+                "unexpected mismatch error: {err_wrong}"
+            );
+            assert!(verify_observed_steps(model_id, spec.default_steps, None).is_err());
+
+            // Cache rows lacking observed_steps or recording mismatched steps are invalidated.
+            let empty_meta = BTreeMap::new();
+            assert!(!cached_metadata_matches_expected_steps(
+                &empty_meta,
+                spec.default_steps
+            ));
+            let wrong_meta = BTreeMap::from([("observed_steps".into(), json!(wrong))]);
+            assert!(!cached_metadata_matches_expected_steps(
+                &wrong_meta,
+                spec.default_steps
+            ));
+            let ok_meta = BTreeMap::from([("observed_steps".into(), json!(expected))]);
+            assert!(cached_metadata_matches_expected_steps(
+                &ok_meta,
+                spec.default_steps
+            ));
+
+            // Memoized, mismatched-id, or incomplete receipts are rejected for every model.
+            assert!(
+                verify_fresh_completed_receipt(
+                    model_id,
+                    "run-1",
+                    &json!({"id": "run-1", "status": "completed", "memo": {"memoized": false}})
+                )
+                .is_ok()
+            );
+            assert!(
+                verify_fresh_completed_receipt(
+                    model_id,
+                    "run-1",
+                    &json!({"id": "run-1", "status": "completed", "memo": {"memoized": true}})
+                )
+                .is_err()
+            );
+            assert!(
+                verify_fresh_completed_receipt(
+                    model_id,
+                    "run-1",
+                    &json!({"id": "run-other", "status": "completed"})
+                )
+                .is_err()
+            );
+            assert!(
+                verify_fresh_completed_receipt(
+                    model_id,
+                    "run-1",
+                    &json!({"id": "run-1", "status": "failed"})
+                )
+                .is_err()
+            );
+        }
+
+        // Non-fixed-step models (default_steps == None) remain allowed without forcing a fixed count.
+        let h3 = find_model_spec("minimax-h3").unwrap();
+        assert_eq!(h3.default_steps, None);
+        assert!(verify_observed_steps(&h3.id, h3.default_steps, None).is_ok());
+        assert!(verify_observed_steps(&h3.id, h3.default_steps, Some(8)).is_ok());
+        assert!(cached_metadata_matches_expected_steps(&BTreeMap::new(), h3.default_steps));
     }
 
     #[test]

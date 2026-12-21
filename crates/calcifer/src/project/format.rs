@@ -2182,11 +2182,14 @@ mod tests {
         assert!(!doc1.inputs_of(shot1).contains_key(ENHANCED));
         assert!(doc1.flat_fields(shot1).contains_key(ENHANCED));
         assert!(doc1.authoring_fields(shot1).contains_key(ENHANCED));
-        // Original's `<other>` is carried forward alongside active Enhanced's `<edit:hero>`, and `<style>` is inlined.
+        // Under cl-1386 (#4784, 61314bcad), Original owns all media dependencies while Enhanced
+        // text (such as `<edit:hero>` or `<image1>`) must never invent an upstream edge; `<style>`
+        // text boxes are still inlined into Enhanced.
         let hero_idx = doc1.find("hero").unwrap();
         let other_idx = doc1.find("other").unwrap();
         let style_idx = doc1.find("style").unwrap();
-        assert_eq!(doc1.upstream[shot1], vec![other_idx, hero_idx]);
+        assert_eq!(doc1.upstream[shot1], vec![other_idx]);
+        assert!(!doc1.upstream[shot1].contains(&hero_idx));
         assert_eq!(doc1.assets[shot1].inlined, vec![style_idx]);
         assert!(doc1.text(shot1, true).unwrap().contains("score_9, cinematic 35mm grain"));
         assert!(!doc1.text(shot1, true).unwrap().contains("Original intent"));

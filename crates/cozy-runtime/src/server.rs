@@ -2198,6 +2198,11 @@ pub struct ExecutorSession {
     vram_authority: Arc<GpuMemoryAuthority>,
     /// Option B per-GPU pure-executor worker state (`cl-1443`, `cl-1444`, `cl-1445`).
     worker_state: Arc<WorkerState>,
+    /// Process-resident CUDA sidecar handle loaded for this session (`#5031`, `cl-1446`),
+    /// pinning the verified DSO in-process so `Hello` reports the exact loaded SHA-256 and
+    /// schema hash rather than re-hashing an on-disk file that may be replaced after `dlopen`.
+    #[cfg(feature = "cuda")]
+    loaded_sidecar: Mutex<Option<Arc<strassen::internal::kernels::abi::KernelSidecarBundle>>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     reclaim_hooks: BTreeMap<i32, Vec<varena::HookGuard>>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
@@ -2346,6 +2351,8 @@ impl ExecutorSession {
             shared_flux2_vae,
             vram_authority,
             worker_state,
+            #[cfg(feature = "cuda")]
+            loaded_sidecar: Mutex::new(None),
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             reclaim_hooks: BTreeMap::new(),
             answer_rx: None,
@@ -3238,65 +3245,139 @@ impl ExecutorSession {
         }
     }
 
-    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` from an actually loaded or
-    /// configured on-disk sidecar file; NEVER fabricates compile-time `SIDECAR_SCHEMA_HASH` (`cl-1446`).
+    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` from the sidecar actually
+    /// loaded into this worker process (loading and pinning the verified sidecar handle on first
+    /// `Hello` under `--features cuda` using the same search order as invoke, so subsequent
+    /// on-disk replacements never drift the reported digest), falling back to on-disk inspection
+    /// only when no sidecar handle could be loaded (`#5031`, `cl-1446`). NEVER fabricates
+    /// compile-time `SIDECAR_SCHEMA_HASH`.
     fn resolve_hello_sidecar_identity(&self) -> (Option<String>, Option<String>) {
-        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity() {
-            let matches = match self.config.sidecar_path.as_deref() {
-                None => true,
-                Some(p) if p.is_file() => loaded.path == p,
-                Some(p) if p.is_dir() => loaded.path.starts_with(p),
-                Some(_) => false,
-            };
-            if matches {
-                return (Some(loaded.sha256), loaded.schema_hash.map(|h| format!("0x{h:016x}")));
-            }
+        #[cfg(feature = "cuda")]
+        if let Some(bundle) = self
+            .loaded_sidecar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return (
+                Some(bundle.sha256().to_owned()),
+                Some(format!("0x{:016x}", bundle.schema_hash())),
+            );
         }
-        let Some(cfg) = self.config.sidecar_path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
-            return (None, None);
-        };
-        let resolved: Option<(PathBuf, Option<SmArch>)> = if cfg.is_file() {
-            let arch = strassen::internal::kernels::expected_arch_from_sidecar_filename(cfg)
-                .or_else(|| self.config.target_arch_explicit.then_some(self.config.target_arch));
-            Some((cfg.to_path_buf(), arch))
-        } else if !cfg.is_dir() {
-            None
-        } else if cfg!(target_os = "macos") {
-            let m = cfg.join("strassen_kernels_apple.metallib");
-            m.is_file().then_some((m, None))
+        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity()
+            && loaded_sidecar_identity_matches_configured_path(
+                &loaded.path,
+                self.config.sidecar_path.as_deref(),
+                self.config.isolated_custom_gpu_kernel_worker,
+            )
+        {
+            return (
+                Some(loaded.sha256),
+                loaded.schema_hash.map(|h| format!("0x{h:016x}")),
+            );
+        }
+        let live_arch = if self.config.target_arch_explicit {
+            Some(self.config.target_arch)
         } else {
-            let live_arch = if self.config.target_arch_explicit {
-                Some(self.config.target_arch)
+            #[cfg(feature = "cuda")]
+            {
+                let dev = if self.devices.trim().is_empty() {
+                    0
+                } else {
+                    parse_first_cuda_device(&self.devices)
+                };
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
+                    .ok()
+                    .and_then(SmArch::from_sm_code)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                None
+            }
+        };
+        let resolved: Option<(PathBuf, Option<SmArch>)> =
+            if let Some(cfg) = self
+                .config
+                .sidecar_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if cfg.is_file() {
+                    let arch = strassen::internal::kernels::expected_arch_from_sidecar_filename(cfg)
+                        .or(live_arch);
+                    Some((cfg.to_path_buf(), arch))
+                } else if !cfg.is_dir() {
+                    None
+                } else if cfg!(target_os = "macos") {
+                    let m = cfg.join("strassen_kernels_apple.metallib");
+                    m.is_file().then_some((m, None))
+                } else {
+                    live_arch
+                        .and_then(|a| {
+                            let c = cfg.join(a.sidecar_filename());
+                            c.is_file().then_some((c, Some(a)))
+                        })
+                        .or_else(|| {
+                            let mut found: Vec<_> = fs::read_dir(cfg)
+                                .ok()?
+                                .flatten()
+                                .filter_map(|e| {
+                                    let p = e.path();
+                                    let a = p.is_file().then(|| {
+                                        strassen::internal::kernels::expected_arch_from_sidecar_filename(&p)
+                                    })??;
+                                    (p.file_name()?.to_str()? == a.sidecar_filename())
+                                        .then_some((p, Some(a)))
+                                })
+                                .collect();
+                            (found.len() == 1).then(|| found.pop().unwrap())
+                        })
+                }
             } else {
                 #[cfg(feature = "cuda")]
                 {
-                    let dev = if self.devices.trim().is_empty() { 0 } else { parse_first_cuda_device(&self.devices) };
-                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
-                        .ok()
-                        .and_then(SmArch::from_sm_code)
+                    if !self.config.isolated_custom_gpu_kernel_worker
+                        && let Some(arch) = live_arch
+                    {
+                        discover_sidecar_path(None, arch).map(|p| (p, Some(arch)))
+                    } else {
+                        None
+                    }
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
                     None
                 }
             };
-            live_arch
-                .and_then(|a| {
-                    let c = cfg.join(a.sidecar_filename());
-                    c.is_file().then_some((c, Some(a)))
-                })
-                .or_else(|| {
-                    let mut found: Vec<_> = fs::read_dir(cfg).ok()?.flatten().filter_map(|e| {
-                        let p = e.path();
-                        let a = p.is_file().then(|| strassen::internal::kernels::expected_arch_from_sidecar_filename(&p))??;
-                        (p.file_name()?.to_str()? == a.sidecar_filename()).then_some((p, Some(a)))
-                    }).collect();
-                    (found.len() == 1).then(|| found.pop().unwrap())
-                })
+        let Some((path, arch)) = resolved else {
+            return (None, None);
         };
-        let Some((path, arch)) = resolved else { return (None, None); };
+        #[cfg(feature = "cuda")]
+        match strassen::internal::kernels::abi::KernelSidecarBundle::load_for_arch(&path, arch) {
+            Ok(bundle) => {
+                let sha256 = bundle.sha256().to_owned();
+                let schema_hash = Some(format!("0x{:016x}", bundle.schema_hash()));
+                *self
+                    .loaded_sidecar
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(bundle));
+                return (Some(sha256), schema_hash);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "sidecar load failed during Hello; falling back to unverified on-disk digest probe"
+                );
+            }
+        }
         strassen::internal::kernels::probe_sidecar_identity(&path, arch)
-            .map(|info| (Some(info.sha256), info.schema_hash.map(|h| format!("0x{h:016x}"))))
+            .map(|info| {
+                (
+                    Some(info.sha256),
+                    info.schema_hash.map(|h| format!("0x{h:016x}")),
+                )
+            })
             .unwrap_or((None, None))
     }
 
@@ -9319,6 +9400,20 @@ fn discover_sidecar_path_with(
         }
     }
     None
+}
+
+/// Check whether an in-process loaded sidecar path matches this session's configured
+/// `--sidecar` file/directory without querying the filesystem (so unlinking or replacing the
+/// on-disk file after `dlopen` still matches the loaded handle, `#5031`).
+fn loaded_sidecar_identity_matches_configured_path(
+    loaded_path: &Path,
+    configured: Option<&Path>,
+    isolated_custom_gpu_kernel_worker: bool,
+) -> bool {
+    match configured.filter(|p| !p.as_os_str().is_empty()) {
+        None => !isolated_custom_gpu_kernel_worker,
+        Some(p) => loaded_path == p || loaded_path.starts_with(p),
+    }
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -16902,6 +16997,102 @@ mod tests {
         assert_ne!(sha_v1, sha_v2);
         let h2 = session.on_hello();
         assert_eq!(h2.hello.sidecar_sha256.as_deref(), Some(sha_v2.as_str()));
+    }
+
+    #[test]
+    fn loaded_sidecar_identity_path_matching_survives_unlinked_file_and_isolates_custom_workers() {
+        let dir = Path::new("/tmp/cozy-sidecars");
+        let file = dir.join("libstrassen_kernels_sm89.so");
+        let sibling_dir = Path::new("/tmp/cozy-sidecars-v2");
+        assert!(loaded_sidecar_identity_matches_configured_path(&file, Some(&file), false));
+        assert!(loaded_sidecar_identity_matches_configured_path(&file, Some(dir), false));
+        assert!(!loaded_sidecar_identity_matches_configured_path(&file, Some(sibling_dir), false));
+        assert!(loaded_sidecar_identity_matches_configured_path(&file, None, false));
+        assert!(!loaded_sidecar_identity_matches_configured_path(&file, None, true));
+        assert!(loaded_sidecar_identity_matches_configured_path(&file, Some(&file), true));
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced() {
+        use strassen::internal::kernels::abi::{
+            KERNEL_TABLE_SLOT_COUNT, RawKernelTable, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
+            SIDECAR_TARGET_OS_LINUX,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("mock_sm89.c");
+        let so_path = dir.path().join(SmArch::Sm89.sidecar_filename());
+        let struct_size = std::mem::size_of::<RawKernelTable>();
+        let code = format!(
+            r#"
+#include <stdint.h>
+static int dummy_fn(void) {{ return 0; }}
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t schema_hash;
+    uint32_t built_sm;
+    uint32_t built_os;
+    void* slots[{KERNEL_TABLE_SLOT_COUNT}];
+}} FakeKernelTable;
+
+static FakeKernelTable kTable;
+__attribute__((constructor)) static void init_table(void) {{
+    kTable.abi_version = {SIDECAR_ABI_VERSION}u;
+    kTable.struct_size = {struct_size}u;
+    kTable.schema_hash = 0x{SIDECAR_SCHEMA_HASH:016x}ULL;
+    kTable.built_sm = 89u;
+    kTable.built_os = {SIDECAR_TARGET_OS_LINUX}u;
+    for (unsigned i = 0; i < {KERNEL_TABLE_SLOT_COUNT}u; ++i) {{
+        kTable.slots[i] = (void*)&dummy_fn;
+    }}
+}}
+const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
+"#
+        );
+        fs::write(&src, code).expect("write mock C source");
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&so_path)
+            .arg(&src)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed compiling mock sidecar");
+
+        let sha_loaded =
+            strassen::internal::kernels::pins::sha256_file(&so_path).expect("hash loaded so");
+        let expected_schema = format!("0x{SIDECAR_SCHEMA_HASH:016x}");
+        let session = ExecutorSession::new(ServerConfig {
+            sidecar_path: Some(so_path.clone()),
+            target_arch: SmArch::Sm89,
+            target_arch_explicit: true,
+            ..ServerConfig::default()
+        });
+        let h1 = session.on_hello();
+        assert!(h1.ok);
+        assert_eq!(h1.hello.sidecar_sha256.as_deref(), Some(sha_loaded.as_str()));
+        assert_eq!(
+            h1.hello.sidecar_schema_hash.as_deref(),
+            Some(expected_schema.as_str())
+        );
+
+        // Overwrite the on-disk file AFTER dlopen; Hello must continue reporting the loaded handle's digest.
+        fs::write(&so_path, b"replaced-after-dlopen").expect("overwrite sidecar on disk");
+        let sha_disk =
+            strassen::internal::kernels::pins::sha256_file(&so_path).expect("hash replaced file");
+        assert_ne!(sha_loaded, sha_disk);
+
+        let h2 = session.on_hello();
+        assert!(h2.ok);
+        assert_eq!(
+            h2.hello.sidecar_sha256.as_deref(),
+            Some(sha_loaded.as_str()),
+            "Hello must report the in-process loaded sidecar digest, not re-hash the replaced file on disk"
+        );
+        assert_eq!(
+            h2.hello.sidecar_schema_hash.as_deref(),
+            Some(expected_schema.as_str())
+        );
     }
 
     #[test]

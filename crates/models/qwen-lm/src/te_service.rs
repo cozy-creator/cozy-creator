@@ -4,7 +4,7 @@
 //! Strictly `#![forbid(unsafe_code)]`:
 //! - Runs diffusion text encoding (FLUX.2, FLUX.3-Klein, Qwen-Image-2, MiniMax-H3, LTX-2.5,
 //!   MOSS-Image, Kandinsky-6, Hy-Nomas, Krea-2, Fibo-2, Ideogram-4.6, Anima, etc.) directly
-//!   in-process inside the worker's existing `Engine` / `varena::GpuMemoryManager` with ZERO
+//!   in-process inside the worker's existing `Engine` GPU memory pool with ZERO
 //!   `cozy-llama` IPC.
 //! - Supports direct loading from TensorFS `.cozytensors` [`tensorfs::store::Checkpoint`]s
 //!   (folder, store, or portable single-file) AND standalone `.gguf` files using either
@@ -536,7 +536,7 @@ impl NativeTextEncoderService {
     }
 
     /// Load a complete [`NativeTextEncoderService`] directly from a TensorFS `.cozytensors`
-    /// [`Checkpoint`] inside `engine`'s existing `varena::GpuMemoryManager` (zero `cozy-llama`
+    /// [`Checkpoint`] inside `engine`'s existing GPU memory pool (zero `cozy-llama`
     /// IPC, zero GGUF transcoding).
     ///
     /// Returns [`Error::Unsupported`] cleanly before executing when the checkpoint's format,
@@ -640,7 +640,7 @@ impl NativeTextEncoderService {
     }
 
     /// Load a complete [`NativeTextEncoderService`] directly from a standalone `.gguf` file
-    /// inside `engine`'s existing `varena::GpuMemoryManager` using either a sibling
+    /// inside `engine`'s existing GPU memory pool using either a sibling
     /// `tokenizer.json` or the GGUF's embedded BPE vocabulary.
     pub fn from_gguf_file(
         engine: Arc<Engine>,
