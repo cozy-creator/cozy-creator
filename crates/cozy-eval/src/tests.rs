@@ -2055,6 +2055,73 @@ fn flickering_frame(w: usize, h: usize, bright: bool) -> RgbImage {
 }
 
 #[test]
+fn required_audio_survives_judge_rescoring_and_distinguishes_missing_evidence() {
+    let cfg = VideoEvalConfig::default();
+    let moving: Vec<_> = (0..8).map(|i| moving_object_frame(96, 64, i)).collect();
+    let video = compute_video_frame_metrics(&moving, Some(2.0), None, &cfg).unwrap();
+    let mut row = make_scored_item("av", EvalTrack::VideoGeneration, "tone", 10.0, 10.0, None, false);
+    row.expect_audio = true;
+    row.video = Some(video);
+    let thresholds = GateThresholds::default();
+    let assess = |row: &mut ItemEvalScore, audio: Option<AudioQualityMetrics>| {
+        row.video.as_mut().unwrap().audio = audio;
+        row.compute_failure_flags(&thresholds);
+        row.failure_flags.clone()
+    };
+    assert_eq!(
+        assess(&mut row, None),
+        vec![FailureFlag::AudioEvidenceUnavailable]
+    );
+    let missing = AudioQualityMetrics::absent();
+    assert_eq!(
+        assess(&mut row, Some(missing.clone())),
+        vec![FailureFlag::MissingRequiredAudio]
+    );
+    let score = |samples: &[f32]| compute_audio_metrics(samples, 16_000, Some(2.0), Some(2.0), &cfg);
+    let mut empty = missing;
+    empty.has_audio = true;
+    assert_eq!(
+        assess(&mut row, Some(empty)),
+        vec![FailureFlag::AudioInspectionError]
+    );
+    let silence = score(&vec![0.0; 32_000]);
+    let partial = score(&vec![0.0; 16_000]);
+    assert_eq!(
+        assess(&mut row, Some(partial)),
+        vec![FailureFlag::AudioEvidenceUnavailable]
+    );
+    assert_eq!(
+        assess(&mut row, Some(silence.clone())),
+        vec![FailureFlag::SilentRequiredAudio]
+    );
+    assert_eq!(row.vlm.as_ref().unwrap().sc, 10.0);
+    // One required silent output in twenty must not be hidden by the global pass rate.
+    let mut rows = vec![row.clone()];
+    let mut cue = vec![0.0; 32_000];
+    cue[0..800].fill(0.2);
+    assert!(assess(&mut row, Some(score(&cue))).is_empty());
+    for i in 1..20 {
+        row.item_id = format!("tone-{i}");
+        rows.push(row.clone());
+    }
+    let agg = aggregate_report(&rows, &["av".into()], &BTreeMap::new());
+    assert_eq!(agg["av"].pass_rate, 0.95);
+    let protocol = EvalProtocol::new("av", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
+    assert_eq!(
+        evaluate_gate(&protocol, &agg, &thresholds, None).unwrap().verdict,
+        Verdict::Fail
+    );
+    row.expect_audio = false;
+    assert!(assess(&mut row, Some(silence)).is_empty());
+    assert!(assess(&mut row, Some(AudioQualityMetrics::absent())).is_empty());
+    row.expect_audio = true;
+    row.status = "video_uninspectable".into();
+    row.compute_failure_flags(&thresholds);
+    assert!(row.failure_flags.contains(&FailureFlag::AudioInspectionError));
+    assert!(!row.failure_flags.contains(&FailureFlag::MissingRequiredAudio));
+}
+
+#[test]
 fn video_frame_metrics_distinguish_moving_frozen_flickering_and_blank_sequences() {
     let cfg = VideoEvalConfig::default();
 
@@ -6784,71 +6851,4 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
         "expected max_silence_run_s ~0.5s, got {:?}",
         m_stereo.max_silence_run_s
     );
-}
-
-#[test]
-fn required_audio_survives_judge_rescoring_and_distinguishes_missing_evidence() {
-    let cfg = VideoEvalConfig::default();
-    let moving: Vec<_> = (0..8).map(|i| moving_object_frame(96, 64, i)).collect();
-    let video = compute_video_frame_metrics(&moving, Some(2.0), None, &cfg).unwrap();
-    let mut row = make_scored_item("av", EvalTrack::VideoGeneration, "tone", 10.0, 10.0, None, false);
-    row.expect_audio = true;
-    row.video = Some(video);
-    let thresholds = GateThresholds::default();
-    let assess = |row: &mut ItemEvalScore, audio: Option<AudioQualityMetrics>| {
-        row.video.as_mut().unwrap().audio = audio;
-        row.compute_failure_flags(&thresholds);
-        row.failure_flags.clone()
-    };
-    assert_eq!(
-        assess(&mut row, None),
-        vec![FailureFlag::AudioEvidenceUnavailable]
-    );
-    let missing = AudioQualityMetrics::absent();
-    assert_eq!(
-        assess(&mut row, Some(missing.clone())),
-        vec![FailureFlag::MissingRequiredAudio]
-    );
-    let score = |samples: &[f32]| compute_audio_metrics(samples, 16_000, Some(2.0), Some(2.0), &cfg);
-    let mut empty = missing;
-    empty.has_audio = true;
-    assert_eq!(
-        assess(&mut row, Some(empty)),
-        vec![FailureFlag::AudioInspectionError]
-    );
-    let silence = score(&vec![0.0; 32_000]);
-    let partial = score(&vec![0.0; 16_000]);
-    assert_eq!(
-        assess(&mut row, Some(partial)),
-        vec![FailureFlag::AudioEvidenceUnavailable]
-    );
-    assert_eq!(
-        assess(&mut row, Some(silence.clone())),
-        vec![FailureFlag::SilentRequiredAudio]
-    );
-    assert_eq!(row.vlm.as_ref().unwrap().sc, 10.0);
-    // One required silent output in twenty must not be hidden by the global pass rate.
-    let mut rows = vec![row.clone()];
-    let mut cue = vec![0.0; 32_000];
-    cue[0..800].fill(0.2);
-    assert!(assess(&mut row, Some(score(&cue))).is_empty());
-    for i in 1..20 {
-        row.item_id = format!("tone-{i}");
-        rows.push(row.clone());
-    }
-    let agg = aggregate_report(&rows, &["av".into()], &BTreeMap::new());
-    assert_eq!(agg["av"].pass_rate, 0.95);
-    let protocol = EvalProtocol::new("av", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
-    assert_eq!(
-        evaluate_gate(&protocol, &agg, &thresholds, None).unwrap().verdict,
-        Verdict::Fail
-    );
-    row.expect_audio = false;
-    assert!(assess(&mut row, Some(silence)).is_empty());
-    assert!(assess(&mut row, Some(AudioQualityMetrics::absent())).is_empty());
-    row.expect_audio = true;
-    row.status = "video_uninspectable".into();
-    row.compute_failure_flags(&thresholds);
-    assert!(row.failure_flags.contains(&FailureFlag::AudioInspectionError));
-    assert!(!row.failure_flags.contains(&FailureFlag::MissingRequiredAudio));
 }
