@@ -34,8 +34,8 @@ async fn public_code_fixture() {
     rusqlite::Connection::open(unsupported.join(db::DB)).unwrap()
         .pragma_update(None, "user_version", 9999).unwrap();
     api.calcifer.store().write(|tx| {
-        tx.execute("INSERT INTO projects (id, name, path, used_at_ms) VALUES (?1, 'Current', ?2, 42)", rusqlite::params![id, dir.to_string_lossy()])?;
-        tx.execute("INSERT INTO projects (id, name, path, used_at_ms) VALUES (?1, 'Unsupported', ?2, 43)", rusqlite::params![unsupported_id, unsupported.to_string_lossy()])?;
+        tx.execute("INSERT INTO projects (id, path, used_at_ms) VALUES (?1, ?2, 42)", rusqlite::params![id, dir.to_string_lossy()])?;
+        tx.execute("INSERT INTO projects (id, path, used_at_ms) VALUES (?1, ?2, 43)", rusqlite::params![unsupported_id, unsupported.to_string_lossy()])?;
         Ok(())
     }).unwrap();
 

@@ -108,7 +108,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
         native_project(&saved, &id);
         fs::write(saved.join("retained.txt"), b"sole good original").unwrap();
         let record = Conversion { root: root.clone(), staged: temp.path().join(format!(".cozy-vault-stage-{name}")),
-            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: None, root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, plain: None };
+            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, plain: None };
         let mut wrong = record.clone();
         wrong.key_id.push_str("-mismatch");
         save_conversion(&wrong).unwrap();
@@ -122,9 +122,19 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
         assert!(Keybag::load(&root.join(KEYBAG_FILE)).unwrap()
             .unlock(Credential::Passphrase(SecretString::from("incorrect synthetic passphrase".to_owned()))).is_err());
         assert!(saved.join("retained.txt").is_file() && receipt_path(&root).is_file());
-        finish_conversion(&root).unwrap();
-        assert_eq!(saved.exists(), !remove_source);
-        assert!(!receipt_path(&root).exists());
+        if remove_source {
+            finish_conversion(&root).unwrap();
+            assert!(!saved.exists());
+            assert!(!receipt_path(&root).exists());
+        } else {
+            // A legacy conversion that kept a separate plaintext copy refuses to drop
+            // its receipt until that copy is resolved/removed (afdeb3a5bc).
+            assert_eq!(finish_conversion(&root).unwrap_err().code, "vault_cleanup_pending");
+            assert!(saved.join("retained.txt").is_file() && receipt_path(&root).is_file());
+            fs::remove_dir_all(&saved).unwrap();
+            finish_conversion(&root).unwrap();
+            assert!(!receipt_path(&root).exists());
+        }
     }
     // A cancelled copy before the first rename removes only its owned stage,
     // even when its already-recorded policy requests eventual source removal.
@@ -136,7 +146,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
     created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
     fs::create_dir(staged.join(BACKING)).unwrap();
     save_conversion(&Conversion { root: root.clone(), staged: staged.clone(), saved: temp.path().join(".cozy-project-source-cancelled"),
-        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, plain: None }).unwrap();
+        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, plain: None }).unwrap();
     recover_conversion(&root).unwrap();
     assert_eq!(hash(&root.join(db::DB)).unwrap(), before);
     assert!(!staged.exists() && !receipt_path(&root).exists());
@@ -424,7 +434,19 @@ async fn native_plain_recovery_fixture() {
     let machines = crate::machines::Machines::start(calcifer.clone(), home, &root, &config);
     let api = crate::api::Api::new(calcifer, machines, "native-decrypt-fixture");
     api.calcifer.store().project_opened(&id, "Gap", &copying.root, None, None).unwrap();
-    let writer = try_transition(&copying.root).unwrap();
+    // Hold the transition gate from another thread/holder (matching a real concurrent
+    // storage transition vs GET /vault; same-task reads are refused as gate_self_wait).
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_thread = std::thread::spawn({
+        let root = copying.root.clone();
+        move || {
+            let _writer = try_transition(&root).unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }
+    });
+    held_rx.recv().unwrap();
     CONVERTING.lock().unwrap().insert(copying.root.clone());
     let converting = Converting(copying.root.clone());
     let gap = root.join("gap-encrypted-source"); fs::rename(&copying.root, &gap).unwrap();
@@ -435,7 +457,9 @@ async fn native_plain_recovery_fixture() {
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(std::future::Future::poll(reading.as_mut(), &mut context).is_pending(), "GET answered a transient plaintext status during the rename gap");
     fs::rename(&gap, &copying.root).unwrap();
-    drop(converting); drop(writer);
+    drop(converting);
+    release_tx.send(()).unwrap();
+    writer_thread.join().unwrap();
     let response = reading.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let observed: VaultStatus = serde_json::from_slice(&bytes).unwrap();

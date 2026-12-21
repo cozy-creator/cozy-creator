@@ -923,7 +923,7 @@ mod tests {
             ..Default::default()
         });
         let tool = "minimax-h3/generate";
-        let written = Written {
+        let mut written = Written {
             head: vec![],
             boxes: vec![
                 Boxed {
@@ -935,11 +935,7 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!(tool)),
-                        ("prompt".into(), json!("Original text")),
-                        (
-                            "enhanced".into(),
-                            json!({ "minimax-h3/generate": { "prompt": "Walk with <hero.1>" } }),
-                        ),
+                        ("prompt".into(), json!("Original walk with <hero.1>")),
                         ("duration_s".into(), json!(5)),
                         ("turbo".into(), json!(true)),
                         ("seed".into(), json!(7)),
@@ -948,6 +944,19 @@ mod tests {
                 },
             ],
         };
+        let base_doc = Doc::of(&folder, &written, &lock).unwrap();
+        let base_stand = base_doc.stand(&lock);
+        let basis = base_doc.basis(1, &base_stand[1].reads).unwrap();
+        written.boxes[1].fields.push((
+            "enhanced".into(),
+            json!({
+                "minimax-h3/generate": {
+                    "prompt": "Walk with <hero.1>",
+                    "active": true,
+                    "basis": basis,
+                }
+            }),
+        ));
         let doc = Doc::of(&folder, &written, &lock).unwrap();
         let asking = Asking {
             stand: doc.stand(&lock),

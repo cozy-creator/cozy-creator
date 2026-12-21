@@ -3053,7 +3053,11 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
 pub(super) async fn read(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Response, Refusal> {
     let root = location(&api, &named).map_err(Refusal)?;
     // Its status once a storage change going has finished; at once while a closing one has the project, as it says locking then.
-    let _turn = read_gate(&root).await;
+    let _turn = match read_gate(&root).await {
+        Ok(read) => Some(read),
+        Err(error) if error.code == "project_locked" => None,
+        Err(error) => return Err(Refusal(error)),
+    };
     Ok(private(axum::Json(status(&root)).into_response()))
 }
 

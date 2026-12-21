@@ -2533,7 +2533,7 @@ mod tests {
             },
         );
         let tools = HashMap::new();
-        let bases = HashMap::new();
+        let bases = HashMap::from([("r1".to_owned(), (vec![], written.clone()))]);
         let fields = HashMap::new();
 
         let plan_batch = |entries: &[(&str, Value)]| {
@@ -2618,15 +2618,17 @@ mod tests {
         assert!(told.errors.iter().any(|e| e.path == "chain_note.attached_to" && e.message.contains("already attached")));
 
         // 6. Attaching a note that already hosts attached children is refused (prevents 2-hop chains from the parent side)
-        let (_, told) = plan_one("note_host", json!({ "attached_to": "studio" }));
+        let (_, told) = plan_one("note_host", json!({ "rev": "r1", "attached_to": "studio" }));
         assert!(told.errors.iter().any(|e| e.path == "note_host.attached_to" && e.message.contains("already has attached notes")));
 
         // 7. Detaching the child in the same batch allows attaching the former parent note cleanly
-        let (_, told) = plan_batch(&[
-            ("note_child", json!({ "attached_to": null })),
-            ("note_host", json!({ "attached_to": "studio" })),
+        let (planned, told) = plan_batch(&[
+            ("note_child", json!({ "rev": "r1", "attached_to": null })),
+            ("note_host", json!({ "rev": "r1", "attached_to": "studio" })),
         ]);
         assert!(told.errors.is_empty(), "unexpected errors when detaching child in same batch: {:?}", told.errors);
+        assert_eq!(planned.len(), 2);
+        assert!(planned.iter().all(|p| matches!(p.write, Some(Write::Edit { card: Some(_), .. }))));
     }
 
     #[test]

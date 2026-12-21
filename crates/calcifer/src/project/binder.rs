@@ -1264,9 +1264,12 @@ impl<'a> Binder<'a> {
                 if crate::rewrite::native_image_label(inner) || self.tag(inner) {
                     return PromptAction::Keep;
                 }
-                let Some(mention) = graph::mention(inner) else { return PromptAction::Keep };
-                let key = mention.spelled(&name_key(mention.name)).to_ascii_lowercase();
-                if missing_keys.contains(&key) {
+                let Some(mention) = self.mention_of(inner) else { return PromptAction::Keep };
+                let resolved_name = self.box_of(&mention).map_or(mention.name, |j| self.call.doc.assets[j].name.as_str());
+                let key = mention.spelled(&name_key(resolved_name)).to_ascii_lowercase();
+                if missing_keys.contains(&key)
+                    || missing_keys.contains(&mention.spelled(&name_key(mention.name)).to_ascii_lowercase())
+                {
                     return PromptAction::Strip;
                 }
                 let Some(found) = state.keys.keys().find(|k| crate::rewrite::canonical_media_key(k) == key) else {
@@ -4107,7 +4110,7 @@ mod tests {
                     .as_array()
                     .unwrap()
                     .clone(),
-                bound.warnings,
+                bound.unused,
             )
         };
 
@@ -4199,7 +4202,7 @@ mod tests {
             None,
         );
         assert_eq!(text1, "Studio shot of hero v1");
-        let (text2, refs2, warns2) = bind_for(
+        let (text2, refs2, unused2) = bind_for(
             "_/fibo-2",
             "image",
             "prompt",
@@ -4211,12 +4214,12 @@ mod tests {
         assert!(text2.contains("<image_1>"), "edit target rendered as <image_1>: {text2}");
         assert!(text2.contains("<image_2>"), "hero rendered as <image_2>: {text2}");
         assert!(
-            warns2.iter().any(|w| w.contains("at most 4")),
-            "expected max=4 warning, got: {warns2:?}"
+            unused2.iter().any(|u| u.mention == "prop3" && u.why.contains("at most 4")),
+            "expected max=4 unused entry, got: {unused2:?}"
         );
 
         // 7. HunyuanImage 3: `图{n}` + `max: 3` truncation!
-        let (text_hy, refs_hy, warns_hy) = bind_for(
+        let (text_hy, refs_hy, unused_hy) = bind_for(
             "_/hunyuan-image-3",
             "image",
             "prompt",
@@ -4228,8 +4231,8 @@ mod tests {
         assert!(text_hy.contains("图1"), "edit target rendered as 图1: {text_hy}");
         assert!(text_hy.contains("图2"), "hero rendered as 图2: {text_hy}");
         assert!(
-            warns_hy.iter().any(|w| w.contains("at most 3")),
-            "expected max=3 warning, got: {warns_hy:?}"
+            unused_hy.iter().any(|u| u.mention == "prop2" && u.why.contains("at most 3")),
+            "expected max=3 unused entry, got: {unused_hy:?}"
         );
 
         // 8. MiniMax-H3-Image & P-H3-Image: `<Picture {n}>`!
