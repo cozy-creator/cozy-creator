@@ -1,9 +1,10 @@
-//! End-to-end streaming RelayVSR video super-resolution pipeline (`1080p` / `1440p` / `2160p`).
+//! End-to-end streaming RelayVSR video super-resolution pipeline (`1080p` / `1440p` / `2160p`)
+//! authored cleanly on `strassen::author` + `strassen::exec::CudaExecBackend`.
 //!
 //! Mirrors `packages/relayvsr/relayvsr/{__init__,model}.py`:
 //! - Edge-replicate pads each low-resolution RGB8 frame to a multiple of [`FRAME_STRIDE`] (`8`),
 //! - Generates one `WanVSR` keyframe latent every `window_size - 1` frames (`window_size = 16`
-//!   default) while updating the 4-keyframe unrotated [`KvRingCache`],
+//!   default) while updating the 4-keyframe host-RAM unrotated [`KvRingCache`],
 //! - Primes each endpoint keyframe latent through [`FlashVsr::condition`],
 //! - Streams every frame in the window through [`FlashVsr::decode`] with 1-frame [`FlashHistory`]
 //!   (re-decoding each subsequent window's start frame solely to seed `FlashHistory` without
@@ -11,104 +12,23 @@
 //! - Crops 4× output back to source extent, scales (`area` downscale or `bicubic` upscale) to
 //!   `fitted`, and centers onto the target `canvas` (`1080p` / `1440p` / `2160p`).
 
-use std::sync::OnceLock;
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::ctx::StepCtx;
-use strassen::nn;
-use strassen::tensor::{DType, Layout, Tensor};
+use strassen::engine::Engine;
+use strassen::tensor::DType;
 use strassen::weights::WeightLoader;
-use strassen::{Error, Result};
+use strassen::{Error, Result, SmArch};
+use tensorfs::store::Checkpoint;
 
-use crate::attention::{persist_tensor, upload_f32_in_dtype};
-use crate::config::{FLASH_ENCODER_SCALE, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig};
-use crate::flash_vsr::{
-    FlashCondition, FlashConditionCache, FlashDecodeCache, FlashHistory, FlashVsr,
-};
-use crate::wan_vsr::{KvRingCache, WanKeyframeCache, WanVsr};
-
-/// CUDA VMM physical allocation granularity (`2 MiB`) for FlashVSR cache budgeting.
-const FLASH_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
-/// Threshold above which the persistent GPU memory pool allocates dedicated 2 MiB-aligned VMM ranges.
-const FLASH_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
-
-#[inline]
-fn align_flash_persistent_bytes(logical_bytes: u64) -> u64 {
-    if logical_bytes > FLASH_VMM_LARGE_ALLOC_THRESHOLD {
-        logical_bytes
-            .div_ceil(FLASH_VMM_PAGE_BYTES)
-            .saturating_mul(FLASH_VMM_PAGE_BYTES)
-    } else {
-        logical_bytes
-    }
-}
-
-/// Estimated persistent GPU VRAM bytes retained by [`FlashConditionCache`] and [`FlashDecodeCache`]
-/// combined (excluding the two active `start_cond`/`end_cond` endpoints) for spatial latent grid
-/// `(th, tw)`.
-pub fn flash_caches_persistent_bytes(
-    cfg: &FlashVsrConfig,
-    batch: usize,
-    th: usize,
-    tw: usize,
-    dtype: DType,
-) -> u64 {
-    let tokens = (th as u64).saturating_mul(tw as u64);
-    let elem = dtype.byte_size() as u64;
-    let x_phys = align_flash_persistent_bytes(
-        (batch as u64)
-            .saturating_mul(tokens)
-            .saturating_mul(cfg.dim as u64)
-            .saturating_mul(elem),
-    );
-    let kv_tensor_phys = align_flash_persistent_bytes(
-        (batch as u64)
-            .saturating_mul(tokens)
-            .saturating_mul(cfg.kv_heads as u64)
-            .saturating_mul(cfg.head_dim as u64)
-            .saturating_mul(elem),
-    );
-    let kv_set = (cfg.depth as u64)
-        .saturating_mul(2)
-        .saturating_mul(kv_tensor_phys);
-    // `FlashConditionCache`: 1x `x` + 1x `out_kv`.
-    let cond_cache = x_phys.saturating_add(kv_set);
-    // `FlashDecodeCache`:
-    // - `hist_frames = 0`: `x` + `start_kv` + `end_kv` + (`hist_out_kv` if `history_frames > 0`)
-    // - `hist_frames = 1` (when `history_frames > 0`): `x` + `start_kv` + `end_kv` + `hist_in_kv` + `hist_out_kv`
-    let decode_cache = if cfg.history_frames > 0 {
-        let h_mult = cfg.history_frames as u64;
-        let state0 = x_phys.saturating_add(kv_set.saturating_mul(2 + h_mult));
-        let state1 = x_phys.saturating_add(kv_set.saturating_mul(2 + 2 * h_mult));
-        state0.saturating_add(state1)
-    } else {
-        x_phys.saturating_add(kv_set.saturating_mul(2))
-    };
-    cond_cache.saturating_add(decode_cache)
-}
-
-/// Whether `FlashConditionCache` and `FlashDecodeCache` (plus their CUDA `StepGraph`s) fit
-/// comfortably within `vram_budget_bytes` (`<= budget / 4`).
-///
-/// Keeps full FlashVSR CUDA Graph acceleration enabled for `1344×768` on `24–32+ GiB` GPUs
-/// (`2.69 GiB <= 6–8 GiB`), while disabling persistent FlashVSR caches on tight `6 GiB` caps
-/// (`2.69 GiB > 1.5 GiB`) so eager `FlashVsr::condition` / `FlashVsr::decode` runs with `0 B`
-/// persistent cache overhead.
-pub fn should_use_flash_caches(
-    cfg: &FlashVsrConfig,
-    batch: usize,
-    th: usize,
-    tw: usize,
-    dtype: DType,
-    vram_budget_bytes: u64,
-) -> bool {
-    if vram_budget_bytes == 0 {
-        return true;
-    }
-    flash_caches_persistent_bytes(cfg, batch, th, tw, dtype) <= vram_budget_bytes / 4
-}
+use crate::config::{FRAME_STRIDE, RelayVsrConfig};
+use crate::flash_vsr::{FlashCondition, FlashHistory, FlashVsr, resize_bicubic_chw_f32_par};
+use crate::wan_vsr::{KvRingCache, WanVsr};
 
 /// Minimum allowed streaming window size (`window_size >= 2`).
 pub const MIN_WINDOW_SIZE: usize = 2;
@@ -181,7 +101,7 @@ pub enum AspectRatio {
 pub struct UpscaleOptions {
     /// Target output resolution (`1080p`, `1440p`, or `2160p`).
     pub resolution: Resolution,
-    /// Optional 16:9 letterbox canvas; `None` preserves source aspect ratio.
+    /// Optional 16:9 / custom letterbox canvas; `None` preserves source aspect ratio.
     pub aspect_ratio: Option<AspectRatio>,
     /// Keyframe stride + 1 (`2..=64`, default `16`).
     pub window_size: usize,
@@ -323,10 +243,7 @@ fn rgb8_to_bf16_lut() -> &'static [[u8; 2]; 256] {
 
 /// 64 KiB LUT mapping every possible 16-bit BF16 pattern -> quantized RGB8 byte
 /// `((bf16_bits_to_f32(bits) + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8`.
-///
-/// Sits hot in L1/L2 cache and is 100% bit-exact to the FP32 dequantize + clamp + round formula
-/// for all 65,536 BF16 bit patterns (including `-0.0`, subnormals, `±inf`, and `NaN`).
-fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
+pub fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
     static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
     LUT.get_or_init(|| {
         let mut table = vec![0u8; 65536];
@@ -341,31 +258,21 @@ fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
     })
 }
 
-/// Edge-replicate pad an [`RgbFrame`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into
-/// `[1, 3, h_pad, w_pad]` in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
-///
-/// Uses precomputed 256-entry LUTs and row-split edge replication (zero per-pixel division, zero
-/// `.min()` branch in the interior loop, and direct BF16 byte packing when `dtype == DType::Bf16`
-/// without allocating an intermediate `Vec<f32>`).
-pub fn frame_rgb8_to_padded_tensor(
-    ctx: &StepCtx,
-    frame: &RgbFrame,
-    dtype: DType,
-) -> Result<Tensor> {
+fn validate_and_pad_dims(frame: &RgbFrame) -> Result<(usize, usize, usize, usize)> {
     let w = frame.width;
     let h = frame.height;
     if w == 0 || h == 0 {
         return Err(Error::Config(format!(
-            "frame_rgb8_to_padded_tensor requires positive dimensions, got ({w}, {h})"
+            "frame_rgb8_to_padded requires positive dimensions, got ({w}, {h})"
         )));
     }
     let expected_rgb = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor rgb byte length overflow".into()))?;
+        .ok_or_else(|| Error::Config("frame_rgb8_to_padded rgb byte length overflow".into()))?;
     if frame.rgb.len() != expected_rgb {
         return Err(Error::Config(format!(
-            "frame_rgb8_to_padded_tensor rgb length {} != expected {expected_rgb} for {w}x{h}x3",
+            "frame_rgb8_to_padded rgb length {} != expected {expected_rgb} for {w}x{h}x3",
             frame.rgb.len()
         )));
     }
@@ -373,375 +280,205 @@ pub fn frame_rgb8_to_padded_tensor(
     let pad_h = (FRAME_STRIDE - (h % FRAME_STRIDE)) % FRAME_STRIDE;
     let out_w = w
         .checked_add(pad_w)
-        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor width overflow".into()))?;
+        .ok_or_else(|| Error::Config("frame_rgb8_to_padded width overflow".into()))?;
     let out_h = h
         .checked_add(pad_h)
-        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor height overflow".into()))?;
-    let plane = out_h
-        .checked_mul(out_w)
-        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor area overflow".into()))?;
-    let total = plane
-        .checked_mul(3)
-        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor numel overflow".into()))?;
+        .ok_or_else(|| Error::Config("frame_rgb8_to_padded height overflow".into()))?;
+    Ok((out_h, out_w, pad_h, pad_w))
+}
 
-    match dtype {
-        DType::Bf16 => {
-            let total_bytes = total
-                .checked_mul(2)
-                .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor bf16 byte overflow".into()))?;
-            let plane_bytes = plane * 2;
-            let row_bytes = out_w * 2;
-            let lut = rgb8_to_bf16_lut();
-            let mut bytes = vec![0u8; total_bytes];
-            let (r_plane, gb_planes) = bytes.split_at_mut(plane_bytes);
-            let (g_plane, b_plane) = gb_planes.split_at_mut(plane_bytes);
+/// Edge-replicate pad an [`RgbFrame`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into
+/// NCHW `[1, 3, h_pad, w_pad]` FP32 in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
+pub fn frame_rgb8_to_padded_f32(frame: &RgbFrame) -> Result<(Vec<f32>, usize, usize)> {
+    let (out_h, out_w, pad_h, pad_w) = validate_and_pad_dims(frame)?;
+    let (w, h) = (frame.width, frame.height);
+    let plane = out_h * out_w;
+    let lut = rgb8_to_f32_lut();
+    let mut data = vec![0.0_f32; 3 * plane];
+    let (r_plane, gb_planes) = data.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
 
-            let src_row_bytes = w * 3;
-            for y in 0..h {
-                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
-                let dst_off = y * row_bytes;
-                let r_row = &mut r_plane[dst_off..dst_off + row_bytes];
-                let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
-                let b_row = &mut b_plane[dst_off..dst_off + row_bytes];
+    let src_row_bytes = w * 3;
+    for y in 0..h {
+        let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+        let dst_off = y * out_w;
+        let r_row = &mut r_plane[dst_off..dst_off + out_w];
+        let g_row = &mut g_plane[dst_off..dst_off + out_w];
+        let b_row = &mut b_plane[dst_off..dst_off + out_w];
 
-                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
-                    let o = x * 2;
-                    let rb = lut[px[0] as usize];
-                    let gb = lut[px[1] as usize];
-                    let bb = lut[px[2] as usize];
-                    r_row[o] = rb[0];
-                    r_row[o + 1] = rb[1];
-                    g_row[o] = gb[0];
-                    g_row[o + 1] = gb[1];
-                    b_row[o] = bb[0];
-                    b_row[o + 1] = bb[1];
-                }
-                if pad_w > 0 {
-                    let last = (w - 1) * 2;
-                    let (rl, gl, bl) = (
-                        [r_row[last], r_row[last + 1]],
-                        [g_row[last], g_row[last + 1]],
-                        [b_row[last], b_row[last + 1]],
-                    );
-                    for x in w..out_w {
-                        let o = x * 2;
-                        r_row[o] = rl[0];
-                        r_row[o + 1] = rl[1];
-                        g_row[o] = gl[0];
-                        g_row[o + 1] = gl[1];
-                        b_row[o] = bl[0];
-                        b_row[o + 1] = bl[1];
-                    }
-                }
-            }
-            if pad_h > 0 {
-                let last_off = (h - 1) * row_bytes;
-                for plane_buf in [r_plane, g_plane, b_plane] {
-                    let (head, tail) = plane_buf.split_at_mut(h * row_bytes);
-                    let last_row = &head[last_off..last_off + row_bytes];
-                    for dst_row in tail.chunks_exact_mut(row_bytes) {
-                        dst_row.copy_from_slice(last_row);
-                    }
-                }
-            }
-            Ok(ctx
-                .from_host_bf16(&bytes, [1, 3, out_h, out_w])?
-                .with_layout(Layout::Nchw))
+        for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+            r_row[x] = lut[px[0] as usize];
+            g_row[x] = lut[px[1] as usize];
+            b_row[x] = lut[px[2] as usize];
         }
-        DType::F32 => {
-            let lut = rgb8_to_f32_lut();
-            let mut data = vec![0.0f32; total];
-            let (r_plane, gb_planes) = data.split_at_mut(plane);
-            let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
-
-            let src_row_bytes = w * 3;
-            for y in 0..h {
-                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
-                let dst_off = y * out_w;
-                let r_row = &mut r_plane[dst_off..dst_off + out_w];
-                let g_row = &mut g_plane[dst_off..dst_off + out_w];
-                let b_row = &mut b_plane[dst_off..dst_off + out_w];
-
-                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
-                    r_row[x] = lut[px[0] as usize];
-                    g_row[x] = lut[px[1] as usize];
-                    b_row[x] = lut[px[2] as usize];
-                }
-                if pad_w > 0 {
-                    let (rl, gl, bl) = (r_row[w - 1], g_row[w - 1], b_row[w - 1]);
-                    r_row[w..out_w].fill(rl);
-                    g_row[w..out_w].fill(gl);
-                    b_row[w..out_w].fill(bl);
-                }
-            }
-            if pad_h > 0 {
-                let last_off = (h - 1) * out_w;
-                for plane_buf in [r_plane, g_plane, b_plane] {
-                    let (head, tail) = plane_buf.split_at_mut(h * out_w);
-                    let last_row = &head[last_off..last_off + out_w];
-                    for dst_row in tail.chunks_exact_mut(out_w) {
-                        dst_row.copy_from_slice(last_row);
-                    }
-                }
-            }
-            Ok(ctx
-                .from_host_f32(&data, [1, 3, out_h, out_w])?
-                .with_layout(Layout::Nchw))
+        if pad_w > 0 {
+            let (rl, gl, bl) = (r_row[w - 1], g_row[w - 1], b_row[w - 1]);
+            r_row[w..out_w].fill(rl);
+            g_row[w..out_w].fill(gl);
+            b_row[w..out_w].fill(bl);
         }
-        dt => Err(Error::Unsupported(format!(
-            "RelayVSR only supports F32 and BF16 activations, got {dt}"
-        ))),
     }
-}
-
-/// 2D bilinear interpolation (`F.interpolate(..., mode="bilinear", align_corners=False)`)
-/// over 4D NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
-///
-/// Executes natively on GPU (`nn::interpolate_2d_bilinear`, zero D2H/H2D round-trip) and CPU.
-pub fn bilinear_upsample_2d(
-    ctx: &StepCtx,
-    x: &Tensor,
-    out_h: usize,
-    out_w: usize,
-) -> Result<Tensor> {
-    nn::interpolate_2d_bilinear(ctx, x, out_h, out_w, false)
-}
-
-#[inline]
-fn bicubic_keys_weight_f32(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax <= 1.0 {
-        ((1.25 * ax - 2.25) * ax) * ax + 1.0
-    } else if ax < 2.0 {
-        ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0
-    } else {
-        0.0
+    if pad_h > 0 {
+        let last_off = (h - 1) * out_w;
+        for plane_buf in [r_plane, g_plane, b_plane] {
+            let (head, tail) = plane_buf.split_at_mut(h * out_w);
+            let last_row = &head[last_off..last_off + out_w];
+            for dst_row in tail.chunks_exact_mut(out_w) {
+                dst_row.copy_from_slice(last_row);
+            }
+        }
     }
+    Ok((data, out_h, out_w))
 }
 
-/// Rayon-parallelized separable f32 bicubic resize (`align_corners = false`, Keys `a = -0.75`,
-/// matching PyTorch `F.interpolate(..., mode="bicubic", align_corners=False)`).
-fn resize_bicubic_chw_f32_par(
+/// Edge-replicate pad an [`RgbFrame`] directly into little-endian BF16 NCHW `[1, 3, h_pad, w_pad]`
+/// bytes using the 256-entry LUT (zero intermediate `Vec<f32>`).
+pub fn frame_rgb8_to_padded_bf16_bytes(frame: &RgbFrame) -> Result<(Vec<u8>, usize, usize)> {
+    let (out_h, out_w, pad_h, pad_w) = validate_and_pad_dims(frame)?;
+    let (w, h) = (frame.width, frame.height);
+    let plane_bytes = out_h * out_w * 2;
+    let row_bytes = out_w * 2;
+    let lut = rgb8_to_bf16_lut();
+    let mut bytes = vec![0u8; 3 * plane_bytes];
+    let (r_plane, gb_planes) = bytes.split_at_mut(plane_bytes);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane_bytes);
+
+    let src_row_bytes = w * 3;
+    for y in 0..h {
+        let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+        let dst_off = y * row_bytes;
+        let r_row = &mut r_plane[dst_off..dst_off + row_bytes];
+        let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
+        let b_row = &mut b_plane[dst_off..dst_off + row_bytes];
+
+        for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+            let o = x * 2;
+            let rb = lut[px[0] as usize];
+            let gb = lut[px[1] as usize];
+            let bb = lut[px[2] as usize];
+            r_row[o] = rb[0];
+            r_row[o + 1] = rb[1];
+            g_row[o] = gb[0];
+            g_row[o + 1] = gb[1];
+            b_row[o] = bb[0];
+            b_row[o + 1] = bb[1];
+        }
+        if pad_w > 0 {
+            let last = (w - 1) * 2;
+            let (rl, gl, bl) = (
+                [r_row[last], r_row[last + 1]],
+                [g_row[last], g_row[last + 1]],
+                [b_row[last], b_row[last + 1]],
+            );
+            for x in w..out_w {
+                let o = x * 2;
+                r_row[o] = rl[0];
+                r_row[o + 1] = rl[1];
+                g_row[o] = gl[0];
+                g_row[o + 1] = gl[1];
+                b_row[o] = bl[0];
+                b_row[o + 1] = bl[1];
+            }
+        }
+    }
+    if pad_h > 0 {
+        let last_off = (h - 1) * row_bytes;
+        for plane_buf in [r_plane, g_plane, b_plane] {
+            let (head, tail) = plane_buf.split_at_mut(h * row_bytes);
+            let last_row = &head[last_off..last_off + row_bytes];
+            for dst_row in tail.chunks_exact_mut(row_bytes) {
+                dst_row.copy_from_slice(last_row);
+            }
+        }
+    }
+    Ok((bytes, out_h, out_w))
+}
+
+/// PyTorch-exact 2D bilinear interpolation (`align_corners = false`) over 4D NCHW
+/// `[B, C, H_in, W_in] -> [B, C, out_h, out_w]` in FP32.
+pub fn bilinear_upsample_2d_f32(
     src: &[f32],
-    channels: usize,
-    in_h: usize,
-    in_w: usize,
+    shape: [usize; 4],
     out_h: usize,
     out_w: usize,
-) -> Vec<f32> {
-    let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f32; 4])> {
-        let max_i = (in_len - 1) as isize;
-        (0..out_len)
-            .map(|o| {
-                let s = ((o as f32) + 0.5) * (in_len as f32) / (out_len as f32) - 0.5;
-                let base = s.floor() as isize;
-                let t = s - (base as f32);
-                let idx = [
-                    (base - 1).clamp(0, max_i) as usize,
-                    base.clamp(0, max_i) as usize,
-                    (base + 1).clamp(0, max_i) as usize,
-                    (base + 2).clamp(0, max_i) as usize,
-                ];
-                let w = [
-                    bicubic_keys_weight_f32(t + 1.0),
-                    bicubic_keys_weight_f32(t),
-                    bicubic_keys_weight_f32(1.0 - t),
-                    bicubic_keys_weight_f32(2.0 - t),
-                ];
-                (idx, w)
-            })
-            .collect()
-    };
-    let x_taps = build_taps(in_w, out_w);
-    let y_taps = build_taps(in_h, out_h);
+) -> Result<Vec<f32>> {
+    let [b, c, h_in, w_in] = shape;
+    if b == 0 || c == 0 || h_in == 0 || w_in == 0 || out_h == 0 || out_w == 0 {
+        return Err(Error::Config(format!(
+            "bilinear_upsample_2d_f32 requires positive dims, got {shape:?} -> ({out_h}, {out_w})"
+        )));
+    }
+    if src.len() != b * c * h_in * w_in {
+        return Err(Error::Config(format!(
+            "bilinear_upsample_2d_f32 len {} != shape {shape:?}",
+            src.len()
+        )));
+    }
+    if h_in == out_h && w_in == out_w {
+        return Ok(src.to_vec());
+    }
 
-    let in_plane = in_h * in_w;
-    let tmp_plane = in_h * out_w;
-    let mut tmp = vec![0.0f32; channels * tmp_plane];
-    tmp.par_chunks_mut(out_w)
+    let scale_y = (h_in as f32) / (out_h as f32);
+    let scale_x = (w_in as f32) / (out_w as f32);
+    let y_taps: Vec<(usize, usize, f32)> = (0..out_h)
+        .map(|oy| {
+            let sy = ((oy as f32) + 0.5) * scale_y - 0.5;
+            let cl = sy.clamp(0.0, (h_in - 1) as f32);
+            let y0 = cl.floor() as usize;
+            let y1 = (y0 + 1).min(h_in - 1);
+            (y0, y1, cl - (y0 as f32))
+        })
+        .collect();
+    let x_taps: Vec<(usize, usize, f32)> = (0..out_w)
+        .map(|ox| {
+            let sx = ((ox as f32) + 0.5) * scale_x - 0.5;
+            let cl = sx.clamp(0.0, (w_in - 1) as f32);
+            let x0 = cl.floor() as usize;
+            let x1 = (x0 + 1).min(w_in - 1);
+            (x0, x1, cl - (x0 as f32))
+        })
+        .collect();
+
+    let in_hw = h_in * w_in;
+    let out_hw = out_h * out_w;
+    let mut out = vec![0.0_f32; b * c * out_hw];
+    out.par_chunks_mut(out_hw)
         .enumerate()
-        .for_each(|(global_row, dst_row)| {
-            let c = global_row / in_h;
-            let y = global_row % in_h;
-            let src_row = &src[c * in_plane + y * in_w..c * in_plane + (y + 1) * in_w];
-            for (ox, slot) in dst_row.iter_mut().enumerate() {
-                let (ix, wx) = x_taps[ox];
-                *slot = src_row[ix[0]] * wx[0]
-                    + src_row[ix[1]] * wx[1]
-                    + src_row[ix[2]] * wx[2]
-                    + src_row[ix[3]] * wx[3];
-            }
-        });
-
-    let out_plane = out_h * out_w;
-    let mut out = vec![0.0f32; channels * out_plane];
-    out.par_chunks_mut(out_w)
-        .enumerate()
-        .for_each(|(global_row, dst_row)| {
-            let c = global_row / out_h;
-            let oy = global_row % out_h;
-            let (iy, wy) = y_taps[oy];
-            let base = c * tmp_plane;
-            let r0 = &tmp[base + iy[0] * out_w..base + (iy[0] + 1) * out_w];
-            let r1 = &tmp[base + iy[1] * out_w..base + (iy[1] + 1) * out_w];
-            let r2 = &tmp[base + iy[2] * out_w..base + (iy[2] + 1) * out_w];
-            let r3 = &tmp[base + iy[3] * out_w..base + (iy[3] + 1) * out_w];
-            for (ox, slot) in dst_row.iter_mut().enumerate() {
-                *slot = r0[ox] * wy[0] + r1[ox] * wy[1] + r2[ox] * wy[2] + r3[ox] * wy[3];
-            }
-        });
-    out
-}
-
-/// Download a contiguous NCHW `[1, 3, H, W]` tensor to host as compact `BF16` bytes in
-/// interleaved `NHWC` `[1, H, W, 3]` layout using native GPU `to_dtype(Bf16)` +
-/// `to_layout(Layout::Nhwc)` (`nchw_to_nhwc_bf16` kernel on CUDA), cutting PCIe D2H 2× vs FP32
-/// and avoiding host-side planar gather & single-threaded `decode_bytes_to_f32`.
-fn download_nchw_as_hwc_bf16_bytes(ctx: &StepCtx, nchw: &Tensor) -> Result<Vec<u8>> {
-    let bf16 = nn::to_dtype(ctx, nchw, DType::Bf16)?.with_layout(Layout::Nchw);
-    let hwc = nn::to_layout(ctx, &bf16, Layout::Nhwc)?;
-    ctx.to_host_bytes(&hwc)
-}
-
-/// Download a contiguous tensor to `Vec<f32>` without single-threaded `decode_bytes_to_f32`
-/// overhead on `BF16` (or CUDA `F32` -> compact `BF16` 2× smaller D2H + Rayon decode).
-fn download_tensor_as_f32_par(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<f32>> {
-    if tensor.dtype() == DType::Bf16 || ctx.engine().is_cuda() {
-        let bf16 = nn::to_dtype(ctx, tensor, DType::Bf16)?;
-        let raw = ctx.to_host_bytes(&bf16)?;
-        let n = raw.len() / 2;
-        let mut out = vec![0.0f32; n];
-        out.par_chunks_mut(4096)
-            .zip(raw.par_chunks_exact(4096 * 2))
-            .for_each(|(dst, src)| {
-                for (d, pair) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                    *d = bf16_bits_to_f32(u16::from_le_bytes(*pair));
+        .for_each(|(plane_idx, dst_plane)| {
+            let src_plane = &src[plane_idx * in_hw..(plane_idx + 1) * in_hw];
+            for (oy, &(y0, y1, wy)) in y_taps.iter().enumerate() {
+                let r0 = &src_plane[y0 * w_in..(y0 + 1) * w_in];
+                let r1 = &src_plane[y1 * w_in..(y1 + 1) * w_in];
+                let wy0 = 1.0 - wy;
+                let dst_row = &mut dst_plane[oy * out_w..(oy + 1) * out_w];
+                for (ox, &(x0, x1, wx)) in x_taps.iter().enumerate() {
+                    let wx0 = 1.0 - wx;
+                    let top = r0[x0] * wx0 + r0[x1] * wx;
+                    let bot = r1[x0] * wx0 + r1[x1] * wx;
+                    dst_row[ox] = top * wy0 + bot * wy;
                 }
-            });
-        let rem_start = (n / 4096) * 4096;
-        for (d, pair) in out[rem_start..]
-            .iter_mut()
-            .zip(raw[rem_start * 2..].as_chunks::<2>().0)
-        {
-            *d = bf16_bits_to_f32(u16::from_le_bytes(*pair));
-        }
-        Ok(out)
-    } else {
-        ctx.to_host_f32(tensor)
-    }
-}
-
-/// Pack contiguous HWC `[fit_h, fit_w, 3]` BF16 bytes into a centered black RGB8 `canvas` via the
-/// 64 KiB L1-hot [`bf16_to_rgb8_lut`] (zero FP arithmetic, zero `Vec<f32>`, Rayon-parallelized).
-fn pack_hwc_bf16_to_rgb_canvas(
-    hwc_bf16_bytes: &[u8],
-    fit_w: usize,
-    fit_h: usize,
-    canvas: (usize, usize),
-) -> Result<RgbFrame> {
-    let expected = fit_h
-        .checked_mul(fit_w)
-        .and_then(|n| n.checked_mul(6))
-        .ok_or_else(|| Error::Config("pack_hwc_bf16_to_rgb_canvas byte length overflow".into()))?;
-    if hwc_bf16_bytes.len() != expected {
-        return Err(Error::Config(format!(
-            "pack_hwc_bf16_to_rgb_canvas got {} bytes != expected {expected} for {fit_w}x{fit_h}x3 bf16",
-            hwc_bf16_bytes.len()
-        )));
-    }
-    let lut = bf16_to_rgb8_lut();
-    let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-    let left = (canvas.0 - fit_w) / 2;
-    let top = (canvas.1 - fit_h) / 2;
-    let dst_row_bytes = canvas.0 * 3;
-    let src_row_bytes = fit_w * 3 * 2;
-    rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
-        .par_chunks_mut(dst_row_bytes)
-        .zip(hwc_bf16_bytes.par_chunks_exact(src_row_bytes))
-        .for_each(|(dst_row, src_row)| {
-            let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
-            for (d, pair) in dst_slice.iter_mut().zip(src_row.as_chunks::<2>().0) {
-                *d = lut[u16::from_le_bytes(*pair) as usize];
             }
         });
-    RgbFrame::new(canvas.0, canvas.1, rgb)
+    Ok(out)
 }
 
-/// Download a contiguous NCHW `[1, 3, H, W]` tensor directly as packed RGB8 `[H, W, 3]` bytes
-/// on CUDA (halving PCIe D2H traffic vs BF16 with bit-exact `bf16_to_rgb8_lut` rounding), or
-/// fall back to compact HWC BF16 D2H + Rayon 64 KiB LUT pack on CPU / older sidecars.
-fn download_nchw_to_rgb_canvas(
-    ctx: &StepCtx,
-    nchw: &Tensor,
-    fit_w: usize,
-    fit_h: usize,
-    canvas: (usize, usize),
-) -> Result<RgbFrame> {
-    let maybe_rgb8: Option<Vec<u8>> = ctx.scope(|s| {
-        let bf16 = nn::to_dtype(s, nchw, DType::Bf16)?.with_layout(Layout::Nchw);
-        match nn::nchw_to_rgb8_neg1_pos1_cuda_if_supported(s, &bf16)? {
-            Some(rgb8) => Ok(Some(s.to_host_bytes(&rgb8)?)),
-            None => Ok(None),
-        }
-    })?;
-    if let Some(hwc_rgb8) = maybe_rgb8 {
-        return pack_hwc_rgb8_to_rgb_canvas(hwc_rgb8, fit_w, fit_h, canvas);
-    }
-    let hwc_bf16 = ctx.scope(|s| download_nchw_as_hwc_bf16_bytes(s, nchw))?;
-    pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas)
-}
-
-/// Pack contiguous HWC `[fit_h, fit_w, 3]` RGB8 bytes into a centered black RGB8 `canvas`
-/// (zero-copy when `canvas == (fit_w, fit_h)`).
-fn pack_hwc_rgb8_to_rgb_canvas(
-    hwc_rgb8: Vec<u8>,
-    fit_w: usize,
-    fit_h: usize,
-    canvas: (usize, usize),
-) -> Result<RgbFrame> {
-    let expected = fit_h
-        .checked_mul(fit_w)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| Error::Config("pack_hwc_rgb8_to_rgb_canvas byte length overflow".into()))?;
-    if hwc_rgb8.len() != expected {
-        return Err(Error::Config(format!(
-            "pack_hwc_rgb8_to_rgb_canvas got {} bytes != expected {expected} for {fit_w}x{fit_h}x3 rgb8",
-            hwc_rgb8.len()
-        )));
-    }
-    if canvas == (fit_w, fit_h) {
-        return RgbFrame::new(fit_w, fit_h, hwc_rgb8);
-    }
-    let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-    let left = (canvas.0 - fit_w) / 2;
-    let top = (canvas.1 - fit_h) / 2;
-    let dst_row_bytes = canvas.0 * 3;
-    let src_row_bytes = fit_w * 3;
-    rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
-        .par_chunks_mut(dst_row_bytes)
-        .zip(hwc_rgb8.par_chunks_exact(src_row_bytes))
-        .for_each(|(dst_row, src_row)| {
-            dst_row[left * 3..(left + fit_w) * 3].copy_from_slice(src_row);
-        });
-    RgbFrame::new(canvas.0, canvas.1, rgb)
-}
-
-/// Crop a padded 4× frame `[1, 3, H_4x_pad, W_4x_pad]` in `[-1, 1]` to `4 × (src_height, src_width)`,
+/// Crop a padded 4× NCHW FP32 frame `[1, 3, pad_h, pad_w]` in `[-1, 1]` to `4 × (src_height, src_width)`,
 /// scale to `fitted` (`area` if downscaling, `bicubic` if upscaling), quantize to RGB8, and center
 /// on a black `canvas` (matching `relayvsr::__init__::finish`).
+#[allow(clippy::too_many_arguments)]
 pub fn finish_frame_to_rgb8(
-    ctx: &StepCtx,
-    upscaled_4x: &Tensor,
+    upscaled_4x_nchw: &[f32],
+    pad_h: usize,
+    pad_w: usize,
     src_width: usize,
     src_height: usize,
     fitted: (usize, usize),
     canvas: (usize, usize),
 ) -> Result<RgbFrame> {
-    upscaled_4x.validate_live()?;
-    if upscaled_4x.ndim() != 4 || upscaled_4x.dim(0)? != 1 || upscaled_4x.dim(1)? != 3 {
+    if upscaled_4x_nchw.len() != 3 * pad_h * pad_w {
         return Err(Error::Config(format!(
-            "finish_frame_to_rgb8 expects [1, 3, H, W], got {:?}",
-            upscaled_4x.shape()
+            "finish_frame_to_rgb8 len {} != 3 * {pad_h} * {pad_w}",
+            upscaled_4x_nchw.len()
         )));
     }
     let crop_h = src_height
@@ -755,10 +492,9 @@ pub fn finish_frame_to_rgb8(
             "finish_frame_to_rgb8 requires non-zero source dimensions, got ({src_height}, {src_width})"
         )));
     }
-    if upscaled_4x.dim(2)? < crop_h || upscaled_4x.dim(3)? < crop_w {
+    if pad_h < crop_h || pad_w < crop_w {
         return Err(Error::Config(format!(
-            "finish_frame_to_rgb8 tensor {:?} smaller than 4x source ({crop_h}, {crop_w})",
-            upscaled_4x.shape()
+            "finish_frame_to_rgb8 padded ({pad_h}, {pad_w}) smaller than 4x source ({crop_h}, {crop_w})"
         )));
     }
     if fitted.0 == 0 || fitted.1 == 0 || canvas.0 < fitted.0 || canvas.1 < fitted.1 {
@@ -768,56 +504,37 @@ pub fn finish_frame_to_rgb8(
     }
 
     let (fit_w, fit_h) = fitted;
-    if (crop_w, crop_h) == fitted {
-        // Fast path: crop -> GPU packed RGB8 (`nchw_to_rgb8`, 1B/elem D2H, zero CPU LUT) when
-        // available on CUDA, falling back to compact BF16 NHWC D2H + Rayon 64 KiB LUT pack.
-        return ctx.scope(|s| {
-            let cropped = nn::contiguous(
-                s,
-                &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
-            )?;
-            download_nchw_to_rgb_canvas(s, &cropped, fit_w, fit_h, canvas)
-        });
-    }
+    let crop_plane = crop_h * crop_w;
+    let pad_plane = pad_h * pad_w;
+    let cropped = if pad_h == crop_h && pad_w == crop_w {
+        upscaled_4x_nchw.to_vec()
+    } else {
+        let mut buf = vec![0.0_f32; 3 * crop_plane];
+        for c in 0..3 {
+            let s_base = c * pad_plane;
+            let d_base = c * crop_plane;
+            for y in 0..crop_h {
+                buf[d_base + y * crop_w..d_base + (y + 1) * crop_w]
+                    .copy_from_slice(&upscaled_4x_nchw[s_base + y * pad_w..s_base + y * pad_w + crop_w]);
+            }
+        }
+        buf
+    };
 
-    let gpu_bicubic_ok = ctx.engine().is_cuda()
-        && (nn::has_cuda_compact_bicubic(ctx, upscaled_4x.dtype())
-            || (crop_w.saturating_mul(fit_w) <= 16_000_000
-                && crop_h.saturating_mul(fit_h) <= 16_000_000));
-    if fit_w >= crop_w && gpu_bicubic_ok {
-        // Fast GPU compact 4-tap Keys bicubic (or dense cuBLASLt fallback) followed by GPU
-        // packed RGB8 conversion + 1B/elem D2H (halving PCIe readback vs BF16).
-        return ctx.scope(|s| {
-            let cropped = nn::contiguous(
-                s,
-                &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
-            )?;
-            let resized = nn::interpolate_2d_bicubic(s, &cropped, fit_h, fit_w, false)?;
-            download_nchw_to_rgb_canvas(s, &resized, fit_w, fit_h, canvas)
-        });
-    }
-
-    let crop_f32 = ctx.scope(|s| {
-        let cropped = nn::contiguous(
-            s,
-            &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
-        )?;
-        download_tensor_as_f32_par(s, &cropped)
-    })?;
-    let fitted_f32 = if fit_w < crop_w {
-        strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
+    let fitted_f32 = if (crop_w, crop_h) == fitted {
+        cropped
+    } else if fit_w < crop_w {
+        strassen_media::resize::resize_area_chw_f32(&cropped, 3, crop_h, crop_w, fit_h, fit_w)
             .map_err(|e| Error::Config(e.to_string()))?
     } else {
-        // Host Rayon-parallelized separable f32 bicubic fallback (CPU or >16M weight matrix).
-        resize_bicubic_chw_f32_par(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
+        resize_bicubic_chw_f32_par(&cropped, 3, crop_h, crop_w, fit_h, fit_w)
     };
 
     let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
     let left = (canvas.0 - fit_w) / 2;
     let top = (canvas.1 - fit_h) / 2;
     let plane = fit_h * fit_w;
-    let canvas_w = canvas.0;
-    let row_bytes = canvas_w * 3;
+    let row_bytes = canvas.0 * 3;
     let r_plane = &fitted_f32[0..plane];
     let g_plane = &fitted_f32[plane..2 * plane];
     let b_plane = &fitted_f32[2 * plane..3 * plane];
@@ -841,19 +558,10 @@ pub fn finish_frame_to_rgb8(
 /// Deterministic zero-dependency Gaussian PRNG (`SplitMix64` + Box-Muller) for keyframe noise.
 pub use strassen_components::fixture::DeterministicNormalRng as DeterministicNoiseRng;
 
-/// End-to-end streaming RelayVSR video super-resolution pipeline (`WanVSR` -> `FlashVSR`).
-///
-/// Retains reusable fixed-VA persistent caches (`FlashDecodeCache`, `FlashConditionCache`,
-/// `WanKeyframeCache`) across warm invokes so CUDA graphs, static prompt KVs, and staging
-/// buffers survive across requests and release cleanly via [`Self::clear_ephemera`].
-///
-/// Field declaration order is safety-critical: cached `StepGraph` owners drop BEFORE `wan`/`flash`
-/// weights and any owning `Engine`.
+/// End-to-end streaming RelayVSR video super-resolution pipeline (`WanVSR` -> `FlashVSR`) on
+/// `strassen::author` + `strassen::exec::CudaExecBackend`.
 #[derive(Debug)]
 pub struct RelayVsrPipeline {
-    decode_cache: Option<FlashDecodeCache>,
-    condition_cache: Option<FlashConditionCache>,
-    wan_cache: Option<WanKeyframeCache>,
     pub wan: WanVsr,
     pub flash: FlashVsr,
     pub dtype: DType,
@@ -869,8 +577,20 @@ fn validate_pipeline_dtype(dtype: DType) -> Result<()> {
 }
 
 impl RelayVsrPipeline {
-    /// Load both `WanVSR` (834 tensors) and `FlashVSR` (200 tensors) through `WeightLoader`s.
+    /// Load both `WanVSR` (834 tensors) and `FlashVSR` (200 tensors) through `WeightLoader`s on CPU.
     pub fn load(
+        wan_loader: &WeightLoader,
+        flash_loader: &WeightLoader,
+        config: &RelayVsrConfig,
+        dtype: DType,
+    ) -> Result<Self> {
+        let engine = Engine::cpu(SmArch::Sm120);
+        Self::load_on_engine(engine, wan_loader, flash_loader, config, dtype)
+    }
+
+    /// Load both `WanVSR` and `FlashVSR` bound to `engine` and `dtype`.
+    pub fn load_on_engine(
+        engine: Arc<Engine>,
         wan_loader: &WeightLoader,
         flash_loader: &WeightLoader,
         config: &RelayVsrConfig,
@@ -878,399 +598,101 @@ impl RelayVsrPipeline {
     ) -> Result<Self> {
         validate_pipeline_dtype(dtype)?;
         config.validate()?;
-        let wan = WanVsr::load(wan_loader, &config.wan)?;
-        let flash = FlashVsr::load(flash_loader, &config.flash)?;
-        Ok(Self {
-            decode_cache: None,
-            condition_cache: None,
-            wan_cache: None,
-            wan,
-            flash,
-            dtype,
-        })
+        let wan = WanVsr::load_on_engine(Arc::clone(&engine), wan_loader, &config.wan, dtype)?;
+        let flash = FlashVsr::load_on_engine(engine, flash_loader, &config.flash, dtype)?;
+        Ok(Self { wan, flash, dtype })
     }
 
-    /// Release all cached persistent GPU staging buffers and captured `StepGraph`s
-    /// (`FlashDecodeCache`, `FlashConditionCache`, `WanKeyframeCache`) cleanly on VRAM pressure
-    /// or warm-runner eviction.
+    /// Load both `WanVSR` and `FlashVSR` directly from TensorFS [`Checkpoint`] components
+    /// (works on both CPU and CUDA with zero `#[cfg(feature = "cuda")]`).
+    pub fn from_checkpoints(
+        engine: Arc<Engine>,
+        wan_checkpoint: Arc<Checkpoint>,
+        wan_component: &str,
+        flash_checkpoint: Arc<Checkpoint>,
+        flash_component: &str,
+        dtype: DType,
+    ) -> Result<Self> {
+        validate_pipeline_dtype(dtype)?;
+        let wan = WanVsr::from_checkpoint(Arc::clone(&engine), wan_checkpoint, wan_component, dtype)?;
+        let flash = FlashVsr::from_checkpoint(engine, flash_checkpoint, flash_component, dtype)?;
+        let cfg = RelayVsrConfig {
+            wan: wan.config.clone(),
+            flash: flash.config.clone(),
+        };
+        cfg.validate()?;
+        Ok(Self { wan, flash, dtype })
+    }
+
+    /// Construct a deterministic synthetic `RelayVsrPipeline` for offline & parity testing.
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: &RelayVsrConfig,
+        wan_seed: u64,
+        flash_seed: u64,
+        dtype: DType,
+    ) -> Result<Self> {
+        validate_pipeline_dtype(dtype)?;
+        config.validate()?;
+        let wan = WanVsr::synthetic(Arc::clone(&engine), &config.wan, wan_seed, dtype)?;
+        let flash = FlashVsr::synthetic(engine, &config.flash, flash_seed, dtype)?;
+        Ok(Self { wan, flash, dtype })
+    }
+
+    /// Release ephemeral arenas and staging buffers across both `WanVSR` and `FlashVSR`.
     pub fn clear_ephemera(&mut self) {
-        if let Some(ref mut c) = self.decode_cache {
-            c.clear();
-        }
-        self.decode_cache = None;
-        if let Some(ref mut c) = self.condition_cache {
-            c.clear();
-        }
-        self.condition_cache = None;
-        if let Some(ref mut c) = self.wan_cache {
-            c.clear();
-        }
-        self.wan_cache = None;
+        self.wan.drain_ephemeral();
+        self.flash.drain_ephemeral();
     }
 
-    /// True when any persistent warm streaming cache (`decode` / `condition` / `wan`) is populated.
-    #[inline]
-    pub fn has_warm_caches(&self) -> bool {
-        self.decode_cache.as_ref().is_some_and(|c| !c.is_empty())
-            || self.condition_cache.as_ref().is_some_and(|c| !c.is_empty())
-            || self.wan_cache.as_ref().is_some_and(|c| !c.is_empty())
-    }
-
-    /// Generate and prime one keyframe condition from a padded LR frame `[1, 3, h_pad, w_pad]`:
+    /// Generate and prime one keyframe condition from a padded LR frame `[1, 3, pad_h, pad_w]`:
     /// `bilinear_4x` -> `WanVSR::keyframe` (updating `ring`) -> `FlashVSR::condition`.
     pub fn make_keyframe_condition(
         &mut self,
-        ctx: &mut StepCtx,
-        padded_frame: &Tensor,
+        padded_frame_f32: &[f32],
+        pad_h: usize,
+        pad_w: usize,
         ring: &mut KvRingCache,
         rng: &mut DeterministicNoiseRng,
     ) -> Result<FlashCondition> {
-        padded_frame.validate_live()?;
-        let (b, _, h, w) = (
-            padded_frame.dim(0)?,
-            padded_frame.dim(1)?,
-            padded_frame.dim(2)?,
-            padded_frame.dim(3)?,
-        );
-        let h4 = h
+        let h4 = pad_h
             .checked_mul(4)
             .ok_or_else(|| Error::Config("RelayVsrPipeline 4x height overflow".into()))?;
-        let w4 = w
+        let w4 = pad_w
             .checked_mul(4)
             .ok_or_else(|| Error::Config("RelayVsrPipeline 4x width overflow".into()))?;
         let lh = h4 / 16;
         let lw = w4 / 16;
-        let noise_numel = b
-            .checked_mul(self.wan.config.in_channels)
-            .and_then(|v| v.checked_mul(lh))
+        let noise_numel = self
+            .wan
+            .config
+            .in_channels
+            .checked_mul(lh)
             .and_then(|v| v.checked_mul(lw))
             .ok_or_else(|| Error::Config("RelayVsrPipeline noise numel overflow".into()))?;
         let noise_vals = rng.next_gaussian_vec(noise_numel);
-
-        let latent = ctx.scope_mut(|s| {
-            let frame_cast = nn::to_dtype(s, padded_frame, self.dtype)?;
-            let upsampled_4x = bilinear_upsample_2d(s, &frame_cast, h4, w4)?;
-            let noise = upload_f32_in_dtype(
-                s,
-                &noise_vals,
-                &[b, self.wan.config.in_channels, lh, lw],
-                self.dtype,
-            )?;
-            let key_latent = self.wan.keyframe(s, &upsampled_4x, &noise, ring)?;
-            persist_tensor(s, &key_latent)
-        })?;
-        self.flash.condition(ctx, &latent)
-    }
-
-    /// Cached streaming variant of [`Self::make_keyframe_condition`] using persistent
-    /// [`WanKeyframeCache`] (auto-switching between GPU-resident and host-streamed KV ring) and
-    /// optional [`FlashConditionCache`] (`StepGraph` capture/replay when VRAM budget permits).
-    fn make_keyframe_condition_cached(
-        &mut self,
-        ctx: &mut StepCtx,
-        padded_frame: &Tensor,
-        rng: &mut DeterministicNoiseRng,
-        wan_cache: &mut WanKeyframeCache,
-        condition_cache: Option<&mut FlashConditionCache>,
-    ) -> Result<FlashCondition> {
-        padded_frame.validate_live()?;
-        let (b, _, h, w) = (
-            padded_frame.dim(0)?,
-            padded_frame.dim(1)?,
-            padded_frame.dim(2)?,
-            padded_frame.dim(3)?,
-        );
-        let h4 = h
-            .checked_mul(4)
-            .ok_or_else(|| Error::Config("RelayVsrPipeline 4x height overflow".into()))?;
-        let w4 = w
-            .checked_mul(4)
-            .ok_or_else(|| Error::Config("RelayVsrPipeline 4x width overflow".into()))?;
-        let lh = h4 / 16;
-        let lw = w4 / 16;
-        let noise_numel = b
-            .checked_mul(self.wan.config.in_channels)
-            .and_then(|v| v.checked_mul(lh))
-            .and_then(|v| v.checked_mul(lw))
-            .ok_or_else(|| Error::Config("RelayVsrPipeline noise numel overflow".into()))?;
-        let noise_vals = rng.next_gaussian_vec(noise_numel);
-
-        let latent = ctx.scope_mut(|s| {
-            let frame_cast = nn::to_dtype(s, padded_frame, self.dtype)?;
-            let upsampled_4x = bilinear_upsample_2d(s, &frame_cast, h4, w4)?;
-            let noise = upload_f32_in_dtype(
-                s,
-                &noise_vals,
-                &[b, self.wan.config.in_channels, lh, lw],
-                self.dtype,
-            )?;
-            let key_latent = self.wan.keyframe_cached(s, &upsampled_4x, &noise, wan_cache)?;
-            persist_tensor(s, &key_latent)
-        })?;
-        match condition_cache {
-            Some(cc) => self.flash.condition_cached(ctx, &latent, cc),
-            None => self.flash.condition(ctx, &latent),
-        }
-    }
-
-    /// Shared streaming window state machine: uploads strictly `O(1)` padded LR frame tensors at a
-    /// time (holding only frame indices in `pending_indices` instead of `window_size` live GPU
-    /// tensors), generates one `WanVSR` keyframe every `window_size - 1` frames, bounds
-    /// `FlashDecodeCache` / `FlashConditionCache` against `engine.vram_budget_bytes()`, and
-    /// invokes `emit` inline on each decoded 4× frame inside a bounded scratch scope.
-    fn stream_windows<LoadFn, EmitFn>(
-        &mut self,
-        ctx: &mut StepCtx,
-        frame_count: usize,
-        options: &UpscaleOptions,
-        mut load_padded: LoadFn,
-        mut emit: EmitFn,
-    ) -> Result<usize>
-    where
-        LoadFn: FnMut(&StepCtx, usize) -> Result<Tensor>,
-        EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
-    {
-        if frame_count == 0 {
-            return Ok(0);
-        }
-
-        ctx.check_cancelled()?;
-        let frame0 = ctx.scope(|s| load_padded(s, 0))?;
-        let (pad_b, pad_h, pad_w) = (frame0.dim(0)?, frame0.dim(2)?, frame0.dim(3)?);
-        let use_flash_caches = should_use_flash_caches(
-            &self.flash.config,
-            pad_b,
-            pad_h / FLASH_ENCODER_SCALE,
-            pad_w / FLASH_ENCODER_SCALE,
-            self.dtype,
-            ctx.engine().vram_budget_bytes(),
-        );
-
-        let mut rng = DeterministicNoiseRng::new(options.seed);
-        let use_graphs = ctx.engine().is_cuda();
-        let mut wan_cache = match self.wan_cache.take() {
-            Some(mut c) => {
-                c.reset_stream();
-                c
-            }
-            None => WanKeyframeCache::new(self.wan.config.ring_keyframes, use_graphs)?,
-        };
-        let mut decode_cache = if use_flash_caches {
-            Some(
-                self.decode_cache
-                    .take()
-                    .unwrap_or_else(|| FlashDecodeCache::new(use_graphs)),
-            )
-        } else {
-            if let Some(mut stale) = self.decode_cache.take() {
-                if ctx.engine().is_cuda() {
-                    let _ = ctx.engine().sync_compute();
-                }
-                stale.clear();
-            }
-            None
-        };
-        let mut condition_cache = if use_flash_caches {
-            Some(
-                self.condition_cache
-                    .take()
-                    .unwrap_or_else(|| FlashConditionCache::new(use_graphs)),
-            )
-        } else {
-            if let Some(mut stale) = self.condition_cache.take() {
-                if ctx.engine().is_cuda() {
-                    let _ = ctx.engine().sync_compute();
-                }
-                stale.clear();
-            }
-            None
-        };
-
-        let _plan_guard = ctx.engine().denoise_plan_guard();
-        let result = (|| -> Result<usize> {
-            let mut keyframes_generated = 0usize;
-
-            let mut start_idx = 0usize;
-            let mut start_cond = self.make_keyframe_condition_cached(
-                ctx,
-                &frame0,
-                &mut rng,
-                &mut wan_cache,
-                condition_cache.as_mut(),
-            )?;
-            drop(frame0);
-            keyframes_generated += 1;
-
-            let stride = options.window_size - 1;
-            let mut pending_indices: Vec<usize> = Vec::with_capacity(stride);
-            let mut is_first_window = true;
-
-            for idx in 1..frame_count {
-                ctx.check_cancelled()?;
-                pending_indices.push(idx);
-                if pending_indices.len() == stride {
-                    let end_idx = *pending_indices.last().expect("non-empty pending_indices");
-                    let end_cond = {
-                        let end_frame = ctx.scope(|s| load_padded(s, end_idx))?;
-                        self.make_keyframe_condition_cached(
-                            ctx,
-                            &end_frame,
-                            &mut rng,
-                            &mut wan_cache,
-                            condition_cache.as_mut(),
-                        )?
-                    };
-                    keyframes_generated += 1;
-                    self.decode_window_inline(
-                        ctx,
-                        start_idx,
-                        &pending_indices,
-                        &start_cond,
-                        &end_cond,
-                        is_first_window,
-                        decode_cache.as_mut(),
-                        &mut load_padded,
-                        &mut emit,
-                    )?;
-                    is_first_window = false;
-                    start_idx = end_idx;
-                    start_cond = end_cond;
-                    pending_indices.clear();
-                }
-            }
-
-            if !pending_indices.is_empty() || is_first_window {
-                let end_cond = if let Some(&end_idx) = pending_indices.last() {
-                    keyframes_generated += 1;
-                    let end_frame = ctx.scope(|s| load_padded(s, end_idx))?;
-                    self.make_keyframe_condition_cached(
-                        ctx,
-                        &end_frame,
-                        &mut rng,
-                        &mut wan_cache,
-                        condition_cache.as_mut(),
-                    )?
-                } else {
-                    start_cond.clone()
-                };
-                self.decode_window_inline(
-                    ctx,
-                    start_idx,
-                    &pending_indices,
-                    &start_cond,
-                    &end_cond,
-                    is_first_window,
-                    decode_cache.as_mut(),
-                    &mut load_padded,
-                    &mut emit,
-                )?;
-            }
-
-            Ok(keyframes_generated)
-        })();
-
-        // Persist warm caches back onto `self` on success (releasing any host-streamed KV ring
-        // buffers so idle host RAM is not pinned between warm invokes), or drop cleanly on error.
-        if result.is_ok() {
-            wan_cache.release_host_ring();
-            self.decode_cache = decode_cache;
-            self.condition_cache = condition_cache;
-            self.wan_cache = Some(wan_cache);
-        } else {
-            if ctx.engine().is_cuda() {
-                let _ = ctx.engine().sync_compute();
-            }
-            if let Some(ref mut dc) = decode_cache {
-                dc.clear();
-            }
-            if let Some(ref mut cc) = condition_cache {
-                cc.clear();
-            }
-            wan_cache.clear();
-        }
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decode_window_inline<LoadFn, EmitFn>(
-        &mut self,
-        ctx: &mut StepCtx,
-        start_idx: usize,
-        pending_indices: &[usize],
-        start_cond: &FlashCondition,
-        end_cond: &FlashCondition,
-        is_first_window: bool,
-        decode_cache: Option<&mut FlashDecodeCache>,
-        load_padded: &mut LoadFn,
-        emit: &mut EmitFn,
-    ) -> Result<()>
-    where
-        LoadFn: FnMut(&StepCtx, usize) -> Result<Tensor>,
-        EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
-    {
-        let total_in_window = 1 + pending_indices.len();
-        if let Some(cache) = decode_cache {
-            let mut hist_frames = 0usize;
-            let mut prev_key = None;
-            for offset in 0..total_in_window {
-                ctx.check_cancelled()?;
-                let frame_idx = if offset == 0 {
-                    start_idx
-                } else {
-                    pending_indices[offset - 1]
-                };
-                let (next_hist, next_key) = ctx.scope_mut(|s| {
-                    let frame = s.scope(|ls| load_padded(ls, frame_idx))?;
-                    let (up, nh, key) = self.flash.decode_cached(
-                        s,
-                        &frame,
-                        start_cond,
-                        end_cond,
-                        hist_frames,
-                        prev_key,
-                        cache,
-                    )?;
-                    if !(offset == 0 && !is_first_window) {
-                        emit(s, &up)?;
-                    }
-                    Ok((nh, key))
-                })?;
-                hist_frames = next_hist;
-                prev_key = Some(next_key);
-            }
-        } else {
-            let mut history = FlashHistory::empty();
-            for offset in 0..total_in_window {
-                ctx.check_cancelled()?;
-                let frame_idx = if offset == 0 {
-                    start_idx
-                } else {
-                    pending_indices[offset - 1]
-                };
-                history = ctx.scope_mut(|s| {
-                    let frame = s.scope(|ls| load_padded(ls, frame_idx))?;
-                    let (up, next_hist) =
-                        self.flash.decode(s, &frame, start_cond, end_cond, &history)?;
-                    if !(offset == 0 && !is_first_window) {
-                        emit(s, &up)?;
-                    }
-                    Ok(next_hist)
-                })?;
-            }
-        }
-        Ok(())
+        let upsampled_4x = bilinear_upsample_2d_f32(padded_frame_f32, [1, 3, pad_h, pad_w], h4, w4)?;
+        let key_latent = self.wan.keyframe(
+            &upsampled_4x,
+            [1, 3, h4, w4],
+            &noise_vals,
+            [1, self.wan.config.in_channels, lh, lw],
+            ring,
+        )?;
+        self.flash
+            .condition(&key_latent, [1, self.wan.config.out_channels, lh, lw])
     }
 
     /// Streaming variant of [`Self::upscale_rgb_frames`]: invokes `on_frame` inline for each
     /// finished `canvas`-sized [`RgbFrame`] as soon as it is decoded so callers can overlap
-    /// H.264/MP4 encoding on CPU with GPU `FlashVSR` decoding of subsequent frames.
+    /// H.264/MP4 encoding on CPU with `FlashVSR` decoding and keep progress heartbeats live.
     ///
     /// Returns `(keyframes_generated, warnings)`.
     pub fn upscale_rgb_frames_streaming<F>(
         &mut self,
-        ctx: &mut StepCtx,
         frames: &[RgbFrame],
         options: &UpscaleOptions,
+        cancel: Option<&AtomicBool>,
         mut on_frame: F,
     ) -> Result<(usize, Vec<String>)>
     where
@@ -1280,6 +702,15 @@ impl RelayVsrPipeline {
         if frames.is_empty() {
             return Ok((0, Vec::new()));
         }
+        let check_cancel = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+
         let src_w = frames[0].width;
         let src_h = frames[0].height;
         if src_w == 0 || src_h == 0 {
@@ -1306,9 +737,11 @@ impl RelayVsrPipeline {
             }
         }
 
-        let (fitted, canvas) = output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)?;
+        let (fitted, canvas) =
+            output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)?;
         if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
             for f in frames {
+                check_cancel()?;
                 on_frame(f.clone())?;
             }
             return Ok((
@@ -1320,33 +753,145 @@ impl RelayVsrPipeline {
             ));
         }
 
-        let target_dtype = self.dtype;
-        let keyframes_generated = self.stream_windows(
-            ctx,
-            frames.len(),
-            options,
-            |s, idx| frame_rgb8_to_padded_tensor(s, &frames[idx], target_dtype),
-            |s, upscaled_4x| {
-                let rgb = finish_frame_to_rgb8(s, upscaled_4x, src_w, src_h, fitted, canvas)?;
-                on_frame(rgb)
-            },
-        )?;
+        let mut rng = DeterministicNoiseRng::new(options.seed);
+        let mut ring = self.wan.new_ring()?;
+        let mut keyframes_generated = 0usize;
 
+        let (frame0_f32, pad_h, pad_w) = frame_rgb8_to_padded_f32(&frames[0])?;
+        let mut start_idx = 0usize;
+        let mut start_cond =
+            self.make_keyframe_condition(&frame0_f32, pad_h, pad_w, &mut ring, &mut rng)?;
+        drop(frame0_f32);
+        keyframes_generated += 1;
+
+        let stride = options.window_size - 1;
+        let mut pending_indices: Vec<usize> = Vec::with_capacity(stride);
+        let mut is_first_window = true;
+
+        for idx in 1..frames.len() {
+            check_cancel()?;
+            pending_indices.push(idx);
+            if pending_indices.len() == stride {
+                let end_idx = *pending_indices.last().expect("non-empty pending_indices");
+                let (end_f32, eh, ew) = frame_rgb8_to_padded_f32(&frames[end_idx])?;
+                let end_cond =
+                    self.make_keyframe_condition(&end_f32, eh, ew, &mut ring, &mut rng)?;
+                keyframes_generated += 1;
+                self.decode_window_inline(
+                    frames,
+                    start_idx,
+                    &pending_indices,
+                    &start_cond,
+                    &end_cond,
+                    is_first_window,
+                    src_w,
+                    src_h,
+                    fitted,
+                    canvas,
+                    cancel,
+                    &mut on_frame,
+                )?;
+                is_first_window = false;
+                start_idx = end_idx;
+                start_cond = end_cond;
+                pending_indices.clear();
+            }
+        }
+
+        if !pending_indices.is_empty() || is_first_window {
+            check_cancel()?;
+            let end_cond = if let Some(&end_idx) = pending_indices.last() {
+                keyframes_generated += 1;
+                let (end_f32, eh, ew) = frame_rgb8_to_padded_f32(&frames[end_idx])?;
+                self.make_keyframe_condition(&end_f32, eh, ew, &mut ring, &mut rng)?
+            } else {
+                start_cond.clone()
+            };
+            self.decode_window_inline(
+                frames,
+                start_idx,
+                &pending_indices,
+                &start_cond,
+                &end_cond,
+                is_first_window,
+                src_w,
+                src_h,
+                fitted,
+                canvas,
+                cancel,
+                &mut on_frame,
+            )?;
+        }
+
+        ring.clear();
         Ok((keyframes_generated, Vec::new()))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decode_window_inline<F>(
+        &mut self,
+        frames: &[RgbFrame],
+        start_idx: usize,
+        pending_indices: &[usize],
+        start_cond: &FlashCondition,
+        end_cond: &FlashCondition,
+        is_first_window: bool,
+        src_w: usize,
+        src_h: usize,
+        fitted: (usize, usize),
+        canvas: (usize, usize),
+        cancel: Option<&AtomicBool>,
+        on_frame: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(RgbFrame) -> Result<()>,
+    {
+        let total_in_window = 1 + pending_indices.len();
+        let mut history = FlashHistory::empty();
+        for offset in 0..total_in_window {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(Error::Cancelled);
+            }
+            let frame_idx = if offset == 0 {
+                start_idx
+            } else {
+                pending_indices[offset - 1]
+            };
+            let (padded_f32, pad_h, pad_w) = frame_rgb8_to_padded_f32(&frames[frame_idx])?;
+            let (upscaled_4x, next_hist) = self.flash.decode(
+                &padded_f32,
+                [1, 3, pad_h, pad_w],
+                start_cond,
+                end_cond,
+                &history,
+            )?;
+            history = next_hist;
+            if !(offset == 0 && !is_first_window) {
+                let rgb = finish_frame_to_rgb8(
+                    &upscaled_4x,
+                    pad_h * 4,
+                    pad_w * 4,
+                    src_w,
+                    src_h,
+                    fitted,
+                    canvas,
+                )?;
+                on_frame(rgb)?;
+            }
+        }
+        Ok(())
+    }
+
     /// End-to-end RGB8 streaming video super-resolution (`1080p` / `1440p` / `2160p`), matching
-    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough)
-    /// while finishing each frame inline per window so persistent device memory stays `O(window_size)`.
+    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough).
     pub fn upscale_rgb_frames(
         &mut self,
-        ctx: &mut StepCtx,
         frames: &[RgbFrame],
         options: &UpscaleOptions,
     ) -> Result<UpscaleResult> {
         let mut finished: Vec<RgbFrame> = Vec::with_capacity(frames.len());
         let (keyframes_generated, warnings) =
-            self.upscale_rgb_frames_streaming(ctx, frames, options, |rgb| {
+            self.upscale_rgb_frames_streaming(frames, options, None, |rgb| {
                 finished.push(rgb);
                 Ok(())
             })?;
@@ -1355,94 +900,5 @@ impl RelayVsrPipeline {
             warnings,
             keyframes_generated,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-
-    use super::*;
-    use crate::wan_vsr::WanKvRingStorageMode;
-
-    #[test]
-    fn relayvsr_flash_cache_policy_bounds_persistent_memory_for_1344x768_under_32gib_and_6gib() {
-        let (gib, mib) = (1u64 << 30, 1u64 << 20);
-        let flash_cfg = FlashVsrConfig::canonical();
-        // 1344x768 -> th=192, tw=336: x=64 MiB, kv_set=320 MiB -> 384 + 1024 + 1344 = 2752 MiB.
-        assert_eq!(flash_caches_persistent_bytes(&flash_cfg, 1, 192, 336, DType::Bf16), 2752 * mib);
-        assert!(should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 32 * gib));
-        assert!(should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 24 * gib));
-        assert!(!should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 6 * gib));
-        assert!(should_use_flash_caches(&flash_cfg, 1, 68, 120, DType::Bf16, 6 * gib));
-    }
-
-    #[test]
-    fn relayvsr_pipeline_tight_vram_streaming_matches_cached_and_releases_host_ring() {
-        let cfg = RelayVsrConfig::tiny_test();
-        let (w, h) = (16, 16);
-        let frames: Vec<RgbFrame> = (0..10usize)
-            .map(|f| {
-                RgbFrame::new(w, h, (0..(w * h * 3)).map(|i| ((i * 19 + f * 41) % 256) as u8).collect())
-                    .unwrap()
-            })
-            .collect();
-        let opts = UpscaleOptions {
-            resolution: Resolution::Hd1080p,
-            aspect_ratio: None,
-            window_size: 3, // 6 keyframes across 10 frames -> wraps 4-slot KV ring
-            seed: 42,
-        };
-        // Load synthetic CPU weights without coupling the loader's 512 MiB default activation
-        // reserve to `tight_eng`'s 256 B cache-policy trigger budget; `ctx_tight` still executes
-        // against `tight_eng` (`256 B`) to exercise tight-VRAM streaming and Flash cache disable.
-        let load = || {
-            RelayVsrPipeline::load(
-                &WeightLoader::synthetic(QuantLane::Bf16, 101),
-                &WeightLoader::synthetic(QuantLane::Bf16, 202),
-                &cfg,
-                DType::Bf16,
-            )
-            .unwrap()
-        };
-        let cached_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 24 * (1u64 << 30));
-        let tight_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 256);
-        let (mut pipe_cached, mut pipe_tight) = (load(), load());
-        let mut ctx_cached =
-            StepCtx::with_engine(Arc::clone(&cached_eng), 16 * 1024 * 1024).unwrap();
-        let mut ctx_tight =
-            StepCtx::with_engine(Arc::clone(&tight_eng), 16 * 1024 * 1024).unwrap();
-
-        let run = |pipe: &mut RelayVsrPipeline, ctx: &mut StepCtx| -> (usize, Vec<Vec<u8>>) {
-            let mut out = Vec::new();
-            let kf = pipe
-                .stream_windows(
-                    ctx,
-                    frames.len(),
-                    &opts,
-                    |s, idx| frame_rgb8_to_padded_tensor(s, &frames[idx], DType::Bf16),
-                    |s, up| {
-                        out.push(s.to_host_bytes(up)?);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            (kf, out)
-        };
-        let (kf_cached, out_cached) = run(&mut pipe_cached, &mut ctx_cached);
-        let (kf_tight, out_tight) = run(&mut pipe_tight, &mut ctx_tight);
-
-        assert_eq!(kf_tight, kf_cached);
-        assert!(kf_tight >= 5);
-        assert_eq!(out_tight, out_cached);
-        assert_eq!(ctx_tight.scratch().cursor(), 0);
-        assert!(pipe_tight.decode_cache.is_none() && pipe_tight.condition_cache.is_none());
-        let wan_cache = pipe_tight.wan_cache.as_ref().expect("wan_cache retained");
-        assert_eq!(wan_cache.storage_mode(), Some(WanKvRingStorageMode::HostStreamed));
-        assert_eq!(wan_cache.persistent_gpu_kv_bytes(), 0);
-        assert_eq!(wan_cache.host_ring_bytes(), 0);
     }
 }

@@ -1,5 +1,7 @@
-//! Pure-Rust Strassen implementation of **`TensorForger/Steppe-H3-Video`** (`#4311`):
-//! 259.9M shifted-window DiT latent 2× spatial + 2× temporal upscaler for MiniMax-H3 video latents.
+//! Pure-Rust Strassen implementation of **`TensorForger/Steppe-H3-Video`** (`#4311`),
+//! authored cleanly on `strassen::author::Net` + `strassen::exec::CudaExecBackend` +
+//! `OomStepDownRunner`: 259.9M shifted-window DiT latent 2× spatial + 2× temporal upscaler
+//! for MiniMax-H3 video latents.
 //!
 //! Operates directly in MiniMax-H3's normalized 24-channel video latent space `[B, 24, T, H, W]`
 //! (zero VAE re-normalization needed) right before `H3ViTDecoder::decode_video_streaming_rgb8`:
@@ -35,13 +37,17 @@ pub use config::{
     source_spatial_padding, target_frame_count, temporal_interpolation, validate_source_frames,
 };
 pub use model::{
-    PreparedSteppeSource, STEPPE_GRAPH_SLOT_NAMESPACE, SpatialTilingConfig, SteppeGraphState,
-    SteppeH3VideoTransformer, SteppeResidualStats, align_source_tensor, build_rope_2d,
-    build_rope_3d, replicate_pad_2d, roll_hw, sinusoidal_embedding,
+    PreparedSteppeSource, SpatialTilingConfig, SteppeH3VideoTransformer, SteppeResidualStats,
+    SteppeWeightSource, align_source_f32, compute_rope_2d_cos_sin, compute_rope_3d_cos_sin,
+    derive_steppe_manifest_from_author_forward, record_steppe_blocks_and_head_graph,
+    record_steppe_conditioning_graph, record_steppe_source_backbone_graph,
+    record_steppe_source_head_graph, record_steppe_stem_graph, replicate_pad_2d_f32, roll_hw_f32,
+    sinusoidal_embedding,
 };
 pub use pipeline::{
-    SteppeH3VideoPipeline, SteppeMode, SteppeRunHooks, SteppeUpscaleOptions, SteppeUpscaleResult,
-    TemporalTilingConfig, TemporalWindow, compute_sigma_schedule, plan_temporal_windows,
+    SteppeH3VideoPipeline, SteppeMode, SteppeRunHooks, SteppeSamplerSchedule, SteppeUpscaleOptions,
+    SteppeUpscaleResult, TemporalTilingConfig, TemporalWindow, compute_sigma_schedule,
+    plan_temporal_windows,
 };
 
 /// Typed error surface for `steppe-h3-video`.

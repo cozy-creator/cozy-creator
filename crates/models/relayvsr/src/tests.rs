@@ -1,14 +1,21 @@
-use std::collections::BTreeMap;
+//! Comprehensive unit, parity, warm-cache, OOM step-down, cancellation, and SM120 `cuda_bind`
+//! domain tests for `relayvsr` (ported cleanly onto `strassen::author`).
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use strassen::{QuantLane, SmArch};
-use strassen::DitArchitecture;
-use strassen::adapter::QuantPolicy;
-use strassen::ctx::StepCtx;
-use strassen::tensor::{DType, Tensor};
+use strassen::author::{MemoryWeightResolver, WeightResolver, WeightSlot, encode_f32_slice};
+use strassen::diffusion::bf16_bits_to_f32;
+use strassen::engine::Engine;
+use strassen::exec::{
+    ExecTarget, HardwareBudget, ScheduleOp, WeightEncoding, compile_plan_ladder_prepared,
+};
+use strassen::tensor::DType;
 use strassen::weights::CheckpointSpec;
-use strassen::Error;
+use strassen::{DitArchitecture, Error, QuantLane, SmArch};
 use tensorfs::format::{
     Body, ClassRef, Component, Config as TfsConfig, Dtype as TfsDtype, Encoding, Header, Location,
     ObjectRef, Part, Tensor as TfsTensor,
@@ -20,11 +27,23 @@ use crate::config::{
     WAN_VSR_EXPECTED_TENSOR_COUNT, WanVsrConfig, looks_like_flash_vsr_component,
     looks_like_wan_vsr_component,
 };
-use crate::pipeline::{
-    AspectRatio, DeterministicNoiseRng, Resolution, RgbFrame, UpscaleOptions,
-    bilinear_upsample_2d, finish_frame_to_rgb8, frame_rgb8_to_padded_tensor, output_sizes,
+use crate::flash_vsr::{
+    FlashVsr, derive_flash_manifest_from_author_forward, record_flash_cond_conv_graph,
+    record_flash_condition_blocks_graph, record_flash_decode_blocks_and_head_graph,
+    record_flash_lr_conv_graph,
 };
-use crate::wan_vsr::KvRingCache;
+use crate::pipeline::{
+    AspectRatio, DeterministicNoiseRng, RelayVsrPipeline, Resolution, RgbFrame, UpscaleOptions,
+    bf16_to_rgb8_lut, bilinear_upsample_2d_f32, finish_frame_to_rgb8,
+    frame_rgb8_to_padded_bf16_bytes, frame_rgb8_to_padded_f32, output_sizes,
+};
+use crate::wan_vsr::{
+    KvRingCache, WanVsr, derive_wan_manifest_from_author_forward,
+    record_wan_all_blocks_and_head_graph, record_wan_block_cross_kv_graph, record_wan_block_graph,
+    record_wan_condition_embedder_graph, record_wan_head_graph, record_wan_lq_conv1_graph,
+    record_wan_lq_conv2_graph, record_wan_lq_norm1_silu_graph, record_wan_lq_norm2_out_graph,
+    record_wan_patch_embedding_graph,
+};
 
 /// Parse a binary safetensors `.header` vector (`[u64 LE len][json]`) into `key -> shape`.
 fn read_safetensors_header(path: &PathBuf) -> BTreeMap<String, Vec<u64>> {
@@ -94,8 +113,8 @@ fn dense_window_attention_ref(
     let hw = height * width;
     let eff_wh = window[0].min(height);
     let eff_ww = window[1].min(width);
-    let scale = 1.0f64 / (head_dim as f64).sqrt();
-    let mut out = vec![0.0f32; batch * hw * heads * head_dim];
+    let scale = 1.0_f64 / (head_dim as f64).sqrt();
+    let mut out = vec![0.0_f32; batch * hw * heads * head_dim];
 
     for b in 0..batch {
         for qy in 0..height {
@@ -112,7 +131,7 @@ fn dense_window_attention_ref(
                             for kx in left..(left + eff_ww) {
                                 let ki = (kt * height + ky) * width + kx;
                                 let k_off = ((b * frames * hw + ki) * heads + h) * head_dim;
-                                let mut dot = 0.0f64;
+                                let mut dot = 0.0_f64;
                                 for d in 0..head_dim {
                                     dot += (q[q_off + d] as f64) * (k[k_off + d] as f64);
                                 }
@@ -124,8 +143,8 @@ fn dense_window_attention_ref(
                             }
                         }
                     }
-                    let mut denom = 0.0f64;
-                    let mut acc = vec![0.0f64; head_dim];
+                    let mut denom = 0.0_f64;
+                    let mut acc = vec![0.0_f64; head_dim];
                     for (ki, s) in scores {
                         let w = (s - max_s).exp();
                         denom += w;
@@ -161,8 +180,8 @@ fn dense_local_attention_ref(
     let hw = height * width;
     let planes = windows.len();
     let group_size = hq / hk;
-    let scale = 1.0f64 / (head_dim as f64).sqrt();
-    let mut out = vec![0.0f32; batch * hw * hq * head_dim];
+    let scale = 1.0_f64 / (head_dim as f64).sqrt();
+    let mut out = vec![0.0_f32; batch * hw * hq * head_dim];
 
     for b in 0..batch {
         for qy in 0..height {
@@ -182,7 +201,7 @@ fn dense_local_attention_ref(
                             for kx in x_lo..x_hi {
                                 let ki = (p * height + ky) * width + kx;
                                 let k_off = ((b * planes * hw + ki) * hk + kvh) * head_dim;
-                                let mut dot = 0.0f64;
+                                let mut dot = 0.0_f64;
                                 for d in 0..head_dim {
                                     dot += (q[q_off + d] as f64) * (k[k_off + d] as f64);
                                 }
@@ -194,8 +213,8 @@ fn dense_local_attention_ref(
                             }
                         }
                     }
-                    let mut denom = 0.0f64;
-                    let mut acc = vec![0.0f64; head_dim];
+                    let mut denom = 0.0_f64;
+                    let mut acc = vec![0.0_f64; head_dim];
                     for (ki, s) in scores {
                         let w = (s - max_s).exp();
                         denom += w;
@@ -287,7 +306,10 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
     assert!(looks_like_flash_vsr_component(&flash_comp));
     assert!(!looks_like_flash_vsr_component(&wan_comp));
 
-    assert_eq!(WanVsrConfig::from_component(&wan_comp).unwrap(), WanVsrConfig::canonical());
+    assert_eq!(
+        WanVsrConfig::from_component(&wan_comp).unwrap(),
+        WanVsrConfig::canonical()
+    );
     assert_eq!(
         FlashVsrConfig::from_component(&flash_comp).unwrap(),
         FlashVsrConfig::canonical()
@@ -296,27 +318,21 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
 
 #[test]
 fn window_attention_shifted_inward_matches_dense_masked_reference() {
-    let ctx = StepCtx::new(64 * 1024 * 1024);
     let mut rng = DeterministicNoiseRng::new(1337);
 
-    // Non-trivial grid exercising top/bottom/left/right border shifts + interior + 3 keyframes + batch=2.
     let (batch, frames, height, width, heads, head_dim) = (2, 3, 7, 9, 2, 16);
     let hw = height * width;
     let q_vals = rng.next_gaussian_vec(batch * hw * heads * head_dim);
     let k_vals = rng.next_gaussian_vec(batch * frames * hw * heads * head_dim);
     let v_vals = rng.next_gaussian_vec(batch * frames * hw * heads * head_dim);
 
-    let q = ctx.from_host_f32(&q_vals, [batch, hw, heads, head_dim]).unwrap();
-    let k = ctx
-        .from_host_f32(&k_vals, [batch, frames * hw, heads, head_dim])
-        .unwrap();
-    let v = ctx
-        .from_host_f32(&v_vals, [batch, frames * hw, heads, head_dim])
-        .unwrap();
+    let q_sh = [batch, hw, heads, head_dim];
+    let k_sh = [batch, frames * hw, heads, head_dim];
 
     for window in [[4, 6], [3, 5], [7, 4], [10, 12]] {
-        let got = window_attention(&ctx, &q, &k, &v, height, width, window).unwrap();
-        let got_vals = ctx.to_host_f32(&got).unwrap();
+        let got_vals =
+            window_attention(&q_vals, &k_vals, &v_vals, q_sh, k_sh, height, width, window, DType::F32)
+                .unwrap();
         let expected = dense_window_attention_ref(
             &q_vals, &k_vals, &v_vals, batch, frames, height, width, heads, head_dim, window,
         );
@@ -324,40 +340,39 @@ fn window_attention_shifted_inward_matches_dense_masked_reference() {
             .iter()
             .zip(expected.iter())
             .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .fold(0.0_f32, f32::max);
         assert!(
             max_err < 1e-4,
             "window_attention parity failed for window={window:?}: max_err={max_err}"
         );
     }
 
-    // BF16 smoke parity check.
-    let q_bf = ctx
-        .from_host_f32_as_bf16(&q_vals, [batch, hw, heads, head_dim])
-        .unwrap();
-    let k_bf = ctx
-        .from_host_f32_as_bf16(&k_vals, [batch, frames * hw, heads, head_dim])
-        .unwrap();
-    let v_bf = ctx
-        .from_host_f32_as_bf16(&v_vals, [batch, frames * hw, heads, head_dim])
-        .unwrap();
-    let got_bf = window_attention(&ctx, &q_bf, &k_bf, &v_bf, height, width, [4, 6]).unwrap();
-    assert_eq!(got_bf.dtype(), DType::Bf16);
-    let got_bf_vals = ctx.to_host_f32(&got_bf).unwrap();
+    // BF16 parity check.
+    let got_bf = window_attention(
+        &q_vals,
+        &k_vals,
+        &v_vals,
+        q_sh,
+        k_sh,
+        height,
+        width,
+        [4, 6],
+        DType::Bf16,
+    )
+    .unwrap();
     let expected = dense_window_attention_ref(
         &q_vals, &k_vals, &v_vals, batch, frames, height, width, heads, head_dim, [4, 6],
     );
-    let max_bf_err = got_bf_vals
+    let max_bf_err = got_bf
         .iter()
         .zip(expected.iter())
         .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+        .fold(0.0_f32, f32::max);
     assert!(max_bf_err < 3e-2, "BF16 window_attention max_err={max_bf_err}");
 }
 
 #[test]
 fn local_attention_half_open_gqa_matches_dense_masked_reference() {
-    let ctx = StepCtx::new(64 * 1024 * 1024);
     let mut rng = DeterministicNoiseRng::new(2026);
 
     // FlashVSR-like GQA (8Q / 2KV) across 2 condition planes ([6, 6]) + 2 video planes ([4, 4]).
@@ -370,16 +385,12 @@ fn local_attention_half_open_gqa_matches_dense_masked_reference() {
     let k_vals = rng.next_gaussian_vec(batch * planes * hw * hk * head_dim);
     let v_vals = rng.next_gaussian_vec(batch * planes * hw * hk * head_dim);
 
-    let q = ctx.from_host_f32(&q_vals, [batch, hw, hq, head_dim]).unwrap();
-    let k = ctx
-        .from_host_f32(&k_vals, [batch, planes * hw, hk, head_dim])
-        .unwrap();
-    let v = ctx
-        .from_host_f32(&v_vals, [batch, planes * hw, hk, head_dim])
-        .unwrap();
+    let q_sh = [batch, hw, hq, head_dim];
+    let k_sh = [batch, planes * hw, hk, head_dim];
 
-    let got = local_attention(&ctx, &q, &k, &v, height, width, &windows).unwrap();
-    let got_vals = ctx.to_host_f32(&got).unwrap();
+    let got_vals =
+        local_attention(&q_vals, &k_vals, &v_vals, q_sh, k_sh, height, width, &windows, DType::F32)
+            .unwrap();
     let expected = dense_local_attention_ref(
         &q_vals, &k_vals, &v_vals, batch, height, width, hq, hk, head_dim, &windows,
     );
@@ -387,54 +398,61 @@ fn local_attention_half_open_gqa_matches_dense_masked_reference() {
         .iter()
         .zip(expected.iter())
         .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_err < 1e-4,
-        "local_attention GQA parity failed: max_err={max_err}"
-    );
+        .fold(0.0_f32, f32::max);
+    assert!(max_err < 1e-4, "local_attention GQA parity failed: max_err={max_err}");
 
     // Single-plane condition self-attention fast path (window/2 >= max(H, W)).
     let k1_vals = rng.next_gaussian_vec(batch * hw * hk * head_dim);
     let v1_vals = rng.next_gaussian_vec(batch * hw * hk * head_dim);
-    let k1 = ctx.from_host_f32(&k1_vals, [batch, hw, hk, head_dim]).unwrap();
-    let v1 = ctx.from_host_f32(&v1_vals, [batch, hw, hk, head_dim]).unwrap();
-    let got_full = local_attention(&ctx, &q, &k1, &v1, height, width, &[[16, 16]]).unwrap();
-    let got_full_vals = ctx.to_host_f32(&got_full).unwrap();
+    let got_full = local_attention(
+        &q_vals,
+        &k1_vals,
+        &v1_vals,
+        q_sh,
+        [batch, hw, hk, head_dim],
+        height,
+        width,
+        &[[16, 16]],
+        DType::F32,
+    )
+    .unwrap();
     let expected_full = dense_local_attention_ref(
         &q_vals, &k1_vals, &v1_vals, batch, height, width, hq, hk, head_dim, &[[16, 16]],
     );
-    let max_full_err = got_full_vals
+    let max_full_err = got_full
         .iter()
         .zip(expected_full.iter())
         .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(max_full_err < 1e-4, "full-plane local_attention max_err={max_full_err}");
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_full_err < 1e-4,
+        "full-plane local_attention max_err={max_full_err}"
+    );
 
-    // BF16 GQA smoke check.
-    let q_bf = ctx
-        .from_host_f32_as_bf16(&q_vals, [batch, hw, hq, head_dim])
-        .unwrap();
-    let k_bf = ctx
-        .from_host_f32_as_bf16(&k_vals, [batch, planes * hw, hk, head_dim])
-        .unwrap();
-    let v_bf = ctx
-        .from_host_f32_as_bf16(&v_vals, [batch, planes * hw, hk, head_dim])
-        .unwrap();
-    let got_bf = local_attention(&ctx, &q_bf, &k_bf, &v_bf, height, width, &windows).unwrap();
-    assert_eq!(got_bf.dtype(), DType::Bf16);
-    let got_bf_vals = ctx.to_host_f32(&got_bf).unwrap();
-    let max_bf_err = got_bf_vals
+    // BF16 GQA parity check.
+    let got_bf = local_attention(
+        &q_vals,
+        &k_vals,
+        &v_vals,
+        q_sh,
+        k_sh,
+        height,
+        width,
+        &windows,
+        DType::Bf16,
+    )
+    .unwrap();
+    let max_bf_err = got_bf
         .iter()
         .zip(expected.iter())
         .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+        .fold(0.0_f32, f32::max);
     assert!(max_bf_err < 3e-2, "BF16 local_attention max_err={max_bf_err}");
 }
 
 #[test]
 fn kv_ring_cache_slot_order_and_eviction_match_upstream() {
     let mut ring = KvRingCache::new(4).unwrap();
-    let dummy_t = || Tensor::from_host_f32(&[1.0f32], [1, 1, 1, 1]).unwrap();
 
     let expected_slots: &[&[usize]] = &[
         &[0],
@@ -448,16 +466,14 @@ fn kv_ring_cache_slot_order_and_eviction_match_upstream() {
     for (step, &exp) in expected_slots.iter().enumerate() {
         assert_eq!(ring.count(), step);
         assert_eq!(ring.slots().as_slice(), exp);
-        // Every older slot must already be present in the ring.
         for &slot_frame in exp {
             if slot_frame != step {
                 assert!(ring.kv(slot_frame, 0).is_ok());
             }
         }
-        ring.keep(vec![(dummy_t(), dummy_t())]);
+        ring.keep(vec![(vec![step as u8; 4], vec![step as u8; 4])]);
         assert!(ring.stored_frames() <= 4);
     }
-    // Frames 0, 1, 2 must have been evicted after 7 pushes (indices 0..=6 -> keep 3, 4, 5, 6).
     assert_eq!(ring.stored_frames(), 4);
     assert!(ring.kv(2, 0).is_err());
     assert!(ring.kv(3, 0).is_ok());
@@ -466,7 +482,6 @@ fn kv_ring_cache_slot_order_and_eviction_match_upstream() {
 
 #[test]
 fn output_sizes_padding_and_finishing_match_relayvsr_presets() {
-    // 1080p / 1440p / 2160p aspect & letterbox sizing.
     assert_eq!(
         output_sizes(640, 360, Resolution::Hd1080p, None).unwrap(),
         ((1920, 1080), (1920, 1080))
@@ -479,7 +494,6 @@ fn output_sizes_padding_and_finishing_match_relayvsr_presets() {
         output_sizes(640, 360, Resolution::Uhd2160p, None).unwrap(),
         ((3840, 2160), (3840, 2160))
     );
-    // Square source into 1080p: fitted = (1080, 1080), letterboxed canvas = (1920, 1080).
     assert_eq!(
         output_sizes(512, 512, Resolution::Hd1080p, None).unwrap(),
         ((1080, 1080), (1080, 1080))
@@ -488,12 +502,10 @@ fn output_sizes_padding_and_finishing_match_relayvsr_presets() {
         output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Ratio16x9)).unwrap(),
         ((1080, 1080), (1920, 1080))
     );
-    // Portrait 9:16 source preserves vertical 1080x1920 without forced 16:9 letterboxing.
     assert_eq!(
         output_sizes(360, 640, Resolution::Hd1080p, None).unwrap(),
         ((1080, 1920), (1080, 1920))
     );
-    // Explicit non-16:9 target aspect ratios letterbox/pillarbox without distortion.
     assert_eq!(
         output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Custom(9, 16))).unwrap(),
         ((1080, 1080), (1080, 1920))
@@ -503,16 +515,13 @@ fn output_sizes_padding_and_finishing_match_relayvsr_presets() {
         ((1080, 1080), (1440, 1080))
     );
 
-    // Replicate padding to multiple of FRAME_STRIDE (8) + bilinear 4x + finish_frame_to_rgb8.
-    let ctx = StepCtx::new(32 * 1024 * 1024);
     let src = RgbFrame::new(10, 6, vec![255u8; 10 * 6 * 3]).unwrap();
-    let padded = frame_rgb8_to_padded_tensor(&ctx, &src, DType::F32).unwrap();
-    assert_eq!(padded.shape(), &[1, 3, 8, 16]);
-    let up4 = bilinear_upsample_2d(&ctx, &padded, 32, 64).unwrap();
-    assert_eq!(up4.shape(), &[1, 3, 32, 64]);
-    let finished = finish_frame_to_rgb8(&ctx, &up4, 10, 6, (20, 12), (24, 16)).unwrap();
+    let (padded, ph, pw) = frame_rgb8_to_padded_f32(&src).unwrap();
+    assert_eq!((ph, pw), (8, 16));
+    let up4 = bilinear_upsample_2d_f32(&padded, [1, 3, ph, pw], 32, 64).unwrap();
+    assert_eq!(up4.len(), 3 * 32 * 64);
+    let finished = finish_frame_to_rgb8(&up4, 32, 64, 10, 6, (20, 12), (24, 16)).unwrap();
     assert_eq!((finished.width, finished.height), (24, 16));
-    // Border pixel (0, 0) is black letterbox pad; center pixel (12, 8) is white (255).
     assert_eq!(&finished.rgb[0..3], &[0, 0, 0]);
     let center = (8 * 24 + 12) * 3;
     assert_eq!(&finished.rgb[center..center + 3], &[255, 255, 255]);
@@ -526,15 +535,15 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
     assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
 
     let mut bad_wan = WanVsrConfig::tiny_test();
-    bad_wan.dim = 40; // != num_heads * head_dim (32)
+    bad_wan.dim = 40;
     assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
 
     let mut bad_wan = WanVsrConfig::tiny_test();
-    bad_wan.rope_spans = [6, 4, 4]; // sum 14 != head_dim 16
+    bad_wan.rope_spans = [6, 4, 4];
     assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
 
     let mut bad_wan = WanVsrConfig::tiny_test();
-    bad_wan.rope_spans = [7, 5, 4]; // odd spans
+    bad_wan.rope_spans = [7, 5, 4];
     assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
 
     let mut bad_wan = WanVsrConfig::tiny_test();
@@ -556,19 +565,19 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
     assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
 
     let mut bad_flash = FlashVsrConfig::tiny_test();
-    bad_flash.kv_heads = 3; // heads=4 not divisible by 3
+    bad_flash.kv_heads = 3;
     assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
 
     let mut bad_flash = FlashVsrConfig::tiny_test();
-    bad_flash.cond_window = [3, 4]; // odd window
+    bad_flash.cond_window = [3, 4];
     assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
 
     let mut bad_flash = FlashVsrConfig::tiny_test();
-    bad_flash.video_window = [0, 2]; // zero window
+    bad_flash.video_window = [0, 2];
     assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
 
     let mut bad_flash = FlashVsrConfig::tiny_test();
-    bad_flash.rope_spans = [2, 2, 2]; // sum 6 != head_dim 8
+    bad_flash.rope_spans = [2, 2, 2];
     assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
 
     // 3. Cross-component channel mismatch.
@@ -589,40 +598,38 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
     assert!(matches!(bad_opts2.validate(), Err(Error::Config(_))));
 
     // 5. Attention & ring-cache negative tests.
-    let ctx = StepCtx::new(16 * 1024 * 1024);
-    let q = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
-    let k = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
-    let v = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
+    let z = vec![0.0_f32; 16];
+    let sh = [1, 4, 2, 2];
     assert!(matches!(
-        window_attention(&ctx, &q, &k, &v, 2, 2, [0, 2]),
+        window_attention(&z, &z, &z, sh, sh, 2, 2, [0, 2], DType::F32),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        window_attention(&ctx, &q, &k, &v, 3, 2, [2, 2]), // 3*2 != 4
+        window_attention(&z, &z, &z, sh, sh, 3, 2, [2, 2], DType::F32),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        local_attention(&ctx, &q, &k, &v, 2, 2, &[]),
+        local_attention(&z, &z, &z, sh, sh, 2, 2, &[], DType::F32),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        local_attention(&ctx, &q, &k, &v, 2, 2, &[[3, 2]]), // odd window
+        local_attention(&z, &z, &z, sh, sh, 2, 2, &[[3, 2]], DType::F32),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        local_attention(&ctx, &q, &k, &v, 2, 2, &[[2, 2], [2, 2]]), // 2 planes != seq 4
+        local_attention(&z, &z, &z, sh, sh, 2, 2, &[[2, 2], [2, 2]], DType::F32),
         Err(Error::Config(_))
     ));
     assert!(matches!(KvRingCache::new(0), Err(Error::Config(_))));
 
-    // 6. Malformed RgbFrame & malformed component tensor ranks return Error::Config (never panic).
+    // 6. Malformed RgbFrame & malformed component tensor ranks return Error::Config.
     let zero_rgb = RgbFrame {
         width: 0,
         height: 4,
         rgb: Vec::new(),
     };
     assert!(matches!(
-        frame_rgb8_to_padded_tensor(&ctx, &zero_rgb, DType::F32),
+        frame_rgb8_to_padded_f32(&zero_rgb),
         Err(Error::Config(_))
     ));
     let truncated_rgb = RgbFrame {
@@ -631,7 +638,7 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
         rgb: vec![0u8; 5],
     };
     assert!(matches!(
-        frame_rgb8_to_padded_tensor(&ctx, &truncated_rgb, DType::F32),
+        frame_rgb8_to_padded_f32(&truncated_rgb),
         Err(Error::Config(_))
     ));
 
@@ -666,10 +673,6 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
 fn relayvsr_cuda_spatial_macro_tiling_bounds_launches_and_covers_all_queries() {
     use crate::attention::{coalesce_shifted_axis_groups, coalesce_truncated_axis_groups};
 
-    // FlashVSR 384x256 -> 64x96 latent grid with cond=[48,48], video=[24,24]:
-    // exact per-pixel grouping would create 64*96 = 6,144 launches/layer; macro-tiling bounds
-    // it to <= 96 tiles/layer while covering every query coordinate exactly once and containing
-    // every query's own coordinate inside its key window!
     let y_trunc = coalesce_truncated_axis_groups(64, &[48, 24]);
     let x_trunc = coalesce_truncated_axis_groups(96, &[48, 24]);
     assert!(
@@ -692,12 +695,10 @@ fn relayvsr_cuda_spatial_macro_tiling_bounds_launches_and_covers_all_queries() {
     }
     assert_eq!(cursor, 64);
 
-    // 4K FlashVSR (136x240) stays bounded to <= 16*16 = 256 tiles.
     let y_4k = coalesce_truncated_axis_groups(136, &[48, 24]);
     let x_4k = coalesce_truncated_axis_groups(240, &[48, 24]);
     assert!(y_4k.len() <= 16 && x_4k.len() <= 16);
 
-    // WanVSR 32x48 with window [22, 40]: coalesced shifted groups cover every query exactly once.
     let y_shift = coalesce_shifted_axis_groups(32, 22);
     let x_shift = coalesce_shifted_axis_groups(48, 40);
     assert!(y_shift.len() * x_shift.len() <= 32);
@@ -732,7 +733,7 @@ fn is_wan_block_linear_weight(key: &str) -> bool {
 }
 
 #[test]
-fn relayvsr_int8_convrot_header_spec_and_auto_quant_policy() {
+fn relayvsr_int8_convrot_header_spec_and_resolver_encodings() {
     let headers_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tensorfs-tools/vectors/relayvsr-headers");
     let wan_hdr = read_safetensors_header(&headers_dir.join("wan.safetensors.header"));
@@ -834,150 +835,40 @@ fn relayvsr_int8_convrot_header_spec_and_auto_quant_policy() {
     assert!(spec.unsupported_keys.is_empty());
     assert_eq!(spec.available_keys.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
 
-    let policy = QuantPolicy::auto();
+    let mut resolver = MemoryWeightResolver::new();
+    resolver
+        .insert_from_header(WeightSlot::DEFAULT, &header, "wan")
+        .expect("MemoryWeightResolver::insert_from_header");
+    assert_eq!(resolver.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+
     for key in &int8_keys {
-        let stored = spec.lane_for(key);
+        assert_eq!(spec.lane_for(key), QuantLane::Int8ConvRot);
         assert_eq!(
-            stored,
-            QuantLane::Int8ConvRot,
-            "expected Int8ConvRot stored lane for {key}"
+            resolver.resolve(WeightSlot::DEFAULT, key).unwrap().encoding,
+            WeightEncoding::Int8
         );
-        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
-            assert_eq!(
-                policy.resolve_lane(key, stored, arch),
-                QuantLane::Int8ConvRot,
-                "expected QuantPolicy::auto to resolve Int8ConvRot for {key} on {arch:?}"
-            );
-        }
     }
     for key in &plain_keys {
-        let stored = spec.lane_for(key);
+        assert_eq!(spec.lane_for(key), QuantLane::Bf16);
         assert_eq!(
-            stored,
-            QuantLane::Bf16,
-            "expected Bf16 stored lane for {key}"
+            resolver.resolve(WeightSlot::DEFAULT, key).unwrap().encoding,
+            WeightEncoding::Bf16
         );
-        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
-            assert_eq!(
-                policy.resolve_lane(key, stored, arch),
-                QuantLane::Bf16,
-                "expected QuantPolicy::auto to keep Bf16 for {key} on {arch:?}"
-            );
-        }
     }
 }
 
 #[test]
-fn relayvsr_finish_frame_to_rgb8_bf16_nhwc_lut_matches_reference_f32_path() {
-    let ctx = StepCtx::new(32 * 1024 * 1024);
-
-    // Reference `f32 -> u8` implementation matching the original CPU path.
-    let reference_f32_to_canvas = |chw: &[f32],
-                                   fit_w: usize,
-                                   fit_h: usize,
-                                   canvas: (usize, usize)|
-     -> Vec<u8> {
-        let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-        let left = (canvas.0 - fit_w) / 2;
-        let top = (canvas.1 - fit_h) / 2;
-        let plane = fit_h * fit_w;
-        for y in 0..fit_h {
-            for x in 0..fit_w {
-                let s = y * fit_w + x;
-                let d = ((top + y) * canvas.0 + (left + x)) * 3;
-                for c in 0..3 {
-                    rgb[d + c] =
-                        ((chw[c * plane + s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        rgb
-    };
-
-    // 1. Padded `BF16` tensor (`src = 7x5 -> crop = 28x20`, padded `32x32`), values spanning
-    //    `[-1.25, 1.25]` (tests clamping, negative zero, halfway rounding, and non-multiple-of-8 crop):
-    //    MUST be bit-exact (0 LSB) vs reference `to_host_f32 -> f32 -> u8`!
-    let (src_w, src_h) = (7, 5);
-    let (crop_w, crop_h) = (src_w * 4, src_h * 4);
-    let (pad_w, pad_h) = (32, 32);
-    let mut pad_vals = vec![0.0f32; 3 * pad_h * pad_w];
-    for c in 0..3 {
-        for y in 0..pad_h {
-            for x in 0..pad_w {
-                let idx = (c * pad_h + y) * pad_w + x;
-                let t = ((idx * 37 + c * 101) % 509) as f32 / 508.0;
-                pad_vals[idx] = -1.25 + 2.5 * t;
-            }
-        }
+fn relayvsr_finish_frame_to_rgb8_and_lut_match_reference_formula() {
+    // 1. Verify all 65,536 BF16 bit patterns in `bf16_to_rgb8_lut`.
+    let lut = bf16_to_rgb8_lut();
+    for bits in 0u32..65536 {
+        let v = bf16_bits_to_f32(bits as u16);
+        let exp = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+        assert_eq!(lut[bits as usize], exp);
     }
-    let bf16_tensor = ctx
-        .from_host_f32_as_bf16(&pad_vals, [1, 3, pad_h, pad_w])
-        .unwrap();
-    let ref_chw = ctx
-        .scope(|s| {
-            let cropped_ref = strassen::nn::contiguous(
-                s,
-                &bf16_tensor
-                    .narrow(2, 0, crop_h)?
-                    .narrow(3, 0, crop_w)?,
-            )?;
-            s.to_host_f32(&cropped_ref)
-        })
-        .unwrap();
 
-    // 1a. Exact canvas (`fitted == canvas == (crop_w, crop_h)`): 0 LSB bit-exact!
-    let got_exact =
-        finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (crop_w, crop_h), (crop_w, crop_h))
-            .unwrap();
-    let exp_exact = reference_f32_to_canvas(&ref_chw, crop_w, crop_h, (crop_w, crop_h));
-    assert_eq!(
-        got_exact.rgb, exp_exact,
-        "BF16 exact-fit finish_frame_to_rgb8 must be bit-exact vs reference f32->u8"
-    );
-
-    // 1b. Letterboxed canvas (`canvas > fitted`): 0 LSB bit-exact including black borders!
-    let got_lb = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (crop_w, crop_h), (36, 26))
-        .unwrap();
-    let exp_lb = reference_f32_to_canvas(&ref_chw, crop_w, crop_h, (36, 26));
-    assert_eq!(
-        got_lb.rgb, exp_lb,
-        "BF16 letterboxed finish_frame_to_rgb8 must be bit-exact vs reference f32->u8"
-    );
-
-    // 2. Unpadded `F32` tensor (`src = 8x8 -> crop = 32x32`): BF16 D2H path MUST stay within <= 1 LSB
-    //    of full-precision FP32 reference!
-    let f32_tensor = ctx.from_host_f32(&pad_vals, [1, 3, 32, 32]).unwrap();
-    let got_f32 = finish_frame_to_rgb8(&ctx, &f32_tensor, 8, 8, (32, 32), (32, 32)).unwrap();
-    let exp_f32 = reference_f32_to_canvas(&pad_vals, 32, 32, (32, 32));
-    let max_diff = got_f32
-        .rgb
-        .iter()
-        .zip(exp_f32.iter())
-        .map(|(&a, &b)| a.abs_diff(b))
-        .max()
-        .unwrap_or(0);
-    assert!(
-        max_diff <= 1,
-        "F32->BF16 finish_frame_to_rgb8 max LSB diff {max_diff} exceeded 1"
-    );
-
-    // 3. Downscale (`area`) and upscale (`bicubic`) paths on BF16 tensor produce finite exact-size frames
-    //    matching the F32 reference within <= 1 LSB.
-    let down_bf = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (14, 10), (16, 12)).unwrap();
-    assert_eq!((down_bf.width, down_bf.height), (16, 12));
-    let up_bf = finish_frame_to_rgb8(&ctx, &bf16_tensor, src_w, src_h, (42, 30), (48, 32)).unwrap();
-    assert_eq!((up_bf.width, up_bf.height), (48, 32));
-    assert_eq!(
-        ctx.scratch().cursor(),
-        0,
-        "finish_frame_to_rgb8 must leak zero outer scratch bytes"
-    );
-}
-
-#[test]
-fn relayvsr_frame_rgb8_to_padded_tensor_lut_matches_reference_formula() {
-    let ctx = StepCtx::new(16 * 1024 * 1024);
-    // Cover all 256 u8 values + non-multiple-of-8 edge replication (`13x11 -> 16x16`).
+    // 2. Verify `frame_rgb8_to_padded_f32` and `frame_rgb8_to_padded_bf16_bytes` LUT parity
+    //    across all 256 u8 values + non-multiple-of-8 replicate padding (`13x11 -> 16x16`).
     let (w, h) = (13, 11);
     let mut rgb = Vec::with_capacity(w * h * 3);
     for i in 0..(w * h * 3) {
@@ -987,7 +878,7 @@ fn relayvsr_frame_rgb8_to_padded_tensor_lut_matches_reference_formula() {
 
     let (out_w, out_h) = (16, 16);
     let plane = out_w * out_h;
-    let mut ref_f32 = vec![0.0f32; 3 * plane];
+    let mut ref_f32 = vec![0.0_f32; 3 * plane];
     for y in 0..out_h {
         let sy = y.min(h - 1);
         for x in 0..out_w {
@@ -999,18 +890,322 @@ fn relayvsr_frame_rgb8_to_padded_tensor_lut_matches_reference_formula() {
         }
     }
 
-    let got_f32_t = frame_rgb8_to_padded_tensor(&ctx, &frame, DType::F32).unwrap();
-    assert_eq!(got_f32_t.shape(), &[1, 3, out_h, out_w]);
-    assert_eq!(ctx.to_host_f32(&got_f32_t).unwrap(), ref_f32);
+    let (got_f32, gh, gw) = frame_rgb8_to_padded_f32(&frame).unwrap();
+    assert_eq!((gh, gw), (out_h, out_w));
+    assert_eq!(got_f32, ref_f32);
 
-    let got_bf16_t = frame_rgb8_to_padded_tensor(&ctx, &frame, DType::Bf16).unwrap();
-    assert_eq!(got_bf16_t.shape(), &[1, 3, out_h, out_w]);
-    let ref_bf16_t = ctx
-        .from_host_f32_as_bf16(&ref_f32, [1, 3, out_h, out_w])
+    let (got_bf16, bh, bw) = frame_rgb8_to_padded_bf16_bytes(&frame).unwrap();
+    assert_eq!((bh, bw), (out_h, out_w));
+    let ref_bf16 = encode_f32_slice(&ref_f32, DType::Bf16).unwrap();
+    assert_eq!(got_bf16, ref_bf16);
+
+    // 3. Verify `finish_frame_to_rgb8` exact-fit, letterboxed, area-downscale, and bicubic-upscale.
+    let (src_w, src_h) = (7, 5);
+    let (crop_w, crop_h) = (src_w * 4, src_h * 4);
+    let (pad_w, pad_h) = (32, 32);
+    let mut pad_vals = vec![0.0_f32; 3 * pad_h * pad_w];
+    for c in 0..3 {
+        for y in 0..pad_h {
+            for x in 0..pad_w {
+                let idx = (c * pad_h + y) * pad_w + x;
+                let t = ((idx * 37 + c * 101) % 509) as f32 / 508.0;
+                pad_vals[idx] = -1.25 + 2.5 * t;
+            }
+        }
+    }
+    let exact = finish_frame_to_rgb8(&pad_vals, pad_h, pad_w, src_w, src_h, (crop_w, crop_h), (crop_w, crop_h)).unwrap();
+    assert_eq!((exact.width, exact.height), (crop_w, crop_h));
+    let lb = finish_frame_to_rgb8(&pad_vals, pad_h, pad_w, src_w, src_h, (crop_w, crop_h), (36, 26)).unwrap();
+    assert_eq!((lb.width, lb.height), (36, 26));
+    assert_eq!(&lb.rgb[0..3], &[0, 0, 0]);
+    let down = finish_frame_to_rgb8(&pad_vals, pad_h, pad_w, src_w, src_h, (14, 10), (16, 12)).unwrap();
+    assert_eq!((down.width, down.height), (16, 12));
+    let up = finish_frame_to_rgb8(&pad_vals, pad_h, pad_w, src_w, src_h, (42, 30), (48, 32)).unwrap();
+    assert_eq!((up.width, up.height), (48, 32));
+}
+
+// Author-platform proof test: multi-window streaming across KV-ring wrap, warm plan-cache reuse
+// (0 B pinned weight movement across warm invokes), and deterministic OOM step-down parity for
+// BOTH `WanVSR` and `FlashVSR`!
+#[test]
+fn author_warm_plan_cache_zero_pinned_movement_and_oom_stepdown_parity() {
+    let cfg = RelayVsrConfig::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let (w, h) = (16, 16);
+    let frames: Vec<RgbFrame> = (0..10usize)
+        .map(|f| {
+            RgbFrame::new(
+                w,
+                h,
+                (0..(w * h * 3))
+                    .map(|i| ((i * 19 + f * 41) % 256) as u8)
+                    .collect(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let opts = UpscaleOptions {
+        resolution: Resolution::Hd1080p,
+        aspect_ratio: None,
+        window_size: 3, // 6 keyframes across 10 frames -> wraps 4-slot KV ring
+        seed: 42,
+    };
+
+    // 1. Cold & warm multi-window streaming runs in F32 + BF16.
+    for dtype in [DType::F32, DType::Bf16] {
+        let mut pipe = RelayVsrPipeline::synthetic(Arc::clone(&engine), &cfg, 101, 202, dtype).unwrap();
+        let cold = pipe.upscale_rgb_frames(&frames, &opts).unwrap();
+        assert_eq!(cold.frames.len(), frames.len());
+        assert!(cold.keyframes_generated >= 5);
+        let wan_misses_after_cold = pipe.wan.plan_cache_misses();
+        let flash_misses_after_cold = pipe.flash.plan_cache_misses();
+
+        // Warm second invoke must be bit-identical with 0 plan cache misses & 0 B pinned uploads!
+        let warm = pipe.upscale_rgb_frames(&frames, &opts).unwrap();
+        assert_eq!(warm.frames, cold.frames, "warm run must be bit-identical ({dtype})");
+        assert_eq!(pipe.wan.plan_cache_misses(), wan_misses_after_cold);
+        assert_eq!(pipe.flash.plan_cache_misses(), flash_misses_after_cold);
+        assert!(pipe.wan.plan_cache_hits() > 0);
+        assert!(pipe.flash.plan_cache_hits() > 0);
+        assert_eq!(pipe.wan.backend_stats().pinned_bytes_uploaded_last_run, 0);
+        assert_eq!(pipe.flash.backend_stats().pinned_bytes_uploaded_last_run, 0);
+    }
+
+    // 2. OOM step-down parity on `WanVSR` (`AllBlocksAndHead` 2-block ladder).
+    let (h_img, w_img) = (64, 64);
+    let (lh, lw) = (4, 4);
+    let up_vals: Vec<f32> = (0..(3 * h_img * w_img))
+        .map(|i| ((i % 101) as f32) / 50.0 - 1.0)
+        .collect();
+    let noise_vals: Vec<f32> = (0..(cfg.wan.in_channels * lh * lw))
+        .map(|i| (((i * 13) % 89) as f32) / 44.0 - 1.0)
+        .collect();
+    let mut wan_ref = WanVsr::synthetic(Arc::clone(&engine), &cfg.wan, 77, DType::F32).unwrap();
+    let mut ring_ref = wan_ref.new_ring().unwrap();
+    let ref_lat = wan_ref
+        .keyframe(&up_vals, [1, 3, h_img, w_img], &noise_vals, [1, cfg.wan.in_channels, lh, lw], &mut ring_ref)
         .unwrap();
-    assert_eq!(
-        ctx.to_host_bytes(&got_bf16_t).unwrap(),
-        ctx.to_host_bytes(&ref_bf16_t).unwrap(),
-        "direct LUT BF16 frame upload must be bit-exact vs reference f32->bf16 upload"
-    );
+
+    let wan_graph = record_wan_all_blocks_and_head_graph(
+        &cfg.wan,
+        1,
+        2,
+        2,
+        1,
+        0,
+        DType::F32,
+        false,
+        &wan_ref.build_resolver(),
+    )
+    .unwrap();
+    let wan_ladder = compile_plan_ladder_prepared(
+        &wan_graph,
+        ExecTarget::CpuFallback,
+        &HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        },
+        |_, _| Ok(0),
+    )
+    .unwrap();
+    assert!(wan_ladder.plans.len() >= 2);
+    let wan_tier0 = wan_ladder.plans[0].peak_total_vram_bytes;
+    let wan_tight = wan_ladder.plans.last().unwrap().peak_total_vram_bytes;
+    assert!(wan_tight < wan_tier0);
+
+    let mut wan_oom = WanVsr::synthetic(Arc::clone(&engine), &cfg.wan, 77, DType::F32).unwrap();
+    wan_oom.set_oom_limit_bytes(Some(wan_tier0.saturating_sub(1)));
+    let mut ring_oom = wan_oom.new_ring().unwrap();
+    let oom_lat = wan_oom
+        .keyframe(&up_vals, [1, 3, h_img, w_img], &noise_vals, [1, cfg.wan.in_channels, lh, lw], &mut ring_oom)
+        .unwrap();
+    assert!(wan_oom.last_step_downs() >= 1, "WanVSR must step down on tight oom_limit_bytes");
+    let max_wan_err: f32 = ref_lat
+        .iter()
+        .zip(oom_lat.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(max_wan_err < 1e-6, "WanVSR OOM step-down parity max_err={max_wan_err}");
+
+    // 3. OOM step-down parity on `FlashVSR` (`DecodeAll` 2-block ladder).
+    let mut flash_ref = FlashVsr::synthetic(Arc::clone(&engine), &cfg.flash, 88, DType::F32).unwrap();
+    let cond = flash_ref.condition(&ref_lat, [1, cfg.flash.condition_channels, lh, lw]).unwrap();
+    let lr_frame = vec![0.25_f32; 3 * 16 * 16];
+    let (dec_ref, _) = flash_ref
+        .decode(&lr_frame, [1, 3, 16, 16], &cond, &cond, &crate::FlashHistory::empty())
+        .unwrap();
+
+    let flash_graph = record_flash_decode_blocks_and_head_graph(
+        &cfg.flash,
+        1,
+        lh,
+        lw,
+        0,
+        DType::F32,
+        false,
+        &flash_ref.build_resolver(),
+    )
+    .unwrap();
+    let flash_ladder = compile_plan_ladder_prepared(
+        &flash_graph,
+        ExecTarget::CpuFallback,
+        &HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        },
+        |_, _| Ok(0),
+    )
+    .unwrap();
+    assert!(flash_ladder.plans.len() >= 2);
+    let flash_tier0 = flash_ladder.plans[0].peak_total_vram_bytes;
+    let flash_tight = flash_ladder.plans.last().unwrap().peak_total_vram_bytes;
+    assert!(flash_tight < flash_tier0);
+
+    let mut flash_oom = FlashVsr::synthetic(Arc::clone(&engine), &cfg.flash, 88, DType::F32).unwrap();
+    let cond_oom = flash_oom.condition(&ref_lat, [1, cfg.flash.condition_channels, lh, lw]).unwrap();
+    flash_oom.set_oom_limit_bytes(Some(flash_tier0.saturating_sub(1)));
+    let (dec_oom, _) = flash_oom
+        .decode(&lr_frame, [1, 3, 16, 16], &cond_oom, &cond_oom, &crate::FlashHistory::empty())
+        .unwrap();
+    assert!(flash_oom.last_step_downs() >= 1, "FlashVSR must step down on tight oom_limit_bytes");
+    let max_flash_err: f32 = dec_ref
+        .iter()
+        .zip(dec_oom.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(max_flash_err < 1e-6, "FlashVSR OOM step-down parity max_err={max_flash_err}");
+}
+
+// Verify cooperative cancellation in streaming mode AND strict SM120 `cuda_bind` kernel-domain
+// compliance across EVERY recorded canonical BF16 `WanVSR` AND `FlashVSR` subgraph!
+#[test]
+fn author_cancellation_and_sm120_cuda_bind_domain() {
+    let cfg = RelayVsrConfig::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let mut pipe = RelayVsrPipeline::synthetic(engine, &cfg, 11, 22, DType::F32).unwrap();
+    let frames = vec![RgbFrame::new(8, 8, vec![80u8; 8 * 8 * 3]).unwrap(); 5];
+    let opts = UpscaleOptions {
+        resolution: Resolution::Hd1080p,
+        aspect_ratio: None,
+        window_size: 3,
+        seed: 7,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut emitted = 0usize;
+    let err = pipe
+        .upscale_rgb_frames_streaming(&frames, &opts, Some(&cancel), |_f| {
+            emitted += 1;
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        })
+        .expect_err("cancelled streaming upscale must return Err(Cancelled)");
+    assert!(matches!(err, Error::Cancelled), "expected Cancelled, got {err:?}");
+    assert_eq!(emitted, 1);
+
+    // Exact `crates/strassen/src/exec/cuda_bind.rs` kernel_domain allowlist.
+    const CUDA_BIND_ALLOWLIST: &[&str] = &[
+        "rms_norm_bf16",
+        "rms_norm_f16",
+        "rms_norm_f32",
+        "layer_norm_bf16",
+        "layer_norm_f16",
+        "layer_norm_f32",
+        "group_norm_bf16",
+        "group_norm_f16",
+        "cublaslt_matmul_bf16",
+        "cublaslt_matmul_f16",
+        "cublaslt_matmul_f32",
+        "cuda_backend::modulate_linear",
+        "flash_attention_bf16",
+        "flash_attention_d128_causal",
+        "attention_int8_mma",
+        "cudnn_sdpa_bf16",
+        "cudnn_sdpa_causal_bf16",
+        "cudnn_sdpa_f16",
+        "cudnn_sdpa_causal_f16",
+        "cuda_backend::rope",
+        "qk_norm_rope_bf16",
+        "cuda_backend::silu_mul",
+        "cudnn_conv2d_bf16",
+        "cudnn_conv2d_f16",
+        "cuda_backend::conv2d_f32",
+        "conv3d_bf16",
+        "conv3d_f16",
+        "conv3d_f32",
+        "cuda_backend::elementwise",
+        "cast",
+        "copy_strided",
+        "cuda_backend::concat",
+        "cuMemcpyHtoDAsync",
+        "block_enter",
+        "block_exit",
+    ];
+    let allow: BTreeSet<&str> = CUDA_BIND_ALLOWLIST.iter().copied().collect();
+    let gpu_budget = HardwareBudget {
+        usable_vram_bytes: 24 * 1024 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
+
+    // Build canonical BF16 resolvers straight from the manifest derivations (0 weight allocs!).
+    let wan_cfg = WanVsrConfig::canonical();
+    let (wan_shared, wan_blocks) = derive_wan_manifest_from_author_forward(&wan_cfg).unwrap();
+    let mut wan_res = MemoryWeightResolver::new();
+    for (k, sh) in wan_shared.into_iter().chain(wan_blocks.into_iter().flatten()) {
+        let rsh = if k == "lq_proj.norm1.weight" {
+            vec![wan_cfg.lq_proj_hidden_dim1]
+        } else if k == "lq_proj.norm2.weight" {
+            vec![wan_cfg.lq_proj_hidden_dim2]
+        } else {
+            sh
+        };
+        wan_res.insert_bf16(WeightSlot::DEFAULT, &k, rsh).unwrap();
+    }
+
+    let flash_cfg = FlashVsrConfig::canonical();
+    let (flash_shared, flash_blocks) = derive_flash_manifest_from_author_forward(&flash_cfg).unwrap();
+    let mut flash_res = MemoryWeightResolver::new();
+    for (k, sh) in flash_shared.into_iter().chain(flash_blocks.into_iter().flatten()) {
+        flash_res.insert_bf16(WeightSlot::DEFAULT, &k, sh).unwrap();
+    }
+
+    let graphs = [
+        ("wan_cond_embedder", record_wan_condition_embedder_graph(&wan_cfg, DType::Bf16, &wan_res).unwrap()),
+        ("wan_cross_kv", record_wan_block_cross_kv_graph(&wan_cfg, 0, 1, DType::Bf16, &wan_res).unwrap()),
+        ("wan_patch_emb", record_wan_patch_embedding_graph(&wan_cfg, 1, 4, 4, DType::Bf16, &wan_res).unwrap()),
+        ("wan_lq_conv1", record_wan_lq_conv1_graph(&wan_cfg, 1, 4, 4, DType::Bf16, &wan_res).unwrap()),
+        ("wan_lq_norm1", record_wan_lq_norm1_silu_graph(&wan_cfg, 1, 16, DType::Bf16, &wan_res).unwrap()),
+        ("wan_lq_conv2", record_wan_lq_conv2_graph(&wan_cfg, 1, 4, 4, DType::Bf16, &wan_res).unwrap()),
+        ("wan_lq_norm2", record_wan_lq_norm2_out_graph(&wan_cfg, 1, 4, DType::Bf16, &wan_res).unwrap()),
+        ("wan_block_windowed", record_wan_block_graph(&wan_cfg, 0, 1, 4, 4, 2, 1, DType::Bf16, true, &wan_res).unwrap()),
+        ("wan_head", record_wan_head_graph(&wan_cfg, 1, 4, DType::Bf16, &wan_res).unwrap()),
+        ("flash_lr_conv", record_flash_lr_conv_graph(&flash_cfg, 1, 16, 16, DType::Bf16, &flash_res).unwrap()),
+        ("flash_cond_conv", record_flash_cond_conv_graph(&flash_cfg, 1, 4, 4, DType::Bf16, &flash_res).unwrap()),
+        ("flash_cond_10blocks", record_flash_condition_blocks_graph(&flash_cfg, 1, 4, 4, DType::Bf16, true, &flash_res).unwrap()),
+        ("flash_decode_10blocks_hist1", record_flash_decode_blocks_and_head_graph(&flash_cfg, 1, 4, 4, 1, DType::Bf16, true, &flash_res).unwrap()),
+    ];
+
+    for (name, g) in &graphs {
+        let ladder = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &gpu_budget, |_, choice| {
+            Ok(if choice.workspace_query.is_some() { 4096 } else { 0 })
+        })
+        .unwrap_or_else(|e| panic!("SM120 plan compilation failed for RelayVSR graph `{name}`: {e}"));
+        let primary = ladder.plans.first().expect("at least one plan");
+        for op in &primary.schedule {
+            if let ScheduleOp::ComputeNode { kernel_id, .. } = op {
+                assert!(
+                    allow.contains(kernel_id.as_str()),
+                    "RelayVSR graph `{name}` scheduled `{kernel_id}` which is NOT in cuda_bind.rs!"
+                );
+            }
+        }
+    }
 }

@@ -1,46 +1,71 @@
-//! `FlashVSR` (200-tensor 32M-parameter GQA streaming decoder) on `strassen::v1`.
+//! `FlashVSR` (200-tensor 32M-parameter GQA streaming decoder) authored cleanly on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Upscales each low-resolution frame `[B, 3, H, W]` (`H, W` multiples of 4) by 4× as a predicted
-//! residual over bicubic interpolation (`interpolate_2d_bicubic(frame, 4×) + pixel_shuffle_2d(..., 16)`),
-//! attending locally via half-open truncated 2D GQA [`local_attention`] to two endpoint keyframe
-//! [`FlashCondition`]s and up to `history_frames` (`1`) prior decoded frames ([`FlashHistory`]).
+//! residual over bicubic interpolation (`bicubic_4x(frame) + pixel_shuffle_2d(residual, 16)`),
+//! attending locally via half-open truncated 2D GQA [`local_attention_net`] to two endpoint
+//! keyframe [`FlashCondition`]s and up to `history_frames` (`1`) prior decoded frames
+//! ([`FlashHistory`]).
+//!
+//! Every recorded `OpGraph` stays strictly inside `strassen::exec::cuda_bind`'s `kernel_domain`
+//! with zero `StepCtx`, zero `StepGraph`, zero `Permute`, zero `PixelShuffle`, zero `WeightConst`,
+//! and zero `#[cfg(feature = "cuda")]`.
 
-use std::collections::HashMap;
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::{
-    self, Conv2d, Conv2dConfig, Linear, RMSNorm, RopeLayout, RopeTable,
+use rayon::prelude::*;
+use strassen::author::{
+    AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver,
+    WeightSlot, compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
-use strassen::{Error, Result};
+use strassen::engine::Engine;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
+    OpGraph, OpKind, PlanError, PlanLadder, ResidencyMode, TensorDesc, ValId, WeightByteSource,
+    WeightEncoding,
+};
+use strassen::tensor::{DType, Layout};
+use strassen::weights::WeightLoader;
+use strassen::{Error, Result, SmArch};
+use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::store::Checkpoint;
 
 use crate::attention::{
-    SpatialWindow, add_broadcast_token_bias, local_attention, persist_tensor,
+    SpatialWindow, broadcast_1d_to_bnd, compute_3d_grid_rope_cos_sin, local_attention_net,
 };
 use crate::config::{FLASH_ENCODER_SCALE, FlashVsrConfig};
+use crate::wan_vsr::{
+    default_hw_budget, encoding_for_dtype, execute_plan_with_stepdown, map_author_err,
+    map_exec_err, map_plan_err, nchw_to_bnd_f32,
+};
 
 static NEXT_FLASH_CONDITION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One keyframe latent primed through every `FlashVSR` block: persistent normalized, unrotated
-/// `(k, v)` tensors `[B, H*W, kv_heads, head_dim]` per block.
+// ============================================================================
+// Pure Host-Byte Condition & History State (`0 B` Persistent GPU VRAM)
+// ============================================================================
+
+/// One keyframe latent primed through every `FlashVSR` block: normalized, unrotated
+/// `(k_bytes, v_bytes)` (`[B, H*W, kv_heads, head_dim]` in `act_dtype`) per block.
 #[derive(Debug, Clone)]
 pub struct FlashCondition {
     id: u64,
-    kv: Vec<(Tensor, Tensor)>,
+    kv: Vec<(Vec<u8>, Vec<u8>)>,
     height: usize,
     width: usize,
+    act_dtype: DType,
 }
 
 impl FlashCondition {
-    /// Monotonic identifier used by [`FlashDecodeCache`] to skip redundant D2D copies when the
-    /// same `(start, end)` endpoint conditions are reused across all frames of a window.
     #[inline]
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
+
     /// Number of transformer layers stored in this condition.
     #[inline]
     pub fn num_blocks(&self) -> usize {
@@ -59,20 +84,26 @@ impl FlashCondition {
         self.width
     }
 
-    /// Borrow persistent unrotated `(k, v)` for block `idx`.
-    pub fn kv(&self, idx: usize) -> Result<(&Tensor, &Tensor)> {
+    /// Working dtype of stored K/V bytes.
+    #[inline]
+    pub fn act_dtype(&self) -> DType {
+        self.act_dtype
+    }
+
+    /// Borrow unrotated `(k_bytes, v_bytes)` for block `idx`.
+    pub fn kv(&self, idx: usize) -> Result<(&[u8], &[u8])> {
         self.kv
             .get(idx)
-            .map(|(k, v)| (k, v))
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .ok_or_else(|| Error::Config(format!("FlashCondition missing block {idx}")))
     }
 }
 
-/// Previous decoded frame(s)' normalized, unrotated `(k, v)` per `FlashVSR` block
+/// Previous decoded frame(s)' normalized, unrotated `(k_bytes, v_bytes)` per `FlashVSR` block
 /// (`[B, frames * H * W, kv_heads, head_dim]`), empty at the start of every streaming window.
 #[derive(Debug, Clone, Default)]
 pub struct FlashHistory {
-    kv: Vec<(Tensor, Tensor)>,
+    kv: Vec<(Vec<u8>, Vec<u8>)>,
     frames: usize,
     height: usize,
     width: usize,
@@ -102,362 +133,1263 @@ impl FlashHistory {
         (self.height, self.width)
     }
 
-    /// Borrow persistent unrotated `(k, v)` for block `idx`.
-    pub fn kv(&self, idx: usize) -> Result<(&Tensor, &Tensor)> {
+    /// Borrow unrotated `(k_bytes, v_bytes)` for block `idx`.
+    pub fn kv(&self, idx: usize) -> Result<(&[u8], &[u8])> {
         self.kv
             .get(idx)
-            .map(|(k, v)| (k, v))
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .ok_or_else(|| Error::Config(format!("FlashHistory missing block {idx}")))
     }
 }
 
-/// Build `FlashVSR`'s 3D interleaved RoPE table (`spans = [16, 24, 24]`, `theta = 10000.0`) for
-/// signed temporal frame indices `frames` (e.g., `[0]`, `[0, 0, -1, 0]`) and spatial `(0..h, 0..w)`.
-pub fn build_flash_rope_table(
-    ctx: &StepCtx,
+/// Build `FlashVSR`'s 3D interleaved RoPE `(cos, sin)` tables (`spans = [16, 24, 24]`,
+/// `theta = 10000.0`) for signed temporal frame indices `frames` (e.g. `[0]`, `[0, 0, -1, 0]`).
+pub fn build_flash_rope_cos_sin(
     rope_spans: [usize; 3],
     theta: f64,
     height: usize,
     width: usize,
     frames: &[isize],
-) -> Result<RopeTable> {
+) -> Result<(Vec<f32>, Vec<f32>)> {
     let frames_f32: Vec<f32> = frames.iter().map(|&t| t as f32).collect();
-    strassen_components::rope::build_3d_grid_rope(
-        ctx,
-        &frames_f32,
-        height,
-        width,
-        rope_spans,
-        theta,
-        RopeLayout::Interleaved,
-    )
+    compute_3d_grid_rope_cos_sin(rope_spans, theta, height, width, &frames_f32)
 }
 
-/// Grouped-query attention module (`8Q / 2KV`, `head_dim = 64`) with K-norm & V-norm (NO Q-norm!).
-#[derive(Debug)]
-pub struct FlashAttention {
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub query: Linear,
-    pub key: Linear,
-    pub value: Linear,
-    pub condition_key: Linear,
-    pub condition_value: Linear,
-    pub key_norm: RMSNorm,
-    pub value_norm: RMSNorm,
-    pub output: Linear,
-}
+// ============================================================================
+// Pure-Rust Keys Bicubic 4× + Direct PixelShuffle Residual Head
+// ============================================================================
 
-impl FlashAttention {
-    fn load(loader: &WeightLoader, cfg: &FlashVsrConfig) -> Result<Self> {
-        let a = loader.pp("attention");
-        let kv_dim = cfg.kv_dim()?;
-        let query = a.linear_bias("query", cfg.dim, cfg.dim)?;
-        let key = a.linear_bias("key", cfg.dim, kv_dim)?;
-        let value = a.linear_bias("value", cfg.dim, kv_dim)?;
-        let condition_key = a.linear_bias("condition_key", cfg.dim, kv_dim)?;
-        let condition_value = a.linear_bias("condition_value", cfg.dim, kv_dim)?;
-        // Per-head K-norm and V-norm only (NO Q-norm in FlashVSR!).
-        let key_norm = a.rms_norm("key_norm", cfg.head_dim, cfg.norm_eps)?;
-        let value_norm = a.rms_norm("value_norm", cfg.head_dim, cfg.norm_eps)?;
-        let output = a.linear_bias("output", cfg.dim, cfg.dim)?;
-        Ok(Self {
-            heads: cfg.heads,
-            kv_heads: cfg.kv_heads,
-            head_dim: cfg.head_dim,
-            query,
-            key,
-            value,
-            condition_key,
-            condition_value,
-            key_norm,
-            value_norm,
-            output,
-        })
+#[inline]
+fn bicubic_keys_weight_f32(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 1.0 {
+        ((1.25 * ax - 2.25) * ax) * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0
+    } else {
+        0.0
     }
+}
 
-    /// Project `x` `[B, N, dim]` to unrotated:
-    /// - `q`: `[B, N, heads, head_dim]` (un-normalized!)
-    /// - `k`: `[B, N, kv_heads, head_dim]` (`key_norm`-normalized)
-    /// - `v`: `[B, N, kv_heads, head_dim]` (`value_norm`-normalized)
-    fn project(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        condition: bool,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        let (b, n) = (x.dim(0)?, x.dim(1)?);
-        let (k_proj, v_proj) = if condition {
-            (&self.condition_key, &self.condition_value)
-        } else {
-            (&self.key, &self.value)
+/// Rayon-parallelized separable f32 bicubic resize (`align_corners = false`, Keys `a = -0.75`,
+/// matching PyTorch `F.interpolate(..., mode="bicubic", align_corners=False)`).
+pub(crate) fn resize_bicubic_chw_f32_par(
+    src: &[f32],
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Vec<f32> {
+    let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f32; 4])> {
+        let max_i = (in_len - 1) as isize;
+        (0..out_len)
+            .map(|o| {
+                let s = ((o as f32) + 0.5) * (in_len as f32) / (out_len as f32) - 0.5;
+                let base = s.floor() as isize;
+                let t = s - (base as f32);
+                let idx = [
+                    (base - 1).clamp(0, max_i) as usize,
+                    base.clamp(0, max_i) as usize,
+                    (base + 1).clamp(0, max_i) as usize,
+                    (base + 2).clamp(0, max_i) as usize,
+                ];
+                let w = [
+                    bicubic_keys_weight_f32(t + 1.0),
+                    bicubic_keys_weight_f32(t),
+                    bicubic_keys_weight_f32(1.0 - t),
+                    bicubic_keys_weight_f32(2.0 - t),
+                ];
+                (idx, w)
+            })
+            .collect()
+    };
+    let x_taps = build_taps(in_w, out_w);
+    let y_taps = build_taps(in_h, out_h);
+
+    let in_plane = in_h * in_w;
+    let tmp_plane = in_h * out_w;
+    let mut tmp = vec![0.0_f32; channels * tmp_plane];
+    tmp.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(global_row, dst_row)| {
+            let c = global_row / in_h;
+            let y = global_row % in_h;
+            let src_row = &src[c * in_plane + y * in_w..c * in_plane + (y + 1) * in_w];
+            for (ox, slot) in dst_row.iter_mut().enumerate() {
+                let (ix, wx) = x_taps[ox];
+                *slot = src_row[ix[0]] * wx[0]
+                    + src_row[ix[1]] * wx[1]
+                    + src_row[ix[2]] * wx[2]
+                    + src_row[ix[3]] * wx[3];
+            }
+        });
+
+    let out_plane = out_h * out_w;
+    let mut out = vec![0.0_f32; channels * out_plane];
+    out.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(global_row, dst_row)| {
+            let c = global_row / out_h;
+            let oy = global_row % out_h;
+            let (iy, wy) = y_taps[oy];
+            let base = c * tmp_plane;
+            let r0 = &tmp[base + iy[0] * out_w..base + (iy[0] + 1) * out_w];
+            let r1 = &tmp[base + iy[1] * out_w..base + (iy[1] + 1) * out_w];
+            let r2 = &tmp[base + iy[2] * out_w..base + (iy[2] + 1) * out_w];
+            let r3 = &tmp[base + iy[3] * out_w..base + (iy[3] + 1) * out_w];
+            for (ox, slot) in dst_row.iter_mut().enumerate() {
+                *slot = r0[ox] * wy[0] + r1[ox] * wy[1] + r2[ox] * wy[2] + r3[ox] * wy[3];
+            }
+        });
+    out
+}
+
+/// Directly pixel-shuffle `res_tok_f32` (`[B, th*tw, 3 * shuffle^2]`) and add to bicubic 4×
+/// of `frame_f32` (`[B, 3, h, w]`), returning `[B, 3, h * scale, w * scale]` NCHW FP32.
+#[allow(clippy::too_many_arguments)]
+fn fuse_bicubic_and_residual_shuffle_f32(
+    frame_f32: &[f32],
+    res_tok_f32: &[f32],
+    batch: usize,
+    h: usize,
+    w: usize,
+    th: usize,
+    tw: usize,
+    scale: usize,
+    shuffle: usize,
+) -> Vec<f32> {
+    let out_h = h * scale;
+    let out_w = w * scale;
+    let res_channels = 3 * shuffle * shuffle;
+    let in_frame_elems = 3 * h * w;
+    let out_frame_elems = 3 * out_h * out_w;
+    let mut out = vec![0.0_f32; batch * out_frame_elems];
+
+    for b in 0..batch {
+        let f_in = &frame_f32[b * in_frame_elems..(b + 1) * in_frame_elems];
+        let mut bicubic = resize_bicubic_chw_f32_par(f_in, 3, h, w, out_h, out_w);
+        let tok_base_b = b * th * tw * res_channels;
+        for c in 0..3 {
+            let plane_off = c * out_h * out_w;
+            let ch_off = c * shuffle * shuffle;
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let tok = &res_tok_f32
+                        [tok_base_b + (ty * tw + tx) * res_channels + ch_off..];
+                    for dy in 0..shuffle {
+                        let oy = ty * shuffle + dy;
+                        let dst_row = plane_off + oy * out_w + tx * shuffle;
+                        let src_row = dy * shuffle;
+                        for dx in 0..shuffle {
+                            bicubic[dst_row + dx] += tok[src_row + dx];
+                        }
+                    }
+                }
+            }
+        }
+        out[b * out_frame_elems..(b + 1) * out_frame_elems].copy_from_slice(&bicubic);
+    }
+    out
+}
+
+// ============================================================================
+// Pure `strassen::author::Net` Subgraphs (100% Inside `cuda_bind.rs`)
+// ============================================================================
+
+/// `lr_encoder` conv stack (`layers.{0, 2, 4}` with `silu` + `layers.6` 1×1 conv, NCHW).
+pub fn record_flash_lr_conv_graph(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let [c0, c1, c2] = cfg.encoder_channels;
+    let descs = [(
+        "frame",
+        TensorDesc::new(vec![batch, 3, h, w], act_dtype, Layout::Nchw),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        let layers = net.sub("lr_encoder").sub("layers");
+        let h0 = layers.silu(layers.conv2d("0", ins[0], c0, [3, 3], [2, 2], [1, 1])?)?;
+        let h2 = layers.silu(layers.conv2d("2", h0, c1, [3, 3], [2, 2], [1, 1])?)?;
+        let h4 = layers.silu(layers.conv2d("4", h2, c2, [3, 3], [1, 1], [1, 1])?)?;
+        layers.conv2d("6", h4, cfg.dim, [1, 1], [1, 1], [0, 0])
+    })
+}
+
+/// `condition_encoder.projection` (1×1 conv NCHW).
+pub fn record_flash_cond_conv_graph(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [(
+        "latent",
+        TensorDesc::new(vec![batch, cfg.condition_channels, h, w], act_dtype, Layout::Nchw),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        net.sub("condition_encoder")
+            .conv2d("projection", ins[0], cfg.dim, [1, 1], [1, 1], [0, 0])
+    })
+}
+
+/// Core computation of one `FlashBlock` (`backbone.blocks.{idx}`).
+#[allow(clippy::too_many_arguments)]
+fn flash_block_core<'p>(
+    blk: &Net<'p>,
+    cfg: &FlashVsrConfig,
+    x: Value<'p>,
+    is_condition: bool,
+    decode_kv: Option<(Value<'p>, Value<'p>, Value<'p>, Value<'p>, Option<(Value<'p>, Value<'p>)>)>,
+    q_cos: Value<'p>,
+    q_sin: Value<'p>,
+    k_cos: Value<'p>,
+    k_sin: Value<'p>,
+    h: usize,
+    w: usize,
+    windows: &[SpatialWindow],
+    next_hist_frames: usize,
+    use_macro_tiling: bool,
+) -> AuthorResult<(Value<'p>, Option<(Value<'p>, Value<'p>)>)> {
+    let shape = blk.shape(x)?;
+    let (b, n, dim) = (shape[0], shape[1], shape[2]);
+    let kv_dim = cfg.kv_dim().map_err(|e| AuthorError::InvalidOp {
+        op: "flash_block".to_owned(),
+        detail: e.to_string(),
+    })?;
+
+    let h_norm = blk.rms_norm_weighted("attention_norm", x, cfg.norm_eps)?;
+    let a = blk.sub("attention");
+    let q = a.reshape(
+        a.linear_bias("query", h_norm, dim)?,
+        [b, n, cfg.heads, cfg.head_dim],
+    )?;
+    let (k_name, v_name) = if is_condition {
+        ("condition_key", "condition_value")
+    } else {
+        ("key", "value")
+    };
+    let k_raw = a.reshape(
+        a.linear_bias(k_name, h_norm, kv_dim)?,
+        [b, n, cfg.kv_heads, cfg.head_dim],
+    )?;
+    let v_raw = a.reshape(
+        a.linear_bias(v_name, h_norm, kv_dim)?,
+        [b, n, cfg.kv_heads, cfg.head_dim],
+    )?;
+    let k_cur = a.rms_norm_weighted("key_norm", k_raw, cfg.norm_eps)?;
+    let v_cur = a.rms_norm_weighted("value_norm", v_raw, cfg.norm_eps)?;
+
+    let (saved_kv, k_all_unrot, v_all) = if is_condition {
+        (Some((k_cur, v_cur)), k_cur, v_cur)
+    } else {
+        let (sk, sv, ek, ev, hist_opt) = decode_kv.ok_or_else(|| AuthorError::InvalidOp {
+            op: "flash_block".to_owned(),
+            detail: "video decode block missing endpoint condition K/V".to_owned(),
+        })?;
+        let (k_vid, v_vid) = match hist_opt {
+            Some((hk, hv)) => (a.concat(&[hk, k_cur], 1)?, a.concat(&[hv, v_cur], 1)?),
+            None => (k_cur, v_cur),
         };
-        let q = self
-            .query
-            .forward(ctx, x)?
-            .view([b, n, self.heads, self.head_dim])?;
-        let k_raw = k_proj
-            .forward(ctx, x)?
-            .view([b, n, self.kv_heads, self.head_dim])?;
-        let v_raw = v_proj
-            .forward(ctx, x)?
-            .view([b, n, self.kv_heads, self.head_dim])?;
-        let k = self.key_norm.forward(ctx, &k_raw)?;
-        let v = self.value_norm.forward(ctx, &v_raw)?;
-        Ok((q, k, v))
+        let next_hist = if next_hist_frames > 0 {
+            let keep_tokens = next_hist_frames * n;
+            let vid_len = a.shape(k_vid)?[1];
+            let start_tok = vid_len - keep_tokens;
+            let kh = if start_tok == 0 && keep_tokens == vid_len {
+                k_vid
+            } else {
+                a.slice(k_vid, 1, start_tok, keep_tokens)?
+            };
+            let vh = if start_tok == 0 && keep_tokens == vid_len {
+                v_vid
+            } else {
+                a.slice(v_vid, 1, start_tok, keep_tokens)?
+            };
+            Some((kh, vh))
+        } else {
+            None
+        };
+        let k_all = a.concat(&[sk, ek, k_vid], 1)?;
+        let v_all = a.concat(&[sv, ev, v_vid], 1)?;
+        (next_hist, k_all, v_all)
+    };
+
+    let q_rot = a.rope(q, q_cos, q_sin, true, cfg.rope_theta as f32)?;
+    let k_rot = a.rope(k_all_unrot, k_cos, k_sin, true, cfg.rope_theta as f32)?;
+    let y = local_attention_net(&a, q_rot, k_rot, v_all, h, w, windows, use_macro_tiling)?;
+    let attn_out = a.linear_bias("output", a.reshape(y, [b, n, dim])?, dim)?;
+    let x = blk.add(x, attn_out)?;
+
+    let ff_in = blk.rms_norm_weighted("feed_forward_norm", x, cfg.norm_eps)?;
+    let ff = blk.sub("feed_forward");
+    let gu = ff.linear("gate_up_proj", ff_in, 2 * cfg.hidden)?;
+    let gate = ff.slice(gu, 2, 0, cfg.hidden)?;
+    let up = ff.slice(gu, 2, cfg.hidden, cfg.hidden)?;
+    let act = ff.silu_mul(gate, up)?;
+    let ff_out = ff.linear("down", act, dim)?;
+    let x_next = blk.add(x, ff_out)?;
+    Ok((x_next, saved_kv))
+}
+
+/// Record ONE multi-output `OpGraph` priming `condition_encoder.norm` + `condition_type_embedding`
+/// + ALL `depth` (`10`) `FlashBlock`s, returning `[k_0, v_0, ..., k_{D-1}, v_{D-1}]`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_flash_condition_blocks_graph(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    use_macro_tiling: bool,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let n = h * w;
+    let half_hd = cfg.head_dim / 2;
+    let descs = [
+        ("proj_nhwc", TensorDesc::contiguous(vec![batch, n, cfg.dim], act_dtype)),
+        ("cond_type_emb", TensorDesc::contiguous(vec![1, cfg.dim], act_dtype)),
+        ("cos", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+    ];
+    let windows = [cfg.cond_window];
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let normed = net
+            .sub("condition_encoder")
+            .rms_norm_weighted("norm", ins[0], cfg.norm_eps)?;
+        let type_b = broadcast_1d_to_bnd(net, ins[1], batch, n)?;
+        let mut x = net.add(normed, type_b)?;
+        let mut outs = Vec::with_capacity(cfg.depth * 2);
+        for idx in 0..cfg.depth {
+            let cur_x = x;
+            let (next_x, saved) = net.block(idx, "backbone.blocks", |blk| {
+                flash_block_core(
+                    blk, cfg, cur_x, true, None, ins[2], ins[3], ins[2], ins[3], h, w, &windows, 0,
+                    use_macro_tiling,
+                )
+            })?;
+            x = next_x;
+            let (k, v) = saved.expect("condition block saves k,v");
+            outs.push(k);
+            outs.push(v);
+        }
+        Ok(outs)
+    })
+}
+
+/// Record ONE multi-output `OpGraph` decoding `lr_encoder.norm` + `video_type_embedding` +
+/// ALL `depth` (`10`) `FlashBlock`s + `spatial_head` + `residual_projection`, returning
+/// `[res_tok, next_hist_k_0, next_hist_v_0, ...]`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_flash_decode_blocks_and_head_graph(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    th: usize,
+    tw: usize,
+    hist_frames: usize,
+    act_dtype: DType,
+    use_macro_tiling: bool,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let n = th * tw;
+    let half_hd = cfg.head_dim / 2;
+    let total_planes = 2 + hist_frames + 1;
+    let next_hist_frames = (hist_frames + 1).min(cfg.history_frames);
+    let res_channels = cfg.residual_out_channels().map_err(|e| AuthorError::InvalidOp {
+        op: "flash_decode".to_owned(),
+        detail: e.to_string(),
+    })?;
+
+    let mut windows = Vec::with_capacity(total_planes);
+    windows.push(cfg.cond_window);
+    windows.push(cfg.cond_window);
+    for _ in 0..=hist_frames {
+        windows.push(cfg.video_window);
     }
 
-    fn out_proj(&self, ctx: &StepCtx, y: &Tensor) -> Result<Tensor> {
-        let (b, n) = (y.dim(0)?, y.dim(1)?);
-        let dim = self.heads * self.head_dim;
-        let flat = nn::contiguous(ctx, y)?.view([b, n, dim])?;
-        self.output.forward(ctx, &flat)
+    let mut descs = vec![
+        ("lr_nhwc", TensorDesc::contiguous(vec![batch, n, cfg.dim], act_dtype)),
+        ("vid_type_emb", TensorDesc::contiguous(vec![1, cfg.dim], act_dtype)),
+        ("q_cos", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("q_sin", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("k_cos", TensorDesc::contiguous(vec![total_planes * n, half_hd], DType::F32)),
+        ("k_sin", TensorDesc::contiguous(vec![total_planes * n, half_hd], DType::F32)),
+    ];
+    for _ in 0..cfg.depth {
+        descs.push((
+            "start_k",
+            TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+        descs.push((
+            "start_v",
+            TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+        descs.push((
+            "end_k",
+            TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+        descs.push((
+            "end_v",
+            TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+        if hist_frames > 0 {
+            descs.push((
+                "hist_k",
+                TensorDesc::contiguous(
+                    vec![batch, hist_frames * n, cfg.kv_heads, cfg.head_dim],
+                    act_dtype,
+                ),
+            ));
+            descs.push((
+                "hist_v",
+                TensorDesc::contiguous(
+                    vec![batch, hist_frames * n, cfg.kv_heads, cfg.head_dim],
+                    act_dtype,
+                ),
+            ));
+        }
+    }
+
+    let per_block_ins = if hist_frames > 0 { 6 } else { 4 };
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let normed = net
+            .sub("lr_encoder")
+            .rms_norm_weighted("norm", ins[0], cfg.norm_eps)?;
+        let type_b = broadcast_1d_to_bnd(net, ins[1], batch, n)?;
+        let mut x = net.add(normed, type_b)?;
+        let mut hist_outs = Vec::with_capacity(if next_hist_frames > 0 {
+            cfg.depth * 2
+        } else {
+            0
+        });
+
+        for idx in 0..cfg.depth {
+            let base = 6 + idx * per_block_ins;
+            let hist_opt = if hist_frames > 0 {
+                Some((ins[base + 4], ins[base + 5]))
+            } else {
+                None
+            };
+            let cur_x = x;
+            let (next_x, saved_hist) = net.block(idx, "backbone.blocks", |blk| {
+                flash_block_core(
+                    blk,
+                    cfg,
+                    cur_x,
+                    false,
+                    Some((ins[base], ins[base + 1], ins[base + 2], ins[base + 3], hist_opt)),
+                    ins[2],
+                    ins[3],
+                    ins[4],
+                    ins[5],
+                    th,
+                    tw,
+                    &windows,
+                    next_hist_frames,
+                    use_macro_tiling,
+                )
+            })?;
+            x = next_x;
+            if let Some((hk, hv)) = saved_hist {
+                hist_outs.push(hk);
+                hist_outs.push(hv);
+            }
+        }
+
+        let sp = net.silu(
+            net.sub("spatial_head")
+                .linear_bias("0", x, cfg.spatial_head_dim)?,
+        )?;
+        let res_tok = net.linear_bias("residual_projection", sp, res_channels)?;
+        let mut outs = Vec::with_capacity(1 + hist_outs.len());
+        outs.push(res_tok);
+        outs.extend(hist_outs);
+        Ok(outs)
+    })
+}
+
+/// Per-block fallback graph for `FlashVSR::condition` under tight VRAM caps.
+#[allow(clippy::too_many_arguments)]
+fn record_flash_cond_single_block_graph(
+    cfg: &FlashVsrConfig,
+    block_idx: usize,
+    batch: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    use_macro_tiling: bool,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let n = h * w;
+    let half_hd = cfg.head_dim / 2;
+    let windows = [cfg.cond_window];
+    let mut descs = vec![
+        ("x", TensorDesc::contiguous(vec![batch, n, cfg.dim], act_dtype)),
+        ("cos", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+    ];
+    if block_idx == 0 {
+        descs.push(("cond_type_emb", TensorDesc::contiguous(vec![1, cfg.dim], act_dtype)));
+    }
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let x0 = if block_idx == 0 {
+            let normed = net
+                .sub("condition_encoder")
+                .rms_norm_weighted("norm", ins[0], cfg.norm_eps)?;
+            let tb = broadcast_1d_to_bnd(net, ins[3], batch, n)?;
+            net.add(normed, tb)?
+        } else {
+            ins[0]
+        };
+        let (x_next, saved) = net.block(block_idx, "backbone.blocks", |blk| {
+            flash_block_core(
+                blk, cfg, x0, true, None, ins[1], ins[2], ins[1], ins[2], h, w, &windows, 0,
+                use_macro_tiling,
+            )
+        })?;
+        let (k, v) = saved.expect("condition block saves k,v");
+        Ok(vec![x_next, k, v])
+    })
+}
+
+/// Per-block fallback graph for `FlashVSR::decode` under tight VRAM caps.
+#[allow(clippy::too_many_arguments)]
+fn record_flash_decode_single_block_graph(
+    cfg: &FlashVsrConfig,
+    block_idx: usize,
+    batch: usize,
+    th: usize,
+    tw: usize,
+    hist_frames: usize,
+    act_dtype: DType,
+    use_macro_tiling: bool,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let n = th * tw;
+    let half_hd = cfg.head_dim / 2;
+    let total_planes = 2 + hist_frames + 1;
+    let next_hist_frames = (hist_frames + 1).min(cfg.history_frames);
+    let mut windows = Vec::with_capacity(total_planes);
+    windows.push(cfg.cond_window);
+    windows.push(cfg.cond_window);
+    for _ in 0..=hist_frames {
+        windows.push(cfg.video_window);
+    }
+
+    let mut descs = vec![
+        ("x", TensorDesc::contiguous(vec![batch, n, cfg.dim], act_dtype)),
+        ("q_cos", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("q_sin", TensorDesc::contiguous(vec![n, half_hd], DType::F32)),
+        ("k_cos", TensorDesc::contiguous(vec![total_planes * n, half_hd], DType::F32)),
+        ("k_sin", TensorDesc::contiguous(vec![total_planes * n, half_hd], DType::F32)),
+        ("sk", TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype)),
+        ("sv", TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype)),
+        ("ek", TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype)),
+        ("ev", TensorDesc::contiguous(vec![batch, n, cfg.kv_heads, cfg.head_dim], act_dtype)),
+    ];
+    if hist_frames > 0 {
+        descs.push((
+            "hk",
+            TensorDesc::contiguous(vec![batch, hist_frames * n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+        descs.push((
+            "hv",
+            TensorDesc::contiguous(vec![batch, hist_frames * n, cfg.kv_heads, cfg.head_dim], act_dtype),
+        ));
+    }
+    if block_idx == 0 {
+        descs.push(("vid_type_emb", TensorDesc::contiguous(vec![1, cfg.dim], act_dtype)));
+    }
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let mut cursor = 9usize;
+        let hist_opt = if hist_frames > 0 {
+            let pair = Some((ins[cursor], ins[cursor + 1]));
+            cursor += 2;
+            pair
+        } else {
+            None
+        };
+        let x0 = if block_idx == 0 {
+            let normed = net
+                .sub("lr_encoder")
+                .rms_norm_weighted("norm", ins[0], cfg.norm_eps)?;
+            let tb = broadcast_1d_to_bnd(net, ins[cursor], batch, n)?;
+            net.add(normed, tb)?
+        } else {
+            ins[0]
+        };
+        let (x_next, saved) = net.block(block_idx, "backbone.blocks", |blk| {
+            flash_block_core(
+                blk,
+                cfg,
+                x0,
+                false,
+                Some((ins[5], ins[6], ins[7], ins[8], hist_opt)),
+                ins[1],
+                ins[2],
+                ins[3],
+                ins[4],
+                th,
+                tw,
+                &windows,
+                next_hist_frames,
+                use_macro_tiling,
+            )
+        })?;
+        let mut outs = vec![x_next];
+        if let Some((hk, hv)) = saved {
+            outs.push(hk);
+            outs.push(hv);
+        }
+        Ok(outs)
+    })
+}
+
+fn record_flash_head_graph(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    n: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let res_channels = cfg.residual_out_channels().map_err(|e| AuthorError::InvalidOp {
+        op: "flash_head".to_owned(),
+        detail: e.to_string(),
+    })?;
+    let descs = [("x", TensorDesc::contiguous(vec![batch, n, cfg.dim], act_dtype))];
+    Net::record(&descs, resolver, |net, ins| {
+        let sp = net.silu(
+            net.sub("spatial_head")
+                .linear_bias("0", ins[0], cfg.spatial_head_dim)?,
+        )?;
+        net.linear_bias("residual_projection", sp, res_channels)
+    })
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
     }
 }
 
-/// Bias-free SwiGLU feed-forward block (`gate_up_proj` + `down`).
-#[derive(Debug)]
-pub struct FlashSwiGlu {
-    pub gate_up_proj: Linear,
-    pub down: Linear,
-}
+/// Derive the exact `(shared_tensors, per_block_tensors)` (`20` shared + `10 × 18` = `200` tensors)
+/// directly from our single-source-of-truth `strassen::author::Net` recordings.
+#[allow(clippy::type_complexity)]
+pub fn derive_flash_manifest_from_author_forward(
+    cfg: &FlashVsrConfig,
+) -> Result<(Vec<(String, Vec<usize>)>, Vec<Vec<(String, Vec<usize>)>>)> {
+    cfg.validate()?;
+    let probe = ManifestProbeResolver;
+    let res_channels = cfg.residual_out_channels()?;
 
-impl FlashSwiGlu {
-    fn load(loader: &WeightLoader, cfg: &FlashVsrConfig) -> Result<Self> {
-        let ff = loader.pp("feed_forward");
-        let two_hidden = cfg
-            .hidden
-            .checked_mul(2)
-            .ok_or_else(|| Error::Config("FlashSwiGlu 2 * hidden overflow".into()))?;
-        let gate_up_proj = ff.linear("gate_up_proj", cfg.dim, two_hidden)?;
-        let down = ff.linear("down", cfg.hidden, cfg.dim)?;
-        Ok(Self { gate_up_proj, down })
+    let g_lr = record_flash_lr_conv_graph(cfg, 1, 8, 8, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_cc = record_flash_cond_conv_graph(cfg, 1, 2, 2, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_cond = record_flash_condition_blocks_graph(cfg, 1, 2, 2, DType::Bf16, false, &probe)
+        .map_err(map_author_err)?;
+    let g_dec = record_flash_decode_blocks_and_head_graph(cfg, 1, 2, 2, 0, DType::Bf16, false, &probe)
+        .map_err(map_author_err)?;
+
+    let mut shared: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut blocks: Vec<Vec<(String, Vec<usize>)>> = vec![Vec::new(); cfg.depth];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_key = |key: &str, shape: Vec<usize>| {
+        if !seen.insert(key.to_owned()) {
+            return;
+        }
+        if let Some(rest) = key.strip_prefix("backbone.blocks.")
+            && let Some((idx_str, _)) = rest.split_once('.')
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < cfg.depth
+        {
+            blocks[idx].push((key.to_owned(), shape));
+        } else {
+            shared.push((key.to_owned(), shape));
+        }
+    };
+
+    for graph in [&g_lr, &g_cc, &g_cond, &g_dec] {
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::Linear {
+                    in_features,
+                    out_features,
+                    weight,
+                    bias,
+                } => {
+                    push_key(&weight.key, vec![*out_features, *in_features]);
+                    if let Some(b) = bias {
+                        push_key(&b.key, vec![*out_features]);
+                    }
+                }
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    groups,
+                    weight,
+                    bias,
+                    ..
+                } => {
+                    push_key(
+                        &weight.key,
+                        vec![*out_channels, in_channels / groups, kernel[0], kernel[1]],
+                    );
+                    if let Some(b) = bias {
+                        push_key(&b.key, vec![*out_channels]);
+                    }
+                }
+                OpKind::RmsNorm {
+                    weight: Some(w), ..
+                } => {
+                    let dim = graph
+                        .value_desc(node.inputs[0])
+                        .and_then(|d| d.shape.last().copied())
+                        .unwrap_or(0);
+                    push_key(&w.key, vec![dim]);
+                }
+                _ => {}
+            }
+        }
     }
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let gu = self.gate_up_proj.forward(ctx, x)?;
-        self.down.forward_with_swiglu_prologue(ctx, &gu, true)
+    // Host-passed type embeddings and training-only direct-RGB head (exact 200/200 bijection).
+    push_key("video_type_embedding", vec![1, 1, cfg.dim]);
+    push_key("condition_type_embedding", vec![1, 1, cfg.dim]);
+    push_key(
+        "condition_rgb_projection.weight",
+        vec![res_channels, cfg.spatial_head_dim],
+    );
+    push_key("condition_rgb_projection.bias", vec![res_channels]);
+
+    Ok((shared, blocks))
+}
+
+// ============================================================================
+// Unified On-Demand Checkpoint / In-Memory Weight Source & `FlashVsr` Runner
+// ============================================================================
+
+enum FlashBaseStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        dtypes: BTreeMap<String, DType>,
+    },
+    Memory(BTreeMap<String, Vec<u8>>),
+    Synthetic {
+        shapes: BTreeMap<String, Vec<usize>>,
+        indices: BTreeMap<String, usize>,
+        seed: u64,
+    },
+}
+
+struct FlashWeightSource {
+    store: FlashBaseStore,
+    target_dtype: DType,
+}
+
+impl WeightByteSource for FlashWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        match &self.store {
+            FlashBaseStore::Checkpoint {
+                checkpoint,
+                component,
+                dtypes,
+            } => {
+                let raw = checkpoint.read(component, key).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{key})"),
+                    detail: e.to_string(),
+                })?;
+                let src_dt = dtypes.get(key).copied().unwrap_or(DType::Bf16);
+                if src_dt == self.target_dtype {
+                    Ok(raw)
+                } else {
+                    let vals = decode_f32_slice(&raw, src_dt).map_err(|e| ExecError::Backend {
+                        context: format!("flash decode {key}"),
+                        detail: e.to_string(),
+                    })?;
+                    encode_f32_slice(&vals, self.target_dtype).map_err(|e| ExecError::Backend {
+                        context: format!("flash encode {key}"),
+                        detail: e.to_string(),
+                    })
+                }
+            }
+            FlashBaseStore::Memory(map) => {
+                let raw = map.get(key).ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                Ok(raw.clone())
+            }
+            FlashBaseStore::Synthetic {
+                shapes,
+                indices,
+                seed,
+            } => {
+                let shape = shapes.get(key).ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                let t_idx = indices.get(key).copied().unwrap_or(0);
+                let numel: usize = shape.iter().product();
+                let vals = synthetic_flash_values(key, t_idx, numel, *seed);
+                encode_f32_slice(&vals, self.target_dtype).map_err(|e| ExecError::Backend {
+                    context: format!("flash synthetic {key}"),
+                    detail: e.to_string(),
+                })
+            }
+        }
     }
 }
 
-/// One `FlashVSR` transformer block (`backbone.blocks.{i}`, 18 tensors).
-#[derive(Debug)]
-pub struct FlashBlock {
-    pub attention_norm: RMSNorm,
-    pub attention: FlashAttention,
-    pub feed_forward_norm: RMSNorm,
-    pub feed_forward: FlashSwiGlu,
-}
-
-impl FlashBlock {
-    fn load(loader: &WeightLoader, cfg: &FlashVsrConfig) -> Result<Self> {
-        let attention_norm = loader.rms_norm("attention_norm", cfg.dim, cfg.norm_eps)?;
-        let attention = FlashAttention::load(loader, cfg)?;
-        let feed_forward_norm = loader.rms_norm("feed_forward_norm", cfg.dim, cfg.norm_eps)?;
-        let feed_forward = FlashSwiGlu::load(loader, cfg)?;
-        Ok(Self {
-            attention_norm,
-            attention,
-            feed_forward_norm,
-            feed_forward,
+fn synthetic_flash_values(key: &str, t_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    let is_norm = key.ends_with("_norm.weight") || key.ends_with(".norm.weight");
+    (0..numel)
+        .map(|i| {
+            if is_norm {
+                1.0 + (((seed as usize + t_idx * 17 + i * 7) % 19) as f32 - 9.0) * 0.01
+            } else {
+                let h = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((t_idx as u64 + 1).wrapping_mul(1442695040888963407))
+                    .wrapping_add((i as u64).wrapping_mul(2654435761));
+                (((h >> 16) % 199) as f32 - 99.0) * 0.0025
+            }
         })
-    }
+        .collect()
 }
 
-/// Low-resolution RGB frame encoder (`lr_encoder`: three 3×3 convs with strides 2, 2, 1 + 1×1 + RMSNorm).
-#[derive(Debug)]
-pub struct FlashLrEncoder {
-    pub conv0: Conv2d,
-    pub conv2: Conv2d,
-    pub conv4: Conv2d,
-    pub conv6: Conv2d,
-    pub norm: RMSNorm,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FlashPlanKey {
+    LrConv {
+        batch: usize,
+        h: usize,
+        w: usize,
+    },
+    CondConv {
+        batch: usize,
+        h: usize,
+        w: usize,
+    },
+    ConditionAll {
+        batch: usize,
+        h: usize,
+        w: usize,
+    },
+    ConditionBlock {
+        block_idx: usize,
+        batch: usize,
+        h: usize,
+        w: usize,
+    },
+    DecodeAll {
+        batch: usize,
+        th: usize,
+        tw: usize,
+        hist_frames: usize,
+    },
+    DecodeBlock {
+        block_idx: usize,
+        batch: usize,
+        th: usize,
+        tw: usize,
+        hist_frames: usize,
+    },
+    Head {
+        batch: usize,
+        n: usize,
+    },
 }
 
-impl FlashLrEncoder {
-    fn load(loader: &WeightLoader, cfg: &FlashVsrConfig) -> Result<Self> {
-        let lr = loader.pp("lr_encoder");
-        let layers = lr.pp("layers");
-        let [c0, c1, c2] = cfg.encoder_channels;
-        let conv0 = layers.conv2d(
-            "0",
-            Conv2dConfig::new(3, c0, (3, 3))
-                .with_stride((2, 2))
-                .with_padding((1, 1))
-                .with_bias(true),
-        )?;
-        let conv2 = layers.conv2d(
-            "2",
-            Conv2dConfig::new(c0, c1, (3, 3))
-                .with_stride((2, 2))
-                .with_padding((1, 1))
-                .with_bias(true),
-        )?;
-        let conv4 = layers.conv2d(
-            "4",
-            Conv2dConfig::new(c1, c2, (3, 3))
-                .with_stride((1, 1))
-                .with_padding((1, 1))
-                .with_bias(true),
-        )?;
-        let conv6 = layers.conv2d(
-            "6",
-            Conv2dConfig::new(c2, cfg.dim, (1, 1))
-                .with_stride((1, 1))
-                .with_padding((0, 0))
-                .with_bias(true),
-        )?;
-        let norm = lr.rms_norm("norm", cfg.dim, cfg.norm_eps)?;
-        Ok(Self {
-            conv0,
-            conv2,
-            conv4,
-            conv6,
-            norm,
-        })
-    }
-
-    /// Encode `[B, 3, H, W]` (`H, W` multiples of 4) -> `[B, (H/4)*(W/4), dim]` using native NHWC
-    /// cuDNN 9 Tensor Core convolutions + zero-copy flatten (`[B, th, tw, dim] -> [B, th*tw, dim]`).
-    fn forward(&self, ctx: &StepCtx, frame: &Tensor) -> Result<(Tensor, usize, usize)> {
-        let batch = frame.dim(0)?;
-        let x = frame.to_layout(ctx, Layout::Nhwc)?;
-        let x = nn::silu(ctx, &self.conv0.forward(ctx, &x)?)?.with_layout(Layout::Nhwc);
-        let x = nn::silu(ctx, &self.conv2.forward(ctx, &x)?)?.with_layout(Layout::Nhwc);
-        let x = nn::silu(ctx, &self.conv4.forward(ctx, &x)?)?.with_layout(Layout::Nhwc);
-        let x = self.conv6.forward(ctx, &x)?;
-        let (th, tw, dim) = (x.dim(1)?, x.dim(2)?, x.dim(3)?);
-        let tokens = th
-            .checked_mul(tw)
-            .ok_or_else(|| Error::Config("FlashLrEncoder th * tw overflow".into()))?;
-        let flat = x.view([batch, tokens, dim])?;
-        let out = self.norm.forward(ctx, &flat)?;
-        Ok((out, th, tw))
-    }
-}
-
-/// Keyframe latent encoder (`condition_encoder`: 1×1 conv + RMSNorm).
-#[derive(Debug)]
-pub struct FlashConditionEncoder {
-    pub projection: Conv2d,
-    pub norm: RMSNorm,
-}
-
-impl FlashConditionEncoder {
-    fn load(loader: &WeightLoader, cfg: &FlashVsrConfig) -> Result<Self> {
-        let ce = loader.pp("condition_encoder");
-        let projection = ce.conv2d(
-            "projection",
-            Conv2dConfig::new(cfg.condition_channels, cfg.dim, (1, 1))
-                .with_stride((1, 1))
-                .with_padding((0, 0))
-                .with_bias(true),
-        )?;
-        let norm = ce.rms_norm("norm", cfg.dim, cfg.norm_eps)?;
-        Ok(Self { projection, norm })
-    }
-
-    /// Encode `[B, condition_channels, h, w]` -> `[B, h*w, dim]` via zero-transpose 1×1 NHWC conv.
-    fn forward(&self, ctx: &StepCtx, latent: &Tensor) -> Result<Tensor> {
-        let (batch, h, w) = (latent.dim(0)?, latent.dim(2)?, latent.dim(3)?);
-        let lat_nhwc = latent.to_layout(ctx, Layout::Nhwc)?;
-        let x = self.projection.forward(ctx, &lat_nhwc)?;
-        let dim = x.dim(3)?;
-        let tokens = h
-            .checked_mul(w)
-            .ok_or_else(|| Error::Config("FlashConditionEncoder h * w overflow".into()))?;
-        let flat = x.view([batch, tokens, dim])?;
-        self.norm.forward(ctx, &flat)
-    }
-}
-
-/// Pinned non-block shared modules of `FlashVSR` (20 tensors).
-#[derive(Debug)]
-pub struct FlashShared {
-    pub lr_encoder: FlashLrEncoder,
-    pub condition_encoder: FlashConditionEncoder,
-    pub video_type_embedding: WeightTensor,
-    pub condition_type_embedding: WeightTensor,
-    pub spatial_head: Linear,
-    pub residual_projection: Linear,
-    /// Training-only direct-RGB head registered for exact 200/200 checkpoint bijection (skipped at inference).
-    pub condition_rgb_projection: Linear,
-}
-
-/// Complete 200-tensor `FlashVSR` streaming decoder.
-#[derive(Debug)]
+/// Complete 200-tensor `FlashVSR` streaming decoder backed by `strassen::exec::CudaExecBackend` +
+/// `OomStepDownRunner` + cached `PlanLadder`s.
 pub struct FlashVsr {
     pub config: FlashVsrConfig,
-    pub shared: PinnedModule<FlashShared>,
-    pub blocks: StreamedBlocks<FlashBlock>,
+    act_dtype: DType,
+    use_macro_tiling: bool,
+    hw_budget: HardwareBudget,
+    resolver: MemoryWeightResolver,
+    backend: CudaExecBackend,
+    plan_cache: HashMap<FlashPlanKey, (OpGraph, PlanLadder)>,
+    video_type_emb_bytes: Vec<u8>,
+    cond_type_emb_bytes: Vec<u8>,
+    last_residency_modes: Vec<ResidencyMode>,
+    last_step_downs: usize,
+    plan_cache_hits: u64,
+    plan_cache_misses: u64,
+}
+
+impl std::fmt::Debug for FlashVsr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlashVsr")
+            .field("config", &self.config)
+            .field("act_dtype", &self.act_dtype)
+            .field("cached_plans", &self.plan_cache.len())
+            .finish()
+    }
 }
 
 impl FlashVsr {
-    /// Load `FlashVSR` weights through `strassen::v1::weights::WeightLoader` (exact 200 tensors
-    /// for [`FlashVsrConfig::canonical`], BF16-ready on CUDA).
+    /// Load `FlashVSR` via a `WeightLoader` (exact 200 tensors in 1 pinned `flash_shared` +
+    /// 10 `backbone.blocks.{i}` groups).
     pub fn load(loader: &WeightLoader, config: &FlashVsrConfig) -> Result<Self> {
+        let engine = Engine::cpu(SmArch::Sm120);
+        Self::load_on_engine(engine, loader, config, DType::F32)
+    }
+
+    /// Load `FlashVSR` bound to a concrete [`Engine`] and working activation `act_dtype`.
+    pub fn load_on_engine(
+        engine: Arc<Engine>,
+        loader: &WeightLoader,
+        config: &FlashVsrConfig,
+        act_dtype: DType,
+    ) -> Result<Self> {
         config.validate()?;
-        let res_channels = config.residual_out_channels()?;
+        let (shared_list, blocks_list) = derive_flash_manifest_from_author_forward(config)?;
 
-        let shared = loader.pinned_group("flash_shared", |l| {
-            let lr_encoder = FlashLrEncoder::load(l, config)?;
-            let condition_encoder = FlashConditionEncoder::load(l, config)?;
-            let video_type_embedding = l.tensor("video_type_embedding", [1, 1, config.dim])?;
-            let condition_type_embedding =
-                l.tensor("condition_type_embedding", [1, 1, config.dim])?;
-            let spatial_head =
-                l.pp("spatial_head")
-                    .linear_bias_no_quant("0", config.dim, config.spatial_head_dim)?;
-            let residual_projection = l.linear_bias_no_quant(
-                "residual_projection",
-                config.spatial_head_dim,
-                res_channels,
-            )?;
-            let condition_rgb_projection = l.linear_bias_no_quant(
-                "condition_rgb_projection",
-                config.spatial_head_dim,
-                res_channels,
-            )?;
-            Ok(FlashShared {
-                lr_encoder,
-                condition_encoder,
-                video_type_embedding,
-                condition_type_embedding,
-                spatial_head,
-                residual_projection,
-                condition_rgb_projection,
-            })
+        let mut all_shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut all_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut host_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut has_any_host = false;
+        let mut t_counter = 0usize;
+
+        let shared_reg = loader.pinned_group("flash_shared", |l| {
+            let mut out = Vec::with_capacity(shared_list.len());
+            for (key, shape) in &shared_list {
+                let wt = l.tensor_dtype(key, shape.as_slice(), DType::Bf16)?;
+                out.push((key.clone(), shape.clone(), wt));
+            }
+            Ok(out)
         })?;
+        for (key, shape, wt) in shared_reg.iter() {
+            all_shapes.insert(key.clone(), shape.clone());
+            all_indices.insert(key.clone(), t_counter);
+            t_counter += 1;
+            if let Some(vals) = wt.host_f32() {
+                has_any_host = true;
+                host_map.insert(
+                    key.clone(),
+                    encode_f32_slice(&vals, act_dtype).map_err(map_author_err)?,
+                );
+            }
+        }
 
-        let blocks = loader.streamed_blocks(
+        let blocks_reg = loader.streamed_blocks(
             config.depth,
             |i| format!("backbone.blocks.{i}"),
-            |i, l| FlashBlock::load(&l.pp(format!("backbone.blocks.{i}")), config),
+            |i, l| {
+                let mut out = Vec::with_capacity(blocks_list[i].len());
+                for (key, shape) in &blocks_list[i] {
+                    let wt = l.tensor_dtype(key, shape.as_slice(), DType::Bf16)?;
+                    out.push((key.clone(), shape.clone(), wt));
+                }
+                Ok(out)
+            },
         )?;
+        for i in 0..blocks_reg.len() {
+            let blk_vec = blocks_reg.get(i).expect("registered flash block");
+            for (key, shape, wt) in blk_vec {
+                all_shapes.insert(key.clone(), shape.clone());
+                all_indices.insert(key.clone(), t_counter);
+                t_counter += 1;
+                if let Some(vals) = wt.host_f32() {
+                    has_any_host = true;
+                    host_map.insert(
+                        key.clone(),
+                        encode_f32_slice(&vals, act_dtype).map_err(map_author_err)?,
+                    );
+                }
+            }
+        }
+
+        let synth_seed = loader.synthetic_seed().unwrap_or(0);
+        let store = if has_any_host {
+            for (key, shape) in &all_shapes {
+                if !host_map.contains_key(key) {
+                    let idx = all_indices.get(key).copied().unwrap_or(0);
+                    let vals = synthetic_flash_values(key, idx, shape.iter().product(), synth_seed);
+                    host_map.insert(
+                        key.clone(),
+                        encode_f32_slice(&vals, act_dtype).map_err(map_author_err)?,
+                    );
+                }
+            }
+            FlashBaseStore::Memory(host_map)
+        } else {
+            FlashBaseStore::Synthetic {
+                shapes: all_shapes.clone(),
+                indices: all_indices,
+                seed: synth_seed,
+            }
+        };
+
+        Self::from_store(engine, config.clone(), all_shapes, store, act_dtype)
+    }
+
+    /// Load directly from a live TensorFS [`Checkpoint`] component (`"flash"`).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        act_dtype: DType,
+    ) -> Result<Self> {
+        let comp = checkpoint
+            .component(component)
+            .map_err(|e| Error::Weights(format!("checkpoint missing `{component}` component: {e}")))?;
+        let config = FlashVsrConfig::from_component(comp)?;
+        let (shared_list, blocks_list) = derive_flash_manifest_from_author_forward(&config)?;
+
+        let mut dtypes = BTreeMap::new();
+        for t in &comp.tensors {
+            let dt = match t.dtype {
+                CozyDtype::F32 => DType::F32,
+                CozyDtype::F16 => DType::Fp16,
+                _ => DType::Bf16,
+            };
+            dtypes.insert(t.key.clone(), dt);
+        }
+
+        let mut shapes = BTreeMap::new();
+        for (k, s) in shared_list
+            .into_iter()
+            .chain(blocks_list.into_iter().flatten())
+        {
+            if !dtypes.contains_key(&k) {
+                return Err(Error::Weights(format!(
+                    "FlashVSR component `{component}` missing required tensor `{k}`"
+                )));
+            }
+            shapes.insert(k, s);
+        }
+
+        let store = FlashBaseStore::Checkpoint {
+            checkpoint,
+            component: component.to_owned(),
+            dtypes,
+        };
+        Self::from_store(engine, config, shapes, store, act_dtype)
+    }
+
+    /// Construct a deterministic synthetic `FlashVsr` instance for offline & parity testing.
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: &FlashVsrConfig,
+        seed: u64,
+        act_dtype: DType,
+    ) -> Result<Self> {
+        config.validate()?;
+        let (shared_list, blocks_list) = derive_flash_manifest_from_author_forward(config)?;
+        let mut shapes = BTreeMap::new();
+        let mut indices = BTreeMap::new();
+        for (idx, (k, s)) in shared_list
+            .into_iter()
+            .chain(blocks_list.into_iter().flatten())
+            .enumerate()
+        {
+            shapes.insert(k.clone(), s);
+            indices.insert(k, idx);
+        }
+        Self::from_store(
+            engine,
+            config.clone(),
+            shapes.clone(),
+            FlashBaseStore::Synthetic {
+                shapes,
+                indices,
+                seed,
+            },
+            act_dtype,
+        )
+    }
+
+    fn from_store(
+        engine: Arc<Engine>,
+        config: FlashVsrConfig,
+        shapes: BTreeMap<String, Vec<usize>>,
+        store: FlashBaseStore,
+        act_dtype: DType,
+    ) -> Result<Self> {
+        let encoding = encoding_for_dtype(act_dtype)?;
+        let mut resolver = MemoryWeightResolver::new();
+        for (key, shape) in &shapes {
+            resolver
+                .insert_shaped(WeightSlot::DEFAULT, key, shape.clone(), encoding)
+                .map_err(map_author_err)?;
+        }
+
+        let source = Arc::new(FlashWeightSource {
+            store,
+            target_dtype: act_dtype,
+        });
+        let video_type_emb_bytes = source
+            .load_weight_bytes(WeightSlot::DEFAULT, "video_type_embedding")
+            .map_err(map_exec_err)?;
+        let cond_type_emb_bytes = source
+            .load_weight_bytes(WeightSlot::DEFAULT, "condition_type_embedding")
+            .map_err(map_exec_err)?;
+
+        let use_macro_tiling = engine.is_cuda();
+        let hw_budget = default_hw_budget(&engine, None);
+        let mut backend = CudaExecBackend::with_config(
+            engine,
+            LiveBackendConfig {
+                enable_cuda_graphs: use_macro_tiling,
+                oom_limit_bytes: None,
+            },
+        );
+        backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
 
         Ok(Self {
-            config: config.clone(),
-            shared,
-            blocks,
+            config,
+            act_dtype,
+            use_macro_tiling,
+            hw_budget,
+            resolver,
+            backend,
+            plan_cache: HashMap::new(),
+            video_type_emb_bytes,
+            cond_type_emb_bytes,
+            last_residency_modes: Vec::new(),
+            last_step_downs: 0,
+            plan_cache_hits: 0,
+            plan_cache_misses: 0,
         })
     }
 
-    /// Prime one keyframe latent `[B, condition_channels, h, w]` through all `FlashVSR` blocks,
-    /// returning its persistent normalized, unrotated [`FlashCondition`] K/V pairs.
-    pub fn condition(&mut self, ctx: &mut StepCtx, latent: &Tensor) -> Result<FlashCondition> {
-        latent.validate_live()?;
-        if latent.ndim() != 4 {
-            return Err(Error::Config(format!(
-                "FlashVsr::condition expects 4D [B, C, H, W] latent, got {:?}",
-                latent.shape()
-            )));
+    pub fn build_resolver(&self) -> MemoryWeightResolver {
+        self.resolver.clone()
+    }
+
+    pub fn with_hw_budget(mut self, hw_budget: HardwareBudget) -> Self {
+        self.hw_budget = hw_budget;
+        self.plan_cache.clear();
+        self
+    }
+
+    pub fn set_oom_limit_bytes(&mut self, limit: Option<u64>) {
+        self.backend.config_mut().oom_limit_bytes = limit;
+    }
+
+    pub fn drain_ephemeral(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    pub fn backend_stats(&self) -> &LiveBackendStats {
+        self.backend.stats()
+    }
+
+    #[inline]
+    pub fn last_residency_modes(&self) -> &[ResidencyMode] {
+        &self.last_residency_modes
+    }
+
+    #[inline]
+    pub fn last_step_downs(&self) -> usize {
+        self.last_step_downs
+    }
+
+    #[inline]
+    pub fn cached_plan_count(&self) -> usize {
+        self.plan_cache.len()
+    }
+
+    #[inline]
+    pub fn plan_cache_hits(&self) -> u64 {
+        self.plan_cache_hits
+    }
+
+    #[inline]
+    pub fn plan_cache_misses(&self) -> u64 {
+        self.plan_cache_misses
+    }
+
+    #[inline]
+    pub fn act_dtype(&self) -> DType {
+        self.act_dtype
+    }
+
+    fn run_cached_multi(
+        &mut self,
+        key: FlashPlanKey,
+        record_fn: impl FnOnce(&MemoryWeightResolver, DType) -> AuthorResult<OpGraph>,
+        input_payloads: Vec<Vec<u8>>,
+        allow_graph_capture: bool,
+    ) -> std::result::Result<Vec<Vec<u8>>, FlashRunErr> {
+        if self.plan_cache.contains_key(&key) {
+            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
+        } else {
+            self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
+            let graph = record_fn(&self.resolver, self.act_dtype)
+                .map_err(|e| FlashRunErr::Other(map_author_err(e)))?;
+            let ladder =
+                compile_plan_for(&graph, &self.backend, &self.hw_budget).map_err(|e| match e {
+                    PlanError::InfeasibleFloor { .. } => FlashRunErr::NeedPerBlock(map_plan_err(e)),
+                    other => FlashRunErr::Other(map_plan_err(other)),
+                })?;
+            self.plan_cache.insert(key.clone(), (graph, ladder));
         }
-        let (batch, c, h, w) = (latent.dim(0)?, latent.dim(1)?, latent.dim(2)?, latent.dim(3)?);
+
+        let (graph, ladder) = self.plan_cache.get(&key).expect("plan just cached");
+        if graph.inputs.len() != input_payloads.len() {
+            return Err(FlashRunErr::Other(Error::Config(format!(
+                "FlashVSR graph input count mismatch: expected {}, got {}",
+                graph.inputs.len(),
+                input_payloads.len()
+            ))));
+        }
+        let mut inputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
+        for (&val_id, bytes) in graph.inputs.iter().zip(input_payloads.into_iter()) {
+            inputs.insert(val_id, bytes);
+        }
+
+        let (exec_out, receipt) = execute_plan_with_stepdown(
+            &mut self.backend,
+            graph,
+            ladder,
+            &inputs,
+            allow_graph_capture,
+        )
+        .map_err(|e| match e {
+            ExecError::LadderExhausted { .. } | ExecError::OutOfMemory { .. } => {
+                FlashRunErr::NeedPerBlock(map_exec_err(e))
+            }
+            other => FlashRunErr::Other(map_exec_err(other)),
+        })?;
+
+        self.last_residency_modes.push(receipt.winning_mode);
+        self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
+        let mut outs = Vec::with_capacity(graph.outputs.len());
+        for &out_id in &graph.outputs {
+            let bytes = exec_out.outputs.get(&out_id).cloned().ok_or_else(|| {
+                FlashRunErr::Other(Error::Kernel(format!("FlashVSR missing output {out_id}")))
+            })?;
+            outs.push(bytes);
+        }
+        Ok(outs)
+    }
+
+    /// Prime one keyframe latent `[B, condition_channels, h, w]` through all `FlashVSR` blocks,
+    /// returning its normalized, unrotated [`FlashCondition`] K/V pairs.
+    pub fn condition(
+        &mut self,
+        latent_nchw_f32: &[f32],
+        shape: [usize; 4],
+    ) -> Result<FlashCondition> {
+        let [batch, c, h, w] = shape;
         if batch == 0 || h == 0 || w == 0 {
             return Err(Error::Config(format!(
-                "FlashVsr::condition requires positive batch/height/width, got {:?}",
-                latent.shape()
+                "FlashVsr::condition requires positive batch/height/width, got {shape:?}"
             )));
         }
         if c != self.config.condition_channels {
@@ -466,423 +1398,125 @@ impl FlashVsr {
                 self.config.condition_channels
             )));
         }
-        let tokens = h
-            .checked_mul(w)
-            .ok_or_else(|| Error::Config("FlashVsr::condition h * w overflow".into()))?;
-        let dtype = latent.dtype();
-        let dim = self.config.dim;
-
-        let cond_kv = ctx.scope_mut(|cond_ctx| {
-            let mut x = cond_ctx.alloc([batch, tokens, dim], dtype)?;
-            self.shared.with_pinned(cond_ctx, |shared| {
-                let encoded = shared.condition_encoder.forward(cond_ctx, latent)?;
-                let typed = add_broadcast_token_bias(
-                    cond_ctx,
-                    &encoded,
-                    shared.condition_type_embedding.as_tensor(),
-                )?;
-                nn::copy_into(cond_ctx, &typed, &mut x)
-            })?;
-
-            let rope = build_flash_rope_table(
-                cond_ctx,
-                self.config.rope_spans,
-                self.config.rope_theta,
-                h,
-                w,
-                &[0],
-            )?;
-            let cond_windows = [self.config.cond_window];
-            let mut cond_kv: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.depth);
-
-            self.blocks.for_each(cond_ctx, None, |s, _idx, block| {
-                s.scope(|bs| {
-                    let h_norm = block.attention_norm.forward(bs, &x)?;
-                    let (mut q, mut k, v) = block.attention.project(bs, &h_norm, true)?;
-                    // Persist unrotated normalized (k, v) before applying RoPE.
-                    cond_kv.push((persist_tensor(bs, &k)?, persist_tensor(bs, &v)?));
-
-                    rope.apply_in_place(bs, &mut q, None)?;
-                    rope.apply_in_place(bs, &mut k, None)?;
-                    let y = local_attention(bs, &q, &k, &v, h, w, &cond_windows)?;
-                    let attn_out = block.attention.out_proj(bs, &y)?;
-                    nn::add_in_place(bs, &mut x, &attn_out)?;
-
-                    let ff_in = block.feed_forward_norm.forward(bs, &x)?;
-                    let ff_out = block.feed_forward.forward(bs, &ff_in)?;
-                    nn::add_in_place(bs, &mut x, &ff_out)?;
-                    Ok(())
-                })
-            })?;
-
-            Ok(cond_kv)
-        })?;
-
-        Ok(FlashCondition {
-            id: NEXT_FLASH_CONDITION_ID.fetch_add(1, Ordering::Relaxed),
-            kv: cond_kv,
-            height: h,
-            width: w,
-        })
-    }
-
-    /// Prime one keyframe latent `[B, condition_channels, h, w]` through all `FlashVSR` blocks
-    /// using a reusable [`FlashConditionCache`] (fixed-VA persistent `x`, `out_kv`, cached 3D
-    /// RoPE, and `StepGraph` CUDA graph capture/replay across keyframes & warm requests).
-    pub fn condition_cached(
-        &mut self,
-        ctx: &mut StepCtx,
-        latent: &Tensor,
-        cache: &mut FlashConditionCache,
-    ) -> Result<FlashCondition> {
-        latent.validate_live()?;
-        if latent.ndim() != 4 {
+        if latent_nchw_f32.len() != batch * c * h * w {
             return Err(Error::Config(format!(
-                "FlashVsr::condition_cached expects 4D [B, C, H, W] latent, got {:?}",
-                latent.shape()
-            )));
-        }
-        let (batch, c, h, w) = (latent.dim(0)?, latent.dim(1)?, latent.dim(2)?, latent.dim(3)?);
-        if batch == 0 || h == 0 || w == 0 {
-            return Err(Error::Config(format!(
-                "FlashVsr::condition_cached requires positive batch/height/width, got {:?}",
-                latent.shape()
-            )));
-        }
-        if c != self.config.condition_channels {
-            return Err(Error::Config(format!(
-                "FlashVsr::condition_cached latent channels {c} != configured {}",
-                self.config.condition_channels
-            )));
-        }
-        let _tokens = h
-            .checked_mul(w)
-            .ok_or_else(|| Error::Config("FlashVsr::condition_cached h * w overflow".into()))?;
-        let dtype = latent.dtype();
-        let dim = self.config.dim;
-
-        let key = FlashConditionKey { batch, h, w, dtype };
-        cache.ensure_state(ctx, &self.config, key)?;
-        let state = cache
-            .state
-            .as_mut()
-            .expect("FlashConditionState ensured above");
-
-        // 1. Encode keyframe latent into fixed-VA `state.x` inside a bounded scratch scope so
-        //    the scratch cursor entering `for_each_with_geometry` is invariant across calls.
-        self.shared.with_pinned(ctx, |shared| {
-            ctx.scope(|s| {
-                let encoded = shared.condition_encoder.forward(s, latent)?;
-                let typed = add_broadcast_token_bias(
-                    s,
-                    &encoded,
-                    shared.condition_type_embedding.as_tensor(),
-                )?;
-                nn::copy_into(s, &typed, &mut state.x)
-            })
-        })?;
-
-        // 2. Execute all `depth` blocks through `StepGraph` over fixed-VA `state.x` & `state.out_kv`.
-        let cond_windows = [self.config.cond_window];
-        let arena_id = ctx.scratch().arena_id();
-        let geom = geometry_hash(&[
-            (arena_id & 0xffff_ffff) as usize,
-            (arena_id >> 32) as usize,
-            ctx.scratch().capacity_bytes(),
-            ctx.scratch().cursor(),
-            batch,
-            h,
-            w,
-            dim,
-            self.config.depth,
-        ]);
-
-        let state_x = &mut state.x;
-        let out_kv = &mut state.out_kv;
-        let rope = &state.rope;
-        let graph = &mut state.graph;
-
-        self.blocks
-            .for_each_with_geometry(ctx, geom, Some(graph), |s, block_idx, block| {
-                s.scope(|bs| {
-                    let h_norm = block.attention_norm.forward(bs, state_x)?;
-                    let (mut q, mut k, v) = block.attention.project(bs, &h_norm, true)?;
-                    // Copy unrotated normalized `(k, v)` into fixed-VA `out_kv` (zero alloc inside graph).
-                    nn::copy_into(bs, &k, &mut out_kv[block_idx].0)?;
-                    nn::copy_into(bs, &v, &mut out_kv[block_idx].1)?;
-
-                    rope.apply_in_place(bs, &mut q, None)?;
-                    rope.apply_in_place(bs, &mut k, None)?;
-                    let y = local_attention(bs, &q, &k, &v, h, w, &cond_windows)?;
-                    let attn_out = block.attention.out_proj(bs, &y)?;
-                    nn::add_in_place(bs, state_x, &attn_out)?;
-
-                    let ff_in = block.feed_forward_norm.forward(bs, state_x)?;
-                    let ff_out = block.feed_forward.forward(bs, &ff_in)?;
-                    nn::add_in_place(bs, state_x, &ff_out)?;
-                    Ok(())
-                })
-            })?;
-
-        // 3. Copy fixed-VA `state.out_kv` into independent persistent `FlashCondition` tensors
-        //    outside graph capture so `start_cond` and `end_cond` coexist safely.
-        let mut cond_kv: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.depth);
-        for (k, v) in &state.out_kv {
-            cond_kv.push((persist_tensor(ctx, k)?, persist_tensor(ctx, v)?));
-        }
-
-        Ok(FlashCondition {
-            id: NEXT_FLASH_CONDITION_ID.fetch_add(1, Ordering::Relaxed),
-            kv: cond_kv,
-            height: h,
-            width: w,
-        })
-    }
-
-    /// Execute one streaming frame decode using a reusable [`FlashDecodeCache`] (fixed-VA
-    /// persistent buffers, cached 3D RoPE tables, zero per-frame `cuMemAlloc`/`cuMemFree`
-    /// history churn, and `StepGraph` CUDA graph capture/replay across frames `1..N`).
-    ///
-    /// Returns `(upscaled_4x [B, 3, 4*H, 4*W], next_hist_frames)`. Pass `prev_state_key` from the
-    /// prior frame in the same streaming window (or `None` at window start) so the prior frame's
-    /// history K/V is copied directly via async D2D into fixed-VA `hist_in_kv`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn decode_cached(
-        &mut self,
-        ctx: &mut StepCtx,
-        frame: &Tensor,
-        start: &FlashCondition,
-        end: &FlashCondition,
-        hist_frames: usize,
-        prev_key: Option<FlashDecodeKey>,
-        cache: &mut FlashDecodeCache,
-    ) -> Result<(Tensor, usize, FlashDecodeKey)> {
-        frame.validate_live()?;
-        if frame.ndim() != 4 {
-            return Err(Error::Config(format!(
-                "FlashVsr::decode_cached expects 4D [B, 3, H, W] frame, got {:?}",
-                frame.shape()
-            )));
-        }
-        let (batch, c, h, w) = (frame.dim(0)?, frame.dim(1)?, frame.dim(2)?, frame.dim(3)?);
-        if batch == 0 || c != 3 {
-            return Err(Error::Config(format!(
-                "FlashVsr::decode_cached expects [B>=1, 3, H, W] frame, got {:?}",
-                frame.shape()
-            )));
-        }
-        if h == 0
-            || w == 0
-            || !h.is_multiple_of(FLASH_ENCODER_SCALE)
-            || !w.is_multiple_of(FLASH_ENCODER_SCALE)
-        {
-            return Err(Error::Config(format!(
-                "FlashVsr::decode_cached frame spatial dims ({h}, {w}) must be positive multiples of {FLASH_ENCODER_SCALE}"
-            )));
-        }
-        let th = h / FLASH_ENCODER_SCALE;
-        let tw = w / FLASH_ENCODER_SCALE;
-        let tokens = th
-            .checked_mul(tw)
-            .ok_or_else(|| Error::Config("FlashVsr::decode_cached th * tw overflow".into()))?;
-        if start.num_blocks() != self.config.depth
-            || end.num_blocks() != self.config.depth
-            || start.height() != th
-            || start.width() != tw
-            || end.height() != th
-            || end.width() != tw
-        {
-            return Err(Error::Config(format!(
-                "FlashVsr::decode_cached condition mismatch: expected depth={} grid=({th},{tw})",
-                self.config.depth,
+                "FlashVsr::condition len {} != shape {shape:?}",
+                latent_nchw_f32.len()
             )));
         }
 
-        let dtype = frame.dtype();
-        let dim = self.config.dim;
-        let keep_hist = self.config.history_frames;
-        let next_hist_frames = (hist_frames + 1).min(keep_hist);
-        let key = FlashDecodeKey {
-            batch,
-            th,
-            tw,
-            hist_frames,
-            dtype,
+        self.last_residency_modes.clear();
+        self.last_step_downs = 0;
+
+        let cfg = self.config.clone();
+        let use_macro = self.use_macro_tiling;
+        let lat_bytes = encode_f32_slice(latent_nchw_f32, self.act_dtype).map_err(map_author_err)?;
+        let conv_outs = self
+            .run_cached_multi(
+                FlashPlanKey::CondConv { batch, h, w },
+                |res, dt| record_flash_cond_conv_graph(&cfg, batch, h, w, dt, res),
+                vec![lat_bytes],
+                false,
+            )
+            .map_err(FlashRunErr::into_err)?;
+        let conv_f32 = decode_f32_slice(&conv_outs[0], self.act_dtype).map_err(map_author_err)?;
+        let proj_nhwc = nchw_to_bnd_f32(&conv_f32, batch, cfg.dim, h * w);
+        let proj_bytes = encode_f32_slice(&proj_nhwc, self.act_dtype).map_err(map_author_err)?;
+
+        let (cos_f32, sin_f32) =
+            build_flash_rope_cos_sin(cfg.rope_spans, cfg.rope_theta, h, w, &[0])?;
+        let cos_bytes = encode_f32_slice(&cos_f32, DType::F32).map_err(map_author_err)?;
+        let sin_bytes = encode_f32_slice(&sin_f32, DType::F32).map_err(map_author_err)?;
+
+        let cond_kv = match self.run_cached_multi(
+            FlashPlanKey::ConditionAll { batch, h, w },
+            |res, dt| {
+                record_flash_condition_blocks_graph(&cfg, batch, h, w, dt, use_macro, res)
+            },
+            vec![
+                proj_bytes.clone(),
+                self.cond_type_emb_bytes.clone(),
+                cos_bytes.clone(),
+                sin_bytes.clone(),
+            ],
+            true,
+        ) {
+            Ok(outs) => {
+                let mut kv = Vec::with_capacity(cfg.depth);
+                let mut it = outs.into_iter();
+                for _ in 0..cfg.depth {
+                    kv.push((it.next().expect("k"), it.next().expect("v")));
+                }
+                kv
+            }
+            Err(FlashRunErr::NeedPerBlock(_)) => {
+                self.backend.drain_and_release_ephemeral();
+                let mut x_bytes = proj_bytes;
+                let mut kv = Vec::with_capacity(cfg.depth);
+                for idx in 0..cfg.depth {
+                    let mut payloads = vec![x_bytes, cos_bytes.clone(), sin_bytes.clone()];
+                    if idx == 0 {
+                        payloads.push(self.cond_type_emb_bytes.clone());
+                    }
+                    let mut outs = self
+                        .run_cached_multi(
+                            FlashPlanKey::ConditionBlock {
+                                block_idx: idx,
+                                batch,
+                                h,
+                                w,
+                            },
+                            |res, dt| {
+                                record_flash_cond_single_block_graph(
+                                    &cfg, idx, batch, h, w, dt, use_macro, res,
+                                )
+                            },
+                            payloads,
+                            true,
+                        )
+                        .map_err(FlashRunErr::into_err)?;
+                    let v = outs.pop().expect("v");
+                    let k = outs.pop().expect("k");
+                    x_bytes = outs.pop().expect("x_next");
+                    kv.push((k, v));
+                }
+                kv
+            }
+            Err(err) => return Err(err.into_err()),
         };
 
-        // Ensure fixed-VA persistent state exists for this `(batch, th, tw, hist_frames, dtype)`.
-        cache.ensure_state(ctx, &self.config, key, next_hist_frames)?;
-
-        // Copy prior frame's `hist_out_kv` -> current `hist_in_kv` with ZERO `cuMemAlloc` churn.
-        if hist_frames > 0 {
-            let pk = prev_key.ok_or_else(|| {
-                Error::Config("FlashVsr::decode_cached hist_frames > 0 requires prev_key".into())
-            })?;
-            cache.transfer_history(ctx, pk, key)?;
-        }
-
-        let state = cache
-            .states
-            .get_mut(&key)
-            .expect("FlashDecodeState ensured above");
-
-        // Copy endpoint conditions only when `(start, end)` change (once per 16-frame window!).
-        if state.loaded_cond_ids != Some((start.id(), end.id())) {
-            for i in 0..self.config.depth {
-                let (sk, sv) = start.kv(i)?;
-                let (ek, ev) = end.kv(i)?;
-                nn::copy_into(ctx, sk, &mut state.start_kv[i].0)?;
-                nn::copy_into(ctx, sv, &mut state.start_kv[i].1)?;
-                nn::copy_into(ctx, ek, &mut state.end_kv[i].0)?;
-                nn::copy_into(ctx, ev, &mut state.end_kv[i].1)?;
-            }
-            state.loaded_cond_ids = Some((start.id(), end.id()));
-        }
-
-        // 1. Encode LR frame -> fixed-VA `state.x`.
-        self.shared.with_pinned(ctx, |shared| {
-            ctx.scope(|s| {
-                let (encoded, enc_th, enc_tw) = shared.lr_encoder.forward(s, frame)?;
-                if enc_th != th || enc_tw != tw {
-                    return Err(Error::Config(format!(
-                        "FlashVsr::decode_cached lr_encoder grid ({enc_th}, {enc_tw}) != ({th}, {tw})"
-                    )));
-                }
-                let typed = add_broadcast_token_bias(
-                    s,
-                    &encoded,
-                    shared.video_type_embedding.as_tensor(),
-                )?;
-                nn::copy_into(s, &typed, &mut state.x)
-            })
-        })?;
-
-        // 2. Run all `depth` transformer blocks through `StepGraph` over fixed-VA persistent state.
-        let mut windows: Vec<SpatialWindow> = Vec::with_capacity(2 + hist_frames + 1);
-        windows.push(self.config.cond_window);
-        windows.push(self.config.cond_window);
-        for _ in 0..=hist_frames {
-            windows.push(self.config.video_window);
-        }
-        let arena_id = ctx.scratch().arena_id();
-        let geom = geometry_hash(&[
-            (arena_id & 0xffff_ffff) as usize,
-            (arena_id >> 32) as usize,
-            ctx.scratch().capacity_bytes(),
-            ctx.scratch().cursor(),
-            batch,
-            th,
-            tw,
-            hist_frames,
-            dim,
-            self.config.depth,
-        ]);
-
-        let state_x = &mut state.x;
-        let start_kv = &state.start_kv;
-        let end_kv = &state.end_kv;
-        let hist_in_kv = &state.hist_in_kv;
-        let hist_out_kv = &mut state.hist_out_kv;
-        let q_rope = &state.q_rope;
-        let k_rope = &state.k_rope;
-        let graph = &mut state.graph;
-
-        self.blocks
-            .for_each_with_geometry(ctx, geom, Some(graph), |s, block_idx, block| {
-                s.scope(|bs| {
-                    let h_norm = block.attention_norm.forward(bs, state_x)?;
-                    let (mut q, k_cur, v_cur) = block.attention.project(bs, &h_norm, false)?;
-
-                    let (k_vid, v_vid) = if hist_frames > 0 {
-                        let (ref hk, ref hv) = hist_in_kv[block_idx];
-                        (nn::cat(bs, &[hk, &k_cur], 1)?, nn::cat(bs, &[hv, &v_cur], 1)?)
-                    } else {
-                        (k_cur, v_cur)
-                    };
-
-                    if next_hist_frames > 0 {
-                        let keep_tokens = next_hist_frames * tokens;
-                        let vid_len = k_vid.dim(1)?;
-                        let start_tok = vid_len - keep_tokens;
-                        let k_tail = k_vid.narrow(1, start_tok, keep_tokens)?;
-                        let v_tail = v_vid.narrow(1, start_tok, keep_tokens)?;
-                        nn::copy_into(bs, &k_tail, &mut hist_out_kv[block_idx].0)?;
-                        nn::copy_into(bs, &v_tail, &mut hist_out_kv[block_idx].1)?;
-                    }
-
-                    let (ref sk, ref sv) = start_kv[block_idx];
-                    let (ref ek, ref ev) = end_kv[block_idx];
-                    let mut k_all = nn::cat(bs, &[sk, ek, &k_vid], 1)?;
-                    let v_all = nn::cat(bs, &[sv, ev, &v_vid], 1)?;
-
-                    q_rope.apply_in_place(bs, &mut q, None)?;
-                    k_rope.apply_in_place(bs, &mut k_all, None)?;
-
-                    let y = local_attention(bs, &q, &k_all, &v_all, th, tw, &windows)?;
-                    let attn_out = block.attention.out_proj(bs, &y)?;
-                    nn::add_in_place(bs, state_x, &attn_out)?;
-
-                    let ff_in = block.feed_forward_norm.forward(bs, state_x)?;
-                    let ff_out = block.feed_forward.forward(bs, &ff_in)?;
-                    nn::add_in_place(bs, state_x, &ff_out)?;
-                    Ok(())
-                })
-            })?;
-
-        // 3. Residual output head: GPU bicubic_4x(frame) + pixel_shuffle_2d(residual, 16).
-        let scale = self.config.upscale_factor;
-        let shuffle = self.config.shuffle_factor()?;
-        let res_channels = self.config.residual_out_channels()?;
-        let out_h = h
-            .checked_mul(scale)
-            .ok_or_else(|| Error::Config("FlashVsr output height overflow".into()))?;
-        let out_w = w
-            .checked_mul(scale)
-            .ok_or_else(|| Error::Config("FlashVsr output width overflow".into()))?;
-
-        let upscaled = self.shared.with_pinned(ctx, |shared| {
-            ctx.scoped_out([batch, 3, out_h, out_w], dtype, |s, out| {
-                let sp = nn::silu(s, &shared.spatial_head.forward(s, &state.x)?)?;
-                let res_tok = shared.residual_projection.forward(s, &sp)?;
-                let res_nchw = nn::contiguous(s, &res_tok.transpose(1, 2)?)?
-                    .view([batch, res_channels, th, tw])?;
-                let residual = nn::pixel_shuffle_2d(s, &res_nchw, shuffle)?;
-                let mut bicubic = nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?;
-                nn::add_in_place(s, &mut bicubic, &residual)?;
-                nn::copy_into(s, &bicubic, out)
-            })
-            .map(|t| t.with_layout(Layout::Nchw))
-        })?;
-
-        Ok((upscaled, next_hist_frames, key))
+        Ok(FlashCondition {
+            id: NEXT_FLASH_CONDITION_ID.fetch_add(1, Ordering::Relaxed),
+            kv: cond_kv,
+            height: h,
+            width: w,
+            act_dtype: self.act_dtype,
+        })
     }
 
     /// Upscale one low-resolution frame `[B, 3, H, W]` (`H, W` positive multiples of 4) by
     /// `upscale_factor` (`4×`), conditioned on endpoint keyframes `(start, end)` and previous
     /// frame `history`.
     ///
-    /// Output is `interpolate_2d_bicubic(frame, 4×) + pixel_shuffle_2d(residual, 16)` in
-    /// `[B, 3, H * 4, W * 4]`, paired with the updated [`FlashHistory`] for the next frame.
+    /// Returns `(upscaled_4x_nchw_f32 [B, 3, 4*H, 4*W], next_history)`.
     pub fn decode(
         &mut self,
-        ctx: &mut StepCtx,
-        frame: &Tensor,
+        frame_nchw_f32: &[f32],
+        shape: [usize; 4],
         start: &FlashCondition,
         end: &FlashCondition,
         history: &FlashHistory,
-    ) -> Result<(Tensor, FlashHistory)> {
-        frame.validate_live()?;
-        if frame.ndim() != 4 {
-            return Err(Error::Config(format!(
-                "FlashVsr::decode expects 4D [B, 3, H, W] frame, got {:?}",
-                frame.shape()
-            )));
-        }
-        let (batch, c, h, w) = (frame.dim(0)?, frame.dim(1)?, frame.dim(2)?, frame.dim(3)?);
+    ) -> Result<(Vec<f32>, FlashHistory)> {
+        let [batch, c, h, w] = shape;
         if batch == 0 || c != 3 {
             return Err(Error::Config(format!(
-                "FlashVsr::decode expects [B>=1, 3, H, W] frame, got {:?}",
-                frame.shape()
+                "FlashVsr::decode expects [B>=1, 3, H, W] frame, got {shape:?}"
+            )));
+        }
+        if frame_nchw_f32.len() != batch * c * h * w {
+            return Err(Error::Config(format!(
+                "FlashVsr::decode frame len {} != shape {shape:?}",
+                frame_nchw_f32.len()
             )));
         }
         if h == 0
@@ -896,9 +1530,7 @@ impl FlashVsr {
         }
         let th = h / FLASH_ENCODER_SCALE;
         let tw = w / FLASH_ENCODER_SCALE;
-        let tokens = th
-            .checked_mul(tw)
-            .ok_or_else(|| Error::Config("FlashVsr::decode th * tw overflow".into()))?;
+        let n = th * tw;
         if start.num_blocks() != self.config.depth
             || end.num_blocks() != self.config.depth
             || start.height() != th
@@ -907,154 +1539,185 @@ impl FlashVsr {
             || end.width() != tw
         {
             return Err(Error::Config(format!(
-                "FlashVsr::decode condition mismatch: expected depth={} grid=({th},{tw}), got start=(depth={},grid=({},{})) end=(depth={},grid=({},{}))",
-                self.config.depth,
-                start.num_blocks(),
-                start.height(),
-                start.width(),
-                end.num_blocks(),
-                end.height(),
-                end.width()
+                "FlashVsr::decode condition mismatch: expected depth={} grid=({th},{tw})",
+                self.config.depth
             )));
         }
         if !history.is_empty()
             && (history.kv.len() != self.config.depth || history.grid() != (th, tw))
         {
             return Err(Error::Config(format!(
-                "FlashVsr::decode history mismatch: expected depth={} grid=({th},{tw}), got depth={} grid={:?}",
-                self.config.depth,
-                history.kv.len(),
-                history.grid()
+                "FlashVsr::decode history mismatch: expected depth={} grid=({th},{tw})",
+                self.config.depth
             )));
         }
 
-        let dtype = frame.dtype();
-        let dim = self.config.dim;
+        self.last_residency_modes.clear();
+        self.last_step_downs = 0;
+
+        let cfg = self.config.clone();
+        let use_macro = self.use_macro_tiling;
         let hist_frames = history.frames();
-        let keep_hist = self.config.history_frames;
+        let next_hist_frames = (hist_frames + 1).min(cfg.history_frames);
 
-        // 1. Encode LR frame -> [B, th*tw, dim] + video_type_embedding.
-        let mut x = ctx.alloc([batch, tokens, dim], dtype)?;
-        self.shared.with_pinned(ctx, |shared| {
-            let (encoded, enc_th, enc_tw) = shared.lr_encoder.forward(ctx, frame)?;
-            if enc_th != th || enc_tw != tw {
-                return Err(Error::Config(format!(
-                    "FlashVsr::decode lr_encoder grid ({enc_th}, {enc_tw}) != ({th}, {tw})"
-                )));
-            }
-            let typed = add_broadcast_token_bias(
-                ctx,
-                &encoded,
-                shared.video_type_embedding.as_tensor(),
-            )?;
-            nn::copy_into(ctx, &typed, &mut x)
-        })?;
+        // 1. LR encoder conv stack (`layers.{0, 2, 4, 6}` NCHW -> NHWC).
+        let frame_bytes = encode_f32_slice(frame_nchw_f32, self.act_dtype).map_err(map_author_err)?;
+        let lr_outs = self
+            .run_cached_multi(
+                FlashPlanKey::LrConv { batch, h, w },
+                |res, dt| record_flash_lr_conv_graph(&cfg, batch, h, w, dt, res),
+                vec![frame_bytes],
+                false,
+            )
+            .map_err(FlashRunErr::into_err)?;
+        let lr_f32 = decode_f32_slice(&lr_outs[0], self.act_dtype).map_err(map_author_err)?;
+        let lr_nhwc = nchw_to_bnd_f32(&lr_f32, batch, cfg.dim, n);
+        let lr_nhwc_bytes = encode_f32_slice(&lr_nhwc, self.act_dtype).map_err(map_author_err)?;
 
-        // 2. Build 3D RoPE tables: q at [0]; k at [0, 0, -hist_frames, ..., -1, 0].
-        let q_rope = build_flash_rope_table(
-            ctx,
-            self.config.rope_spans,
-            self.config.rope_theta,
-            th,
-            tw,
-            &[0],
-        )?;
-        let mut k_frame_indices: Vec<isize> = Vec::with_capacity(2 + hist_frames + 1);
-        k_frame_indices.push(0);
-        k_frame_indices.push(0);
+        // 2. Build 3D RoPE tables: q at `[0]`; k at `[0, 0, -hist_frames, ..., -1, 0]`.
+        let (q_cos_f32, q_sin_f32) =
+            build_flash_rope_cos_sin(cfg.rope_spans, cfg.rope_theta, th, tw, &[0])?;
+        let mut k_indices = Vec::with_capacity(2 + hist_frames + 1);
+        k_indices.push(0);
+        k_indices.push(0);
         for t in -(hist_frames as isize)..=0 {
-            k_frame_indices.push(t);
+            k_indices.push(t);
         }
-        let k_rope = build_flash_rope_table(
-            ctx,
-            self.config.rope_spans,
-            self.config.rope_theta,
-            th,
-            tw,
-            &k_frame_indices,
-        )?;
+        let (k_cos_f32, k_sin_f32) =
+            build_flash_rope_cos_sin(cfg.rope_spans, cfg.rope_theta, th, tw, &k_indices)?;
+        let q_cos_bytes = encode_f32_slice(&q_cos_f32, DType::F32).map_err(map_author_err)?;
+        let q_sin_bytes = encode_f32_slice(&q_sin_f32, DType::F32).map_err(map_author_err)?;
+        let k_cos_bytes = encode_f32_slice(&k_cos_f32, DType::F32).map_err(map_author_err)?;
+        let k_sin_bytes = encode_f32_slice(&k_sin_f32, DType::F32).map_err(map_author_err)?;
 
-        let mut windows: Vec<SpatialWindow> = Vec::with_capacity(2 + hist_frames + 1);
-        windows.push(self.config.cond_window);
-        windows.push(self.config.cond_window);
-        for _ in 0..=hist_frames {
-            windows.push(self.config.video_window);
+        // 3. Run ONE fused 10-block + head `OpGraph` (with automatic per-block fallback under tight VRAM).
+        let mut payloads = vec![
+            lr_nhwc_bytes.clone(),
+            self.video_type_emb_bytes.clone(),
+            q_cos_bytes.clone(),
+            q_sin_bytes.clone(),
+            k_cos_bytes.clone(),
+            k_sin_bytes.clone(),
+        ];
+        for idx in 0..cfg.depth {
+            let (sk, sv) = start.kv(idx)?;
+            let (ek, ev) = end.kv(idx)?;
+            payloads.push(sk.to_vec());
+            payloads.push(sv.to_vec());
+            payloads.push(ek.to_vec());
+            payloads.push(ev.to_vec());
+            if hist_frames > 0 {
+                let (hk, hv) = history.kv(idx)?;
+                payloads.push(hk.to_vec());
+                payloads.push(hv.to_vec());
+            }
         }
 
-        // 3. Streamed transformer blocks with bounded per-block scratch via `s.scope(...)`.
-        let next_hist_frames = (hist_frames + 1).min(keep_hist);
-        let mut made_hist: Vec<(Tensor, Tensor)> = if next_hist_frames > 0 {
-            Vec::with_capacity(self.config.depth)
-        } else {
-            Vec::new()
+        let (res_tok_bytes, made_hist) = match self.run_cached_multi(
+            FlashPlanKey::DecodeAll {
+                batch,
+                th,
+                tw,
+                hist_frames,
+            },
+            |res, dt| {
+                record_flash_decode_blocks_and_head_graph(
+                    &cfg, batch, th, tw, hist_frames, dt, use_macro, res,
+                )
+            },
+            payloads,
+            true,
+        ) {
+            Ok(mut outs) => {
+                let res_tok = outs.remove(0);
+                let mut h_kv = Vec::with_capacity(if next_hist_frames > 0 { cfg.depth } else { 0 });
+                if next_hist_frames > 0 {
+                    let mut it = outs.into_iter();
+                    for _ in 0..cfg.depth {
+                        h_kv.push((it.next().expect("hk"), it.next().expect("hv")));
+                    }
+                }
+                (res_tok, h_kv)
+            }
+            Err(FlashRunErr::NeedPerBlock(_)) => {
+                self.backend.drain_and_release_ephemeral();
+                let mut x_bytes = lr_nhwc_bytes;
+                let mut h_kv = Vec::with_capacity(if next_hist_frames > 0 { cfg.depth } else { 0 });
+                for idx in 0..cfg.depth {
+                    let (sk, sv) = start.kv(idx)?;
+                    let (ek, ev) = end.kv(idx)?;
+                    let mut bp = vec![
+                        x_bytes,
+                        q_cos_bytes.clone(),
+                        q_sin_bytes.clone(),
+                        k_cos_bytes.clone(),
+                        k_sin_bytes.clone(),
+                        sk.to_vec(),
+                        sv.to_vec(),
+                        ek.to_vec(),
+                        ev.to_vec(),
+                    ];
+                    if hist_frames > 0 {
+                        let (hk, hv) = history.kv(idx)?;
+                        bp.push(hk.to_vec());
+                        bp.push(hv.to_vec());
+                    }
+                    if idx == 0 {
+                        bp.push(self.video_type_emb_bytes.clone());
+                    }
+                    let mut outs = self
+                        .run_cached_multi(
+                            FlashPlanKey::DecodeBlock {
+                                block_idx: idx,
+                                batch,
+                                th,
+                                tw,
+                                hist_frames,
+                            },
+                            |res, dt| {
+                                record_flash_decode_single_block_graph(
+                                    &cfg, idx, batch, th, tw, hist_frames, dt, use_macro, res,
+                                )
+                            },
+                            bp,
+                            true,
+                        )
+                        .map_err(FlashRunErr::into_err)?;
+                    x_bytes = outs.remove(0);
+                    if next_hist_frames > 0 {
+                        let hk = outs.remove(0);
+                        let hv = outs.remove(0);
+                        h_kv.push((hk, hv));
+                    }
+                }
+                let head_outs = self
+                    .run_cached_multi(
+                        FlashPlanKey::Head { batch, n },
+                        |res, dt| record_flash_head_graph(&cfg, batch, n, dt, res),
+                        vec![x_bytes],
+                        false,
+                    )
+                    .map_err(FlashRunErr::into_err)?;
+                (head_outs[0].clone(), h_kv)
+            }
+            Err(err) => return Err(err.into_err()),
         };
 
-        self.blocks.for_each(ctx, None, |s, block_idx, block| {
-            s.scope(|bs| {
-                let h_norm = block.attention_norm.forward(bs, &x)?;
-                let (mut q, k_cur, v_cur) = block.attention.project(bs, &h_norm, false)?;
-
-                let (k_vid, v_vid) = if !history.is_empty() {
-                    let (hk, hv) = history.kv(block_idx)?;
-                    (nn::cat(bs, &[hk, &k_cur], 1)?, nn::cat(bs, &[hv, &v_cur], 1)?)
-                } else {
-                    (k_cur, v_cur)
-                };
-
-                if next_hist_frames > 0 {
-                    let keep_tokens = next_hist_frames
-                        .checked_mul(tokens)
-                        .ok_or_else(|| Error::Config("FlashVsr history token overflow".into()))?;
-                    let vid_len = k_vid.dim(1)?;
-                    let start_tok = vid_len - keep_tokens;
-                    let k_tail = k_vid.narrow(1, start_tok, keep_tokens)?;
-                    let v_tail = v_vid.narrow(1, start_tok, keep_tokens)?;
-                    made_hist.push((persist_tensor(bs, &k_tail)?, persist_tensor(bs, &v_tail)?));
-                }
-
-                let (sk, sv) = start.kv(block_idx)?;
-                let (ek, ev) = end.kv(block_idx)?;
-                let mut k_all = nn::cat(bs, &[sk, ek, &k_vid], 1)?;
-                let v_all = nn::cat(bs, &[sv, ev, &v_vid], 1)?;
-
-                q_rope.apply_in_place(bs, &mut q, None)?;
-                k_rope.apply_in_place(bs, &mut k_all, None)?;
-
-                let y = local_attention(bs, &q, &k_all, &v_all, th, tw, &windows)?;
-                let attn_out = block.attention.out_proj(bs, &y)?;
-                nn::add_in_place(bs, &mut x, &attn_out)?;
-
-                let ff_in = block.feed_forward_norm.forward(bs, &x)?;
-                let ff_out = block.feed_forward.forward(bs, &ff_in)?;
-                nn::add_in_place(bs, &mut x, &ff_out)?;
-                Ok(())
-            })
-        })?;
-
-        // 4. Residual output head: bicubic_4x(frame) + pixel_shuffle_2d(residual_proj(silu(spatial_head(x))), 16).
-        let scale = self.config.upscale_factor;
-        let shuffle = self.config.shuffle_factor()?;
-        let res_channels = self.config.residual_out_channels()?;
-        let out_h = h
-            .checked_mul(scale)
-            .ok_or_else(|| Error::Config("FlashVsr output height overflow".into()))?;
-        let out_w = w
-            .checked_mul(scale)
-            .ok_or_else(|| Error::Config("FlashVsr output width overflow".into()))?;
-
-        let upscaled = self.shared.with_pinned(ctx, |shared| {
-            ctx.scoped_out([batch, 3, out_h, out_w], dtype, |s, out| {
-                let sp = nn::silu(s, &shared.spatial_head.forward(s, &x)?)?;
-                let res_tok = shared.residual_projection.forward(s, &sp)?;
-                let res_nchw = nn::contiguous(s, &res_tok.transpose(1, 2)?)?
-                    .view([batch, res_channels, th, tw])?;
-                let residual = nn::pixel_shuffle_2d(s, &res_nchw, shuffle)?;
-                let mut bicubic = nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?;
-                nn::add_in_place(s, &mut bicubic, &residual)?;
-                nn::copy_into(s, &bicubic, out)
-            })
-            .map(|t| t.with_layout(Layout::Nchw))
-        })?;
+        // 4. Residual output head: bicubic_4x(frame) + pixel_shuffle_2d(residual, 16).
+        let res_tok_f32 =
+            decode_f32_slice(&res_tok_bytes, self.act_dtype).map_err(map_author_err)?;
+        let shuffle = cfg.shuffle_factor()?;
+        let upscaled_f32 = fuse_bicubic_and_residual_shuffle_f32(
+            frame_nchw_f32,
+            &res_tok_f32,
+            batch,
+            h,
+            w,
+            th,
+            tw,
+            cfg.upscale_factor,
+            shuffle,
+        );
 
         let next_history = if next_hist_frames > 0 {
             FlashHistory {
@@ -1067,378 +1730,19 @@ impl FlashVsr {
             FlashHistory::empty()
         };
 
-        Ok((upscaled, next_history))
+        Ok((upscaled_f32, next_history))
     }
 }
 
-/// Exclusive `StepGraph` slot-namespace ranges for RelayVSR caches sharing one `Engine`:
-/// - `FlashDecodeCache`: `0x0000..0x4000`
-/// - `FlashConditionCache`: `0x4000..0x8000`
-/// - `WanKeyframeCache`: `0x8000..0xFFFF`
-const FLASH_DECODE_NS_LIMIT: u16 = 0x4000;
-const FLASH_CONDITION_NS_BASE: u16 = 0x4000;
-const FLASH_CONDITION_NS_LIMIT: u16 = 0x8000;
-
-/// Geometry key for a cached fixed-VA [`FlashConditionCache`] entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FlashConditionKey {
-    pub batch: usize,
-    pub h: usize,
-    pub w: usize,
-    pub dtype: DType,
+enum FlashRunErr {
+    NeedPerBlock(Error),
+    Other(Error),
 }
 
-/// Field declaration order is safety-critical: `graph` MUST drop before persistent tensors so
-/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
-#[derive(Debug)]
-struct FlashConditionState {
-    graph: StepGraph,
-    key: FlashConditionKey,
-    x: Tensor,
-    out_kv: Vec<(Tensor, Tensor)>,
-    rope: RopeTable,
-}
-
-/// Persistent fixed-VA state & `StepGraph` cache for [`FlashVsr::condition_cached`].
-///
-/// Retains one fixed-VA state for the active `(batch, h, w, dtype)` geometry so repeated keyframe
-/// conditioning calls (within a video and across warm requests) capture and replay `FlashVSR`'s
-/// transformer blocks via CUDA graphs with zero per-block `cuMemAlloc` churn.
-#[derive(Debug)]
-pub struct FlashConditionCache {
-    state: Option<FlashConditionState>,
-    use_graphs: bool,
-    next_slot_namespace: u16,
-}
-
-impl FlashConditionCache {
-    /// Create a fresh condition cache with CUDA graph capture controlled by `use_graphs`.
-    pub fn new(use_graphs: bool) -> Self {
-        Self {
-            state: None,
-            use_graphs,
-            next_slot_namespace: FLASH_CONDITION_NS_BASE,
+impl FlashRunErr {
+    fn into_err(self) -> Error {
+        match self {
+            Self::NeedPerBlock(e) | Self::Other(e) => e,
         }
-    }
-
-    /// True when no persistent condition state is currently allocated.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.state.is_none()
-    }
-
-    /// Return the unique `StepGraph` slot namespace assigned to `key`, if currently cached.
-    pub fn slot_namespace(&self, key: &FlashConditionKey) -> Option<u16> {
-        self.state
-            .as_ref()
-            .filter(|st| &st.key == key)
-            .map(|st| st.graph.slot_namespace())
-    }
-
-    /// Return aggregate `StepGraph` statistics for `key`, if currently cached.
-    pub fn graph_stats(&self, key: &FlashConditionKey) -> Option<strassen::graph::GraphStats> {
-        self.state
-            .as_ref()
-            .filter(|st| &st.key == key)
-            .map(|st| st.graph.stats())
-    }
-
-    /// Invalidate any captured `StepGraph` and release all persistent condition buffers cleanly.
-    pub fn clear(&mut self) {
-        if let Some(ref mut st) = self.state {
-            st.graph.invalidate_all();
-        }
-        self.state = None;
-        self.next_slot_namespace = FLASH_CONDITION_NS_BASE;
-    }
-
-    fn ensure_state(
-        &mut self,
-        ctx: &StepCtx,
-        cfg: &FlashVsrConfig,
-        key: FlashConditionKey,
-    ) -> Result<()> {
-        if let Some(ref st) = self.state
-            && st.key == key
-            && st.graph.is_enabled() == self.use_graphs
-        {
-            return Ok(());
-        }
-        if self.state.is_some() {
-            if ctx.engine().is_cuda() {
-                ctx.engine().sync_compute()?;
-            }
-            self.clear();
-        }
-
-        let tokens = key.h * key.w;
-        let x = ctx.alloc_persistent([key.batch, tokens, cfg.dim], key.dtype)?;
-        let mut out_kv = Vec::with_capacity(cfg.depth);
-        for _ in 0..cfg.depth {
-            out_kv.push((
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-            ));
-        }
-        let rope = ctx.scope(|s| {
-            let r = build_flash_rope_table(
-                s,
-                cfg.rope_spans,
-                cfg.rope_theta,
-                key.h,
-                key.w,
-                &[0],
-            )?;
-            strassen_components::rope::persist_rope(s, &r)
-        })?;
-
-        let ns = self.next_slot_namespace;
-        let next_ns = ns.checked_add(1).ok_or_else(|| {
-            Error::Schedule("FlashConditionCache exhausted StepGraph slot namespaces".into())
-        })?;
-        if next_ns > FLASH_CONDITION_NS_LIMIT {
-            return Err(Error::Schedule(
-                "FlashConditionCache exhausted StepGraph slot namespace range".into(),
-            ));
-        }
-        self.next_slot_namespace = next_ns;
-
-        self.state = Some(FlashConditionState {
-            graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
-            key,
-            x,
-            out_kv,
-            rope,
-        });
-        Ok(())
-    }
-}
-
-/// Geometry + history-depth key for a cached fixed-VA [`FlashDecodeState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FlashDecodeKey {
-    pub batch: usize,
-    pub th: usize,
-    pub tw: usize,
-    pub hist_frames: usize,
-    pub dtype: DType,
-}
-
-/// Field declaration order is safety-critical: `graph` MUST drop before persistent tensors so
-/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
-#[derive(Debug)]
-struct FlashDecodeState {
-    graph: StepGraph,
-    x: Tensor,
-    start_kv: Vec<(Tensor, Tensor)>,
-    end_kv: Vec<(Tensor, Tensor)>,
-    hist_in_kv: Vec<(Tensor, Tensor)>,
-    hist_out_kv: Vec<(Tensor, Tensor)>,
-    q_rope: RopeTable,
-    k_rope: RopeTable,
-    loaded_cond_ids: Option<(u64, u64)>,
-}
-
-/// Per-stream reusable fixed-VA persistent state & `StepGraph` cache for [`FlashVsr::decode_cached`].
-///
-/// Holds at most one persistent state per `(batch, th, tw, hist_frames, dtype)` for the active
-/// video geometry (typically 2 total: `hist_frames = 0` for window starts and `hist_frames = 1`
-/// for frames `1..N`), eliminating all per-frame `cuMemAlloc`/`cuMemFree` history churn, per-frame
-/// RoPE rebuilds, redundant endpoint condition copies, and eager CUDA launch overhead across
-/// frames `1..N` and across warm pipeline invokes.
-#[derive(Debug)]
-pub struct FlashDecodeCache {
-    states: HashMap<FlashDecodeKey, FlashDecodeState>,
-    use_graphs: bool,
-    next_slot_namespace: u16,
-}
-
-impl FlashDecodeCache {
-    /// Create a fresh decode cache with CUDA graph capture controlled by `use_graphs`.
-    pub fn new(use_graphs: bool) -> Self {
-        Self {
-            states: HashMap::new(),
-            use_graphs,
-            next_slot_namespace: 0,
-        }
-    }
-
-    /// True when no persistent decode states are currently cached.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.states.is_empty()
-    }
-
-    /// Invalidate all captured `StepGraph`s and release persistent decode buffers cleanly.
-    pub fn clear(&mut self) {
-        for st in self.states.values_mut() {
-            st.graph.invalidate_all();
-        }
-        self.states.clear();
-        self.next_slot_namespace = 0;
-    }
-
-    /// Return the unique `StepGraph` slot namespace assigned to `key`, if allocated.
-    pub fn slot_namespace(&self, key: &FlashDecodeKey) -> Option<u16> {
-        self.states.get(key).map(|st| st.graph.slot_namespace())
-    }
-
-    /// Return aggregate `StepGraph` statistics for `key`, if allocated.
-    pub fn graph_stats(&self, key: &FlashDecodeKey) -> Option<strassen::graph::GraphStats> {
-        self.states.get(key).map(|st| st.graph.stats())
-    }
-
-    fn ensure_state(
-        &mut self,
-        ctx: &StepCtx,
-        cfg: &FlashVsrConfig,
-        key: FlashDecodeKey,
-        next_hist_frames: usize,
-    ) -> Result<()> {
-        if let Some(existing) = self.states.get(&key)
-            && existing.graph.is_enabled() == self.use_graphs
-        {
-            return Ok(());
-        }
-        // If resolution/batch/dtype changed across warm calls, evict stale resolution states so
-        // persistent VRAM stays bounded to one active video geometry.
-        if let Some(first_key) = self.states.keys().next().copied()
-            && (first_key.batch != key.batch
-                || first_key.th != key.th
-                || first_key.tw != key.tw
-                || first_key.dtype != key.dtype)
-        {
-            if ctx.engine().is_cuda() {
-                ctx.engine().sync_compute()?;
-            }
-            self.clear();
-        }
-        let tokens = key.th * key.tw;
-        let x = ctx.alloc_persistent([key.batch, tokens, cfg.dim], key.dtype)?;
-
-        let mut start_kv = Vec::with_capacity(cfg.depth);
-        let mut end_kv = Vec::with_capacity(cfg.depth);
-        let mut hist_in_kv = Vec::with_capacity(if key.hist_frames > 0 { cfg.depth } else { 0 });
-        let mut hist_out_kv = Vec::with_capacity(if next_hist_frames > 0 { cfg.depth } else { 0 });
-
-        for _ in 0..cfg.depth {
-            start_kv.push((
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-            ));
-            end_kv.push((
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-            ));
-            if key.hist_frames > 0 {
-                let h_tok = key.hist_frames * tokens;
-                hist_in_kv.push((
-                    ctx.alloc_persistent([key.batch, h_tok, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-                    ctx.alloc_persistent([key.batch, h_tok, cfg.kv_heads, cfg.head_dim], key.dtype)?,
-                ));
-            }
-            if next_hist_frames > 0 {
-                let nh_tok = next_hist_frames * tokens;
-                hist_out_kv.push((
-                    ctx.alloc_persistent(
-                        [key.batch, nh_tok, cfg.kv_heads, cfg.head_dim],
-                        key.dtype,
-                    )?,
-                    ctx.alloc_persistent(
-                        [key.batch, nh_tok, cfg.kv_heads, cfg.head_dim],
-                        key.dtype,
-                    )?,
-                ));
-            }
-        }
-
-        let (q_rope, k_rope) = ctx.scope(|s| {
-            let qr = build_flash_rope_table(
-                s,
-                cfg.rope_spans,
-                cfg.rope_theta,
-                key.th,
-                key.tw,
-                &[0],
-            )?;
-            let mut k_frame_indices: Vec<isize> = Vec::with_capacity(2 + key.hist_frames + 1);
-            k_frame_indices.push(0);
-            k_frame_indices.push(0);
-            for t in -(key.hist_frames as isize)..=0 {
-                k_frame_indices.push(t);
-            }
-            let kr = build_flash_rope_table(
-                s,
-                cfg.rope_spans,
-                cfg.rope_theta,
-                key.th,
-                key.tw,
-                &k_frame_indices,
-            )?;
-            let qr_p = strassen_components::rope::persist_rope(s, &qr)?;
-            let kr_p = strassen_components::rope::persist_rope(s, &kr)?;
-            Ok((qr_p, kr_p))
-        })?;
-
-        let ns = self.next_slot_namespace;
-        let next_ns = ns.checked_add(1).ok_or_else(|| {
-            Error::Schedule("FlashDecodeCache exhausted u16 StepGraph slot namespaces".into())
-        })?;
-        if next_ns > FLASH_DECODE_NS_LIMIT {
-            return Err(Error::Schedule(
-                "FlashDecodeCache exhausted StepGraph slot namespace range".into(),
-            ));
-        }
-        self.next_slot_namespace = next_ns;
-
-        self.states.insert(
-            key,
-            FlashDecodeState {
-                graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
-                x,
-                start_kv,
-                end_kv,
-                hist_in_kv,
-                hist_out_kv,
-                q_rope,
-                k_rope,
-                loaded_cond_ids: None,
-            },
-        );
-        Ok(())
-    }
-
-    fn transfer_history(
-        &mut self,
-        ctx: &StepCtx,
-        prev_key: FlashDecodeKey,
-        next_key: FlashDecodeKey,
-    ) -> Result<()> {
-        if prev_key == next_key {
-            let st = self.states.get_mut(&next_key).ok_or_else(|| {
-                Error::Config("FlashDecodeCache missing state for in-place history transfer".into())
-            })?;
-            for (dst, src) in st.hist_in_kv.iter_mut().zip(st.hist_out_kv.iter()) {
-                nn::copy_into(ctx, &src.0, &mut dst.0)?;
-                nn::copy_into(ctx, &src.1, &mut dst.1)?;
-            }
-            return Ok(());
-        }
-        let prev_out: Vec<(Tensor, Tensor)> = self
-            .states
-            .get(&prev_key)
-            .ok_or_else(|| {
-                Error::Config("FlashDecodeCache missing prev_key state for history transfer".into())
-            })?
-            .hist_out_kv
-            .clone();
-        let next_st = self.states.get_mut(&next_key).ok_or_else(|| {
-            Error::Config("FlashDecodeCache missing next_key state for history transfer".into())
-        })?;
-        for (dst, src) in next_st.hist_in_kv.iter_mut().zip(prev_out.iter()) {
-            nn::copy_into(ctx, &src.0, &mut dst.0)?;
-            nn::copy_into(ctx, &src.1, &mut dst.1)?;
-        }
-        Ok(())
     }
 }

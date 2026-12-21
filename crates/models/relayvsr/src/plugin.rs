@@ -1,5 +1,5 @@
-//! Strassen v1 [`ModelPlugin`] implementation for **RelayVSR** (`_/relayvsr`,
-//! alias `_/relay-vsr`, `cr-409` Wave 4).
+//! Strassen [`ModelPlugin`] implementation for **RelayVSR** (`_/relayvsr`, alias `_/relay-vsr`),
+//! authored cleanly on `strassen::author` + `strassen::exec::CudaExecBackend`.
 //!
 //! Preserves 100% of production streaming video super-resolution behavior:
 //! - [`RelayVsrPipeline`] (`WanVSR` 834-tensor one-step distilled Wan2.2-TI2V-5B keyframe denoiser
@@ -7,7 +7,8 @@
 //! - MP4 frame decode honoring display-matrix rotation & exact rational FPS, audio track decode
 //!   with duration-clamped AAC passthrough, overlapped streaming `Mp4StreamWriter` muxing, and
 //!   sequential bypass path for already-at-resolution inputs.
-//! - Cooperative cancellation, `StepYieldGate` preemption, `GraphKey`, and `TapRecorder` (`cr-420`).
+//! - Incremental per-frame progress reporting (keeping the 240s no-progress watchdog fed),
+//!   cooperative cancellation, `StepYieldGate` preemption, and `TapRecorder` (`cr-420`).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -26,14 +27,8 @@ use cozy_plugin_spec::{
     MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::tensor::DType;
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
 use strassen::{DenoiseGeometry, Error as StrassenError};
 use strassen_media::mux::{
     DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
@@ -46,11 +41,9 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
-    FLASH_COMPONENT_NAME, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig,
+    FLASH_COMPONENT_NAME, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
     looks_like_flash_vsr_component,
 };
-#[allow(unused_imports)]
-use crate::config::{WAN_COMPONENT_NAME, WanVsrConfig};
 use crate::pipeline::{
     AspectRatio, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, RelayVsrPipeline, Resolution, RgbFrame,
     UpscaleOptions, output_sizes,
@@ -70,7 +63,12 @@ enum RelayVideoSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProbedRelaySource { width: u32, height: u32, frame_count: Option<u64>, is_bypass: bool }
+struct ProbedRelaySource {
+    width: u32,
+    height: u32,
+    frame_count: Option<u64>,
+    is_bypass: bool,
+}
 
 #[derive(Debug, Clone)]
 struct NormalizedRelayVsrRequest {
@@ -117,24 +115,46 @@ impl NormalizedRelayVsrRequest {
 
     fn probe_source_geometry(&mut self) {
         let raw = match &self.video {
-            RelayVideoSource::Staged(m) => m.resolved().and_then(|r| r.path()).and_then(|p| Mp4Reader::probe(p).ok())
+            RelayVideoSource::Staged(m) => m
+                .resolved()
+                .and_then(|r| r.path())
+                .and_then(|p| Mp4Reader::probe(p).ok())
                 .filter(|p| p.width > 0 && p.height > 0)
                 .map(|p| {
                     let fc = p.frame_count.filter(|&n| n > 0).or_else(|| {
-                        let (dur, fps) = (p.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?, p.fps());
+                        let (dur, fps) = (
+                            p.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?,
+                            p.fps(),
+                        );
                         (fps.is_finite() && fps > 0.0).then(|| (dur * fps).round().max(1.0) as u64)
                     });
                     (p.width, p.height, fc)
                 }),
             #[cfg(test)]
-            RelayVideoSource::InlineFrames { width, height, frames_rgb, .. } => {
-                (*width > 0 && *height > 0).then_some((*width, *height, Some(frames_rgb.len() as u64)))
-            }
+            RelayVideoSource::InlineFrames {
+                width,
+                height,
+                frames_rgb,
+                ..
+            } => (*width > 0 && *height > 0)
+                .then_some((*width, *height, Some(frames_rgb.len() as u64))),
         };
         if let Some((width, height, frame_count)) = raw {
-            let is_bypass = output_sizes(width as usize, height as usize, self.resolution, self.aspect_ratio)
-                .is_ok_and(|(fitted, canvas)| fitted.0 <= width as usize && fitted.1 <= height as usize && canvas == fitted);
-            self.probed_source = Some(ProbedRelaySource { width, height, frame_count, is_bypass });
+            let is_bypass = output_sizes(
+                width as usize,
+                height as usize,
+                self.resolution,
+                self.aspect_ratio,
+            )
+            .is_ok_and(|(fitted, canvas)| {
+                fitted.0 <= width as usize && fitted.1 <= height as usize && canvas == fitted
+            });
+            self.probed_source = Some(ProbedRelaySource {
+                width,
+                height,
+                frame_count,
+                is_bypass,
+            });
         }
     }
 
@@ -182,8 +202,9 @@ fn parse_relayvsr_aspect_ratio(raw: &str) -> Result<AspectRatio> {
     if trimmed == "16:9" {
         return Ok(AspectRatio::Ratio16x9);
     }
-    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(trimmed)
-        .map_err(|e| ModelError::InvalidInput(format!("invalid relayvsr `aspect_ratio` {raw:?}: {e}")))?;
+    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(trimmed).map_err(|e| {
+        ModelError::InvalidInput(format!("invalid relayvsr `aspect_ratio` {raw:?}: {e}"))
+    })?;
     let ratio = aw / ah;
     if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) {
         return Err(ModelError::InvalidInput(format!(
@@ -476,36 +497,15 @@ pub fn resolve_relayvsr_flash_component(
     ))
 }
 
-/// Deterministic [`GraphKey`] for RelayVSR's temporal-window `StepGraph` cache.
-pub fn build_relayvsr_graph_key(
-    device: i32,
-    width: usize,
-    height: usize,
-    window_size: usize,
-) -> GraphKey {
-    let regime = ExecutionRegime::new(format!(
-        "relayvsr:dev{device}:{width}x{height}:w{window_size}"
-    ));
-    GraphKey::builder(0, 0).regime(&regime).build()
-}
-
-/// Resident warm GPU/CPU session for `relayvsr` (`WanVSR` + `FlashVSR`).
-///
-/// Field declaration order is safety-critical: `pipeline` (cached `StepGraph`s + fixed-VA
-/// staging tensors) drops BEFORE `step_ctx` (shared scratch arena) and `engine`.
+/// Resident warm GPU/CPU session for `relayvsr` (`WanVSR` + `FlashVSR`) on `strassen::author`.
 pub struct RelayVsrSession {
     pipeline: RelayVsrPipeline,
-    step_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
 }
 
 impl RelayVsrSession {
     pub fn from_pipeline(engine: Arc<Engine>, pipeline: RelayVsrPipeline) -> Self {
-        Self {
-            pipeline,
-            step_ctx: None,
-            engine,
-        }
+        Self { pipeline, engine }
     }
 }
 
@@ -519,15 +519,7 @@ impl ModelSession for RelayVsrSession {
     }
 
     fn release_scratch(&mut self) {
-        if self.engine.is_cuda() {
-            let _ = self.engine.sync_compute();
-        }
         self.pipeline.clear_ephemera();
-        if let Some(ref mut ctx) = self.step_ctx {
-            let _ = ctx.release_idle_run_leases();
-        }
-        self.step_ctx = None;
-        self.engine.release_ephemeral_buffers();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -535,7 +527,7 @@ impl ModelSession for RelayVsrSession {
     }
 }
 
-/// Strassen v1 [`ModelPlugin`] for **RelayVSR** (`_/relayvsr`).
+/// Strassen [`ModelPlugin`] for **RelayVSR** (`_/relayvsr`).
 #[derive(Debug, Default)]
 pub struct RelayVsrPlugin;
 
@@ -572,7 +564,8 @@ impl RelayVsrPlugin {
                 options.resolution,
                 options.aspect_ratio,
             )?;
-            let is_bypass = fitted.0 <= first.width && fitted.1 <= first.height && canvas == fitted;
+            let is_bypass =
+                fitted.0 <= first.width && fitted.1 <= first.height && canvas == fitted;
             if is_bypass {
                 None
             } else {
@@ -586,34 +579,24 @@ impl RelayVsrPlugin {
         let mut first_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
         let mut last_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
 
-        // Run pipeline (streaming or sequential) with session + live progress sink borrowed
+        // Run pipeline (streaming or bypass) with session + live progress sink borrowed
         // disjointly so every decoded frame across temporal windows reports progress.
-        let (mp4_bytes, out_w, out_h, total_frames, has_audio, keyframes_generated, warnings, peak_vram_bytes) = {
+        let (
+            mp4_bytes,
+            out_w,
+            out_h,
+            total_frames,
+            has_audio,
+            keyframes_generated,
+            warnings,
+            peak_vram_bytes,
+        ) = {
             let (_ctx_step, sess_opt, sink) = ctx.run_parts_mut();
             let session_ref: &mut RelayVsrSession = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<RelayVsrSession>())
                 .ok_or_else(|| {
                     ModelError::Execution("relayvsr session missing or type mismatch".into())
                 })?;
-
-            let _lease_guard = session_ref.engine.idle_run_lease_guard();
-            let scratch_bytes = if session_ref.engine.is_cuda() {
-                256 * 1024 * 1024
-            } else {
-                64 * 1024 * 1024
-            };
-            let step_ctx = match session_ref.step_ctx.as_mut() {
-                Some(existing) => {
-                    existing.set_cancel(Arc::clone(&cancel_flag));
-                    existing.begin_step();
-                    existing
-                }
-                None => {
-                    let fresh = StepCtx::with_engine(Arc::clone(&session_ref.engine), scratch_bytes)?
-                        .with_cancel(Arc::clone(&cancel_flag));
-                    session_ref.step_ctx.insert(fresh)
-                }
-            };
 
             sink.on_stage("upscaling");
             match stream_target {
@@ -624,9 +607,9 @@ impl RelayVsrPlugin {
                     let mut frame_idx = 0usize;
                     let (keyframes_generated, warnings) =
                         session_ref.pipeline.upscale_rgb_frames_streaming(
-                            step_ctx,
                             &frames,
                             &options,
+                            Some(cancel_flag.as_ref()),
                             |frame| {
                                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                                     return Err(StrassenError::Cancelled);
@@ -660,7 +643,7 @@ impl RelayVsrPlugin {
                         src_audio.as_ref(),
                     )?;
                     sink.on_progress(1, 1, None);
-                    let peak = step_ctx.engine().mem_info().map_or(0, |(used, _)| used);
+                    let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
                     (
                         bytes,
                         w,
@@ -673,165 +656,169 @@ impl RelayVsrPlugin {
                     )
                 }
                 Some((target_w, target_h)) => {
+                    let mp4_path = work_dir.join("relayvsr_out.mp4");
+                    let n_frames = frames.len();
+                    let (mut mux_cfg, exact_fps) = apply_mux_fps(
+                        Mp4StreamWriterConfig::new(&mp4_path, target_w, target_h)
+                            .with_preset("ultrafast"),
+                        fps,
+                        fps_rational,
+                    );
+                    let max_audio_samples = |sample_rate: u32| -> usize {
+                        ((n_frames as f64 / exact_fps) * f64::from(sample_rate))
+                            .round()
+                            .max(0.0) as usize
+                    };
+                    let active_audio = src_audio.as_ref().filter(|a| {
+                        !a.left.is_empty()
+                            && a.left.len() == a.right.len()
+                            && max_audio_samples(a.sample_rate) > 0
+                    });
+                    let audio_clamped_len =
+                        active_audio.map(|a| a.left.len().min(max_audio_samples(a.sample_rate)));
+                    mux_cfg = match active_audio {
+                        Some(a) => mux_cfg.with_audio(Some(Mp4AudioConfig {
+                            sample_rate: a.sample_rate,
+                            channels: 2,
+                            bitrate_kbps: 192,
+                        })),
+                        None => mux_cfg.with_silent(),
+                    };
 
-            let mp4_path = work_dir.join("relayvsr_out.mp4");
-            let n_frames = frames.len();
-            let (mut mux_cfg, exact_fps) = apply_mux_fps(
-                Mp4StreamWriterConfig::new(&mp4_path, target_w, target_h).with_preset("ultrafast"),
-                fps,
-                fps_rational,
-            );
-            let max_audio_samples = |sample_rate: u32| -> usize {
-                ((n_frames as f64 / exact_fps) * f64::from(sample_rate))
-                    .round()
-                    .max(0.0) as usize
-            };
-            let active_audio = src_audio.as_ref().filter(|a| {
-                !a.left.is_empty()
-                    && a.left.len() == a.right.len()
-                    && max_audio_samples(a.sample_rate) > 0
-            });
-            let audio_clamped_len =
-                active_audio.map(|a| a.left.len().min(max_audio_samples(a.sample_rate)));
-            mux_cfg = match active_audio {
-                Some(a) => mux_cfg.with_audio(Some(Mp4AudioConfig {
-                    sample_rate: a.sample_rate,
-                    channels: 2,
-                    bitrate_kbps: 192,
-                })),
-                None => mux_cfg.with_silent(),
-            };
-
-            let (bytes, keyframes_generated, warnings) = std::thread::scope(|scope| {
-                let (tx, rx) = mpsc::sync_channel::<Option<RgbFrame>>(4);
-                let mux_handle = scope.spawn(move || -> Result<Vec<u8>> {
-                    let mut mp4_writer = Mp4StreamWriter::start(mux_cfg)
-                        .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?;
-                    let mut commit = false;
-                    while let Ok(msg) = rx.recv() {
-                        match msg {
-                            Some(frame) => {
-                                mp4_writer.push_rgb8_chunk(&frame.rgb, 1).map_err(|e| {
-                                    ModelError::Execution(format!("MP4 mux push: {e}"))
-                                })?;
+                    let (bytes, keyframes_generated, warnings) = std::thread::scope(|scope| {
+                        let (tx, rx) = mpsc::sync_channel::<Option<RgbFrame>>(4);
+                        let mux_handle = scope.spawn(move || -> Result<Vec<u8>> {
+                            let mut mp4_writer = Mp4StreamWriter::start(mux_cfg)
+                                .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?;
+                            let mut commit = false;
+                            while let Ok(msg) = rx.recv() {
+                                match msg {
+                                    Some(frame) => {
+                                        mp4_writer.push_rgb8_chunk(&frame.rgb, 1).map_err(|e| {
+                                            ModelError::Execution(format!("MP4 mux push: {e}"))
+                                        })?;
+                                    }
+                                    None => {
+                                        commit = true;
+                                        break;
+                                    }
+                                }
                             }
-                            None => {
-                                commit = true;
-                                break;
+                            if !commit {
+                                drop(mp4_writer);
+                                return Ok(Vec::new());
                             }
-                        }
-                    }
-                    if !commit {
-                        drop(mp4_writer);
-                        return Ok(Vec::new());
-                    }
-                    if let (Some(a), Some(clamped_len)) = (active_audio, audio_clamped_len) {
-                        mp4_writer
-                            .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
-                            .map_err(|e| {
-                                ModelError::Execution(format!("MP4 mux audio push: {e}"))
+                            if let (Some(a), Some(clamped_len)) = (active_audio, audio_clamped_len)
+                            {
+                                mp4_writer
+                                    .push_audio_stereo_f32(
+                                        &a.left[..clamped_len],
+                                        &a.right[..clamped_len],
+                                    )
+                                    .map_err(|e| {
+                                        ModelError::Execution(format!("MP4 mux audio push: {e}"))
+                                    })?;
+                            }
+                            let _summary = mp4_writer.finish().map_err(|e| {
+                                ModelError::Execution(format!("MP4 mux finish: {e}"))
                             })?;
-                    }
-                    let _summary = mp4_writer
-                        .finish()
-                        .map_err(|e| ModelError::Execution(format!("MP4 mux finish: {e}")))?;
-                    fs::read(&mp4_path).map_err(|e| {
-                        ModelError::Execution(format!(
-                            "read muxed MP4 {}: {e}",
-                            mp4_path.display()
-                        ))
-                    })
-                });
+                            fs::read(&mp4_path).map_err(|e| {
+                                ModelError::Execution(format!(
+                                    "read muxed MP4 {}: {e}",
+                                    mp4_path.display()
+                                ))
+                            })
+                        });
 
-                let mut send_failed = false;
-                let mut frame_idx = 0usize;
-                let progress_total = n_frames.max(1);
-                let engine_for_yield = Arc::clone(&session_ref.engine);
-                let up_res = session_ref.pipeline.upscale_rgb_frames_streaming(
-                    step_ctx,
-                    &frames,
-                    &options,
-                    |frame| {
+                        let mut send_failed = false;
+                        let mut frame_idx = 0usize;
+                        let progress_total = n_frames.max(1);
+                        let engine_for_yield = Arc::clone(&session_ref.engine);
+                        let up_res = session_ref.pipeline.upscale_rgb_frames_streaming(
+                            &frames,
+                            &options,
+                            Some(cancel_flag.as_ref()),
+                            |frame| {
+                                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Err(StrassenError::Cancelled);
+                                }
+                                if taps_enabled {
+                                    if frame_idx == 0 {
+                                        first_frame_tap =
+                                            Some((frame.width, frame.height, frame.rgb.clone()));
+                                    }
+                                    if frame_idx + 1 == n_frames {
+                                        last_frame_tap =
+                                            Some((frame.width, frame.height, frame.rgb.clone()));
+                                    }
+                                }
+                                if tx.send(Some(frame)).is_err() {
+                                    send_failed = true;
+                                    return Err(StrassenError::Kernel(
+                                        "MP4 mux worker terminated early".into(),
+                                    ));
+                                }
+                                frame_idx += 1;
+                                sink.on_progress(frame_idx, progress_total, None);
+                                if frame_idx < n_frames
+                                    && frame_idx.is_multiple_of(options.window_size)
+                                    && let Some(gate) = yield_gate.as_ref()
+                                {
+                                    let _ = gate.maybe_yield_at_step_boundary(
+                                        frame_idx / options.window_size,
+                                        Some(cancel_flag.as_ref()),
+                                        || {
+                                            engine_for_yield.sync_compute()?;
+                                            Ok(0)
+                                        },
+                                        || Ok(()),
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        );
+
+                        let (keyframes_generated, warnings) = match up_res {
+                            Ok(res) => res,
+                            Err(up_err) => {
+                                drop(tx);
+                                let mux_res = mux_handle.join();
+                                if send_failed
+                                    && let Ok(Err(mux_err)) = mux_res
+                                {
+                                    return Err(mux_err);
+                                }
+                                return Err(ModelError::from(up_err));
+                            }
+                        };
+
                         if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err(StrassenError::Cancelled);
+                            drop(tx);
+                            let _ = mux_handle.join();
+                            return Err(ModelError::Cancelled);
                         }
-                        if taps_enabled {
-                            if frame_idx == 0 {
-                                first_frame_tap =
-                                    Some((frame.width, frame.height, frame.rgb.clone()));
-                            }
-                            if frame_idx + 1 == n_frames {
-                                last_frame_tap =
-                                    Some((frame.width, frame.height, frame.rgb.clone()));
-                            }
-                        }
-                        if tx.send(Some(frame)).is_err() {
-                            send_failed = true;
-                            return Err(StrassenError::Kernel(
-                                "MP4 mux worker terminated early".into(),
-                            ));
-                        }
-                        frame_idx += 1;
-                        sink.on_progress(frame_idx, progress_total, None);
-                        if frame_idx < n_frames
-                            && frame_idx.is_multiple_of(options.window_size)
-                            && let Some(gate) = yield_gate.as_ref()
-                        {
-                            let _ = gate.maybe_yield_at_step_boundary(
-                                frame_idx / options.window_size,
-                                Some(cancel_flag.as_ref()),
-                                || {
-                                    engine_for_yield.sync_compute()?;
-                                    Ok(0)
-                                },
-                                || Ok(()),
-                            )?;
-                        }
-                        Ok(())
-                    },
-                );
 
-                let (keyframes_generated, warnings) = match up_res {
-                    Ok(res) => res,
-                    Err(up_err) => {
+                        sink.on_stage("muxing");
+                        let _ = tx.send(None);
                         drop(tx);
-                        let mux_res = mux_handle.join();
-                        if send_failed
-                            && let Ok(Err(mux_err)) = mux_res
-                        {
-                            return Err(mux_err);
-                        }
-                        return Err(ModelError::from(up_err));
-                    }
-                };
+                        let mp4_bytes = mux_handle.join().map_err(|_| {
+                            ModelError::Execution("MP4 mux worker panicked".into())
+                        })??;
+                        sink.on_progress(1, 1, None);
+                        Ok((mp4_bytes, keyframes_generated, warnings))
+                    })?;
 
-                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                    drop(tx);
-                    let _ = mux_handle.join();
-                    return Err(ModelError::Cancelled);
-                }
-
-                sink.on_stage("muxing");
-                let _ = tx.send(None);
-                drop(tx);
-                let mp4_bytes = mux_handle.join().map_err(|_| {
-                    ModelError::Execution("MP4 mux worker panicked".into())
-                })??;
-                sink.on_progress(1, 1, None);
-                Ok((mp4_bytes, keyframes_generated, warnings))
-            })?;
-
-            let peak = step_ctx.engine().mem_info().map_or(0, |(used, _)| used);
-            (
-                bytes,
-                target_w,
-                target_h,
-                n_frames as u32,
-                active_audio.is_some(),
-                keyframes_generated,
-                warnings,
-                peak,
-            )
+                    let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+                    (
+                        bytes,
+                        target_w,
+                        target_h,
+                        n_frames as u32,
+                        active_audio.is_some(),
+                        keyframes_generated,
+                        warnings,
+                        peak,
+                    )
                 }
             }
         };
@@ -913,17 +900,23 @@ impl ModelPlugin for RelayVsrPlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
+        let dtype = if engine.is_cuda() {
+            DType::Bf16
+        } else {
+            DType::F32
+        };
         if let (Some(wan_wl), Some(flash_wl)) = (weights.loader("wan"), weights.loader("flash")) {
             let cfg = weights
                 .resource::<RelayVsrConfig>("relayvsr_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(RelayVsrConfig::tiny_test);
-            let dtype = if engine.is_cuda() {
-                DType::Bf16
-            } else {
-                DType::F32
-            };
-            let pipeline = RelayVsrPipeline::load(wan_wl, flash_wl, &cfg, dtype)?;
+            let pipeline = RelayVsrPipeline::load_on_engine(
+                Arc::clone(&engine),
+                wan_wl,
+                flash_wl,
+                &cfg,
+                dtype,
+            )?;
             return Ok(Box::new(RelayVsrSession::from_pipeline(engine, pipeline)));
         }
 
@@ -937,56 +930,19 @@ impl ModelPlugin for RelayVsrPlugin {
             })?;
         let flash_slot = weights.checkpoint("flash");
         let all_ckpts = weights.all_checkpoints();
-        // Fail fast on missing companion `flash` (FlashVSR) BEFORE allocating WanVSR GPU VRAM.
+        // Fail fast on missing companion `flash` (FlashVSR) BEFORE touching WanVSR weights.
         let (flash_ck, flash_comp_name) =
             resolve_relayvsr_flash_component(primary, flash_slot, &all_ckpts)?;
 
-        #[cfg(feature = "cuda")]
-        {
-            let wan_comp = primary
-                .component(WAN_COMPONENT_NAME)
-                .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
-
-            let flash_comp = flash_ck
-                .component(&flash_comp_name)
-                .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let flash_cfg = FlashVsrConfig::from_component(flash_comp)?;
-
-            let cfg = RelayVsrConfig {
-                wan: wan_cfg,
-                flash: flash_cfg,
-            };
-            cfg.validate()?;
-
-            let quant_policy = weights
-                .resource::<QuantPolicy>("quant_policy")
-                .map(|q| (*q).clone())
-                .unwrap_or_else(QuantPolicy::auto);
-            let wan_loader = open_component_loader(
-                &engine,
-                primary,
-                WAN_COMPONENT_NAME,
-                quant_policy,
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let flash_loader = open_component_loader(
-                &engine,
-                &flash_ck,
-                &flash_comp_name,
-                QuantPolicy::force_bf16(),
-            )?;
-
-            let pipeline = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::Bf16)?;
-            Ok(Box::new(RelayVsrSession::from_pipeline(engine, pipeline)))
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (flash_ck, flash_comp_name);
-            Err(ModelError::Execution(
-                "RelayVSR live checkpoint loading requires a CUDA build (`--features cuda`)".into(),
-            ))
-        }
+        let pipeline = RelayVsrPipeline::from_checkpoints(
+            Arc::clone(&engine),
+            Arc::clone(primary),
+            WAN_COMPONENT_NAME,
+            flash_ck,
+            &flash_comp_name,
+            dtype,
+        )?;
+        Ok(Box::new(RelayVsrSession::from_pipeline(engine, pipeline)))
     }
 
     fn prepare(
@@ -1059,14 +1015,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relayvsr_spec_inputs_parity_and_graph_key() {
+    fn relayvsr_spec_inputs_parity() {
         let plugin = RelayVsrPlugin::new();
         let spec = plugin.spec();
         assert_eq!(spec.id, "_/relayvsr");
         assert_eq!(spec.family, "relay-vsr");
         let ep = spec.entrypoint("upscale").expect("upscale entrypoint");
-        let wire_fields = ModelPlugin::wire_fields_for_entrypoint(&plugin, "upscale")
-            .expect("wire fields");
+        let wire_fields =
+            ModelPlugin::wire_fields_for_entrypoint(&plugin, "upscale").expect("wire fields");
         for catalog_field in ep.fields {
             assert!(
                 wire_fields.iter().any(|f| f.name == catalog_field.name),
@@ -1074,15 +1030,6 @@ mod tests {
                 catalog_field.name
             );
         }
-
-        assert_eq!(
-            build_relayvsr_graph_key(0, 64, 64, 8),
-            build_relayvsr_graph_key(0, 64, 64, 8)
-        );
-        assert_ne!(
-            build_relayvsr_graph_key(0, 64, 64, 8),
-            build_relayvsr_graph_key(0, 128, 64, 8)
-        );
     }
 
     #[test]
@@ -1124,7 +1071,6 @@ mod tests {
         assert_eq!(parsed.features["resolution"], json!("1080p"));
         assert_eq!(parsed.features["window_size"], json!(4));
         assert_eq!(parsed.features["seed"], json!(19));
-        // Audit A5a removed the `image_1024()` placeholder; pre-staging uses target canvas & window.
         assert_eq!(parsed.geometry, Some(DenoiseGeometry::video(1920, 1080, 4)));
         let err = ModelPlugin::resolve_staged_prepared(&plugin, &mut parsed, &StagedInputs::new())
             .unwrap_err();
@@ -1166,11 +1112,19 @@ mod tests {
             .unwrap();
         assert_eq!(r11.features["aspect_ratio"], json!("1:1"));
         let r_pres = plugin
-            .prepare_wire("upscale", json!({"video": "v0", "aspect_ratio": "preserve"}), &meta)
+            .prepare_wire(
+                "upscale",
+                json!({"video": "v0", "aspect_ratio": "preserve"}),
+                &meta,
+            )
             .unwrap();
         assert!(!r_pres.features.contains_key("aspect_ratio"));
         let r_huge = plugin
-            .prepare_wire("upscale", json!({"video": "v0", "aspect_ratio": "1e20:2e20"}), &meta)
+            .prepare_wire(
+                "upscale",
+                json!({"video": "v0", "aspect_ratio": "1e20:2e20"}),
+                &meta,
+            )
             .unwrap();
         assert_eq!(r_huge.features["aspect_ratio"], json!("1:2"));
         assert!(
@@ -1184,7 +1138,14 @@ mod tests {
         let cfg = RelayVsrConfig::tiny_test();
         let wan_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 71);
         let flash_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
-        let pipe = RelayVsrPipeline::load(&wan_wl, &flash_wl, &cfg, DType::F32).unwrap();
+        let pipe = RelayVsrPipeline::load_on_engine(
+            Arc::clone(&engine),
+            &wan_wl,
+            &flash_wl,
+            &cfg,
+            DType::F32,
+        )
+        .unwrap();
 
         if !ffmpeg_available() {
             return;
@@ -1244,7 +1205,7 @@ mod tests {
         )
         .unwrap();
         sw.push_rgb8_chunk(&vec![100u8; 4 * frame_bytes], 4).unwrap();
-        let tone = vec![0.15f32; 32_000];
+        let tone = vec![0.15_f32; 32_000];
         sw.push_audio_stereo_f32(&tone, &tone).unwrap();
         sw.finish().unwrap();
 
@@ -1258,9 +1219,14 @@ mod tests {
         media_av.resolve("video", MediaKind::Video, &staged_av).unwrap();
         let (av_frames, av_fps, av_rat, av_audio) =
             decode_video_source(&RelayVideoSource::Staged(media_av)).unwrap();
-        let (av_mp4, _, _, has_audio) =
-            mux_relayvsr_mp4_with_rational(dir.path(), &av_frames, av_fps, av_rat, av_audio.as_ref())
-                .unwrap();
+        let (av_mp4, _, _, has_audio) = mux_relayvsr_mp4_with_rational(
+            dir.path(),
+            &av_frames,
+            av_fps,
+            av_rat,
+            av_audio.as_ref(),
+        )
+        .unwrap();
         assert!(has_audio);
         let av_out_path = dir.path().join("verified_av.mp4");
         fs::write(&av_out_path, &av_mp4).unwrap();
@@ -1291,9 +1257,14 @@ mod tests {
         media_s.resolve("video", MediaKind::Video, &staged_s).unwrap();
         let (s_frames, s_fps, s_rat, s_audio) =
             decode_video_source(&RelayVideoSource::Staged(media_s)).unwrap();
-        let (s_mp4, _, _, s_has_audio) =
-            mux_relayvsr_mp4_with_rational(dir.path(), &s_frames, s_fps, s_rat, s_audio.as_ref())
-                .unwrap();
+        let (s_mp4, _, _, s_has_audio) = mux_relayvsr_mp4_with_rational(
+            dir.path(),
+            &s_frames,
+            s_fps,
+            s_rat,
+            s_audio.as_ref(),
+        )
+        .unwrap();
         assert!(!s_has_audio);
         let s_out_path = dir.path().join("verified_silent.mp4");
         fs::write(&s_out_path, &s_mp4).unwrap();
@@ -1310,45 +1281,107 @@ mod tests {
         let cfg = RelayVsrConfig::tiny_test();
         let wan_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 81);
         let flash_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 83);
-        let pipe = RelayVsrPipeline::load(&wan_wl, &flash_wl, &cfg, DType::F32).unwrap();
+        let pipe = RelayVsrPipeline::load_on_engine(
+            Arc::clone(&engine),
+            &wan_wl,
+            &flash_wl,
+            &cfg,
+            DType::F32,
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         // 5 frames with window_size=3 exercises 2 temporal windows ([0..3] and [2..5]).
         let req = NormalizedRelayVsrRequest {
-            video: RelayVideoSource::InlineFrames { width: 8, height: 8, fps: 24.0, frames_rgb: vec![vec![110u8; 8 * 8 * 3]; 5] },
-            resolution: Resolution::Hd1080p, aspect_ratio: None, window_size: 3, seed: 7,
+            video: RelayVideoSource::InlineFrames {
+                width: 8,
+                height: 8,
+                fps: 24.0,
+                frames_rgb: vec![vec![110u8; 8 * 8 * 3]; 5],
+            },
+            resolution: Resolution::Hd1080p,
+            aspect_ratio: None,
+            window_size: 3,
+            seed: 7,
             probed_source: None,
         };
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
             .with_session(Box::new(RelayVsrSession::from_pipeline(engine, pipe)));
         let mut ctx = harness.ctx().unwrap().with_work_dir(dir.path());
-        assert!(matches!(RelayVsrPlugin::new().execute_normalized(&mut ctx, req).unwrap(), ModelOutput::Video(ref v) if v.frame_count == 5));
+        assert!(matches!(
+            RelayVsrPlugin::new().execute_normalized(&mut ctx, req).unwrap(),
+            ModelOutput::Video(ref v) if v.frame_count == 5
+        ));
         drop(ctx);
         assert_eq!(harness.sink.stages, vec!["upscaling", "muxing"]);
-        assert_eq!(harness.sink.progress_events, vec![(1, 5, None), (2, 5, None), (3, 5, None), (4, 5, None), (5, 5, None), (1, 1, None)]);
+        assert_eq!(
+            harness.sink.progress_events,
+            vec![
+                (1, 5, None),
+                (2, 5, None),
+                (3, 5, None),
+                (4, 5, None),
+                (5, 5, None),
+                (1, 1, None)
+            ]
+        );
     }
 
     #[test]
     fn relayvsr_staged_geometry_scales_256x256_vs_1344x768() {
         let (plugin, meta) = (RelayVsrPlugin::new(), PrepareMeta::default());
         let plan_inline = |w: u32, h: u32, frames: usize| {
-            let mut prep = plugin.prepare_wire("upscale", json!({"video": "v", "resolution": "1080p", "window_size": 8}), &meta).unwrap();
-            prep.request_mut::<NormalizedRelayVsrRequest>().unwrap().video = RelayVideoSource::InlineFrames { width: w, height: h, fps: 24.0, frames_rgb: vec![Vec::new(); frames] };
+            let mut prep = plugin
+                .prepare_wire(
+                    "upscale",
+                    json!({"video": "v", "resolution": "1080p", "window_size": 8}),
+                    &meta,
+                )
+                .unwrap();
+            prep.request_mut::<NormalizedRelayVsrRequest>()
+                .unwrap()
+                .video = RelayVideoSource::InlineFrames {
+                width: w,
+                height: h,
+                fps: 24.0,
+                frames_rgb: vec![Vec::new(); frames],
+            };
             ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &StagedInputs::new()).unwrap();
             prep.geometry.unwrap()
         };
         let (gs, gl) = (plan_inline(256, 256, 8), plan_inline(1344, 768, 8));
-        assert_eq!((gs, gl), (DenoiseGeometry::video(1024, 1024, 8), DenoiseGeometry::video(5376, 3072, 8)));
-        assert_eq!(u64::from(gl.width) * u64::from(gl.height) * 4, u64::from(gs.width) * u64::from(gs.height) * 63);
+        assert_eq!(
+            (gs, gl),
+            (
+                DenoiseGeometry::video(1024, 1024, 8),
+                DenoiseGeometry::video(5376, 3072, 8)
+            )
+        );
+        assert_eq!(
+            u64::from(gl.width) * u64::from(gl.height) * 4,
+            u64::from(gs.width) * u64::from(gs.height) * 63
+        );
 
         if ffmpeg_available() && ffprobe_available() {
             let dir = tempfile::tempdir().unwrap();
             let run_mp4 = |name: &str, w: u32, h: u32| {
                 let p = dir.path().join(name);
-                let mut sw = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&p, w, h).with_preset("ultrafast").with_silent()).unwrap();
-                sw.push_rgb8_chunk(&vec![64u8; (w * h * 3 * 2) as usize], 2).unwrap();
+                let mut sw = Mp4StreamWriter::start(
+                    Mp4StreamWriterConfig::new(&p, w, h)
+                        .with_preset("ultrafast")
+                        .with_silent(),
+                )
+                .unwrap();
+                sw.push_rgb8_chunk(&vec![64u8; (w * h * 3 * 2) as usize], 2)
+                    .unwrap();
                 sw.finish().unwrap();
-                let mut prep = plugin.prepare_wire("upscale", json!({"video": "video", "resolution": "1080p", "window_size": 8}), &meta).unwrap();
+                let mut prep = plugin
+                    .prepare_wire(
+                        "upscale",
+                        json!({"video": "video", "resolution": "1080p", "window_size": 8}),
+                        &meta,
+                    )
+                    .unwrap();
                 let mut staged = StagedInputs::new();
                 staged.insert(ResolvedStagedMedia::from_path("video", MediaKind::Video, p));
                 ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();

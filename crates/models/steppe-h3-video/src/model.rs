@@ -1,5 +1,11 @@
-//! Pure-Rust Strassen `v1::nn` implementation of `SteppeH3VideoTransformer`
-//! (`H3VideoMultistepStudentTransformer` / `H3VideoUpscalerTransformer`).
+//! Pure `strassen::author::Net` implementation of `SteppeH3VideoTransformer`
+//! (`H3VideoMultistepStudentTransformer` / `H3VideoUpscalerTransformer`) backed by
+//! `strassen::exec::CudaExecBackend` + `OomStepDownRunner` + `compile_plan_for`.
+//!
+//! Every recorded `OpGraph` stays strictly inside `strassen::exec::cuda_bind`'s `kernel_domain`
+//! (`Linear`, `Conv2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `QkNormRope`, `Attention` with
+//! `heads == kv_heads`, `SiluMul`, equal-shape `Elementwise`, `Reshape`, `Slice`, `Concat`) with
+//! zero implicit broadcasting, zero `Permute`, zero `PixelShuffle`, and zero `WeightConst`.
 //!
 //! Preserves every exact architectural detail from `TensorForger/Steppe-H3-Video`:
 //! - `ConditioningEncoder` with FP32 sinusoidal embeddings (`half_dim = 128`, NOT `half_dim - 1`),
@@ -13,26 +19,41 @@
 //! - Circular shifted `8×8` windows (`shift = 4` on odd blocks, no attention mask).
 //! - Interleaved 2D axial RoPE (16 pairs/axis) and 3D axial RoPE (10 pairs/axis + 2 unrotated
 //!   pairs with `cos=1, sin=0`), `ROPE_BASE = 100.0`.
-//! - Exact block-level spatial tiling (`SpatialTilingConfig`) with 1-pixel FFN depthwise-conv halo
-//!   and `StepGraph` CUDA graph capture support.
+//! - Exact block-level spatial tiling (`SpatialTilingConfig`) with 1-pixel FFN depthwise-conv halo.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::graph::{GraphKey, StepGraph, geometry_hash};
-use strassen::nn::{
-    Attention, AttnSpec, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, RMSNorm, RopeLayout,
-    RopeTable, UlyssesMode, add_in_place, broadcast_channel_add_in_place, cat, contiguous,
-    copy_into, gate_residual_in_place, gelu_tanh, interpolate_2d_bilinear, mul, pixel_shuffle_2d,
-    scale_in_place, silu, to_dtype, to_layout, window_partition_shift, window_unpartition_unshift,
+use strassen::author::{
+    AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver,
+    WeightSlot, decode_f32_slice, encode_f32_slice,
 };
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{WeightLoader, WeightTensor};
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
+    HardwareBudget, OomStepDownRunner, OpGraph, OpKind, PlanError, PlanLadder, ResidencyMode,
+    StepDownAttempt, StepDownOutcome, StepDownReceipt, TensorDesc, ValId, WeightByteSource,
+    WeightEncoding,
+};
+use strassen::tensor::{DType, Layout};
+use strassen::weights::WeightLoader;
+use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::store::Checkpoint;
 
 use crate::config::{
     STEPPE_NUM_MODES, STEPPE_NUM_PHASES, SteppeH3VideoConfig, SteppeUpscaleMode,
     TemporalInterpStep, temporal_interpolation,
 };
 use crate::{Result, SteppeH3VideoError};
+
+pub(crate) const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+// ============================================================================
+// Spatial Tiling Config, Residual Stats & Prepared Source Bundle
+// ============================================================================
 
 /// Block-level spatial tiling geometry (`0` = untiled along that axis).
 ///
@@ -127,86 +148,8 @@ impl SteppeResidualStats {
     }
 }
 
-/// Dedicated CUDA [`StepGraph`] slot namespace (`"ST"`) for Steppe-H3-Video so captured
-/// block graphs never collide with primary DiT / VAE graphs using `slot_namespace = 0`.
-pub const STEPPE_GRAPH_SLOT_NAMESPACE: u16 = 0x5354;
-
-/// Persistent per-window buffers & [`StepGraph`] state reused across all Euler denoising steps
-/// so CUDA Graph capture/replay observes identical GPU virtual addresses on every step.
-#[derive(Debug)]
-pub struct SteppeGraphState {
-    pub graph: StepGraph,
-    pub tokens_buf: Tensor,
-    pub cond_buf: Tensor,
-    pub geometry_hash: u64,
-}
-
-impl SteppeGraphState {
-    /// Allocate fixed-VA persistent `tokens_buf` and `cond_buf` for one window geometry using the
-    /// dedicated [`STEPPE_GRAPH_SLOT_NAMESPACE`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        ctx: &StepCtx,
-        enabled: bool,
-        batch: usize,
-        t: usize,
-        h: usize,
-        w: usize,
-        width: usize,
-        condition_dim: usize,
-        tile_h: usize,
-        tile_w: usize,
-        act_dtype: DType,
-    ) -> Result<Self> {
-        Self::with_slot_namespace(
-            ctx,
-            enabled,
-            STEPPE_GRAPH_SLOT_NAMESPACE,
-            batch,
-            t,
-            h,
-            w,
-            width,
-            condition_dim,
-            tile_h,
-            tile_w,
-            act_dtype,
-        )
-    }
-
-    /// Allocate fixed-VA persistent `tokens_buf` and `cond_buf` with an explicit CUDA graph
-    /// `slot_namespace` override.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_slot_namespace(
-        ctx: &StepCtx,
-        enabled: bool,
-        slot_namespace: u16,
-        batch: usize,
-        t: usize,
-        h: usize,
-        w: usize,
-        width: usize,
-        condition_dim: usize,
-        tile_h: usize,
-        tile_w: usize,
-        act_dtype: DType,
-    ) -> Result<Self> {
-        let tokens_buf = ctx.alloc_persistent([batch * t, h, w, width], act_dtype)?;
-        let cond_buf = ctx.alloc_persistent([batch, condition_dim], act_dtype)?;
-        let geom_hash = geometry_hash(&[batch, t, h, w, tile_h, tile_w, width, act_dtype.byte_size()]);
-        Ok(Self {
-            graph: StepGraph::with_slot_namespace(enabled && ctx.engine().is_cuda(), slot_namespace),
-            tokens_buf,
-            cond_buf,
-            geometry_hash: geom_hash,
-        })
-    }
-}
-
 /// Precomputed source encoder features & aligned source latents reused across all Euler steps
 /// (and both pos/neg CFG passes) for a given source latent window.
-///
-/// All tensors are stored in persistent engine memory so they safely survive `ctx.begin_step()`.
 #[derive(Debug, Clone)]
 pub struct PreparedSteppeSource {
     /// Target batch, frames, padded height, padded width.
@@ -215,167 +158,17 @@ pub struct PreparedSteppeSource {
     pub h_pad_target: usize,
     pub w_pad_target: usize,
     pub mode: SteppeUpscaleMode,
-    /// Aligned source latent `[B, in_channels, T_target, H_pad_target, W_pad_target]` in working dtype.
-    pub aligned_source: Tensor,
-    /// Precomputed source encoder feature map `[B*T_target, width, H_pad_target, W_pad_target]` (NCHW).
-    pub source_features: Tensor,
-    /// Precomputed per-frame phase bias `[B*T_target, width]` gathered from `phase_embedding[t % 5]`.
-    pub phase_bias: Tensor,
+    /// Aligned source latent `[B, in_channels, T_target, H_pad_target, W_pad_target]` in FP32.
+    pub aligned_source_f32: Vec<f32>,
+    /// Precomputed source encoder feature map + per-frame phase bias `[B*T_target, width, H_pad_target, W_pad_target]`
+    /// (NCHW) encoded in working `act_dtype`.
+    pub source_plus_phase_bytes: Vec<u8>,
+    pub act_dtype: DType,
 }
 
 // ============================================================================
-// Conditioning Encoder
+// Pure Host Geometry, Sinusoidal Embeddings & Axial 2D/3D RoPE Tables
 // ============================================================================
-
-#[derive(Debug, Clone)]
-struct ConditioningProjection {
-    fc0: Linear,
-    fc2: Linear,
-}
-
-impl ConditioningProjection {
-    fn load(pp: &WeightLoader, freq_dim: usize, cond_dim: usize) -> Result<Self> {
-        Ok(Self {
-            fc0: pp.linear_bias_no_quant("0", freq_dim, cond_dim)?,
-            fc2: pp.linear_bias_no_quant("2", cond_dim, cond_dim)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let h = self.fc0.forward(ctx, x)?;
-        let h = silu(ctx, &h)?;
-        Ok(self.fc2.forward(ctx, &h)?)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ConditioningEncoder {
-    sigma_projection: ConditioningProjection,
-    hff_projection: ConditioningProjection,
-    guidance_projection: Option<ConditioningProjection>,
-    null_hff: WeightTensor,
-    mode_embedding: WeightTensor,
-    condition_dim: usize,
-    frequency_dim: usize,
-}
-
-impl ConditioningEncoder {
-    fn load(cfg: &SteppeH3VideoConfig, pp: &WeightLoader) -> Result<Self> {
-        let sigma_projection = ConditioningProjection::load(
-            &pp.pp("sigma_projection"),
-            cfg.frequency_dim,
-            cfg.condition_dim,
-        )?;
-        let hff_projection = ConditioningProjection::load(
-            &pp.pp("hff_projection"),
-            cfg.frequency_dim,
-            cfg.condition_dim,
-        )?;
-        let guidance_projection = if cfg.guided {
-            Some(ConditioningProjection::load(
-                &pp.pp("guidance_projection"),
-                cfg.frequency_dim,
-                cfg.condition_dim,
-            )?)
-        } else {
-            None
-        };
-        let null_hff = pp.tensor("null_hff", [cfg.condition_dim])?;
-        let mode_embedding =
-            pp.pp("mode_embedding")
-                .tensor("weight", [STEPPE_NUM_MODES, cfg.condition_dim])?;
-        Ok(Self {
-            sigma_projection,
-            hff_projection,
-            guidance_projection,
-            null_hff,
-            mode_embedding,
-            condition_dim: cfg.condition_dim,
-            frequency_dim: cfg.frequency_dim,
-        })
-    }
-
-    /// Encode `(sigma, hff, mode, guidance)` -> `[1, condition_dim]` in `act_dtype`.
-    ///
-    /// Wrapped in `ctx.scoped_out` so conditional vs null-HFF branches always leave the caller's
-    /// scratch cursor identically positioned (critical for deterministic `StepGraph` replay).
-    fn encode(
-        &self,
-        ctx: &StepCtx,
-        sigma: f32,
-        hff: Option<f32>,
-        mode: SteppeUpscaleMode,
-        guidance: f32,
-        act_dtype: DType,
-    ) -> Result<Tensor> {
-        if act_dtype != DType::Bf16 && act_dtype != DType::F32 {
-            return Err(SteppeH3VideoError::Config(format!(
-                "unsupported Steppe activation dtype {act_dtype}"
-            )));
-        }
-        let sigma_vals = sinusoidal_embedding(sigma, 1000.0, self.frequency_dim);
-        let hff_vals = hff
-            .filter(|&v| v >= 0.0)
-            .map(|v| sinusoidal_embedding(v, 1000.0, self.frequency_dim));
-        let guidance_vals = if self.guidance_projection.is_some() {
-            Some(sinusoidal_embedding(guidance - 1.0, 500.0, self.frequency_dim))
-        } else {
-            None
-        };
-
-        let out = ctx.scoped_out([1, self.condition_dim], act_dtype, |s, out| {
-            let upload_1d = |vals: &[f32]| -> strassen::Result<Tensor> {
-                match act_dtype {
-                    DType::Bf16 => s.from_host_f32_as_bf16(vals, [1, vals.len()]),
-                    _ => s.from_host_f32(vals, [1, vals.len()]),
-                }
-            };
-
-            let sigma_sin = upload_1d(&sigma_vals)?;
-            let mut cond = self
-                .sigma_projection
-                .forward(s, &sigma_sin)
-                .map_err(map_to_strassen_err)?;
-
-            let hff_emb = match &hff_vals {
-                Some(vals) => {
-                    let hff_sin = upload_1d(vals)?;
-                    self.hff_projection
-                        .forward(s, &hff_sin)
-                        .map_err(map_to_strassen_err)?
-                }
-                None => {
-                    let null_t = to_dtype(s, self.null_hff.as_tensor(), act_dtype)?;
-                    null_t.view([1, self.condition_dim])?
-                }
-            };
-            add_in_place(s, &mut cond, &hff_emb)?;
-
-            let mode_row = self
-                .mode_embedding
-                .as_tensor()
-                .narrow(0, mode.mode_id(), 1)?;
-            let mode_emb = to_dtype(s, &contiguous(s, &mode_row)?, act_dtype)?;
-            add_in_place(s, &mut cond, &mode_emb)?;
-
-            if let (Some(gproj), Some(g_vals)) = (&self.guidance_projection, &guidance_vals) {
-                let g_sin = upload_1d(g_vals)?;
-                let g_emb = gproj.forward(s, &g_sin).map_err(map_to_strassen_err)?;
-                add_in_place(s, &mut cond, &g_emb)?;
-            }
-
-            // PyTorch `F.rms_norm(cond, (condition_dim,))` default `eps = torch.finfo(dtype).eps`.
-            let rms_eps = match act_dtype {
-                DType::Bf16 => 7.8125e-3_f32, // 2^-7 = torch.finfo(torch.bfloat16).eps
-                _ => f32::EPSILON,
-            };
-            let norm = RMSNorm::no_affine(self.condition_dim, rms_eps);
-            let normed = norm.forward(s, &cond)?;
-            copy_into(s, &normed, out)
-        })?;
-        Ok(out)
-    }
-}
 
 /// Exact Steppe sinusoidal embedding (`FREQUENCY_DIM = 256`, denominator `half_dim = dim / 2`,
 /// NOT `half_dim - 1`): `[sin(val * scale * freqs), cos(val * scale * freqs)]`.
@@ -393,1231 +186,16 @@ pub fn sinusoidal_embedding(val: f32, scale: f32, dim: usize) -> Vec<f32> {
     out
 }
 
-// ============================================================================
-// Source Encoder
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct PlainResidualBlock {
-    norm_first: GroupNorm,
-    conv_first: Conv2d,
-    norm_second: GroupNorm,
-    conv_second: Conv2d,
-}
-
-impl PlainResidualBlock {
-    fn load(cfg: &SteppeH3VideoConfig, pp: &WeightLoader) -> Result<Self> {
-        let conv_cfg = Conv2dConfig::new(cfg.width, cfg.width, (3, 3)).with_padding((1, 1));
-        Ok(Self {
-            norm_first: pp.group_norm("norm_first", cfg.source_encoder_groups, cfg.width, cfg.norm_eps)?,
-            conv_first: pp.conv2d("conv_first", conv_cfg)?,
-            norm_second: pp.group_norm("norm_second", cfg.source_encoder_groups, cfg.width, cfg.norm_eps)?,
-            conv_second: pp.conv2d("conv_second", conv_cfg)?,
-        })
-    }
-
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let mut out = contiguous(ctx, x)?.with_layout(Layout::Nchw);
-        ctx.scope(|s| {
-            let h = self.norm_first.forward_silu(s, &out)?;
-            let h = self.conv_first.forward(s, &h)?;
-            let h = self.norm_second.forward_silu(s, &h)?;
-            let h = self.conv_second.forward(s, &h)?;
-            add_in_place(s, &mut out, &h)
-        })?;
-        Ok(out)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SourceEncoder {
-    input_conv: Conv2d,
-    blocks: Vec<PlainResidualBlock>,
-    upsample_norm: GroupNorm,
-    upsample: Conv2d,
-    temporal_correction: Conv2d,
-    output: Conv2d,
-    width: usize,
-}
-
-impl SourceEncoder {
-    fn load(cfg: &SteppeH3VideoConfig, pp: &WeightLoader) -> Result<Self> {
-        let input_conv = pp.conv2d(
-            "input_conv",
-            Conv2dConfig::new(cfg.in_channels, cfg.width, (3, 3)).with_padding((1, 1)),
-        )?;
-        let mut blocks = Vec::with_capacity(cfg.source_encoder_blocks);
-        for b in 0..cfg.source_encoder_blocks {
-            blocks.push(PlainResidualBlock::load(cfg, &pp.pp(format!("blocks.{b}")))?);
-        }
-        let upsample_norm = pp.group_norm(
-            "upsample_norm",
-            cfg.source_encoder_groups,
-            cfg.width,
-            cfg.norm_eps,
-        )?;
-        let upsample = pp.conv2d(
-            "upsample",
-            Conv2dConfig::new(cfg.width, cfg.width * 4, (3, 3)).with_padding((1, 1)),
-        )?;
-        let temporal_correction = pp.conv2d(
-            "temporal_correction",
-            Conv2dConfig::new(cfg.width * 2, cfg.width, (1, 1)),
-        )?;
-        let output = pp.conv2d(
-            "output",
-            Conv2dConfig::new(cfg.width, cfg.width, (1, 1)),
-        )?;
-        Ok(Self {
-            input_conv,
-            blocks,
-            upsample_norm,
-            upsample,
-            temporal_correction,
-            output,
-            width: cfg.width,
-        })
-    }
-
-    /// Encode padded source `[B, in_channels, T_s, h, w]` -> `[B*T_t, width, H_t, W_t]` (NCHW).
-    fn encode(
-        &self,
-        ctx: &StepCtx,
-        src: &Tensor,
-        mode: SteppeUpscaleMode,
-        t_target: usize,
-    ) -> Result<Tensor> {
-        let (b, c, t_s, h, w) = (
-            src.dim(0)?,
-            src.dim(1)?,
-            src.dim(2)?,
-            src.dim(3)?,
-            src.dim(4)?,
-        );
-        let h_t = if mode.is_spatial() { h * 2 } else { h };
-        let w_t = if mode.is_spatial() { w * 2 } else { w };
-
-        // Fold [B, C, T_s, h, w] -> [B*T_s, C, h, w]
-        let btchw = contiguous(ctx, &src.permute(&[0, 2, 1, 3, 4])?)?
-            .view([b * t_s, c, h, w])?
-            .with_layout(Layout::Nchw);
-
-        // Encode frames in small chunks (4 frames at a time) so the 4*width PixelShuffle conv
-        // never blows up VRAM on long 37-frame clips!
-        const FRAME_CHUNK: usize = 4;
-        let total_src = b * t_s;
-        let mut frame_chunks = Vec::with_capacity(total_src.div_ceil(FRAME_CHUNK));
-        let mut f0 = 0usize;
-        while f0 < total_src {
-            let chunk_n = (total_src - f0).min(FRAME_CHUNK);
-            let encoded_chunk = ctx.scoped_out([chunk_n, self.width, h_t, w_t], btchw.dtype(), |s, out| {
-                let x_sub = contiguous(s, &btchw.narrow(0, f0, chunk_n)?)?.with_layout(Layout::Nchw);
-                let mut f = self.input_conv.forward(s, &x_sub)?;
-                for blk in &self.blocks {
-                    f = blk.forward(s, &f)?;
-                }
-                if mode.is_spatial() {
-                    let h_up = self.upsample_norm.forward_silu(s, &f)?;
-                    let h_up = self.upsample.forward(s, &h_up)?;
-                    f = pixel_shuffle_2d(s, &h_up, 2)?;
-                }
-                copy_into(s, &f, out)
-            })?;
-            frame_chunks.push(encoded_chunk.with_layout(Layout::Nchw));
-            f0 += chunk_n;
-        }
-        let encoded_src = if frame_chunks.len() == 1 {
-            frame_chunks.into_iter().next().unwrap()
-        } else {
-            let refs: Vec<&Tensor> = frame_chunks.iter().collect();
-            cat(ctx, &refs, 0)?.with_layout(Layout::Nchw)
-        };
-
-        if !mode.is_temporal() {
-            // Apply 1x1 output conv in small chunks to bound scratch.
-            let mut out_chunks = Vec::with_capacity(total_src.div_ceil(FRAME_CHUNK));
-            let mut idx = 0usize;
-            while idx < total_src {
-                let chunk_n = (total_src - idx).min(FRAME_CHUNK);
-                let out_c = ctx.scoped_out([chunk_n, self.width, h_t, w_t], encoded_src.dtype(), |s, out| {
-                    let sub = contiguous(s, &encoded_src.narrow(0, idx, chunk_n)?)?.with_layout(Layout::Nchw);
-                    let y = self.output.forward(s, &sub)?;
-                    copy_into(s, &y, out)
-                })?;
-                out_chunks.push(out_c.with_layout(Layout::Nchw));
-                idx += chunk_n;
-            }
-            return if out_chunks.len() == 1 {
-                Ok(out_chunks.into_iter().next().unwrap())
-            } else {
-                let refs: Vec<&Tensor> = out_chunks.iter().collect();
-                Ok(cat(ctx, &refs, 0)?.with_layout(Layout::Nchw))
-            };
-        }
-
-        // Temporal path: per target frame, interpolate (before, after), add 1x1 temporal_correction([before, after]),
-        // then apply 1x1 output conv (inside ctx.scope so 2*width pair buffer is only 1 frame!).
-        let interp_steps = temporal_interpolation(t_s, t_target)?;
-        let mut out_frames = Vec::with_capacity(b * t_target);
-        for bi in 0..b {
-            let b_base = bi * t_s;
-            for step in &interp_steps {
-                let out_frame = ctx.scoped_out([1, self.width, h_t, w_t], encoded_src.dtype(), |s, out| {
-                    let before = contiguous(s, &encoded_src.narrow(0, b_base + step.first, 1)?)?
-                        .with_layout(Layout::Nchw);
-                    let after = contiguous(s, &encoded_src.narrow(0, b_base + step.second, 1)?)?
-                        .with_layout(Layout::Nchw);
-                    let mut blended = blend_pair(s, &before, &after, step.weight)?;
-                    let pair = cat(s, &[&before, &after], 1)?.with_layout(Layout::Nchw);
-                    let corr = self.temporal_correction.forward(s, &pair)?;
-                    add_in_place(s, &mut blended, &corr)?;
-                    let y = self.output.forward(s, &blended)?;
-                    copy_into(s, &y, out)
-                })?;
-                out_frames.push(out_frame.with_layout(Layout::Nchw));
-            }
-        }
-        let refs: Vec<&Tensor> = out_frames.iter().collect();
-        Ok(cat(ctx, &refs, 0)?.with_layout(Layout::Nchw))
-    }
-}
-
-/// Compute `before * (1.0 - weight) + after * weight` on device.
-fn blend_pair(ctx: &StepCtx, before: &Tensor, after: &Tensor, weight: f32) -> strassen::Result<Tensor> {
-    if weight <= 0.0 {
-        return Ok(contiguous(ctx, before)?.with_layout(before.layout()));
-    }
-    if weight >= 1.0 {
-        return Ok(contiguous(ctx, after)?.with_layout(after.layout()));
-    }
-    let mut lhs = contiguous(ctx, before)?.with_layout(before.layout());
-    scale_in_place(ctx, &mut lhs, 1.0 - weight)?;
-    let mut rhs = contiguous(ctx, after)?.with_layout(after.layout());
-    scale_in_place(ctx, &mut rhs, weight)?;
-    add_in_place(ctx, &mut lhs, &rhs)?;
-    Ok(lhs)
-}
-
-// ============================================================================
-// Transformer Block
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct SpatiotemporalAttention {
-    qkv: Linear,
-    query_norm: RMSNorm,
-    key_norm: RMSNorm,
-    output: Linear,
-}
-
-impl SpatiotemporalAttention {
-    fn load(cfg: &SteppeH3VideoConfig, pp: &WeightLoader) -> Result<Self> {
-        Ok(Self {
-            qkv: pp.linear_bias("qkv", cfg.width, cfg.width * 3)?,
-            query_norm: pp.rms_norm("query_norm", cfg.head_dim, cfg.norm_eps)?,
-            key_norm: pp.rms_norm("key_norm", cfg.head_dim, cfg.norm_eps)?,
-            output: pp.linear_bias("output", cfg.width, cfg.width)?,
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SteppeBlock {
-    index: usize,
-    shifted: bool,
-    shift: usize,
-    window_size: usize,
-    width: usize,
-    num_heads: usize,
-    head_dim: usize,
-    norm_eps: f32,
-    modulation: Linear,
-    qkv: Linear,
-    query_norm: RMSNorm,
-    key_norm: RMSNorm,
-    attention_output: Linear,
-    temporal_input: Linear,
-    temporal_weight: WeightTensor,
-    temporal_output: Linear,
-    feed_forward_input: Linear,
-    feed_forward_conv: Conv2d,
-    feed_forward_output: Linear,
-    spatiotemporal: Option<SpatiotemporalAttention>,
-}
-
-impl SteppeBlock {
-    fn load(cfg: &SteppeH3VideoConfig, index: usize, pp: &WeightLoader) -> Result<Self> {
-        let is_st = cfg.is_spatiotemporal_block(index);
-        let num_sublayers = cfg.block_sublayers(index);
-        let mod_out = 3 * num_sublayers * cfg.width;
-        let ffn_dim = cfg.ffn_dim();
-
-        let modulation = pp.pp("modulation").linear_bias("1", cfg.condition_dim, mod_out)?;
-        let qkv = pp.linear_bias("qkv", cfg.width, cfg.width * 3)?;
-        let query_norm = pp.rms_norm("query_norm", cfg.head_dim, cfg.norm_eps)?;
-        let key_norm = pp.rms_norm("key_norm", cfg.head_dim, cfg.norm_eps)?;
-        let attention_output = pp.linear_bias("attention_output", cfg.width, cfg.width)?;
-
-        let tp = pp.pp("temporal");
-        let temporal_input = tp.linear_bias("input", cfg.width, cfg.width * 2)?;
-        let temporal_weight = tp.tensor("weight", [3, cfg.width])?;
-        let temporal_output = tp.linear_bias("output", cfg.width, cfg.width)?;
-
-        let feed_forward_input = pp.linear_bias("feed_forward_input", cfg.width, ffn_dim)?;
-        let feed_forward_conv = pp.conv2d(
-            "feed_forward_conv",
-            Conv2dConfig::new(ffn_dim, ffn_dim, (3, 3))
-                .with_padding((1, 1))
-                .with_groups(ffn_dim),
-        )?;
-        let feed_forward_output = pp.linear_bias("feed_forward_output", ffn_dim, cfg.width)?;
-
-        let spatiotemporal = if is_st {
-            Some(SpatiotemporalAttention::load(cfg, &pp.pp("spatiotemporal"))?)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            index,
-            shifted: cfg.is_shifted_block(index),
-            shift: cfg.block_shift(index),
-            window_size: cfg.window_size,
-            width: cfg.width,
-            num_heads: cfg.num_heads(),
-            head_dim: cfg.head_dim,
-            norm_eps: cfg.norm_eps,
-            modulation,
-            qkv,
-            query_norm,
-            key_norm,
-            attention_output,
-            temporal_input,
-            temporal_weight,
-            temporal_output,
-            feed_forward_input,
-            feed_forward_conv,
-            feed_forward_output,
-            spatiotemporal,
-        })
-    }
-
-    /// Execute one Steppe DiT block on `tokens: [B*T, H, W, C]`, updating `tokens` in-place.
-    ///
-    /// Supports both untiled fast path and exact zero-seam spatial tiling (`tiling`).
-    #[allow(clippy::too_many_arguments)]
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        tokens: &mut Tensor,
-        cond: &Tensor,
-        rope_2d: &RopeTable,
-        rope_3d: Option<&RopeTable>,
-        batch: usize,
-        t: usize,
-        h: usize,
-        w: usize,
-        tiling: SpatialTilingConfig,
-    ) -> Result<()> {
-        let c = self.width;
-        let ln = LayerNorm::no_affine(c, self.norm_eps);
-
-        // Compute AdaLN modulation chunks:
-        // CRITICAL ORDER:
-        //   chunks[0..3]  -> 2D window attention (shift, scale, gate)
-        //   chunks[3..6]  -> bidirectional temporal conv (shift, scale, gate)
-        //   chunks[6..9]  -> FFN (shift, scale, gate)            [executes LAST!]
-        //   chunks[9..12] -> 3D spatiotemporal attn (shift, scale, gate) [executes 3rd!]
-        let mod_act = silu(ctx, cond)?;
-        let mod_all = self.modulation.forward(ctx, &mod_act)?;
-        let chunk = |idx: usize| -> Result<Tensor> {
-            Ok(contiguous(ctx, &mod_all.narrow(1, idx * c, c)?)?)
-        };
-        let (shift_attn, scale_attn, gate_attn) = (chunk(0)?, chunk(1)?, chunk(2)?);
-        let (shift_temp, scale_temp, gate_temp) = (chunk(3)?, chunk(4)?, chunk(5)?);
-        let (shift_ffn, scale_ffn, gate_ffn) = (chunk(6)?, chunk(7)?, chunk(8)?);
-        let st_mods = if self.spatiotemporal.is_some() {
-            Some((chunk(9)?, chunk(10)?, chunk(11)?))
-        } else {
-            None
-        };
-
-        let (tile_h, tile_w) = tiling.resolve(h, w, self.window_size)?;
-        let is_tiled = tile_h < h || tile_w < w;
-
-        // 1. Optional circular roll (-shift, -shift) before the 3 mixing sublayers.
-        let mut working = if self.shifted {
-            let s = self.shift as isize;
-            roll_hw(ctx, tokens, -s, -s)?
-        } else {
-            tokens.clone()
-        };
-
-        // 2. Mixing sublayers (2D window attn, 3-tap temporal conv, optional 3D ST window attn).
-        if !is_tiled {
-            self.run_mixing_sublayers(
-                ctx,
-                &mut working,
-                &ln,
-                &shift_attn,
-                &scale_attn,
-                &gate_attn,
-                &shift_temp,
-                &scale_temp,
-                &gate_temp,
-                st_mods.as_ref(),
-                rope_2d,
-                rope_3d,
-                batch,
-                t,
-                h,
-                w,
-            )?;
-        } else {
-            let mut row_strips = Vec::with_capacity(h.div_ceil(tile_h));
-            let mut r0 = 0usize;
-            while r0 < h {
-                let th = (h - r0).min(tile_h);
-                let mut col_tiles = Vec::with_capacity(w.div_ceil(tile_w));
-                let mut c0 = 0usize;
-                while c0 < w {
-                    let tw = (w - c0).min(tile_w);
-                    let updated_tile = ctx.scoped_out([batch * t, th, tw, c], working.dtype(), |s, out| {
-                        let mut tile = contiguous(s, &working.narrow(1, r0, th)?.narrow(2, c0, tw)?)?;
-                        self.run_mixing_sublayers(
-                            s,
-                            &mut tile,
-                            &ln,
-                            &shift_attn,
-                            &scale_attn,
-                            &gate_attn,
-                            &shift_temp,
-                            &scale_temp,
-                            &gate_temp,
-                            st_mods.as_ref(),
-                            rope_2d,
-                            rope_3d,
-                            batch,
-                            t,
-                            th,
-                            tw,
-                        )
-                        .map_err(map_to_strassen_err)?;
-                        copy_into(s, &tile, out)
-                    })?;
-                    col_tiles.push(updated_tile);
-                    c0 += tw;
-                }
-                let strip = if col_tiles.len() == 1 {
-                    col_tiles.into_iter().next().unwrap()
-                } else {
-                    let refs: Vec<&Tensor> = col_tiles.iter().collect();
-                    cat(ctx, &refs, 2)?
-                };
-                row_strips.push(strip);
-                r0 += th;
-            }
-            working = if row_strips.len() == 1 {
-                row_strips.into_iter().next().unwrap()
-            } else {
-                let refs: Vec<&Tensor> = row_strips.iter().collect();
-                cat(ctx, &refs, 1)?
-            };
-        }
-
-        // 3. Unroll (+shift, +shift) back to original spatial grid BEFORE FFN depthwise conv!
-        if self.shifted {
-            let s = self.shift as isize;
-            let unrolled = roll_hw(ctx, &working, s, s)?;
-            copy_into(ctx, &unrolled, tokens)?;
-        } else if is_tiled {
-            copy_into(ctx, &working, tokens)?;
-        }
-
-        // 4. Sublayer 4: Depthwise-conv GELU FFN (exact 1-pixel halo when spatially tiled).
-        if !is_tiled {
-            let ffn_out = ctx.scoped_out([batch * t, h, w, c], tokens.dtype(), |s, out| {
-                let y = self.run_ffn_core(s, tokens, &ln, &shift_ffn, &scale_ffn, 0, h, 0, w)?;
-                copy_into(s, &y, out)
-            })?;
-            gate_residual_in_place(ctx, tokens, &ffn_out, Some(&gate_ffn))?;
-        } else {
-            let mut row_strips = Vec::with_capacity(h.div_ceil(tile_h));
-            let mut r0 = 0usize;
-            while r0 < h {
-                let r1 = (r0 + tile_h).min(h);
-                let th = r1 - r0;
-                let hr0 = r0.saturating_sub(1);
-                let hr1 = (r1 + 1).min(h);
-                let crop_top = r0 - hr0;
-
-                let mut col_tiles = Vec::with_capacity(w.div_ceil(tile_w));
-                let mut c0 = 0usize;
-                while c0 < w {
-                    let c1 = (c0 + tile_w).min(w);
-                    let tw = c1 - c0;
-                    let hc0 = c0.saturating_sub(1);
-                    let hc1 = (c1 + 1).min(w);
-                    let crop_left = c0 - hc0;
-
-                    let updated_tile = ctx.scoped_out([batch * t, th, tw, c], tokens.dtype(), |s, out| {
-                        let halo_in = contiguous(
-                            s,
-                            &tokens.narrow(1, hr0, hr1 - hr0)?.narrow(2, hc0, hc1 - hc0)?,
-                        )?;
-                        let ffn_tile = self.run_ffn_core(
-                            s,
-                            &halo_in,
-                            &ln,
-                            &shift_ffn,
-                            &scale_ffn,
-                            crop_top,
-                            th,
-                            crop_left,
-                            tw,
-                        )?;
-                        let mut core = contiguous(s, &tokens.narrow(1, r0, th)?.narrow(2, c0, tw)?)?;
-                        gate_residual_in_place(s, &mut core, &ffn_tile, Some(&gate_ffn))?;
-                        copy_into(s, &core, out)
-                    })?;
-                    col_tiles.push(updated_tile);
-                    c0 += tw;
-                }
-                let strip = if col_tiles.len() == 1 {
-                    col_tiles.into_iter().next().unwrap()
-                } else {
-                    let refs: Vec<&Tensor> = col_tiles.iter().collect();
-                    cat(ctx, &refs, 2)?
-                };
-                row_strips.push(strip);
-                r0 += th;
-            }
-            let assembled = if row_strips.len() == 1 {
-                row_strips.into_iter().next().unwrap()
-            } else {
-                let refs: Vec<&Tensor> = row_strips.iter().collect();
-                cat(ctx, &refs, 1)?
-            };
-            copy_into(ctx, &assembled, tokens)?;
-        }
-
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_mixing_sublayers(
-        &self,
-        ctx: &StepCtx,
-        tokens: &mut Tensor,
-        ln: &LayerNorm,
-        shift_attn: &Tensor,
-        scale_attn: &Tensor,
-        gate_attn: &Tensor,
-        shift_temp: &Tensor,
-        scale_temp: &Tensor,
-        gate_temp: &Tensor,
-        st_mods: Option<&(Tensor, Tensor, Tensor)>,
-        rope_2d: &RopeTable,
-        rope_3d: Option<&RopeTable>,
-        batch: usize,
-        t: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<()> {
-        let bt = batch * t;
-        let c = self.width;
-        let win = self.window_size;
-        let win_toks = win * win;
-        let n_win = (h / win) * (w / win);
-
-        // Sublayer 1: 2D Window Self-Attention (8×8 windows, 64 tokens/window).
-        let attn_out = ctx.scoped_out([bt, h, w, c], tokens.dtype(), |s, out| {
-            let x_mod = ln.forward_adaln(s, tokens, shift_attn, scale_attn)?;
-            let x_3d = x_mod.view([bt, h * w, c])?;
-            let windows = window_partition_shift(s, &x_3d, h, w, h, w, win, win, 0, 0)?;
-            let n_batch = bt * n_win;
-            let qkv = self.qkv.forward(s, &windows)?; // [N_win_total, 64, 3*C]
-            let (mut q, mut k, v) = split_qkv_bshd(s, &qkv, n_batch, win_toks, self.num_heads, self.head_dim)?;
-            rope_2d.apply_qk_in_place(s, &mut q, &mut k, Some(&self.query_norm), Some(&self.key_norm))?;
-            let sdpa = Attention::new(self.num_heads, self.head_dim).forward(
-                s,
-                &q,
-                &k,
-                &v,
-                AttnSpec::new()
-                    .with_layer(self.index)
-                    .with_ulysses(UlyssesMode::Disabled),
-            )?;
-            let sdpa_flat = sdpa.view([n_batch, win_toks, c])?;
-            let proj = self.attention_output.forward(s, &sdpa_flat)?;
-            let unpart = window_unpartition_unshift(s, &proj, bt, h, w, h, w, win, win, 0, 0)?;
-            let unpart_4d = unpart.view([bt, h, w, c])?;
-            copy_into(s, &unpart_4d, out)
-        })?;
-        gate_residual_in_place(ctx, tokens, &attn_out, Some(gate_attn))?;
-
-        // Sublayer 2: Bidirectional Gated Depthwise 3-Tap Temporal Convolution.
-        let temp_out = ctx.scoped_out([bt, h, w, c], tokens.dtype(), |s, out| {
-            let x_mod = ln.forward_adaln(s, tokens, shift_temp, scale_temp)?;
-            let projected = self.temporal_input.forward(s, &x_mod)?; // [B*T, H, W, 2*C]
-            let gate = contiguous(s, &projected.narrow(3, 0, c)?)?;
-            let value = contiguous(s, &projected.narrow(3, c, c)?)?;
-            let tw = to_dtype(s, self.temporal_weight.as_tensor(), value.dtype())?;
-            let mixed = depthwise_temporal_conv_3tap(s, &value, &tw, batch, t, h, w, c)?;
-            let gate_act = silu(s, &gate)?;
-            let gated = mul(s, &mixed, &gate_act)?;
-            let y = self.temporal_output.forward(s, &gated)?;
-            copy_into(s, &y, out)
-        })?;
-        gate_residual_in_place(ctx, tokens, &temp_out, Some(gate_temp))?;
-
-        // Sublayer 3 (blocks 3, 7, 11, 15 only): Full 3D Spatiotemporal Window Attention (8×8 × T).
-        if let (Some(st), Some((shift_st, scale_st, gate_st))) = (&self.spatiotemporal, st_mods) {
-            let r3d = rope_3d.ok_or_else(|| {
-                SteppeH3VideoError::Config(format!(
-                    "block {} requires 3D RoPE table for spatiotemporal attention",
-                    self.index
-                ))
-            })?;
-            let st_out = ctx.scoped_out([bt, h, w, c], tokens.dtype(), |s, out| {
-                let x_mod = ln.forward_adaln(s, tokens, shift_st, scale_st)?;
-                let x_3d = x_mod.view([bt, h * w, c])?;
-                // Partition each frame into [B*T*n_win, 64, C], then transpose to [B*n_win, T*64, C].
-                let win_2d = window_partition_shift(s, &x_3d, h, w, h, w, win, win, 0, 0)?;
-                let win_5d = win_2d.view([batch, t, n_win, win_toks, c])?;
-                let win_3d = contiguous(s, &win_5d.permute(&[0, 2, 1, 3, 4])?)?
-                    .view([batch * n_win, t * win_toks, c])?;
-                let st_batch = batch * n_win;
-                let st_seq = t * win_toks;
-                let qkv = st.qkv.forward(s, &win_3d)?;
-                let (mut q, mut k, v) =
-                    split_qkv_bshd(s, &qkv, st_batch, st_seq, self.num_heads, self.head_dim)?;
-                r3d.apply_qk_in_place(s, &mut q, &mut k, Some(&st.query_norm), Some(&st.key_norm))?;
-                let sdpa = Attention::new(self.num_heads, self.head_dim).forward(
-                    s,
-                    &q,
-                    &k,
-                    &v,
-                    AttnSpec::new()
-                        .with_layer(self.index)
-                        .with_ulysses(UlyssesMode::Disabled),
-                )?;
-                let sdpa_flat = sdpa.view([st_batch, st_seq, c])?;
-                let proj = st.output.forward(s, &sdpa_flat)?;
-                // Inverse transpose [B, n_win, T, 64, C] -> [B, T, n_win, 64, C] -> [B*T*n_win, 64, C].
-                let back_5d = proj.view([batch, n_win, t, win_toks, c])?;
-                let back_2d = contiguous(s, &back_5d.permute(&[0, 2, 1, 3, 4])?)?
-                    .view([bt * n_win, win_toks, c])?;
-                let unpart = window_unpartition_unshift(s, &back_2d, bt, h, w, h, w, win, win, 0, 0)?;
-                let unpart_4d = unpart.view([bt, h, w, c])?;
-                copy_into(s, &unpart_4d, out)
-            })?;
-            gate_residual_in_place(ctx, tokens, &st_out, Some(gate_st))?;
-        }
-
-        Ok(())
-    }
-
-    /// Execute FFN core (`LN_adaln -> linear_in -> depthwise 3×3 conv -> crop halo -> gelu_tanh -> linear_out`).
-    #[allow(clippy::too_many_arguments)]
-    fn run_ffn_core(
-        &self,
-        ctx: &StepCtx,
-        halo_in: &Tensor,
-        ln: &LayerNorm,
-        shift_ffn: &Tensor,
-        scale_ffn: &Tensor,
-        crop_top: usize,
-        core_h: usize,
-        crop_left: usize,
-        core_w: usize,
-    ) -> strassen::Result<Tensor> {
-        let x_mod = ln.forward_adaln(ctx, halo_in, shift_ffn, scale_ffn)?;
-        let h_lin = self.feed_forward_input.forward(ctx, &x_mod)?; // [N, H_halo, W_halo, ffn_dim]
-        let h_nchw = to_layout(ctx, &h_lin.with_layout(Layout::Nhwc), Layout::Nchw)?;
-        let h_conv = self.feed_forward_conv.forward(ctx, &h_nchw)?;
-        let h_cropped = if crop_top == 0
-            && crop_left == 0
-            && h_conv.dim(2)? == core_h
-            && h_conv.dim(3)? == core_w
-        {
-            h_conv
-        } else {
-            contiguous(
-                ctx,
-                &h_conv
-                    .narrow(2, crop_top, core_h)?
-                    .narrow(3, crop_left, core_w)?,
-            )?
-            .with_layout(Layout::Nchw)
-        };
-        let h_nhwc = to_layout(ctx, &h_cropped, Layout::Nhwc)?;
-        let h_act = gelu_tanh(ctx, &h_nhwc)?;
-        self.feed_forward_output.forward(ctx, &h_act)
-    }
-}
-
-/// Split `[B, S, 3 * H * D]` fused QKV output into contiguous `(Q, K, V)` of shape `[B, S, H, D]`.
-fn split_qkv_bshd(
-    ctx: &StepCtx,
-    qkv: &Tensor,
-    batch: usize,
-    seq: usize,
-    num_heads: usize,
-    head_dim: usize,
-) -> strassen::Result<(Tensor, Tensor, Tensor)> {
-    let width = num_heads * head_dim;
-    let q = contiguous(ctx, &qkv.narrow(2, 0, width)?)?
-        .view([batch, seq, num_heads, head_dim])?
-        .with_layout(Layout::Bshd);
-    let k = contiguous(ctx, &qkv.narrow(2, width, width)?)?
-        .view([batch, seq, num_heads, head_dim])?
-        .with_layout(Layout::Bshd);
-    let v = contiguous(ctx, &qkv.narrow(2, 2 * width, width)?)?
-        .view([batch, seq, num_heads, head_dim])?
-        .with_layout(Layout::Bshd);
-    Ok((q, k, v))
-}
-
-/// Zero-padded bidirectional 3-tap `(-1, 0, +1)` depthwise temporal convolution on `[B*T, H, W, C]`
-/// with weight `[3, C]`:
-/// `mixed[b, t] = w[1] * value[b, t] + (w[0] * value[b, t-1] if t > 0) + (w[2] * value[b, t+1] if t+1 < T)`.
-#[allow(clippy::too_many_arguments)]
-fn depthwise_temporal_conv_3tap(
-    ctx: &StepCtx,
-    value: &Tensor,
-    weight: &Tensor,
-    batch: usize,
-    t: usize,
-    h: usize,
-    w: usize,
-    c: usize,
-) -> strassen::Result<Tensor> {
-    let w0 = contiguous(ctx, &weight.narrow(0, 0, 1)?)?; // [1, C]
-    let w1 = contiguous(ctx, &weight.narrow(0, 1, 1)?)?; // [1, C]
-    let w2 = contiguous(ctx, &weight.narrow(0, 2, 1)?)?; // [1, C]
-
-    // Initialize `mixed` to exact zeros (safe under CUDA Graph capture; `value` is finite).
-    let mut mixed = ctx.alloc_like(value)?;
-    copy_into(ctx, value, &mut mixed)?;
-    scale_in_place(ctx, &mut mixed, 0.0)?;
-
-    // Center tap (t -> t) across all frames in one fused kernel launch.
-    gate_residual_in_place(ctx, &mut mixed, value, Some(&w1))?;
-
-    if t > 1 {
-        let mixed_5d = mixed.view([batch, t, h, w, c])?;
-        let val_5d = value.view([batch, t, h, w, c])?;
-        for bi in 0..batch {
-            let m_b = mixed_5d.narrow(0, bi, 1)?.view([t, h, w, c])?;
-            let v_b = val_5d.narrow(0, bi, 1)?.view([t, h, w, c])?;
-            // Left tap: mixed[1..T] += w0 * value[0..T-1]
-            let mut dst_right = m_b.narrow(0, 1, t - 1)?;
-            let src_left = v_b.narrow(0, 0, t - 1)?;
-            gate_residual_in_place(ctx, &mut dst_right, &src_left, Some(&w0))?;
-            // Right tap: mixed[0..T-1] += w2 * value[1..T]
-            let mut dst_left = m_b.narrow(0, 0, t - 1)?;
-            let src_right = v_b.narrow(0, 1, t - 1)?;
-            gate_residual_in_place(ctx, &mut dst_left, &src_right, Some(&w2))?;
-        }
-    }
-
-    Ok(mixed)
-}
-
-// ============================================================================
-// Complete `SteppeH3VideoTransformer`
-// ============================================================================
-
-/// Complete 259.9M `Steppe-H3-Video` shifted-window DiT upscaler on `strassen::v1`.
-#[derive(Debug, Clone)]
-pub struct SteppeH3VideoTransformer {
-    config: SteppeH3VideoConfig,
-    conditioning: ConditioningEncoder,
-    source_encoder: SourceEncoder,
-    phase_embedding: WeightTensor,
-    input_conv: Conv2d,
-    blocks: Vec<SteppeBlock>,
-    output_modulation: Linear,
-    output: Linear,
-    residual_mean: WeightTensor,
-    residual_std: WeightTensor,
-}
-
-impl SteppeH3VideoTransformer {
-    /// Load every weight tensor in exact checkpoint key alignment (`377` tensors for `4step`,
-    /// `373` tensors for `base`).
-    pub fn load(config: SteppeH3VideoConfig, loader: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let conditioning = ConditioningEncoder::load(&config, &loader.pp("conditioning"))?;
-        let source_encoder = SourceEncoder::load(&config, &loader.pp("source_encoder"))?;
-        let phase_embedding = loader
-            .pp("phase_embedding")
-            .tensor("weight", [STEPPE_NUM_PHASES, config.width])?;
-        let input_conv = loader.conv2d(
-            "input_conv",
-            Conv2dConfig::new(config.in_channels * 2, config.width, (3, 3)).with_padding((1, 1)),
-        )?;
-        let mut blocks = Vec::with_capacity(config.depth);
-        for i in 0..config.depth {
-            blocks.push(SteppeBlock::load(
-                &config,
-                i,
-                &loader.pp(format!("blocks.{i}")),
-            )?);
-        }
-        let output_modulation = loader.pp("output_modulation").linear_bias_no_quant(
-            "1",
-            config.condition_dim,
-            config.width * 2,
-        )?;
-        let output = loader.linear_bias_no_quant("output", config.width, config.in_channels)?;
-        let residual_mean =
-            loader.tensor_dtype("residual_mean", [STEPPE_NUM_MODES, config.in_channels], DType::F32)?;
-        let residual_std =
-            loader.tensor_dtype("residual_std", [STEPPE_NUM_MODES, config.in_channels], DType::F32)?;
-
-        Ok(Self {
-            config,
-            conditioning,
-            source_encoder,
-            phase_embedding,
-            input_conv,
-            blocks,
-            output_modulation,
-            output,
-            residual_mean,
-            residual_std,
-        })
-    }
-
-    #[inline]
-    pub fn config(&self) -> &SteppeH3VideoConfig {
-        &self.config
-    }
-
-    /// Read FP32 `residual_mean` and `residual_std` buffers (`[3, in_channels]`) to host.
-    pub fn read_residual_stats(&self, ctx: &StepCtx) -> Result<SteppeResidualStats> {
-        let mean = ctx.to_host_f32(self.residual_mean.as_tensor())?;
-        let std = ctx.to_host_f32(self.residual_std.as_tensor())?;
-        let expected = STEPPE_NUM_MODES * self.config.in_channels;
-        if mean.len() != expected || std.len() != expected {
-            return Err(SteppeH3VideoError::Config(format!(
-                "residual stats length mismatch: mean={}, std={}, expected={expected}",
-                mean.len(),
-                std.len()
-            )));
-        }
-        Ok(SteppeResidualStats {
-            in_channels: self.config.in_channels,
-            mean,
-            std,
-        })
-    }
-
-    /// Precompute source encoder features, aligned source latents, and frame phase biases once
-    /// before the Euler denoising loop.
-    pub fn prepare_source(
-        &self,
-        ctx: &StepCtx,
-        padded_source: &Tensor,
-        mode: SteppeUpscaleMode,
-        t_target: usize,
-    ) -> Result<PreparedSteppeSource> {
-        let (batch, c, _t_s, h_src, w_src) = (
-            padded_source.dim(0)?,
-            padded_source.dim(1)?,
-            padded_source.dim(2)?,
-            padded_source.dim(3)?,
-            padded_source.dim(4)?,
-        );
-        if c != self.config.in_channels {
-            return Err(SteppeH3VideoError::Geometry(format!(
-                "expected {} latent channels, got {c}",
-                self.config.in_channels
-            )));
-        }
-        let h_pad_target = if mode.is_spatial() { h_src * 2 } else { h_src };
-        let w_pad_target = if mode.is_spatial() { w_src * 2 } else { w_src };
-        if !h_pad_target.is_multiple_of(self.config.window_size)
-            || !w_pad_target.is_multiple_of(self.config.window_size)
-        {
-            return Err(SteppeH3VideoError::Geometry(format!(
-                "padded target spatial size ({h_pad_target}, {w_pad_target}) must be divisible by window_size ({})",
-                self.config.window_size
-            )));
-        }
-
-        // Copy precomputed tensors into persistent engine storage so they survive `ctx.begin_step()`
-        // across all Euler denoising steps!
-        let (aligned_source, source_features, phase_bias) = ctx.scope(|s| {
-            let aligned_tmp =
-                align_source_tensor(s, padded_source, t_target, h_pad_target, w_pad_target)
-                    .map_err(map_to_strassen_err)?;
-            let mut aligned_persist = s.alloc_persistent(
-                [batch, c, t_target, h_pad_target, w_pad_target],
-                aligned_tmp.dtype(),
-            )?;
-            copy_into(s, &aligned_tmp, &mut aligned_persist)?;
-
-            let feat_tmp = self
-                .source_encoder
-                .encode(s, padded_source, mode, t_target)
-                .map_err(map_to_strassen_err)?;
-            let mut feat_persist = s
-                .alloc_persistent(
-                    [batch * t_target, self.config.width, h_pad_target, w_pad_target],
-                    feat_tmp.dtype(),
-                )?
-                .with_layout(Layout::Nchw);
-            copy_into(s, &feat_tmp, &mut feat_persist)?;
-
-            // Gather `phase_embedding[frame_idx % 5]` for each of the `batch * t_target` frames.
-            let phase_w = to_dtype(s, self.phase_embedding.as_tensor(), padded_source.dtype())?;
-            let mut phase_rows = Vec::with_capacity(batch * t_target);
-            for _bi in 0..batch {
-                for ti in 0..t_target {
-                    phase_rows.push(contiguous(
-                        s,
-                        &phase_w.narrow(0, ti % STEPPE_NUM_PHASES, 1)?,
-                    )?);
-                }
-            }
-            let phase_refs: Vec<&Tensor> = phase_rows.iter().collect();
-            let phase_tmp = cat(s, &phase_refs, 0)?;
-            let mut phase_persist =
-                s.alloc_persistent([batch * t_target, self.config.width], phase_tmp.dtype())?;
-            copy_into(s, &phase_tmp, &mut phase_persist)?;
-
-            Ok((aligned_persist, feat_persist, phase_persist))
-        })?;
-
-        Ok(PreparedSteppeSource {
-            batch,
-            t_target,
-            h_pad_target,
-            w_pad_target,
-            mode,
-            aligned_source,
-            source_features,
-            phase_bias,
-        })
-    }
-
-    /// Execute one velocity prediction pass `v_theta(noisy_residual, prepared_source, sigma, hff, guidance)`.
-    ///
-    /// Supports both direct eager execution and `SteppeGraphState` per-block CUDA Graph capture/replay!
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_velocity(
-        &self,
-        ctx: &mut StepCtx,
-        noisy_residual: &Tensor,
-        prepared: &PreparedSteppeSource,
-        sigma: f32,
-        hff: Option<f32>,
-        guidance: f32,
-        tiling: SpatialTilingConfig,
-        rope_2d: &RopeTable,
-        rope_3d: Option<&RopeTable>,
-        graph_state: Option<&mut SteppeGraphState>,
-    ) -> Result<Tensor> {
-        let act_dtype = noisy_residual.dtype();
-        let batch = prepared.batch;
-        let t = prepared.t_target;
-        let h = prepared.h_pad_target;
-        let w = prepared.w_pad_target;
-        let c = self.config.width;
-        let in_c = self.config.in_channels;
-
-        let (tile_h, tile_w) = tiling.resolve(h, w, self.config.window_size)?;
-        let live_geom_hash =
-            geometry_hash(&[batch, t, h, w, tile_h, tile_w, c, act_dtype.byte_size()]);
-
-        // Helper closure building the input stem `[B*T, H, W, width]` inside a scratch scope.
-        let build_stem = |s: &StepCtx, out: &mut Tensor| -> strassen::Result<()> {
-            let stacked = cat(s, &[noisy_residual, &prepared.aligned_source], 1)?; // [B, 48, T, H, W]
-            let folded = contiguous(s, &stacked.permute(&[0, 2, 1, 3, 4])?)?
-                .view([batch * t, in_c * 2, h, w])?
-                .with_layout(Layout::Nchw);
-            let mut stem = self.input_conv.forward(s, &folded)?;
-            add_in_place(s, &mut stem, &prepared.source_features)?;
-            broadcast_channel_add_in_place(s, &mut stem, &prepared.phase_bias)?;
-            let nhwc = to_layout(s, &stem.with_layout(Layout::Nchw), Layout::Nhwc)?;
-            copy_into(s, &nhwc, out)
-        };
-
-        // Helper closure running the output head `[B, 24, T, H, W]`.
-        let run_output_head = |s: &StepCtx, tok: &Tensor, cnd: &Tensor, out: &mut Tensor| -> strassen::Result<()> {
-            let out_mod = self.output_modulation.forward(s, &silu(s, cnd)?)?;
-            let shift_out = contiguous(s, &out_mod.narrow(1, 0, c)?)?;
-            let scale_out = contiguous(s, &out_mod.narrow(1, c, c)?)?;
-            let ln = LayerNorm::no_affine(c, self.config.norm_eps);
-            let normed = ln.forward_adaln(s, tok, &shift_out, &scale_out)?;
-            let vel_nhwc = self.output.forward(s, &normed)?; // [B*T, H, W, 24]
-            let vel_5d = vel_nhwc.view([batch, t, h, w, in_c])?;
-            let vel_ncthw = contiguous(s, &vel_5d.permute(&[0, 4, 1, 2, 3])?)?;
-            copy_into(s, &vel_ncthw, out)
-        };
-
-        // Graph-captured path: keep `cond` + `tokens` setup strictly inside `ctx.scope` so
-        // `gs.graph.run` always enters at a deterministic scratch cursor (e.g. 0) across both
-        // conditional (`pos`) and null-HFF (`neg`) CFG passes, and invalidate/reallocate on any
-        // geometry, tiling, or dtype change.
-        if let Some(gs) = graph_state
-            && gs.graph.is_enabled()
-        {
-            let expected_tok_shape = [batch * t, h, w, c];
-            let expected_cond_shape = [batch, self.config.condition_dim];
-            if live_geom_hash != gs.geometry_hash
-                || gs.tokens_buf.shape() != expected_tok_shape
-                || gs.tokens_buf.dtype() != act_dtype
-                || gs.cond_buf.shape() != expected_cond_shape
-                || gs.cond_buf.dtype() != act_dtype
-            {
-                gs.graph.invalidate_all();
-                gs.tokens_buf = ctx.alloc_persistent(expected_tok_shape, act_dtype)?;
-                gs.cond_buf = ctx.alloc_persistent(expected_cond_shape, act_dtype)?;
-                gs.geometry_hash = live_geom_hash;
-            }
-
-            ctx.scope(|s| {
-                let cond_single = self
-                    .conditioning
-                    .encode(s, sigma, hff, prepared.mode, guidance, act_dtype)
-                    .map_err(map_to_strassen_err)?;
-                let cond = if batch == 1 {
-                    cond_single
-                } else {
-                    let refs: Vec<&Tensor> = (0..batch).map(|_| &cond_single).collect();
-                    cat(s, &refs, 0)?
-                };
-                copy_into(s, &cond, &mut gs.cond_buf)?;
-                build_stem(s, &mut gs.tokens_buf)
-            })?;
-
-            for blk in &self.blocks {
-                let key = GraphKey::new(blk.index, 0, live_geom_hash);
-                let tokens_buf = &mut gs.tokens_buf;
-                let cond_buf = &gs.cond_buf;
-                gs.graph.run(ctx, key, |s| {
-                    s.scope(|sc| {
-                        blk.forward_in_place(
-                            sc,
-                            tokens_buf,
-                            cond_buf,
-                            rope_2d,
-                            rope_3d,
-                            batch,
-                            t,
-                            h,
-                            w,
-                            tiling,
-                        )
-                        .map_err(map_to_strassen_err)
-                    })
-                })?;
-            }
-
-            let velocity = ctx.scoped_out([batch, in_c, t, h, w], act_dtype, |s, out| {
-                run_output_head(s, &gs.tokens_buf, &gs.cond_buf, out)
-            })?;
-            return Ok(velocity);
-        }
-
-        // Eager path:
-        // 1. Conditioning vector `[B, condition_dim]` (broadcast `[1, cond_dim]` if batch > 1).
-        let cond_single =
-            self.conditioning
-                .encode(ctx, sigma, hff, prepared.mode, guidance, act_dtype)?;
-        let cond = if batch == 1 {
-            cond_single
-        } else {
-            let refs: Vec<&Tensor> = (0..batch).map(|_| &cond_single).collect();
-            cat(ctx, &refs, 0)?
-        };
-
-        // 2. Input stem: cat([noisy_residual, aligned_source], dim=C) -> fold [B*T, 2*24, H, W]
-        //    -> input_conv + source_features + phase_embedding -> NHWC [B*T, H, W, width].
-        let mut tokens = ctx.scoped_out([batch * t, h, w, c], act_dtype, build_stem)?;
-
-        // 3. 16 Transformer blocks (eager).
-        for blk in &self.blocks {
-            ctx.scope(|s| {
-                blk.forward_in_place(
-                    s,
-                    &mut tokens,
-                    &cond,
-                    rope_2d,
-                    rope_3d,
-                    batch,
-                    t,
-                    h,
-                    w,
-                    tiling,
-                )
-                .map_err(map_to_strassen_err)
-            })?;
-        }
-
-        // 4. Output head: output_modulation(cond) -> LN_adaln(tokens) -> output -> [B, 24, T, H, W].
-        let velocity = ctx.scoped_out([batch, in_c, t, h, w], act_dtype, |s, out| {
-            run_output_head(s, &tokens, &cond, out)
-        })?;
-
-        Ok(velocity)
-    }
-}
-
-fn map_to_strassen_err(err: SteppeH3VideoError) -> strassen::Error {
-    match err {
-        SteppeH3VideoError::Strassen(e) => e,
-        other => strassen::Error::Config(other.to_string()),
-    }
-}
-
-// ============================================================================
-// Geometric & RoPE Primitives
-// ============================================================================
-
-/// Circular 2D spatial roll on 4D `[N, H, W, C]` along `(H, W)` by `(shift_h, shift_w)`.
-///
-/// Exact equivalent of `torch.roll(x, shifts=(shift_h, shift_w), dims=(1, 2))` using device `cat`.
-pub fn roll_hw(ctx: &StepCtx, x: &Tensor, shift_h: isize, shift_w: isize) -> Result<Tensor> {
-    if x.ndim() != 4 {
-        return Err(SteppeH3VideoError::Geometry(format!(
-            "roll_hw expects 4D [N, H, W, C], got {:?}",
-            x.shape()
-        )));
-    }
-    let h = x.dim(1)?;
-    let w = x.dim(2)?;
-    let sh = ((-shift_h).rem_euclid(h as isize)) as usize;
-    let sw = ((-shift_w).rem_euclid(w as isize)) as usize;
-
-    let y = if sh == 0 {
-        x.clone()
-    } else {
-        let top = x.narrow(1, sh, h - sh)?;
-        let bot = x.narrow(1, 0, sh)?;
-        cat(ctx, &[&top, &bot], 1)?
-    };
-    if sw == 0 {
-        Ok(contiguous(ctx, &y)?)
-    } else {
-        let left = y.narrow(2, sw, w - sw)?;
-        let right = y.narrow(2, 0, sw)?;
-        Ok(cat(ctx, &[&left, &right], 2)?)
-    }
-}
-
-/// Bottom/right replicate padding on 5D `[B, C, T, H, W]`.
-pub fn replicate_pad_2d(ctx: &StepCtx, x: &Tensor, pad_h: usize, pad_w: usize) -> Result<Tensor> {
-    if x.ndim() != 5 {
-        return Err(SteppeH3VideoError::Geometry(format!(
-            "replicate_pad_2d expects 5D [B, C, T, H, W], got {:?}",
-            x.shape()
-        )));
-    }
-    if pad_h == 0 && pad_w == 0 {
-        return Ok(contiguous(ctx, x)?);
-    }
-    let h = x.dim(3)?;
-    let w = x.dim(4)?;
-    let padded_h = if pad_h == 0 {
-        x.clone()
-    } else {
-        let last_row = x.narrow(3, h - 1, 1)?;
-        let mut parts = Vec::with_capacity(1 + pad_h);
-        parts.push(x);
-        for _ in 0..pad_h {
-            parts.push(&last_row);
-        }
-        cat(ctx, &parts, 3)?
-    };
-    if pad_w == 0 {
-        Ok(padded_h)
-    } else {
-        let last_col = padded_h.narrow(4, w - 1, 1)?;
-        let mut parts = Vec::with_capacity(1 + pad_w);
-        parts.push(&padded_h);
-        for _ in 0..pad_w {
-            parts.push(&last_col);
-        }
-        Ok(cat(ctx, &parts, 4)?)
-    }
-}
-
-/// Align a 5D source latent `[B, C, T_s, h, w]` to target `[B, C, T_t, H_t, W_t]`:
-/// 1. If `T_t != T_s`, linear temporal resampling using exact H3 `latent_time_centers`.
-/// 2. If `(H_t, W_t) != (h, w)`, 2D bilinear upsampling (`align_corners = false`).
-pub fn align_source_tensor(
-    ctx: &StepCtx,
-    src: &Tensor,
-    t_target: usize,
-    h_target: usize,
-    w_target: usize,
-) -> Result<Tensor> {
-    if src.ndim() != 5 {
-        return Err(SteppeH3VideoError::Geometry(format!(
-            "align_source_tensor expects 5D [B, C, T, H, W], got {:?}",
-            src.shape()
-        )));
-    }
-    let (b, c, t_s, h_s, w_s) = (
-        src.dim(0)?,
-        src.dim(1)?,
-        src.dim(2)?,
-        src.dim(3)?,
-        src.dim(4)?,
-    );
-
-    let time_aligned = if t_target == t_s {
-        contiguous(ctx, src)?
-    } else {
-        let steps = temporal_interpolation(t_s, t_target)?;
-        resample_time_5d(ctx, src, &steps)?
-    };
-
-    if h_target == h_s && w_target == w_s {
-        return Ok(time_aligned);
-    }
-
-    // Fold [B, C, T_t, h_s, w_s] -> [B*T_t, C, h_s, w_s] -> bilinear -> [B, C, T_t, H_t, W_t].
-    let folded = contiguous(ctx, &time_aligned.permute(&[0, 2, 1, 3, 4])?)?
-        .view([b * t_target, c, h_s, w_s])?
-        .with_layout(Layout::Nchw);
-    let upsampled = interpolate_2d_bilinear(ctx, &folded, h_target, w_target, false)?;
-    let unfolded = upsampled
-        .view([b, t_target, c, h_target, w_target])?
-        .permute(&[0, 2, 1, 3, 4])?;
-    Ok(contiguous(ctx, &unfolded)?)
-}
-
-fn resample_time_5d(
-    ctx: &StepCtx,
-    src: &Tensor,
-    steps: &[TemporalInterpStep],
-) -> Result<Tensor> {
-    let mut frames = Vec::with_capacity(steps.len());
-    for step in steps {
-        let before = contiguous(ctx, &src.narrow(2, step.first, 1)?)?;
-        let after = contiguous(ctx, &src.narrow(2, step.second, 1)?)?;
-        frames.push(blend_pair(ctx, &before, &after, step.weight)?);
-    }
-    let refs: Vec<&Tensor> = frames.iter().collect();
-    Ok(cat(ctx, &refs, 2)?)
-}
-
-/// Build the interleaved 2D axial RoPE table for `window_size × window_size` windows (`ROPE_BASE = 100.0`).
+/// Build the interleaved 2D axial RoPE `(cos, sin)` tables (`[window_size * window_size, head_dim / 2]` FP32,
+/// `ROPE_BASE = 100.0`).
 ///
 /// For canonical `head_dim = 64`: 32 pairs -> 16 pairs for `row in 0..8`, 16 pairs for `col in 0..8`,
 /// `freq[k] = rope_base ** (-k / 16.0)`.
-pub fn build_rope_2d(
-    ctx: &StepCtx,
+pub fn compute_rope_2d_cos_sin(
     window_size: usize,
     head_dim: usize,
     rope_base: f64,
-) -> Result<RopeTable> {
+) -> (Vec<f32>, Vec<f32>) {
     let total_pairs = head_dim / 2;
     let per_axis = total_pairs / 2;
     let freqs: Vec<f64> = (0..per_axis)
@@ -1638,36 +216,27 @@ pub fn build_rope_2d(
                 cos_vals.push(a.cos() as f32);
                 sin_vals.push(a.sin() as f32);
             }
-            // Pad any leftover pairs (if total_pairs is odd) with angle 0 (cos=1, sin=0).
             for _ in (2 * per_axis)..total_pairs {
                 cos_vals.push(1.0);
                 sin_vals.push(0.0);
             }
         }
     }
-    let cos = ctx.from_host_f32(&cos_vals, [seq_len, total_pairs])?;
-    let sin = ctx.from_host_f32(&sin_vals, [seq_len, total_pairs])?;
-    Ok(RopeTable::from_cos_sin(
-        cos,
-        sin,
-        head_dim,
-        RopeLayout::Interleaved,
-    )?)
+    (cos_vals, sin_vals)
 }
 
-/// Build the interleaved 3D axial RoPE table for `(t, window_size, window_size)` spatiotemporal
-/// windows (`ROPE_BASE = 100.0`).
+/// Build the interleaved 3D axial RoPE `(cos, sin)` tables (`[t * window_size * window_size, head_dim / 2]`
+/// FP32, `ROPE_BASE = 100.0`).
 ///
 /// For canonical `head_dim = 64`: 32 pairs -> `per_axis = 32 / 3 = 10` pairs per axis
 /// (`frame`, `row`, `col`), `freq[k] = rope_base ** (-k / 10.0)`, and the remaining 2 pairs
 /// (channels `60..64`) are padded with angle `0` (`cos = 1.0, sin = 0.0`, unrotated).
-pub fn build_rope_3d(
-    ctx: &StepCtx,
+pub fn compute_rope_3d_cos_sin(
     t: usize,
     window_size: usize,
     head_dim: usize,
     rope_base: f64,
-) -> Result<RopeTable> {
+) -> (Vec<f32>, Vec<f32>) {
     let total_pairs = head_dim / 2;
     let per_axis = total_pairs / 3;
     let freqs: Vec<f64> = (0..per_axis)
@@ -1701,12 +270,1800 @@ pub fn build_rope_3d(
             }
         }
     }
-    let cos = ctx.from_host_f32(&cos_vals, [seq_len, total_pairs])?;
-    let sin = ctx.from_host_f32(&sin_vals, [seq_len, total_pairs])?;
-    Ok(RopeTable::from_cos_sin(
-        cos,
-        sin,
-        head_dim,
-        RopeLayout::Interleaved,
-    )?)
+    (cos_vals, sin_vals)
+}
+
+/// Circular 2D spatial roll on 4D `[N, H, W, C]` along `(H, W)` by `(shift_h, shift_w)`.
+///
+/// Exact equivalent of `torch.roll(x, shifts=(shift_h, shift_w), dims=(1, 2))`.
+pub fn roll_hw_f32(
+    x: &[f32],
+    shape: [usize; 4],
+    shift_h: isize,
+    shift_w: isize,
+) -> Result<Vec<f32>> {
+    let [n, h, w, c] = shape;
+    let expected = n * h * w * c;
+    if x.len() != expected || h == 0 || w == 0 {
+        return Err(SteppeH3VideoError::Geometry(format!(
+            "roll_hw_f32 invalid buffer len {} for shape {shape:?}",
+            x.len()
+        )));
+    }
+    let sh = ((-shift_h).rem_euclid(h as isize)) as usize;
+    let sw = ((-shift_w).rem_euclid(w as isize)) as usize;
+    if sh == 0 && sw == 0 {
+        return Ok(x.to_vec());
+    }
+    let mut out = vec![0.0_f32; expected];
+    for ni in 0..n {
+        for r in 0..h {
+            let sr = (r + sh) % h;
+            for col in 0..w {
+                let sc = (col + sw) % w;
+                let src_off = ((ni * h + sr) * w + sc) * c;
+                let dst_off = ((ni * h + r) * w + col) * c;
+                out[dst_off..dst_off + c].copy_from_slice(&x[src_off..src_off + c]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bottom/right replicate padding on 5D `[B, C, T, H, W]`.
+pub fn replicate_pad_2d_f32(
+    src: &[f32],
+    shape: [usize; 5],
+    pad_h: usize,
+    pad_w: usize,
+) -> Result<Vec<f32>> {
+    let [b, c, t, h, w] = shape;
+    let expected = b * c * t * h * w;
+    if src.len() != expected || h == 0 || w == 0 {
+        return Err(SteppeH3VideoError::Geometry(format!(
+            "replicate_pad_2d_f32 invalid buffer len {} for shape {shape:?}",
+            src.len()
+        )));
+    }
+    if pad_h == 0 && pad_w == 0 {
+        return Ok(src.to_vec());
+    }
+    let hp = h + pad_h;
+    let wp = w + pad_w;
+    let mut out = vec![0.0_f32; b * c * t * hp * wp];
+    for bi in 0..b {
+        for ci in 0..c {
+            for ti in 0..t {
+                let src_plane = ((bi * c + ci) * t + ti) * h * w;
+                let dst_plane = ((bi * c + ci) * t + ti) * hp * wp;
+                for y in 0..hp {
+                    let sy = y.min(h - 1);
+                    let s_row = src_plane + sy * w;
+                    let d_row = dst_plane + y * wp;
+                    out[d_row..d_row + w].copy_from_slice(&src[s_row..s_row + w]);
+                    if pad_w > 0 {
+                        let last = src[s_row + w - 1];
+                        out[d_row + w..d_row + wp].fill(last);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Align a 5D source latent `[B, C, T_s, h, w]` to target `[B, C, T_t, H_t, W_t]`:
+/// 1. If `T_t != T_s`, linear temporal resampling using exact H3 `latent_time_centers`.
+/// 2. If `(H_t, W_t) != (h, w)`, PyTorch-exact 2D bilinear upsampling (`align_corners = false`).
+pub fn align_source_f32(
+    src: &[f32],
+    shape: [usize; 5],
+    t_target: usize,
+    h_target: usize,
+    w_target: usize,
+) -> Result<Vec<f32>> {
+    let [b, c, t_s, h_s, w_s] = shape;
+    let expected = b * c * t_s * h_s * w_s;
+    if src.len() != expected || t_s == 0 || h_s == 0 || w_s == 0 || t_target == 0 || h_target == 0 || w_target == 0 {
+        return Err(SteppeH3VideoError::Geometry(format!(
+            "align_source_f32 invalid len {} for shape {shape:?} -> ({t_target}, {h_target}, {w_target})",
+            src.len()
+        )));
+    }
+
+    let time_aligned = if t_target == t_s {
+        src.to_vec()
+    } else {
+        let steps = temporal_interpolation(t_s, t_target)?;
+        resample_time_5d_f32(src, b, c, t_s, h_s, w_s, &steps)
+    };
+
+    if h_target == h_s && w_target == w_s {
+        return Ok(time_aligned);
+    }
+
+    let mut out = vec![0.0_f32; b * c * t_target * h_target * w_target];
+    let scale_y = (h_s as f32) / (h_target as f32);
+    let scale_x = (w_s as f32) / (w_target as f32);
+    let y_taps: Vec<(usize, usize, f32)> = (0..h_target)
+        .map(|oy| {
+            let sy = ((oy as f32) + 0.5) * scale_y - 0.5;
+            let sy_clamped = sy.clamp(0.0, (h_s - 1) as f32);
+            let y0 = sy_clamped.floor() as usize;
+            let y1 = (y0 + 1).min(h_s - 1);
+            (y0, y1, sy_clamped - (y0 as f32))
+        })
+        .collect();
+    let x_taps: Vec<(usize, usize, f32)> = (0..w_target)
+        .map(|ox| {
+            let sx = ((ox as f32) + 0.5) * scale_x - 0.5;
+            let sx_clamped = sx.clamp(0.0, (w_s - 1) as f32);
+            let x0 = sx_clamped.floor() as usize;
+            let x1 = (x0 + 1).min(w_s - 1);
+            (x0, x1, sx_clamped - (x0 as f32))
+        })
+        .collect();
+
+    let in_hw = h_s * w_s;
+    let out_hw = h_target * w_target;
+    for plane_idx in 0..(b * c * t_target) {
+        let src_p = &time_aligned[plane_idx * in_hw..(plane_idx + 1) * in_hw];
+        let dst_p = &mut out[plane_idx * out_hw..(plane_idx + 1) * out_hw];
+        for (oy, &(y0, y1, wy)) in y_taps.iter().enumerate() {
+            let r0 = &src_p[y0 * w_s..(y0 + 1) * w_s];
+            let r1 = &src_p[y1 * w_s..(y1 + 1) * w_s];
+            let wy0 = 1.0 - wy;
+            let dst_row = &mut dst_p[oy * w_target..(oy + 1) * w_target];
+            for (ox, &(x0, x1, wx)) in x_taps.iter().enumerate() {
+                let wx0 = 1.0 - wx;
+                let top = r0[x0] * wx0 + r0[x1] * wx;
+                let bot = r1[x0] * wx0 + r1[x1] * wx;
+                dst_row[ox] = top * wy0 + bot * wy;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resample_time_5d_f32(
+    src: &[f32],
+    b: usize,
+    c: usize,
+    t_s: usize,
+    h: usize,
+    w: usize,
+    steps: &[TemporalInterpStep],
+) -> Vec<f32> {
+    let hw = h * w;
+    let t_t = steps.len();
+    let mut out = vec![0.0_f32; b * c * t_t * hw];
+    for bi in 0..b {
+        for ci in 0..c {
+            let src_bc = (bi * c + ci) * t_s * hw;
+            let dst_bc = (bi * c + ci) * t_t * hw;
+            for (ti, step) in steps.iter().enumerate() {
+                let s0 = &src[src_bc + step.first * hw..src_bc + (step.first + 1) * hw];
+                let s1 = &src[src_bc + step.second * hw..src_bc + (step.second + 1) * hw];
+                let dst = &mut out[dst_bc + ti * hw..dst_bc + (ti + 1) * hw];
+                if step.weight <= 0.0 {
+                    dst.copy_from_slice(s0);
+                } else if step.weight >= 1.0 {
+                    dst.copy_from_slice(s1);
+                } else {
+                    let w0 = 1.0 - step.weight;
+                    let w1 = step.weight;
+                    for ((d, &a), &bv) in dst.iter_mut().zip(s0.iter()).zip(s1.iter()) {
+                        *d = a * w0 + bv * w1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust 2D PixelShuffle on NCHW `[N, C * r * r, H, W] -> [N, C, H * r, W * r]`.
+pub(crate) fn pixel_shuffle_2d_f32(
+    src: &[f32],
+    n: usize,
+    c_in: usize,
+    h: usize,
+    w: usize,
+    r: usize,
+) -> Result<Vec<f32>> {
+    let r2 = r * r;
+    if r == 0 || !c_in.is_multiple_of(r2) || src.len() != n * c_in * h * w {
+        return Err(SteppeH3VideoError::Geometry(format!(
+            "pixel_shuffle_2d_f32 invalid shape [{n}, {c_in}, {h}, {w}] factor={r}"
+        )));
+    }
+    let c_out = c_in / r2;
+    let oh = h * r;
+    let ow = w * r;
+    let mut out = vec![0.0_f32; n * c_out * oh * ow];
+    for ni in 0..n {
+        for oc in 0..c_out {
+            for dy in 0..r {
+                for dx in 0..r {
+                    let ic = (oc * r + dy) * r + dx;
+                    let src_base = (ni * c_in + ic) * h * w;
+                    let dst_base = (ni * c_out + oc) * oh * ow;
+                    for y in 0..h {
+                        let s_row = src_base + y * w;
+                        let d_row = dst_base + (y * r + dy) * ow + dx;
+                        for x in 0..w {
+                            out[d_row + x * r] = src[s_row + x];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn ncthw_to_btchw_f32(
+    src: &[f32],
+    b: usize,
+    c: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+) -> Vec<f32> {
+    let hw = h * w;
+    let mut out = vec![0.0_f32; b * t * c * hw];
+    for bi in 0..b {
+        for ti in 0..t {
+            for ci in 0..c {
+                let s_off = ((bi * c + ci) * t + ti) * hw;
+                let d_off = ((bi * t + ti) * c + ci) * hw;
+                out[d_off..d_off + hw].copy_from_slice(&src[s_off..s_off + hw]);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn nchw_to_nhwc_f32(src: &[f32], n: usize, c: usize, h: usize, w: usize) -> Vec<f32> {
+    let hw = h * w;
+    let mut out = vec![0.0_f32; n * hw * c];
+    for ni in 0..n {
+        for ci in 0..c {
+            let s_plane = (ni * c + ci) * hw;
+            let d_base = ni * hw * c + ci;
+            for p in 0..hw {
+                out[d_base + p * c] = src[s_plane + p];
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn bthwc_to_ncthw_f32(
+    src: &[f32],
+    b: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> Vec<f32> {
+    let hw = h * w;
+    let mut out = vec![0.0_f32; b * c * t * hw];
+    for bi in 0..b {
+        for ti in 0..t {
+            let s_frame = (bi * t + ti) * hw * c;
+            for ci in 0..c {
+                let d_plane = ((bi * c + ci) * t + ti) * hw;
+                for p in 0..hw {
+                    out[d_plane + p] = src[s_frame + p * c + ci];
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Pure `strassen::author::Net` Helpers (100% Inside `cuda_bind.rs` Domain)
+// ============================================================================
+
+/// Replicate `x` along `axis` `count` times via `O(log2(count))` `concat` so every elementwise
+/// op operates on exact equal shapes (no implicit broadcasting, `#5324`).
+fn repeat_axis<'p>(net: &Net<'p>, x: Value<'p>, axis: usize, count: usize) -> AuthorResult<Value<'p>> {
+    if count <= 1 {
+        return Ok(x);
+    }
+    let (mut parts, mut cur, mut rem) = (Vec::new(), x, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], axis)?;
+        }
+    }
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, axis)
+    }
+}
+
+/// Broadcast `[B, C]` modulation vector to `[B * T, H, W, C]`.
+fn broadcast_bc_to_bthwc<'p>(
+    net: &Net<'p>,
+    v: Value<'p>,
+    batch: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+) -> AuthorResult<Value<'p>> {
+    let c = net.shape(v)?[1];
+    let r = net.reshape(v, [batch, 1, 1, 1, c])?;
+    let rt = repeat_axis(net, r, 1, t)?;
+    let r4 = net.reshape(rt, [batch * t, 1, 1, c])?;
+    let rh = repeat_axis(net, r4, 1, h)?;
+    repeat_axis(net, rh, 2, w)
+}
+
+/// Broadcast `[1, C]` vector to `[N, H, W, C]`.
+fn broadcast_1c_to_nhwc<'p>(
+    net: &Net<'p>,
+    row: Value<'p>,
+    n: usize,
+    h: usize,
+    w: usize,
+) -> AuthorResult<Value<'p>> {
+    let c = net.shape(row)?[1];
+    let r = net.reshape(row, [1, 1, 1, c])?;
+    let rn = repeat_axis(net, r, 0, n)?;
+    let rh = repeat_axis(net, rn, 1, h)?;
+    repeat_axis(net, rh, 2, w)
+}
+
+/// Circular 2D spatial roll on `[BT, H, W, C]` using only `Slice` + `Concat`.
+fn roll_hw_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    shift_h: isize,
+    shift_w: isize,
+) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let (h, w) = (shape[1], shape[2]);
+    let sh = ((-shift_h).rem_euclid(h as isize)) as usize;
+    let sw = ((-shift_w).rem_euclid(w as isize)) as usize;
+    let y = if sh == 0 {
+        x
+    } else {
+        let top = net.slice(x, 1, sh, h - sh)?;
+        let bot = net.slice(x, 1, 0, sh)?;
+        net.concat(&[top, bot], 1)?
+    };
+    if sw == 0 {
+        Ok(y)
+    } else {
+        let left = net.slice(y, 2, sw, w - sw)?;
+        let right = net.slice(y, 2, 0, sw)?;
+        net.concat(&[left, right], 2)
+    }
+}
+
+/// Partition `[BT, H, W, C]` into `win × win` spatial windows `[BT * n_wh * n_ww, win * win, C]`
+/// using strictly `Reshape` + `Slice` + `Concat` (100% inside `cuda_bind.rs`).
+fn window_partition_net<'p>(net: &Net<'p>, x: Value<'p>, win: usize) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let (bt, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
+    let n_wh = h / win;
+    let n_ww = w / win;
+    let win_toks = win * win;
+    if n_ww == 1 {
+        return net.reshape(x, [bt * n_wh, win_toks, c]);
+    }
+    let x4 = net.reshape(x, [bt * n_wh, win, n_ww, win * c])?;
+    let mut cols = Vec::with_capacity(n_ww);
+    for cw in 0..n_ww {
+        let sl = net.slice(x4, 2, cw, 1)?;
+        cols.push(net.reshape(sl, [bt * n_wh, 1, win_toks, c])?);
+    }
+    let cat = net.concat(&cols, 1)?;
+    net.reshape(cat, [bt * n_wh * n_ww, win_toks, c])
+}
+
+/// Inverse of [`window_partition_net`]: `[BT * n_wh * n_ww, win * win, C] -> [BT, H, W, C]`.
+fn window_unpartition_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    bt: usize,
+    h: usize,
+    w: usize,
+    win: usize,
+) -> AuthorResult<Value<'p>> {
+    let c = net.shape(x)?[2];
+    let n_wh = h / win;
+    let n_ww = w / win;
+    if n_ww == 1 {
+        return net.reshape(x, [bt, h, w, c]);
+    }
+    let x4 = net.reshape(x, [bt * n_wh, n_ww, win, win * c])?;
+    let mut cols = Vec::with_capacity(n_ww);
+    for cw in 0..n_ww {
+        let sl = net.slice(x4, 1, cw, 1)?;
+        cols.push(net.reshape(sl, [bt * n_wh, win, 1, win * c])?);
+    }
+    let cat = net.concat(&cols, 2)?;
+    net.reshape(cat, [bt, h, w, c])
+}
+
+/// Transpose `[B * T * n_win, win_toks, C] -> [B * n_win, T * win_toks, C]` without `Permute`.
+fn transpose_bt_nwin_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    b: usize,
+    t: usize,
+    n_win: usize,
+    win_toks: usize,
+    c: usize,
+) -> AuthorResult<Value<'p>> {
+    if t == 1 || n_win == 1 {
+        return net.reshape(x, [b * n_win, t * win_toks, c]);
+    }
+    let wc = win_toks * c;
+    let x4 = net.reshape(x, [b, t, n_win, wc])?;
+    if b == 1 && t <= n_win {
+        let mut frames = Vec::with_capacity(t);
+        for ti in 0..t {
+            let sl = net.slice(x4, 1, ti, 1)?;
+            frames.push(net.reshape(sl, [1, n_win, 1, wc])?);
+        }
+        let cat = net.concat(&frames, 2)?;
+        net.reshape(cat, [n_win, t * win_toks, c])
+    } else {
+        let mut wins = Vec::with_capacity(n_win);
+        for wi in 0..n_win {
+            let sl = net.slice(x4, 2, wi, 1)?;
+            wins.push(net.reshape(sl, [b, 1, t, wc])?);
+        }
+        let cat = net.concat(&wins, 1)?;
+        net.reshape(cat, [b * n_win, t * win_toks, c])
+    }
+}
+
+/// Inverse of [`transpose_bt_nwin_net`]: `[B * n_win, T * win_toks, C] -> [B * T * n_win, win_toks, C]`.
+fn untranspose_b_nwin_t_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    b: usize,
+    t: usize,
+    n_win: usize,
+    win_toks: usize,
+    c: usize,
+) -> AuthorResult<Value<'p>> {
+    if t == 1 || n_win == 1 {
+        return net.reshape(x, [b * t * n_win, win_toks, c]);
+    }
+    let wc = win_toks * c;
+    let x4 = net.reshape(x, [b, n_win, t, wc])?;
+    let mut frames = Vec::with_capacity(t);
+    for ti in 0..t {
+        let sl = net.slice(x4, 2, ti, 1)?;
+        frames.push(net.reshape(sl, [b, 1, n_win, wc])?);
+    }
+    let cat = net.concat(&frames, 1)?;
+    net.reshape(cat, [b * t * n_win, win_toks, c])
+}
+
+/// Affine-less LayerNorm + AdaLN modulation `LayerNorm(x) * (1 + scale) + shift` on `[B*T, H, W, C]`.
+#[allow(clippy::too_many_arguments)]
+fn steppe_adaln_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    shift_bc: Value<'p>,
+    scale_bc: Value<'p>,
+    ones_bc: Value<'p>,
+    batch: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let ln_x = net.layer_norm("ln", x, eps, false)?;
+    let one_plus_scale =
+        broadcast_bc_to_bthwc(net, net.add(ones_bc, scale_bc)?, batch, t, h, w)?;
+    let shift_bcast = broadcast_bc_to_bthwc(net, shift_bc, batch, t, h, w)?;
+    net.add(net.mul(ln_x, one_plus_scale)?, shift_bcast)
+}
+
+/// Zero-padded bidirectional 3-tap `(-1, 0, +1)` depthwise temporal convolution on `[B*T, H, W, C]`
+/// with `tw_3c: [3, C]` and `zeros_1c: [1, C]`.
+#[allow(clippy::too_many_arguments)]
+fn steppe_temporal_conv_3tap_net<'p>(
+    net: &Net<'p>,
+    value: Value<'p>,
+    tw_3c: Value<'p>,
+    zeros_1c: Value<'p>,
+    batch: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> AuthorResult<Value<'p>> {
+    let bt = batch * t;
+    let w1 = broadcast_1c_to_nhwc(net, net.slice(tw_3c, 0, 1, 1)?, bt, h, w)?;
+    let mut mixed = net.mul(value, w1)?;
+    if t > 1 {
+        let val_5d = net.reshape(value, [batch, t, h, w, c])?;
+        let zero_frame = net.reshape(
+            broadcast_1c_to_nhwc(net, zeros_1c, batch, h, w)?,
+            [batch, 1, h, w, c],
+        )?;
+
+        let left_shifted = net.reshape(
+            net.concat(&[zero_frame, net.slice(val_5d, 1, 0, t - 1)?], 1)?,
+            [bt, h, w, c],
+        )?;
+        let w0 = broadcast_1c_to_nhwc(net, net.slice(tw_3c, 0, 0, 1)?, bt, h, w)?;
+        mixed = net.add(mixed, net.mul(left_shifted, w0)?)?;
+
+        let right_shifted = net.reshape(
+            net.concat(&[net.slice(val_5d, 1, 1, t - 1)?, zero_frame], 1)?,
+            [bt, h, w, c],
+        )?;
+        let w2 = broadcast_1c_to_nhwc(net, net.slice(tw_3c, 0, 2, 1)?, bt, h, w)?;
+        mixed = net.add(mixed, net.mul(right_shifted, w2)?)?;
+    }
+    Ok(mixed)
+}
+
+/// Exact zero-padded 3×3 depthwise convolution directly on NHWC `[BT, H, W, F]` using strictly
+/// `Slice`, `Concat`, `Mul`, and `Add` (`taps_9f: [9, F]`, `bias_1f: [1, F]`, `zeros_1f: [1, F]`).
+fn depthwise_conv3x3_nhwc_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    taps_9f: Value<'p>,
+    bias_1f: Value<'p>,
+    zeros_1f: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let (bt, h, w) = (shape[0], shape[1], shape[2]);
+
+    let zero_row = if h > 1 {
+        Some(broadcast_1c_to_nhwc(net, zeros_1f, bt, 1, w)?)
+    } else {
+        None
+    };
+    let zero_col = if w > 1 {
+        Some(broadcast_1c_to_nhwc(net, zeros_1f, bt, h, 1)?)
+    } else {
+        None
+    };
+
+    let v_up = zero_row
+        .map(|zr| net.concat(&[zr, net.slice(x, 1, 0, h - 1)?], 1))
+        .transpose()?;
+    let v_dn = zero_row
+        .map(|zr| net.concat(&[net.slice(x, 1, 1, h - 1)?, zr], 1))
+        .transpose()?;
+    let v_slices = [v_up, Some(x), v_dn];
+
+    let mut acc = broadcast_1c_to_nhwc(net, bias_1f, bt, h, w)?;
+    for (ky, vy_opt) in v_slices.into_iter().enumerate() {
+        let Some(vy) = vy_opt else { continue };
+        let h_left = zero_col
+            .map(|zc| net.concat(&[zc, net.slice(vy, 2, 0, w - 1)?], 2))
+            .transpose()?;
+        let h_right = zero_col
+            .map(|zc| net.concat(&[net.slice(vy, 2, 1, w - 1)?, zc], 2))
+            .transpose()?;
+        let h_slices = [h_left, Some(vy), h_right];
+        for (kx, vx_opt) in h_slices.into_iter().enumerate() {
+            let Some(vx) = vx_opt else { continue };
+            let tap = net.slice(taps_9f, 0, ky * 3 + kx, 1)?;
+            let w_bcast = broadcast_1c_to_nhwc(net, tap, bt, h, w)?;
+            acc = net.add(acc, net.mul(vx, w_bcast)?)?;
+        }
+    }
+    Ok(acc)
+}
+
+// ============================================================================
+// Pure `strassen::author::Net` Model Subgraphs
+// ============================================================================
+
+/// Conditioning encoder forward (`[1, condition_dim]`):
+/// `RMSNorm(sigma_proj(sin_sigma) + hff_or_null + mode_emb [+ guidance_proj(sin_guidance)])`.
+#[allow(clippy::too_many_arguments)]
+pub fn steppe_conditioning_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    sigma_sin: Value<'p>,
+    hff_in: Value<'p>,
+    mode_emb: Value<'p>,
+    guidance_sin: Option<Value<'p>>,
+    has_hff: bool,
+    act_dtype: DType,
+) -> AuthorResult<Value<'p>> {
+    let ce = net.sub("conditioning");
+    let proj_mlp = |sub: &Net<'p>, x: Value<'p>| -> AuthorResult<Value<'p>> {
+        let h = sub.silu(sub.linear_bias("0", x, cfg.condition_dim)?)?;
+        sub.linear_bias("2", h, cfg.condition_dim)
+    };
+    let mut cond = proj_mlp(&ce.sub("sigma_projection"), sigma_sin)?;
+    let hff_emb = if has_hff {
+        proj_mlp(&ce.sub("hff_projection"), hff_in)?
+    } else {
+        hff_in
+    };
+    cond = ce.add(cond, hff_emb)?;
+    cond = ce.add(cond, mode_emb)?;
+    if let Some(g_sin) = guidance_sin {
+        let g_emb = proj_mlp(&ce.sub("guidance_projection"), g_sin)?;
+        cond = ce.add(cond, g_emb)?;
+    }
+    let rms_eps = match act_dtype {
+        DType::Bf16 => 7.8125e-3_f32, // 2^-7 = torch.finfo(torch.bfloat16).eps
+        _ => f32::EPSILON,
+    };
+    ce.rms_norm("cond_rms", cond, rms_eps)
+}
+
+/// Source encoder stage 1 (`input_conv` + `PlainResidualBlock`s + optional `upsample_norm` + `upsample`).
+pub fn steppe_source_backbone_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    x_nchw: Value<'p>,
+    spatial: bool,
+) -> AuthorResult<Value<'p>> {
+    let se = net.sub("source_encoder");
+    let mut h = se.conv2d("input_conv", x_nchw, cfg.width, [3, 3], [1, 1], [1, 1])?;
+    for b in 0..cfg.source_encoder_blocks {
+        let blk = se.sub(format!("blocks.{b}"));
+        let y = blk.silu(blk.group_norm("norm_first", h, cfg.source_encoder_groups, cfg.norm_eps)?)?;
+        let y = blk.conv2d("conv_first", y, cfg.width, [3, 3], [1, 1], [1, 1])?;
+        let y = blk.silu(blk.group_norm("norm_second", y, cfg.source_encoder_groups, cfg.norm_eps)?)?;
+        let y = blk.conv2d("conv_second", y, cfg.width, [3, 3], [1, 1], [1, 1])?;
+        h = blk.add(h, y)?;
+    }
+    if spatial {
+        let up = se.silu(se.group_norm("upsample_norm", h, cfg.source_encoder_groups, cfg.norm_eps)?)?;
+        h = se.conv2d("upsample", up, cfg.width * 4, [3, 3], [1, 1], [1, 1])?;
+    }
+    Ok(h)
+}
+
+/// Source encoder stage 2 (`[temporal_correction] -> output`).
+pub fn steppe_source_head_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    blended_nchw: Value<'p>,
+    pair_nchw: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let se = net.sub("source_encoder");
+    let feat = match pair_nchw {
+        Some(pair) => {
+            let corr = se.conv2d("temporal_correction", pair, cfg.width, [1, 1], [1, 1], [0, 0])?;
+            se.add(blended_nchw, corr)?
+        }
+        None => blended_nchw,
+    };
+    se.conv2d("output", feat, cfg.width, [1, 1], [1, 1], [0, 0])
+}
+
+/// Denoiser stem (`input_conv(cat([noisy, aligned])) + source_features_plus_phase`, NCHW).
+pub fn steppe_stem_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    stacked_nchw: Value<'p>,
+    source_plus_phase_nchw: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let stem = net.conv2d("input_conv", stacked_nchw, cfg.width, [3, 3], [1, 1], [1, 1])?;
+    net.add(stem, source_plus_phase_nchw)
+}
+
+/// Mixing sublayers 1..3 of one `SteppeBlock` on `[B*T, H, W, C]`:
+/// - Sublayer 1 (`chunks[0..3]`): 2D `8×8` window self-attention with interleaved 2D RoPE + QK-RMSNorm.
+/// - Sublayer 2 (`chunks[3..6]`): Bidirectional 3-tap gated depthwise temporal convolution.
+/// - Sublayer 3 (`chunks[9..12]`, spatiotemporal blocks only): 3D `8×8 × T` window attention.
+#[allow(clippy::too_many_arguments)]
+fn steppe_block_mixing_forward<'p>(
+    blk: &Net<'p>,
+    mut tokens: Value<'p>,
+    mod_all: Value<'p>,
+    ones_bc: Value<'p>,
+    zeros_1c: Value<'p>,
+    tw_3c: Value<'p>,
+    cos_2d: Value<'p>,
+    sin_2d: Value<'p>,
+    cos_3d: Option<Value<'p>>,
+    sin_3d: Option<Value<'p>>,
+    cfg: &SteppeH3VideoConfig,
+    block_idx: usize,
+    batch: usize,
+    t: usize,
+) -> AuthorResult<Value<'p>> {
+    let shape = blk.shape(tokens)?;
+    let (bt, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
+    let win = cfg.window_size;
+    let win_toks = win * win;
+    let n_win = (h / win) * (w / win);
+    let heads = cfg.num_heads();
+    let hd = cfg.head_dim;
+
+    let chunk = |idx: usize| blk.slice(mod_all, 1, idx * c, c);
+    let (shift_attn, scale_attn, gate_attn) = (chunk(0)?, chunk(1)?, chunk(2)?);
+    let (shift_temp, scale_temp, gate_temp) = (chunk(3)?, chunk(4)?, chunk(5)?);
+
+    // 1. 2D Window Self-Attention (8×8 windows, 64 tokens/window)
+    let x_mod1 = steppe_adaln_net(blk, tokens, shift_attn, scale_attn, ones_bc, batch, t, h, w, cfg.norm_eps)?;
+    let windows = window_partition_net(blk, x_mod1, win)?;
+    let n_batch = bt * n_win;
+    let qkv = blk.linear_bias("qkv", windows, 3 * c)?;
+    let q = blk.reshape(blk.slice(qkv, 2, 0, c)?, [n_batch, win_toks, heads, hd])?;
+    let k = blk.reshape(blk.slice(qkv, 2, c, c)?, [n_batch, win_toks, heads, hd])?;
+    let v = blk.reshape(blk.slice(qkv, 2, 2 * c, c)?, [n_batch, win_toks, heads, hd])?;
+    let (q, k) = blk.qk_norm_rope_named(q, k, cos_2d, sin_2d, "query_norm", "key_norm", cfg.norm_eps, true)?;
+    let sdpa = blk.attention(
+        q,
+        k,
+        v,
+        AttentionParams {
+            heads,
+            kv_heads: heads,
+            head_dim: hd,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let proj = blk.linear_bias("attention_output", blk.reshape(sdpa, [n_batch, win_toks, c])?, c)?;
+    let attn_out = window_unpartition_net(blk, proj, bt, h, w, win)?;
+    let g_attn = broadcast_bc_to_bthwc(blk, gate_attn, batch, t, h, w)?;
+    tokens = blk.add(tokens, blk.mul(attn_out, g_attn)?)?;
+
+    // 2. Bidirectional Gated Depthwise 3-Tap Temporal Convolution
+    let x_mod2 = steppe_adaln_net(blk, tokens, shift_temp, scale_temp, ones_bc, batch, t, h, w, cfg.norm_eps)?;
+    let tp = blk.sub("temporal");
+    let projected = tp.linear_bias("input", x_mod2, 2 * c)?;
+    let gate = tp.slice(projected, 3, 0, c)?;
+    let value = tp.slice(projected, 3, c, c)?;
+    let mixed = steppe_temporal_conv_3tap_net(&tp, value, tw_3c, zeros_1c, batch, t, h, w, c)?;
+    let gated = tp.silu_mul(gate, mixed)?;
+    let temp_out = tp.linear_bias("output", gated, c)?;
+    let g_temp = broadcast_bc_to_bthwc(blk, gate_temp, batch, t, h, w)?;
+    tokens = blk.add(tokens, blk.mul(temp_out, g_temp)?)?;
+
+    // 3. 3D Spatiotemporal Window Attention (`chunks[9..12]`, blocks 3, 7, 11, 15)
+    if cfg.is_spatiotemporal_block(block_idx) {
+        let (Some(c3), Some(s3)) = (cos_3d, sin_3d) else {
+            return Err(AuthorError::InvalidOp {
+                op: format!("blocks.{block_idx}.spatiotemporal"),
+                detail: "spatiotemporal block requires 3D RoPE cos/sin tables".to_owned(),
+            });
+        };
+        let (shift_st, scale_st, gate_st) = (chunk(9)?, chunk(10)?, chunk(11)?);
+        let x_mod3 = steppe_adaln_net(blk, tokens, shift_st, scale_st, ones_bc, batch, t, h, w, cfg.norm_eps)?;
+        let win_2d = window_partition_net(blk, x_mod3, win)?;
+        let win_3d = transpose_bt_nwin_net(blk, win_2d, batch, t, n_win, win_toks, c)?;
+        let st_batch = batch * n_win;
+        let st_seq = t * win_toks;
+        let st = blk.sub("spatiotemporal");
+        let st_qkv = st.linear_bias("qkv", win_3d, 3 * c)?;
+        let st_q = st.reshape(st.slice(st_qkv, 2, 0, c)?, [st_batch, st_seq, heads, hd])?;
+        let st_k = st.reshape(st.slice(st_qkv, 2, c, c)?, [st_batch, st_seq, heads, hd])?;
+        let st_v = st.reshape(st.slice(st_qkv, 2, 2 * c, c)?, [st_batch, st_seq, heads, hd])?;
+        let (st_q, st_k) = st.qk_norm_rope_named(
+            st_q,
+            st_k,
+            c3,
+            s3,
+            "query_norm",
+            "key_norm",
+            cfg.norm_eps,
+            true,
+        )?;
+        let st_sdpa = st.attention(
+            st_q,
+            st_k,
+            st_v,
+            AttentionParams {
+                heads,
+                kv_heads: heads,
+                head_dim: hd,
+                mask: AttentionMask::Dense,
+                scale: None,
+            },
+        )?;
+        let st_proj = st.linear_bias("output", st.reshape(st_sdpa, [st_batch, st_seq, c])?, c)?;
+        let back_2d = untranspose_b_nwin_t_net(blk, st_proj, batch, t, n_win, win_toks, c)?;
+        let st_out = window_unpartition_net(blk, back_2d, bt, h, w, win)?;
+        let g_st = broadcast_bc_to_bthwc(blk, gate_st, batch, t, h, w)?;
+        tokens = blk.add(tokens, blk.mul(st_out, g_st)?)?;
+    }
+
+    Ok(tokens)
+}
+
+/// Sublayer 4 (`chunks[6..9]`): Depthwise 3×3 conv + `gelu_tanh` FFN with optional exact halo crop.
+#[allow(clippy::too_many_arguments)]
+fn steppe_block_ffn_core_forward<'p>(
+    blk: &Net<'p>,
+    halo_in: Value<'p>,
+    core_tokens: Value<'p>,
+    mod_all: Value<'p>,
+    ones_bc: Value<'p>,
+    zeros_1f: Value<'p>,
+    ffn_taps_9f: Value<'p>,
+    ffn_bias_1f: Value<'p>,
+    cfg: &SteppeH3VideoConfig,
+    batch: usize,
+    t: usize,
+    crop_top: usize,
+    core_h: usize,
+    crop_left: usize,
+    core_w: usize,
+) -> AuthorResult<Value<'p>> {
+    let halo_shape = blk.shape(halo_in)?;
+    let (h_halo, w_halo, c) = (halo_shape[1], halo_shape[2], cfg.width);
+    let ffn_dim = cfg.ffn_dim();
+
+    let shift_ffn = blk.slice(mod_all, 1, 6 * c, c)?;
+    let scale_ffn = blk.slice(mod_all, 1, 7 * c, c)?;
+    let gate_ffn = blk.slice(mod_all, 1, 8 * c, c)?;
+
+    let x_mod = steppe_adaln_net(
+        blk,
+        halo_in,
+        shift_ffn,
+        scale_ffn,
+        ones_bc,
+        batch,
+        t,
+        h_halo,
+        w_halo,
+        cfg.norm_eps,
+    )?;
+    let h_lin = blk.linear_bias("feed_forward_input", x_mod, ffn_dim)?;
+    let h_conv = depthwise_conv3x3_nhwc_net(blk, h_lin, ffn_taps_9f, ffn_bias_1f, zeros_1f)?;
+    let h_cropped = if crop_top == 0 && crop_left == 0 && h_halo == core_h && w_halo == core_w {
+        h_conv
+    } else {
+        let r_sl = blk.slice(h_conv, 1, crop_top, core_h)?;
+        blk.slice(r_sl, 2, crop_left, core_w)?
+    };
+    let h_act = blk.gelu(h_cropped)?;
+    let ffn_out = blk.linear_bias("feed_forward_output", h_act, c)?;
+    let g_ffn = broadcast_bc_to_bthwc(blk, gate_ffn, batch, t, core_h, core_w)?;
+    blk.add(core_tokens, blk.mul(ffn_out, g_ffn)?)
+}
+
+/// Final `output_modulation` + AdaLN LayerNorm + `output` projection (`[BT, H, W, C] -> [BT, H, W, 24]`).
+fn steppe_head_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    tokens: Value<'p>,
+    cond: Value<'p>,
+    ones_bc: Value<'p>,
+    batch: usize,
+    t: usize,
+) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(tokens)?;
+    let (h, w, c) = (shape[1], shape[2], cfg.width);
+    let out_mod = net
+        .sub("output_modulation")
+        .linear_bias("1", net.silu(cond)?, 2 * c)?;
+    let shift_out = net.slice(out_mod, 1, 0, c)?;
+    let scale_out = net.slice(out_mod, 1, c, c)?;
+    let normed = steppe_adaln_net(net, tokens, shift_out, scale_out, ones_bc, batch, t, h, w, cfg.norm_eps)?;
+    net.linear_bias("output", normed, cfg.in_channels)
+}
+
+/// Complete single-recording untiled forward over all `depth` `SteppeBlock`s (`net.block`) + head.
+#[allow(clippy::too_many_arguments)]
+pub fn steppe_blocks_and_head_forward<'p>(
+    net: &Net<'p>,
+    cfg: &SteppeH3VideoConfig,
+    mut tokens: Value<'p>,
+    cond: Value<'p>,
+    ones_bc: Value<'p>,
+    zeros_1c: Value<'p>,
+    zeros_1f: Value<'p>,
+    cos_2d: Value<'p>,
+    sin_2d: Value<'p>,
+    cos_3d: Option<Value<'p>>,
+    sin_3d: Option<Value<'p>>,
+    temp_weights: Value<'p>,
+    ffn_conv_taps: Value<'p>,
+    ffn_conv_biases: Value<'p>,
+    batch: usize,
+    t: usize,
+) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(tokens)?;
+    let (h, w, c) = (shape[1], shape[2], cfg.width);
+    let ffn_dim = cfg.ffn_dim();
+
+    for idx in 0..cfg.depth {
+        let tw_3c = net.reshape(net.slice(temp_weights, 0, idx, 1)?, [3, c])?;
+        let taps_9f = net.reshape(net.slice(ffn_conv_taps, 0, idx, 1)?, [9, ffn_dim])?;
+        let bias_1f = net.reshape(net.slice(ffn_conv_biases, 0, idx, 1)?, [1, ffn_dim])?;
+        let cur = tokens;
+        tokens = net.block(idx, "blocks", |blk| {
+            let num_sub = cfg.block_sublayers(idx);
+            let mod_all = blk
+                .sub("modulation")
+                .linear_bias("1", blk.silu(cond)?, 3 * num_sub * c)?;
+            let shift = cfg.block_shift(idx) as isize;
+            let working = if shift != 0 {
+                roll_hw_net(blk, cur, -shift, -shift)?
+            } else {
+                cur
+            };
+            let mixed = steppe_block_mixing_forward(
+                blk, working, mod_all, ones_bc, zeros_1c, tw_3c, cos_2d, sin_2d, cos_3d, sin_3d,
+                cfg, idx, batch, t,
+            )?;
+            let restored = if shift != 0 {
+                roll_hw_net(blk, mixed, shift, shift)?
+            } else {
+                mixed
+            };
+            steppe_block_ffn_core_forward(
+                blk, restored, restored, mod_all, ones_bc, zeros_1f, taps_9f, bias_1f, cfg, batch,
+                t, 0, h, 0, w,
+            )
+        })?;
+    }
+
+    steppe_head_forward(net, cfg, tokens, cond, ones_bc, batch, t)
+}
+
+// ============================================================================
+// Graph Recorders & Single-Source-of-Truth Manifest Derivation (377 / 373)
+// ============================================================================
+
+/// Record [`steppe_conditioning_forward`] into an immutable [`OpGraph`].
+pub fn record_steppe_conditioning_graph(
+    cfg: &SteppeH3VideoConfig,
+    has_hff: bool,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let mut descs = vec![
+        ("sigma_sin", TensorDesc::contiguous(vec![1, cfg.frequency_dim], act_dtype)),
+        (
+            "hff_in",
+            TensorDesc::contiguous(
+                vec![1, if has_hff { cfg.frequency_dim } else { cfg.condition_dim }],
+                act_dtype,
+            ),
+        ),
+        ("mode_emb", TensorDesc::contiguous(vec![1, cfg.condition_dim], act_dtype)),
+    ];
+    if cfg.guided {
+        descs.push((
+            "guidance_sin",
+            TensorDesc::contiguous(vec![1, cfg.frequency_dim], act_dtype),
+        ));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let g = cfg.guided.then(|| ins[3]);
+        steppe_conditioning_forward(net, cfg, ins[0], ins[1], ins[2], g, has_hff, act_dtype)
+    })
+}
+
+/// Record [`steppe_source_backbone_forward`] into an immutable [`OpGraph`].
+pub fn record_steppe_source_backbone_graph(
+    cfg: &SteppeH3VideoConfig,
+    chunk_n: usize,
+    h_src: usize,
+    w_src: usize,
+    spatial: bool,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [(
+        "src",
+        TensorDesc::new(vec![chunk_n, cfg.in_channels, h_src, w_src], act_dtype, Layout::Nchw),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        steppe_source_backbone_forward(net, cfg, ins[0], spatial)
+    })
+}
+
+/// Record [`steppe_source_head_forward`] into an immutable [`OpGraph`].
+pub fn record_steppe_source_head_graph(
+    cfg: &SteppeH3VideoConfig,
+    chunk_n: usize,
+    h_t: usize,
+    w_t: usize,
+    temporal: bool,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let mut descs = vec![(
+        "blended",
+        TensorDesc::new(vec![chunk_n, cfg.width, h_t, w_t], act_dtype, Layout::Nchw),
+    )];
+    if temporal {
+        descs.push((
+            "pair",
+            TensorDesc::new(vec![chunk_n, cfg.width * 2, h_t, w_t], act_dtype, Layout::Nchw),
+        ));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let pair = temporal.then(|| ins[1]);
+        steppe_source_head_forward(net, cfg, ins[0], pair)
+    })
+}
+
+/// Record [`steppe_stem_forward`] into an immutable [`OpGraph`].
+pub fn record_steppe_stem_graph(
+    cfg: &SteppeH3VideoConfig,
+    bt: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        (
+            "stacked",
+            TensorDesc::new(vec![bt, cfg.in_channels * 2, h, w], act_dtype, Layout::Nchw),
+        ),
+        (
+            "source_plus_phase",
+            TensorDesc::new(vec![bt, cfg.width, h, w], act_dtype, Layout::Nchw),
+        ),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        steppe_stem_forward(net, cfg, ins[0], ins[1])
+    })
+}
+
+/// Record complete untiled [`steppe_blocks_and_head_forward`] into ONE immutable [`OpGraph`].
+#[allow(clippy::too_many_arguments)]
+pub fn record_steppe_blocks_and_head_graph(
+    cfg: &SteppeH3VideoConfig,
+    batch: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let win_toks = cfg.window_size * cfg.window_size;
+    let half_hd = cfg.head_dim / 2;
+    let has_st = (0..cfg.depth).any(|i| cfg.is_spatiotemporal_block(i));
+    let mut descs = vec![
+        ("tokens", TensorDesc::contiguous(vec![batch * t, h, w, cfg.width], act_dtype)),
+        ("cond", TensorDesc::contiguous(vec![batch, cfg.condition_dim], act_dtype)),
+        ("ones_bc", TensorDesc::contiguous(vec![batch, cfg.width], act_dtype)),
+        ("zeros_1c", TensorDesc::contiguous(vec![1, cfg.width], act_dtype)),
+        ("zeros_1f", TensorDesc::contiguous(vec![1, cfg.ffn_dim()], act_dtype)),
+        ("cos_2d", TensorDesc::contiguous(vec![win_toks, half_hd], DType::F32)),
+        ("sin_2d", TensorDesc::contiguous(vec![win_toks, half_hd], DType::F32)),
+        ("temp_weights", TensorDesc::contiguous(vec![cfg.depth, 3, cfg.width], act_dtype)),
+        ("ffn_conv_taps", TensorDesc::contiguous(vec![cfg.depth, 9, cfg.ffn_dim()], act_dtype)),
+        ("ffn_conv_biases", TensorDesc::contiguous(vec![cfg.depth, cfg.ffn_dim()], act_dtype)),
+    ];
+    if has_st {
+        descs.push(("cos_3d", TensorDesc::contiguous(vec![t * win_toks, half_hd], DType::F32)));
+        descs.push(("sin_3d", TensorDesc::contiguous(vec![t * win_toks, half_hd], DType::F32)));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let (c3, s3) = if has_st {
+            (Some(ins[10]), Some(ins[11]))
+        } else {
+            (None, None)
+        };
+        steppe_blocks_and_head_forward(
+            net, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6], c3, s3, ins[7],
+            ins[8], ins[9], batch, t,
+        )
+    })
+}
+
+pub(crate) fn record_steppe_block_mod_graph(
+    cfg: &SteppeH3VideoConfig,
+    block_idx: usize,
+    batch: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [("cond", TensorDesc::contiguous(vec![batch, cfg.condition_dim], act_dtype))];
+    Net::record(&descs, resolver, |net, ins| {
+        net.block(block_idx, "blocks", |blk| {
+            let num_sub = cfg.block_sublayers(block_idx);
+            blk.sub("modulation")
+                .linear_bias("1", blk.silu(ins[0])?, 3 * num_sub * cfg.width)
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_steppe_block_mixing_graph(
+    cfg: &SteppeH3VideoConfig,
+    block_idx: usize,
+    batch: usize,
+    t: usize,
+    th: usize,
+    tw: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let win_toks = cfg.window_size * cfg.window_size;
+    let half_hd = cfg.head_dim / 2;
+    let is_st = cfg.is_spatiotemporal_block(block_idx);
+    let mod_dim = 3 * cfg.block_sublayers(block_idx) * cfg.width;
+    let mut descs = vec![
+        ("tile", TensorDesc::contiguous(vec![batch * t, th, tw, cfg.width], act_dtype)),
+        ("mod_all", TensorDesc::contiguous(vec![batch, mod_dim], act_dtype)),
+        ("ones_bc", TensorDesc::contiguous(vec![batch, cfg.width], act_dtype)),
+        ("zeros_1c", TensorDesc::contiguous(vec![1, cfg.width], act_dtype)),
+        ("tw_3c", TensorDesc::contiguous(vec![3, cfg.width], act_dtype)),
+        ("cos_2d", TensorDesc::contiguous(vec![win_toks, half_hd], DType::F32)),
+        ("sin_2d", TensorDesc::contiguous(vec![win_toks, half_hd], DType::F32)),
+    ];
+    if is_st {
+        descs.push(("cos_3d", TensorDesc::contiguous(vec![t * win_toks, half_hd], DType::F32)));
+        descs.push(("sin_3d", TensorDesc::contiguous(vec![t * win_toks, half_hd], DType::F32)));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let (c3, s3) = if is_st {
+            (Some(ins[7]), Some(ins[8]))
+        } else {
+            (None, None)
+        };
+        net.block(block_idx, "blocks", |blk| {
+            steppe_block_mixing_forward(
+                blk, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6], c3, s3, cfg,
+                block_idx, batch, t,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_steppe_block_ffn_graph(
+    cfg: &SteppeH3VideoConfig,
+    block_idx: usize,
+    batch: usize,
+    t: usize,
+    halo_h: usize,
+    halo_w: usize,
+    crop_top: usize,
+    core_h: usize,
+    crop_left: usize,
+    core_w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let mod_dim = 3 * cfg.block_sublayers(block_idx) * cfg.width;
+    let descs = [
+        ("halo_in", TensorDesc::contiguous(vec![batch * t, halo_h, halo_w, cfg.width], act_dtype)),
+        ("core_in", TensorDesc::contiguous(vec![batch * t, core_h, core_w, cfg.width], act_dtype)),
+        ("mod_all", TensorDesc::contiguous(vec![batch, mod_dim], act_dtype)),
+        ("ones_bc", TensorDesc::contiguous(vec![batch, cfg.width], act_dtype)),
+        ("zeros_1f", TensorDesc::contiguous(vec![1, cfg.ffn_dim()], act_dtype)),
+        ("taps_9f", TensorDesc::contiguous(vec![9, cfg.ffn_dim()], act_dtype)),
+        ("bias_1f", TensorDesc::contiguous(vec![1, cfg.ffn_dim()], act_dtype)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        net.block(block_idx, "blocks", |blk| {
+            steppe_block_ffn_core_forward(
+                blk, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6], cfg, batch, t,
+                crop_top, core_h, crop_left, core_w,
+            )
+        })
+    })
+}
+
+pub(crate) fn record_steppe_head_graph(
+    cfg: &SteppeH3VideoConfig,
+    batch: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    act_dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        ("tokens", TensorDesc::contiguous(vec![batch * t, h, w, cfg.width], act_dtype)),
+        ("cond", TensorDesc::contiguous(vec![batch, cfg.condition_dim], act_dtype)),
+        ("ones_bc", TensorDesc::contiguous(vec![batch, cfg.width], act_dtype)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        steppe_head_forward(net, cfg, ins[0], ins[1], ins[2], batch, t)
+    })
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
+    }
+}
+
+/// Derive the exact `(key, shape, dtype)` tensor list (`377` tensors for 4-step, `373` for base)
+/// directly from our single-source-of-truth `strassen::author::Net` recordings.
+pub fn derive_steppe_manifest_from_author_forward(
+    cfg: &SteppeH3VideoConfig,
+) -> Result<Vec<(String, Vec<usize>, DType)>> {
+    cfg.validate()?;
+    let win = cfg.window_size;
+    let probe = ManifestProbeResolver;
+    let g_cond = record_steppe_conditioning_graph(cfg, true, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_src_b = record_steppe_source_backbone_graph(cfg, 1, win / 2, win / 2, true, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_src_h = record_steppe_source_head_graph(cfg, 1, win, win, true, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_stem = record_steppe_stem_graph(cfg, 1, win, win, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+    let g_body = record_steppe_blocks_and_head_graph(cfg, 1, 1, win, win, DType::Bf16, &probe)
+        .map_err(map_author_err)?;
+
+    let mut entries: Vec<(String, Vec<usize>, DType)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut record = |key: &str, shape: Vec<usize>, dtype: DType| {
+        if seen.insert(key.to_owned()) {
+            entries.push((key.to_owned(), shape, dtype));
+        }
+    };
+
+    for graph in [&g_cond, &g_src_b, &g_src_h, &g_stem, &g_body] {
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::Linear {
+                    in_features,
+                    out_features,
+                    weight,
+                    bias,
+                } => {
+                    record(&weight.key, vec![*out_features, *in_features], DType::Bf16);
+                    if let Some(b) = bias {
+                        record(&b.key, vec![*out_features], DType::Bf16);
+                    }
+                }
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    groups,
+                    weight,
+                    bias,
+                    ..
+                } => {
+                    record(
+                        &weight.key,
+                        vec![*out_channels, in_channels / groups, kernel[0], kernel[1]],
+                        DType::Bf16,
+                    );
+                    if let Some(b) = bias {
+                        record(&b.key, vec![*out_channels], DType::Bf16);
+                    }
+                }
+                OpKind::GroupNorm { weight, bias, .. } => {
+                    let ch = graph
+                        .value_desc(node.inputs[0])
+                        .and_then(|d| d.shape.get(1).copied())
+                        .unwrap_or(0);
+                    if let Some(w) = weight {
+                        record(&w.key, vec![ch], DType::Bf16);
+                    }
+                    if let Some(b) = bias {
+                        record(&b.key, vec![ch], DType::Bf16);
+                    }
+                }
+                OpKind::QkNormRope {
+                    head_dim,
+                    q_weight,
+                    k_weight,
+                    ..
+                } => {
+                    record(&q_weight.key, vec![*head_dim], DType::Bf16);
+                    record(&k_weight.key, vec![*head_dim], DType::Bf16);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Host-gathered lookup tables, per-block temporal & depthwise-FFN kernels, and FP32 residual stats.
+    record("conditioning.null_hff", vec![cfg.condition_dim], DType::Bf16);
+    record(
+        "conditioning.mode_embedding.weight",
+        vec![STEPPE_NUM_MODES, cfg.condition_dim],
+        DType::Bf16,
+    );
+    record(
+        "phase_embedding.weight",
+        vec![STEPPE_NUM_PHASES, cfg.width],
+        DType::Bf16,
+    );
+    for i in 0..cfg.depth {
+        record(&format!("blocks.{i}.temporal.weight"), vec![3, cfg.width], DType::Bf16);
+        record(
+            &format!("blocks.{i}.feed_forward_conv.weight"),
+            vec![cfg.ffn_dim(), 1, 3, 3],
+            DType::Bf16,
+        );
+        record(
+            &format!("blocks.{i}.feed_forward_conv.bias"),
+            vec![cfg.ffn_dim()],
+            DType::Bf16,
+        );
+    }
+    record("residual_mean", vec![STEPPE_NUM_MODES, cfg.in_channels], DType::F32);
+    record("residual_std", vec![STEPPE_NUM_MODES, cfg.in_channels], DType::F32);
+
+    Ok(entries)
+}
+
+// ============================================================================
+// Unified `SteppeWeightSource` & `SteppeH3VideoTransformer`
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum StoredWeightBytes {
+    Bf16(Vec<u8>),
+    F32(Vec<u8>),
+}
+
+impl StoredWeightBytes {
+    fn as_dtype_bytes(&self, target: DType) -> std::result::Result<Vec<u8>, ExecError> {
+        match (self, target) {
+            (Self::Bf16(b), DType::Bf16) | (Self::F32(b), DType::F32) => Ok(b.clone()),
+            (Self::Bf16(b), DType::F32) => {
+                let vals = decode_f32_slice(b, DType::Bf16).map_err(|e| ExecError::Backend {
+                    context: "steppe weight bf16->f32".to_owned(),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
+                    context: "steppe weight encode f32".to_owned(),
+                    detail: e.to_string(),
+                })
+            }
+            (Self::F32(b), DType::Bf16) => {
+                let vals = decode_f32_slice(b, DType::F32).map_err(|e| ExecError::Backend {
+                    context: "steppe weight f32->bf16".to_owned(),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::Bf16).map_err(|e| ExecError::Backend {
+                    context: "steppe weight encode bf16".to_owned(),
+                    detail: e.to_string(),
+                })
+            }
+            (_, other) => Err(ExecError::Backend {
+                context: "steppe weight dtype".to_owned(),
+                detail: format!("unsupported Steppe target dtype {other}"),
+            }),
+        }
+    }
+}
+
+/// Weight byte source backing `CudaExecBackend` for `Steppe-H3-Video` (supports both live
+/// TensorFS checkpoints and deterministic in-memory / synthetic maps).
+#[derive(Debug)]
+pub struct SteppeWeightSource {
+    weights: BTreeMap<String, StoredWeightBytes>,
+    target_dtype: DType,
+}
+
+impl SteppeWeightSource {
+    pub(crate) fn for_dtype(&self, target_dtype: DType) -> Arc<Self> {
+        Arc::new(Self {
+            weights: self.weights.clone(),
+            target_dtype,
+        })
+    }
+}
+
+impl WeightByteSource for SteppeWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let entry = self
+            .weights
+            .get(key)
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })?;
+        entry.as_dtype_bytes(self.target_dtype)
+    }
+}
+
+/// Small host-gathered Steppe embeddings and per-block depthwise kernel tables.
+#[derive(Debug, Clone)]
+pub(crate) struct SteppeHostParams {
+    pub(crate) null_hff: Vec<f32>,
+    pub(crate) mode_embedding: Vec<f32>,
+    pub(crate) phase_embedding: Vec<f32>,
+    /// Stacked `[depth, 3, width]` temporal 3-tap weights.
+    pub(crate) temporal_weights: Vec<f32>,
+    /// Stacked `[depth, 9, ffn_dim]` transposed from checkpoint `[ffn_dim, 1, 3, 3]`.
+    pub(crate) ffn_conv_taps: Vec<f32>,
+    /// Stacked `[depth, ffn_dim]` depthwise FFN biases.
+    pub(crate) ffn_conv_biases: Vec<f32>,
+}
+
+/// Complete 259.9M `Steppe-H3-Video` shifted-window DiT upscaler on `strassen::author`.
+#[derive(Debug, Clone)]
+pub struct SteppeH3VideoTransformer {
+    config: SteppeH3VideoConfig,
+    shapes: BTreeMap<String, Vec<usize>>,
+    source: Arc<SteppeWeightSource>,
+    host_params: SteppeHostParams,
+    residual_stats: SteppeResidualStats,
+}
+
+fn synthetic_steppe_values(key: &str, t_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    if key == "residual_mean" {
+        return vec![0.0_f32; numel];
+    }
+    if key == "residual_std" {
+        return vec![1.0_f32; numel];
+    }
+    let is_norm = (key.ends_with(".query_norm.weight")
+        || key.ends_with(".key_norm.weight")
+        || key.ends_with(".norm_first.weight")
+        || key.ends_with(".norm_second.weight")
+        || key.ends_with(".upsample_norm.weight"))
+        && !key.contains("modulation");
+    (0..numel)
+        .map(|i| {
+            if is_norm {
+                1.0 + (((seed as usize + t_idx * 17 + i * 7) % 19) as f32 - 9.0) * 0.01
+            } else {
+                let h = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((t_idx as u64 + 1).wrapping_mul(1442695040888963407))
+                    .wrapping_add((i as u64).wrapping_mul(2654435761));
+                (((h >> 16) % 199) as f32 - 99.0) * 0.0025
+            }
+        })
+        .collect()
+}
+
+fn transpose_depthwise_3x3_to_9f(raw_f133: &[f32], ffn_dim: usize) -> Vec<f32> {
+    let mut taps = vec![0.0_f32; 9 * ffn_dim];
+    for f in 0..ffn_dim {
+        for k in 0..9 {
+            taps[k * ffn_dim + f] = raw_f133[f * 9 + k];
+        }
+    }
+    taps
+}
+
+impl SteppeH3VideoTransformer {
+    /// Load every weight tensor in exact checkpoint key alignment (`377` tensors for `4step`,
+    /// `373` tensors for `base`) from a `WeightLoader` (supports live TensorFS checkpoints,
+    /// host byte maps, synthetic loaders, and dry-run manifest recording with zero GPU allocs).
+    pub fn load(config: SteppeH3VideoConfig, loader: &WeightLoader) -> Result<Self> {
+        config.validate()?;
+        let manifest = derive_steppe_manifest_from_author_forward(&config)?;
+
+        // Register every declared tensor onto `loader` so `WeightLoader::manifest()` produces
+        // the exact 377/373 tensor inventory and checkpoint loaders validate all required keys.
+        let mut registered = Vec::with_capacity(manifest.len());
+        let mut keys = Vec::with_capacity(manifest.len());
+        for (key, shape, dtype) in &manifest {
+            let wt = loader.tensor_dtype(key, shape.as_slice(), *dtype)?;
+            keys.push(key.clone());
+            registered.push(wt);
+        }
+
+        // Parallel live checkpoint read when `loader` wraps a live TensorFS `Checkpoint`;
+        // otherwise use host-mapped bytes or deterministic synthetic values.
+        let batch_f32 = loader.read_checkpoint_weights_f32_batch(&keys);
+        let synth_seed = loader.synthetic_seed();
+
+        let mut f32_map: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        for (idx, ((key, shape, _dtype), wt)) in manifest.iter().zip(registered.iter()).enumerate() {
+            let numel: usize = shape.iter().product();
+            let vals = if let Some(ref batch) = batch_f32 {
+                batch[idx].clone()
+            } else if let Some(host_vals) = wt.host_f32() {
+                Some(host_vals)
+            } else {
+                synth_seed.map(|seed| synthetic_steppe_values(key, idx, numel, seed))
+            };
+            if let Some(v) = vals {
+                f32_map.insert(key.clone(), v);
+            }
+        }
+
+        Self::from_f32_map(config, manifest, f32_map)
+    }
+
+    /// Load directly from a TensorFS `cozytensors/1` [`Checkpoint`] component (`"upscaler"` /
+    /// `"transformer"` / `"latent_upscaler"`).
+    pub fn from_checkpoint(checkpoint: &Checkpoint, component: &str) -> Result<Self> {
+        let comp = checkpoint
+            .component(component)
+            .map_err(|e| SteppeH3VideoError::Config(format!("missing component `{component}`: {e}")))?;
+        let config = SteppeH3VideoConfig::from_component(comp)?;
+        let manifest = derive_steppe_manifest_from_author_forward(&config)?;
+
+        let mut dtypes: BTreeMap<String, CozyDtype> = BTreeMap::new();
+        for t in &comp.tensors {
+            dtypes.insert(t.key.clone(), t.dtype.clone());
+        }
+        let mut f32_map = BTreeMap::new();
+        for (key, _shape, _dt) in &manifest {
+            let raw = checkpoint.read(component, key).map_err(|e| {
+                SteppeH3VideoError::Config(format!("failed reading `{component}/{key}`: {e}"))
+            })?;
+            let src_dt = match dtypes.get(key) {
+                Some(CozyDtype::F32) => DType::F32,
+                Some(CozyDtype::F16) => DType::Fp16,
+                Some(CozyDtype::BF16) | None => DType::Bf16,
+                Some(other) => {
+                    return Err(SteppeH3VideoError::Config(format!(
+                        "unsupported Steppe weight dtype {other:?} for `{key}`"
+                    )));
+                }
+            };
+            let vals = decode_f32_slice(&raw, src_dt).map_err(map_author_err)?;
+            f32_map.insert(key.clone(), vals);
+        }
+
+        Self::from_f32_map(config, manifest, f32_map)
+    }
+
+    /// Construct a deterministic synthetic [`SteppeH3VideoTransformer`] for fast offline tests.
+    pub fn synthetic(config: SteppeH3VideoConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let manifest = derive_steppe_manifest_from_author_forward(&config)?;
+        let mut f32_map = BTreeMap::new();
+        for (idx, (key, shape, _)) in manifest.iter().enumerate() {
+            let numel: usize = shape.iter().product();
+            f32_map.insert(key.clone(), synthetic_steppe_values(key, idx, numel, seed));
+        }
+        Self::from_f32_map(config, manifest, f32_map)
+    }
+
+    fn from_f32_map(
+        config: SteppeH3VideoConfig,
+        manifest: Vec<(String, Vec<usize>, DType)>,
+        mut f32_map: BTreeMap<String, Vec<f32>>,
+    ) -> Result<Self> {
+        let mut shapes = BTreeMap::new();
+        let mut stored = BTreeMap::new();
+
+        let take_or_zeros = |map: &mut BTreeMap<String, Vec<f32>>, key: &str, len: usize, fill: f32| -> Vec<f32> {
+            map.remove(key).unwrap_or_else(|| vec![fill; len])
+        };
+
+        let residual_mean = take_or_zeros(
+            &mut f32_map,
+            "residual_mean",
+            STEPPE_NUM_MODES * config.in_channels,
+            0.0,
+        );
+        let residual_std = take_or_zeros(
+            &mut f32_map,
+            "residual_std",
+            STEPPE_NUM_MODES * config.in_channels,
+            1.0,
+        );
+        let null_hff = take_or_zeros(&mut f32_map, "conditioning.null_hff", config.condition_dim, 0.0);
+        let mode_embedding = take_or_zeros(
+            &mut f32_map,
+            "conditioning.mode_embedding.weight",
+            STEPPE_NUM_MODES * config.condition_dim,
+            0.0,
+        );
+        let phase_embedding = take_or_zeros(
+            &mut f32_map,
+            "phase_embedding.weight",
+            STEPPE_NUM_PHASES * config.width,
+            0.0,
+        );
+
+        let mut temporal_weights = Vec::with_capacity(config.depth * 3 * config.width);
+        let mut ffn_conv_taps = Vec::with_capacity(config.depth * 9 * config.ffn_dim());
+        let mut ffn_conv_biases = Vec::with_capacity(config.depth * config.ffn_dim());
+        for i in 0..config.depth {
+            let tw = take_or_zeros(
+                &mut f32_map,
+                &format!("blocks.{i}.temporal.weight"),
+                3 * config.width,
+                0.0,
+            );
+            temporal_weights.extend_from_slice(&tw);
+            let fw = take_or_zeros(
+                &mut f32_map,
+                &format!("blocks.{i}.feed_forward_conv.weight"),
+                config.ffn_dim() * 9,
+                0.0,
+            );
+            ffn_conv_taps.extend_from_slice(&transpose_depthwise_3x3_to_9f(&fw, config.ffn_dim()));
+            let fb = take_or_zeros(
+                &mut f32_map,
+                &format!("blocks.{i}.feed_forward_conv.bias"),
+                config.ffn_dim(),
+                0.0,
+            );
+            ffn_conv_biases.extend_from_slice(&fb);
+        }
+
+        for (key, shape, dtype) in manifest {
+            shapes.insert(key.clone(), shape);
+            if let Some(vals) = f32_map.remove(&key) {
+                let bytes = match dtype {
+                    DType::F32 => StoredWeightBytes::F32(
+                        encode_f32_slice(&vals, DType::F32).map_err(map_author_err)?,
+                    ),
+                    _ => StoredWeightBytes::Bf16(
+                        encode_f32_slice(&vals, DType::Bf16).map_err(map_author_err)?,
+                    ),
+                };
+                stored.insert(key, bytes);
+            }
+        }
+
+        Ok(Self {
+            config: config.clone(),
+            shapes,
+            source: Arc::new(SteppeWeightSource {
+                weights: stored,
+                target_dtype: DType::Bf16,
+            }),
+            host_params: SteppeHostParams {
+                null_hff,
+                mode_embedding,
+                phase_embedding,
+                temporal_weights,
+                ffn_conv_taps,
+                ffn_conv_biases,
+            },
+            residual_stats: SteppeResidualStats {
+                in_channels: config.in_channels,
+                mean: residual_mean,
+                std: residual_std,
+            },
+        })
+    }
+
+    #[inline]
+    pub fn config(&self) -> &SteppeH3VideoConfig {
+        &self.config
+    }
+
+    /// Borrow FP32 `residual_mean` and `residual_std` buffers (`[3, in_channels]`).
+    #[inline]
+    pub fn residual_stats(&self) -> &SteppeResidualStats {
+        &self.residual_stats
+    }
+
+    pub(crate) fn host_params(&self) -> &SteppeHostParams {
+        &self.host_params
+    }
+
+    pub(crate) fn weight_source_for_dtype(&self, target_dtype: DType) -> Arc<SteppeWeightSource> {
+        self.source.for_dtype(target_dtype)
+    }
+
+    /// Build a [`MemoryWeightResolver`] matching `act_dtype` for recording Steppe graphs.
+    pub fn build_resolver(&self, act_dtype: DType) -> Result<MemoryWeightResolver> {
+        let encoding = encoding_for_dtype(act_dtype)?;
+        let mut resolver = MemoryWeightResolver::new();
+        for (key, shape) in &self.shapes {
+            resolver
+                .insert_shaped(WeightSlot::DEFAULT, key, shape.clone(), encoding)
+                .map_err(map_author_err)?;
+        }
+        Ok(resolver)
+    }
+}
+
+pub(crate) fn encoding_for_dtype(dtype: DType) -> Result<WeightEncoding> {
+    match dtype {
+        DType::F32 => Ok(WeightEncoding::F32),
+        DType::Fp16 => Ok(WeightEncoding::F16),
+        DType::Bf16 => Ok(WeightEncoding::Bf16),
+        other => Err(SteppeH3VideoError::Config(format!(
+            "unsupported Steppe activation/weight dtype {other}"
+        ))),
+    }
+}
+
+pub(crate) fn default_hw_budget(
+    engine: &Engine,
+    usable_hint: Option<u64>,
+    vram_cap_bytes: Option<u64>,
+) -> HardwareBudget {
+    let usable_vram_bytes = usable_hint
+        .or_else(|| engine.mem_info().map(|(_, total)| total))
+        .unwrap_or(DEFAULT_FALLBACK_VRAM_BYTES);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: 4,
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+pub(crate) fn execute_plan_with_stepdown(
+    backend: &mut CudaExecBackend,
+    graph: &OpGraph,
+    ladder: &PlanLadder,
+    inputs: &BTreeMap<ValId, Vec<u8>>,
+    allow_graph_capture: bool,
+) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
+    if allow_graph_capture
+        && backend.config().enable_cuda_graphs
+        && backend.engine().is_cuda()
+        && let Some(primary) = ladder.plans.first()
+        && primary.residency_mode == ResidencyMode::FullResident
+    {
+        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
+            Ok(out) => {
+                return Ok((
+                    out,
+                    StepDownReceipt {
+                        winning_tier_index: 0,
+                        winning_mode: primary.residency_mode,
+                        step_downs: 0,
+                        attempts: vec![StepDownAttempt {
+                            tier_index: 0,
+                            residency_mode: primary.residency_mode,
+                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
+                            outcome: StepDownOutcome::Succeeded,
+                        }],
+                    },
+                ));
+            }
+            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
+                backend.drain_and_release_ephemeral();
+                let remaining = PlanLadder {
+                    graph_fingerprint: ladder.graph_fingerprint,
+                    min_floor_bytes: ladder.min_floor_bytes,
+                    effective_cap_bytes: ladder.effective_cap_bytes,
+                    plans: ladder.plans[1..].to_vec(),
+                };
+                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
+                receipt.winning_tier_index += 1;
+                receipt.step_downs += 1;
+                return Ok((out, receipt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    OomStepDownRunner::run(graph, ladder, backend, inputs)
+}
+
+pub(crate) fn map_author_err(err: AuthorError) -> SteppeH3VideoError {
+    match err {
+        AuthorError::Cancelled => SteppeH3VideoError::Strassen(strassen::Error::Cancelled),
+        AuthorError::Strassen(e) => SteppeH3VideoError::Strassen(e),
+        other => SteppeH3VideoError::Config(other.to_string()),
+    }
+}
+
+pub(crate) fn map_plan_err(err: PlanError) -> SteppeH3VideoError {
+    match err {
+        PlanError::InfeasibleFloor { .. } => {
+            SteppeH3VideoError::Strassen(strassen::Error::OutOfMemory(err.to_string()))
+        }
+        other => SteppeH3VideoError::Strassen(strassen::Error::Schedule(other.to_string())),
+    }
+}
+
+pub(crate) fn map_exec_err(err: ExecError) -> SteppeH3VideoError {
+    match err {
+        ExecError::OutOfMemory {
+            location,
+            requested_bytes,
+            available_bytes,
+        } => SteppeH3VideoError::Strassen(strassen::Error::OutOfMemory(format!(
+            "{location}: requested {requested_bytes} B > available {available_bytes} B"
+        ))),
+        ExecError::LadderExhausted { last_error, .. } => {
+            SteppeH3VideoError::Strassen(strassen::Error::OutOfMemory(last_error))
+        }
+        other => SteppeH3VideoError::Strassen(strassen::Error::Kernel(other.to_string())),
+    }
 }

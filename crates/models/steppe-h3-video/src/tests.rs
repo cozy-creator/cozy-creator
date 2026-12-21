@@ -1,24 +1,33 @@
-//! Comprehensive unit & end-to-end tests for `steppe-h3-video` (`#4311`).
+//! Comprehensive unit, numerical parity, warm-cache, OOM step-down, cancellation, and SM120
+//! `cuda_bind` domain tests for `steppe-h3-video` (`#4311`, ported to `strassen::author`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::{QuantLane, SmArch};
-use strassen::graph::{GraphState, StepGraph};
+use strassen::exec::{
+    ExecTarget, HardwareBudget, ResidencyMode, ScheduleOp, compile_plan_ladder_prepared,
+};
 use strassen::tensor::DType;
 use strassen::weights::WeightLoader;
+use strassen::{QuantLane, SmArch};
 use tensorfs::format::{Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor};
 
+use crate::model::{
+    record_steppe_block_ffn_graph, record_steppe_block_mixing_graph, record_steppe_block_mod_graph,
+    record_steppe_head_graph,
+};
 use crate::{
     STEPPE_4STEP_PARAM_COUNT, STEPPE_4STEP_TENSOR_COUNT, STEPPE_BASE_PARAM_COUNT,
-    STEPPE_BASE_TENSOR_COUNT, STEPPE_GRAPH_SLOT_NAMESPACE, SpatialTilingConfig,
-    SteppeGraphState, SteppeH3VideoConfig, SteppeH3VideoPipeline, SteppeH3VideoTransformer,
-    SteppeUpscaleMode, SteppeUpscaleOptions, TemporalTilingConfig, build_rope_2d, build_rope_3d,
-    compute_sigma_schedule, latent_time_centers, looks_like_steppe_h3_video_component,
-    pixel_frames_of, plan_temporal_windows, roll_hw, sinusoidal_embedding, target_frame_count,
-    temporal_interpolation, validate_source_frames,
+    STEPPE_BASE_TENSOR_COUNT, SpatialTilingConfig, SteppeH3VideoConfig, SteppeH3VideoError,
+    SteppeH3VideoPipeline, SteppeH3VideoTransformer, SteppeRunHooks, SteppeUpscaleMode,
+    SteppeUpscaleOptions, TemporalTilingConfig, compute_sigma_schedule, latent_time_centers,
+    looks_like_steppe_h3_video_component, pixel_frames_of, plan_temporal_windows,
+    record_steppe_blocks_and_head_graph, record_steppe_conditioning_graph,
+    record_steppe_source_backbone_graph, record_steppe_source_head_graph, record_steppe_stem_graph,
+    roll_hw_f32, sinusoidal_embedding, target_frame_count, temporal_interpolation,
+    validate_source_frames,
 };
 
 fn tiny_config(guided: bool, depth: usize, spatiotemporal_every: usize) -> SteppeH3VideoConfig {
@@ -26,7 +35,7 @@ fn tiny_config(guided: bool, depth: usize, spatiotemporal_every: usize) -> Stepp
         in_channels: 24,
         width: 32,
         depth,
-        head_dim: 16, // 2 heads × 16 dim (8 pairs -> 4/axis 2D, 2/axis 3D + 2 unrotated pairs!)
+        head_dim: 16, // 2 heads × 16 dim (8 pairs -> 4/axis 2D, 2/axis 3D + 2 unrotated pairs)
         mlp_ratio: 2, // ffn_dim = 64
         condition_dim: 32,
         frequency_dim: 16,
@@ -216,7 +225,6 @@ fn h3_geometry_time_centers_and_sinusoidal_math() {
     assert!(validate_source_frames(2, true).is_err());
     assert!(validate_source_frames(1, true).is_err());
 
-    // Time centers match `latent_time_centers(22, 2.0)` (7 entries) -> `latent_time_centers(39, 1.0)` (12 entries).
     let src_tc = latent_time_centers(22, 2.0).unwrap();
     let tgt_tc = latent_time_centers(39, 1.0).unwrap();
     assert_eq!(src_tc.len(), 7);
@@ -238,15 +246,13 @@ fn h3_geometry_time_centers_and_sinusoidal_math() {
     // Sinusoidal embedding uses `half_dim` denominator (NOT `half_dim - 1`).
     let emb = sinusoidal_embedding(0.5, 1000.0, 256);
     assert_eq!(emb.len(), 256);
-    // Index 0: freq = 1.0 -> sin(500.0), cos(500.0)
     assert!((emb[0] - 500.0_f32.sin()).abs() < 1e-5);
     assert!((emb[128] - 500.0_f32.cos()).abs() < 1e-5);
-    // Last index 127: freq = exp(-ln(10000) * 127 / 128) (strictly > 1e-4, unlike 127/127 == 1e-4).
     let expected_freq_last = (-10_000.0_f32.ln() * 127.0 / 128.0).exp();
     assert!((emb[127] - (500.0 * expected_freq_last).sin()).abs() < 1e-5);
 }
 
-/// 3. Verify 4-step vs 30-step schedules and CFG+HFF execution paths.
+/// 3. Verify 4-step vs 30-step sampler schedules, loud refusals, and CFG+HFF execution paths.
 #[test]
 fn schedules_4step_and_30step_cfg_hff() {
     let s4 = compute_sigma_schedule(4, 1.0).unwrap();
@@ -256,13 +262,12 @@ fn schedules_4step_and_30step_cfg_hff() {
     assert_eq!(s30.len(), 31);
     assert!((s30[0] - 1.0).abs() < 1e-6);
     assert!((s30[30] - 0.0).abs() < 1e-6);
-    // Midpoint u = 0.5, shift = 2.0 -> 2*0.5 / (1 + 1*0.5) = 2/3
     assert!((s30[15] - (2.0 / 3.0)).abs() < 1e-5);
     for w in s30.windows(2) {
         assert!(w[0] > w[1], "sigma schedule must be strictly decreasing");
     }
 
-    // Fast4Step rejects base (unguided) config, steps > 4, or shift != 1.0.
+    // Fast4Step rejects base (unguided) config, steps > 4, shift != 1.0, and non-finite/negative params.
     let cfg_base = tiny_config(false, 2, 4);
     let cfg_4step = tiny_config(true, 2, 4);
     assert!(
@@ -276,6 +281,15 @@ fn schedules_4step_and_30step_cfg_hff() {
     let mut bad_shift = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
     bad_shift.shift = Some(2.0);
     assert!(bad_shift.resolve_schedule(&cfg_4step).is_err());
+    let mut bad_guidance = SteppeUpscaleOptions::base_30step(SteppeUpscaleMode::Spatial);
+    bad_guidance.guidance = -1.0;
+    assert!(bad_guidance.resolve_schedule(&cfg_base).is_err());
+    let mut bad_noise = SteppeUpscaleOptions::base_30step(SteppeUpscaleMode::Spatial);
+    bad_noise.noise_scale = f32::NAN;
+    assert!(bad_noise.resolve_schedule(&cfg_base).is_err());
+    let mut bad_hff = SteppeUpscaleOptions::base_30step(SteppeUpscaleMode::Spatial);
+    bad_hff.hff = Some(1.5);
+    assert!(bad_hff.resolve_schedule(&cfg_base).is_err());
 
     // End-to-end Base mode with HFF + CFG produces distinct finite output from unguided & null-HFF.
     let engine = Engine::cpu(SmArch::Sm120);
@@ -331,7 +345,10 @@ fn end_to_end_spatial_temporal_and_spatiotemporal_2x() {
     let src_sp = deterministic_latents(24 * 2 * 4 * 4, 1);
     let opt_sp = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
     let res_sp = pipe.upscale(&src_sp, [1, 24, 2, 4, 4], &opt_sp).unwrap();
-    assert_eq!((res_sp.batch, res_sp.channels, res_sp.t_out, res_sp.h_out, res_sp.w_out), (1, 24, 2, 8, 8));
+    assert_eq!(
+        (res_sp.batch, res_sp.channels, res_sp.t_out, res_sp.h_out, res_sp.w_out),
+        (1, 24, 2, 8, 8)
+    );
     assert_eq!(res_sp.pixel_frames_out, 5);
     assert_eq!(res_sp.steps, 4);
     assert!(res_sp.latents_f32.iter().all(|v| v.is_finite()));
@@ -364,13 +381,9 @@ fn end_to_end_spatial_temporal_and_spatiotemporal_2x() {
     assert!(res_st.latents_f32.iter().all(|v| v.is_finite()));
 }
 
-/// 5. Verify circular window shift=4 exactness (`roll_hw` wrap-around and cross-edge attention mixing).
+/// 5. Verify circular window shift=4 exactness (`roll_hw_f32` wrap-around and cross-edge attention mixing).
 #[test]
 fn circular_window_shift_4_exactness() {
-    let engine = Engine::cpu(SmArch::Sm120);
-    let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
-
-    // Exact 2D grid test on [1, 16, 16, 2]
     let h = 16usize;
     let w = 16usize;
     let mut grid = Vec::with_capacity(h * w * 2);
@@ -380,30 +393,24 @@ fn circular_window_shift_4_exactness() {
             grid.push(c as f32);
         }
     }
-    let t = ctx.from_host_f32(&grid, [1, h, w, 2]).unwrap();
-    let rolled = roll_hw(&ctx, &t, -4, -4).unwrap();
-    let rolled_vals = ctx.to_host_f32(&rolled).unwrap();
+    let rolled = roll_hw_f32(&grid, [1, h, w, 2], -4, -4).unwrap();
     for r in 0..h {
         for c in 0..w {
             let idx = (r * w + c) * 2;
             let expected_r = ((r + 4) % h) as f32;
             let expected_c = ((c + 4) % w) as f32;
-            assert_eq!(rolled_vals[idx], expected_r);
-            assert_eq!(rolled_vals[idx + 1], expected_c);
+            assert_eq!(rolled[idx], expected_r);
+            assert_eq!(rolled[idx + 1], expected_c);
         }
     }
-    let restored = roll_hw(&ctx, &rolled, 4, 4).unwrap();
-    let restored_vals = ctx.to_host_f32(&restored).unwrap();
-    assert_eq!(restored_vals, grid);
+    let restored = roll_hw_f32(&rolled, [1, h, w, 2], 4, 4).unwrap();
+    assert_eq!(restored, grid);
 
     // Cross-boundary mixing check:
-    // On a 16×16 grid with window_size=8:
-    // - Unshifted block (even): pixel (0, 0) is in window (0,0) = [0..8, 0..8]; pixel (15, 15) is in window (1,1) = [8..16, 8..16].
-    //   With depth=1 (block 0 only, unshifted) and zeroed FFN/input_conv cross-edge kernels, perturbing (15, 15) does NOT affect (0, 0)!
-    // - Shifted block (odd, shift=4): after roll(-4, -4), pixel (0, 0) lands at (12, 12) and pixel (15, 15) lands at (11, 11)?
-    //   Wait: (0 - 4) mod 16 = 12, (15 - 4) mod 16 = 11 -> both in [8..16] = SAME window!
-    //   So in an odd shifted block, pixel (0, 0) and pixel (15, 15) attend to each other via circular wrap-around!
-    // Verify with a 2-block model where block 0 is identity (zero gates) and block 1 (shifted!) is active.
+    // Block 0 is identity (zero gates) and block 1 (shifted by -4,-4) is active with zeroed FFN.
+    // After roll(-4, -4), pixel (0, 0) lands at (12, 12) and (15, 15) lands at (11, 11) — SAME window!
+    // Interior pixel (4, 4) lands at (0, 0) in window [0..8, 0..8] and must NOT see (15, 15).
+    let engine = Engine::cpu(SmArch::Sm120);
     let cfg = tiny_config(false, 2, 4);
     let loader_manifest = WeightLoader::manifest();
     let _ = SteppeH3VideoTransformer::load(cfg.clone(), &loader_manifest).unwrap();
@@ -419,8 +426,7 @@ fn circular_window_shift_4_exactness() {
             || t_entry.key == "blocks.1.feed_forward_output.weight"
             || t_entry.key == "blocks.1.feed_forward_output.bias"
         {
-            // Keep input_conv center tap (1,1) identity-like below; zero block 0 and block 1 FFN.
-            vec![0.0f32; numel]
+            vec![0.0_f32; numel]
         } else {
             deterministic_latents(numel, 99)
         };
@@ -431,76 +437,56 @@ fn circular_window_shift_4_exactness() {
         };
         weights_map.insert(t_entry.key.clone(), bytes);
     }
-    // Set 1×1 center tap of `input_conv.weight` [32, 48, 3, 3] so pixel (r,c) maps strictly locally!
     {
-        let mut w = vec![0.0f32; 32 * 48 * 3 * 3];
+        let mut w_conv = vec![0.0_f32; 32 * 48 * 3 * 3];
         for oc in 0..32 {
             let ic = oc % 24;
-            w[((oc * 48 + ic) * 3 + 1) * 3 + 1] = 1.0;
+            w_conv[((oc * 48 + ic) * 3 + 1) * 3 + 1] = 1.0;
         }
-        weights_map.insert("input_conv.weight".into(), encode_bf16_le(&w));
+        weights_map.insert("input_conv.weight".into(), encode_bf16_le(&w_conv));
     }
 
     let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), weights_map, 1);
-    let model = SteppeH3VideoTransformer::load(cfg.clone(), &loader).unwrap();
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-    let rope_2d = build_rope_2d(&ctx, 8, cfg.head_dim, cfg.rope_base).unwrap();
+    let model = SteppeH3VideoTransformer::load(cfg, &loader).unwrap();
+    let pipe = SteppeH3VideoPipeline::new(engine, model);
 
-    let src = ctx.from_host_f32(&vec![0.0f32; 24 * 2 * 16 * 16], [1, 24, 2, 16, 16]).unwrap();
-    let prepared = model.prepare_source(&ctx, &src, SteppeUpscaleMode::Spatial, 2);
-    // Use Temporal/unscaled spatial 16×16 directly via prepare_source with Spatial on 8×8 source!
-    drop(prepared);
-    let src8 = ctx.from_host_f32(&vec![0.0f32; 24 * 2 * 8 * 8], [1, 24, 2, 8, 8]).unwrap();
-    let prepared = model
-        .prepare_source(&ctx, &src8, SteppeUpscaleMode::Spatial, 2)
+    let src8 = vec![0.0_f32; 24 * 2 * 8 * 8];
+    let prepared = pipe
+        .prepare_source(&src8, [1, 24, 2, 8, 8], SteppeUpscaleMode::Spatial, 2)
         .unwrap();
 
-    let noisy_a = vec![0.1f32; 24 * 2 * 16 * 16];
+    let noisy_a = vec![0.1_f32; 24 * 2 * 16 * 16];
     let mut noisy_b = noisy_a.clone();
-    // Perturb ONLY pixel (15, 15) in frame 0 with a non-constant (zero-mean) channel pattern
-    // so LayerNorm is not invariant to the perturbation!
     for ch in 0..24 {
         let idx = ((ch * 2) * 16 + 15) * 16 + 15;
         noisy_b[idx] += if ch % 2 == 0 { 5.0 } else { -5.0 };
     }
-    let ta = ctx.from_host_f32(&noisy_a, [1, 24, 2, 16, 16]).unwrap();
-    let tb = ctx.from_host_f32(&noisy_b, [1, 24, 2, 16, 16]).unwrap();
 
-    let va_t = model
+    let va = pipe
         .forward_velocity(
-            &mut ctx,
-            &ta,
+            &noisy_a,
             &prepared,
             0.5,
             None,
             1.0,
             SpatialTilingConfig::untiled(),
-            &rope_2d,
-            None,
-            None,
+            false,
         )
         .unwrap();
-    let va = ctx.to_host_f32(&va_t).unwrap();
-    let vb_t = model
+    let vb = pipe
         .forward_velocity(
-            &mut ctx,
-            &tb,
+            &noisy_b,
             &prepared,
             0.5,
             None,
             1.0,
             SpatialTilingConfig::untiled(),
-            &rope_2d,
-            None,
-            None,
+            false,
         )
         .unwrap();
-    let vb = ctx.to_host_f32(&vb_t).unwrap();
 
-    // Because block 1 is circularly shifted by (-4, -4), pixel (0, 0) wraps into window [8..16, 8..16]
-    // alongside pixel (15, 15), so pixel (0, 0) MUST change when pixel (15, 15) is perturbed!
-    let mut diff_corner_0_0 = 0.0f32;
-    let mut diff_interior_4_4 = 0.0f32;
+    let mut diff_corner_0_0 = 0.0_f32;
+    let mut diff_interior_4_4 = 0.0_f32;
     for ch in 0..24 {
         let i00 = (ch * 2) * 16 * 16;
         let i44 = ((ch * 2) * 16 + 4) * 16 + 4;
@@ -534,12 +520,11 @@ fn spatiotemporal_modulation_chunk_order_ffn_6_9_vs_st_9_12() {
         for t in &manifest.weights {
             let numel: usize = t.shape.as_slice().iter().product();
             let mut vals = deterministic_latents(numel, 31337);
-            if t.key == "blocks.3.modulation.1.bias" {
-                // Start at a known baseline, optionally bump a specific 3-chunk modulation triple.
-                if let Some(chunk_idx) = bias_chunk_start {
-                    for v in &mut vals[(chunk_idx * c)..((chunk_idx + 3) * c)] {
-                        *v += 2.0;
-                    }
+            if t.key == "blocks.3.modulation.1.bias"
+                && let Some(chunk_idx) = bias_chunk_start
+            {
+                for v in &mut vals[(chunk_idx * c)..((chunk_idx + 3) * c)] {
+                    *v += 2.0;
                 }
             }
             if zero_st_out
@@ -567,33 +552,22 @@ fn spatiotemporal_modulation_chunk_order_ffn_6_9_vs_st_9_12() {
     let run_once = |weights_map: BTreeMap<String, Vec<u8>>| -> Vec<f32> {
         let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), weights_map, 1);
         let model = SteppeH3VideoTransformer::load(cfg.clone(), &loader).unwrap();
-        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-        let rope_2d = build_rope_2d(&ctx, 8, cfg.head_dim, cfg.rope_base).unwrap();
-        let rope_3d = build_rope_3d(&ctx, 2, 8, cfg.head_dim, cfg.rope_base).unwrap();
-        let src = ctx
-            .from_host_f32(&deterministic_latents(24 * 2 * 4 * 4, 11), [1, 24, 2, 4, 4])
+        let pipe = SteppeH3VideoPipeline::new(Arc::clone(&engine), model);
+        let src = deterministic_latents(24 * 2 * 4 * 4, 11);
+        let noisy = deterministic_latents(24 * 2 * 8 * 8, 22);
+        let prepared = pipe
+            .prepare_source(&src, [1, 24, 2, 4, 4], SteppeUpscaleMode::Spatial, 2)
             .unwrap();
-        let noisy = ctx
-            .from_host_f32(&deterministic_latents(24 * 2 * 8 * 8, 22), [1, 24, 2, 8, 8])
-            .unwrap();
-        let prepared = model
-            .prepare_source(&ctx, &src, SteppeUpscaleMode::Spatial, 2)
-            .unwrap();
-        let vel = model
-            .forward_velocity(
-                &mut ctx,
-                &noisy,
-                &prepared,
-                0.5,
-                None,
-                1.0,
-                SpatialTilingConfig::untiled(),
-                &rope_2d,
-                Some(&rope_3d),
-                None,
-            )
-            .unwrap();
-        ctx.to_host_f32(&vel).unwrap()
+        pipe.forward_velocity(
+            &noisy,
+            &prepared,
+            0.5,
+            None,
+            1.0,
+            SpatialTilingConfig::untiled(),
+            false,
+        )
+        .unwrap()
     };
 
     let max_diff = |a: &[f32], b: &[f32]| -> f32 {
@@ -639,13 +613,11 @@ fn spatiotemporal_modulation_chunk_order_ffn_6_9_vs_st_9_12() {
 #[test]
 fn spatial_tiled_vs_untiled_equivalence_and_temporal_windowing() {
     let engine = Engine::cpu(SmArch::Sm120);
-    // 4 blocks: block 0 (even), block 1 (odd shifted=4), block 2 (even), block 3 (odd shifted=4 + 3D ST attn)!
     let cfg = tiny_config(true, 4, 4);
     let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 777);
     let model = SteppeH3VideoTransformer::load(cfg, &loader).unwrap();
     let pipe = SteppeH3VideoPipeline::new(engine, model);
 
-    // Source [1, 24, 2, 8, 8] -> Spatial 2× target [1, 24, 2, 16, 16] (2×2 windows of 8×8).
     let src = deterministic_latents(24 * 2 * 8 * 8, 55);
     let noise = deterministic_latents(24 * 2 * 16 * 16, 88);
 
@@ -654,10 +626,10 @@ fn spatial_tiled_vs_untiled_equivalence_and_temporal_windowing() {
     opt_untiled.spatial_tiling = SpatialTilingConfig::untiled();
 
     let mut opt_banded = opt_untiled.clone();
-    opt_banded.spatial_tiling = SpatialTilingConfig::new(8, 0); // row-banded only
+    opt_banded.spatial_tiling = SpatialTilingConfig::new(8, 0);
 
     let mut opt_tiled = opt_untiled.clone();
-    opt_tiled.spatial_tiling = SpatialTilingConfig::new(8, 8); // full 2×2 tile grid (8×8 tiles)
+    opt_tiled.spatial_tiling = SpatialTilingConfig::new(8, 8);
 
     let r_untiled = pipe
         .upscale_with_noise(&src, [1, 24, 2, 8, 8], &opt_untiled, Some(&noise))
@@ -698,7 +670,11 @@ fn spatial_tiled_vs_untiled_equivalence_and_temporal_windowing() {
         blend_overlap: true,
     };
     let wins = plan_temporal_windows(37, true, t_cfg).unwrap();
-    assert!(wins.len() >= 3, "expected >= 3 temporal windows for T_s=37, got {}", wins.len());
+    assert!(
+        wins.len() >= 3,
+        "expected >= 3 temporal windows for T_s=37, got {}",
+        wins.len()
+    );
     assert_eq!(wins.first().unwrap().target_start, 0);
     assert_eq!(wins.last().unwrap().target_end, 72);
     for (idx, w) in wins.iter().enumerate() {
@@ -728,107 +704,277 @@ fn spatial_tiled_vs_untiled_equivalence_and_temporal_windowing() {
     }
 }
 
-// 8. Verify StepGraph Warmup -> Capture -> Replay across Base HFF CFG (pos + neg passes)
-//    at deterministic scratch cursor == 0, dedicated slot namespace, and geometry invalidation!
+// 8. Verify strassen::author warm plan-cache reuse (0 B pinned weight re-upload across warm steps
+//    and warm requests) AND deterministic OOM step-down parity!
 #[test]
-fn step_graph_base_cfg_pos_neg_warmup_capture_replay_and_invalidation() {
+fn author_warm_plan_cache_zero_pinned_movement_and_oom_stepdown_parity() {
     let engine = Engine::cpu(SmArch::Sm120);
-    let cfg = tiny_config(false, 4, 4); // Base (unguided), 4 blocks (block 3 is 3D ST)
-    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 404);
-    let model = SteppeH3VideoTransformer::load(cfg.clone(), &loader).unwrap();
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+    let cfg = tiny_config(false, 4, 4);
+    let model = SteppeH3VideoTransformer::synthetic(cfg.clone(), 404).unwrap();
+    let pipe = SteppeH3VideoPipeline::new(Arc::clone(&engine), model.clone());
 
-    let rope_2d = build_rope_2d(&ctx, cfg.window_size, cfg.head_dim, cfg.rope_base).unwrap();
-    let rope_3d = build_rope_3d(&ctx, 2, cfg.window_size, cfg.head_dim, cfg.rope_base).unwrap();
+    let src = deterministic_latents(24 * 2 * 4 * 4, 15);
+    let noise = deterministic_latents(24 * 2 * 8 * 8, 16);
 
-    let src = ctx
-        .from_host_f32(&deterministic_latents(24 * 2 * 4 * 4, 15), [1, 24, 2, 4, 4])
+    let mut opt = SteppeUpscaleOptions::base_30step(SteppeUpscaleMode::Spatial);
+    opt.steps = Some(2);
+    opt.hff = Some(0.95);
+    opt.guidance = 2.0;
+
+    // Cold run compiles & caches conditioning(pos/neg), source_backbone, source_head, stem, blocks_and_head.
+    let cold = pipe
+        .upscale_with_noise(&src, [1, 24, 2, 4, 4], &opt, Some(&noise))
         .unwrap();
-    let prepared = model
-        .prepare_source(&ctx, &src, SteppeUpscaleMode::Spatial, 2)
-        .unwrap();
+    assert!(cold.latents_f32.iter().all(|v| v.is_finite()));
+    let cached_after_cold = pipe.cached_plan_count();
+    let misses_after_cold = pipe.plan_cache_misses();
+    assert!(cached_after_cold >= 5, "expected cached Steppe subgraphs, got {cached_after_cold}");
 
-    // Explicitly enable StepGraph on CPU using the dedicated Steppe slot namespace to test the
-    // full Warmup -> Capture -> Replay state machine across alternating pos (hff=Some(0.95))
-    // and neg (hff=None) CFG passes.
-    let mut gs = SteppeGraphState {
-        graph: StepGraph::with_slot_namespace(true, STEPPE_GRAPH_SLOT_NAMESPACE),
-        tokens_buf: ctx.alloc_persistent([2, 8, 8, cfg.width], DType::F32).unwrap(),
-        cond_buf: ctx.alloc_persistent([1, cfg.condition_dim], DType::F32).unwrap(),
-        geometry_hash: 0, // intentionally stale to also exercise initial hash sync
-    };
-
-    let noisy = ctx
-        .from_host_f32(&deterministic_latents(24 * 2 * 8 * 8, 16), [1, 24, 2, 8, 8])
+    // Warm second run with identical geometry must hit 100% of cached plans and upload 0 B pinned weights!
+    let warm = pipe
+        .upscale_with_noise(&src, [1, 24, 2, 4, 4], &opt, Some(&noise))
         .unwrap();
+    assert_eq!(warm.latents_f32, cold.latents_f32, "warm cached run must be bit-identical");
+    assert_eq!(
+        pipe.plan_cache_misses(),
+        misses_after_cold,
+        "warm run must have zero plan cache misses"
+    );
+    assert!(pipe.plan_cache_hits() > 0, "warm run must record plan cache hits");
+    let stats = pipe.backend_stats();
+    assert_eq!(
+        stats.pinned_bytes_uploaded_last_run, 0,
+        "warm Steppe run must move 0 B of pinned resident weights"
+    );
+    assert!(stats.warm_prepare_hits >= 1);
 
-    // 2 Euler steps × 2 CFG passes (pos hff=Some(0.95) + neg hff=None) = 4 passes total:
-    //   Pass 0 (step 0 pos): Warmup (4 blocks)
-    //   Pass 1 (step 0 neg): Capture (4 blocks) — MUST match cursor_start == 0 despite null_hff branch!
-    //   Pass 2 (step 1 pos): Replay (4 blocks)
-    //   Pass 3 (step 1 neg): Replay (4 blocks)
-    let sigmas = [1.0f32, 0.5f32];
-    for &sigma in &sigmas {
-        for hff in [Some(0.95f32), None] {
-            ctx.begin_step();
-            assert_eq!(ctx.scratch().cursor(), 0);
-            let vel = model
-                .forward_velocity(
-                    &mut ctx,
-                    &noisy,
-                    &prepared,
-                    sigma,
-                    hff,
-                    1.0,
-                    SpatialTilingConfig::untiled(),
-                    &rope_2d,
-                    Some(&rope_3d),
-                    Some(&mut gs),
-                )
-                .unwrap();
-            let vel_vals = ctx.to_host_f32(&vel).unwrap();
-            assert!(vel_vals.iter().all(|v| v.is_finite()));
-        }
-    }
-
-    let stats = gs.graph.stats();
-    assert_eq!(stats.warmups, 4, "expected 4 block warmups, got {stats:?}");
-    assert_eq!(stats.captures, 4, "expected 4 block captures, got {stats:?}");
-    assert_eq!(stats.replays, 8, "expected 8 block replays across steps 1 pos+neg, got {stats:?}");
-    for blk_idx in 0..cfg.depth {
-        assert_eq!(gs.graph.state_of(blk_idx, 0), Some(GraphState::Captured));
-    }
-
-    // Changing geometry (e.g. spatial grid 8×8 -> 16×16) must invalidate stale graphs and
-    // reallocate `tokens_buf` cleanly without panicking!
-    let src16 = ctx
-        .from_host_f32(&deterministic_latents(24 * 2 * 8 * 8, 17), [1, 24, 2, 8, 8])
+    // OOM step-down parity: force a tight VRAM ceiling via `set_oom_limit_bytes` on a fresh
+    // pipeline configured with a multi-tier budget so `OomStepDownRunner` steps down from tier 0
+    // (`FullResident`) to a tighter residency tier and matches the unthrottled velocity output!
+    let prepared = pipe
+        .prepare_source(&src, [1, 24, 2, 4, 4], SteppeUpscaleMode::Spatial, 2)
         .unwrap();
-    let prepared16 = model
-        .prepare_source(&ctx, &src16, SteppeUpscaleMode::Spatial, 2)
-        .unwrap();
-    let noisy16 = ctx
-        .from_host_f32(&deterministic_latents(24 * 2 * 16 * 16, 18), [1, 24, 2, 16, 16])
-        .unwrap();
-    let prev_hash = gs.geometry_hash;
-    ctx.begin_step();
-    let _vel16 = model
+    let vel_ref = pipe
         .forward_velocity(
-            &mut ctx,
-            &noisy16,
-            &prepared16,
+            &noise,
+            &prepared,
             0.5,
             None,
             1.0,
-            SpatialTilingConfig::new(8, 8),
-            &rope_2d,
-            Some(&rope_3d),
-            Some(&mut gs),
+            SpatialTilingConfig::untiled(),
+            false,
         )
         .unwrap();
-    assert_ne!(gs.geometry_hash, prev_hash);
-    assert_eq!(gs.tokens_buf.shape(), &[2, 16, 16, cfg.width]);
-    let stats_after = gs.graph.stats();
-    assert_eq!(stats_after.invalidations, 4);
-    assert_eq!(stats_after.warmups, 8);
+    assert!(
+        pipe.last_residency_modes()
+            .contains(&ResidencyMode::FullResident)
+    );
+
+    // Build a multi-tier ladder on `record_steppe_blocks_and_head_graph` and prove that stepping
+    // down across residency tiers produces bit-identical output!
+    let resolver = model.build_resolver(DType::F32).unwrap();
+    let body_graph =
+        record_steppe_blocks_and_head_graph(&cfg, 1, 2, 8, 8, DType::F32, &resolver).unwrap();
+    let ladder = compile_plan_ladder_prepared(
+        &body_graph,
+        ExecTarget::CpuFallback,
+        &HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 5.0,
+        },
+        |_, _| Ok(0),
+    )
+    .unwrap();
+    assert!(
+        ladder.plans.len() >= 2,
+        "expected multi-tier residency ladder for 4-block Steppe body, got {} tier(s)",
+        ladder.plans.len()
+    );
+    let tier0_peak = ladder.plans[0].peak_total_vram_bytes;
+    let tight_peak = ladder.plans.last().unwrap().peak_total_vram_bytes;
+    assert!(
+        tight_peak < tier0_peak,
+        "tighter residency tier ({tight_peak} B) must have strictly lower peak VRAM than FullResident ({tier0_peak} B)"
+    );
+    let pipe_oom = SteppeH3VideoPipeline::new(Arc::clone(&engine), model);
+    let prepared_oom = pipe_oom
+        .prepare_source(&src, [1, 24, 2, 4, 4], SteppeUpscaleMode::Spatial, 2)
+        .unwrap();
+    // Trigger OOM on tier 0 (`FullResident`) while allowing lower residency tiers to succeed.
+    pipe_oom.set_oom_limit_bytes(Some(tier0_peak.saturating_sub(1)));
+    let vel_oom = pipe_oom
+        .forward_velocity(
+            &noise,
+            &prepared_oom,
+            0.5,
+            None,
+            1.0,
+            SpatialTilingConfig::untiled(),
+            false,
+        )
+        .unwrap();
+    assert!(
+        pipe_oom.last_step_downs() >= 1,
+        "tight oom_limit_bytes must trigger >= 1 residency step-down"
+    );
+    let max_err: f32 = vel_ref
+        .iter()
+        .zip(vel_oom.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(
+        max_err < 1e-6,
+        "OOM step-down velocity must match unthrottled output bit-for-bit (max_err={max_err})"
+    );
+}
+
+// 9. Verify cooperative cancellation, `on_step` / `on_tap` hooks, AND strict SM120 `cuda_bind`
+//    kernel-domain compliance on EVERY recorded Steppe subgraph!
+#[test]
+fn author_cancellation_hooks_and_sm120_cuda_bind_domain() {
+    let engine = Engine::cpu(SmArch::Sm120);
+    let cfg = tiny_config(true, 4, 4);
+    let model = SteppeH3VideoTransformer::synthetic(cfg.clone(), 909).unwrap();
+    let pipe = SteppeH3VideoPipeline::new(engine, model.clone());
+
+    let src = deterministic_latents(24 * 2 * 4 * 4, 31);
+    let mut opt = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
+    opt.steps = Some(3);
+
+    // 9a. Hooks observe all steps & taps cleanly.
+    let mut seen_steps = Vec::new();
+    let mut seen_taps = Vec::new();
+    let res = pipe
+        .upscale_with_hooks(
+            &src,
+            [1, 24, 2, 4, 4],
+            &opt,
+            None,
+            SteppeRunHooks {
+                yield_gate: None,
+                cancel: None,
+                on_step: Some(&mut |step, total, _sigma| seen_steps.push((step, total))),
+                on_tap: Some(&mut |name, idx, _shape, _vals| seen_taps.push((name.to_owned(), idx))),
+            },
+        )
+        .unwrap();
+    assert!(res.latents_f32.iter().all(|v| v.is_finite()));
+    assert_eq!(seen_steps, vec![(1, 3), (2, 3), (3, 3)]);
+    assert_eq!(seen_taps.first().map(|(n, _)| n.as_str()), Some("initial_noise"));
+    assert_eq!(seen_taps.last().map(|(n, _)| n.as_str()), Some("final_latents"));
+
+    // 9b. Cooperative cancellation after step 1 aborts immediately with `Error::Cancelled`.
+    let cancel = AtomicBool::new(false);
+    let mut steps_before_cancel = 0usize;
+    let err = pipe
+        .upscale_with_hooks(
+            &src,
+            [1, 24, 2, 4, 4],
+            &opt,
+            None,
+            SteppeRunHooks {
+                yield_gate: None,
+                cancel: Some(&cancel),
+                on_step: Some(&mut |step, _total, _sigma| {
+                    steps_before_cancel = step;
+                    cancel.store(true, Ordering::Release);
+                }),
+                on_tap: None,
+            },
+        )
+        .expect_err("cancelled Steppe upscale must return Err(Cancelled)");
+    assert!(
+        matches!(err, SteppeH3VideoError::Strassen(strassen::Error::Cancelled)),
+        "expected Strassen(Cancelled), got {err:?}"
+    );
+    assert_eq!(steps_before_cancel, 1);
+
+    // 9c. Every single recorded Steppe subgraph in BF16 compiles cleanly for `ExecTarget::Sm120`
+    //     and schedules strictly inside `crates/strassen/src/exec/cuda_bind.rs`'s kernel domain!
+    const CUDA_BIND_ALLOWLIST: &[&str] = &[
+        "rms_norm_bf16",
+        "rms_norm_f16",
+        "rms_norm_f32",
+        "layer_norm_bf16",
+        "layer_norm_f16",
+        "layer_norm_f32",
+        "group_norm_bf16",
+        "group_norm_f16",
+        "cublaslt_matmul_bf16",
+        "cublaslt_matmul_f16",
+        "cublaslt_matmul_f32",
+        "cuda_backend::modulate_linear",
+        "flash_attention_bf16",
+        "flash_attention_d128_causal",
+        "attention_int8_mma",
+        "cudnn_sdpa_bf16",
+        "cudnn_sdpa_causal_bf16",
+        "cudnn_sdpa_f16",
+        "cudnn_sdpa_causal_f16",
+        "cuda_backend::rope",
+        "qk_norm_rope_bf16",
+        "cuda_backend::silu_mul",
+        "cudnn_conv2d_bf16",
+        "cudnn_conv2d_f16",
+        "cuda_backend::conv2d_f32",
+        "conv3d_bf16",
+        "conv3d_f16",
+        "conv3d_f32",
+        "cuda_backend::elementwise",
+        "cast",
+        "copy_strided",
+        "cuda_backend::concat",
+        "cuMemcpyHtoDAsync",
+        "block_enter",
+        "block_exit",
+    ];
+    let allow: BTreeSet<&str> = CUDA_BIND_ALLOWLIST.iter().copied().collect();
+
+    let canonical_cfg = SteppeH3VideoConfig::canonical_4step();
+    let manifest = crate::derive_steppe_manifest_from_author_forward(&canonical_cfg).unwrap();
+    let mut bf16_resolver = strassen::author::MemoryWeightResolver::new();
+    for (key, shape, _dt) in &manifest {
+        bf16_resolver
+            .insert_bf16(strassen::author::WeightSlot::DEFAULT, key, shape.clone())
+            .unwrap();
+    }
+
+    let graphs = [
+        ("conditioning_hff", record_steppe_conditioning_graph(&canonical_cfg, true, DType::Bf16, &bf16_resolver).unwrap()),
+        ("conditioning_null", record_steppe_conditioning_graph(&canonical_cfg, false, DType::Bf16, &bf16_resolver).unwrap()),
+        ("source_backbone", record_steppe_source_backbone_graph(&canonical_cfg, 1, 4, 4, true, DType::Bf16, &bf16_resolver).unwrap()),
+        ("source_head", record_steppe_source_head_graph(&canonical_cfg, 1, 8, 8, true, DType::Bf16, &bf16_resolver).unwrap()),
+        ("stem", record_steppe_stem_graph(&canonical_cfg, 1, 8, 8, DType::Bf16, &bf16_resolver).unwrap()),
+        ("blocks_and_head", record_steppe_blocks_and_head_graph(&canonical_cfg, 1, 2, 8, 8, DType::Bf16, &bf16_resolver).unwrap()),
+        ("block_mod_st", record_steppe_block_mod_graph(&canonical_cfg, 3, 1, DType::Bf16, &bf16_resolver).unwrap()),
+        ("block_mixing_st", record_steppe_block_mixing_graph(&canonical_cfg, 3, 1, 2, 8, 8, DType::Bf16, &bf16_resolver).unwrap()),
+        ("block_ffn_halo", record_steppe_block_ffn_graph(&canonical_cfg, 3, 1, 2, 9, 9, 1, 8, 1, 8, DType::Bf16, &bf16_resolver).unwrap()),
+        ("head", record_steppe_head_graph(&canonical_cfg, 1, 2, 8, 8, DType::Bf16, &bf16_resolver).unwrap()),
+    ];
+
+    let gpu_budget = HardwareBudget {
+        usable_vram_bytes: 16 * 1024 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 4,
+        block_compute_ms_hint: 5.0,
+    };
+    for (name, g) in &graphs {
+        let ladder = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &gpu_budget, |_, choice| {
+            Ok(if choice.workspace_query.is_some() { 4096 } else { 0 })
+        })
+        .unwrap_or_else(|e| panic!("SM120 plan compilation failed for Steppe graph `{name}`: {e}"));
+        let primary = ladder.plans.first().expect("at least one plan");
+        for op in &primary.schedule {
+            if let ScheduleOp::ComputeNode { kernel_id, .. } = op {
+                assert!(
+                    allow.contains(kernel_id.as_str()),
+                    "Steppe graph `{name}` scheduled `{kernel_id}` which is NOT in cuda_bind.rs!"
+                );
+            }
+        }
+    }
 }
