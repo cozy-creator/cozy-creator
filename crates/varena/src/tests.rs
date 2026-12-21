@@ -20,7 +20,7 @@ use crate::regime::{
 };
 use crate::scratch::ScratchArena;
 use crate::weights::{
-    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionState, Source,
+    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionId, RegionState, Source,
 };
 
 const MIB: usize = 1024 * 1024;
