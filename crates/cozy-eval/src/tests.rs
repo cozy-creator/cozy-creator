@@ -209,6 +209,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "t2i_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "test_ref_01".to_owned(),
@@ -241,6 +242,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "ref_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "test_edit_01".to_owned(),
@@ -275,6 +277,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "edit_1".to_owned(),
+                edit_mask: None,
             },
         ],
     }
@@ -314,6 +317,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "vid_av_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "test_video_i2v_notag".to_owned(),
@@ -346,6 +350,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "vid_i2v_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "test_video_i2v_tag".to_owned(),
@@ -379,6 +384,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "vid_i2v_2".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "test_video_vsr_01".to_owned(),
@@ -405,6 +411,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/inline".to_owned(),
                 source_id: "vid_vsr_1".to_owned(),
+                edit_mask: None,
             },
         ],
     }
@@ -1412,6 +1419,7 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
             geneval_constraints: vec![],
             source_dataset: "acme/eval-bench".to_owned(),
             source_id: "001".to_owned(),
+            edit_mask: None,
         }],
         models: vec![],
     };

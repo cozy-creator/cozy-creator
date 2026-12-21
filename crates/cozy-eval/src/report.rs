@@ -169,6 +169,27 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         lines.push(String::new());
     }
 
+    if report.items.iter().any(|r| r.extra_metrics.contains_key("edit_mask.required")) {
+        lines.push("## Masked edits".to_owned());
+        lines.push(String::new());
+        lines.push("| Model | Item | Changed inside | Minimum | Changed outside | Maximum | ΔE threshold |".to_owned());
+        lines.push("|---|---|---:|---:|---:|---:|---:|".to_owned());
+        for row in &report.items {
+            let metrics = &row.extra_metrics;
+            if metrics.contains_key("edit_mask.required") {
+                let value = |key: &str| metrics.get(key)
+                    .map_or_else(|| "—".to_string(), |v| format!("{v:.0}"));
+                lines.push(format!(
+                    "| {} | {} | {} | {} | {} | {} | {} |",
+                    row.model, row.item_id, value("edit_mask.changed_inside"),
+                    value("edit_mask.min_changed_inside"), value("edit_mask.changed_outside"),
+                    value("edit_mask.max_changed_outside"), value("edit_mask.delta_e_threshold")
+                ));
+            }
+        }
+        lines.push(String::new());
+    }
+
     let has_video = report.tracks.contains(&EvalTrack::VideoGeneration)
         || report
             .aggregates

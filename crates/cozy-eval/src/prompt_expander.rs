@@ -1198,6 +1198,7 @@ impl PromptExpanderItem {
             geneval_constraints: self.geneval_constraints.clone(),
             source_dataset: "cozy/prompt-expander-bench-v1".to_owned(),
             source_id: self.id.clone(),
+            edit_mask: None,
         }
     }
 

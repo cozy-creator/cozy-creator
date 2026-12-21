@@ -73,6 +73,8 @@ fn reject_one_outside_pixel_even_with_a_valid_change_inside() {
     assert_eq!(row["extra_metrics"]["edit_mask.changed_inside"], 1.0);
     assert_eq!(row["extra_metrics"]["edit_mask.changed_outside"], 1.0);
     assert_eq!(row["failure_flags"], json!(["protected_region_changed"]));
+    let md = fs::read_to_string(root.join("out/scorecard.md")).unwrap();
+    assert!(md.contains("| example | a | 1 | 1 | 1 | 0 | 5 |"));
 
     suite["items"][0]["edit_mask"]["max_changed_outside"] = json!(1);
     let tolerated = score(root, &suite).unwrap();
@@ -80,6 +82,32 @@ fn reject_one_outside_pixel_even_with_a_valid_change_inside() {
     assert_ne!(
         report["protocol"]["metric_impls"]["edit_mask"],
         tolerated["protocol"]["metric_impls"]["edit_mask"]
+    );
+}
+
+#[test]
+fn missing_candidate_is_not_a_measured_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let suite = fixture(root, true, false);
+    fs::rename(
+        root.join("results/example/edit/a.png"),
+        root.join("absent.png"),
+    )
+    .unwrap();
+    let report = score(root, &suite).unwrap();
+    let row = &report["items"][0];
+    assert_ne!(report["gate"]["verdict"], "PASS");
+    assert!(
+        row["failure_flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("edit_mask_unmeasured"))
+    );
+    assert!(
+        row["extra_metrics"]
+            .get("edit_mask.changed_outside")
+            .is_none()
     );
 }
 

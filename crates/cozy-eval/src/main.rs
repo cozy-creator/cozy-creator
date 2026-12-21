@@ -240,6 +240,7 @@ mod tests {
             geneval_constraints: Vec::new(),
             source_dataset: "test".to_owned(),
             source_id: "score_tamper_01".to_owned(),
+            edit_mask: None,
         };
         let suite = cozy_eval::manifest::BenchmarkSuite {
             schema_version: cozy_eval::manifest::MANIFEST_SCHEMA_VERSION,

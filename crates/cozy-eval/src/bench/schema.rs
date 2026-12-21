@@ -501,6 +501,7 @@ impl PromptCase {
             geneval_constraints: Vec::new(),
             source_dataset: "cozy-bench".to_owned(),
             source_id: self.id.clone(),
+            edit_mask: None,
         }
     }
     /// Whether this case's category or prompt tags require at least one input reference image.

@@ -456,6 +456,7 @@ impl ScoreArgs {
         let hist_scorer = ColorHistogramScorer::default();
         let mut warned_missing_ffmpeg = false;
 
+        let mut edit_policies = BTreeMap::new();
         let mut rows = Vec::new();
         let mut diversity: BTreeMap<String, DiversityAccumulator> = BTreeMap::new();
         let mut pending_vlm: Vec<PendingVlmJob<'_>> = Vec::new();
@@ -550,6 +551,9 @@ impl ScoreArgs {
                     failure_flags: Vec::new(),
                 };
 
+                if item.edit_mask.is_some() {
+                    row.extra_metrics.insert("edit_mask.required".into(), 1.0);
+                }
                 let mut vlm_media_for_row: Option<(PendingVlmMedia, Vec<RgbImage>)> = None;
 
                 if row.status == "ok" {
@@ -699,6 +703,26 @@ impl ScoreArgs {
                                 let out_img = RgbImage::new(ow as usize, oh as usize, odata)?;
                                 diversity.entry(model.clone()).or_default().observe(&out_img)?;
                                 row.signal = Some(compute_image_signal_stats(&out_img)?);
+                                if let Some(mask) = &item.edit_mask {
+                                    // A missing primary must never shift an extra reference into its place.
+                                    if ref_imgs.len() != item.all_reference_paths().len() {
+                                        return Err(EvalError::Manifest(format!(
+                                            "item {} has missing edit references", item.id
+                                        )));
+                                    }
+                                    let source = ref_imgs.first().ok_or_else(|| {
+                                        EvalError::Manifest(format!("item {} needs an edit source", item.id))
+                                    })?;
+                                    mask.measure(&ds_dir, source, &out_img, &mut row.extra_metrics)?;
+                                    let policy = (mask, source.width, source.height, Sha256::digest(&source.data).to_vec());
+                                    if let Some(previous) = edit_policies.insert(item.id.as_str(), policy.clone())
+                                        && previous != policy
+                                    {
+                                        return Err(EvalError::Manifest(format!(
+                                            "item {} edit source changed while scoring", item.id
+                                        )));
+                                    }
+                                }
 
                                 if lane == EvalLane::PairedParity {
                                     if let Some(ref base_dir) = self.baseline_results_dir {
@@ -894,6 +918,13 @@ impl ScoreArgs {
             protocol.metric_impls.insert("dinov2_resize".into(), "hf-bit-floor@1".into());
         }
 
+        if !edit_policies.is_empty() {
+            let stamp = Sha256::digest(serde_json::to_vec(&edit_policies)?);
+            protocol.metric_impls.insert(
+                "edit_mask".into(),
+                format!("native-cie76@1:{}", hex::encode(stamp)),
+            );
+        }
         let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
         let gate = evaluate_gate(
             &protocol,

@@ -463,6 +463,9 @@ pub struct EvalItem {
     /// Upstream dataset item ID.
     #[serde(default)]
     pub source_id: String,
+    /// Optional constraint on a registered edit. White permits editing and black protects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mask: Option<crate::metrics::edit_mask::EditMask>,
 }
 
 impl EvalItem {
@@ -744,6 +747,9 @@ impl BenchmarkSuite {
                     item.id, self.suite_name
                 )));
             }
+            if let Some(mask) = &item.edit_mask {
+                mask.validate(item)?;
+            }
             if item.prompt.trim().is_empty() {
                 return Err(EvalError::Manifest(format!(
                     "item `{}` has an empty prompt",
@@ -864,6 +870,7 @@ fn verify_suite_references_inner(
             item.reference.as_ref().and_then(|r| r.path.as_deref()),
             item.input_image.as_deref(),
             item.input_video.as_deref(),
+            item.edit_mask.as_ref().map(|mask| mask.path.as_str()),
         ]
         .into_iter()
         .flatten()
@@ -914,6 +921,9 @@ fn verify_suite_references_inner(
             Ok(())
         };
 
+        if let Some(mask) = &item.edit_mask {
+            check_asset_sha(Some(&mask.path), &mask.sha256)?;
+        }
         if let Some(expected_sha) = item.reference_sha256() {
             check_asset_sha(item.reference_path(), expected_sha)?;
         }

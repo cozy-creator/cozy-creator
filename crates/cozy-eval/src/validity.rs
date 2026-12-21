@@ -198,6 +198,12 @@ pub fn validate_lane_for_changes(lane: EvalLane, changes: &[ChangeKind]) -> Resu
 pub enum FailureFlag {
     /// Output collapsed to copying the input reference image instead of following the prompt.
     VerbatimCopy,
+    /// An edit left too few changed pixels in the permitted region.
+    EditRegionUnchanged,
+    /// An edit changed too many protected pixels.
+    ProtectedRegionChanged,
+    /// A required edit could not be measured.
+    EditMaskUnmeasured,
     /// Human portrait prompt produced an image with no detectable face.
     MissingFace,
     /// Detected face cosine similarity fell below the configured minimum threshold.
@@ -365,6 +371,7 @@ impl ItemEvalScore {
         if self.vlm_error.is_some() || !self.protocol_errors.is_empty() {
             flags.insert(FailureFlag::JudgeError);
         }
+        flags.extend(crate::metrics::edit_mask::failures(&self.extra_metrics));
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
         if cp_vlm || self.extra_metrics.get("verbatim_input_copy") == Some(&1.0) {
             flags.insert(FailureFlag::VerbatimCopy);
@@ -1203,6 +1210,18 @@ pub fn evaluate_gate(
             if count > 0 {
                 any_fail = true;
                 reasons.push(format!("{model}: {count} video item(s) with {reason}"));
+            }
+        }
+
+        for (kind, reason) in [
+            (FailureFlag::EditRegionUnchanged, "too little change inside the edit mask"),
+            (FailureFlag::ProtectedRegionChanged, "too much change outside the edit mask"),
+            (FailureFlag::EditMaskUnmeasured, "missing edit-mask evidence"),
+        ] {
+            let count = agg.flag_counts.get(&kind).copied().unwrap_or(0);
+            if count != 0 {
+                any_fail = true;
+                reasons.push(format!("{model}: {count} item(s) with {reason}"));
             }
         }
 

@@ -47,6 +47,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/cli-smoke".to_owned(),
                 source_id: "t2i_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "ref_01_smoke".to_owned(),
@@ -79,6 +80,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/cli-smoke".to_owned(),
                 source_id: "ref_1".to_owned(),
+                edit_mask: None,
             },
         ],
     }
@@ -118,6 +120,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/cli-smoke".to_owned(),
                 source_id: "vid_t2v_1".to_owned(),
+                edit_mask: None,
             },
             EvalItem {
                 id: "video_vsr_01_upscale_street".to_owned(),
@@ -144,6 +147,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/cli-smoke".to_owned(),
                 source_id: "vid_vsr_1".to_owned(),
+                edit_mask: None,
             },
         ],
     }
