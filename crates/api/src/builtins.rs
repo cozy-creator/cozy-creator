@@ -16,7 +16,7 @@ use crate::{
         tool::{self, Tool},
     },
     interface::Interface,
-    names::{ROOT, shown},
+    names::shown,
     target::Published,
 };
 
@@ -143,22 +143,9 @@ pub fn all() -> &'static [BuiltinPackage] {
     BUILTINS
 }
 
-/// Normalize a package identifier (`flux-2`, `_/flux-2`, `_/flux-2@0.13.2`) into canonical lowercase `org/name`.
-fn normalize_package(raw: &str) -> String {
-    let trimmed = raw.trim().split('@').next().unwrap_or_default().trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains('/') {
-        lower
-    } else if lower.is_empty() {
-        String::new()
-    } else {
-        format!("{ROOT}/{lower}")
-    }
-}
-
 /// Look up a built-in package by canonical name (`_/flux-2`), short name (`flux-2`), or alias (`flux-3-klein`).
 pub fn find(package: &str) -> Option<&'static BuiltinPackage> {
-    let needle = normalize_package(package);
+    let needle = crate::registry::normalize(package);
     if needle.is_empty() {
         return None;
     }
@@ -182,6 +169,26 @@ pub fn find_by_application(application: &str) -> Option<&'static BuiltinPackage>
     BUILTINS
         .iter()
         .find(|builtin| builtin.application.eq_ignore_ascii_case(trimmed))
+}
+
+/// The `cozy.describe/1` document projected from [`BUILTINS`], sorted by package: what
+/// `cozy __cozy_runtime --describe` must print byte for byte (cr-426).
+pub fn described() -> String {
+    let mut builtins: Vec<&BuiltinPackage> = BUILTINS.iter().collect();
+    builtins.sort_by_key(|b| b.package);
+    let packages: Vec<Value> = builtins
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "aliases": b.aliases,
+                "application": b.application,
+                "interface": b.interface_value(),
+                "revision": b.revision,
+                "updated_at": b.updated_at,
+            })
+        })
+        .collect();
+    serde_json::json!({ "format": crate::registry::DESCRIBE_FORMAT, "packages": packages }).to_string()
 }
 
 /// Whether `package` names one of Cozy's built-in Strassen/LLM packages.

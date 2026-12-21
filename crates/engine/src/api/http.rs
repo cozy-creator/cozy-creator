@@ -135,6 +135,7 @@ fn routes() -> Router<Machine> {
         .route(path::PREPARE, put(prepare))
         .route(path::MODELS_REMOVE, post(remove_model))
         .route(path::GPUS, get(gpus))
+        .route(path::PACKAGES, get(packages))
         .route(path::PAIR_OFFER, post(pair_offer).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_LEAVE, post(pair_leave))
@@ -532,6 +533,22 @@ async fn gpus(State(m): State<Machine>, headers: HeaderMap) -> Answer {
         Some((event("gpus", &v1::GpuUse { at_unix_ms, gpus }), (gauges, false)))
     });
     Ok(sse(m.authority(&caller), readings))
+}
+
+/// `GET /v1/packages`: every package this machine can run (cr-426).
+async fn packages(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let registry = m
+        .call(|runs| {
+            let runtime = crate::native_executor::NativeDiscovery::from_env()
+                .runtime_bin
+                .map_err(|refusal| Error::unavailable(refusal.code, refusal.detail))?
+                .ok_or_else(|| Error::unavailable("runtime_unavailable", "this process has no runtime binary to describe"))?;
+            runs.service.registry.current(&runtime).map_err(|e| Error::internal("describe_failed", e.to_string()))
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &*registry))
 }
 
 /// Opens the GPU gauges for `identity`: recorded test samples when configured, else non-blocking

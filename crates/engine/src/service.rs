@@ -72,6 +72,8 @@ pub(crate) struct Service {
     /// use-after-unlock sweep races and shared-condvar lost-wakeup hangs).
     reclaim_stop: Arc<std::sync::atomic::AtomicBool>,
     reclaim_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The built-in packages the runtime binary describes (cr-426).
+    pub registry: crate::registry::Builtins,
 }
 
 const SWEEP_EVERY: std::time::Duration = crate::reclaim::IDLE;
@@ -219,6 +221,7 @@ impl Service {
             dispatch_thread: Mutex::new(None),
             reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reclaim_thread: Mutex::new(None),
+            registry: crate::registry::Builtins::new(root.join("registry").join("builtin")),
         });
         if !skip_startup_journal {
             service.engine.reconcile()?;

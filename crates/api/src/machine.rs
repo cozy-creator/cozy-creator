@@ -243,6 +243,8 @@ pub mod path {
     pub const MODELS_REMOVE: &str = "/v1/models/remove";
     /// `GET` as SSE: `gpus` events, a [`super::GpuUse`] each second while the caller stays, its GPUs read only then (cl-1100).
     pub const GPUS: &str = "/v1/gpus";
+    /// `GET`: a [`crate::registry::Registry`], every package this machine can run (cr-426).
+    pub const PACKAGES: &str = "/v1/packages";
     /// `POST` by this machine's owner: mints a short-lived single-use pairing token (`cozy-pair://v1/...`).
     pub const PAIR_OFFER: &str = "/v1/pair/offer";
     /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with ML-DSA-65 proof of possession.

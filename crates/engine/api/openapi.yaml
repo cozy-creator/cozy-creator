@@ -143,6 +143,19 @@ paths:
           description: 'SSE `event: gpus`'
           content:
             text/event-stream: {schema: {$ref: '#/components/schemas/GpuUse'}}
+  /v1/packages:
+    get:
+      summary: >-
+        Every package this machine can run (cr-426): each built-in its runtime binary describes, with that binary's sha256.
+        The description is read once per binary digest.
+      operationId: packages
+      responses:
+        '200':
+          description: The registry, sorted by package
+          content: {application/json: {schema: {type: object}}}
+        '503':
+          description: '`runtime_unavailable`: this process has no runtime binary to describe'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/objects:
     put:
       summary: >-
