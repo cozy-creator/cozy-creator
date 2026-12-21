@@ -349,7 +349,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "face-identity",
     function: "extract_faces",
     title: "Face Identity",
-    summary: "Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected).",
+    summary: "Detect faces in reference images and return cropped, upscaled face portraits.",
     runtime: "strassen",
     output: "multi",
     internal: false,
@@ -1382,9 +1382,9 @@ export interface BirefnetRemoveBackgroundRequest {
   output_format?: "webp" | "png";
 }
 
-/** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected). */
+/** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits. */
 export interface FaceIdentityExtractFacesRequest {
-  references?: ModelMediaInput[];
+  references: ModelMediaInput[];
   max_crops_per_reference?: number;
   max_total_crops?: number;
   target_size?: number;
@@ -1394,7 +1394,7 @@ export interface FaceIdentityExtractFacesRequest {
 /** Request payload for `face-identity/refine_faces`: Detect, match, and refine faces in an image against supplied reference portraits. */
 export interface FaceIdentityRefineFacesRequest {
   image: ModelMediaInput;
-  references?: ModelMediaInput[];
+  references: ModelMediaInput[];
   strength?: number;
   max_faces?: number;
 }
@@ -2572,7 +2572,7 @@ export interface CozyModels {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly face_identity: {
-    readonly extract_faces: <TJson = JsonValue>(input?: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly refine_faces: <TJson = JsonValue>(input: FaceIdentityRefineFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly swap_face: <TJson = JsonValue>(input: FaceIdentitySwapFaceRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -2725,7 +2725,7 @@ export function createModels(client: CozyClient): CozyModels {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
     },
     face_identity: {
-      extract_faces: <TJson = JsonValue>(input?: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),
+      extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),
       refine_faces: <TJson = JsonValue>(input: FaceIdentityRefineFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/refine_faces", { ...options, input: toRawInput(input) }),
       swap_face: <TJson = JsonValue>(input: FaceIdentitySwapFaceRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/swap_face", { ...options, input: toRawInput(input) }),
     },

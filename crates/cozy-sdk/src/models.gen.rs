@@ -429,11 +429,10 @@ impl ModelRequest for BirefnetRemoveBackgroundRequest {
     const TARGET: &'static str = "birefnet/remove_background";
 }
 
-/// Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected).
+/// Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FaceIdentityExtractFacesRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub references: Option<Vec<MediaInput>>,
+    pub references: Vec<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_crops_per_reference: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,8 +451,7 @@ impl ModelRequest for FaceIdentityExtractFacesRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FaceIdentityRefineFacesRequest {
     pub image: MediaInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub references: Option<Vec<MediaInput>>,
+    pub references: Vec<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strength: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

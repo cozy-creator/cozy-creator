@@ -530,7 +530,20 @@ impl Binder<'_> {
                 })?
             } else {
                 match self.callable.field(&key) {
-                    Some(field) => self.typed(field, raw)?,
+                    Some(field) => {
+                        if matches!(field.ty.plain(), Type::Prompt(_))
+                            && looks_like_structured_prompt_json(raw)
+                        {
+                            return Err(usage(
+                                "prompt_needs_structured_operator",
+                                format!(
+                                    "`{key}=…` received a JSON prompt object as a plain string; use `{key}:=<json>` so its `text` and `references` are parsed."
+                                ),
+                            )
+                            .remedy(format!("Rewrite `{key}=…` as `{key}:=…`.")));
+                        }
+                        self.typed(field, raw)?
+                    }
                     None => Value::String(raw.to_owned()),
                 }
             };
@@ -826,10 +839,33 @@ impl Binder<'_> {
                     format!("input file field {field:?} was given more than once"),
                 ));
             }
-            // A file where the function takes none is left out, as any undeclared field is: never refused (cl-944).
             let Some(accepts) = self.accepts(&parts) else {
-                self.notes.push(Note { level: NoteLevel::Warning, message: format!("{} has no file input called {field}, so Cozy left out {}.", self.callable.name, spec.source) });
-                continue;
+                let mut available: Vec<&str> = self
+                    .callable
+                    .request
+                    .fields
+                    .iter()
+                    .filter(|f| holds_file(&f.ty) || matches!(f.ty.plain(), Type::Prompt(_)))
+                    .map(|f| f.name.as_str())
+                    .collect();
+                if let Some(assets) = &self.callable.assets
+                    && !available.contains(&assets.parameter.as_str())
+                {
+                    available.push(&assets.parameter);
+                }
+                let remedy = if available.is_empty() {
+                    format!("{} does not accept file inputs.", self.callable.name)
+                } else {
+                    format!(
+                        "Declared file/prompt inputs for {}: {}. Use `--file <field>=<path>` or reference it from `prompt:={{\"references\":[{{\"file\":\"NAME\"}}]}}`.",
+                        self.callable.name,
+                        available.join(", ")
+                    )
+                };
+                return Err(invalid(
+                    "file_field_unknown",
+                    format!("{} has no file input called `{field}` (from `--file {field}={}`).", self.callable.name, spec.source),
+                ).remedy(remedy));
             };
             let named = path_key(&spec.source).to_owned();
             let (path, digest, sniffed, remote) = if let Some(artifact_ref) = ArtifactRef::parse(&named) {
@@ -1404,6 +1440,19 @@ impl Binder<'_> {
 /// What an input file field accepts: the byte bound it declares, and each set of media types with
 /// its own bound.
 type Accepts = (Option<u64>, Vec<(Vec<String>, Option<u64>)>);
+
+/// Whether a raw `key=value` scalar looks like a structured JSON prompt object accidentally
+/// passed with `=` instead of `:=` (which would send the JSON verbatim as plain prompt text).
+fn looks_like_structured_prompt_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed).is_ok_and(|v| {
+        v.as_object()
+            .is_some_and(|obj| obj.contains_key("text") || obj.contains_key("references"))
+    })
+}
 
 /// Whether a value of `ty` can name an input file.
 fn holds_file(ty: &Type) -> bool {

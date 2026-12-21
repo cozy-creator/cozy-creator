@@ -379,6 +379,44 @@ fn sample_mask_bilinear(mask: &FeatheredMask, sx: f64, sy: f64) -> f64 {
     ((1.0 - wx) * v00 + wx * v10) * (1.0 - wy) + ((1.0 - wx) * v01 + wx * v11) * wy
 }
 
+fn warp_affine_rgb_inner(
+    src: &RgbImage,
+    dst_w: usize,
+    dst_h: usize,
+    m: &SimilarityTransform,
+    base: Option<&[u8]>,
+) -> Result<RgbImage> {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(FaceSwapError::Geometry(format!(
+            "warp_affine_rgb requires non-empty images, got {}x{} -> {dst_w}x{dst_h}",
+            src.width, src.height
+        )));
+    }
+    let inv = m.inverse()?;
+    let max_x = (src.width - 1) as f64;
+    let max_y = (src.height - 1) as f64;
+    let mut out = match base {
+        Some(bg) => bg.to_vec(),
+        None => vec![0u8; dst_w * dst_h * 3],
+    };
+    for dy in 0..dst_h {
+        let dy_f = dy as f64;
+        let row_base = dy * dst_w * 3;
+        for dx in 0..dst_w {
+            let [sx, sy] = inv.apply(dx as f64, dy_f);
+            if base.is_some() && (sx < 0.0 || sy < 0.0 || sx > max_x || sy > max_y) {
+                continue;
+            }
+            let rgb = sample_rgb_bilinear_clamped(src, sx, sy);
+            let p = row_base + dx * 3;
+            out[p] = rgb[0].round().clamp(0.0, 255.0) as u8;
+            out[p + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
+            out[p + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(RgbImage::new(dst_w, dst_h, out)?)
+}
+
 /// Forward-warp an [`RgbImage`] into a `dst_w × dst_h` RGB8 image under similarity transform `m`
 /// (mapping source coordinates to destination coordinates) using bilinear interpolation with
 /// replicate-border clamping.
@@ -388,34 +426,16 @@ pub fn warp_affine_rgb_bilinear(
     dst_h: usize,
     m: &SimilarityTransform,
 ) -> Result<RgbImage> {
-    if src.width == 0 || src.height == 0 {
-        return Err(FaceSwapError::Geometry(format!(
-            "warp_affine_rgb_bilinear source must be non-empty, got {}x{}",
-            src.width, src.height
-        )));
-    }
-    if dst_w == 0 || dst_h == 0 {
-        return Err(FaceSwapError::Geometry(format!(
-            "warp_affine_rgb_bilinear destination must be non-empty, got {dst_w}x{dst_h}"
-        )));
-    }
-    let inv = m.inverse()?;
-    let mut out = vec![0u8; dst_w * dst_h * 3];
+    warp_affine_rgb_inner(src, dst_w, dst_h, m, None)
+}
 
-    for dy in 0..dst_h {
-        let dy_f = dy as f64;
-        let row_base = dy * dst_w * 3;
-        for dx in 0..dst_w {
-            let [sx, sy] = inv.apply(dx as f64, dy_f);
-            let rgb = sample_rgb_bilinear_clamped(src, sx, sy);
-            let p = row_base + dx * 3;
-            out[p] = rgb[0].round().clamp(0.0, 255.0) as u8;
-            out[p + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
-            out[p + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    Ok(RgbImage::new(dst_w, dst_h, out)?)
+/// Forward-warp `src` onto a copy of `base`, preserving `base` pixels outside `src`'s bounds.
+pub(crate) fn warp_affine_rgb_onto_base(
+    src: &RgbImage,
+    base: &RgbImage,
+    m: &SimilarityTransform,
+) -> Result<RgbImage> {
+    warp_affine_rgb_inner(src, base.width, base.height, m, Some(&base.data))
 }
 
 /// Result of aligning a detected face onto a canonical square crop via [`warp_face_align`].

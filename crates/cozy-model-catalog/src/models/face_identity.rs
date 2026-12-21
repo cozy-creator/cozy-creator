@@ -3,9 +3,9 @@
 use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "extract_faces", summary = "Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected).")]
+#[cozy(entrypoint = "extract_faces", summary = "Detect faces in reference images and return cropped, upscaled face portraits.")]
 pub struct ExtractFacesInput {
-    #[cozy(staged_media(image), default, alias = "reference_images", alias = "sources", alias = "images")]
+    #[cozy(staged_media(image), alias = "reference_images", alias = "sources", alias = "images")]
     pub references: Vec<StagedMedia>,
     #[cozy(default = 2, range(1..=8), advanced)]
     pub max_crops_per_reference: i64,
@@ -13,7 +13,7 @@ pub struct ExtractFacesInput {
     pub max_total_crops: i64,
     #[cozy(default = 512, range(128..=2048), advanced)]
     pub target_size: i64,
-    #[cozy(default = 0.2, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 1.0, gt = 0.0, le = 1.0, advanced)]
     pub max_face_area_fraction: f64,
 }
 
@@ -22,7 +22,7 @@ pub struct ExtractFacesInput {
 pub struct RefineFacesInput {
     #[cozy(staged_media(image), alias = "target", alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(staged_media(image), default, alias = "reference_images", alias = "sources", alias = "images")]
+    #[cozy(staged_media(image), alias = "reference_images", alias = "sources", alias = "images")]
     pub references: Vec<StagedMedia>,
     #[cozy(default = 0.45, gt = 0.0, le = 1.0)]
     pub strength: f64,
@@ -80,7 +80,7 @@ const REFINE_FACES_SLOTS: &[SlotSpec] = &[
     SlotSpec {
         name: "face_embedder",
         kind: SlotKind::VisionEncoder,
-        required: false,
+        required: true,
         default_ref: Some("fal/auraface@0.1.0"),
         class: Some("FaceEmbedder"),
         components: &["face_embedder"],
@@ -88,7 +88,6 @@ const REFINE_FACES_SLOTS: &[SlotSpec] = &[
             ("embed", &["face_embedder"]),
         ],
         loras: Some(&[]),
-        needs: Some("size(request.references) > 0"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
