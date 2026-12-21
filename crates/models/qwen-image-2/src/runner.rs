@@ -313,7 +313,9 @@ pub fn forward_prefix<'p>(
     Ok(kv_outputs)
 }
 
-/// Per-step target denoising pass consuming `StateIn(prefix_kv)` for every layer `0..num_layers`.
+/// Per-step target denoising pass. Each block reads its layer's prefix K/V from `prefix_slot`
+/// (`transformer_blocks.{i}.prefix_{k,v}`): request-constant tensors the planner pins or streams
+/// with the block, like its weights, instead of per-step graph inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_step<'p>(
     net: &Net<'p>,
@@ -323,8 +325,8 @@ pub fn forward_step<'p>(
     zero_shift: Value<'p>,
     mods: BlockModValues<'p>,
     norm_out_scale: Value<'p>,
-    k_prefixes: &[Value<'p>],
-    v_prefixes: &[Value<'p>],
+    prefix_slot: &str,
+    prefix_len: usize,
     cfg: &QwenImage2Config,
     pdd_step: Option<usize>,
     adapters: &ActiveNetAdapters,
@@ -337,23 +339,20 @@ pub fn forward_step<'p>(
         cfg.eps,
     );
     let mut h = linear_with_loras(net, "img_in", latents, d, adapters)?;
-    let target_len = net.shape(h)?[1];
+    let (target_len, dtype) = (net.shape(h)?[1], net.dtype(h)?);
+    let kv_shape = [1, prefix_len, heads, hd];
 
     for idx in 0..cfg.num_layers {
-        let (k_prefix, v_prefix) = (k_prefixes[idx], v_prefixes[idx]);
         h = net.block(idx, "transformer_blocks", |blk| {
-            let k_state = blk.declare_state(format!("prefix_k.{idx}"), StateKind::PrefixReuse, blk.desc(k_prefix)?);
-            let v_state = blk.declare_state(format!("prefix_v.{idx}"), StateKind::PrefixReuse, blk.desc(v_prefix)?);
-            let _ = (blk.state_in(k_state)?, blk.state_in(v_state)?);
+            let kv = blk.slot(prefix_slot)?.sub(format!("transformer_blocks.{idx}"));
+            let k_prefix = kv.weight_tensor("prefix_k", &kv_shape, dtype)?;
+            let v_prefix = kv.weight_tensor("prefix_v", &kv_shape, dtype)?;
             let (q, k, v) = qwen2_block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg, adapters)?;
-            let attn = blk.attention_with_state(
-                "attn",
+            let attn = blk.attention(
                 q,
                 blk.concat(&[k_prefix, k], 1)?,
                 blk.concat(&[v_prefix, v], 1)?,
                 AttentionParams { heads, kv_heads: heads, head_dim: hd, mask: AttentionMask::Dense, scale: None },
-                &[k_state, v_state],
-                &[],
             )?;
             qwen2_block_out_and_mlp(blk, h, attn, mods, target_len, cfg, adapters)
         })?;
@@ -435,8 +434,10 @@ fn record_prefix_graph(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_step_graph(
     cfg: &QwenImage2Config,
+    prefix_slot: &str,
     prefix_len: usize,
     target_len: usize,
     dtype: DType,
@@ -444,46 +445,24 @@ fn record_step_graph(
     adapters: &ActiveNetAdapters,
     resolver: &dyn WeightResolver,
 ) -> AuthorResult<OpGraph> {
-    let (d, heads, hd, in_c) = (
+    let (d, hd, in_c) = (
         cfg.hidden_dim() as usize,
-        cfg.num_attention_heads as usize,
         cfg.attention_head_dim as usize,
         cfg.packed_in_channels() as usize,
     );
-    let mut names: Vec<String> = vec![
-        "latents".into(),
-        "cos_target".into(),
-        "sin_target".into(),
-        "zero_shift".into(),
-        "one_plus_scale1_t".into(),
-        "tanh_gate1_t".into(),
-        "one_plus_scale2_t".into(),
-        "tanh_gate2_t".into(),
-        "norm_out_scale".into(),
+    let descs = [
+        ("latents", TensorDesc::contiguous(vec![1, target_len, in_c], dtype)),
+        ("cos_target", TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32)),
+        ("sin_target", TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32)),
+        ("zero_shift", TensorDesc::contiguous(vec![1, d], dtype)),
+        ("one_plus_scale1_t", TensorDesc::contiguous(vec![1, 1, d], DType::F32)),
+        ("tanh_gate1_t", TensorDesc::contiguous(vec![1, 1, d], dtype)),
+        ("one_plus_scale2_t", TensorDesc::contiguous(vec![1, 1, d], DType::F32)),
+        ("tanh_gate2_t", TensorDesc::contiguous(vec![1, 1, d], dtype)),
+        ("norm_out_scale", TensorDesc::contiguous(vec![1, d], dtype)),
     ];
-    let mut descs_owned: Vec<TensorDesc> = vec![
-        TensorDesc::contiguous(vec![1, target_len, in_c], dtype),
-        TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32),
-        TensorDesc::contiguous(vec![target_len, hd / 2], DType::F32),
-        TensorDesc::contiguous(vec![1, d], dtype),
-        TensorDesc::contiguous(vec![1, 1, d], DType::F32),
-        TensorDesc::contiguous(vec![1, 1, d], dtype),
-        TensorDesc::contiguous(vec![1, 1, d], DType::F32),
-        TensorDesc::contiguous(vec![1, 1, d], dtype),
-        TensorDesc::contiguous(vec![1, d], dtype),
-    ];
-    for idx in 0..cfg.num_layers {
-        names.push(format!("prefix_k_{idx}"));
-        descs_owned.push(TensorDesc::contiguous(vec![1, prefix_len, heads, hd], dtype));
-        names.push(format!("prefix_v_{idx}"));
-        descs_owned.push(TensorDesc::contiguous(vec![1, prefix_len, heads, hd], dtype));
-    }
-    let descs: Vec<(&str, TensorDesc)> = names.iter().map(String::as_str).zip(descs_owned).collect();
-
     Net::record(&descs, resolver, |net, ins| {
         let mods = BlockModValues::from_rows(net, &ins[4..8], target_len)?;
-        let k_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[9 + 2 * i]).collect();
-        let v_prefixes: Vec<Value<'_>> = (0..cfg.num_layers).map(|i| ins[9 + 2 * i + 1]).collect();
         forward_step(
             net,
             ins[0],
@@ -492,8 +471,8 @@ fn record_step_graph(
             ins[3],
             mods,
             ins[8],
-            &k_prefixes,
-            &v_prefixes,
+            prefix_slot,
+            prefix_len,
             cfg,
             pdd_step,
             adapters,
@@ -524,7 +503,7 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
             &empty,
             &probe,
         )?,
-        record_step_graph(cfg, 2, 2, DType::Bf16, None, &empty, &probe)?,
+        record_step_graph(cfg, "prefix_kv.probe", 2, 2, DType::Bf16, None, &empty, &probe)?,
     ];
 
     let mut seen: BTreeMap<String, (Vec<usize>, String)> = BTreeMap::new();
@@ -608,6 +587,13 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
 // Shared Checkpoint + Synthetic + Adapter `WeightResolver` / `WeightByteSource`
 // ============================================================================
 
+/// One prefix's K/V (`transformer_blocks.{i}.prefix_{k,v}`, each `shape`, BF16), served as a
+/// weight slot so the planner keeps it resident across steps or streams it with its block.
+struct PrefixKvSlot {
+    shape: Vec<usize>,
+    tensors: BTreeMap<String, Vec<u8>>,
+}
+
 /// Shared read-only weight metadata (`WeightResolver`) and byte provider (`WeightByteSource`)
 /// backing `CudaExecBackend` for both live TensorFS checkpoints and deterministic synthetic models.
 pub struct Qwen2WeightStore {
@@ -617,6 +603,7 @@ pub struct Qwen2WeightStore {
     bytes: RwLock<BTreeMap<(String, String), Vec<u8>>>,
     cancel_token: RwLock<Arc<AtomicBool>>,
     h2d_load_calls: AtomicU64,
+    prefix_kv: RwLock<BTreeMap<String, PrefixKvSlot>>,
     #[cfg(test)]
     cancel_on_block_h2d: RwLock<Option<usize>>,
 }
@@ -677,6 +664,7 @@ impl Qwen2WeightStore {
                 bytes: RwLock::new(BTreeMap::new()),
                 cancel_token: RwLock::new(Arc::new(AtomicBool::new(false))),
                 h2d_load_calls: AtomicU64::new(0),
+                prefix_kv: RwLock::new(BTreeMap::new()),
                 #[cfg(test)]
                 cancel_on_block_h2d: RwLock::new(None),
             },
@@ -723,6 +711,7 @@ impl Qwen2WeightStore {
             bytes: RwLock::new(bytes),
             cancel_token: RwLock::new(Arc::new(AtomicBool::new(false))),
             h2d_load_calls: AtomicU64::new(0),
+            prefix_kv: RwLock::new(BTreeMap::new()),
             #[cfg(test)]
             cancel_on_block_h2d: RwLock::new(None),
         })
@@ -802,6 +791,15 @@ impl Qwen2WeightStore {
         Ok(())
     }
 
+    /// Serve one prefix's per-layer K/V (`[1, prefix_len, heads, head_dim]` BF16) from `slot`.
+    fn install_prefix_kv(&self, slot: &str, shape: Vec<usize>, tensors: BTreeMap<String, Vec<u8>>) {
+        self.prefix_kv.write().expect("prefix kv lock").insert(slot.to_owned(), PrefixKvSlot { shape, tensors });
+    }
+
+    fn remove_prefix_kv(&self, slot: &str) {
+        self.prefix_kv.write().expect("prefix kv lock").remove(slot);
+    }
+
     pub fn set_cancel_token(&self, token: Arc<AtomicBool>) {
         *self.cancel_token.write().expect("cancel token lock") = token;
     }
@@ -818,13 +816,24 @@ impl Qwen2WeightStore {
 
 impl WeightResolver for Qwen2WeightStore {
     fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        if let Some(kv) = self.prefix_kv.read().expect("prefix kv lock").get(slot) {
+            return kv
+                .tensors
+                .get(key)
+                .map(|b| WeightMeta::new(b.len() as u64, WeightEncoding::Bf16).with_shape(kv.shape.clone()))
+                .ok_or_else(|| AuthorError::MissingWeight { slot: slot.to_owned(), key: key.to_owned() });
+        }
         self.resolver.read().expect("resolver lock").resolve(slot, key)
     }
     fn contains(&self, slot: &str, key: &str) -> bool {
+        if let Some(kv) = self.prefix_kv.read().expect("prefix kv lock").get(slot) {
+            return kv.tensors.contains_key(key);
+        }
         self.resolver.read().expect("resolver lock").contains(slot, key)
     }
     fn has_slot(&self, slot: &str) -> bool {
-        self.resolver.read().expect("resolver lock").has_slot(slot)
+        self.prefix_kv.read().expect("prefix kv lock").contains_key(slot)
+            || self.resolver.read().expect("resolver lock").has_slot(slot)
     }
 }
 
@@ -841,6 +850,12 @@ impl WeightByteSource for Qwen2WeightStore {
             return Err(ExecError::Backend {
                 context: CANCELLED_DURING_H2D_CONTEXT.to_owned(),
                 detail: format!("request cancelled during H2D copy of {slot}:{key}"),
+            });
+        }
+        if let Some(kv) = self.prefix_kv.read().expect("prefix kv lock").get(slot) {
+            return kv.tensors.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
             });
         }
         if let Some(raw) = self.bytes.read().expect("bytes lock").get(&(slot.to_owned(), key.to_owned())) {
@@ -937,18 +952,28 @@ impl PrefixCacheKey {
         }
     }
 
+    /// Content-addressed weight slot holding this prefix's K/V: equal keys name equal bytes, so a
+    /// slot's bytes never change under a resident copy.
+    pub fn slot_name(&self) -> String {
+        let mut buf = Vec::new();
+        for part in [&self.prompt_digest, &self.layout_digest, &self.model_version, &self.adapter_version, &self.numerical_policy] {
+            buf.extend_from_slice(part.as_bytes());
+            buf.push(0);
+        }
+        for (digest, rh, rw) in &self.reference_digests {
+            buf.extend_from_slice(digest.as_bytes());
+            buf.extend_from_slice(&rh.to_le_bytes());
+            buf.extend_from_slice(&rw.to_le_bytes());
+        }
+        format!("prefix_kv.{}", hex_digest(&buf))
+    }
+
     #[cfg(test)]
     pub(crate) fn without_reference_digests(&self) -> Self {
         let mut bad = self.clone();
         bad.reference_digests.clear();
         bad
     }
-}
-
-#[derive(Debug, Clone)]
-struct CachedPrefixKv {
-    k_layers: Vec<Vec<u8>>,
-    v_layers: Vec<Vec<u8>>,
 }
 
 // ============================================================================
@@ -990,6 +1015,9 @@ pub struct Qwen2DenoiseReceipt {
     pub planned_peak_vram_bytes: u64,
     pub per_step_ms: Vec<f64>,
     pub per_step_latents_f32: Vec<Vec<f32>>,
+    /// Host-to-device bytes of each denoising step: its graph inputs plus pinned and streamed
+    /// weight uploads (prefix K/V included).
+    pub per_step_h2d_bytes: Vec<u64>,
 }
 
 /// End-to-end Qwen-Image 2.1 pipeline built cleanly on `strassen::author::Net` +
@@ -1001,8 +1029,10 @@ pub struct QwenImage2Pipeline {
     store: Arc<Qwen2WeightStore>,
     backend: CudaExecBackend,
     timestep_backend: CudaExecBackend,
-    plan_cache: BTreeMap<(GraphFingerprint, u64), PlanLadder>,
-    prefix_cache: Vec<(PrefixCacheKey, CachedPrefixKv)>,
+    /// Compiled ladders, each tagged with the prefix K/V slot its graph reads, if any.
+    plan_cache: BTreeMap<(GraphFingerprint, u64), (PlanLadder, Option<String>)>,
+    /// Most-recently-used prefixes whose K/V the store serves as `PrefixCacheKey::slot_name`.
+    prefix_cache: Vec<PrefixCacheKey>,
     vae: Option<Arc<QwenImage21Vae>>,
     adapters: Qwen2AdapterStack,
     net_adapters: ActiveNetAdapters,
@@ -1336,31 +1366,16 @@ impl QwenImage2Pipeline {
             strassen::author::compile_plan_for(&timestep_graph, &self.timestep_backend, &hw_budget)
                 .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
 
-        let mut cached_prefix = (!opts.bypass_prefix_cache)
-            .then(|| self.lookup_prefix_cache(&prefix_key))
-            .flatten();
-        let prefix_cache_hit = cached_prefix.is_some();
-
-        let base_step_graph = (!use_pdd_heads)
-            .then(|| {
-                record_step_graph(
-                    &cfg,
-                    prefix_len,
-                    target_len,
-                    DType::Bf16,
-                    None,
-                    &effective_adapters,
-                    self.store.as_ref(),
-                )
-            })
-            .transpose()
-            .map_err(map_author_err)?;
+        let prefix_cache_hit = !opts.bypass_prefix_cache && self.touch_prefix(&prefix_key);
+        let mut prefix_slot = prefix_cache_hit.then(|| prefix_key.slot_name());
+        let mut base_step_graph: Option<OpGraph> = None;
 
         let (mut plan_cache_hits, mut step_downs_total, mut total_allocs) = (0u64, 0usize, 0u64);
         let (mut peak_verified_arena, mut planned_peak_vram, mut prefix_computations) = (0u64, 0u64, 0u64);
         let mut residency_modes = Vec::with_capacity(num_steps + 1);
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let mut per_step_latents_f32 = Vec::with_capacity(num_steps);
+        let mut per_step_h2d_bytes = Vec::with_capacity(num_steps);
         let _yield_loop_guard = hooks.yield_gate.map(|g| g.enter_loop());
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
@@ -1391,7 +1406,7 @@ impl QwenImage2Pipeline {
             };
 
             // 1. Compute prefix K/V once on miss (or every step when bypassing prefix cache).
-            if cached_prefix.is_none() || opts.bypass_prefix_cache {
+            if prefix_slot.is_none() || opts.bypass_prefix_cache {
                 check_cancelled()?;
                 let prefix_graph = record_prefix_graph(
                     &cfg,
@@ -1405,7 +1420,7 @@ impl QwenImage2Pipeline {
                     self.store.as_ref(),
                 )
                 .map_err(map_author_err)?;
-                let (ladder, hit) = self.get_or_compile_ladder(&prefix_graph, &hw_budget)?;
+                let (ladder, hit) = self.get_or_compile_ladder(&prefix_graph, &hw_budget, None)?;
                 plan_cache_hits += u64::from(hit);
 
                 let mut p_inputs = BTreeMap::from([
@@ -1424,7 +1439,7 @@ impl QwenImage2Pipeline {
                     );
                 }
 
-                let (p_out, p_rec) =
+                let (mut p_out, p_rec) =
                     self.execute_graph_with_step_down(&prefix_graph, &ladder, &p_inputs, false)?;
                 check_cancelled()?;
                 prefix_computations += 1;
@@ -1436,37 +1451,63 @@ impl QwenImage2Pipeline {
                     planned_peak_vram = planned_peak_vram.max(p.peak_total_vram_bytes);
                 }
 
-                let entry = CachedPrefixKv {
-                    k_layers: (0..cfg.num_layers).map(|i| p_out.outputs[&prefix_graph.outputs[2 * i]].clone()).collect(),
-                    v_layers: (0..cfg.num_layers).map(|i| p_out.outputs[&prefix_graph.outputs[2 * i + 1]].clone()).collect(),
+                let mut tensors = BTreeMap::new();
+                for i in 0..cfg.num_layers {
+                    for (j, name) in ["prefix_k", "prefix_v"].into_iter().enumerate() {
+                        let bytes = p_out.outputs.remove(&prefix_graph.outputs[2 * i + j]).ok_or_else(|| {
+                            strassen::Error::Runtime(format!("prefix graph produced no {name} for layer {i}"))
+                        })?;
+                        tensors.insert(format!("transformer_blocks.{i}.{name}"), bytes);
+                    }
+                }
+                // Bypass recomputes every step into a fresh slot, so no step reads an earlier copy.
+                let slot = if opts.bypass_prefix_cache {
+                    format!("{}.uncached{step_idx}", prefix_key.slot_name())
+                } else {
+                    self.remember_prefix(prefix_key.clone());
+                    prefix_key.slot_name()
                 };
-                if !opts.bypass_prefix_cache {
-                    self.insert_prefix_cache(prefix_key.clone(), entry.clone());
-                }
-                cached_prefix = Some(entry);
+                let (heads, hd) = (cfg.num_attention_heads as usize, cfg.attention_head_dim as usize);
+                self.store.install_prefix_kv(&slot, vec![1, prefix_len, heads, hd], tensors);
+                prefix_slot = Some(slot);
             }
+            let prefix_slot_name = prefix_slot.clone().expect("prefix K/V installed");
 
-            let prefix_kv = cached_prefix.as_ref().expect("prefix KV populated");
-
-            // 2. Execute `forward_step` consuming `StateIn(prefix_kv)` with persisted plans & CUDA graphs!
+            // 2. Execute `forward_step`, which reads the prefix K/V slot like block weights.
             let step_graph_owned;
-            let step_graph: &OpGraph = match base_step_graph {
-                Some(ref g) => g,
-                None => {
-                    step_graph_owned = record_step_graph(
-                        &cfg,
-                        prefix_len,
-                        target_len,
-                        DType::Bf16,
-                        Some(step_idx),
-                        &effective_adapters,
-                        self.store.as_ref(),
-                    )
-                    .map_err(map_author_err)?;
-                    &step_graph_owned
+            let step_graph: &OpGraph = if use_pdd_heads || opts.bypass_prefix_cache {
+                step_graph_owned = record_step_graph(
+                    &cfg,
+                    &prefix_slot_name,
+                    prefix_len,
+                    target_len,
+                    DType::Bf16,
+                    use_pdd_heads.then_some(step_idx),
+                    &effective_adapters,
+                    self.store.as_ref(),
+                )
+                .map_err(map_author_err)?;
+                &step_graph_owned
+            } else {
+                if base_step_graph.is_none() {
+                    base_step_graph = Some(
+                        record_step_graph(
+                            &cfg,
+                            &prefix_slot_name,
+                            prefix_len,
+                            target_len,
+                            DType::Bf16,
+                            None,
+                            &effective_adapters,
+                            self.store.as_ref(),
+                        )
+                        .map_err(map_author_err)?,
+                    );
                 }
+                base_step_graph.as_ref().expect("base step graph recorded")
             };
-            let (step_ladder, hit) = self.get_or_compile_ladder(step_graph, &hw_budget)?;
+            let (step_ladder, hit) =
+                self.get_or_compile_ladder(step_graph, &hw_budget, Some(&prefix_slot_name))?;
             plan_cache_hits += u64::from(hit);
 
             let mut s_inputs = BTreeMap::from([
@@ -1480,13 +1521,18 @@ impl QwenImage2Pipeline {
                 (step_graph.inputs[7], bf16_row(&step_mod.tanh_gate2_t)),
                 (step_graph.inputs[8], bf16_row(&step_mod.norm_out_scale)),
             ]);
-            for idx in 0..cfg.num_layers {
-                s_inputs.insert(step_graph.inputs[9 + 2 * idx], prefix_kv.k_layers[idx].clone());
-                s_inputs.insert(step_graph.inputs[9 + 2 * idx + 1], prefix_kv.v_layers[idx].clone());
-            }
 
             let (s_out, s_rec) =
                 self.execute_graph_with_step_down(step_graph, &step_ladder, &s_inputs, true)?;
+            let stats = self.backend.stats();
+            per_step_h2d_bytes.push(
+                s_inputs.values().map(|b| b.len() as u64).sum::<u64>()
+                    + stats.pinned_bytes_uploaded_last_run
+                    + stats.streamed_bytes_h2d_last_run,
+            );
+            if opts.bypass_prefix_cache {
+                self.forget_prefix_slot(&prefix_slot_name);
+            }
             check_cancelled()?;
             residency_modes.push(s_rec.winning_mode);
             step_downs_total += s_rec.step_downs;
@@ -1545,6 +1591,7 @@ impl QwenImage2Pipeline {
                 planned_peak_vram_bytes: planned_peak_vram,
                 per_step_ms,
                 per_step_latents_f32,
+                per_step_h2d_bytes,
             },
         ))
     }
@@ -1553,14 +1600,15 @@ impl QwenImage2Pipeline {
         &mut self,
         graph: &OpGraph,
         hw_budget: &HardwareBudget,
+        prefix_slot: Option<&str>,
     ) -> strassen::Result<(PlanLadder, bool)> {
         let key = (graph.fingerprint, hw_budget.effective_cap_bytes());
-        if let Some(ladder) = self.plan_cache.get(&key) {
+        if let Some((ladder, _)) = self.plan_cache.get(&key) {
             return Ok((ladder.clone(), true));
         }
         let ladder = strassen::author::compile_plan_for(graph, &self.backend, hw_budget)
             .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-        self.plan_cache.insert(key, ladder.clone());
+        self.plan_cache.insert(key, (ladder.clone(), prefix_slot.map(str::to_owned)));
         Ok((ladder, false))
     }
 
@@ -1617,22 +1665,31 @@ impl QwenImage2Pipeline {
         OomStepDownRunner::run(graph, ladder, &mut self.backend, inputs).map_err(map_exec_err)
     }
 
-    fn lookup_prefix_cache(&mut self, key: &PrefixCacheKey) -> Option<CachedPrefixKv> {
-        let pos = self.prefix_cache.iter().position(|(k, _)| k == key)?;
+    /// Mark `key` most recently used; `false` when its K/V is not resident in the store.
+    fn touch_prefix(&mut self, key: &PrefixCacheKey) -> bool {
+        let Some(pos) = self.prefix_cache.iter().position(|k| k == key) else {
+            return false;
+        };
         let entry = self.prefix_cache.remove(pos);
-        let val = entry.1.clone();
         self.prefix_cache.push(entry);
-        Some(val)
+        true
     }
 
-    fn insert_prefix_cache(&mut self, key: PrefixCacheKey, val: CachedPrefixKv) {
-        if let Some(pos) = self.prefix_cache.iter().position(|(k, _)| k == &key) {
+    fn remember_prefix(&mut self, key: PrefixCacheKey) {
+        if let Some(pos) = self.prefix_cache.iter().position(|k| k == &key) {
             self.prefix_cache.remove(pos);
         }
         if self.prefix_cache.len() >= MAX_CACHED_PREFIX_ENTRIES {
-            self.prefix_cache.remove(0);
+            let evicted = self.prefix_cache.remove(0);
+            self.forget_prefix_slot(&evicted.slot_name());
         }
-        self.prefix_cache.push((key, val));
+        self.prefix_cache.push(key);
+    }
+
+    /// Drop a prefix slot's K/V and every plan recorded against it.
+    fn forget_prefix_slot(&mut self, slot: &str) {
+        self.store.remove_prefix_kv(slot);
+        self.plan_cache.retain(|_, (_, owner)| owner.as_deref() != Some(slot));
     }
 }
 
@@ -2150,6 +2207,33 @@ mod tests {
             pipe.denoise(&latents, &prompt, 32, 32, 6, &[1.0, 0.5, 0.0], &mut NoopCallbacks::new()).unwrap().0
         };
         assert_ne!(run(3e-4), run(0.0), "scales below BF16 resolution around 1 must still modulate");
+    }
+
+    /// Prefix K/V used to be `2 * layers` step-graph inputs, re-uploaded every step (0.5 MiB per
+    /// prefix token at full size) and live for the whole step. Read from a resident slot instead,
+    /// every step after the first moves the same bytes whatever the prefix length, and the first
+    /// step uploads the K/V once.
+    #[test]
+    fn prefix_kv_is_uploaded_once_not_every_step() {
+        let cfg = mini_qwen2_config(2);
+        let engine = Engine::cpu(SmArch::Sm120);
+        let (heads, hd) = (cfg.num_attention_heads as usize, cfg.attention_head_dim as usize);
+        let kv_bytes = |tokens: usize| (2 * cfg.num_layers * tokens * heads * hd * 2) as u64;
+        let latents = deterministic_bf16_vec(831, 4 * 8, 0.7);
+        let run = |prompt_tokens: usize| {
+            let mut pipe = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 51, false).unwrap();
+            let prompt = deterministic_bf16_vec(832, prompt_tokens * 32, 0.25);
+            let sigmas = [1.0, 0.75, 0.5, 0.0];
+            pipe.denoise(&latents, &prompt, 32, 32, prompt_tokens, &sigmas, &mut NoopCallbacks::new()).unwrap().1
+        };
+        let (short, long) = (run(4), run(12));
+        for rec in [&short, &long] {
+            assert!(rec.residency_modes.iter().all(|&m| m == ResidencyMode::FullResident));
+            assert_eq!(rec.per_step_h2d_bytes.len(), 3);
+            assert_eq!(rec.per_step_h2d_bytes[1], rec.per_step_h2d_bytes[2]);
+        }
+        assert_eq!(short.per_step_h2d_bytes[1..], long.per_step_h2d_bytes[1..], "steps must not move prefix K/V");
+        assert!(long.per_step_h2d_bytes[0] - long.per_step_h2d_bytes[1] >= kv_bytes(12), "step 0 uploads the K/V once");
     }
 
     #[test]

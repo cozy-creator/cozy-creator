@@ -57,6 +57,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
+        "cuda_backend::weight_const" => (OpTag::WeightConst, DENSE),
         "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
         "block_enter" => (OpTag::BlockEnter, ANY),
         "block_exit" => (OpTag::BlockExit, ANY),
@@ -487,6 +488,11 @@ fn check_operands(
             }
             same(ins[0], outs[0], "output")
         }
+        // The arm copies the weight's bytes into the value: same dtype, same byte length.
+        OpKind::WeightConst { weight } => {
+            arity(ins, outs, 0, 1)?;
+            check_weight(weight, outs[0].dtype, numel(outs[0])? as usize)
+        }
         OpKind::Cast { target } => {
             arity(ins, outs, 1, 1)?;
             ensure(
@@ -633,6 +639,24 @@ mod tests {
         )
         .unwrap();
         assert!(plan_refusal(&g).contains("F32"));
+    }
+
+    /// A weight read back as a value (Qwen's per-layer prefix K/V) binds when its bytes are the
+    /// value's dtype; the CUDA arm copies bytes, so an F32 weight read as BF16 is refused.
+    #[test]
+    fn bind_weight_const_only_when_bytes_match_the_value() {
+        let shape = [1, 4, 2, 4];
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "kv.weight", shape.to_vec()).unwrap();
+        r.insert_f32("model", "kv32.weight", shape.to_vec()).unwrap();
+        let read = |key: &str| {
+            Net::record(&[("x", bf16(&shape))], &r, |net, x| {
+                net.add(x[0], net.weight_tensor(key, &shape, DType::Bf16)?)
+            })
+            .unwrap()
+        };
+        bind_on_sm120(&read("kv.weight")).expect("a BF16 weight read as BF16 binds");
+        assert!(refusal(&read("kv32.weight")).contains("kv32.weight"));
     }
 
     /// Positive control: a BF16 DiT block (norm, projections, QK-norm + RoPE, attention, SwiGLU,
