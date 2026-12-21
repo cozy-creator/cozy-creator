@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
 
@@ -840,11 +839,9 @@ impl HunyuanImage3Model {
     }
 
     /// Build the full single-source-of-truth manifest (all loaded weights across transformer,
-    /// experts, vision, image heads, embeddings, and 3D VAE).
+    /// experts, vision, image heads, embeddings, and 3D VAE) derived from `strassen::author::Net`.
     pub fn full_manifest(&self) -> strassen::weights::WeightManifest {
-        let wl = WeightLoader::manifest();
-        let _ = crate::pipeline::HunyuanImage3Pipeline::load_manifest_only(&wl, &self.config);
-        wl.finish_manifest()
+        crate::pipeline::derive_manifest_from_author_forwards(&self.config)
     }
 }
 

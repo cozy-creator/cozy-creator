@@ -6,13 +6,17 @@ use std::thread;
 
 use cozy_plugin_spec::{MediaKind, ModelOutput, ResolvedStagedMedia, StagedInputs};
 use serde_json::json;
-use strassen::ctx::StepCtx;
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraDelta, LoraFormat, QuantPolicy};
+use strassen::author::{
+    AuthorError, MemoryWeightResolver, Net, compile_plan_for, decode_f32_slice, encode_f32_slice,
+};
 use strassen::engine::Engine;
-use strassen::nn::{self, LinearPrologue};
+use strassen::exec::{
+    CudaExecBackend, HardwareBudget, LiveBackendConfig, OomStepDownRunner, ResidencyMode,
+    TensorDesc, VMM_PAGE_GRANULARITY_BYTES, WeightEncoding,
+};
 use strassen::noise::Noise;
-use strassen::weights::WeightLoader;
-use strassen::{DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
-use strassen_components::fixture::f32_to_bf16_bytes;
+use strassen::{DType, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeVariant};
 use strassen_model::{
     ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, PrepareMeta, TextEncodeOutput,
@@ -23,15 +27,18 @@ use tensorfs::format::{
 };
 
 use crate::config::{
-    MossImageConfig, MossImageModel, looks_like_moss_image_component, moss_tensor_lane,
+    MossImageConfig, MossImageModel, MossSnappedSampler, looks_like_moss_image_component,
+    moss_tensor_lane,
 };
 use crate::model::{
-    MOSSImageTransformer, MossForwardMode, MossRefKvCache, build_moss_rope_table,
-    moss_cfg_geometry_hash, moss_image_positions, moss_image_positions_with_offset,
-    moss_joint_positions, moss_joint_positions_with_offset, moss_reference_positions,
-    moss_step_geometry_hash, moss_text_positions, moss_text_positions_with_offset, moss_vae_config,
-    prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    MossStepSpec, compute_moss_rope_tables_f32, encode_moss_rope_tables_f32, moss_image_positions,
+    moss_image_positions_with_offset, moss_joint_positions, moss_joint_positions_with_offset,
+    moss_reference_positions, moss_text_positions, moss_text_positions_with_offset,
+    moss_timestep_sinusoidal_bytes, moss_vae_config,
+    populate_synthetic_moss_weights, prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    record_moss_step_graph,
 };
+use crate::plugin::apply_lora_deltas_bytes;
 use crate::{
     LayoutRegion, MOSS_CONTROL_DEFAULT_GUIDANCE, MOSS_CONTROL_DEFAULT_STEPS,
     MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_STEPS,
@@ -122,7 +129,6 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert_eq!(report.streamed_block_count, 42);
     assert_eq!(report.streamed_tensor_count, 420);
 
-    // Quantization policy: exactly 42 * 6 = 252 block linear weights are quantizable.
     let expected = model.expected_tensors();
     assert_eq!(expected.len(), 463);
     let quantizable_count = expected.iter().filter(|t| t.quantizable).count();
@@ -136,33 +142,37 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
         }
     }
 
-    // Verify DitArchitecture metadata & schedule parity.
     assert_eq!(model.family(), "moss-image");
     assert_eq!(model.variant_name(), "moss-image-sft");
     assert_eq!(model.component_name(), "transformer");
 }
 
 #[test]
-fn moss_manifest_loader_preserves_463_tensors_and_block_projection_dims() {
-    let full_loader = WeightLoader::manifest();
-    let full = MOSSImageTransformer::load(MossImageConfig::production(), &full_loader).unwrap();
+fn moss_author_manifest_preserves_463_tensors_and_block_projection_dims() {
+    let model = MossImageModel::production();
+    let manifest = model.weight_manifest();
     assert_eq!(
-        full.manifest.weights.len(),
+        manifest.weights.len(),
         463,
-        "MOSS-Image loader must preserve exact 463-tensor manifest count"
+        "MOSS-Image author manifest must preserve exact 463-tensor count"
     );
     assert!(
-        full.manifest
-            .weights
-            .iter()
-            .all(|w| !w.key.contains("__concat__")),
+        manifest.weights.iter().all(|w| !w.key.contains("__concat__")),
         "manifest must never expose synthetic concat keys"
     );
-    let full_blk0 = full.blocks.get(0).unwrap();
-    assert_eq!(full_blk0.proj_q.out_features, 3072);
-    assert_eq!(full_blk0.proj_k.out_features, 3072);
-    assert_eq!(full_blk0.proj_v.out_features, 3072);
-    assert_eq!(full_blk0.ffn_up_gate.out_features, 16384);
+    let shape_of = |key: &str| {
+        manifest
+            .weights
+            .iter()
+            .find(|w| w.key == key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .shape
+            .to_u64_vec()
+    };
+    assert_eq!(shape_of("layers.0.proj.q.weight"), vec![3072, 3072]);
+    assert_eq!(shape_of("layers.0.proj.k.weight"), vec![3072, 3072]);
+    assert_eq!(shape_of("layers.0.proj.v.weight"), vec![3072, 3072]);
+    assert_eq!(shape_of("layers.0.proj.ffn_up_gate.weight"), vec![16384, 3072]);
 }
 
 #[test]
@@ -172,7 +182,6 @@ fn moss_component_inference_and_detection_round_trip() {
     let inferred = MossImageConfig::from_component(&comp).expect("infer production config");
     assert_eq!(inferred, MossImageConfig::production());
 
-    // Negative check: bijection must fail loudly if a key is missing or shape mismatches.
     let model = MossImageModel::production();
     let partial: Vec<(&str, &[u64])> = comp
         .tensors
@@ -242,17 +251,13 @@ fn moss_asymmetric_vae_config_matches_moss_json_251_tensors() {
 }
 
 // ============================================================================
-// 2. Split-Half 4D RoPE `(r, f, h, w)` Exact Position Encoding Test
+// 2. Split-Half 4D RoPE `(r, f, h, w)` Exact Position & Rotation Parity Test
 // ============================================================================
 
 #[test]
 fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
     let cfg = tiny_config(vec![2]);
-    let engine = Engine::cpu(SmArch::Sm89);
-    let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).expect("ctx");
-    ctx.begin_step();
 
-    // Verify exact centered image + text + reference 4D coordinates.
     let img_pos = moss_image_positions(2, 3, 4);
     assert_eq!(img_pos.len(), 6);
     assert_eq!(img_pos[0], [0.0, 4.0, -0.5, -1.0]);
@@ -268,8 +273,6 @@ fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
     assert_eq!(&joint_pos[..6], img_pos.as_slice());
     assert_eq!(&joint_pos[6..], txt_pos.as_slice());
 
-    // Verify `ai-toolkit` shifted RoPE (`f_offset = -text_len`) places target image at `f = 0`
-    // and text at `-text_len..0`.
     let ctrl_img_pos = moss_image_positions_with_offset(2, 3, 4, -4);
     assert_eq!(ctrl_img_pos[0], [0.0, 0.0, -0.5, -1.0]);
     assert_eq!(ctrl_img_pos[5], [0.0, 0.0, 0.5, 1.0]);
@@ -287,24 +290,43 @@ fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
     assert_eq!(ref_pos[4], [2.0, 0.0, 0.0, -0.5]);
     assert_eq!(ref_pos[5], [2.0, 0.0, 0.0, 0.5]);
 
-    // Compare `build_moss_rope_table` + `apply_in_place` against exact Python `phase` + `rotate`.
     let seq = joint_pos.len();
     let heads = cfg.num_heads;
-    let hd = cfg.head_dim; // 16 -> half = 8, num_bands = 2 per axis
+    let hd = cfg.head_dim;
     let half = hd / 2;
     let num_bands = cfg.num_rope_bands();
     assert_eq!(num_bands, 2);
 
-    let rope = build_moss_rope_table(&ctx, &cfg, &joint_pos).expect("rope table");
+    let (cos_f32, sin_f32) = compute_moss_rope_tables_f32(&cfg, &joint_pos).expect("rope tables");
     let raw_f32: Vec<f32> = (0..seq * heads * hd)
         .map(|i| ((i as f32) * 0.137 - 1.25).sin())
         .collect();
-    let mut x = ctx
-        .from_host_f32(&raw_f32, [1, seq, heads, hd])
-        .expect("input f32");
-    rope.apply_in_place(&ctx, &mut x, None)
-        .expect("apply split-half 4D RoPE");
-    let got = ctx.to_host_f32(&x).expect("read rotated");
+
+    let graph = Net::record(
+        &[
+            ("x", TensorDesc::contiguous(vec![1, seq, heads, hd], DType::F32)),
+            ("cos", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+            ("sin", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+        ],
+        &MemoryWeightResolver::new(),
+        |net, ins| net.rope(ins[0], ins[1], ins[2], false, cfg.rope_base as f32),
+    )
+    .expect("record split-half RoPE");
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm89));
+    let budget = HardwareBudget {
+        usable_vram_bytes: 64 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert(graph.inputs[0], encode_f32_slice(&raw_f32, DType::F32).unwrap());
+    inputs.insert(graph.inputs[1], encode_f32_slice(&cos_f32, DType::F32).unwrap());
+    inputs.insert(graph.inputs[2], encode_f32_slice(&sin_f32, DType::F32).unwrap());
+    let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+    let got = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
 
     let bands: Vec<f64> = (0..num_bands)
         .map(|i| 1.0 / cfg.rope_base.powf((i as f64) / (num_bands as f64)))
@@ -340,49 +362,50 @@ fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
 }
 
 // ============================================================================
-// 3. SiTU Activation (`up` FIRST, `gate` SECOND) Formula Verification
+// 3. SiTU Activation (`up` FIRST, `gate` SECOND) Formula Verification on `Net`
 // ============================================================================
 
 #[test]
-fn situ_up_first_gate_second_matches_exact_formula() {
-    let engine = Engine::cpu(SmArch::Sm89);
-    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).expect("ctx");
-    ctx.begin_step();
-
-    // Verify `LinearPrologue::SiTU` consumes packed `[up | gate]` (`up` FIRST, `gate` SECOND),
-    // NOT `[gate | up]`.
+fn situ_up_first_gate_second_matches_exact_formula_on_author_net() {
     let inner = 4usize;
     let up_vals = [2.0_f32, -3.5, 10.0, 0.5];
     let gate_vals = [-1.5_f32, 4.0, -0.25, 2.5];
     let packed: Vec<f32> = up_vals.iter().chain(gate_vals.iter()).copied().collect();
-    let x = ctx
-        .from_host_bf16(&f32_to_bf16_bytes(&packed), [1, 2 * inner])
-        .expect("packed [up|gate]");
 
-    // Identity `ffn_down` weight `[4, 4]` so `ffn_down.forward_with_prologue(..., SiTU)` outputs SiTU directly.
-    let mut eye = vec![0.0_f32; inner * inner];
-    for i in 0..inner {
-        eye[i * inner + i] = 1.0;
-    }
-    let mut host_map = BTreeMap::new();
-    host_map.insert("ffn_down.weight".to_owned(), f32_to_bf16_bytes(&eye));
-    let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), host_map, 0);
-    let ffn_down = loader.linear("ffn_down", inner, inner).expect("ffn_down");
+    let graph = Net::record(
+        &[
+            ("up_gate", TensorDesc::contiguous(vec![1, 2 * inner], DType::F32)),
+            ("ones", TensorDesc::contiguous(vec![1, inner], DType::F32)),
+        ],
+        &MemoryWeightResolver::new(),
+        |net, ins| {
+            let up = net.slice(ins[0], 1, 0, inner)?;
+            let gate = net.slice(ins[0], 1, inner, inner)?;
+            let ones = ins[1];
+            let tanh_g4 = net.subtract(net.two_sigmoid(net.scale(gate, 0.5)?)?, ones)?;
+            let sig_g = net.sigmoid(gate)?;
+            let gate_part = net.scale(net.mul(tanh_g4, sig_g)?, 4.0)?;
+            let tanh_u25 = net.subtract(net.two_sigmoid(net.scale(up, 2.0 / 25.0)?)?, ones)?;
+            let up_part = net.scale(tanh_u25, 25.0)?;
+            net.mul(gate_part, up_part)
+        },
+    )
+    .expect("record SiTU");
 
-    let out = ffn_down
-        .forward_with_prologue(&ctx, &x, LinearPrologue::SiTU)
-        .expect("SiTU prologue");
-    let got = ctx.to_host_f32(&out).expect("read out");
-
-    // Also verify `nn::situ_split(ctx, gate, up)` used by `TextBlock` matches identically!
-    let gate_t = ctx
-        .from_host_bf16(&f32_to_bf16_bytes(&gate_vals), [1, inner])
-        .expect("gate");
-    let up_t = ctx
-        .from_host_bf16(&f32_to_bf16_bytes(&up_vals), [1, inner])
-        .expect("up");
-    let out_split = nn::situ_split(&ctx, &gate_t, &up_t).expect("situ_split");
-    let got_split = ctx.to_host_f32(&out_split).expect("read split");
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm89));
+    let budget = HardwareBudget {
+        usable_vram_bytes: 64 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert(graph.inputs[0], encode_f32_slice(&packed, DType::F32).unwrap());
+    inputs.insert(graph.inputs[1], encode_f32_slice(&vec![1.0_f32; inner], DType::F32).unwrap());
+    let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+    let got = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
 
     let situ_exact = |u: f32, g: f32| -> f32 {
         let sig_g = 1.0 / (1.0 + (-g).exp());
@@ -400,12 +423,8 @@ fn situ_up_first_gate_second_matches_exact_formula() {
         .collect();
 
     assert!(
-        max_abs_diff(&got, &expected) < 0.05,
-        "LinearPrologue::SiTU did not match up-first/gate-second: got={got:?} expected={expected:?}"
-    );
-    assert!(
-        max_abs_diff(&got_split, &expected) < 0.05,
-        "situ_split did not match exact formula: got={got_split:?} expected={expected:?}"
+        max_abs_diff(&got, &expected) < 1e-5,
+        "author SiTU did not match up-first/gate-second: got={got:?} expected={expected:?}"
     );
     assert!(
         max_abs_diff(&got, &swapped) > 1.0,
@@ -414,50 +433,286 @@ fn situ_up_first_gate_second_matches_exact_formula() {
 }
 
 // ============================================================================
-// 4. Geometry Hash, Endpoint Router, Layout & Mention Rewriting Tests
+// 4. `strassen::author` Invariants: Shape Refusal, Warm 0 B, OOM Step-Down,
+//    UNCOND_SKIP, RefKv, DoRA Preservation, and Request Setting Refusal
 // ============================================================================
 
 #[test]
-fn moss_geometry_hash_distinguishes_mode_cfg_and_skip_layers() {
-    let h_cond = moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, false, &[1]);
-    let h_uncond_skip1 =
-        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, true, &[1]);
-    let h_uncond_skip2 =
-        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, true, &[2]);
-    let h_uncond_none = moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, true, &[]);
-    let h_ref_kv = moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 6, 32, false, &[1]);
-    let h_precompute =
-        moss_step_geometry_hash(MossForwardMode::RefKvPrecompute, 4, 5, 0, 32, false, &[1]);
-    assert_ne!(h_cond, h_uncond_skip1);
-    assert_ne!(h_uncond_skip1, h_uncond_skip2);
-    assert_ne!(h_uncond_skip1, h_uncond_none);
-    assert_ne!(h_cond, h_ref_kv);
-    assert_ne!(h_cond, h_precompute);
-    // Order-invariant canonicalization for `uncond_skip_layers`.
+fn single_projection_shape_mismatch_refuses_at_record_time_before_launch() {
+    let cfg = tiny_config(vec![1]);
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm89));
+    let mut resolver = populate_synthetic_moss_weights(&cfg, 7, DType::Bf16, &mut backend).unwrap();
+    // Corrupt one single block projection weight shape `[dim, dim]` -> `[dim, dim / 2]`.
+    resolver
+        .insert_shaped(
+            "model",
+            "layers.0.proj.q.weight",
+            vec![cfg.dim, cfg.dim / 2],
+            WeightEncoding::Bf16,
+        )
+        .unwrap();
+
+    let err = record_moss_step_graph(&cfg, &MossStepSpec::new(2, 2, 0, false), DType::Bf16, &resolver)
+        .expect_err("corrupted projection shape must refuse during Net::record");
+    assert!(matches!(
+        err,
+        AuthorError::WeightShapeMismatch { ref key, .. } if key == "layers.0.proj.q.weight"
+    ));
+}
+
+#[test]
+fn moss_author_warm_cache_oom_stepdown_uncond_skip_and_ref_kv_parity() {
+    let cfg = tiny_config(vec![1]);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut sess_full =
+        MossImageSession::synthetic(Arc::clone(&engine), cfg.clone(), 19, DType::Bf16, None, false)
+            .unwrap();
+
+    let (rows, cols, txt_tokens) = (2usize, 2usize, 3usize);
+    let img_tokens = rows * cols;
+    let open_budget = HardwareBudget {
+        usable_vram_bytes: 128 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 2,
+        block_compute_ms_hint: 1.0,
+    };
+
+    let raw_txt: Vec<f32> = (0..txt_tokens * cfg.text_dim)
+        .map(|i| ((i as f32) * 0.11).sin() * 0.3)
+        .collect();
+    let raw_txt_bytes = encode_f32_slice(&raw_txt, DType::Bf16).unwrap();
+    let txt_h = sess_full
+        .encode_text_cached(&open_budget, txt_tokens, 0, raw_txt_bytes)
+        .unwrap();
+
+    let lat_f32: Vec<f32> = (0..img_tokens * cfg.latent_channels)
+        .map(|i| ((i as f32) * 0.19).cos() * 0.5)
+        .collect();
+    let lat_bytes = encode_f32_slice(&lat_f32, DType::Bf16).unwrap();
+    let t_sin = moss_timestep_sinusoidal_bytes(500.0, cfg.freq_dim, DType::Bf16).unwrap();
+    let pos = moss_joint_positions(rows, cols, txt_tokens);
+    let (cos_j, sin_j) = encode_moss_rope_tables_f32(&cfg, &pos).unwrap();
+    let spec_cond = MossStepSpec::new(img_tokens, txt_tokens, 0, false);
+
+    // 1. Cold + warm step: warm second step moves 0 B for pinned weights and is bit-identical.
+    let v_cold = sess_full
+        .run_velocity_pass(
+            &open_budget,
+            spec_cond,
+            lat_bytes.clone(),
+            txt_h.clone(),
+            t_sin.clone(),
+            cos_j.clone(),
+            sin_j.clone(),
+            None,
+        )
+        .unwrap();
+    let pinned_after_cold = sess_full.backend().stats().pinned_bytes_uploaded_total;
+    let v_warm = sess_full
+        .run_velocity_pass(
+            &open_budget,
+            spec_cond,
+            lat_bytes.clone(),
+            txt_h.clone(),
+            t_sin.clone(),
+            cos_j.clone(),
+            sin_j.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(v_warm, v_cold, "warm step must be bit-identical");
     assert_eq!(
-        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, true, &[2, 1, 2]),
-        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 0, 32, true, &[1, 2])
+        sess_full.backend().stats().pinned_bytes_uploaded_total,
+        pinned_after_cold,
+        "warm step must move 0 B for pinned weights"
+    );
+    assert_eq!(sess_full.backend().stats().pinned_bytes_uploaded_last_run, 0);
+
+    // 2. OOM-triggered step-down from FullResident -> PartialResidentPin/StreamTail stays bit-identical!
+    let mut sess_oom =
+        MossImageSession::synthetic(Arc::clone(&engine), cfg.clone(), 19, DType::Bf16, None, false)
+            .unwrap();
+    // 4 blocks * 2 MiB + arena(2 MiB) + pinned(2 MiB) = 12 MiB; cap at 10 MiB forces OOM step-down!
+    *sess_oom.backend_mut().config_mut() = LiveBackendConfig {
+        enable_cuda_graphs: false,
+        oom_limit_bytes: Some(5 * VMM_PAGE_GRANULARITY_BYTES),
+    };
+    let v_oom = sess_oom
+        .run_velocity_pass(
+            &open_budget,
+            spec_cond,
+            lat_bytes.clone(),
+            txt_h.clone(),
+            t_sin.clone(),
+            cos_j.clone(),
+            sin_j.clone(),
+            None,
+        )
+        .unwrap();
+    assert!(sess_oom.last_step_downs() >= 1, "expected OOM step-down");
+    assert!(sess_oom.backend().stats().drain_count >= 1);
+    assert!(
+        sess_oom
+            .last_residency_modes()
+            .iter()
+            .all(|&m| m != ResidencyMode::FullResident)
+    );
+    assert_eq!(v_oom, v_cold, "OOM step-down must be bit-identical to FullResident");
+
+    // 3. `UNCOND_SKIP = [1]` skips layer 1 on `is_uncond = true`, producing a distinct velocity.
+    let v_uncond = sess_full
+        .run_velocity_pass(
+            &open_budget,
+            MossStepSpec::new(img_tokens, txt_tokens, 0, true),
+            lat_bytes.clone(),
+            txt_h.clone(),
+            t_sin.clone(),
+            cos_j.clone(),
+            sin_j.clone(),
+            None,
+        )
+        .unwrap();
+    assert!(
+        max_abs_diff(&v_cold, &v_uncond) > 1e-4,
+        "UNCOND_SKIP layer must change uncond velocity vs cond velocity"
     );
 
-    // Verify `moss_cfg_geometry_hash` covers cond/uncond lengths, ref_kv_len, skip set, and mode.
-    let h_base = moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[1]);
-    assert_ne!(h_base, moss_cfg_geometry_hash(4, 6, 3, 2, 32, &[1]));
-    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 4, 2, 32, &[1]));
-    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 3, 0, 32, &[1]));
-    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[2]));
-    assert_ne!(
-        h_base,
-        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 2, 32, false, &[1])
+    // 4. `MossRefKv` precomputation at t=0 + static prefix attention alters velocity cleanly.
+    let ref_grids = [(1usize, 2usize)];
+    let ref_f32: Vec<f32> = (0..2 * cfg.latent_channels)
+        .map(|i| ((i as f32) * 0.27).sin() * 0.6)
+        .collect();
+    let ref_bytes = encode_f32_slice(&ref_f32, DType::Bf16).unwrap();
+    let ref_kv = sess_full
+        .precompute_ref_kv(&open_budget, &ref_grids, ref_bytes)
+        .unwrap();
+    assert_eq!(ref_kv.num_layers(), cfg.num_layers);
+    assert_eq!(ref_kv.ref_tokens, 2);
+    let v_with_ref = sess_full
+        .run_velocity_pass(
+            &open_budget,
+            MossStepSpec::new(img_tokens, txt_tokens, 2, false),
+            lat_bytes,
+            txt_h,
+            t_sin,
+            cos_j,
+            sin_j,
+            Some(&ref_kv),
+        )
+        .unwrap();
+    assert!(v_with_ref.iter().all(|v| v.is_finite()));
+    assert!(
+        max_abs_diff(&v_cold, &v_with_ref) > 1e-4,
+        "precomputed MossRefKv must influence denoising attention"
     );
-    assert_eq!(h_base, moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[1, 1]));
 }
+
+#[test]
+fn dora_row_magnitudes_are_preserved_in_weight_byte_source() {
+    let base_f32 = [1.0_f32, 0.0, 0.0, 1.0];
+    let base_bytes = encode_f32_slice(&base_f32, DType::F32).unwrap();
+    let down = [0.5_f32, 0.25];
+    let up = [0.4_f32, -0.2];
+    let mag = [3.0_f32, 0.5];
+
+    let lora_only = LoraDelta {
+        adapter_name: "a",
+        target_module: "layers.0.proj.q",
+        in_features: 2,
+        out_features: 2,
+        rank: 1,
+        lora_scale: 1.0,
+        strength: 1.0,
+        effective_scale: 1.0,
+        down: &down,
+        up: &up,
+        dora_magnitude: None,
+        format: LoraFormat::DiffusersPeft,
+    };
+    let dora = LoraDelta {
+        dora_magnitude: Some(&mag),
+        ..lora_only
+    };
+
+    let w_lora = decode_f32_slice(
+        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &[lora_only]).unwrap(),
+        DType::F32,
+    )
+    .unwrap();
+    let w_dora = decode_f32_slice(
+        &apply_lora_deltas_bytes(&base_bytes, DType::F32, &[dora]).unwrap(),
+        DType::F32,
+    )
+    .unwrap();
+
+    // Row 0 of DoRA must have exact L2 norm == 3.0; row 1 exact L2 norm == 0.5!
+    let r0_norm = (w_dora[0] * w_dora[0] + w_dora[1] * w_dora[1]).sqrt();
+    let r1_norm = (w_dora[2] * w_dora[2] + w_dora[3] * w_dora[3]).sqrt();
+    assert!((r0_norm - 3.0).abs() < 1e-5, "row0 norm={r0_norm}");
+    assert!((r1_norm - 0.5).abs() < 1e-5, "row1 norm={r1_norm}");
+    assert!(
+        max_abs_diff(&w_lora, &w_dora) > 0.5,
+        "DoRA magnitude must not be dropped"
+    );
+}
+
+#[test]
+fn unsupported_request_settings_are_refused_loudly() {
+    let plugin = MossImagePlugin::new();
+
+    // 1. Explicit unsupported AttentionBackend (`Int8Mma`) refused loudly.
+    let mut h_attn = LocalRunHarness::new()
+        .with_text_encoder(SyntheticMossTextEncoder {
+            hidden_dim: 24,
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .with_session(Box::new(synthetic_moss_session()));
+    h_attn.attention_backend = Some(AttentionBackend::Int8Mma);
+    let err = {
+        let mut ctx = h_attn.ctx().unwrap();
+        plugin.run_wire(&mut ctx, "generate", json!({"prompt": "hi", "width": 64, "height": 64, "steps": 1}))
+    }
+    .unwrap_err();
+    assert!(err.to_string().contains("attention backend"), "got {err}");
+
+    // 2. Explicit unsupported InferenceProfile (`Fast`) refused loudly.
+    let mut h_prof = LocalRunHarness::new()
+        .with_text_encoder(SyntheticMossTextEncoder {
+            hidden_dim: 24,
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .with_session(Box::new(synthetic_moss_session()));
+    h_prof.profile = InferenceProfile::Fast;
+    let err = {
+        let mut ctx = h_prof.ctx().unwrap();
+        plugin.run_wire(&mut ctx, "generate", json!({"prompt": "hi", "width": 64, "height": 64, "steps": 1}))
+    }
+    .unwrap_err();
+    assert!(err.to_string().contains("inference profile"), "got {err}");
+
+    // 3. Explicit unsupported QuantPolicy (`ForceInt8`) refused loudly at load_session.
+    let mut slots = strassen_model::WeightSlots::new();
+    slots.insert_resource(
+        strassen_model::QUANT_POLICY_RESOURCE_KEY,
+        Arc::new(QuantPolicy::force_int8()),
+    );
+    let err = plugin
+        .load_session(Engine::cpu(SmArch::Sm89), &slots)
+        .err()
+        .expect("ForceInt8 must refuse loudly");
+    assert!(err.to_string().contains("quant policy"), "got {err}");
+}
+
+// ============================================================================
+// 5. Endpoint Router, Layout & Mention Rewriting Tests
+// ============================================================================
 
 #[test]
 fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
     let plugin = MossImagePlugin::new();
     let meta = PrepareMeta::default();
 
-    // 1. Plain T2I: 50 steps, CFG 3.0, zero companion LoRAs, pre-encode populated.
     let t2i = plugin
         .prepare("generate", json!({"prompt": "a snow owl"}), &meta)
         .expect("t2i prepare");
@@ -466,7 +721,6 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
     assert!(t2i.lora_activations.is_empty());
     assert!(t2i.text_pre_encode.is_some());
 
-    // 2. Edit with references: 30 steps, CFG 4.0, activates `edit_lora` at 1.0.
     let edit = plugin
         .prepare(
             "generate",
@@ -484,8 +738,6 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
     assert_eq!(edit.features["edit_preserve"], json!(true));
     assert_eq!(edit.lora_activations.get("edit_lora"), Some(&1.0));
 
-    // 3. Control with active depth map: 30 steps, CFG 4.0, activates `depth` at 0.85, NEVER `edit_lora`,
-    //    and skips zero-strength controls!
     let ctrl = plugin
         .prepare(
             "generate",
@@ -510,7 +762,6 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
     assert!(!ctrl.lora_activations.contains_key("canny"));
     assert!(ctrl.text_pre_encode.is_none());
 
-    // 4. `image_to_image` defaults strength=0.75, 50 steps, CFG 3.0.
     let mut staged = StagedInputs::new();
     staged.insert(ResolvedStagedMedia::from_path(
         "in0",
@@ -518,14 +769,17 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
         PathBuf::from("/tmp/init.png"),
     ));
     let mut i2i = plugin
-        .prepare("image_to_image", json!({"image": {"file": "in0"}, "prompt": "oil painting"}), &meta)
+        .prepare(
+            "image_to_image",
+            json!({"image": {"file": "in0"}, "prompt": "oil painting"}),
+            &meta,
+        )
         .expect("i2i prepare");
     ModelPlugin::resolve_staged_prepared(&plugin, &mut i2i, &staged).expect("i2i resolve");
     assert_eq!(i2i.features["steps"], json!(MOSS_DEFAULT_STEPS));
     assert_eq!(i2i.features["guidance_scale"], json!(MOSS_DEFAULT_GUIDANCE));
     let _ = MOSS_DEFAULT_I2I_STRENGTH;
 
-    // 5. `upscale` defaults denoise=0.4, megapixels=4, substitutes MOSS_UPSCALE_PROMPT when empty.
     let mut up = plugin
         .prepare("upscale", json!({"image": {"file": "in0"}}), &meta)
         .expect("upscale prepare");
@@ -540,13 +794,11 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
             .contains(MOSS_UPSCALE_PROMPT)
     );
 
-    // 6. All remaining catalog entrypoints (`image`, `edit`, `control`, `text_to_image`) parse cleanly.
     assert!(plugin.prepare("image", json!({"prompt": "a lantern"}), &meta).is_ok());
     assert!(plugin.prepare("edit", json!({"prompt": "add rain"}), &meta).is_ok());
     assert!(plugin.prepare("control", json!({"prompt": "neon alley"}), &meta).is_ok());
     assert!(plugin.prepare("text_to_image", json!({"prompt": "mountain dawn"}), &meta).is_ok());
 
-    // 7. Retired `keep_unchanged` and unknown fields fail loudly.
     assert!(
         plugin
             .prepare("generate", json!({"prompt": "hi", "keep_unchanged": false}), &meta)
@@ -568,10 +820,6 @@ fn layout_prompt_compiler_matches_upstream_yxyx_centralized_json() {
         "A minimalist poster"
     );
     let bbox = pixel_box([0.1, 0.06, 0.9, 0.2], 1024, 1024).expect("bbox");
-    // floor(0.06*1024) - 512 = 61 - 512 = -451
-    // floor(0.1*1024) - 512 = 102 - 512 = -410
-    // ceil(0.2*1024) - 512 = 205 - 512 = -307
-    // ceil(0.9*1024) - 512 = 922 - 512 = 410
     assert_eq!(bbox, [-451, -410, -307, 410]);
 
     let regions = vec![
@@ -598,7 +846,7 @@ fn layout_prompt_compiler_matches_upstream_yxyx_centralized_json() {
 }
 
 // ============================================================================
-// 5. Negative `Error::Config` Tests (Zero Dims / Invalid Shapes / Bad Bounds)
+// 6. Negative `Error::Config` Tests (Zero Dims / Invalid Shapes / Bad Bounds)
 // ============================================================================
 
 #[test]
@@ -621,12 +869,12 @@ fn negative_config_validation_rejects_zero_dims_and_invalid_shapes() {
     assert_config_err(c.validate(), "head_dim=0");
 
     let mut c = tiny_config(vec![1]);
-    c.dim = 40; // != 2 * 16
+    c.dim = 40;
     assert_config_err(c.validate(), "dim != num_heads * head_dim");
 
     let mut c = tiny_config(vec![1]);
     c.num_heads = 2;
-    c.head_dim = 12; // not divisible by 8
+    c.head_dim = 12;
     c.dim = 24;
     assert_config_err(c.validate(), "head_dim not multiple of 8");
 
@@ -644,7 +892,7 @@ fn negative_config_validation_rejects_zero_dims_and_invalid_shapes() {
     assert_config_err(c.validate(), "text_dim=0");
 
     let mut c = tiny_config(vec![1]);
-    c.freq_dim = 15; // odd
+    c.freq_dim = 15;
     assert_config_err(c.validate(), "odd freq_dim");
 
     let mut c = tiny_config(vec![1]);
@@ -659,19 +907,9 @@ fn negative_config_validation_rejects_zero_dims_and_invalid_shapes() {
     c.eps = -1e-6;
     assert_config_err(c.validate(), "eps<0");
 
-    let c = tiny_config(vec![4]); // out of range for num_layers = 4
+    let c = tiny_config(vec![4]);
     assert_config_err(c.validate(), "uncond_skip out of range");
 
-    // Zero ref_tokens rejected.
-    let cfg = tiny_config(vec![1]);
-    let engine = Engine::cpu(SmArch::Sm89);
-    let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).expect("ctx");
-    assert!(matches!(
-        MossRefKvCache::allocate(&ctx, &cfg, 0),
-        Err(strassen::Error::Config(_))
-    ));
-
-    // Invalid layout boxes rejected.
     assert!(matches!(
         pixel_box([0.5, 0.2, 0.4, 0.8], 1024, 1024),
         Err(strassen::Error::Config(_))
@@ -680,7 +918,6 @@ fn negative_config_validation_rejects_zero_dims_and_invalid_shapes() {
 
 #[test]
 fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
-    // 1. Exact dimensions across landscape, portrait, square, small, tiny, and extreme aspect ratios.
     let cases = [
         (1024u32, 1024u32, 512u32, 512u32),
         (1920, 1080, 512, 288),
@@ -693,28 +930,17 @@ fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
     for (in_w, in_h, exp_w, exp_h) in cases {
         let rgb = vec![123u8; (in_w as usize) * (in_h as usize) * 3];
         let (out, ow, oh) = prepare_moss_reference_rgb(&rgb, in_w, in_h).expect("prepare ref");
-        assert_eq!(
-            (ow, oh),
-            (exp_w, exp_h),
-            "unexpected prepared dims for {in_w}x{in_h}"
-        );
+        assert_eq!((ow, oh), (exp_w, exp_h), "unexpected dims for {in_w}x{in_h}");
         assert_eq!(out.len(), (exp_w as usize) * (exp_h as usize) * 3);
         assert!(ow % 16 == 0 && oh % 16 == 0);
-        // Constant-color image stays constant across Lanczos-3 resampling.
-        assert!(
-            out.iter().all(|&b| b.abs_diff(123) <= 1),
-            "constant color drifted for {in_w}x{in_h}"
-        );
+        assert!(out.iter().all(|&b| b.abs_diff(123) <= 1));
     }
 
-    // 2. Pass-through when already <= 512 and 16px-aligned returns bit-identical bytes.
     let exact: Vec<u8> = (0..(64 * 48 * 3)).map(|i| (i % 251) as u8).collect();
     let (out_exact, ow, oh) = prepare_moss_reference_rgb(&exact, 64, 48).expect("exact");
     assert_eq!((ow, oh), (64, 48));
     assert_eq!(out_exact, exact);
 
-    // 3. NO center-cropping: mark left edge pure red and right edge pure blue on a wide 1024x512
-    //    canvas; both extreme edges MUST survive into the resized 512x256 output.
     let (w, h) = (1024usize, 512usize);
     let mut striped = vec![0u8; w * h * 3];
     for y in 0..h {
@@ -735,64 +961,38 @@ fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
     let mid_y = (rh as usize) / 2;
     let left_px = &resized[(mid_y * (rw as usize) + 2) * 3..][..3];
     let right_px = &resized[(mid_y * (rw as usize) + (rw as usize - 3)) * 3..][..3];
-    assert!(
-        left_px[0] > 200 && left_px[1] < 30 && left_px[2] < 30,
-        "left edge must not be cropped: got {left_px:?}"
-    );
-    assert!(
-        right_px[2] > 200 && right_px[0] < 30 && right_px[1] < 30,
-        "right edge must not be cropped: got {right_px:?}"
-    );
+    assert!(left_px[0] > 200 && left_px[1] < 30 && left_px[2] < 30);
+    assert!(right_px[2] > 200 && right_px[0] < 30 && right_px[1] < 30);
 
-    // 4. Rejects zero dims and wrong RGB byte length.
-    assert!(matches!(
-        prepare_moss_reference_rgb(&[], 0, 64),
-        Err(strassen::Error::Config(_))
-    ));
-    assert!(matches!(
-        prepare_moss_reference_rgb(&[], 64, 0),
-        Err(strassen::Error::Config(_))
-    ));
-    assert!(matches!(
-        prepare_moss_reference_rgb(&[0u8; 10], 16, 16),
-        Err(strassen::Error::Config(_))
-    ));
+    assert!(matches!(prepare_moss_reference_rgb(&[], 0, 64), Err(strassen::Error::Config(_))));
+    assert!(matches!(prepare_moss_reference_rgb(&[], 64, 0), Err(strassen::Error::Config(_))));
+    assert!(matches!(prepare_moss_reference_rgb(&[0u8; 10], 16, 16), Err(strassen::Error::Config(_))));
 }
 
 #[test]
 fn prepare_moss_control_rgb_sizes_to_full_canvas_without_512_cap() {
-    // Full-canvas sizing > 512 px without clamping to 512.
     let src = vec![99u8; 640 * 480 * 3];
     let full = prepare_moss_control_rgb(&src, 640, 480, 1024, 768).expect("full canvas");
     assert_eq!(full.len(), 1024 * 768 * 3);
     assert!(full.iter().all(|&b| b.abs_diff(99) <= 1));
 
-    // Bit-identical fast path when input already matches output canvas.
     let exact: Vec<u8> = (0..(32 * 16 * 3)).map(|i| (i % 251) as u8).collect();
     assert_eq!(
         prepare_moss_control_rgb(&exact, 32, 16, 32, 16).expect("identity"),
         exact
     );
 
-    // Odd/tiny source dimensions resize without panic.
     let tiny = vec![42u8; 3 * 5 * 3];
     let resized_tiny = prepare_moss_control_rgb(&tiny, 3, 5, 16, 16).expect("tiny odd");
     assert_eq!(resized_tiny.len(), 16 * 16 * 3);
     assert!(resized_tiny.iter().all(|&b| b.abs_diff(42) <= 1));
 
-    // Zero dims and wrong byte length rejected cleanly.
-    assert!(matches!(
-        prepare_moss_control_rgb(&[], 0, 16, 16, 16),
-        Err(strassen::Error::Config(_))
-    ));
+    assert!(matches!(prepare_moss_control_rgb(&[], 0, 16, 16, 16), Err(strassen::Error::Config(_))));
     assert!(matches!(
         prepare_moss_control_rgb(&[0u8; 16 * 16 * 3], 16, 16, 0, 16),
         Err(strassen::Error::Config(_))
     ));
-    assert!(matches!(
-        prepare_moss_control_rgb(&[0u8; 10], 16, 16, 16, 16),
-        Err(strassen::Error::Config(_))
-    ));
+    assert!(matches!(prepare_moss_control_rgb(&[0u8; 10], 16, 16, 16, 16), Err(strassen::Error::Config(_))));
 }
 
 #[test]
@@ -804,32 +1004,12 @@ fn moss_edit_defaults_match_contract() {
 
 #[test]
 fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
-    // Owner decision (2026-12-18): MOSS-Image defaults to 4.0 MP.
-    assert_eq!(
-        resolve_moss_edit_dimensions(1024, 1024, None).unwrap(),
-        (2048, 2048)
-    );
-    assert_eq!(
-        resolve_moss_edit_dimensions(1920, 1080, None).unwrap(),
-        (2736, 1536)
-    );
-    assert_eq!(
-        resolve_moss_edit_dimensions(768, 1024, None).unwrap(),
-        (1776, 2368)
-    );
-    // Explicit 1.0 MP override still preserves aspect cleanly on 16px grid.
-    assert_eq!(
-        resolve_moss_edit_dimensions(1024, 1024, Some(1.0)).unwrap(),
-        (1024, 1024)
-    );
-    assert_eq!(
-        resolve_moss_edit_dimensions(1920, 1080, Some(1.0)).unwrap(),
-        (1360, 768)
-    );
-    assert_eq!(
-        resolve_moss_edit_dimensions(768, 1024, Some(1.0)).unwrap(),
-        (880, 1184)
-    );
+    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, None).unwrap(), (2048, 2048));
+    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, None).unwrap(), (2736, 1536));
+    assert_eq!(resolve_moss_edit_dimensions(768, 1024, None).unwrap(), (1776, 2368));
+    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, Some(1.0)).unwrap(), (1024, 1024));
+    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, Some(1.0)).unwrap(), (1360, 768));
+    assert_eq!(resolve_moss_edit_dimensions(768, 1024, Some(1.0)).unwrap(), (880, 1184));
     let (w2, h2) = resolve_moss_edit_dimensions(1024, 1024, Some(2.0)).unwrap();
     assert_eq!((w2, h2), (1456, 1456));
     assert!(w2 % 16 == 0 && h2 % 16 == 0);
@@ -841,9 +1021,8 @@ fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
     assert!(resolve_moss_edit_dimensions(512, 512, Some(f64::NAN)).is_err());
 }
 
-
 // ============================================================================
-// 6. MossImagePlugin Text Encode, CFG `encode_batch`, Taps & StepYieldGate Tests
+// 7. MossImagePlugin Text Encode, CFG `encode_batch`, Taps & StepYieldGate Tests
 // ============================================================================
 
 #[test]
@@ -907,9 +1086,8 @@ impl TextEncoderService for SyntheticMossTextEncoder {
 fn synthetic_moss_session() -> MossImageSession {
     let cfg = tiny_config(vec![1]);
     let engine = Engine::cpu(SmArch::Sm89);
-    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-    let transformer = MOSSImageTransformer::load(cfg, &loader).expect("load synthetic MOSS");
-    MossImageSession::from_transformer(engine, transformer, None)
+    MossImageSession::synthetic(engine, cfg, 42, DType::Bf16, None, false)
+        .expect("load synthetic MOSS")
 }
 
 #[test]
@@ -973,7 +1151,11 @@ fn moss_plugin_cfg_runs_single_batch_te_emits_taps_preempts_bit_identically_and_
             );
             assert_eq!(gate.stats().yield_count, 1);
         }
-        assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "CFG must encode pos+neg in one batch");
+        assert_eq!(
+            batch_calls.load(Ordering::Relaxed),
+            1,
+            "CFG must encode pos+neg in one batch"
+        );
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].artifact.width, 64);
         assert_eq!(emitted[0].artifact.height, 64);
@@ -986,12 +1168,20 @@ fn moss_plugin_cfg_runs_single_batch_te_emits_taps_preempts_bit_identically_and_
     assert!(matches!(out_base, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
     assert!(matches!(out_yield, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
     let tap_names: Vec<&str> = rep_base.taps.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(tap_names, vec!["text.hidden", "v.step0", "latent.final", "image"]);
+    assert_eq!(
+        tap_names,
+        vec!["text.hidden", "v.step0", "latent.final", "image"]
+    );
     let cmp = compare_against_oracle(&rep_base, &rep_yield, 0.9999, 60.0).unwrap();
-    assert!(cmp.passed, "StepYieldGate preemption must stay bit-identical: {cmp:?}");
-    assert_eq!(png_base, png_yield, "emitted PNG must be bit-identical across StepYieldGate yield");
+    assert!(
+        cmp.passed,
+        "StepYieldGate preemption must stay bit-identical: {cmp:?}"
+    );
+    assert_eq!(
+        png_base, png_yield,
+        "emitted PNG must be bit-identical across StepYieldGate yield"
+    );
 
-    // Verify clean cancellation while yielded returns `ModelError::Cancelled`.
     let sess = synthetic_moss_session();
     let cancel_gate = StepYieldGate::new_arc();
     let handle = cancel_gate.request_yield();
@@ -1068,18 +1258,16 @@ fn moss_plugin_single_image_schema_refuses_num_images_gt_1() {
 }
 
 #[test]
-fn moss_snapped_schedule_matches_python_reference() {
-    let sched = crate::MossSnappedSchedule::default();
-    let s8 = sched.sigmas(8);
-    let expected_8 = [
-        1.0, 0.968, 0.926, 0.871, 0.791, 0.671, 0.463, 0.024, 0.0,
-    ];
+fn moss_snapped_sampler_matches_python_reference() {
+    let sampler = MossSnappedSampler::default();
+    let s8 = sampler.sigmas(8);
+    let expected_8 = [1.0, 0.968, 0.926, 0.871, 0.791, 0.671, 0.463, 0.024, 0.0];
     assert_eq!(s8.len(), expected_8.len());
     for (i, &want) in expected_8.iter().enumerate() {
         assert!((s8[i] - want).abs() < 1e-6);
     }
 
-    let s50 = sched.sigmas(50);
+    let s50 = sampler.sigmas(50);
     let s50_fn = crate::moss_snapped_schedule(
         50,
         crate::MOSS_DEFAULT_TRAIN_TIMESTEPS,
@@ -1097,7 +1285,7 @@ fn moss_snapped_schedule_matches_python_reference() {
     assert_eq!(s50[50], 0.0);
     assert!(s50.windows(2).all(|w| w[0] > w[1]));
 
-    let t8 = sched.timesteps(8);
+    let t8 = sampler.timesteps(8);
     assert_eq!(t8.len(), 8);
     assert!((t8[0] - 1000.0).abs() < 1e-4);
     assert!((t8[7] - 24.0).abs() < 1e-4);

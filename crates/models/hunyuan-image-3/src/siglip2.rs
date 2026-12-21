@@ -1,25 +1,20 @@
 //! `SigLIP2-SO400M-NaFlex` vision encoder + `LightProjector` (`vision_aligner`) for
-//! `Hunyuan-Image-3`.
+//! `Hunyuan-Image-3` on `strassen::author::Net`.
 //!
 //! Strictly `#![forbid(unsafe_code)]`:
 //! - 27 encoder layers, `hidden_size = 1152`, `num_heads = 16`, `head_dim = 72`, `gelu_tanh` MLP.
 //! - Antialiased bilinear 2D positional embedding resize (`[16, 16] -> [h_p, w_p]` in FP32, matching
 //!   PyTorch `F.interpolate(..., mode="bilinear", align_corners=False, antialias=True)`).
-//! - Valid patches are strictly a contiguous prefix `0..h_p*w_p`, so attention narrows K/V to
+//! - Valid patches are strictly a contiguous prefix `0..h_p*w_p`, so attention slices K/V to
 //!   `0..valid_len` with zero 4D mask kernel (bit-identical to `-inf` padding mask).
-//! - Stage-scoped `PinnedModule` loaded only when reference pictures are supplied.
 
-use strassen::nn::{
-    Attention, AttnSpec, LayerNorm, Linear, UlyssesMode, add_in_place, gelu, gelu_tanh,
-};
-use strassen::ctx::StepCtx;
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
-use strassen::{Error, Result};
+use strassen::author::{AuthorResult, Net, WeightResolver};
+use strassen::exec::{AttentionMask, AttentionParams, OpGraph, TensorDesc};
+use strassen::{DType, Error, Result};
 
 use crate::config::{LightProjectorConfig, Siglip2Config};
 
-/// Preprocessed SigLIP2 NaFlex patch tensor ready for [`Siglip2VisionTower::forward`].
+/// Preprocessed SigLIP2 NaFlex patch tensor ready for [`record_siglip2_vision_graph`].
 #[derive(Debug, Clone)]
 pub struct Siglip2PreprocessedImage {
     /// Flattened patches of shape `[max_num_patches, 3 * patch_size * patch_size]` in FP32,
@@ -57,7 +52,6 @@ pub fn na_flex_patch_grid(
     let p = patch_size.max(1) as f64;
     let max_p = max_num_patches.max(1) as f64;
 
-    // Binary search largest scale factor `s` such that floor(h*s/p) * floor(w*s/p) <= max_p.
     let mut lo = 0.0f64;
     let mut hi = (max_p.sqrt() * p / h.min(w)).max(1.0) * 2.0;
     for _ in 0..64 {
@@ -97,11 +91,11 @@ pub fn preprocess_siglip2_image(
             rgb.len()
         )));
     }
-    let (h_p, w_p) = na_flex_patch_grid(orig_height, orig_width, cfg.patch_size, cfg.max_num_patches);
+    let (h_p, w_p) =
+        na_flex_patch_grid(orig_height, orig_width, cfg.patch_size, cfg.max_num_patches);
     let target_h = h_p * cfg.patch_size;
     let target_w = w_p * cfg.patch_size;
 
-    // Convert HWC u8 -> CHW f32 in [-1, 1] and resize via antialiased bilinear.
     let mut chw = vec![0.0f32; 3 * orig_height * orig_width];
     let hw_in = orig_height * orig_width;
     for y in 0..orig_height {
@@ -113,14 +107,7 @@ pub fn preprocess_siglip2_image(
             chw[2 * hw_in + pix] = (f32::from(rgb[idx + 2]) / 255.0 - 0.5) / 0.5;
         }
     }
-    let resized = resize_chw_bilinear_antialias(
-        &chw,
-        3,
-        orig_height,
-        orig_width,
-        target_h,
-        target_w,
-    );
+    let resized = resize_chw_bilinear_antialias(&chw, 3, orig_height, orig_width, target_h, target_w);
 
     // Patchify `[3, h_p*p, w_p*p]` -> `[max_num_patches, p*p*3]` in `[P, P, C]` order
     // (`[dy, dx, c]` per patch), matching HF `Siglip2ImageProcessorFast::convert_image_to_patches`.
@@ -204,7 +191,6 @@ pub fn resize_chw_bilinear_antialias(
     let y_weights = bilinear_aa_1d_weights(in_h, out_h);
     let x_weights = bilinear_aa_1d_weights(in_w, out_w);
 
-    // Horizontal pass: [C, in_h, out_w]
     let mut tmp = vec![0.0f32; channels * in_h * out_w];
     let in_plane = in_h * in_w;
     let tmp_plane = in_h * out_w;
@@ -226,7 +212,6 @@ pub fn resize_chw_bilinear_antialias(
         }
     }
 
-    // Vertical pass: [C, out_h, out_w]
     let mut out = vec![0.0f32; channels * out_h * out_w];
     for c in 0..channels {
         let t_base = c * tmp_plane;
@@ -273,7 +258,6 @@ pub fn resize_siglip2_pos_embed(
         )));
     }
 
-    // Transpose HWC -> CHW for 2D antialiased bilinear resize.
     let src_hw = src_h * src_w;
     let mut chw = vec![0.0f32; embed_dim * src_hw];
     for pos in 0..src_hw {
@@ -286,7 +270,6 @@ pub fn resize_siglip2_pos_embed(
     let resized_chw =
         resize_chw_bilinear_antialias(&chw, embed_dim, src_h, src_w, target_h, target_w);
 
-    // Transpose CHW -> [max_length, embed_dim] and pad tail with token 0.
     let mut out = vec![0.0f32; max_length * embed_dim];
     for pos in 0..valid_len {
         let dst = &mut out[pos * embed_dim..(pos + 1) * embed_dim];
@@ -303,230 +286,106 @@ pub fn resize_siglip2_pos_embed(
     Ok(out)
 }
 
-/// One `SigLIP2` Transformer encoder layer (`layer_norm1`, `self_attn`, `layer_norm2`, `mlp`).
-#[derive(Debug, Clone)]
-pub struct Siglip2EncoderLayer {
-    pub layer_norm1: LayerNorm,
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub out_proj: Linear,
-    pub layer_norm2: LayerNorm,
-    pub fc1: Linear,
-    pub fc2: Linear,
-    pub num_heads: usize,
-    pub head_dim: usize,
-}
+/// Record `SigLIP2-SO400M-NaFlex` vision encoder + `LightProjector` (`vision_aligner`) onto
+/// `strassen::author::Net`.
+///
+/// Inputs:
+/// - `pixel_values`: `[1, seq_len, patch_input_dim]`
+/// - `pos_embed`: `[1, seq_len, vit_cfg.hidden_size]` (already resized via [`resize_siglip2_pos_embed`])
+///
+/// Output: `[1, seq_len, aligner_cfg.n_embed]`.
+pub fn record_siglip2_vision_graph(
+    vit_cfg: &Siglip2Config,
+    aligner_cfg: &LightProjectorConfig,
+    seq_len: usize,
+    valid_len: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let valid_len = valid_len.min(seq_len).max(1);
+    let patch_dim = vit_cfg.patch_input_dim();
+    let d = vit_cfg.hidden_size;
+    let num_heads = vit_cfg.num_attention_heads;
+    let head_dim = vit_cfg.head_dim();
+    let inter = vit_cfg.intermediate_size;
+    let eps = vit_cfg.layer_norm_eps;
 
-impl Siglip2EncoderLayer {
-    pub fn load(wl: &WeightLoader, cfg: &Siglip2Config) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
-        let attn = wl.pp("self_attn");
-        let mlp = wl.pp("mlp");
-        Ok(Self {
-            layer_norm1: wl.layer_norm("layer_norm1", d, cfg.layer_norm_eps, true)?,
-            q_proj: attn.linear_bias_no_quant("q_proj", d, d)?,
-            k_proj: attn.linear_bias_no_quant("k_proj", d, d)?,
-            v_proj: attn.linear_bias_no_quant("v_proj", d, d)?,
-            out_proj: attn.linear_bias_no_quant("out_proj", d, d)?,
-            layer_norm2: wl.layer_norm("layer_norm2", d, cfg.layer_norm_eps, true)?,
-            fc1: mlp.linear_bias_no_quant("fc1", d, inter)?,
-            fc2: mlp.linear_bias_no_quant("fc2", inter, d)?,
-            num_heads: cfg.num_attention_heads,
-            head_dim: cfg.head_dim(),
-        })
-    }
+    let descs = [
+        (
+            "pixel_values",
+            TensorDesc::contiguous(vec![1, seq_len, patch_dim], dtype),
+        ),
+        (
+            "pos_embed",
+            TensorDesc::contiguous(vec![1, seq_len, d], dtype),
+        ),
+    ];
 
-    /// Forward one SigLIP2 encoder layer with valid-prefix attention (`k`/`v` narrowed to
-    /// `0..valid_len`, zero 4D mask kernel!).
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, valid_len: usize) -> Result<Tensor> {
-        let (b, seq_len, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let mut h = x.clone();
+    Net::record(&descs, resolver, |net, ins| {
+        let vm = net.sub("vision_model");
+        let patch_emb = vm
+            .sub("embeddings")
+            .linear_bias("patch_embedding", ins[0], d)?;
+        let mut hidden = vm.add(patch_emb, ins[1])?;
 
-        // Pre-norm self-attention with prefix-only K/V.
-        let attn_delta = ctx.scoped_out([b, seq_len, d], x.dtype(), |s, out| {
-            let xn = self.layer_norm1.forward(s, &h)?;
-            let q = self
-                .q_proj
-                .forward(s, &xn)?
-                .view([b, seq_len, self.num_heads, self.head_dim])?;
-            let k_full = self
-                .k_proj
-                .forward(s, &xn)?
-                .view([b, seq_len, self.num_heads, self.head_dim])?;
-            let v_full = self
-                .v_proj
-                .forward(s, &xn)?
-                .view([b, seq_len, self.num_heads, self.head_dim])?;
-            let k = k_full.narrow(1, 0, valid_len)?;
-            let v = v_full.narrow(1, 0, valid_len)?;
-            let attn = Attention::new(self.num_heads, self.head_dim).forward(
-                s,
-                &q,
-                &k,
-                &v,
-                AttnSpec::new()
-                    .with_ulysses(UlyssesMode::Disabled)
-                    .with_exact_layer(true),
-            )?;
-            let flat = attn.view([b, seq_len, d])?;
-            self.out_proj.forward_into(s, &flat, out)
-        })?;
-        add_in_place(ctx, &mut h, &attn_delta)?;
+        let attn_params = AttentionParams {
+            heads: num_heads,
+            kv_heads: num_heads,
+            head_dim,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
 
-        // Pre-norm MLP (`gelu_pytorch_tanh`).
-        let mlp_delta = ctx.scoped_out([b, seq_len, d], x.dtype(), |s, out| {
-            let xn = self.layer_norm2.forward(s, &h)?;
-            let up = self.fc1.forward(s, &xn)?;
-            let act = gelu_tanh(s, &up)?;
-            self.fc2.forward_into(s, &act, out)
-        })?;
-        add_in_place(ctx, &mut h, &mlp_delta)?;
-        Ok(h)
-    }
-}
+        let enc = vm.sub("encoder");
+        for i in 0..vit_cfg.num_hidden_layers {
+            hidden = enc.block(i, "layers", |blk| {
+                let xn1 = blk.layer_norm("layer_norm1", hidden, eps, true)?;
+                let attn = blk.sub("self_attn");
+                let q = attn.reshape(
+                    attn.linear_bias("q_proj", xn1, d)?,
+                    vec![1, seq_len, num_heads, head_dim],
+                )?;
+                let k_full = attn.reshape(
+                    attn.linear_bias("k_proj", xn1, d)?,
+                    vec![1, seq_len, num_heads, head_dim],
+                )?;
+                let v_full = attn.reshape(
+                    attn.linear_bias("v_proj", xn1, d)?,
+                    vec![1, seq_len, num_heads, head_dim],
+                )?;
+                let k = if valid_len < seq_len {
+                    attn.slice(k_full, 1, 0, valid_len)?
+                } else {
+                    k_full
+                };
+                let v = if valid_len < seq_len {
+                    attn.slice(v_full, 1, 0, valid_len)?
+                } else {
+                    v_full
+                };
+                let attn_out = attn.attention(q, k, v, attn_params)?;
+                let flat = attn.reshape(attn_out, vec![1, seq_len, d])?;
+                let attn_delta = attn.linear_bias("out_proj", flat, d)?;
+                let h = blk.add(hidden, attn_delta)?;
 
-/// `LightProjector` (`vision_aligner.layers.{0,2}`, exact `nn::gelu`).
-#[derive(Debug, Clone)]
-pub struct LightProjector {
-    pub layers: Vec<Linear>,
-}
-
-impl LightProjector {
-    pub fn load(wl: &WeightLoader, cfg: &LightProjectorConfig) -> Result<Self> {
-        let p = wl.pp("layers");
-        let mut layers = Vec::with_capacity(cfg.depth);
-        layers.push(p.linear_bias_no_quant("0", cfg.input_dim, cfg.n_embed)?);
-        for d in 1..cfg.depth {
-            layers.push(p.linear_bias_no_quant(&format!("{}", d * 2), cfg.n_embed, cfg.n_embed)?);
+                let xn2 = blk.layer_norm("layer_norm2", h, eps, true)?;
+                let mlp = blk.sub("mlp");
+                let up = mlp.linear_bias("fc1", xn2, inter)?;
+                let act = mlp.gelu(up)?;
+                let mlp_delta = mlp.linear_bias("fc2", act, d)?;
+                blk.add(h, mlp_delta)
+            })?;
         }
-        Ok(Self { layers })
-    }
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let mut h = self.layers[0].forward(ctx, x)?;
-        for layer in &self.layers[1..] {
-            let act = gelu(ctx, &h)?;
-            h = layer.forward(ctx, &act)?;
+        let normed = vm.layer_norm("post_layernorm", hidden, eps, true)?;
+
+        // LightProjector (`vision_aligner.layers.{0, 2, ...}` with exact `gelu_erf`).
+        let aligner = net.sub("vision_aligner").sub("layers");
+        let mut proj = aligner.linear_bias("0", normed, aligner_cfg.n_embed)?;
+        for depth_idx in 1..aligner_cfg.depth {
+            let act = aligner.gelu_erf(proj)?;
+            proj = aligner.linear_bias(&format!("{}", depth_idx * 2), act, aligner_cfg.n_embed)?;
         }
-        Ok(h)
-    }
-}
-
-/// Inner weights of `SigLIP2-SO400M-NaFlex` + `LightProjector` (wrapped in a stage-scoped
-/// [`PinnedModule`] so it is only pinned on GPU when reference pictures are present).
-#[derive(Debug, Clone)]
-pub struct Siglip2VisionInner {
-    pub config: Siglip2Config,
-    pub patch_embedding: Linear,
-    pub position_embedding: WeightTensor,
-    pub layers: Vec<Siglip2EncoderLayer>,
-    pub post_layernorm: LayerNorm,
-    pub aligner: LightProjector,
-}
-
-/// Stage-scoped `PinnedModule` holding the `SigLIP2-SO400M-NaFlex` vision encoder and
-/// `LightProjector` (`vision_model.*` + `vision_aligner.*`, 441 active keys).
-#[derive(Debug, Clone)]
-pub struct Siglip2VisionTower {
-    pub module: PinnedModule<Siglip2VisionInner>,
-}
-
-impl Siglip2VisionTower {
-    pub fn load(
-        wl: &WeightLoader,
-        vit_cfg: &Siglip2Config,
-        aligner_cfg: &LightProjectorConfig,
-    ) -> Result<Self> {
-        let module = wl.stage_group("hunyuan_vision_tower", |g| {
-            let vm = g.pp("vision_model");
-            let emb = vm.pp("embeddings");
-            let patch_embedding = emb.linear_bias_no_quant(
-                "patch_embedding",
-                vit_cfg.patch_input_dim(),
-                vit_cfg.hidden_size,
-            )?;
-            let position_embedding =
-                emb.tensor("position_embedding.weight", [vit_cfg.num_patches, vit_cfg.hidden_size])?;
-
-            let enc = vm.pp("encoder").pp("layers");
-            let mut layers = Vec::with_capacity(vit_cfg.num_hidden_layers);
-            for i in 0..vit_cfg.num_hidden_layers {
-                layers.push(Siglip2EncoderLayer::load(&enc.pp(i.to_string()), vit_cfg)?);
-            }
-            let post_layernorm =
-                vm.layer_norm("post_layernorm", vit_cfg.hidden_size, vit_cfg.layer_norm_eps, true)?;
-            let aligner = LightProjector::load(&g.pp("vision_aligner"), aligner_cfg)?;
-            Ok(Siglip2VisionInner {
-                config: vit_cfg.clone(),
-                patch_embedding,
-                position_embedding,
-                layers,
-                post_layernorm,
-                aligner,
-            })
-        })?;
-        Ok(Self { module })
-    }
-
-    /// Encode one preprocessed reference image into projected transformer tokens
-    /// `[1, max_num_patches, aligner.n_embed]` (BF16).
-    pub fn encode_image(
-        &self,
-        ctx: &StepCtx,
-        img: &Siglip2PreprocessedImage,
-    ) -> Result<Tensor> {
-        self.module.with_pinned(ctx, |inner| {
-            let cfg = &inner.config;
-            let seq_len = img.max_num_patches;
-            let valid_len = img.valid_len().min(seq_len).max(1);
-            let patch_dim = cfg.patch_input_dim();
-
-            let px = ctx.from_host_f32_as_bf16(&img.pixel_values, [1, seq_len, patch_dim])?;
-            let mut hidden = inner.patch_embedding.forward(ctx, &px)?;
-
-            // Read position_embedding `[num_patches, hidden_size]` as FP32 (tiny 1.1 MB), resize
-            // via FP32 antialiased bilinear to `[h_p, w_p]` + pad to `seq_len`, upload BF16 & add.
-            let pos_host = ctx.to_host_f32(inner.position_embedding.as_tensor())?;
-            let src_side = cfg.pos_grid_side();
-            let resized_pos = resize_siglip2_pos_embed(
-                &pos_host,
-                src_side,
-                src_side,
-                cfg.hidden_size,
-                img.token_height,
-                img.token_width,
-                seq_len,
-            )?;
-            let pos_t = ctx.from_host_f32_as_bf16(&resized_pos, [1, seq_len, cfg.hidden_size])?;
-            add_in_place(ctx, &mut hidden, &pos_t)?;
-
-            for layer in &inner.layers {
-                hidden = layer.forward(ctx, &hidden, valid_len)?;
-            }
-            let normed = inner.post_layernorm.forward(ctx, &hidden)?;
-            inner.aligner.forward(ctx, &normed)
-        })
-    }
-
-    /// Encode raw RGB bytes `(width, height)` end-to-end into `[1, max_num_patches, n_embed]` BF16
-    /// plus its `(token_height, token_width)`.
-    pub fn encode_rgb(
-        &self,
-        ctx: &StepCtx,
-        rgb: &[u8],
-        width: usize,
-        height: usize,
-    ) -> Result<(Tensor, Siglip2PreprocessedImage)> {
-        let prep = preprocess_siglip2_image(rgb, width, height, &self.module.config)?;
-        let embeds = self.encode_image(ctx, &prep)?;
-        Ok((embeds, prep))
-    }
-
-    /// Declare `DType::Bf16` helper for tests.
-    #[allow(dead_code)]
-    pub(crate) fn output_dtype() -> DType {
-        DType::Bf16
-    }
+        Ok(proj)
+    })
 }

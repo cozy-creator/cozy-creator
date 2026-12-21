@@ -1,17 +1,61 @@
 //! Image latent adapters (`UNetDown` / `patch_embed`, `UNetUp` / `final_layer`) and sinusoidal
-//! `TimestepEmbedder` (**GELU**, not SiLU) for `Hunyuan-Image-3`.
+//! `TimestepEmbedder` (**exact GELU**, not SiLU) for `Hunyuan-Image-3` on `strassen::author::Net`.
 //!
-//! Strictly `#![forbid(unsafe_code)]`.
+//! Strictly `#![forbid(unsafe_code)]`, zero `Permute`, strict equal-shape elementwise ops
+//! (`#5324`), and exact F32 Adaptive-GroupNorm (`out_norm(h) * (1 + scale) + shift`, `#5356`).
 
-use strassen::nn::{
-    Conv2d, Conv2dConfig, GroupNorm, Linear, add_in_place, affine_modulate, contiguous, gelu, silu,
-};
-use strassen::ctx::StepCtx;
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader};
-use strassen::{Error, Result};
+use strassen::author::{AuthorError, AuthorResult, BiasMode, Net, Value, WeightResolver};
+use strassen::exec::{OpGraph, TensorDesc};
+use strassen::DType;
 
 use crate::config::HunyuanImage3Config;
+
+/// Sinusoidal timestep embedding frequency dimension (`modeling_hunyuan_image_3.py`).
+pub const TIMESTEP_FREQ_DIM: usize = 256;
+
+/// Default sinusoidal max period (`10000.0`).
+pub const TIMESTEP_MAX_PERIOD: f64 = 10_000.0;
+
+/// Single FP32 `1.0` scalar byte slice (`[1] F32`) used for exact F32 `1 + scale` AdaGN.
+pub fn one_f32_bytes() -> Vec<u8> {
+    1.0_f32.to_le_bytes().to_vec()
+}
+
+/// Repeat `x` along `axis` `count` times via `O(log2(count))` binary doubling (`Net::concat`)
+/// so every binary elementwise op receives strictly equal shapes (`#5324`).
+pub(crate) fn repeat_axis<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    axis: usize,
+    count: usize,
+) -> AuthorResult<Value<'p>> {
+    if count == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "repeat_axis".to_owned(),
+            detail: "repeat_axis requires count >= 1".to_owned(),
+        });
+    }
+    if count == 1 {
+        return Ok(x);
+    }
+    let mut parts = Vec::new();
+    let mut cur = x;
+    let mut rem = count;
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], axis)?;
+        }
+    }
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, axis)
+    }
+}
 
 /// Sinusoidal timestep embedding matching `modeling_hunyuan_image_3.py::timestep_embedding`
 /// (`[cos(t * freqs), sin(t * freqs)]`, `dim = 256`, `max_period = 10000`).
@@ -34,292 +78,357 @@ pub fn sinusoidal_timestep_embedding(timesteps: &[f32], dim: usize, max_period: 
     out
 }
 
-/// Scalar timestep / guidance embedder (`256 -> hidden_size -> hidden_size` with **exact GELU**).
-#[derive(Debug, Clone)]
-pub struct TimestepEmbedder {
-    pub mlp_0: Linear,
-    pub mlp_2: Linear,
-    pub frequency_embedding_size: usize,
-    pub max_period: f64,
-}
-
-impl TimestepEmbedder {
-    pub fn load(wl: &WeightLoader, hidden_size: usize) -> Result<Self> {
-        let freq_dim = 256;
-        let mlp = wl.pp("mlp");
-        Ok(Self {
-            mlp_0: mlp.linear_bias_no_quant("0", freq_dim, hidden_size)?,
-            mlp_2: mlp.linear_bias_no_quant("2", hidden_size, hidden_size)?,
-            frequency_embedding_size: freq_dim,
-            max_period: 10_000.0,
-        })
-    }
-
-    /// Embed scalar timesteps `&[f32]` of length `B` into `[B, hidden_size]` BF16.
-    pub fn forward_scalars(&self, ctx: &StepCtx, timesteps: &[f32]) -> Result<Tensor> {
-        let freq = sinusoidal_timestep_embedding(
-            timesteps,
-            self.frequency_embedding_size,
-            self.max_period,
-        );
-        let x = ctx.from_host_f32_as_bf16(&freq, [timesteps.len(), self.frequency_embedding_size])?;
-        let h = self.mlp_0.forward(ctx, &x)?;
-        let h = gelu(ctx, &h)?;
-        self.mlp_2.forward(ctx, &h)
-    }
-}
-
-/// 2D Adaptive-GroupNorm residual block used inside `UNetDown` (`patch_embed`) and `UNetUp`
-/// (`final_layer`).
-#[derive(Debug, Clone)]
-pub struct UnetResBlock2d {
-    pub in_norm: GroupNorm,
-    pub in_conv: Conv2d,
-    pub emb_proj: Linear,
-    pub out_norm: GroupNorm,
-    pub out_conv: Conv2d,
-    pub skip_connection: Option<Conv2d>,
-    pub out_channels: usize,
-}
-
-impl UnetResBlock2d {
-    pub fn load(
-        wl: &WeightLoader,
-        in_channels: usize,
-        emb_channels: usize,
-        out_channels: usize,
-    ) -> Result<Self> {
-        let in_groups = 32.min(in_channels);
-        let out_groups = 32.min(out_channels);
-        let in_layers = wl.pp("in_layers");
-        let emb_layers = wl.pp("emb_layers");
-        let out_layers = wl.pp("out_layers");
-
-        let in_norm = in_layers.group_norm("0", in_groups, in_channels, 1e-5)?;
-        let in_conv = in_layers.conv2d(
-            "2",
-            Conv2dConfig::new(in_channels, out_channels, (3, 3)).with_padding((1, 1)),
-        )?;
-        let emb_proj = emb_layers.linear_bias_no_quant("1", emb_channels, 2 * out_channels)?;
-        let out_norm = out_layers.group_norm("0", out_groups, out_channels, 1e-5)?;
-        let out_conv = out_layers.conv2d(
-            "3",
-            Conv2dConfig::new(out_channels, out_channels, (3, 3)).with_padding((1, 1)),
-        )?;
-        let skip_connection = if in_channels != out_channels {
-            Some(wl.conv2d(
-                "skip_connection",
-                Conv2dConfig::new(in_channels, out_channels, (1, 1)),
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            in_norm,
-            in_conv,
-            emb_proj,
-            out_norm,
-            out_conv,
-            skip_connection,
-            out_channels,
-        })
-    }
-
-    /// Forward `[B, C_in, H, W]` with timestep embedding `emb` (`[B, emb_channels]`) -> `[B, C_out, H, W]`.
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, emb: &Tensor) -> Result<Tensor> {
-        let (b, _c_in, h_sp, w_sp) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-        let mut h = self.in_norm.forward(ctx, x)?;
-        h = silu(ctx, &h)?;
-        h = self.in_conv.forward(ctx, &h)?;
-
-        // emb_layers: SiLU -> Linear(emb_channels -> 2 * out_channels) -> chunk(scale, shift)
-        let emb_act = silu(ctx, emb)?;
-        let emb_out = self.emb_proj.forward(ctx, &emb_act)?;
-        let chunks = emb_out.chunk(2, 1)?;
-        let scale = chunks[0].contiguous(ctx)?;
-        let shift = chunks[1].contiguous(ctx)?;
-
-        // Adaptive GroupNorm: `out_norm(h) * (1 + scale) + shift`
-        let h_norm = self.out_norm.forward(ctx, &h)?;
-        let h_nhwc = h_norm
-            .permute(&[0, 2, 3, 1])?
-            .contiguous(ctx)?
-            .view([b, h_sp * w_sp, self.out_channels])?;
-        let h_mod = affine_modulate(ctx, &h_nhwc, &shift, &scale)?;
-        let h_nchw = h_mod
-            .view([b, h_sp, w_sp, self.out_channels])?
-            .permute(&[0, 3, 1, 2])?
-            .contiguous(ctx)?;
-
-        let h_act = silu(ctx, &h_nchw)?;
-        let mut h_out = self.out_conv.forward(ctx, &h_act)?;
-
-        let skip = match &self.skip_connection {
-            Some(sc) => sc.forward(ctx, x)?,
-            None => x.clone(),
-        };
-        add_in_place(ctx, &mut h_out, &skip)?;
-        Ok(h_out)
-    }
-}
-
-/// `UNetDown` (`patch_embed`, `patch_size = 1`): `Conv2d(32 -> 1024)` + `ResBlock(1024 -> 4096)`.
-#[derive(Debug, Clone)]
-pub struct UNetDown {
-    pub conv_in: Conv2d,
-    pub res_block: UnetResBlock2d,
-}
-
-impl UNetDown {
-    pub fn load(
-        wl: &WeightLoader,
-        in_channels: usize,
-        emb_channels: usize,
-        hidden_channels: usize,
-        out_channels: usize,
-    ) -> Result<Self> {
-        let m = wl.pp("model");
-        let conv_in = m.conv2d(
-            "0",
-            Conv2dConfig::new(in_channels, hidden_channels, (3, 3)).with_padding((1, 1)),
-        )?;
-        let res_block =
-            UnetResBlock2d::load(&m.pp("1"), hidden_channels, emb_channels, out_channels)?;
-        Ok(Self { conv_in, res_block })
-    }
-
-    /// Forward `[B, C_lat, H, W]` + `t_emb [B, D]` -> `([B, H*W, D], H, W)`.
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, t_emb: &Tensor) -> Result<(Tensor, usize, usize)> {
-        let (b, _, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-        let h0 = self.conv_in.forward(ctx, x)?;
-        let h1 = self.res_block.forward(ctx, &h0, t_emb)?;
-        let out_c = h1.dim(1)?;
-        let tokens = h1
-            .permute(&[0, 2, 3, 1])?
-            .contiguous(ctx)?
-            .view([b, h * w, out_c])?;
-        Ok((tokens, h, w))
-    }
-}
-
-/// `UNetUp` (`final_layer`, `patch_size = 1`, `out_norm = true`):
-/// `ResBlock(4096 -> 1024)` + `GroupNorm(32, 1024) -> SiLU -> Conv2d(1024 -> 32)`.
-#[derive(Debug, Clone)]
-pub struct UNetUp {
-    pub res_block: UnetResBlock2d,
-    pub out_norm: GroupNorm,
-    pub out_conv: Conv2d,
-}
-
-impl UNetUp {
-    pub fn load(
-        wl: &WeightLoader,
-        in_channels: usize,
-        emb_channels: usize,
-        hidden_channels: usize,
-        out_channels: usize,
-    ) -> Result<Self> {
-        let m = wl.pp("model");
-        let res_block =
-            UnetResBlock2d::load(&m.pp("0"), in_channels, emb_channels, hidden_channels)?;
-        let out_groups = 32.min(hidden_channels);
-        let tail = m.pp("1");
-        let out_norm = tail.group_norm("0", out_groups, hidden_channels, 1e-5)?;
-        let out_conv = tail.conv2d(
-            "2",
-            Conv2dConfig::new(hidden_channels, out_channels, (3, 3)).with_padding((1, 1)),
-        )?;
-        Ok(Self {
-            res_block,
-            out_norm,
-            out_conv,
-        })
-    }
-
-    /// Forward `[B, H*W, D]` + `t_emb [B, D]` -> `[B, C_lat, H, W]`.
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        t_emb: &Tensor,
-        token_h: usize,
-        token_w: usize,
-    ) -> Result<Tensor> {
-        let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        if seq != token_h * token_w {
-            return Err(Error::Config(format!(
-                "UNetUp seq {seq} != token_h({token_h}) * token_w({token_w})"
-            )));
+/// Transpose dense `[B, C, H, W]` raw element bytes -> `[B, H * W, C]` without emitting an
+/// unbound `Permute` op on CUDA.
+pub(crate) fn transpose_bchw_to_blc_bytes(
+    src: &[u8],
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    let hw = h * w;
+    let mut out = vec![0u8; b * hw * c * elem_bytes];
+    for bi in 0..b {
+        for ci in 0..c {
+            let src_plane = (bi * c + ci) * hw;
+            for p in 0..hw {
+                let s_off = (src_plane + p) * elem_bytes;
+                let d_off = ((bi * hw + p) * c + ci) * elem_bytes;
+                out[d_off..d_off + elem_bytes].copy_from_slice(&src[s_off..s_off + elem_bytes]);
+            }
         }
-        let x_c = contiguous(ctx, x)?;
-        let x_nchw = x_c
-            .view([b, token_h, token_w, d])?
-            .permute(&[0, 3, 1, 2])?
-            .contiguous(ctx)?;
-        let h = self.res_block.forward(ctx, &x_nchw, t_emb)?;
-        let h = self.out_norm.forward(ctx, &h)?;
-        let h = silu(ctx, &h)?;
-        self.out_conv.forward(ctx, &h)
     }
+    out
 }
 
-/// Inner stage-scoped image head weights (`50` keys Distil / `42` keys Base).
-#[derive(Debug, Clone)]
-pub struct HunyuanImageHeadsInner {
-    pub patch_embed: UNetDown,
-    pub final_layer: UNetUp,
-    pub timestep_emb: TimestepEmbedder,
-    pub time_embed: TimestepEmbedder,
-    pub time_embed_2: TimestepEmbedder,
-    pub guidance_emb: Option<TimestepEmbedder>,
-    pub timestep_r_emb: Option<TimestepEmbedder>,
+/// Transpose dense `[B, H * W, C]` raw element bytes -> `[B, C, H, W]` without emitting an
+/// unbound `Permute` op on CUDA.
+pub(crate) fn transpose_blc_to_bchw_bytes(
+    src: &[u8],
+    b: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    let hw = h * w;
+    let mut out = vec![0u8; b * c * hw * elem_bytes];
+    for bi in 0..b {
+        for p in 0..hw {
+            let src_row = (bi * hw + p) * c;
+            for ci in 0..c {
+                let s_off = (src_row + ci) * elem_bytes;
+                let d_off = ((bi * c + ci) * hw + p) * elem_bytes;
+                out[d_off..d_off + elem_bytes].copy_from_slice(&src[s_off..s_off + elem_bytes]);
+            }
+        }
+    }
+    out
 }
 
-/// Stage-scoped `PinnedModule` holding `patch_embed`, `final_layer`, and timestep/guidance MLPs.
-#[derive(Debug, Clone)]
-pub struct HunyuanImageHeads {
-    pub module: PinnedModule<HunyuanImageHeadsInner>,
+/// Record `TimestepEmbedder` (`mlp.0 -> exact GELU(erf) -> mlp.2`) under `net.sub(name)`.
+pub fn timestep_embedder_net<'p>(
+    net: &Net<'p>,
+    name: &str,
+    freq_x: Value<'p>,
+    hidden_size: usize,
+) -> AuthorResult<Value<'p>> {
+    let mlp = net.sub(name).sub("mlp");
+    let h = mlp.linear_bias("0", freq_x, hidden_size)?;
+    let h = mlp.gelu_erf(h)?;
+    mlp.linear_bias("2", h, hidden_size)
 }
 
-impl HunyuanImageHeads {
-    pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config) -> Result<Self> {
-        let module = wl.pinned_group("hunyuan_image_heads", |g| {
-            let d = cfg.hidden_size;
-            let lat_c = cfg.vae.latent_channels;
-            let hid = cfg.patch_embed_hidden_dim;
+/// Record one 2D Adaptive-GroupNorm residual block (`UnetResBlock2d`) with exact F32 AdaGN
+/// (`out_norm(h) * (1 + scale) + shift`) and zero `Permute` ops.
+pub fn unet_res_block_2d_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    emb: Value<'p>,
+    one_f32: Value<'p>,
+    in_channels: usize,
+    out_channels: usize,
+) -> AuthorResult<Value<'p>> {
+    let x_shape = net.shape(x)?;
+    let x_dtype = net.dtype(x)?;
+    let (b, h_sp, w_sp) = (x_shape[0], x_shape[2], x_shape[3]);
+    let in_groups = 32.min(in_channels);
+    let out_groups = 32.min(out_channels);
 
-            let patch_embed = UNetDown::load(&g.pp("patch_embed"), lat_c, d, hid, d)?;
-            let final_layer = UNetUp::load(&g.pp("final_layer"), d, d, hid, lat_c)?;
-            let timestep_emb = TimestepEmbedder::load(&g.pp("timestep_emb"), d)?;
-            let time_embed = TimestepEmbedder::load(&g.pp("time_embed"), d)?;
-            let time_embed_2 = TimestepEmbedder::load(&g.pp("time_embed_2"), d)?;
+    let in_layers = net.sub("in_layers");
+    let h = in_layers.group_norm("0", x, in_groups, 1e-5)?;
+    let h = in_layers.silu(h)?;
+    let h = in_layers.conv2d_grouped(
+        "2",
+        h,
+        out_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
 
-            let guidance_emb = if cfg.cfg_distilled {
-                Some(TimestepEmbedder::load(&g.pp("guidance_emb"), d)?)
-            } else {
-                None
-            };
-            let timestep_r_emb = if cfg.use_meanflow {
-                Some(TimestepEmbedder::load(&g.pp("timestep_r_emb"), d)?)
-            } else {
-                None
-            };
+    let emb_layers = net.sub("emb_layers");
+    let emb_act = emb_layers.silu(emb)?;
+    let emb_out = emb_layers.linear_bias("1", emb_act, 2 * out_channels)?;
+    let scale = emb_layers.slice(emb_out, 1, 0, out_channels)?;
+    let shift = emb_layers.slice(emb_out, 1, out_channels, out_channels)?;
 
-            Ok(HunyuanImageHeadsInner {
-                patch_embed,
-                final_layer,
-                timestep_emb,
-                time_embed,
-                time_embed_2,
-                guidance_emb,
-                timestep_r_emb,
-            })
-        })?;
-        Ok(Self { module })
-    }
+    let out_layers = net.sub("out_layers");
+    let h_norm = out_layers.group_norm("0", h, out_groups, 1e-5)?;
 
-    #[allow(dead_code)]
-    pub(crate) fn output_dtype() -> DType {
-        DType::Bf16
-    }
+    // Exact F32 AdaGN directly in NCHW `[B, C_out, H, W]` with strict equal shapes (`#5324`/`#5356`).
+    let h_norm_f32 = out_layers.cast(h_norm, DType::F32)?;
+    let scale_f32 = out_layers.cast(scale, DType::F32)?;
+    let shift_f32 = out_layers.cast(shift, DType::F32)?;
+    let ones_bc = out_layers.reshape(
+        repeat_axis(&out_layers, one_f32, 0, b * out_channels)?,
+        vec![b, out_channels],
+    )?;
+    let one_plus_scale = out_layers.add(ones_bc, scale_f32)?;
+    let hw = h_sp * w_sp;
+    let one_plus_scale_4d = out_layers.reshape(
+        repeat_axis(
+            &out_layers,
+            out_layers.reshape(one_plus_scale, vec![b, out_channels, 1])?,
+            2,
+            hw,
+        )?,
+        vec![b, out_channels, h_sp, w_sp],
+    )?;
+    let shift_4d = out_layers.reshape(
+        repeat_axis(
+            &out_layers,
+            out_layers.reshape(shift_f32, vec![b, out_channels, 1])?,
+            2,
+            hw,
+        )?,
+        vec![b, out_channels, h_sp, w_sp],
+    )?;
+    let h_mod_f32 = out_layers.add(out_layers.mul(h_norm_f32, one_plus_scale_4d)?, shift_4d)?;
+    let h_mod = out_layers.cast(h_mod_f32, x_dtype)?;
+
+    let h_act = out_layers.silu(h_mod)?;
+    let h_out = out_layers.conv2d_grouped(
+        "3",
+        h_act,
+        out_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+
+    let skip = if in_channels != out_channels {
+        net.conv2d_grouped(
+            "skip_connection",
+            x,
+            out_channels,
+            [1, 1],
+            [1, 1],
+            [0, 0],
+            1,
+            BiasMode::Required,
+        )?
+    } else {
+        x
+    };
+    net.add(h_out, skip)
+}
+
+/// Record `UNetDown` (`patch_embed`, `patch_size = 1`): `Conv2d(32 -> 1024)` + `ResBlock(1024 -> 4096)`.
+/// Returns `[B, out_channels, H, W]`.
+pub fn unet_down_net<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    t_emb: Value<'p>,
+    one_f32: Value<'p>,
+    hidden_channels: usize,
+    out_channels: usize,
+) -> AuthorResult<Value<'p>> {
+    let m = net.sub("model");
+    let h0 = m.conv2d_grouped(
+        "0",
+        x,
+        hidden_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
+    unet_res_block_2d_net(&m.sub("1"), h0, t_emb, one_f32, hidden_channels, out_channels)
+}
+
+/// Record `UNetUp` (`final_layer`, `patch_size = 1`, `out_norm = true`):
+/// `ResBlock(4096 -> 1024)` + `GroupNorm(32, 1024) -> SiLU -> Conv2d(1024 -> 32)`.
+/// Takes and returns NCHW tensors.
+pub fn unet_up_net<'p>(
+    net: &Net<'p>,
+    x_nchw: Value<'p>,
+    t_emb: Value<'p>,
+    one_f32: Value<'p>,
+    in_channels: usize,
+    hidden_channels: usize,
+    out_channels: usize,
+) -> AuthorResult<Value<'p>> {
+    let m = net.sub("model");
+    let h = unet_res_block_2d_net(&m.sub("0"), x_nchw, t_emb, one_f32, in_channels, hidden_channels)?;
+    let tail = m.sub("1");
+    let h = tail.group_norm("0", h, 32.min(hidden_channels), 1e-5)?;
+    let h = tail.silu(h)?;
+    tail.conv2d_grouped(
+        "2",
+        h,
+        out_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )
+}
+
+/// Record a standalone `TimestepEmbedder` graph (`timestep_emb`, `guidance_emb`, `timestep_r_emb`).
+/// Input: `freq [B, 256]`. Output: `[B, hidden_size]`.
+pub fn record_timestep_embedder_graph(
+    name: &str,
+    batch: usize,
+    hidden_size: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [(
+        "freq",
+        TensorDesc::contiguous(vec![batch, TIMESTEP_FREQ_DIM], dtype),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        timestep_embedder_net(net, name, ins[0], hidden_size)
+    })
+}
+
+/// Record fused `time_embed + patch_embed` (`UNetDown`).
+/// Inputs: `[latents [B, C_lat, H, W], t_freq [B, 256], one_f32 [1]]`.
+/// Output: `[B, D, H, W]`.
+pub fn record_patch_embed_graph(
+    batch: usize,
+    h: usize,
+    w: usize,
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        (
+            "latents",
+            TensorDesc::contiguous(vec![batch, cfg.vae.latent_channels, h, w], dtype),
+        ),
+        (
+            "t_freq",
+            TensorDesc::contiguous(vec![batch, TIMESTEP_FREQ_DIM], dtype),
+        ),
+        ("one_f32", TensorDesc::contiguous(vec![1], DType::F32)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        let t_emb = timestep_embedder_net(net, "time_embed", ins[1], cfg.hidden_size)?;
+        unet_down_net(
+            &net.sub("patch_embed"),
+            ins[0],
+            t_emb,
+            ins[2],
+            cfg.patch_embed_hidden_dim,
+            cfg.hidden_size,
+        )
+    })
+}
+
+/// Record fused `time_embed_2 + final_layer` (`UNetUp`).
+/// Inputs: `[img_nchw [B, D, H, W], t_freq [B, 256], one_f32 [1]]`.
+/// Output: `[B, C_lat, H, W]`.
+pub fn record_final_layer_graph(
+    batch: usize,
+    h: usize,
+    w: usize,
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        (
+            "img_nchw",
+            TensorDesc::contiguous(vec![batch, cfg.hidden_size, h, w], dtype),
+        ),
+        (
+            "t_freq",
+            TensorDesc::contiguous(vec![batch, TIMESTEP_FREQ_DIM], dtype),
+        ),
+        ("one_f32", TensorDesc::contiguous(vec![1], DType::F32)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        let t_emb = timestep_embedder_net(net, "time_embed_2", ins[1], cfg.hidden_size)?;
+        unet_up_net(
+            &net.sub("final_layer"),
+            ins[0],
+            t_emb,
+            ins[2],
+            cfg.hidden_size,
+            cfg.patch_embed_hidden_dim,
+            cfg.vae.latent_channels,
+        )
+    })
+}
+
+/// Record all `hunyuan_image_heads` weights in one graph for single-source manifest derivation
+/// (`50` keys Distil / `42` keys Base).
+pub fn record_image_heads_manifest_graph(
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        (
+            "latents",
+            TensorDesc::contiguous(vec![1, cfg.vae.latent_channels, 2, 2], dtype),
+        ),
+        (
+            "t_freq",
+            TensorDesc::contiguous(vec![1, TIMESTEP_FREQ_DIM], dtype),
+        ),
+        ("one_f32", TensorDesc::contiguous(vec![1], DType::F32)),
+    ];
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let d = cfg.hidden_size;
+        let t1 = timestep_embedder_net(net, "time_embed", ins[1], d)?;
+        let t2 = timestep_embedder_net(net, "time_embed_2", ins[1], d)?;
+        let tt = timestep_embedder_net(net, "timestep_emb", ins[1], d)?;
+        let pe = unet_down_net(
+            &net.sub("patch_embed"),
+            ins[0],
+            t1,
+            ins[2],
+            cfg.patch_embed_hidden_dim,
+            d,
+        )?;
+        let fl = unet_up_net(
+            &net.sub("final_layer"),
+            pe,
+            t2,
+            ins[2],
+            d,
+            cfg.patch_embed_hidden_dim,
+            cfg.vae.latent_channels,
+        )?;
+        let mut outs = vec![fl, tt];
+        if cfg.cfg_distilled {
+            outs.push(timestep_embedder_net(net, "guidance_emb", ins[1], d)?);
+        }
+        if cfg.use_meanflow {
+            outs.push(timestep_embedder_net(net, "timestep_r_emb", ins[1], d)?);
+        }
+        Ok(outs)
+    })
 }

@@ -1,10 +1,11 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **`Hunyuan-Image-3`**
-//! (`_/hunyuan-image-3`, `cr-407` Wave 2B).
+//! Strassen [`ModelPlugin`] and warm [`ModelSession`] for **`Hunyuan-Image-3`**
+//! (`_/hunyuan-image-3`) backed by `strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Single-source-of-truth schema flattened directly from
 //! [`cozy_model_catalog::models::hunyuan_image_3`], compiled under `#![forbid(unsafe_code)]`,
 //! `#![deny(unused_variables)]`, and `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every
-//! advertised field is guaranteed to be consumed.
+//! advertised field is guaranteed to be consumed. Zero `#[cfg(feature = "cuda")]`, zero manual
+//! VRAM/graph/lane/reclaim plumbing.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -24,32 +25,26 @@ use cozy_plugin_spec::{
     StagedInputs, StagedMedia, TextArtifact,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::ctx::StepCtx;
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraSet, QuantPolicy, QuantPreference,
+};
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
+use strassen::exec::HardwareBudget;
 use strassen::tokenizer::Tokenizer;
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
-use strassen::DenoiseGeometry;
+use strassen::{DType, DenoiseGeometry, QuantLane};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_model::{NormalizedModelPlugin, decode_staged_image_rgb};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_model::{
-    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, WeightSlots,
+    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin,
+    PrepareMeta, PreparedInvocation, Result, RunCtx, VRAM_BUDGET_BYTES_RESOURCE_KEY,
+    VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots, decode_staged_image_rgb,
 };
-#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
-#[cfg(feature = "cuda")]
-use crate::config::COMPONENT_NAME;
 use crate::config::{
-    HUNYUAN_MAX_NEW_TOKENS, HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE, HUNYUAN_THINK_TOP_K,
-    HUNYUAN_THINK_TOP_P, HunyuanImage3Config, ResolutionGroup, default_guidance, default_steps,
-    resolve_hunyuan_image_3_size,
+    COMPONENT_NAME, HUNYUAN_MAX_NEW_TOKENS, HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE,
+    HUNYUAN_THINK_TOP_K, HUNYUAN_THINK_TOP_P, HunyuanImage3Config, ResolutionGroup,
+    default_guidance, default_steps, resolve_hunyuan_image_3_size,
 };
 use crate::pipeline::{
     HUNYUAN_HIRES_DISTIL_STEPS, HUNYUAN_HIRES_INSTRUCT_STEPS, HUNYUAN_HIRES_THRESHOLD_MP,
@@ -58,6 +53,71 @@ use crate::pipeline::{
 };
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Request Settings Validation (`#5355`: Loud Refusal of Unsupported Overrides)
+// ============================================================================
+
+fn validate_quant_policy_supported(policy: &QuantPolicy, act_dtype: DType) -> Result<()> {
+    let allowed_lane = match act_dtype {
+        DType::Bf16 => QuantLane::Bf16,
+        DType::Fp16 => QuantLane::Fp16,
+        _ => QuantLane::Bf16,
+    };
+    let pref_ok = match (policy.preference, act_dtype) {
+        (QuantPreference::Auto, _) => true,
+        (QuantPreference::ForceBf16, DType::Bf16) => true,
+        (QuantPreference::ForceFp16, DType::Fp16) => true,
+        _ => false,
+    };
+    let overrides_ok = policy
+        .layer_overrides
+        .values()
+        .all(|&lane| lane == allowed_lane);
+    if !pref_ok || !overrides_ok {
+        return Err(ModelError::InvalidInput(format!(
+            "Hunyuan-Image-3 strassen::author dense execution path cannot honor explicit quant policy {policy:?} on {act_dtype}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_request_settings(ctx: &RunCtx<'_>, act_dtype: DType) -> Result<()> {
+    if let Some(backend) = ctx.attention_backend()
+        && backend != AttentionBackend::Auto
+    {
+        return Err(ModelError::InvalidInput(format!(
+            "Hunyuan-Image-3 strassen::author selects attention kernels from the Strassen kernel table and cannot honor explicit attention backend {backend:?}"
+        )));
+    }
+    validate_quant_policy_supported(ctx.quant_policy(), act_dtype)?;
+    match ctx.profile() {
+        InferenceProfile::Exact | InferenceProfile::Quality => Ok(()),
+        other => Err(ModelError::InvalidInput(format!(
+            "Hunyuan-Image-3 strassen::author lossless execution path cannot honor explicit inference profile {other:?}"
+        ))),
+    }
+}
+
+fn build_hardware_budget(ctx: &RunCtx<'_>, steps: usize) -> HardwareBudget {
+    let vram_cap_bytes = ctx
+        .invoke_meta()
+        .vram_cap_bytes
+        .or_else(|| ctx.weights().resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+    let usable_vram_bytes = ctx
+        .weights()
+        .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .or_else(|| ctx.engine().mem_info().map(|(_, total)| total))
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: steps.max(1),
+        block_compute_ms_hint: 5.0,
+    }
+}
 
 // ============================================================================
 // Normalized Internal Request & Geometry / Edit-Aspect Resolution
@@ -77,10 +137,7 @@ struct NormalizedHunyuanRequest {
     prompt_text: String,
     pictures: Vec<PreparedPicture>,
     has_edit_target: bool,
-    /// Explicit target `(width, height)` when `aspect_ratio` was requested; `None` lets the model
-    /// pick its own size unless `has_edit_target` locks to picture 0.
     target_size: Option<(usize, usize)>,
-    /// Preview/telemetry canvas width & height (aligned to Pass-1/Pass-2 grid).
     planned_width: u32,
     planned_height: u32,
     aspect_ratio: Option<String>,
@@ -98,7 +155,8 @@ struct NormalizedHunyuanRequest {
 fn parse_direct_pictures(raw: Vec<Value>) -> Result<(Vec<PreparedPicture>, bool)> {
     if raw.len() > HUNYUAN_MAX_PICTURES {
         return Err(ModelError::InvalidInput(format!(
-            "Hunyuan-Image-3 supports at most {HUNYUAN_MAX_PICTURES} pictures (got {})", raw.len()
+            "Hunyuan-Image-3 supports at most {HUNYUAN_MAX_PICTURES} pictures (got {})",
+            raw.len()
         )));
     }
     let mut direct = PromptInput::default();
@@ -109,8 +167,11 @@ fn parse_direct_pictures(raw: Vec<Value>) -> Result<(Vec<PreparedPicture>, bool)
         let media = if let Value::Object(mut obj) = value {
             role = serde_json::from_value(obj.remove("role").unwrap_or(Value::Null))
                 .map_err(|e| ModelError::InvalidInput(format!("{field}.role: {e}")))?;
-            name = obj.remove("name").or_else(|| obj.remove("key"))
-                .and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            name = obj
+                .remove("name")
+                .or_else(|| obj.remove("key"))
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
             match obj.remove("image") {
                 Some(image) => StagedMedia::from_wire_value(&format!("{field}.image"), image)?,
                 None => StagedMedia::from_wire_value(&field, Value::Object(obj))?,
@@ -119,7 +180,11 @@ fn parse_direct_pictures(raw: Vec<Value>) -> Result<(Vec<PreparedPicture>, bool)
             StagedMedia::from_wire_value(&field, value)?
         };
         direct.references.push(cozy_plugin_spec::PromptReference {
-            name, role, media, description: None, placement_box: None,
+            name,
+            role,
+            media,
+            description: None,
+            placement_box: None,
         });
     }
     let (_, pictures, edit) = parse_prompt_pictures(direct)?;
@@ -134,8 +199,15 @@ fn parse_prompt_pictures(mut prompt: PromptInput) -> Result<(String, Vec<Prepare
         )));
     }
     let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
-    let pictures = prompt.references.into_iter().enumerate()
-        .map(|(i, r)| PreparedPicture { name: r.name, media: r.media, is_edit: i == 0 && edit })
+    let pictures = prompt
+        .references
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| PreparedPicture {
+            name: r.name,
+            media: r.media,
+            is_edit: i == 0 && edit,
+        })
         .collect();
     Ok((prompt.text, pictures, edit))
 }
@@ -369,7 +441,7 @@ fn consume_think_inputs(inputs: ThinkInput) -> Result<NormalizedHunyuanRequest> 
 
     let temp = match temperature {
         Some(t) => {
-            if !t.is_finite() || t < 0.0 || t > 10.0 {
+            if !t.is_finite() || !(0.0..=10.0).contains(&t) {
                 return Err(ModelError::InvalidInput(format!(
                     "`temperature` ({t}) must be finite and in 0.0..=10.0"
                 )));
@@ -476,81 +548,25 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build the structural [`GraphKey`] (`cr-416`) identifying a Hunyuan-Image-3 step geometry
-/// (mode, latent grid, text/ref prefix length, active LoRA epoch, and attention policy).
-#[allow(clippy::too_many_arguments)]
-pub fn build_hunyuan_graph_key(
-    instance_id: u64,
-    use_meanflow: bool,
-    cfg_distilled: bool,
-    prefix_tokens: usize,
-    gen_h: usize,
-    gen_w: usize,
-    ref_count: usize,
-    lora_epoch: u64,
-    attn_policy_hash: u64,
-) -> GraphKey {
-    let tag = if use_meanflow {
-        "meanflow_distil"
-    } else if cfg_distilled {
-        "cfg_distilled"
-    } else {
-        "instruct_cfg2"
-    };
-    let gen_tokens = gen_h.saturating_mul(gen_w);
-    let mut segs = vec![
-        RefSegmentMeta {
-            role_tag: 1,
-            token_len: prefix_tokens,
-            start_offset: 0,
-        },
-        RefSegmentMeta {
-            role_tag: 2u32.wrapping_add(ref_count as u32),
-            token_len: gen_tokens,
-            start_offset: prefix_tokens,
-        },
-    ];
-    if gen_h > 0 && gen_w > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: 0x4859_0000 | ((gen_h as u32) & 0xffff),
-            token_len: gen_w,
-            start_offset: 0,
-        });
-    }
-    let regime = ExecutionRegime::new(tag).with_segments(segs);
-    GraphKey::builder(0, 0)
-        .model_instance_id(instance_id)
-        .regime(&regime)
-        .lora_epoch(lora_epoch)
-        .attention_policy_hash(attn_policy_hash)
-        .build()
-}
-
 // ============================================================================
-// Warm ModelSession (Resident 83B MoE Pipeline)
+// Warm ModelSession (Resident `strassen::author` 83B MoE Pipeline)
 // ============================================================================
 
 /// Resident warm GPU/CPU session for `Hunyuan-Image-3`.
 ///
-/// Field declaration order is safety-critical: `pipeline` (which owns `ExpertBank` and all
-/// `PinnedModule` VMM regions) drops BEFORE `engine`.
+/// Field declaration order is safety-critical: `pipeline` (owning `CudaExecBackend`) drops
+/// BEFORE `engine`.
 pub struct HunyuanImage3Session {
     pub pipeline: HunyuanImage3Pipeline,
-    pub dit_lane: strassen::QuantLane,
     pub lora_epoch: u64,
     pub instance_id: u64,
     pub engine: Arc<Engine>,
 }
 
 impl HunyuanImage3Session {
-    pub fn new(
-        engine: Arc<Engine>,
-        pipeline: HunyuanImage3Pipeline,
-        dit_lane: strassen::QuantLane,
-    ) -> Self {
+    pub fn new(engine: Arc<Engine>, pipeline: HunyuanImage3Pipeline) -> Self {
         Self {
             pipeline,
-            dit_lane,
             lora_epoch: 0,
             instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,
@@ -571,7 +587,7 @@ impl ModelSession for HunyuanImage3Session {
     }
 
     fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
+        self.pipeline.release_ephemeral();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -580,16 +596,24 @@ impl ModelSession for HunyuanImage3Session {
 }
 
 // ============================================================================
-// HunyuanImage3Plugin (`ModelPlugin` on Strassen v1)
+// HunyuanImage3Plugin (`ModelPlugin` on `strassen::author`)
 // ============================================================================
 
-/// Strassen v1 [`ModelPlugin`] implementation for `_/hunyuan-image-3`.
-#[derive(Debug, Clone, Default)]
-pub struct HunyuanImage3Plugin;
+/// Strassen [`ModelPlugin`] implementation for `_/hunyuan-image-3`.
+#[derive(Debug, Clone)]
+pub struct HunyuanImage3Plugin {
+    use_graphs: bool,
+}
+
+impl Default for HunyuanImage3Plugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HunyuanImage3Plugin {
     pub fn new() -> Self {
-        Self
+        Self { use_graphs: true }
     }
 
     fn execute_normalized(
@@ -597,6 +621,7 @@ impl HunyuanImage3Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedHunyuanRequest,
     ) -> Result<ModelOutput> {
+        validate_request_settings(ctx, DType::Bf16)?;
         ctx.ensure_session::<HunyuanImage3Session>(self)?;
 
         let mut pictures = Vec::with_capacity(req.pictures.len());
@@ -623,48 +648,13 @@ impl HunyuanImage3Plugin {
             return Err(ModelError::Cancelled);
         }
 
-        let (dit_lane, session_loras, use_meanflow, cfg_distilled, lora_epoch, instance_id) = {
-            let sess = ctx.session_as_mut::<HunyuanImage3Session>()?;
-            (
-                sess.dit_lane,
-                sess.pipeline.loras().cloned(),
-                sess.pipeline.config.use_meanflow,
-                sess.pipeline.config.cfg_distilled,
-                sess.lora_epoch,
-                sess.instance_id,
-            )
-        };
-
         let engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let resolved_lane = quant_policy.resolve_lane("", dit_lane, engine.arch());
-        let mut attn_policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            engine.arch(),
-            resolved_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-        }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
-        let effective_loras = if !ctx.loras().is_empty() {
-            Some(Arc::clone(ctx.loras()))
-        } else {
-            session_loras
-        };
-
-        let mut step_ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024 * 1024)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_cancel(Arc::clone(ctx.cancellation()));
-        if let Some(ref loras) = effective_loras {
-            step_ctx = step_ctx.with_loras(Arc::clone(loras));
-        }
-
+        let cancel_token = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
+        let req_loras = (!ctx.loras().is_empty()).then(|| Arc::clone(ctx.loras()));
 
         if req.think_only {
+            let hw_budget = build_hardware_budget(ctx, 1);
             ctx.set_stage("thinking");
             let max_toks = req.max_new_tokens;
             let mut progress_steps = 0usize;
@@ -675,35 +665,44 @@ impl HunyuanImage3Plugin {
                     .ok_or_else(|| {
                         ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
                     })?;
+                let prev_loras = sess.pipeline.loras();
+                if let Some(ref loras) = req_loras {
+                    sess.pipeline.set_loras(Some(Arc::clone(loras)));
+                }
+                sess.pipeline.set_hardware_budget(hw_budget);
+                sess.pipeline.set_cancel_token(Arc::clone(&cancel_token));
                 sess.pipeline.set_yield_gate(yield_gate);
 
-                let refs = sess
-                    .pipeline
-                    .encode_references(&step_ctx, &pictures, req.seed)?;
-                step_ctx.begin_step();
-                let pick_size = req.target_size.is_none() && !req.has_edit_target;
-                let (cot, picked_size, _stats) = sess.pipeline.think_with_sampling(
-                    &step_ctx,
-                    &req.prompt_text,
-                    &refs,
-                    req.seed,
-                    pick_size,
-                    max_toks,
-                    req.thinking,
-                    req.temperature,
-                    HUNYUAN_THINK_TOP_K,
-                    req.top_p,
-                    |tok_idx| {
-                        progress_steps = tok_idx + 1;
-                        if tok_idx.is_multiple_of(16) {
-                            sink.on_progress(progress_steps, max_toks.max(progress_steps), None);
-                        }
-                    },
-                )?;
-                let mut peak = step_ctx.telemetry().scratch_high_water_bytes as u64;
-                if let Some((used, _)) = engine.mem_info() {
-                    peak = peak.max(used);
+                let refs_res = sess.pipeline.encode_references(&pictures, req.seed);
+                let think_res = refs_res.and_then(|refs| {
+                    let pick_size = req.target_size.is_none() && !req.has_edit_target;
+                    sess.pipeline.think_with_sampling(
+                        &req.prompt_text,
+                        &refs,
+                        req.seed,
+                        pick_size,
+                        max_toks,
+                        req.thinking,
+                        req.temperature,
+                        HUNYUAN_THINK_TOP_K,
+                        req.top_p,
+                        |tok_idx| {
+                            progress_steps = tok_idx + 1;
+                            if tok_idx.is_multiple_of(16) {
+                                sink.on_progress(
+                                    progress_steps,
+                                    max_toks.max(progress_steps),
+                                    None,
+                                );
+                            }
+                        },
+                    )
+                });
+                if req_loras.is_some() {
+                    sess.pipeline.set_loras(prev_loras);
                 }
+                let (cot, picked_size, _stats) = think_res?;
+                let peak = engine.mem_info().map_or(0, |(used, _)| used);
                 (cot, picked_size, peak)
             };
 
@@ -732,6 +731,10 @@ impl HunyuanImage3Plugin {
         }
 
         // Paint path (`generate`, `generate_turbo`, `image`).
+        let use_meanflow = {
+            let sess = ctx.session_as_mut::<HunyuanImage3Session>()?;
+            sess.pipeline.config.use_meanflow
+        };
         let first_pic_dims = pictures
             .first()
             .map(|p| (p.width as u32, p.height as u32));
@@ -756,20 +759,7 @@ impl HunyuanImage3Plugin {
             };
         let planned_total_steps = req.steps.max(1) + extra_hires_steps;
         engine.set_planned_denoise_steps(Some(planned_total_steps));
-
-        let key_h = (req.planned_height as usize) / 16;
-        let key_w = (req.planned_width as usize) / 16;
-        let _step_graph_key = build_hunyuan_graph_key(
-            instance_id,
-            use_meanflow,
-            cfg_distilled,
-            req.prompt_text.len(),
-            key_h,
-            key_w,
-            pictures.len(),
-            lora_epoch,
-            attn_policy_hash,
-        );
+        let hw_budget = build_hardware_budget(ctx, planned_total_steps);
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -799,10 +789,16 @@ impl HunyuanImage3Plugin {
                 .ok_or_else(|| {
                     ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
                 })?;
+            let prev_loras = sess.pipeline.loras();
+            if let Some(ref loras) = req_loras {
+                sess.pipeline.set_loras(Some(Arc::clone(loras)));
+            }
+            sess.pipeline.set_hardware_budget(hw_budget);
+            sess.pipeline.set_cancel_token(Arc::clone(&cancel_token));
             sess.pipeline.set_yield_gate(yield_gate);
+
             let sink_cell = std::cell::RefCell::new(sink);
-            sess.pipeline.generate_image_with_taps(
-                &step_ctx,
+            let res = sess.pipeline.generate_image_with_taps(
                 &opts,
                 parity_taps.as_mut(),
                 |tok_idx| {
@@ -817,17 +813,18 @@ impl HunyuanImage3Plugin {
                     s.on_stage("generating image");
                     s.on_progress(step_idx + 1, total.max(step_idx + 1), None);
                 },
-            )?
+            );
+            if req_loras.is_some() {
+                sess.pipeline.set_loras(prev_loras);
+            }
+            res?
         };
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         let rewritten_prompt = (out.cot.is_some() && !out.caption.is_empty()).then_some(out.caption);
-        let mut peak_vram_bytes = step_ctx.telemetry().scratch_high_water_bytes as u64;
-        if let Some((used, _)) = engine.mem_info() {
-            peak_vram_bytes = peak_vram_bytes.max(used);
-        }
+        let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
 
         if let Some(taps) = parity_taps {
             if let Some((shape, vals)) = taps.v_step0 {
@@ -843,8 +840,13 @@ impl HunyuanImage3Plugin {
         ctx.set_stage("decoding");
         let final_prompt = rewritten_prompt.unwrap_or(req.prompt_text);
         let artifact = strassen_model::emit_rgb8_image(
-            ctx, &out.rgb, out_w, out_h, ImageFormat::Webp,
-            Some(req.seed), Some(final_prompt.clone()),
+            ctx,
+            &out.rgb,
+            out_w,
+            out_h,
+            ImageFormat::Webp,
+            Some(req.seed),
+            Some(final_prompt.clone()),
         )?;
         ctx.progress(1, 1);
 
@@ -875,53 +877,41 @@ impl ModelPlugin for HunyuanImage3Plugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        let (pipeline, dit_lane) = if let Some(ckpt) =
-            weights.checkpoint("transformer").or_else(|| weights.checkpoint("model"))
+        let quant_policy = weights.quant_policy();
+        validate_quant_policy_supported(&quant_policy, DType::Bf16)?;
+
+        let pipeline = if let Some(ckpt) = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(feature = "cuda")]
-            {
-                let comp = ckpt
-                    .component(COMPONENT_NAME)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let cfg = HunyuanImage3Config::from_component(comp)?;
-                let tokenizer = load_checkpoint_tokenizer(ckpt, weights)?;
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                let loader = open_component_loader(
-                    &engine,
-                    ckpt,
-                    COMPONENT_NAME,
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 1024 * 1024 * 1024);
-                let dit_lane = loader.dominant_lane();
-                let pipeline = HunyuanImage3Pipeline::load(&loader, &cfg)?
-                    .with_tokenizer(tokenizer)?
-                    .with_engine(Arc::clone(&engine));
-                (pipeline, dit_lane)
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = ckpt;
-                return Err(ModelError::Execution(
-                    "Hunyuan-Image-3 live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
-                ));
-            }
-        } else if let Some(loader) = weights.loader("transformer").or_else(|| weights.loader("model")) {
+            let comp_name = weights
+                .component_name("transformer")
+                .or_else(|| weights.component_name("model"))
+                .unwrap_or(COMPONENT_NAME);
+            let tokenizer = load_checkpoint_tokenizer(ckpt, weights)?;
+            HunyuanImage3Pipeline::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(ckpt),
+                comp_name,
+                DType::Bf16,
+                self.use_graphs,
+            )?
+            .with_tokenizer(tokenizer)?
+        } else if let Some(loader) = weights
+            .loader("transformer")
+            .or_else(|| weights.loader("model"))
+        {
             let cfg = weights
                 .resource::<HunyuanImage3Config>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(HunyuanImage3Config::distil);
-            let dit_lane = loader.dominant_lane();
-            let mut pipeline = HunyuanImage3Pipeline::load(loader, &cfg)?
-                .with_engine(Arc::clone(&engine));
+            let seed = loader.synthetic_seed().unwrap_or(42);
+            let mut pipeline =
+                HunyuanImage3Pipeline::synthetic(Arc::clone(&engine), cfg, DType::Bf16, seed)?;
             if let Some(tok) = weights.resource::<Tokenizer>("tokenizer") {
                 pipeline = pipeline.with_tokenizer((*tok).clone())?;
             }
-            (pipeline, dit_lane)
+            pipeline
         } else {
             return Err(ModelError::Weights(
                 "Hunyuan-Image-3 requires `transformer` or `model` checkpoint / WeightLoader slot"
@@ -929,7 +919,7 @@ impl ModelPlugin for HunyuanImage3Plugin {
             ));
         };
 
-        Ok(Box::new(HunyuanImage3Session::new(engine, pipeline, dit_lane)))
+        Ok(Box::new(HunyuanImage3Session::new(engine, pipeline)))
     }
 
     fn prepare(
@@ -1010,7 +1000,6 @@ impl ModelPlugin for HunyuanImage3Plugin {
 
 /// Read the checkpoint's embedded `tokenizer.json` asset bytes (checking `model` first, then
 /// any component in the checkpoint, or a host-bound `"tokenizer"` resource).
-#[cfg(feature = "cuda")]
 fn load_checkpoint_tokenizer(checkpoint: &Checkpoint, weights: &WeightSlots) -> Result<Tokenizer> {
     if let Ok(comp) = checkpoint.component(COMPONENT_NAME) {
         for asset_name in comp.assets.keys() {
@@ -1053,18 +1042,6 @@ fn reduced_ratio_string(width: usize, height: usize) -> Option<String> {
     Some(format!("{}:{}", width / a, height / a))
 }
 
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,10 +1060,19 @@ mod tests {
         let (direct, direct_edited) = parse_direct_pictures(raw).unwrap();
         assert!(edited && direct_edited);
         for pictures in [direct, from_prompt] {
-            assert_eq!(pictures.iter().map(|p| p.media.id()).collect::<Vec<_>>(), ["b","a","c"]);
+            assert_eq!(
+                pictures.iter().map(|p| p.media.id()).collect::<Vec<_>>(),
+                ["b", "a", "c"]
+            );
             assert!(pictures[0].is_edit && !pictures[1].is_edit && !pictures[2].is_edit);
         }
-        assert!(parse_direct_pictures(vec![json!({"role":"edit","image":"a"}), json!({"role":"edit","image":"b"})]).is_err());
+        assert!(
+            parse_direct_pictures(vec![
+                json!({"role":"edit","image":"a"}),
+                json!({"role":"edit","image":"b"})
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1119,7 +1105,6 @@ mod tests {
         let plugin = HunyuanImage3Plugin::new();
         let meta = PrepareMeta::default();
 
-        // Default 4.0 MP (`2048x2048`), 8 steps on generate_turbo, 50 on generate.
         let prep_turbo = plugin
             .prepare("generate_turbo", json!({"prompt": "A paper boat"}), &meta)
             .unwrap();
@@ -1141,19 +1126,22 @@ mod tests {
         assert_eq!(prep_base.features["steps"], json!(50));
         assert!(!prep_base.turbo);
 
-        // Retired `keep_unchanged` refused with `SchemaError::RetiredField`.
         let err = plugin
-            .prepare("generate", json!({"prompt": "hi", "keep_unchanged": true}), &meta)
+            .prepare(
+                "generate",
+                json!({"prompt": "hi", "keep_unchanged": true}),
+                &meta,
+            )
             .unwrap_err();
-        assert!(matches!(err, ModelError::Schema(SchemaError::RetiredField { ref field, .. }) if field == "keep_unchanged"));
+        assert!(
+            matches!(err, ModelError::Schema(SchemaError::RetiredField { ref field, .. }) if field == "keep_unchanged")
+        );
 
-        // Unknown field refused loudly.
         let unknown = plugin
             .prepare("generate", json!({"prompt": "hi", "bogus_flag": 123}), &meta)
             .unwrap_err();
         assert!(matches!(unknown, ModelError::Schema(SchemaError::UnknownField { .. })));
 
-        // Think entrypoint consumes thinking/temperature/top_p/max_tokens.
         let prep_think = plugin
             .prepare(
                 "think",
@@ -1201,15 +1189,19 @@ mod tests {
             MediaKind::Image,
             p_cafe,
         ));
-        plugin.resolve_staged_prepared(&mut prepared, &staged).unwrap();
+        plugin
+            .resolve_staged_prepared(&mut prepared, &staged)
+            .unwrap();
 
-        let req = prepared.request.downcast_ref::<NormalizedHunyuanRequest>().unwrap();
+        let req = prepared
+            .request
+            .downcast_ref::<NormalizedHunyuanRequest>()
+            .unwrap();
         assert!(req.has_edit_target);
         assert_eq!(req.pictures.len(), 2);
         assert_eq!(req.pictures[0].name, "cafe");
         assert_eq!(req.pictures[1].name, "alice");
 
-        // Edit target locks aspect to nearest ResolutionGroup size; plain ref stays None.
         assert_eq!(
             resolve_hunyuan_effective_target_size(None, true, Some((1920, 1080))),
             Some((1280, 720))
@@ -1218,19 +1210,6 @@ mod tests {
             resolve_hunyuan_effective_target_size(None, false, Some((1920, 1080))),
             None
         );
-    }
-
-    #[test]
-    fn graph_key_invalidates_on_geometry_regime_and_lora_epoch() {
-        let k_base = build_hunyuan_graph_key(1, true, true, 128, 64, 64, 0, 0, 0xaa);
-        let k_same = build_hunyuan_graph_key(1, true, true, 128, 64, 64, 0, 0, 0xaa);
-        let k_res = build_hunyuan_graph_key(1, true, true, 128, 80, 48, 0, 0, 0xaa);
-        let k_regime = build_hunyuan_graph_key(1, false, false, 128, 64, 64, 0, 0, 0xaa);
-        let k_lora = build_hunyuan_graph_key(1, true, true, 128, 64, 64, 0, 1, 0xaa);
-        assert_eq!(k_base, k_same);
-        assert_ne!(k_base, k_res);
-        assert_ne!(k_base, k_regime);
-        assert_ne!(k_base, k_lora);
     }
 
     #[test]

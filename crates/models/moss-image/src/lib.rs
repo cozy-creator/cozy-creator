@@ -1,15 +1,17 @@
-//! MOSS-Image 5B single-stream DiT (`MOSSImageTransformer`, 463 tensors) and Strassen v1
-//! [`MossImagePlugin`] (`#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`).
+//! MOSS-Image 5B single-stream DiT (`MOSSImageTransformer`, 463 tensors) authored cleanly on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`
+//! (`#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`).
 //!
 //! Architecture parity with `OpenMOSS-Team/MOSS-Image-SFT` (`packages/moss-image`):
 //! - 2-block `TextProjection` (`text_embedder.proj` + `text_embedder.blocks.{0, 1}`) over
 //!   Qwen3.5-9B's `result_norm` (`language_model.norm.weight`, dim `4096`)
-//! - 42 single-stream DiT blocks (`layers.{0..41}`) with modulated RMSNorm, fused QK-RMSNorm +
-//!   split-half 4D RoPE `(r, f, h, w)`, and `SiTU` FFN (`ffn_up_gate` laid out `[up | gate]`,
-//!   `up` FIRST / `gate` SECOND)
-//! - Precomputed reference KV cache at `t = 0` (`MossRefKvCache`) reused across all denoising steps
-//! - Unconditional CFG branch skipping `UNCOND_SKIP = {22}` (reflected in `StepGraph` `geometry_hash`)
-//! - `MossSnappedSchedule` (`shift = 5.0` snapped to `1000`-step `training_shift = 1.0` grid)
+//! - 42 single-stream DiT blocks (`layers.{0..41}`) with FP32-exact modulated RMSNorm, fused
+//!   QK-RMSNorm + split-half 4D RoPE `(r, f, h, w)`, FP32-exact gated residuals, and FP32-exact
+//!   `SiTU` FFN (`ffn_up_gate` laid out `[up | gate]`, `up` FIRST / `gate` SECOND)
+//! - Precomputed reference KV cache at `t = 0` (`MossRefKv`, `StateKind::PrefixReuse`) reused
+//!   across all denoising steps
+//! - Unconditional CFG branch skipping `UNCOND_SKIP = {22}`
+//! - `MossSnappedSampler` (`shift = 5.0` snapped to `1000`-step `training_shift = 1.0` grid)
 //! - Shared asymmetric `[96, 192, 384, 384]` `AutoencoderKLFlux2` (`MossVae`) encode/decode hookup
 
 #![forbid(unsafe_code)]
@@ -29,19 +31,19 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
-    ManifestBijectionReport, MossImageConfig, MossImageModel, MossSnappedSchedule,
-    looks_like_moss_image_component, moss_snapped_schedule, moss_tensor_lane,
+    ManifestBijectionReport, MossImageConfig, MossImageModel, MossSnappedSampler,
+    MossSnappedSchedule, looks_like_moss_image_component, moss_snapped_schedule, moss_tensor_lane,
 };
 pub use model::{
-    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossPinnedModules,
-    MossRefKvCache, MossStepLayout, MossVae, SLOT_JOINT_HIDDEN_CFG_PACKED, SLOT_JOINT_HIDDEN_COND,
-    SLOT_LATENT_X, SLOT_MOD_BLOCK, SLOT_MOD_HEAD, SLOT_PRED_OUT, SLOT_PRED_UNCOND,
-    SLOT_REF_LATENTS, SLOT_T_SIN, SLOT_TEXT_HIDDEN_COND, SLOT_TEXT_HIDDEN_UNCOND, TextBlock,
-    TextProjection, build_moss_rope_table, moss_cfg_geometry_hash, moss_gaussian_latent_bf16,
+    MossEndpoint, MossRefKv, MossStepSpec, MossVae, compute_moss_rope_tables_f32,
+    derive_manifest_from_author_forward, derive_weight_manifest_from_author_forward,
+    encode_moss_rope_tables_f32, moss_dit_forward, moss_gaussian_latent_bf16,
     moss_image_positions, moss_image_positions_with_offset, moss_joint_positions,
-    moss_joint_positions_with_offset, moss_reference_positions, moss_step_geometry_hash,
-    moss_text_positions, moss_text_positions_with_offset, moss_timestep_sinusoidal_bf16,
-    moss_vae_config, prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    moss_joint_positions_with_offset, moss_ref_kv_forward, moss_reference_positions,
+    moss_text_positions, moss_text_positions_with_offset, moss_text_projection_forward,
+    moss_timestep_sinusoidal_bf16, moss_timestep_sinusoidal_bytes, moss_vae_config,
+    populate_synthetic_moss_weights, prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    record_moss_ref_kv_graph, record_moss_step_graph, record_moss_text_projection_graph,
 };
 pub use plugin::{
     MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_UPSCALE_PROMPT, MossControlKind,
@@ -83,7 +85,7 @@ pub const MOSS_CONTROL_VISION_MAX_PIXELS: usize = 384 * 384;
 pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 /// Maximum longest-edge dimension (pixels) for MOSS-Image-Edit reference preprocessing.
 pub const MOSS_REFERENCE_EDGE: u32 = 512;
-/// Maximum number of reference conditioning images packed into `MossRefKvCache` (MOSS-Image-Edit).
+/// Maximum number of reference conditioning images packed into `MossRefKv` (MOSS-Image-Edit).
 pub const MOSS_MAX_REFERENCES: usize = 10;
 /// Upstream text encoder identifier and final output norm weight key (`result_norm`).
 pub const MOSS_TEXT_ENCODER_MODEL: &str = "Qwen3.5-9B";
