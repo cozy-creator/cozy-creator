@@ -67,6 +67,7 @@ pub use crate::weights::{
 
 #[cfg(test)]
 mod tests {
+    mod request_cancel;
     use std::sync::Arc;
     use std::thread;
 
