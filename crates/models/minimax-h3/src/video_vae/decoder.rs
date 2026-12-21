@@ -67,7 +67,9 @@ pub const fn is_consumer_int8_vae_arch(arch: SmArch) -> bool {
 ///   (`is_consumer_int8_vae_arch(arch)`) when `profile` is `Fast | Aggressive` -> [`QuantPolicy::auto()`]
 ///   (`int8.convrot` on the 216 block linears).
 /// - Every other combination (default `Quality`, `Exact`, `Image2d`, `PH3Image3d`, `< 1024`-token
-///   tiles, and datacenter `Sm90`/`Sm100`/`Sm103`) -> [`QuantPolicy::force_bf16()`] (100% lossless 16-bit).
+///   tiles, and datacenter `Sm90`/`Sm100`/`Sm103`) -> [`QuantPolicy::force_bf16()`] (BF16 execution;
+///   note that widening storage-quantized `int8.convrot` weights via `decoded_bf16` executes in BF16
+///   without reversing storage quantization).
 #[inline]
 pub fn resolve_h3_vae_quant_policy(
     mode: H3DecoderMode,
@@ -586,9 +588,13 @@ impl H3ViTDecoderBlock {
         // (which accumulates sum-of-squares, `rsqrtf`, and `* weight` in FP32 directly), avoiding
         // 4 Bf16<->F32 casts per block across all 36 decoder blocks.
         let norm1 = loader.rms_norm("norm1", dim, eps)?;
-        // Enforce the h3a-096 consumer INT8 VAE gate at load time too: `Image2d`, `PH3Image3d`,
-        // and datacenter arches (`Sm90`/`Sm100`/`Sm103`) ALWAYS load 16-bit lossless weights even
-        // if a caller supplies a permissive `WeightLoader`.
+        // Enforce the h3a-096 consumer INT8 VAE execution gate at load time too: `Image2d`,
+        // `PH3Image3d`, and datacenter arches (`Sm90`/`Sm100`/`Sm103`) ALWAYS materialize and
+        // execute transformer block linears in BF16 (`linear_bias_no_quant`) even if a caller
+        // supplies a permissive `WeightLoader`. Note (`tfs-321`): this enforces BF16 execution
+        // dtype, not storage provenance — if the underlying checkpoint stores `int8.convrot`,
+        // Strassen decodes it to BF16 once at load (`decoded_bf16`) without reversing storage
+        // quantization.
         let allow_int8_blocks = cfg.mode == H3DecoderMode::Video3d
             && is_consumer_int8_vae_arch(loader.target_arch());
         let load_linear = |l: &WeightLoader, name: &str, in_f: usize, out_f: usize| {
@@ -1014,11 +1020,27 @@ impl H3ViTDecoder {
         self.pinned.proj_in.weight.dtype
     }
 
-    /// Whether the loaded transformer block weights reside in `QuantLane::Int8ConvRot` (`DType::I8`).
+    /// Whether any loaded transformer block linear is materialized for INT8 execution
+    /// (`QuantLane::Int8ConvRot` / `DType::I8`).
+    ///
+    /// Note (`tfs-321`): this reports materialized *execution* precision, NOT checkpoint storage
+    /// provenance — blocks loaded via `linear_bias_no_quant` from an `int8.convrot` checkpoint
+    /// materialize as `decoded_bf16` (`QuantLane::Bf16`) and therefore return `false`.
     #[inline]
     pub fn has_int8_block_weights(&self) -> bool {
-        self.blocks.get(0).is_some_and(|b| {
-            b.to_q.weight.lane == QuantLane::Int8ConvRot || b.to_q.weight.dtype == DType::I8
+        (0..self.blocks.len()).any(|i| {
+            self.blocks.get(i).is_some_and(|b| {
+                [
+                    &b.to_q.weight,
+                    &b.to_k.weight,
+                    &b.to_v.weight,
+                    &b.to_out.weight,
+                    &b.ff_proj.weight,
+                    &b.ff_down.weight,
+                ]
+                .into_iter()
+                .any(|w| w.lane == QuantLane::Int8ConvRot || w.dtype == DType::I8)
+            })
         })
     }
 

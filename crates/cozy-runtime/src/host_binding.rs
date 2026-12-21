@@ -164,6 +164,9 @@ impl AppBinding<'_> {
                 .unwrap_or_else(|| Arc::clone(&self.primary_checkpoint))
         };
 
+        let has_bundled_vae = |ck: &Checkpoint| {
+            ck.header().component("vae").is_some() || ck.header().component("vae_decoder").is_some()
+        };
         let active_vae = if self.vae_explicit {
             let explicit_bound = self
                 .active_slots()
@@ -173,12 +176,9 @@ impl AppBinding<'_> {
                 })
                 .map(|(_, ck)| Arc::clone(ck));
             explicit_bound
-                .or_else(|| {
-                    (active_dit.header().component("vae").is_some())
-                        .then(|| Arc::clone(&active_dit))
-                })
+                .or_else(|| has_bundled_vae(&active_dit).then(|| Arc::clone(&active_dit)))
                 .or_else(|| self.vae_checkpoint.clone())
-        } else if active_dit.header().component("vae").is_some() {
+        } else if has_bundled_vae(&active_dit) {
             Some(Arc::clone(&active_dit))
         } else {
             self.vae_checkpoint.clone()
@@ -697,5 +697,50 @@ mod tests {
         assert!(!binding_qualified_unbound.is_slot_leaf_unbound("vae"));
         assert!(!binding_qualified_unbound.is_slot_leaf_unbound("model"));
         assert!(!binding_qualified_unbound.is_slot_unbound("upsampler"));
+
+        // `tfs-321`: bundled `vae_decoder` (e.g. `minimax-h3-image@0.1.1`) must be recognized
+        // identically to `vae` so binding only `vae_encoder` never falls through to `vae_checkpoint`.
+        let make_decoder_ckpt = |tag: &[u8], comp_name: &str| -> Arc<Checkpoint> {
+            let obj = store.put_bytes(tag).unwrap();
+            let comp = Component {
+                name: comp_name.into(),
+                class: ClassRef::named("Stub"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "dummy".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![tag.len() as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: tag.len() as u64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+        let dit_with_vae_decoder = make_decoder_ckpt(b"h3-img-dit-and-vae-decoder", "vae_decoder");
+        let vae_encoder_only = make_decoder_ckpt(b"h3-img-vae-encoder-only", "vae_encoder");
+        let binding_h3_img_enc_only = AppBinding {
+            primary_checkpoint: Arc::clone(&dit_with_vae_decoder),
+            vae_checkpoint: Some(Arc::clone(&vae_encoder_only)),
+            vae_explicit: true,
+            slots: vec![
+                ("generate.models.model", Arc::clone(&dit_with_vae_decoder)),
+                ("generate.models.vae_encoder", Arc::clone(&vae_encoder_only)),
+            ],
+            unbound_slots: BTreeSet::new(),
+            ..binding_qualified_unbound
+        };
+        let (_, vae_from_dit) = binding_h3_img_enc_only.select_dit_and_vae(true);
+        assert_eq!(
+            vae_from_dit.unwrap().id().sha256,
+            dit_with_vae_decoder.id().sha256,
+            "bundled vae_decoder must be preferred over fallback vae_encoder slot"
+        );
     }
 }

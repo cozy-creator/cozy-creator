@@ -368,7 +368,10 @@ pub struct ResolvedH3ImageVae {
 }
 
 /// Resolve the `(optional encoder, required 2D decoder)` VAE checkpoints and component names for
-/// `minimax-h3-image`. Explicitly refuses 3D `video_vae` for `H3DecoderMode::Image2d`.
+/// `minimax-h3-image`. Explicit companion `vae` / `vae_encoder` slots take precedence over the
+/// primary checkpoint's bundled components (`tfs-321`) so callers can supply an independent
+/// higher-precision (e.g., plain BF16) VAE without being shadowed by a compressed primary lane.
+/// Explicitly refuses 3D `video_vae` for `H3DecoderMode::Image2d`.
 pub fn resolve_h3_image_vae_components(
     primary_checkpoint: &Arc<Checkpoint>,
     vae_checkpoint: Option<&Arc<Checkpoint>>,
@@ -385,19 +388,21 @@ pub fn resolve_h3_image_vae_components(
         None
     };
 
-    let mut enc_cks: Vec<&Arc<Checkpoint>> = vec![primary_checkpoint];
+    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(3);
     if let Some(enc) = vae_encoder_checkpoint {
         enc_cks.push(enc);
     }
     if let Some(vae) = vae_checkpoint {
         enc_cks.push(vae);
     }
+    enc_cks.push(primary_checkpoint);
     let encoder = find_comp(&enc_cks, &["vae_encoder", "vae", "video_vae"]);
 
-    let mut dec_cks: Vec<&Arc<Checkpoint>> = vec![primary_checkpoint];
+    let mut dec_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(2);
     if let Some(vae) = vae_checkpoint {
         dec_cks.push(vae);
     }
+    dec_cks.push(primary_checkpoint);
     let (decoder_checkpoint, decoder_component) =
         find_comp(&dec_cks, &["vae_decoder", "vae"]).ok_or_else(|| {
             Error::Config(
@@ -1857,5 +1862,90 @@ mod tests {
             "H3-Image must stream step progress live during denoise_6step (not buffered)"
         );
         assert_eq!(step_ms.len(), 2, "live cancel from step-2 callback must stop steps 3..6");
+    }
+
+    #[test]
+    fn tfs321_explicit_companion_vae_overrides_primary_and_invalidates_warm_key() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        };
+        use tensorfs::store::StoreWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreWriter::open_exclusive(dir.path()).unwrap();
+
+        let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
+            let obj = store.put_bytes(tag).unwrap();
+            let mut comps = Vec::new();
+            for &cname in comp_names {
+                comps.push(Component {
+                    name: cname.into(),
+                    class: ClassRef::named("Stub"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "dummy".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![tag.len() as u64],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: tag.len() as u64,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                });
+            }
+            let hdr = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+
+        let primary_int8 = make_ckpt(b"h3-primary-int8-with-decoder", &["transformer", "vae_decoder"]);
+        let companion_bf16 = make_ckpt(b"h3-companion-bf16-decoder", &["vae_decoder"]);
+        let companion_enc = make_ckpt(b"h3-companion-vae-encoder", &["vae_encoder"]);
+
+        // Without companion, primary's bundled `vae_decoder` is selected.
+        let r_primary = resolve_h3_image_vae_components(&primary_int8, None, None).unwrap();
+        assert_eq!(r_primary.decoder_checkpoint.id().sha256, primary_int8.id().sha256);
+        assert_eq!(r_primary.decoder_component, "vae_decoder");
+
+        // With an explicit companion BF16 `vae` slot, companion MUST override primary's bundled
+        // `vae_decoder` (failing-before regression for `tfs-321`).
+        let r_companion =
+            resolve_h3_image_vae_components(&primary_int8, Some(&companion_bf16), Some(&companion_enc))
+                .unwrap();
+        assert_eq!(
+            r_companion.decoder_checkpoint.id().sha256,
+            companion_bf16.id().sha256,
+            "explicit companion vae_decoder must override compressed primary vae_decoder"
+        );
+        assert_eq!(
+            r_companion.encoder.as_ref().map(|(ck, _)| ck.id().sha256.as_str()),
+            Some(companion_enc.id().sha256.as_str())
+        );
+
+        // Warm session key MUST change when companion VAE is attached so stale sessions invalidate.
+        let plugin = MinimaxH3ImagePlugin::new();
+        let meta = PrepareMeta::default();
+        let prepared = plugin
+            .prepare("generate", serde_json::json!({ "prompt": "test" }), &meta)
+            .unwrap();
+        let mut slots_primary = WeightSlots::default();
+        slots_primary.insert_checkpoint("transformer", Arc::clone(&primary_int8));
+        let mut slots_companion = WeightSlots::default();
+        slots_companion.insert_checkpoint("transformer", Arc::clone(&primary_int8));
+        slots_companion.insert_checkpoint("vae", Arc::clone(&companion_bf16));
+
+        let k_primary = plugin
+            .warm_session_key(&prepared, &slots_primary, InferenceProfile::Quality)
+            .unwrap();
+        let k_companion = plugin
+            .warm_session_key(&prepared, &slots_companion, InferenceProfile::Quality)
+            .unwrap();
+        assert_ne!(
+            k_primary, k_companion,
+            "attaching a companion BF16 VAE must produce a distinct WarmSessionKeySpec"
+        );
     }
 }
