@@ -2074,10 +2074,26 @@ impl GpuMemoryManager {
         res
     }
 
+    /// Number of non-empty [`Self::alloc_persistent`] requests made on `stream` of this device,
+    /// so an executor can prove nothing allocated on its streams between reserving and finishing
+    /// a run, including allocations made inside library calls.
+    pub fn persistent_allocations_on(&self, stream: u64) -> u64 {
+        let counts = PERSISTENT_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+        counts
+            .get(&(self.device_ordinal(), stream))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn alloc_persistent(&self, bytes: usize, stream: u64) -> Result<u64> {
         if bytes == 0 {
             return Ok(0);
         }
+        *PERSISTENT_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((self.device_ordinal(), stream))
+            .or_insert(0) += 1;
         self.check_not_poisoned()?;
         let excluded_streams = self.capturing_stream_set();
         // Fast path: reuse a free slot in an existing 2 MiB small slab (zero driver calls).
@@ -3745,4 +3761,32 @@ pub fn nvml_process_used_bytes(ordinal: i32, pid: u32) -> Option<u64> {
 /// Snapshot live [`Stats`] for `ordinal` if a [`GpuMemoryManager`] is already open.
 pub fn device_stats(ordinal: i32) -> Option<Stats> {
     GpuMemoryManager::get(ordinal).map(|m| m.stats())
+}
+
+/// [`GpuMemoryManager::alloc_persistent`] request counts per `(device, stream)`.
+static PERSISTENT_ALLOCS: Mutex<BTreeMap<(i32, u64), u64>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+mod persistent_allocation_count_tests {
+    use super::GpuMemoryManager;
+    use crate::backend::mock::MockBackend;
+    use std::sync::Arc;
+
+    #[test]
+    fn counts_every_persistent_allocation_on_its_stream() {
+        const MIB: usize = 1024 * 1024;
+        // Streams unique to this test: the counts are process-wide per (device, stream).
+        let (ours, other) = (0xA110_C001, 0xA110_C002);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(
+            Arc::new(MockBackend::new(0, 64 * MIB, 0)),
+            0,
+        );
+        assert_eq!(mgr.persistent_allocations_on(ours), 0);
+        mgr.alloc_persistent(4096, ours).unwrap();
+        mgr.alloc_persistent(3 * MIB, ours).unwrap();
+        mgr.alloc_persistent(4096, other).unwrap();
+        assert_eq!(mgr.alloc_persistent(0, ours).unwrap(), 0);
+        assert_eq!(mgr.persistent_allocations_on(ours), 2);
+        assert_eq!(mgr.persistent_allocations_on(other), 1);
+    }
 }

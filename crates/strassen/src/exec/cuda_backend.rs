@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "cuda")]
+use crate::exec::cuda_bind::bind_cuda_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, PlanInputs, execute_tier};
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
@@ -33,7 +35,7 @@ use crate::exec::graph::{
 };
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, ScheduleOp, SlotRef,
+    ArenaSlice, CompiledPlan, EventId, ScheduleOp, SlotRef, VmmHandleRole,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
@@ -213,7 +215,7 @@ mod graph_lease_tests {
 #[cfg(feature = "cuda")]
 struct CudaExecState {
     arena: Option<DeviceBuf>,
-    readback_buf: Option<DeviceBuf>,
+    alloc_witness: Option<StreamAllocWitness>,
     pinned: BTreeMap<(String, String), DeviceBuf>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
@@ -227,7 +229,7 @@ impl CudaExecState {
     fn new() -> Self {
         Self {
             arena: None,
-            readback_buf: None,
+            alloc_witness: None,
             pinned: BTreeMap::new(),
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -235,6 +237,25 @@ impl CudaExecState {
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             captured_plan: None,
         }
+    }
+}
+
+/// varena's persistent-allocation counts on the backend's compute and copy streams, so an
+/// allocation made inside a library call after Ready (e.g. cuDNN transient workspace) is seen.
+#[cfg(feature = "cuda")]
+struct StreamAllocWitness {
+    mgr: Arc<varena::GpuMemoryManager>,
+    streams: [u64; 2],
+    at_ready: u64,
+}
+
+#[cfg(feature = "cuda")]
+impl StreamAllocWitness {
+    fn count(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(|&s| self.mgr.persistent_allocations_on(s))
+            .sum()
     }
 }
 
@@ -430,6 +451,105 @@ impl LiveExecBackend {
         } else {
             usize::try_from(w.bytes).unwrap_or(0)
         }
+    }
+}
+
+/// Bytes of the plan's `ActivationArena` reservation, refusing an arena that outgrows it.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn arena_reservation(plan: &CompiledPlan) -> Result<usize, ExecError> {
+    let reserved = plan
+        .vmm_reservations
+        .iter()
+        .find(|r| r.role == VmmHandleRole::ActivationArena)
+        .map_or(0, |r| r.aligned_bytes);
+    if plan.arena.total_arena_bytes > reserved {
+        return Err(ExecError::Backend {
+            context: "arena reservation".to_owned(),
+            detail: format!(
+                "arena needs {} B; its ActivationArena reservation is {reserved} B",
+                plan.arena.total_arena_bytes
+            ),
+        });
+    }
+    usize::try_from(reserved).map_err(|_| ExecError::Backend {
+        context: "arena reservation".to_owned(),
+        detail: "reservation exceeds usize".to_owned(),
+    })
+}
+
+/// Each `RingSlot` reservation's bytes, refusing a transfer into a slot the plan never reserved
+/// or one larger than its reservation.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn ring_slot_reservations(plan: &CompiledPlan) -> Result<BTreeMap<SlotId, usize>, ExecError> {
+    let mut slots = BTreeMap::new();
+    for r in &plan.vmm_reservations {
+        if let VmmHandleRole::RingSlot(slot) = r.role {
+            slots.insert(slot, usize::try_from(r.aligned_bytes).unwrap_or(usize::MAX));
+        }
+    }
+    for op in &plan.schedule {
+        if let ScheduleOp::WeightH2D { slot, bytes, .. } = op
+            && slots.get(&slot.slot).is_none_or(|&cap| *bytes > cap as u64)
+        {
+            return Err(ExecError::Backend {
+                context: format!("weight transfer into {slot}"),
+                detail: format!("{bytes} B does not fit a RingSlot reservation"),
+            });
+        }
+    }
+    Ok(slots)
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use crate::author::{MemoryWeightResolver, Net};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+    /// #5290 MF4: device backing is the plan's reservations, never sized from host bytes.
+    #[test]
+    fn backing_comes_from_plan_reservations_and_refuses_unreserved_slots() {
+        let mut r = MemoryWeightResolver::new();
+        for i in 0..4 {
+            r.insert_f32("model", format!("blocks.{i}.proj.weight"), vec![1024, 1024])
+                .unwrap();
+        }
+        let x = TensorDesc::contiguous(vec![1, 1024], DType::F32);
+        let g = Net::record(&[("x", x)], &r, |net, x| {
+            let mut h = x[0];
+            for i in 0..4 {
+                h = net.block(i, "blocks", |b| b.linear("proj", h, 1024))?;
+            }
+            Ok(h)
+        })
+        .unwrap();
+        // 16 MiB of block weights under a 14 MiB cap: every feasible tier streams.
+        let budget = HardwareBudget {
+            usable_vram_bytes: 14 << 20,
+            vram_cap_bytes: Some(14 << 20),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let mut plan = ladder
+            .plans
+            .into_iter()
+            .find(|p| {
+                p.schedule
+                    .iter()
+                    .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }))
+            })
+            .expect("a streamed tier");
+        assert!(arena_reservation(&plan).unwrap() as u64 >= plan.arena.total_arena_bytes);
+        assert!(!ring_slot_reservations(&plan).unwrap().is_empty());
+
+        plan.vmm_reservations
+            .retain(|r| !matches!(r.role, VmmHandleRole::RingSlot(_)));
+        assert!(ring_slot_reservations(&plan).is_err());
+        plan.vmm_reservations
+            .retain(|r| r.role != VmmHandleRole::ActivationArena);
+        assert!(arena_reservation(&plan).is_err());
     }
 }
 
@@ -705,6 +825,11 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+        // A binding refusal occurs before any change to residency, leases or counters.
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            bind_cuda_plan(graph, plan)?;
+        }
         if let Some(limit) = self.config.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
@@ -751,7 +876,7 @@ impl ExecBackend for LiveExecBackend {
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes);
+            return self.prepare_cuda(plan, &required_pinned, &slot_max_bytes);
         }
 
         // CPU execution path: reuse pre-allocated arena and persistent pinned prefix weights.
@@ -822,9 +947,19 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn allocations_since_ready(&self) -> u64 {
-        self.stats
+        let own = self
+            .stats
             .total_device_allocations
-            .saturating_sub(self.allocations_at_ready)
+            .saturating_sub(self.allocations_at_ready);
+        #[cfg(feature = "cuda")]
+        if let Some(w) = self
+            .cuda_state
+            .as_ref()
+            .and_then(|s| s.alloc_witness.as_ref())
+        {
+            return own.saturating_add(w.count().saturating_sub(w.at_ready));
+        }
+        own
     }
 
     fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
@@ -901,18 +1036,9 @@ impl ExecBackend for LiveExecBackend {
                 context: "read_output".to_owned(),
                 detail: "CUDA arena not allocated".to_owned(),
             })?;
-            let readback = state.readback_buf.as_ref().ok_or_else(|| ExecError::Backend {
-                context: "read_output".to_owned(),
-                detail: "CUDA readback buffer not allocated".to_owned(),
-            })?;
-            let src_ptr = arena
-                .ptr_at(off)
-                .map_err(|e| map_strassen_err("read_output", len as u64, e))?;
-            cuda.dtod_async(readback.ptr(), src_ptr, len)
-                .map_err(|e| map_strassen_err("read_output_dtod", len as u64, e))?;
             let mut out = vec![0u8; len];
-            readback
-                .download_sync(&mut out, cuda.compute_stream())
+            arena
+                .download_at_sync(off, &mut out, cuda.compute_stream())
                 .map_err(|e| map_strassen_err("read_output_dtoh", len as u64, e))?;
             return Ok(out);
         }
@@ -938,6 +1064,13 @@ impl ExecBackend for LiveExecBackend {
         let mut total_bytes: u64 = 0;
         for w in weights {
             let data = self.load_host_weight(&w.slot, &w.key)?;
+            if data.len() as u64 != w.bytes {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: format!("streamed weight '{}'", w.key),
+                    expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
+                    actual: data.len(),
+                });
+            }
             total_bytes = total_bytes.saturating_add(data.len() as u64);
             payloads.push(((w.slot.clone(), w.key.clone()), data));
         }
@@ -1218,7 +1351,7 @@ impl ExecBackend for LiveExecBackend {
                 }
                 state.events.clear();
                 state.staged.clear();
-                state.readback_buf = None;
+                state.alloc_witness = None;
                 state.arena = None;
                 state.pinned.clear();
             }
@@ -1241,7 +1374,6 @@ impl ExecBackend for LiveExecBackend {
 impl LiveExecBackend {
     fn prepare_cuda(
         &mut self,
-        graph: &OpGraph,
         plan: &CompiledPlan,
         required_pinned: &BTreeMap<(String, String), WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
@@ -1260,68 +1392,37 @@ impl LiveExecBackend {
             .cuda_state
             .get_or_insert_with(CudaExecState::new);
 
-        // 1. Pre-allocate or reuse static activation/workspace arena once.
-        let arena_bytes = usize::try_from(plan.arena.total_arena_bytes)
-            .map_err(|_| ExecError::Backend {
-                context: "prepare_cuda arena".to_owned(),
-                detail: "arena size exceeds usize".to_owned(),
-            })?
-            .max(256);
-        let need_new_arena = state
-            .arena
-            .as_ref()
-            .is_none_or(|b| b.bytes() < arena_bytes);
-        if need_new_arena {
+        // 1. Back exactly the plan's ActivationArena reservation (`verify_schedule` proves every
+        //    slice fits it), reallocating when a tier reserves a different size.
+        let arena_bytes = arena_reservation(plan)?;
+        if state.arena.as_ref().map_or(0, DeviceBuf::bytes) != arena_bytes {
             if let Some(stale) = state.captured_plan.take() {
                 self.engine.destroy_graph_slots(&[stale.lease]);
             }
-            let buf = DeviceBuf::alloc_on_stream(
-                Arc::clone(&driver),
-                device,
-                arena_bytes,
-                compute_stream,
-            )
-            .map_err(|e| map_strassen_err("prepare_cuda_arena", arena_bytes as u64, e))?;
-            state.arena = Some(buf);
-            self.stats.total_device_allocations =
-                self.stats.total_device_allocations.saturating_add(1);
+            state.arena = None;
+            if arena_bytes > 0 {
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&driver),
+                    device,
+                    arena_bytes,
+                    compute_stream,
+                )
+                .map_err(|e| map_strassen_err("prepare_cuda_arena", arena_bytes as u64, e))?;
+                state.arena = Some(buf);
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
+            }
         }
 
-        // 2. Pre-allocate or reuse readback buffer sized to the largest graph output slice.
-        let max_out_bytes = graph
-            .outputs
-            .iter()
-            .filter_map(|v| plan.arena.value_slices.get(v))
-            .map(|s| usize::try_from(s.len).unwrap_or(0))
-            .max()
-            .unwrap_or(0)
-            .max(256);
-        let need_readback = state
-            .readback_buf
-            .as_ref()
-            .is_none_or(|b| b.bytes() < max_out_bytes);
-        if need_readback {
-            let buf = DeviceBuf::alloc_on_stream(
-                Arc::clone(&driver),
-                device,
-                max_out_bytes,
-                compute_stream,
-            )
-            .map_err(|e| map_strassen_err("prepare_cuda_readback", max_out_bytes as u64, e))?;
-            state.readback_buf = Some(buf);
-            self.stats.total_device_allocations =
-                self.stats.total_device_allocations.saturating_add(1);
-        }
-
-        // 3. Retain warm pinned prefix weights (0 B movement!) and upload only missing ones.
+        // 2. Retain warm pinned prefix weights (0 B movement!) and upload only missing ones.
         let had_stale = state.pinned.keys().any(|k| !required_pinned.contains_key(k));
         if had_stale {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
-            state.pinned.retain(|k, _| required_pinned.contains_key(k));
             if let Some(stale) = state.captured_plan.take() {
                 self.engine.destroy_graph_slots(&[stale.lease]);
             }
+            state.pinned.retain(|k, _| required_pinned.contains_key(k));
         }
 
         let missing_keys: Vec<(String, String)> = required_pinned
@@ -1342,6 +1443,14 @@ impl LiveExecBackend {
             .expect("cuda_state initialized above");
         let mut uploaded_bytes: u64 = 0;
         for (key, data) in missing_payloads {
+            let declared = required_pinned.get(&key).map_or(0, |w| w.bytes);
+            if data.len() as u64 != declared {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: format!("pinned weight '{}'", key.1),
+                    expected: usize::try_from(declared).unwrap_or(usize::MAX),
+                    actual: data.len(),
+                });
+            }
             let alloc_len = data.len().max(256);
             let buf =
                 DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
@@ -1366,15 +1475,19 @@ impl LiveExecBackend {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
 
-        // 4. Pre-allocate or reuse ring/staging slot DeviceBufs on copy_stream.
-        state.staged.retain(|sid, _| slot_max_bytes.contains_key(sid));
-        for (&slot_id, &cap) in slot_max_bytes {
-            let alloc_len = cap.max(256);
-            let need_alloc = state
-                .staged
-                .get(&slot_id)
-                .is_none_or(|s| s.capacity_bytes < alloc_len);
-            if need_alloc {
+        // 3. Back each RingSlot reservation at its reserved size; a transfer into a slot the plan
+        //    never reserved is refused rather than sized from host bytes.
+        let slot_bytes = ring_slot_reservations(plan)?;
+        for (slot, &need) in slot_max_bytes {
+            if slot_bytes.get(slot).is_none_or(|&cap| need > cap) {
+                return Err(ExecError::UnplannedAllocation { count: 1 });
+            }
+        }
+        state
+            .staged
+            .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
+        for (&slot_id, &alloc_len) in &slot_bytes {
+            if !state.staged.contains_key(&slot_id) {
                 let buf =
                     DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
                         .map_err(|e| map_strassen_err("prepare_cuda_slot", alloc_len as u64, e))?;
@@ -1397,7 +1510,7 @@ impl LiveExecBackend {
             }
         }
 
-        // 5. Pre-allocate SyncEvents for every event referenced in the schedule.
+        // 4. Pre-allocate SyncEvents for every event referenced in the schedule.
         for op in &plan.schedule {
             let ev_id = match op {
                 ScheduleOp::SignalCopyReady { event, .. }
@@ -1415,6 +1528,17 @@ impl LiveExecBackend {
             }
         }
 
+        let mgr = varena::GpuMemoryManager::open(device).map_err(|e| ExecError::Backend {
+            context: "prepare_cuda allocation witness".to_owned(),
+            detail: e.to_string(),
+        })?;
+        let mut witness = StreamAllocWitness {
+            mgr,
+            streams: [compute_stream.raw() as u64, copy_stream.raw() as u64],
+            at_ready: 0,
+        };
+        witness.at_ready = witness.count();
+        state.alloc_witness = Some(witness);
         self.allocations_at_ready = self.stats.total_device_allocations;
         Ok(())
     }
@@ -1816,19 +1940,6 @@ impl LiveExecBackend {
                             q_stride, scale, None, None, stream,
                         )
                     }
-                    "strassen_attn_block_sparse_int8_mma" => {
-                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "strassen_attn_block_sparse_int8_mma requires workspace slice"
-                                .to_owned(),
-                        })?;
-                        let ws_ptr = ptr_of(ws)?;
-                        cuda.ops().attn_sol_bf16(
-                            q_ptr, k_ptr, v_ptr, out_ptr, None, ws_ptr, ws.len as usize, batch,
-                            heads, seq_q, seq_k, head_dim, q_stride, kv_stride, kv_stride,
-                            q_stride, scale, 0.0, 0, 0, None, None, stream,
-                        )
-                    }
                     "cudnn_sdpa_fa3_hopper_causal" | "cudnn_sdpa_causal_prepared" => {
                         match q_desc.dtype {
                             DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
@@ -1849,7 +1960,7 @@ impl LiveExecBackend {
                                 Some(cuda.cublas_workspace()),
                                 stream,
                             ),
-                            _ => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
+                            DType::Bf16 => cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
                                 q_ptr,
                                 k_ptr,
                                 v_ptr,
@@ -1867,9 +1978,10 @@ impl LiveExecBackend {
                                 Some(cuda.cublas_workspace()),
                                 stream,
                             ),
+                            dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
                         }
                     }
-                    _ => match q_desc.dtype {
+                    "cudnn_sdpa_fa3_hopper" | "cudnn_sdpa_dense_prepared" => match q_desc.dtype {
                         DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
                             q_ptr,
                             k_ptr,
@@ -1888,7 +2000,7 @@ impl LiveExecBackend {
                             Some(cuda.cublas_workspace()),
                             stream,
                         ),
-                        _ => cuda.ops().cudnn_sdpa_bf16_with_workspace(
+                        DType::Bf16 => cuda.ops().cudnn_sdpa_bf16_with_workspace(
                             q_ptr,
                             k_ptr,
                             v_ptr,
@@ -1906,7 +2018,11 @@ impl LiveExecBackend {
                             Some(cuda.cublas_workspace()),
                             stream,
                         ),
+                        dt => Err(Error::Unsupported(format!("cuDNN SDPA on {dt}"))),
                     },
+                    other => Err(Error::Unsupported(format!(
+                        "CUDA attention kernel '{other}'"
+                    ))),
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }

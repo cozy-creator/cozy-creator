@@ -54,6 +54,12 @@ pub enum ExecError {
     },
     #[error("backend execution error at {context}: {detail}")]
     Backend { context: String, detail: String },
+    #[error("kernel '{kernel_id}' refused node '{node}' before launch: {detail}")]
+    KernelRefused {
+        node: String,
+        kernel_id: String,
+        detail: String,
+    },
     #[error("all {attempted} plan ladder tier(s) exhausted after OOM; last error: {last_error}")]
     LadderExhausted {
         attempted: usize,
@@ -88,6 +94,8 @@ pub trait ExecBackend {
     fn target(&self) -> ExecTarget;
 
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
+    /// A [`ExecError::KernelRefused`] returned here is a pure preflight refusal, before
+    /// changing any backend state. All other preparation errors require cleanup.
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
 
@@ -250,13 +258,18 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
         }
     }
 
-    // Only preparation and execution can leave work in flight. A preflight refusal
-    // must not invalidate a previous submission's warm weights or graph lease.
-    prepare_and_run(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
+    // 4. A refused kernel binding has not touched the previous submission's
+    // warm state. Once prepared, even that error must drain an active attempt.
+    backend.prepare(graph, plan).inspect_err(|err| {
+        if !matches!(err, ExecError::KernelRefused { .. }) {
+            backend.drain_and_release_ephemeral();
+        }
+    })?;
+    run_prepared(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
         .inspect_err(|_| backend.drain_and_release_ephemeral())
 }
 
-fn prepare_and_run<B: ExecBackend>(
+fn run_prepared<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
     backend: &mut B,
@@ -265,9 +278,8 @@ fn prepare_and_run<B: ExecBackend>(
     mut tiled_outputs: BTreeMap<ValId, Vec<u8>>,
     check_receipt: CheckReceipt,
 ) -> Result<ExecOutput, ExecError> {
-    // 4. Prepare once per tier. Upload only the slices already validated above.
+    // Upload only the slices already validated above.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
-    backend.prepare(graph, plan)?;
     let allocs_before = backend.allocations_since_ready();
     if !is_tiled {
         for &inp_val in &graph.inputs {
@@ -2903,6 +2915,7 @@ mod tier_tests {
     #[derive(Default)]
     struct Probe {
         cpu: CpuRefBackend,
+        bind_cuda: bool,
         failure: Option<ExecError>,
         decline: bool,
         attempts: usize,
@@ -2915,6 +2928,9 @@ mod tier_tests {
     impl ExecBackend for Probe {
         fn target(&self) -> ExecTarget { self.cpu.target() }
         fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+            if self.bind_cuda {
+                crate::exec::cuda_bind::bind_cuda_plan(graph, plan)?;
+            }
             assert_eq!(self.cpu.prepare_count, self.cpu.drain_count, "retry before drain");
             self.cpu.prepare(graph, plan)
         }
@@ -3095,6 +3111,24 @@ mod tier_tests {
     }
 
     #[test]
+    fn kernel_bind_refusal_preserves_a_warm_backend_but_a_started_attempt_drains() {
+        let (graph, ladder, mut probe) = fixture();
+        let inputs = BTreeMap::from([(graph.inputs[0], vec![0; 8])]);
+        OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+        // The real CUDA binder must reject a CPU plan's kernel IDs without a device.
+        probe.bind_cuda = true;
+        let refused = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        assert!(matches!(refused, ExecError::KernelRefused { .. }));
+        assert_eq!((probe.cpu.prepare_count, probe.uploads, probe.cpu.drain_count), (1, 1, 0));
+
+        // The same error arriving from an execution hook is past the cleanup boundary.
+        let (_, _, mut started) = fixture();
+        started.failure = Some(refused.clone());
+        assert_eq!(OomStepDownRunner::run(&graph, &ladder, &mut started, &inputs).unwrap_err(), refused);
+        assert_eq!((started.cpu.prepare_count, started.uploads, started.cpu.drain_count), (1, 1, 1));
+    }
+
+    #[test]
     fn preflight_errors_leave_warm_weights_and_drain_count_untouched() {
         let (graph, mut ladder, _) = fixture();
         let mut backend = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm89));
@@ -3113,8 +3147,14 @@ mod tier_tests {
         let short = BTreeMap::from([(id, vec![0; 7])]);
         let err = backend.execute_plan_with_graph_capture(&graph, plan, &short).unwrap_err();
         assert!(matches!(err, ExecError::ByteLengthMismatch { expected: 8, actual: 7, .. }));
-        let wrong_target = plans_for(&graph, ExecTarget::Sm89);
-        let err = OomStepDownRunner::run(&graph, &wrong_target, &mut backend, &inputs).unwrap_err();
+        // Avoid vendor-workspace queries when constructing a CUDA plan without a device.
+        let scale_only = crate::author::Net::record(
+            &[("x", TensorDesc::contiguous([1, 2], DType::F32))],
+            &crate::author::MemoryWeightResolver::new(),
+            |net, xs| net.scale(xs[0], 2.0),
+        ).unwrap();
+        let wrong_target = plans_for(&scale_only, ExecTarget::Sm89);
+        let err = OomStepDownRunner::run(&scale_only, &wrong_target, &mut backend, &inputs).unwrap_err();
         assert!(matches!(err, ExecError::Backend { context, .. } if context == "execute_tier"));
         ladder.plans[0].schedule.clear();
         let err = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap_err();

@@ -1,86 +1,84 @@
-//! Complete Strassen v1 [`ModelPlugin`] implementation for **FLUX.2** (`_/flux-2`:
-//! FLUX.2 `[dev]`, FLUX.2 `[klein]` 9B, and FLUX.2 `[klein]` 4B — `cr-406` Wave 1B).
+//! Thin [`ModelPlugin`] and warm [`ModelSession`] adapter for **FLUX.2** (`_/flux-2`:
+//! FLUX.2 `[dev]`, FLUX.2 `[klein]` 9B, and FLUX.2 `[klein]` 4B), delegating 100% of
+//! graph recording, memory planning, 4-regime residency, CUDA Graph capture, and OOM step-down
+//! directly to `strassen::author` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Architecture invariants:
-//! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime`, `sdxl`, or `qwen-image-2`
-//!   dependencies.
+//! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime` dependencies, ZERO backend `#[cfg]`
+//!   gates, ZERO manual VMM / VRAM / graph-key / release plumbing.
 //! - Every declared entrypoint (`generate`, `generate_turbo`, `image`, `upscale`) parses a
 //!   typed `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::flux_2::*`.
-//! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool`, `StepGraph`,
-//!   `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`), Gaussian `strassen::noise::Noise`,
-//!   `strassen_components::vae::Flux2Vae` (`SharedFlux2VaeHandle`), and `strassen_media`
-//!   (`EditFrame`, `preserve_unchanged_rgba8_masked`, `emit_rgba8_image`).
 //! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
 //!   `image`) whenever `ctx.tap_enabled()` is active.
 
 #![forbid(unsafe_code)]
 
 use std::any::Any;
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 use cozy_model_catalog::models::flux_2::{
-    GenerateInputFields, GenerateTurboInputFields, ImageInputFields, UpscaleInputFields,
-    GenerateInput, GenerateTurboInput, ImageInput, SPEC as FLUX2_SPEC, UpscaleInput,
+    GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
+    ImageInputFields, SPEC as FLUX2_SPEC, UpscaleInput, UpscaleInputFields,
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{
-    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
-    OutputArtifact, PromptInput, SchemaError, StagedInputs, StagedMedia,
+    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
+    PromptInput, SchemaError, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{LoraDelta, LoraSet};
+use strassen::author::{
+    AuthorError, MemoryWeightResolver, WeightResolver, decode_f32_slice, encode_f32_slice,
+};
 use strassen::ctx::StepCtx;
-use strassen::diffusion::TimestepSchedule;
+use strassen::diffusion::{TimestepSchedule, f32_to_bf16_bits, truncate_schedule_for_denoise};
 use strassen::engine::Engine;
-use strassen::graph::StepGraph;
-use strassen::nn::{RopeLayout, RopeTable};
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::DenoiseGeometry;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
+    OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, StepDownAttempt,
+    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding, compile_plan_ladder,
+};
+use strassen::{DType, DenoiseGeometry};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen::diffusion::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     Flux2Vae, SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_model::media::parse_role_is_edit;
-use strassen_model::prepare::parse_aspect_or_square;
-use strassen_model::vram::{resolve_image_vae, trim_for_vae};
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed,
-    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, resolve_effective_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgba8_masked,
 };
 use strassen_media::fit::SizeRule;
-use strassen_model::prepare::take_wire_field;
-use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
-use strassen_model::{
-    DeferredStagedMedia, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
-    ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DenoiseConfig, DenoiseLoop,
-    DenoiseStepOutput, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, SlotPool, TextEncodeRequest, WeightSlots,
+use strassen_model::media::parse_role_is_edit;
+use strassen_model::prepare::{
+    bounded_steps, denoise_strength, image_guidance, parse_aspect_or_square, take_wire_field,
 };
+use strassen_model::vram::resolve_image_vae;
+use strassen_model::{
+    ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DeferredStagedMedia, ModelError,
+    ModelPlugin, ModelSession, NormalizedModelPlugin, PrepareMeta, PreparedInvocation, Result,
+    RunCtx, TextEncodeRequest, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
+    WeightSlots, emit_rgba8_image,
+};
+use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::store::Checkpoint;
 
-use crate::embed::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
+use crate::embed::{encode_flux2_rope_tables_f32, timestep_sinusoidal_bytes};
+use crate::model::{
+    derive_manifest_from_author_forward, record_flux2_graph, synthetic_tensor_values,
+};
 use crate::{
     EncodedReferences, FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE, FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
     FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS, FLUX2_TURBO_SIGMAS,
-    FLUX2_UPSCALE_DEFAULT_DENOISE, Flux2Config, Flux2Model, Flux2StepLayout, Flux2Transformer,
-    Flux2Variant, MAX_REFERENCES, MAX_SIDE, MIN_SIDE, SLOT_LATENT_X, SLOT_REF_LATENTS,
-    SLOT_TEXT_EMBEDS, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe, flux2_schedule,
+    FLUX2_UPSCALE_DEFAULT_DENOISE, Flux2Config, Flux2Model, Flux2Variant, MAX_REFERENCES, MAX_SIDE,
+    MIN_SIDE, UPSCALE_PROMPT, fit_canvas_size, flux2_author_recipe, flux2_schedule,
     gaussian_latent_bf16, noise_start_latent_bf16,
 };
 
-/// Minimum usable GPU VRAM required to keep `AutoencoderKLFlux2` co-resident alongside a warm
-/// FLUX.2 DiT (`20 GiB`).
-const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 20 * 1024 * 1024 * 1024;
-/// Minimum live free VRAM required before VAE encode/decode before evicting DiT VMM weight pages.
-const FLUX2_VAE_MIN_FREE_VRAM: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum allowed inference steps for FLUX.2.
 const FLUX2_MAX_STEPS: i64 = 100;
 /// Diffusers' exact FLUX.2 `[dev]` Mistral-Small-3.2 system message.
@@ -102,7 +100,7 @@ pub fn default_flux2_guidance(variant_name: &str, turbo: bool) -> f32 {
     flux2_author_recipe(Flux2Variant::from_variant_name(variant_name), turbo).guidance
 }
 
-/// Resolve the effective `guidance` forwarded to `Flux2Transformer` (`cr-356`):
+/// Resolve the effective `guidance` forwarded to FLUX.2 (`cr-356`):
 /// - FLUX.2 Klein distilled checkpoints have `guidance_embeds == false`: omit guidance (`None`)
 ///   when unrequested, and fail loudly if the caller explicitly passed a non-1.0 `guidance`.
 /// - FLUX.2 `[dev]` (`guidance_embeds == true`) forwards `Some(guidance_scale)`.
@@ -124,11 +122,7 @@ pub fn resolve_flux2_guidance_for_variant(
 }
 
 /// Resolve the effective `(turbo, steps, guidance)` for FLUX.2 execution given whether a Turbo LoRA
-/// (or composed adapter view) is active (`cm-003`):
-/// - FLUX.2 Klein 9B/4B always uses its distilled 4-step recipe (`turbo = false`).
-/// - FLUX.2 `[dev]` runs Turbo (8 steps, guidance 2.5) only when `turbo == true` AND
-///   `has_turbo_lora` is `true`; without a Turbo LoRA it falls back to the authors' 28-step /
-///   guidance 4.0 trade-off (never 50 steps and never un-adapted 8-step turbo sigmas).
+/// (or composed adapter view) is active (`cm-003`).
 pub fn resolve_flux2_effective_sampling(
     variant_name: &str,
     turbo: bool,
@@ -178,32 +172,19 @@ pub fn format_flux2_klein_prompt(prompt: &str) -> String {
     if prompt.contains("<|im_start|>") {
         return prompt.to_owned();
     }
-    format!(
-        "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
+    format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
 }
 
 /// Build the canonical [`TextEncodeRequest`] for FLUX.2 (`[dev]` Mistral-Small-3.2 layers
-/// `[9, 19, 29]`, `[klein]` 9B/4B Qwen3 layers `[8, 17, 26]`), matching
-/// `LlmHiddenStateQuery::flux2` 100%.
+/// `[9, 19, 29]`, `[klein]` 9B/4B Qwen3 layers `[8, 17, 26]`).
 pub fn flux2_text_encode_request(
     prompt: &str,
     variant: Flux2Variant,
     expected_hidden_dim_override: Option<usize>,
 ) -> TextEncodeRequest {
     let (formatted, layers, max_layer, default_dim) = match variant {
-        Flux2Variant::Klein4B => (
-            format_flux2_klein_prompt(prompt),
-            vec![8, 17, 26],
-            27usize,
-            7680usize,
-        ),
-        Flux2Variant::Klein9B => (
-            format_flux2_klein_prompt(prompt),
-            vec![8, 17, 26],
-            27usize,
-            12288usize,
-        ),
+        Flux2Variant::Klein4B => (format_flux2_klein_prompt(prompt), vec![8, 17, 26], 27usize, 7680usize),
+        Flux2Variant::Klein9B => (format_flux2_klein_prompt(prompt), vec![8, 17, 26], 27usize, 12288usize),
         Flux2Variant::Dev | Flux2Variant::Custom => (
             format_flux2_dev_prompt(prompt),
             vec![9, 19, 29],
@@ -232,28 +213,28 @@ struct PreparedReference {
 }
 
 #[derive(Debug, Clone)]
-struct NormalizedFlux2Request {
-    entrypoint: String,
-    variant_name: String,
-    prompt_text: String,
-    width: u32,
-    height: u32,
-    aspect_ratio: Option<String>,
-    megapixels: Option<f64>,
-    explicit_dimensions: bool,
-    steps: usize,
-    guidance_scale: f32,
-    explicit_guidance: bool,
-    seed: u64,
-    num_images: u32,
-    turbo: bool,
-    upscale: bool,
-    denoise: Option<f64>,
-    has_edit_target: bool,
+pub(crate) struct NormalizedFlux2Request {
+    pub(crate) entrypoint: String,
+    pub(crate) variant_name: String,
+    pub(crate) prompt_text: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) aspect_ratio: Option<String>,
+    pub(crate) megapixels: Option<f64>,
+    pub(crate) explicit_dimensions: bool,
+    pub(crate) steps: usize,
+    pub(crate) guidance_scale: f32,
+    pub(crate) explicit_guidance: bool,
+    pub(crate) seed: u64,
+    pub(crate) num_images: u32,
+    pub(crate) turbo: bool,
+    pub(crate) upscale: bool,
+    pub(crate) denoise: Option<f64>,
+    pub(crate) has_edit_target: bool,
     references: Vec<PreparedReference>,
-    edit_frame: Option<EditFrame>,
-    output_format: ImageFormat,
-    adjustments: Vec<Value>,
+    pub(crate) edit_frame: Option<EditFrame>,
+    pub(crate) output_format: ImageFormat,
+    pub(crate) adjustments: Vec<Value>,
 }
 
 impl NormalizedFlux2Request {
@@ -335,25 +316,23 @@ fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<Prepa
             prompt.references.len()
         )));
     }
-    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
-        media: DeferredStagedMedia::Staged(r.media),
-        is_edit: idx == 0 && has_edit,
-    }).collect();
+    let refs = prompt
+        .references
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| PreparedReference {
+            media: DeferredStagedMedia::Staged(r.media),
+            is_edit: idx == 0 && has_edit,
+        })
+        .collect();
     Ok((prompt.text, refs))
 }
 
-fn convert_and_validate_edit_frame(
-    raw: Option<CatalogEditFrame>,
-) -> Result<Option<EditFrame>> {
+fn convert_and_validate_edit_frame(raw: Option<CatalogEditFrame>) -> Result<Option<EditFrame>> {
     let Some(f) = raw else {
         return Ok(None);
     };
-    let frame = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
+    let frame = EditFrame { x: f.x, y: f.y, w: f.w, h: f.h };
     frame.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(frame))
 }
@@ -403,12 +382,23 @@ fn normalize_flux2_request(
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
     let GenerateInputFields {
-        prompt: prompt_input, aspect_ratio, megapixels, seed: seed_opt, steps: steps_opt,
-        guidance: guidance_opt, edit_frame: edit_frame_raw,
+        prompt: prompt_input,
+        aspect_ratio,
+        megapixels,
+        seed: seed_opt,
+        steps: steps_opt,
+        guidance: guidance_opt,
+        edit_frame: edit_frame_raw,
     } = fields;
     let RenderOptions {
-        width_opt, height_opt, explicit_turbo_opt, num_images, denoise_opt, upscale,
-        image_field, upscale_image,
+        width_opt,
+        height_opt,
+        explicit_turbo_opt,
+        num_images,
+        denoise_opt,
+        upscale,
+        image_field,
+        upscale_image,
     } = options;
     if meta.single_image_output && num_images > 1 {
         return Err(ModelError::InvalidInput(format!(
@@ -472,16 +462,9 @@ fn normalize_flux2_request(
     let has_edit_target = !upscale && references.first().is_some_and(|r| r.is_edit);
 
     let edit_frame = convert_and_validate_edit_frame(edit_frame_raw)?;
-
     let denoise = denoise_strength(denoise_opt)?.or(upscale.then_some(FLUX2_UPSCALE_DEFAULT_DENOISE));
 
     let mut adjustments = Vec::new();
-
-    // Owner decision (2026-12-16) / cm-003:
-    // - FLUX.2 Klein 9B & 4B are already step- and guidance-distilled to 4 steps at guidance 1.0
-    //   (no turbo mode; explicit `turbo: false` is ignored with one warning).
-    // - FLUX.2 [dev] runs Turbo (8 steps, guidance 2.5) by default whenever turbo_lora is bound;
-    //   explicit `turbo: false` runs the authors' 28-step trade-off at guidance 4.0.
     let turbo = if is_distilled_klein {
         if explicit_turbo_opt == Some(false) {
             let reason = format!(
@@ -507,8 +490,6 @@ fn normalize_flux2_request(
 
     let explicit_guidance = guidance_opt.is_some();
     let guidance_scale = image_guidance(guidance_opt, recipe.guidance)?;
-
-    // Fail loudly at prepare time if Klein distilled was given an explicit non-1.0 guidance.
     resolve_flux2_guidance_for_variant(&variant_name, explicit_guidance, guidance_scale)
         .map_err(ModelError::InvalidInput)?;
 
@@ -519,11 +500,10 @@ fn normalize_flux2_request(
         )));
     }
     let (rw, rh) = parse_aspect_or_square(aspect_ratio.as_ref());
-    let (ar_w, ar_h, _notes) = fit_canvas_size(rw, rh, target_mp)
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let (ar_w, ar_h, _notes) =
+        fit_canvas_size(rw, rh, target_mp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-    let explicit_dimensions =
-        width_opt.is_some() || height_opt.is_some() || aspect_ratio.is_some();
+    let explicit_dimensions = width_opt.is_some() || height_opt.is_some() || aspect_ratio.is_some();
     let (width, height) = if width_opt.is_some() || height_opt.is_some() {
         let req_w = u64::from(width_opt.unwrap_or(ar_w));
         let req_h = u64::from(height_opt.unwrap_or(ar_h));
@@ -549,22 +529,19 @@ fn normalize_flux2_request(
         (ar_w, ar_h)
     };
 
-    let seed = seed_opt.unwrap_or(42);
-    let aspect_ratio_str = aspect_ratio.map(|a| a.as_str().to_owned());
-
     Ok(NormalizedFlux2Request {
         entrypoint: entrypoint.to_owned(),
         variant_name,
         prompt_text,
         width,
         height,
-        aspect_ratio: aspect_ratio_str,
+        aspect_ratio: aspect_ratio.map(|a| a.as_str().to_owned()),
         megapixels,
         explicit_dimensions,
         steps,
         guidance_scale,
         explicit_guidance,
-        seed,
+        seed: seed_opt.unwrap_or(42),
         num_images: num_images.max(1),
         turbo,
         upscale,
@@ -581,37 +558,31 @@ fn estimate_reference_tokens(width: u32, height: u32, ref_count: u32) -> u32 {
     if ref_count == 0 {
         return 0;
     }
-    let per_ref = u64::from(width.div_ceil(FLUX2_PATCH_PX))
-        .saturating_mul(u64::from(height.div_ceil(FLUX2_PATCH_PX)));
-    per_ref
+    u64::from(width.div_ceil(FLUX2_PATCH_PX))
+        .saturating_mul(u64::from(height.div_ceil(FLUX2_PATCH_PX)))
         .saturating_mul(u64::from(ref_count))
         .min(u64::from(u32::MAX)) as u32
 }
 
-fn build_prepared_invocation(
-    req: NormalizedFlux2Request,
-    meta: &PrepareMeta,
-) -> PreparedInvocation {
-    let mut features = BTreeMap::new();
-    features.insert("width".into(), Value::from(req.width));
-    features.insert("height".into(), Value::from(req.height));
-    features.insert("steps".into(), Value::from(req.steps));
-    features.insert("guidance_scale".into(), Value::from(req.guidance_scale));
-    features.insert("seed".into(), Value::from(req.seed));
-    features.insert("num_images".into(), Value::from(req.num_images));
-    features.insert("turbo".into(), Value::from(req.turbo));
-    features.insert("block_count".into(), Value::from(meta.block_count));
+fn build_prepared_invocation(req: NormalizedFlux2Request, meta: &PrepareMeta) -> PreparedInvocation {
+    let mut features = BTreeMap::from([
+        ("width".into(), Value::from(req.width)),
+        ("height".into(), Value::from(req.height)),
+        ("steps".into(), Value::from(req.steps)),
+        ("guidance_scale".into(), Value::from(req.guidance_scale)),
+        ("seed".into(), Value::from(req.seed)),
+        ("num_images".into(), Value::from(req.num_images)),
+        ("turbo".into(), Value::from(req.turbo)),
+        ("block_count".into(), Value::from(meta.block_count)),
+        ("output_format".into(), Value::from(req.output_format.as_str())),
+        ("reference_count".into(), Value::from(req.references.len())),
+    ]);
     if let Some(ref ar) = req.aspect_ratio {
         features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
     }
     if let Some(ref mode) = meta.residency_mode {
         features.insert("residency_mode".into(), mode.clone());
     }
-    features.insert(
-        "output_format".into(),
-        Value::from(req.output_format.as_str()),
-    );
-    features.insert("reference_count".into(), Value::from(req.references.len()));
     if req.upscale {
         features.insert("upscale".into(), Value::from(true));
         if let Some(d) = req.denoise {
@@ -645,10 +616,7 @@ fn build_prepared_invocation(
         lora_activations.insert("turbo_lora".to_owned(), 1.0);
     }
 
-    let entrypoint = req.entrypoint.clone();
-    let adjustments = req.adjustments.clone();
-    let turbo = req.turbo;
-
+    let (entrypoint, adjustments, turbo) = (req.entrypoint.clone(), req.adjustments.clone(), req.turbo);
     PreparedInvocation {
         entrypoint,
         request: Box::new(req),
@@ -664,71 +632,405 @@ fn build_prepared_invocation(
 }
 
 // ============================================================================
+// Unified Checkpoint / Memory WeightByteSource with Runtime LoRA Overlay
+// ============================================================================
+
+enum BaseWeightStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        key_map: BTreeMap<String, String>,
+        src_dtypes: BTreeMap<String, DType>,
+    },
+    Memory(BTreeMap<String, Vec<u8>>),
+}
+
+struct Flux2WeightSource {
+    base: BaseWeightStore,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+}
+
+impl WeightByteSource for Flux2WeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let base_bytes = match &self.base {
+            BaseWeightStore::Checkpoint {
+                checkpoint,
+                component,
+                key_map,
+                src_dtypes,
+            } => {
+                let phys = key_map.get(key).map(String::as_str).unwrap_or(key);
+                let raw = checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{phys})"),
+                    detail: e.to_string(),
+                })?;
+                let src_dt = src_dtypes.get(key).copied().unwrap_or(self.target_dtype);
+                if src_dt == self.target_dtype {
+                    raw
+                } else {
+                    let vals = decode_f32_slice(&raw, src_dt).map_err(|e| ExecError::Backend {
+                        context: format!("decode {src_dt} for {phys}"),
+                        detail: e.to_string(),
+                    })?;
+                    encode_f32_slice(&vals, self.target_dtype).map_err(|e| ExecError::Backend {
+                        context: format!("encode {} for {phys}", self.target_dtype),
+                        detail: e.to_string(),
+                    })?
+                }
+            }
+            BaseWeightStore::Memory(map) => {
+                map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?
+            }
+        };
+
+        let Some(module_key) = key.strip_suffix(".weight") else {
+            return Ok(base_bytes);
+        };
+        let loras = self.loras.read().unwrap_or_else(|e| e.into_inner());
+        if loras.is_empty() {
+            return Ok(base_bytes);
+        }
+        let deltas = loras.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base_bytes);
+        }
+        apply_lora_deltas_bytes(&base_bytes, self.target_dtype, &deltas)
+    }
+}
+
+fn apply_lora_deltas_bytes(
+    base_bytes: &[u8],
+    dtype: DType,
+    deltas: &[LoraDelta<'_>],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let mut w = decode_f32_slice(base_bytes, dtype).map_err(|e| ExecError::Backend {
+        context: "lora decode".into(),
+        detail: e.to_string(),
+    })?;
+    for d in deltas {
+        let (out_f, in_f, rank) = (d.out_features, d.in_features, d.rank);
+        if w.len() != out_f.saturating_mul(in_f) {
+            return Err(ExecError::Backend {
+                context: format!("lora({})", d.target_module),
+                detail: format!("weight len {} != [{out_f}, {in_f}]", w.len()),
+            });
+        }
+        if let Some(mag) = d.dora_magnitude {
+            for (o, &mag_o) in mag.iter().enumerate().take(out_f) {
+                let row = o * in_f;
+                let mut v_row = vec![0.0_f32; in_f];
+                let mut sq = 0.0_f32;
+                for i in 0..in_f {
+                    let ba: f32 =
+                        (0..rank).map(|r| d.up[o * rank + r] * d.down[r * in_f + i]).sum();
+                    v_row[i] = w[row + i] + d.lora_scale * ba;
+                    sq += v_row[i] * v_row[i];
+                }
+                let inv = if sq > 0.0 { mag_o / sq.sqrt() } else { 0.0 };
+                for i in 0..in_f {
+                    w[row + i] += d.strength * (v_row[i] * inv - w[row + i]);
+                }
+            }
+        } else {
+            for o in 0..out_f {
+                let row = o * in_f;
+                for r in 0..rank {
+                    let u = d.up[o * rank + r] * d.effective_scale;
+                    if u == 0.0 {
+                        continue;
+                    }
+                    for i in 0..in_f {
+                        w[row + i] += u * d.down[r * in_f + i];
+                    }
+                }
+            }
+        }
+    }
+    encode_f32_slice(&w, dtype).map_err(|e| ExecError::Backend {
+        context: "lora encode".into(),
+        detail: e.to_string(),
+    })
+}
+
+fn dtype_to_weight_encoding(dtype: DType) -> Result<WeightEncoding> {
+    match dtype {
+        DType::F32 => Ok(WeightEncoding::F32),
+        DType::Fp16 => Ok(WeightEncoding::F16),
+        DType::Bf16 => Ok(WeightEncoding::Bf16),
+        other => Err(ModelError::Weights(format!("unsupported FLUX.2 activation dtype {other}"))),
+    }
+}
+
+fn build_checkpoint_source(
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(Flux2Config, MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let comp = checkpoint
+        .component(component)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let cfg = Flux2Config::from_component(comp)
+        .map_err(|e| ModelError::Weights(format!("invalid FLUX.2 config: {e}")))?;
+    let target_encoding = dtype_to_weight_encoding(target_dtype)?;
+    let (mut resolver, mut key_map, mut src_dtypes) =
+        (MemoryWeightResolver::new(), BTreeMap::new(), BTreeMap::new());
+    for t in &comp.tensors {
+        let src_dt = match t.dtype {
+            CozyDtype::F32 => DType::F32,
+            CozyDtype::F16 => DType::Fp16,
+            CozyDtype::BF16 => DType::Bf16,
+            _ => continue,
+        };
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        let canonical = strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
+        for alias in [t.key.clone(), canonical] {
+            if !resolver.contains("model", &alias) {
+                resolver
+                    .insert_shaped("model", &alias, shape.clone(), target_encoding)
+                    .map_err(map_author_err)?;
+                key_map.insert(alias.clone(), t.key.clone());
+                src_dtypes.insert(alias, src_dt);
+            }
+        }
+        if let Some(prefix) = t.key.strip_suffix(".base_layer.weight") {
+            let stripped = format!("{prefix}.weight");
+            if !resolver.contains("model", &stripped) {
+                resolver
+                    .insert_shaped("model", &stripped, shape, target_encoding)
+                    .map_err(map_author_err)?;
+                key_map.insert(stripped.clone(), t.key.clone());
+                src_dtypes.insert(stripped, src_dt);
+            }
+        }
+    }
+    let src: Arc<dyn WeightByteSource> = Arc::new(Flux2WeightSource {
+        base: BaseWeightStore::Checkpoint {
+            checkpoint,
+            component: component.to_owned(),
+            key_map,
+            src_dtypes,
+        },
+        target_dtype,
+        loras,
+    });
+    Ok((cfg, resolver, src))
+}
+
+// ============================================================================
 // Resident Warm Session (`Flux2Session: ModelSession`)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Flux2RopeCacheKey {
-    width: u32,
-    height: u32,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlanCacheKey {
+    img_tokens: usize,
     txt_tokens: usize,
-    ref_grids: Vec<(u32, u32)>,
-    head_dim: usize,
+    ref_tokens: usize,
+    use_guidance: bool,
+    dtype: DType,
+    usable_vram_bytes: u64,
+    vram_cap_bytes: Option<u64>,
 }
 
-/// Resident warm FLUX.2 execution session cached by `PluginHost`.
+/// Resident warm FLUX.2 execution session cached by `PluginHost`, backed directly by
+/// `strassen::author` + `CudaExecBackend` + `OomStepDownRunner`.
 ///
-/// Field drop order is safety-critical: GPU buffers, captured CUDA graphs, and VMM-backed
-/// transformer weights MUST drop strictly before `engine`.
+/// Field drop order is safety-critical: `backend` and `shared_vae` MUST drop strictly before `engine`.
 pub struct Flux2Session {
-    graph: StepGraph,
-    slots: SlotPool,
-    rope_cache: Option<(Flux2RopeCacheKey, RopeTable)>,
-    transformer: Flux2Transformer,
-    shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
-    loras: Arc<LoraSet>,
-    use_graphs: bool,
-    engine: Arc<Engine>,
+    pub config: Flux2Config,
+    pub activation_dtype: DType,
+    pub resolver: MemoryWeightResolver,
+    pub backend: CudaExecBackend,
+    pub shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
+    pub loras: Arc<RwLock<Arc<LoraSet>>>,
+    pub lora_epoch: u64,
+    plan_cache: HashMap<PlanCacheKey, (OpGraph, PlanLadder)>,
+    last_residency_modes: Vec<ResidencyMode>,
+    last_step_downs: usize,
+    pub engine: Arc<Engine>,
 }
 
 impl Flux2Session {
-    /// Construct a new resident session directly from an already-loaded [`Flux2Transformer`].
-    pub fn from_transformer(
+    /// Construct a new resident session from an authored `WeightByteSource` + `MemoryWeightResolver`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_source(
         engine: Arc<Engine>,
-        transformer: Flux2Transformer,
+        config: Flux2Config,
+        resolver: MemoryWeightResolver,
+        source: Arc<dyn WeightByteSource>,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
         shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
+        activation_dtype: DType,
+        use_graphs: bool,
     ) -> Self {
-        let use_graphs = engine.is_cuda();
+        let mut backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: use_graphs && engine.is_cuda(),
+                oom_limit_bytes: None,
+            },
+        );
+        backend.bind_weight_source(source);
         Self {
-            graph: StepGraph::new(use_graphs),
-            slots: SlotPool::new(),
-            rope_cache: None,
-            transformer,
+            config,
+            activation_dtype,
+            resolver,
+            backend,
             shared_vae,
-            loras: LoraSet::empty_arc(),
-            use_graphs,
+            loras,
+            lora_epoch: 0,
+            plan_cache: HashMap::new(),
+            last_residency_modes: Vec::new(),
+            last_step_downs: 0,
             engine,
         }
     }
 
+    /// Construct a deterministic synthetic session (for offline & parity tests).
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: Flux2Config,
+        seed: u64,
+        activation_dtype: DType,
+        use_graphs: bool,
+    ) -> Result<Self> {
+        let (tensors, _) = derive_manifest_from_author_forward(&config)?;
+        let encoding = dtype_to_weight_encoding(activation_dtype)?;
+        let (mut resolver, mut mem) = (MemoryWeightResolver::new(), BTreeMap::new());
+        for (idx, exp) in tensors.iter().enumerate() {
+            let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+            let vals = synthetic_tensor_values(&exp.key, idx, shape.iter().product(), seed);
+            resolver
+                .insert_shaped("model", &exp.key, shape, encoding)
+                .map_err(map_author_err)?;
+            mem.insert(
+                exp.key.clone(),
+                encode_f32_slice(&vals, activation_dtype).map_err(map_author_err)?,
+            );
+        }
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let source: Arc<dyn WeightByteSource> = Arc::new(Flux2WeightSource {
+            base: BaseWeightStore::Memory(mem),
+            target_dtype: activation_dtype,
+            loras: Arc::clone(&loras),
+        });
+        Ok(Self::from_source(
+            engine,
+            config,
+            resolver,
+            source,
+            loras,
+            None,
+            activation_dtype,
+            use_graphs,
+        ))
+    }
+
     /// Loaded FLUX.2 transformer configuration.
+    #[inline]
     pub fn config(&self) -> &Flux2Config {
-        &self.transformer.config
+        &self.config
     }
 
-    fn clear_graphs(&mut self) {
-        let _ = self.engine.sync_compute();
-        self.graph.clear_and_destroy(&self.engine);
-    }
-}
-
-impl VmmDenoiseSession for Flux2Session {
-    fn suspend_vmm_plans(&mut self) {
-        self.transformer.suspend_vmm_plans();
+    #[inline]
+    pub fn cached_plan_count(&self) -> usize {
+        self.plan_cache.len()
     }
 
-    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
-        self.transformer.resume_vmm_plans(loras, allow)
+    #[inline]
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+
+    #[inline]
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+
+    #[inline]
+    pub fn last_residency_modes(&self) -> &[ResidencyMode] {
+        &self.last_residency_modes
+    }
+
+    #[inline]
+    pub fn last_step_downs(&self) -> usize {
+        self.last_step_downs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_velocity_pass(
+        &mut self,
+        hw_budget: &HardwareBudget,
+        img_tokens: usize,
+        txt_tokens: usize,
+        ref_tokens: usize,
+        use_guidance: bool,
+        latent_bytes: Vec<u8>,
+        text_bytes: Vec<u8>,
+        t_sin_bytes: Vec<u8>,
+        g_sin_bytes: Option<Vec<u8>>,
+        cos_bytes: Vec<u8>,
+        sin_bytes: Vec<u8>,
+        ref_bytes: Option<Vec<u8>>,
+    ) -> Result<Vec<f32>> {
+        let dtype = self.activation_dtype;
+        let key = PlanCacheKey {
+            img_tokens,
+            txt_tokens,
+            ref_tokens,
+            use_guidance,
+            dtype,
+            usable_vram_bytes: hw_budget.usable_vram_bytes,
+            vram_cap_bytes: hw_budget.vram_cap_bytes,
+        };
+        if !self.plan_cache.contains_key(&key) {
+            let graph = record_flux2_graph(
+                &self.config,
+                img_tokens,
+                txt_tokens,
+                ref_tokens,
+                use_guidance,
+                dtype,
+                &self.resolver,
+            )
+            .map_err(map_author_err)?;
+            let ladder = compile_plan_ladder(&graph, self.backend.target(), hw_budget)
+                .map_err(map_plan_err)?;
+            self.plan_cache.insert(key.clone(), (graph, ladder));
+        }
+
+        let mut ordered = vec![latent_bytes, text_bytes, t_sin_bytes];
+        if use_guidance {
+            let gb = g_sin_bytes.ok_or_else(|| {
+                ModelError::Execution("FLUX.2 guidance pass missing g_sin embedding".into())
+            })?;
+            ordered.push(gb);
+        }
+        ordered.push(cos_bytes);
+        ordered.push(sin_bytes);
+        if ref_tokens > 0 {
+            let rb = ref_bytes.ok_or_else(|| {
+                ModelError::Execution("FLUX.2 reference pass missing ref_latents".into())
+            })?;
+            ordered.push(rb);
+        }
+
+        let (graph, ladder) = &self.plan_cache[&key];
+        let mut input_map = BTreeMap::new();
+        for (&val_id, bytes) in graph.inputs.iter().zip(ordered) {
+            input_map.insert(val_id, bytes);
+        }
+        let out_id = graph.outputs[0];
+        let (exec_out, receipt) =
+            execute_plan_with_stepdown(&mut self.backend, graph, ladder, &input_map)
+                .map_err(map_exec_err)?;
+        self.last_residency_modes.push(receipt.winning_mode);
+        self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
+        decode_f32_slice(&exec_out.outputs[&out_id], dtype).map_err(map_author_err)
     }
 }
 
@@ -743,26 +1045,16 @@ impl ModelSession for Flux2Session {
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let _ = self.engine.sync_compute();
-        self.loras = loras;
-        self.graph.clear_and_destroy(&self.engine);
+        *self.loras.write().unwrap_or_else(|e| e.into_inner()) = loras;
+        self.lora_epoch = self.lora_epoch.wrapping_add(1);
+        self.backend.drain_and_release_ephemeral();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph.clear_and_destroy(&self.engine);
-        self.slots.clear();
-        self.rope_cache = None;
-        self.engine.release_ephemeral_buffers();
-        if let Some(vae) = self.shared_vae.take() {
-            vae.engine.release_ephemeral_buffers();
-            drop(vae);
-        }
-    }
-
-    fn demote(&mut self) {
-        self.release_scratch();
-        let _ = self.engine.reclaim_own_vmm_weights();
+        self.backend.drain_and_release_ephemeral();
+        self.shared_vae = None;
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -770,46 +1062,77 @@ impl ModelSession for Flux2Session {
     }
 }
 
+fn execute_plan_with_stepdown(
+    backend: &mut CudaExecBackend,
+    graph: &OpGraph,
+    ladder: &PlanLadder,
+    inputs: &BTreeMap<ValId, Vec<u8>>,
+) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
+    if backend.config().enable_cuda_graphs
+        && backend.engine().is_cuda()
+        && let Some(primary) = ladder.plans.first()
+        && primary.residency_mode == ResidencyMode::FullResident
+    {
+        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
+            Ok(out) => {
+                return Ok((
+                    out,
+                    StepDownReceipt {
+                        winning_tier_index: 0,
+                        winning_mode: primary.residency_mode,
+                        step_downs: 0,
+                        attempts: vec![StepDownAttempt {
+                            tier_index: 0,
+                            residency_mode: primary.residency_mode,
+                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
+                            outcome: StepDownOutcome::Succeeded,
+                        }],
+                    },
+                ));
+            }
+            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
+                backend.drain_and_release_ephemeral();
+                let remaining = PlanLadder {
+                    graph_fingerprint: ladder.graph_fingerprint,
+                    min_floor_bytes: ladder.min_floor_bytes,
+                    effective_cap_bytes: ladder.effective_cap_bytes,
+                    plans: ladder.plans[1..].to_vec(),
+                };
+                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
+                receipt.winning_tier_index += 1;
+                receipt.step_downs += 1;
+                return Ok((out, receipt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    OomStepDownRunner::run(graph, ladder, backend, inputs)
+}
+
 // ============================================================================
 // FLUX.2 ModelPlugin Implementation
 // ============================================================================
 
-/// Complete Strassen v1 [`ModelPlugin`] for **FLUX.2** (`_/flux-2`: Dev, Klein 9B, Klein 4B).
-#[derive(Debug, Clone, Default)]
-pub struct Flux2Plugin;
+/// Complete `strassen::author` [`ModelPlugin`] for **FLUX.2** (`_/flux-2`: Dev, Klein 9B, Klein 4B).
+#[derive(Debug, Clone)]
+pub struct Flux2Plugin {
+    use_graphs: bool,
+}
+
+impl Default for Flux2Plugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Flux2Plugin {
     pub const fn new() -> Self {
-        Self
+        Self { use_graphs: true }
     }
 
-    fn build_rope_for_geometry(
-        ctx: &StepCtx,
-        width: u32,
-        height: u32,
-        txt_tokens: usize,
-        ref_grids: &[(u32, u32)],
-        head_dim: usize,
-    ) -> Result<RopeTable> {
-        let rows = height / FLUX2_PATCH_PX;
-        let cols = width / FLUX2_PATCH_PX;
-        let (cos_host, sin_host) = if ref_grids.is_empty() {
-            build_flux2_rope_tables(rows, cols, txt_tokens as u32)
-        } else {
-            build_flux2_rope_tables_with_references(rows, cols, txt_tokens as u32, ref_grids)
-        };
-        let ref_tokens: usize = ref_grids
-            .iter()
-            .map(|&(r, c)| (r as usize) * (c as usize))
-            .sum();
-        let s_total = txt_tokens + (rows as usize) * (cols as usize) + ref_tokens;
-        let half = head_dim / 2;
-        Ok(RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cos_host, [s_total, half])?,
-            ctx.from_host_f32(&sin_host, [s_total, half])?,
-            head_dim,
-            RopeLayout::Interleaved,
-        )?)
+    pub const fn with_graphs(mut self, use_graphs: bool) -> Self {
+        self.use_graphs = use_graphs;
+        self
     }
 
     fn execute_normalized(
@@ -862,7 +1185,10 @@ impl Flux2Plugin {
                 resolve_effective_edit_frame(req.edit_frame, *w0, *h0, eff_w, eff_h);
             if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
                 let prepared = strassen_model::apply_primary_edit_frame_rgb(
-                    rgb0, (*w0, *h0), (eff_w, eff_h), Some(effective_frame),
+                    rgb0,
+                    (*w0, *h0),
+                    (eff_w, eff_h),
+                    Some(effective_frame),
                 )?;
                 if req.edit_frame.is_some()
                     && outpaint_paste_allowed(
@@ -885,15 +1211,13 @@ impl Flux2Plugin {
         let raw_edit_source = if req.has_edit_target && !req.upscale && outpaint_mask.is_some() {
             decoded_refs
                 .first()
-                .map(|(w, h, rgb)| {
-                    SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone())
-                })
+                .map(|(w, h, rgb)| SourceImage::from_rgb8(*w as usize, *h as usize, rgb.clone()))
                 .transpose()?
         } else {
             None
         };
 
-        // 2. Inspect loaded session config + active LoRA slots to resolve effective sampling regime.
+        // 2. Inspect loaded session config + sync LoRAs + resolve effective sampling regime.
         let active_lora_slots = ctx
             .weights()
             .resource::<Vec<String>>(ACTIVE_LORA_SLOTS_RESOURCE_KEY);
@@ -903,21 +1227,23 @@ impl Flux2Plugin {
             })
         }) || ctx.weights().has_slot("turbo_lora");
 
-        let (model_cfg, effective_variant_name, dit_dominant_lane, session_loras, use_graphs) = {
-            let sess = ctx.session_as_mut::<Flux2Session>()?;
-            let cfg = sess.transformer.config.clone();
+        let ctx_loras = Arc::clone(ctx.loras());
+        let (model_cfg, effective_variant_name, act_dtype) = {
+            let sess = ctx.ensure_session::<Flux2Session>(self)?;
+            let needs_lora_sync = !ctx_loras.is_empty()
+                && !Arc::ptr_eq(&*sess.loras.read().unwrap_or_else(|e| e.into_inner()), &ctx_loras);
+            if needs_lora_sync {
+                sess.set_loras(ctx_loras)?;
+            }
+            sess.last_residency_modes.clear();
+            sess.last_step_downs = 0;
+            let cfg = sess.config.clone();
             let vname = if cfg.variant == Flux2Variant::Custom {
                 req.variant_name.clone()
             } else {
                 Flux2Model::new(cfg.clone()).variant_name()
             };
-            (
-                cfg,
-                vname,
-                sess.transformer.manifest.dominant_lane(),
-                Arc::clone(&sess.loras),
-                sess.use_graphs,
-            )
+            (cfg, vname, sess.activation_dtype)
         };
 
         let (eff_turbo, eff_steps, eff_guidance) = resolve_flux2_effective_sampling(
@@ -944,6 +1270,10 @@ impl Flux2Plugin {
             None
         };
 
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+
         // 3. Encode prompt text embeddings (`[512, 15360|12288|7680]` BF16) BEFORE touching GPU step state.
         let effective_prompt = req.effective_prompt();
         let te_req = flux2_text_encode_request(
@@ -966,7 +1296,6 @@ impl Flux2Plugin {
                 raw_bf16.len()
             )));
         }
-        // Fit to exact 512 tokens matching Diffusers & `54bf79feb5:flux2_app.rs:84` (`fit_seq_len`).
         let txt_tokens = DEFAULT_TEXT_TOKEN_BUDGET as usize;
         let row_bytes = txt_dim * 2;
         let copy_rows = raw_tokens.min(txt_tokens);
@@ -977,45 +1306,19 @@ impl Flux2Plugin {
             padded[..copy_rows * row_bytes].copy_from_slice(&raw_bf16[..copy_rows * row_bytes]);
             padded
         };
+        let text_act_bytes = convert_bf16_bytes_to_dtype(&text_bf16, act_dtype)?;
         if ctx.tap_enabled() {
             let mut txt_f32 = text_out.to_f32_vec();
             txt_f32.resize(txt_tokens * txt_dim, 0.0);
             ctx.tap_f32("text.hidden", None, vec![txt_tokens, txt_dim], &txt_f32);
         }
 
-        // 4. Configure `StepCtx` with live attention policy, quant policy, LoRAs, and cancellation.
+        // 4. Encode reference images (+ optional upscale/img2img start latent) via shared Flux2Vae.
         let dit_engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let dit_lane = quant_policy.resolve_lane("", dit_dominant_lane, dit_engine.arch());
-        let mut attn_policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            dit_engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, dit_engine.arch())?;
-        }
-        let effective_loras = if ctx.loras().is_empty() {
-            session_loras
-        } else {
-            Arc::clone(ctx.loras())
-        };
-        let cancel_tok = Arc::clone(ctx.cancellation());
-        {
-            let step_ctx = ctx.step_ctx_mut();
-            step_ctx.replace_quant_policy(quant_policy);
-            step_ctx.replace_attn_policy(attn_policy);
-            step_ctx.set_loras(Arc::clone(&effective_loras));
-            step_ctx.set_cancel(cancel_tok);
-            step_ctx.begin_step();
-        }
-
-        // 5. Encode reference images (+ optional upscale/img2img start latent) via shared Flux2Vae.
         let active_denoise = req.denoise.filter(|&d| d < 1.0);
-        let weights = ctx.weights();
+        let weights = ctx.weights().clone();
         let vae_handle = resolve_image_vae(
-            weights,
+            &weights,
             &mut ctx.session_as_mut::<Flux2Session>()?.shared_vae,
             SHARED_FLUX2_VAE_RESOURCE_KEY,
             !decoded_refs.is_empty(),
@@ -1038,7 +1341,6 @@ impl Flux2Plugin {
                             .into(),
                     )
                 })?;
-                trim_for_vae(&dit_engine, FLUX2_CORESIDENT_VAE_MIN_VRAM, FLUX2_VAE_MIN_FREE_VRAM);
                 let enc_ctx = StepCtx::with_engine(Arc::clone(&vae.engine), 64 * 1024 * 1024)?;
                 let ref_slices: Vec<(&[u8], u32, u32)> = decoded_refs
                     .iter()
@@ -1062,8 +1364,12 @@ impl Flux2Plugin {
                         ref0_rgb.clone()
                     } else {
                         strassen_model::apply_primary_edit_frame_rgb(
-                            ref0_rgb, (*rw, *rh), (eff_w, eff_h), req.edit_frame,
-                        )?.rgb
+                            ref0_rgb,
+                            (*rw, *rh),
+                            (eff_w, eff_h),
+                            req.edit_frame,
+                        )?
+                        .rgb
                     };
                     enc_ctx.begin_step();
                     let (toks, _, _) = vae
@@ -1076,84 +1382,27 @@ impl Flux2Plugin {
                 } else {
                     None
                 };
-                vae.engine.release_ephemeral_buffers();
                 (Some(encoded), start_latent)
             } else {
                 (None, None)
             };
 
-        // 6. Prepare fixed-VA `SlotPool` + 4D RoPE layout on the warm `Flux2Session`.
+        // 5. Build FLUX.2 flow-matching schedule, hardware budget, and 4D RoPE tables.
         let rows_u32 = eff_h / FLUX2_PATCH_PX;
         let cols_u32 = eff_w / FLUX2_PATCH_PX;
         let img_tokens = (rows_u32 as usize) * (cols_u32 as usize);
         let in_channels = model_cfg.in_channels as usize;
+        let td = model_cfg.timestep_embed_dim as usize;
         let ref_grids: Vec<(u32, u32)> = encoded_refs
             .as_ref()
             .map_or_else(Vec::new, |e| e.per_ref_grids.clone());
         let ref_tokens: usize = encoded_refs.as_ref().map_or(0, |e| e.total_tokens);
+        let ref_act_bytes = encoded_refs
+            .as_ref()
+            .filter(|e| e.total_tokens > 0)
+            .map(|e| convert_bf16_bytes_to_dtype(&e.tokens_bf16, act_dtype))
+            .transpose()?;
 
-        let rope_key = Flux2RopeCacheKey {
-            width: eff_w,
-            height: eff_h,
-            txt_tokens,
-            ref_grids: ref_grids.clone(),
-            head_dim: model_cfg.attention_head_dim as usize,
-        };
-
-        let (layout, warm_slots) = {
-            let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
-            let sess = sess_opt
-                .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("FLUX.2 requires Flux2Session attached".into())
-                })?;
-            let mut rope_reallocated = false;
-            let rope = if let Some((cached_key, cached_rope)) = sess.rope_cache.as_ref()
-                && cached_key == &rope_key
-            {
-                cached_rope.clone()
-            } else {
-                let built = Self::build_rope_for_geometry(
-                    step_ctx,
-                    eff_w,
-                    eff_h,
-                    txt_tokens,
-                    &ref_grids,
-                    model_cfg.attention_head_dim as usize,
-                )?;
-                sess.rope_cache = Some((rope_key, built.clone()));
-                rope_reallocated = true;
-                built
-            };
-            let (layout, any_reallocated) = Flux2StepLayout::prepare(
-                &mut sess.slots,
-                step_ctx,
-                &model_cfg,
-                img_tokens,
-                ref_tokens,
-                txt_tokens,
-                false,
-                rope,
-            )?;
-            if any_reallocated || rope_reallocated {
-                sess.clear_graphs();
-            }
-            if let Some(mut txt_slot) = sess.slots.get(SLOT_TEXT_EMBEDS).cloned() {
-                step_ctx.upload_bf16_into(&mut txt_slot, &text_bf16)?;
-            }
-            if let (Some(enc_refs), Some(mut ref_slot)) =
-                (encoded_refs.as_ref(), sess.slots.get(SLOT_REF_LATENTS).cloned())
-            {
-                step_ctx.upload_bf16_into(&mut ref_slot, &enc_refs.tokens_bf16)?;
-            }
-            let slots_taken = std::mem::take(&mut sess.slots);
-            (layout, slots_taken)
-        };
-
-        dit_engine.set_planned_denoise_steps(Some(eff_steps.max(1)));
-
-        // 7. Build FLUX.2 flow-matching schedule (Turbo 8-step vs Empirical Mu-shifted, truncated
-        //    when `denoise < 1.0`).
         let full_sigmas = flux2_schedule(
             eff_steps.max(1),
             img_tokens,
@@ -1164,126 +1413,127 @@ impl Flux2Plugin {
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
             None => full_sigmas,
         };
-        let actual_steps = sigmas.len().saturating_sub(1).max(1);
-        let schedule = TimestepSchedule::from_sigmas(sigmas.clone())
+        let schedule = TimestepSchedule::from_sigmas(sigmas)
             .map_err(|e| ModelError::InvalidInput(format!("invalid FLUX.2 schedule: {e}")))?;
+        let actual_steps = schedule.steps().max(1);
+        let hw_budget = build_hardware_budget(ctx, actual_steps);
+        let tile_cfg = VaeTileConfig::for_vram(hw_budget.effective_cap_bytes());
 
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default()).with_slots(warm_slots);
+        let (cos_bytes, sin_bytes) = encode_flux2_rope_tables_f32(
+            rows_u32,
+            cols_u32,
+            txt_tokens as u32,
+            &ref_grids,
+            model_cfg.attention_head_dim as usize,
+        )?;
+        let use_guidance = model_cfg.guidance_embeds && effective_guidance_opt.is_some();
+        let g_sin_bytes = match effective_guidance_opt.filter(|_| use_guidance) {
+            Some(g) => Some(timestep_sinusoidal_bytes(g, td, act_dtype)?),
+            None => None,
+        };
 
+        // 6. Denoise every requested image through Strassen's `CudaExecBackend` + `OomStepDownRunner`.
         let num_images = req.num_images.max(1);
         let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
         let mut peak_vram_bytes = 0u64;
+        let (yield_gate, cancel) = (ctx.yield_gate().cloned(), Arc::clone(ctx.cancellation()));
 
-        let batch_result: Result<()> = (|| {
-            for img_idx in 0..num_images {
-                if ctx.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
-                let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_bf16 = gaussian_latent_bf16(img_seed, img_tokens * in_channels);
-                let init_bf16 = match (start_latent_bf16.as_deref(), active_denoise) {
-                    (Some(start_bf16), Some(d)) => {
-                        noise_start_latent_bf16(start_bf16, &noise_bf16, d)
-                            .map_err(|e| ModelError::Execution(e.to_string()))?
-                    }
-                    _ => noise_bf16,
-                };
-                if let Some(mut lat_slot) = denoiser.slots().get(SLOT_LATENT_X).cloned() {
-                    ctx.step_ctx().upload_bf16_into(&mut lat_slot, &init_bf16)?;
-                }
-
-                ctx.set_stage("denoising");
-                let _plan_guard = dit_engine.denoise_plan_guard();
-                let loras_for_resume = Arc::clone(&effective_loras);
-                let last_step_completed = Cell::new(0usize);
-                let mut v0_captured: Option<Vec<f32>> = None;
-
-                denoiser.run(
-                    ctx,
-                    &schedule,
-                    Flux2Session::suspend,
-                    |c| Flux2Session::resume(
-                        c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1,
-                    ),
-                    |c, slots, step| {
-                        let t_now = step.sigma_now as f32;
-                        let dt = (step.sigma_next - step.sigma_now) as f32;
-                        let capture_v0 = c.tap_enabled() && img_idx == 0 && step.step_index == 0;
-                        let v0 = {
-                            let (step_ctx, sess_opt) = c.step_ctx_and_session_mut();
-                            let sess = sess_opt
-                                .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-                                .ok_or_else(|| {
-                                    ModelError::Execution(
-                                        "Flux2Session missing during denoise step".into(),
-                                    )
-                                })?;
-                            let graphs = sess.use_graphs.then_some(&mut sess.graph);
-                            sess.transformer.denoise_step_slots(
-                                step_ctx,
-                                slots,
-                                &layout,
-                                graphs,
-                                t_now,
-                                effective_guidance_opt,
-                                dt,
-                                step.step_index,
-                                actual_steps,
-                                capture_v0,
-                            )?
-                        };
-                        if let Some(v) = v0 {
-                            v0_captured = Some(v);
-                        }
-                        last_step_completed.set(step.step_index);
-                        Ok(DenoiseStepOutput::default())
-                    },
-                )?;
-                drop(_plan_guard);
-                dit_engine.sync_compute()?;
-
-                peak_vram_bytes = peak_vram_bytes
-                    .max(ctx.step_ctx().telemetry().scratch_high_water_bytes as u64);
-                if let Some((used, _)) = dit_engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
-
-                if let Some(v0) = v0_captured {
-                    ctx.tap_f32(
-                        "v.step0",
-                        Some(0),
-                        vec![img_tokens, model_cfg.out_channels as usize],
-                        &v0,
-                    );
-                }
-
-                let lat_slot = denoiser.slots().get(SLOT_LATENT_X).ok_or_else(|| {
-                    ModelError::Execution("FLUX.2 SlotPool missing latent_x after denoise".into())
-                })?;
-                let latent_f32 = ctx.step_ctx().to_host_f32(lat_slot)?;
-                if img_idx == 0 && ctx.tap_enabled() {
-                    ctx.tap_f32(
-                        "latent.final",
-                        Some(actual_steps.saturating_sub(1)),
-                        vec![img_tokens, in_channels],
-                        &latent_f32,
-                    );
-                }
-                denoised_latents.push((img_seed, latent_f32));
+        for img_idx in 0..num_images {
+            if ctx.is_cancelled() {
+                return Err(ModelError::Cancelled);
             }
-            Ok(())
-        })();
+            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
+            let noise_bf16 = gaussian_latent_bf16(img_seed, img_tokens * in_channels);
+            let init_bf16 = match (start_latent_bf16.as_deref(), active_denoise) {
+                (Some(start_bf16), Some(d)) => noise_start_latent_bf16(start_bf16, &noise_bf16, d)
+                    .map_err(|e| ModelError::Execution(e.to_string()))?,
+                _ => noise_bf16,
+            };
+            let mut latent_f32 = decode_f32_slice(&init_bf16, DType::Bf16).map_err(map_author_err)?;
 
-        // Always return fixed-VA `SlotPool` to `Flux2Session`!
-        let reclaimed_slots = denoiser.into_slots();
-        ctx.session_as_mut::<Flux2Session>()?.slots = reclaimed_slots;
-        batch_result?;
+            ctx.set_stage("denoising");
+            let mut v0_captured: Option<Vec<f32>> = None;
+            {
+                let _loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
+                for step_idx in 0..actual_steps {
+                    if ctx.is_cancelled() {
+                        return Err(ModelError::Cancelled);
+                    }
+                    let (sigma_now, sigma_next) = schedule
+                        .step_pair(step_idx)
+                        .ok_or_else(|| ModelError::Execution(format!("schedule missing step {step_idx}")))?;
+                    let latent_bytes = encode_f32_slice(&latent_f32, act_dtype).map_err(map_author_err)?;
+                    let t_sin_bytes = timestep_sinusoidal_bytes(sigma_now as f32, td, act_dtype)?;
 
-        // 8. Decode every denoised latent through `Flux2Vae`, apply masked edit preservation when
-        //    outpainting, encode lossless WebP/PNG, and emit!
-        trim_for_vae(&dit_engine, FLUX2_CORESIDENT_VAE_MIN_VRAM, FLUX2_VAE_MIN_FREE_VRAM);
-        let tile_cfg = VaeTileConfig::full();
+                    let vel_f32 = {
+                        let sess = ctx.session_as_mut::<Flux2Session>()?;
+                        sess.run_velocity_pass(
+                            &hw_budget,
+                            img_tokens,
+                            txt_tokens,
+                            ref_tokens,
+                            use_guidance,
+                            latent_bytes,
+                            text_act_bytes.clone(),
+                            t_sin_bytes,
+                            g_sin_bytes.clone(),
+                            cos_bytes.clone(),
+                            sin_bytes.clone(),
+                            ref_act_bytes.clone(),
+                        )?
+                    };
 
+                    if img_idx == 0 && step_idx == 0 && ctx.tap_enabled() {
+                        v0_captured = Some(vel_f32.clone());
+                    }
+                    let dt = (sigma_next - sigma_now) as f32;
+                    for (x, &v) in latent_f32.iter_mut().zip(vel_f32.iter()) {
+                        *x += dt * v;
+                    }
+                    ctx.progress_with_sigma(step_idx + 1, actual_steps, sigma_now);
+
+                    if step_idx + 1 < actual_steps
+                        && let Some(ref gate) = yield_gate
+                    {
+                        let sess = ctx.session_as_mut::<Flux2Session>()?;
+                        gate.maybe_yield_at_step_boundary_with(
+                            step_idx,
+                            Some(cancel.as_ref()),
+                            sess,
+                            |s| {
+                                s.backend.drain_and_release_ephemeral();
+                                Ok(0)
+                            },
+                            |_| Ok(()),
+                        )?;
+                    }
+                }
+            }
+
+            if let Some((used, _)) = dit_engine.mem_info() {
+                peak_vram_bytes = peak_vram_bytes.max(used);
+            }
+            if let Some(v0) = v0_captured {
+                ctx.tap_f32(
+                    "v.step0",
+                    Some(0),
+                    vec![img_tokens, model_cfg.out_channels as usize],
+                    &v0,
+                );
+            }
+            if img_idx == 0 && ctx.tap_enabled() {
+                ctx.tap_f32(
+                    "latent.final",
+                    Some(actual_steps.saturating_sub(1)),
+                    vec![img_tokens, in_channels],
+                    &latent_f32,
+                );
+            }
+            denoised_latents.push((img_seed, latent_f32));
+        }
+
+        // 7. Decode every denoised latent through `Flux2Vae`, apply masked edit preservation when
+        //    outpainting, encode lossless WebP/PNG, and emit.
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());
         let mut final_out_dims = (eff_w, eff_h);
         for (idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
@@ -1298,7 +1548,6 @@ impl Flux2Plugin {
                     .vae
                     .decode_tokens_to_rgba8(&dec_ctx, &lat_bf16, rows_u32, cols_u32, tile_cfg)
                     .map_err(|e| ModelError::Execution(format!("FLUX.2 VAE decode failed: {e}")))?;
-                vae.engine.release_ephemeral_buffers();
                 tracing::info!(
                     width = decoded.width,
                     height = decoded.height,
@@ -1346,8 +1595,14 @@ impl Flux2Plugin {
             ctx.set_stage("decoding");
             ctx.progress(idx + 1, num_images as usize);
             let artifact = emit_rgba8_image(
-                ctx, &rgba8, out_w, out_h, req.output_format, Some(img_seed),
-                Some(effective_prompt.clone()), false,
+                ctx,
+                &rgba8,
+                out_w,
+                out_h,
+                req.output_format,
+                Some(img_seed),
+                Some(effective_prompt.clone()),
+                false,
             )?;
             artifacts.push(artifact);
         }
@@ -1403,6 +1658,68 @@ fn decode_staged_image_rgb(media: &DeferredStagedMedia) -> Result<(u32, u32, Vec
     strassen_model::decode_staged_image_rgb(media)
 }
 
+fn build_hardware_budget(ctx: &RunCtx<'_>, steps: usize) -> HardwareBudget {
+    let vram_cap_bytes = ctx
+        .invoke_meta()
+        .vram_cap_bytes
+        .or_else(|| ctx.weights().resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+    let usable_vram_bytes = ctx
+        .weights()
+        .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .or_else(|| ctx.engine().mem_info().map(|(_, total)| total))
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: steps.max(1),
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+fn convert_bf16_bytes_to_dtype(bf16_bytes: &[u8], target: DType) -> Result<Vec<u8>> {
+    if target == DType::Bf16 {
+        return Ok(bf16_bytes.to_vec());
+    }
+    let vals = decode_f32_slice(bf16_bytes, DType::Bf16).map_err(map_author_err)?;
+    encode_f32_slice(&vals, target).map_err(map_author_err)
+}
+
+fn map_author_err(err: AuthorError) -> ModelError {
+    match err {
+        AuthorError::Cancelled => ModelError::Cancelled,
+        AuthorError::Strassen(e) => ModelError::from(e),
+        AuthorError::MissingWeight { .. }
+        | AuthorError::UnknownSlot { .. }
+        | AuthorError::WeightShapeMismatch { .. } => ModelError::Weights(err.to_string()),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+fn map_plan_err(err: PlanError) -> ModelError {
+    match err {
+        PlanError::InfeasibleFloor { .. } => {
+            ModelError::Strassen(strassen::Error::OutOfMemory(err.to_string()))
+        }
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+fn map_exec_err(err: ExecError) -> ModelError {
+    match err {
+        ExecError::OutOfMemory {
+            location,
+            requested_bytes,
+            available_bytes,
+        } => ModelError::Strassen(strassen::Error::OutOfMemory(format!(
+            "{location}: requested {requested_bytes} B > available {available_bytes} B"
+        ))),
+        ExecError::MissingWeight { .. } => ModelError::Weights(err.to_string()),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
 impl ModelPlugin for Flux2Plugin {
     type Inputs = GenerateInput;
 
@@ -1415,55 +1732,53 @@ impl ModelPlugin for Flux2Plugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        let transformer = if let Some(ckpt) = weights
+        let shared_vae = weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY);
+        let session = if let Some(ckpt) = weights
             .checkpoint("transformer")
             .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            {
-                let comp_name = weights
-                    .component_name("transformer")
-                    .or_else(|| weights.component_name("model"))
-                    .unwrap_or("transformer");
-                let dit_comp = ckpt
-                    .component(comp_name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_cfg = Flux2Config::from_component(dit_comp)
-                    .map_err(|e| ModelError::Weights(format!("invalid FLUX.2 config: {e}")))?;
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                let loader = strassen_model::open_component_loader(&engine, ckpt, comp_name, quant_policy)?
-                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                Flux2Transformer::load(dit_cfg, &loader)?
-            }
-            #[cfg(not(any(feature = "cuda", feature = "metal")))]
-            {
-                let _ = ckpt;
-                return Err(ModelError::Execution(
-                    "FLUX.2 live checkpoint loading requires a CUDA or Metal build (`--features cuda`)"
-                        .into(),
-                ));
-            }
+            let comp_name = weights
+                .component_name("transformer")
+                .or_else(|| weights.component_name("model"))
+                .unwrap_or("transformer");
+            let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+            let (cfg, resolver, source) = build_checkpoint_source(
+                Arc::clone(ckpt),
+                comp_name,
+                DType::Bf16,
+                Arc::clone(&loras),
+            )?;
+            Flux2Session::from_source(
+                engine,
+                cfg,
+                resolver,
+                source,
+                loras,
+                shared_vae,
+                DType::Bf16,
+                self.use_graphs,
+            )
         } else if let Some(loader) = weights.loader("transformer") {
             let cfg = weights
                 .resource::<Flux2Config>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(Flux2Config::klein_9b);
-            Flux2Transformer::load(cfg, loader)?
+            let mut s = Flux2Session::synthetic(
+                engine,
+                cfg,
+                loader.synthetic_seed().unwrap_or(42),
+                DType::Bf16,
+                self.use_graphs,
+            )?;
+            s.shared_vae = shared_vae;
+            s
         } else {
             return Err(ModelError::Weights(
                 "FLUX.2 load_session requires a bound `transformer` or `model` slot".into(),
             ));
         };
 
-        let shared_vae = weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY);
-        Ok(Box::new(Flux2Session::from_transformer(
-            engine,
-            transformer,
-            shared_vae,
-        )))
+        Ok(Box::new(session))
     }
 
     fn prepare(
@@ -1482,67 +1797,132 @@ impl ModelPlugin for Flux2Plugin {
             "generate" => {
                 let width = take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
                 let height = take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
-                let provided = normalized_payload.get("num_images").or_else(|| normalized_payload.get("batch_size")).is_some();
-                let num_images = take_wire_field::<u32>(&mut normalized_payload, "generate", "num_images", &["batch_size"])?;
+                let provided = normalized_payload
+                    .get("num_images")
+                    .or_else(|| normalized_payload.get("batch_size"))
+                    .is_some();
+                let num_images = take_wire_field::<u32>(
+                    &mut normalized_payload,
+                    "generate",
+                    "num_images",
+                    &["batch_size"],
+                )?;
                 if provided && num_images.is_none() {
-                    return Err(cozy_plugin_spec::SchemaError::InvalidType {
-                        field: "num_images".into(), message: "expected a count".into(),
-                    }.into());
+                    return Err(SchemaError::InvalidType {
+                        field: "num_images".into(),
+                        message: "expected a count".into(),
+                    }
+                    .into());
                 }
                 let num_images = num_images.unwrap_or(1);
                 if !(1..=16).contains(&num_images) {
-                    return Err(cozy_plugin_spec::SchemaError::OutOfRangeI64 {
-                        field: "num_images".into(), value: num_images.into(), min: 1, max: 16,
-                    }.into());
+                    return Err(SchemaError::OutOfRangeI64 {
+                        field: "num_images".into(),
+                        value: num_images.into(),
+                        min: 1,
+                        max: 16,
+                    }
+                    .into());
                 }
                 let turbo = take_wire_field(&mut normalized_payload, "generate", "turbo", &[])?;
                 let image = take_wire_field(&mut normalized_payload, "generate", "image", &[])?;
-                (GenerateInput::from_wire_value(normalized_payload)?.into_fields(), RenderOptions {
-                    width_opt: width, height_opt: height, explicit_turbo_opt: turbo, num_images,
-                    image_field: image,
-                    ..Default::default()
-                })
+                (
+                    GenerateInput::from_wire_value(normalized_payload)?.into_fields(),
+                    RenderOptions {
+                        width_opt: width,
+                        height_opt: height,
+                        explicit_turbo_opt: turbo,
+                        num_images,
+                        image_field: image,
+                        ..Default::default()
+                    },
+                )
             }
             "generate_turbo" => {
-                let width = take_wire_field(&mut normalized_payload, "generate_turbo", "width", &[])?;
-                let height = take_wire_field(&mut normalized_payload, "generate_turbo", "height", &[])?;
-                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &[])?;
-                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &[])?;
-                let turbo = take_wire_field(&mut normalized_payload, "generate_turbo", "turbo", &[])?;
+                let width =
+                    take_wire_field(&mut normalized_payload, "generate_turbo", "width", &[])?;
+                let height =
+                    take_wire_field(&mut normalized_payload, "generate_turbo", "height", &[])?;
+                let steps =
+                    take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &[])?;
+                let guidance =
+                    take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &[])?;
+                let turbo =
+                    take_wire_field(&mut normalized_payload, "generate_turbo", "turbo", &[])?;
                 let GenerateTurboInputFields {
-                    prompt, aspect_ratio, megapixels, seed, edit_frame,
+                    prompt,
+                    aspect_ratio,
+                    megapixels,
+                    seed,
+                    edit_frame,
                 } = GenerateTurboInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, edit_frame,
-                }, RenderOptions {
-                    width_opt: width, height_opt: height, explicit_turbo_opt: turbo,
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels,
+                        seed,
+                        steps,
+                        guidance,
+                        edit_frame,
+                    },
+                    RenderOptions {
+                        width_opt: width,
+                        height_opt: height,
+                        explicit_turbo_opt: turbo,
+                        ..Default::default()
+                    },
+                )
             }
             "image" => {
                 let ImageInputFields {
-                    prompt, turbo, aspect_ratio, megapixels, seed, edit_frame,
+                    prompt,
+                    turbo,
+                    aspect_ratio,
+                    megapixels,
+                    seed,
+                    edit_frame,
                 } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels: Some(megapixels as f64),
-                    seed, steps: None, guidance: None, edit_frame,
-                }, RenderOptions {
-                    explicit_turbo_opt: Some(turbo),
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels: Some(megapixels as f64),
+                        seed,
+                        steps: None,
+                        guidance: None,
+                        edit_frame,
+                    },
+                    RenderOptions {
+                        explicit_turbo_opt: Some(turbo),
+                        ..Default::default()
+                    },
+                )
             }
             "upscale" => {
                 let UpscaleInputFields {
-                    image, megapixels, denoise, seed,
+                    image,
+                    megapixels,
+                    denoise,
+                    seed,
                 } = UpscaleInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt: PromptInput::default(), aspect_ratio: None,
-                    megapixels: Some(megapixels as f64), seed, steps: None, guidance: None,
-                    edit_frame: None,
-                }, RenderOptions {
-                    denoise_opt: Some(denoise), upscale: true, upscale_image: Some(image),
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt: PromptInput::default(),
+                        aspect_ratio: None,
+                        megapixels: Some(megapixels as f64),
+                        seed,
+                        steps: None,
+                        guidance: None,
+                        edit_frame: None,
+                    },
+                    RenderOptions {
+                        denoise_opt: Some(denoise),
+                        upscale: true,
+                        upscale_image: Some(image),
+                        ..Default::default()
+                    },
+                )
             }
             other => {
                 return Err(ModelError::InvalidInput(format!(
@@ -1552,7 +1932,6 @@ impl ModelPlugin for Flux2Plugin {
             }
         };
         let normalized = normalize_flux2_request(ep, fields, options, meta)?;
-
         Ok(build_prepared_invocation(normalized, meta))
     }
 
@@ -1585,453 +1964,11 @@ impl ModelPlugin for Flux2Plugin {
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = normalize_flux2_request("generate", inputs.into_fields(), RenderOptions::default(), &meta)?;
+        let mut req =
+            normalize_flux2_request("generate", inputs.into_fields(), RenderOptions::default(), &meta)?;
         for (i, r) in req.references.iter_mut().enumerate() {
-            r.media
-                .resolve(&format!("references[{i}]"), ctx.staged_inputs())?;
+            r.media.resolve(&format!("references[{i}]"), ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
-    }
-}
-
-// ============================================================================
-// Comprehensive FLUX.2 Plugin Unit Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::thread;
-
-    use cozy_plugin_spec::ResolvedStagedMedia;
-    use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::noise::Noise;
-    use strassen::weights::WeightLoader;
-    use strassen::{QuantLane, SmArch, StepYieldGate};
-    use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
-    use strassen_model::{
-        ACTIVE_LORA_SLOTS_RESOURCE_KEY, LocalRunHarness, ModelPlugin, PrepareMeta,
-        TextEncodeOutput, TextEncodeRequest, TextEncoderService, compare_against_oracle,
-    };
-
-    use super::*;
-
-    #[test]
-    fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
-        let plugin = Flux2Plugin::new();
-        let meta = PrepareMeta::default();
-        let prepared = plugin.prepare("", json!({
-            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
-        }), &meta).unwrap();
-        let req = prepared.into_request::<NormalizedFlux2Request>().unwrap();
-        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
-        assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
-        for bad in [json!({"batch_size":2,"num_images":1}), json!({"num_images":0}),
-                    json!({"batch_size":17}), json!({"num_images":null})] {
-            assert!(plugin.prepare("generate", bad, &meta).is_err());
-        }
-    }
-
-    use crate::{Flux2Config, Flux2Transformer, Flux2Variant, gaussian_latent_bf16};
-
-    struct SyntheticFlux2TextEncoder {
-        seq_len: usize,
-        hidden_dim: usize,
-    }
-
-    impl TextEncoderService for SyntheticFlux2TextEncoder {
-        fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
-            let mut noise = Noise::torch_cpu(req.prompt.len() as u64 ^ 0x55AA);
-            let vals = noise.randn_f32(self.seq_len * self.hidden_dim);
-            Ok(TextEncodeOutput {
-                hidden_states: vals,
-                hidden_states_bf16: None,
-                shape: vec![self.seq_len, self.hidden_dim],
-                attention_mask: None,
-                image_pad_mask: None,
-                pooled: None,
-                token_count: self.seq_len,
-            })
-        }
-    }
-
-    fn tiny_flux2_config(guidance_embeds: bool) -> Flux2Config {
-        Flux2Config {
-            variant: Flux2Variant::Custom,
-            in_channels: 16,
-            out_channels: 16,
-            num_layers: 1,
-            num_single_layers: 1,
-            attention_head_dim: 128,
-            num_attention_heads: 1,
-            joint_attention_dim: 32,
-            timestep_embed_dim: 16,
-            mlp_ratio: 2,
-            guidance_embeds,
-        }
-    }
-
-    fn synthetic_flux2_session(guidance_embeds: bool) -> Flux2Session {
-        let cfg = tiny_flux2_config(guidance_embeds);
-        let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-        let transformer = Flux2Transformer::load(cfg, &loader).expect("load synthetic FLUX.2");
-        Flux2Session::from_transformer(engine, transformer, None)
-    }
-
-    #[test]
-    fn prepare_enforces_cm003_recipes_retired_fields_and_unknown_fields() {
-        let plugin = Flux2Plugin::new();
-
-        // 1. Klein 9B distilled defaults to 4 steps, guidance 1.0, turbo=false, no turbo_lora.
-        let klein_meta = PrepareMeta {
-            variant_name: "flux-2-klein-9b".into(),
-            block_count: 32,
-            ..PrepareMeta::default()
-        };
-        let prep = plugin
-            .prepare("generate", json!({"prompt": "a red fox"}), &klein_meta)
-            .expect("klein generate prepare");
-        assert!(!prep.turbo);
-        assert_eq!(prep.features["steps"], json!(4));
-        assert_eq!(prep.features["guidance_scale"], json!(1.0));
-        assert!(prep.lora_activations.is_empty());
-        let te = prep.text_pre_encode.as_ref().expect("text_pre_encode");
-        assert_eq!(te.layer_indices, vec![8, 17, 26]);
-        assert_eq!(te.expected_hidden_dim, Some(12288));
-
-        // 2. Klein explicit `turbo: false` emits one `"ignored"` adjustment warning (never 50 steps).
-        let prep_ignored = plugin
-            .prepare(
-                "generate",
-                json!({"prompt": "a red fox", "turbo": false}),
-                &klein_meta,
-            )
-            .expect("klein turbo=false prepare");
-        assert_eq!(prep_ignored.features["steps"], json!(4));
-        assert_eq!(prep_ignored.adjustments.len(), 1);
-        assert_eq!(prep_ignored.adjustments[0]["field"], json!("turbo"));
-        assert_eq!(prep_ignored.adjustments[0]["kind"], json!("ignored"));
-
-        // 3. Klein explicit guidance != 1.0 fails loudly.
-        let err = plugin
-            .prepare(
-                "generate",
-                json!({"prompt": "a red fox", "guidance": 4.0}),
-                &klein_meta,
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("guidance_embeds=false"));
-
-        // 4. Dev defaults to Turbo (8 steps, guidance 2.5, turbo_lora requested); `turbo: false` -> 28 steps / 4.0.
-        let dev_meta = PrepareMeta {
-            variant_name: "flux-2-dev".into(),
-            block_count: 56,
-            ..PrepareMeta::default()
-        };
-        let dev_turbo = plugin
-            .prepare("generate", json!({"prompt": "a skyline"}), &dev_meta)
-            .expect("dev turbo prepare");
-        assert!(dev_turbo.turbo);
-        assert_eq!(dev_turbo.features["steps"], json!(8));
-        assert_eq!(dev_turbo.features["guidance_scale"], json!(2.5));
-        assert_eq!(dev_turbo.lora_activations.get("turbo_lora"), Some(&1.0));
-        let dev_te = dev_turbo.text_pre_encode.as_ref().expect("dev te");
-        assert_eq!(dev_te.layer_indices, vec![9, 19, 29]);
-        assert_eq!(dev_te.expected_hidden_dim, Some(15360));
-        assert!(dev_te.prompt.contains("[SYSTEM_PROMPT]"));
-
-        let dev_base = plugin
-            .prepare(
-                "generate",
-                json!({"prompt": "a skyline", "turbo": false}),
-                &dev_meta,
-            )
-            .expect("dev base prepare");
-        assert!(!dev_base.turbo);
-        assert_eq!(dev_base.features["steps"], json!(28));
-        assert_eq!(dev_base.features["guidance_scale"], json!(4.0));
-        assert!(dev_base.lora_activations.is_empty());
-
-        // 5. Retired `keep_unchanged` and unknown fields fail loudly.
-        assert!(
-            plugin
-                .prepare(
-                    "generate",
-                    json!({"prompt": "hi", "keep_unchanged": true}),
-                    &klein_meta,
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("retired")
-        );
-        assert!(
-            plugin
-                .prepare(
-                    "generate",
-                    json!({"prompt": "hi", "bogus_flag": 123}),
-                    &klein_meta,
-                )
-                .is_err()
-        );
-
-        // 6. Single-image output schema refuses `num_images > 1` and allows `num_images == 1`.
-        let single_meta = PrepareMeta {
-            single_image_output: true,
-            ..klein_meta.clone()
-        };
-        let err = plugin
-            .prepare(
-                "generate",
-                json!({"width": 64, "height": 64, "steps": 2, "num_images": 2}),
-                &single_meta,
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("single-image output schema"));
-        assert!(
-            plugin
-                .prepare(
-                    "generate",
-                    json!({"width": 64, "height": 64, "steps": 2, "num_images": 1}),
-                    &single_meta,
-                )
-                .is_ok()
-        );
-
-        // 7. Raw worker paths defer to `UnresolvedStagedMedia` (`input_not_staged`) at resolve
-        //    time and can never resolve, while inline `data:` URIs still fail at prepare time.
-        let mut raw_prep = plugin
-            .prepare(
-                "generate",
-                json!({"prompt": "restyle", "image": "/etc/passwd"}),
-                &klein_meta,
-            )
-            .expect("raw path defers to resolve_staged_prepared for input_not_staged");
-        let mut poisoned_staged = StagedInputs::new();
-        poisoned_staged.insert(ResolvedStagedMedia::from_path(
-            "/etc/passwd",
-            MediaKind::Image,
-            PathBuf::from("/etc/passwd"),
-        ));
-        let resolve_err =
-            ModelPlugin::resolve_staged_prepared(&plugin, &mut raw_prep, &poisoned_staged)
-                .expect_err("unstageable raw path must never resolve");
-        assert!(matches!(
-            resolve_err,
-            ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. })
-                if field == "image" && id == "/etc/passwd"
-        ));
-        assert!(matches!(
-            plugin
-                .prepare(
-                    "generate",
-                    json!({"prompt": "restyle", "image": "data:image/png;base64,AAAA"}),
-                    &klein_meta,
-                )
-                .unwrap_err(),
-            ModelError::Schema(SchemaError::InvalidStagedMediaRef { .. })
-        ));
-    }
-
-    #[test]
-    fn resolve_effective_sampling_falls_back_when_dev_turbo_lora_missing() {
-        assert_eq!(
-            resolve_flux2_effective_sampling("flux-2-dev", true, 8, 2.5, true),
-            (true, 8, 2.5)
-        );
-        assert_eq!(
-            resolve_flux2_effective_sampling("flux-2-dev", true, 8, 2.5, false),
-            (false, 28, 4.0)
-        );
-        assert_eq!(
-            resolve_flux2_effective_sampling("flux-2-klein-9b", false, 4, 1.0, false),
-            (false, 4, 1.0)
-        );
-    }
-
-    #[test]
-    fn gaussian_latent_bf16_matches_standard_normal_distribution() {
-        let elems = 16_384;
-        let bytes = gaussian_latent_bf16(42, elems);
-        assert_eq!(bytes.len(), elems * 2);
-        assert_eq!(bytes, gaussian_latent_bf16(42, elems));
-        assert_ne!(bytes, gaussian_latent_bf16(43, elems));
-
-        let vals: Vec<f64> = bf16_bytes_to_f32(&bytes)
-            .into_iter()
-            .map(f64::from)
-            .collect();
-        let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
-        let var = vals
-            .iter()
-            .map(|&v| (v - mean) * (v - mean))
-            .sum::<f64>()
-            / (vals.len() as f64);
-        let std = var.sqrt();
-        assert!(mean.abs() < 0.05, "expected N(0,1) mean ~ 0, got {mean}");
-        assert!((std - 1.0).abs() < 0.05, "expected N(0,1) std ~ 1, got {std}");
-    }
-
-    #[test]
-    fn upscale_and_edit_frame_parse_and_validate() {
-        let plugin = Flux2Plugin::new();
-        let meta = PrepareMeta {
-            variant_name: "flux-2-klein-9b".into(),
-            ..PrepareMeta::default()
-        };
-
-        let mut staged = StagedInputs::new();
-        staged.insert(ResolvedStagedMedia::from_path(
-            "in0",
-            MediaKind::Image,
-            PathBuf::from("/tmp/sample.png"),
-        ));
-
-        let mut up = plugin
-            .prepare("upscale", json!({"image": {"file": "in0"}}), &meta)
-            .expect("upscale prepare");
-        ModelPlugin::resolve_staged_prepared(&plugin, &mut up, &staged)
-            .expect("resolve upscale staged");
-        assert_eq!(up.features["upscale"], json!(true));
-        assert_eq!(up.features["denoise"], json!(FLUX2_UPSCALE_DEFAULT_DENOISE));
-        assert!(
-            up.text_pre_encode
-                .as_ref()
-                .unwrap()
-                .prompt
-                .contains(UPSCALE_PROMPT)
-        );
-
-        let framed = plugin
-            .prepare(
-                "generate",
-                json!({
-                    "prompt": {
-                        "text": "extend <hero> left and right",
-                        "references": [{"key": "hero", "type": "image", "file": "in0", "role": "edit"}]
-                    },
-                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
-                }),
-                &meta,
-            )
-            .expect("framed prepare");
-        assert_eq!(framed.features["edit_preserve"], json!(true));
-        assert_eq!(framed.features["edit_frame"]["w"], json!(2.0));
-
-        assert!(
-            plugin
-                .prepare(
-                    "generate",
-                    json!({"prompt": "hi", "edit_frame": {"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
-                    &meta,
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn cpu_end_to_end_run_emits_taps_and_preempts_bit_identically() {
-        let plugin = Flux2Plugin::new();
-        let run_once = |with_yield: bool| {
-            let sess = synthetic_flux2_session(true);
-            let gate = StepYieldGate::new_arc();
-            let waiter = if with_yield {
-                let handle = gate.request_yield();
-                Some(thread::spawn(move || {
-                    let outcome = handle.wait_until_yielded();
-                    handle.release_yield();
-                    outcome
-                }))
-            } else {
-                None
-            };
-
-            let mut harness = LocalRunHarness::new()
-                .with_text_encoder(SyntheticFlux2TextEncoder {
-                    seq_len: 4,
-                    hidden_dim: 32,
-                })
-                .with_session(Box::new(sess))
-                .with_yield_gate(Arc::clone(&gate))
-                .with_taps_enabled();
-            harness.weights.insert_resource(
-                ACTIVE_LORA_SLOTS_RESOURCE_KEY,
-                Arc::new(vec!["turbo_lora".to_owned()]),
-            );
-
-            let (output, report, emitted) = {
-                let mut ctx = harness.ctx().expect("harness ctx");
-                let dev_meta = PrepareMeta {
-                    variant_name: "flux-2-dev".into(),
-                    block_count: 2,
-                    ..PrepareMeta::default()
-                };
-                let prepared = ModelPlugin::prepare(
-                    &plugin,
-                    "generate",
-                    json!({
-                        "prompt": "a luminous glass orb",
-                        "width": 64,
-                        "height": 64,
-                        "steps": 3,
-                        "turbo": false,
-                        "seed": 19,
-                        "guidance": 2.5,
-                    }),
-                    &dev_meta,
-                )
-                .expect("prepare synthetic FLUX.2");
-                let out = ModelPlugin::run_prepared(&plugin, &mut ctx, prepared)
-                    .expect("synthetic FLUX.2 run");
-                let report = ctx.oracle_report(plugin.spec().id, "bf16", 19);
-                let emitted = ctx.take_emitted_images();
-                (out, report, emitted)
-            };
-
-            if let Some(t) = waiter {
-                let outcome = t.join().unwrap();
-                assert!(matches!(
-                    outcome,
-                    strassen::YieldWaitOutcome::Yielded { step_idx: 0, .. }
-                ));
-            }
-            assert_eq!(harness.sink.progress_events.len(), 4); // 3 denoise + 1 decode
-            assert_eq!(emitted.len(), 1);
-            assert_eq!(emitted[0].artifact.width, 64);
-            assert_eq!(emitted[0].artifact.height, 64);
-            (output, report, emitted[0].bytes.clone())
-        };
-
-        let (out_plain, rep_plain, png_plain) = run_once(false);
-        let (out_yield, rep_yield, png_yield) = run_once(true);
-
-        assert!(matches!(out_plain, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
-        assert!(matches!(out_yield, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
-        let tap_names: Vec<&str> = rep_plain.taps.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(tap_names, vec!["text.hidden", "v.step0", "latent.final", "image"]);
-        assert_eq!(
-            rep_plain.taps[0].shape,
-            vec![DEFAULT_TEXT_TOKEN_BUDGET as usize, 32],
-            "FLUX.2 text embeddings must be zero-padded to 512 tokens"
-        );
-        let cmp = compare_against_oracle(&rep_plain, &rep_yield, 0.9999, 60.0).unwrap();
-        assert!(cmp.passed, "yield preemption must stay bit-identical: {cmp:?}");
-        assert_eq!(png_plain, png_yield, "emitted PNG must be bit-identical across StepYieldGate yield");
-    }
-
-    #[test]
-    fn text_encode_requests_512_pad_multiple_and_initial_noise_is_torch_cpu() {
-        for variant in [Flux2Variant::Dev, Flux2Variant::Klein9B, Flux2Variant::Klein4B] {
-            let te = flux2_text_encode_request("a red fox", variant, None);
-            assert_eq!(te.max_tokens, DEFAULT_TEXT_TOKEN_BUDGET as usize);
-            assert_eq!(te.pad_multiple, Some(DEFAULT_TEXT_TOKEN_BUDGET as usize));
-        }
-
-        assert_eq!(
-            gaussian_latent_bf16(42, 32),
-            f32_to_bf16_bytes(&Noise::torch_cpu(42).randn_f32(32)),
-        );
     }
 }

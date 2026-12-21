@@ -2150,10 +2150,22 @@ impl DeviceBuf {
 
     /// Synchronously download `out.len()` bytes from `self` starting at byte offset `0`.
     pub fn download_sync(&self, out: &mut [u8], stream: StreamHandle) -> Result<()> {
-        if out.len() > self.bytes {
+        self.download_at_sync(0, out, stream)
+    }
+
+    /// Synchronously download `out.len()` bytes from `self` starting at `byte_offset`.
+    pub fn download_at_sync(
+        &self,
+        byte_offset: usize,
+        out: &mut [u8],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let end = byte_offset
+            .checked_add(out.len())
+            .ok_or_else(|| Error::Kernel("DeviceBuf download offset overflow".into()))?;
+        if end > self.bytes {
             return Err(Error::Kernel(format!(
-                "DeviceBuf download {} exceeds allocation {}",
-                out.len(),
+                "DeviceBuf download [{byte_offset}..{end}] exceeds allocation {}",
                 self.bytes
             )));
         }
@@ -2163,8 +2175,12 @@ impl DeviceBuf {
         // SAFETY: Bounds verified above; `stream` is a live runtime-owned `StreamHandle`;
         // `stream_synchronize` completes before returning `out`.
         unsafe {
-            self.driver
-                .memcpy_dtoh_async(out.as_mut_ptr().cast(), self.ptr, out.len(), stream.raw())?;
+            self.driver.memcpy_dtoh_async(
+                out.as_mut_ptr().cast(),
+                self.ptr + byte_offset as u64,
+                out.len(),
+                stream.raw(),
+            )?;
             self.driver.stream_synchronize(stream.raw())?;
         }
         Ok(())
