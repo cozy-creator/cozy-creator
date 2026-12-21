@@ -1585,13 +1585,17 @@ pub(crate) fn resolve_rewriter_override(
     default_profile: &PromptProfile,
     default_max_tokens: u32,
     default_supports_negative: bool,
+    registry: &::api::registry::Registry,
 ) -> Result<Option<NativeRewriterPlan>, Error> {
     use crate::rewrite_policy::{EnhancementChoice, ResolvedEnhancer};
 
     let choice = EnhancementChoice::parse(rewriter, false)?;
     let resolved = crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true))?;
-    let builtin_tool = ::api::builtins::tool_of(tool);
+    let builtin_tool = registry.tool_of(tool);
     let (pkg, entrypoint) = parse_tool_parts(tool);
+    let interface = registry
+        .find(&pkg)
+        .and_then(|entry| ::api::interface::Interface::parse(&entry.interface).ok());
 
     let native_meta = match resolved {
         ResolvedEnhancer::Disabled => {
@@ -1644,16 +1648,16 @@ pub(crate) fn resolve_rewriter_override(
         ResolvedEnhancer::Native(meta) => meta,
     };
 
-    let config = ::api::prompt_compiler::resolve_native_rewriter_config(&pkg, None, &entrypoint);
+    let config = ::api::prompt_compiler::resolve_native_rewriter_config(interface.as_ref(), &entrypoint);
     let uniform_draft = replace_cozy_mentions(draft_prompt, mentions, image_slots);
     let angle_tag_draft = replace_angle_image_mentions(draft_prompt, mentions, image_slots);
     let inputs = ::api::prompt_compiler::NativePlanInputs {
         tool,
-        pkg: &pkg,
         entrypoint: &entrypoint,
         native_meta: &native_meta,
         resolved_tool,
         builtin_tool: builtin_tool.as_ref(),
+        interface: interface.as_ref(),
         asset_models,
         uniform_draft: &uniform_draft,
         angle_tag_draft: &angle_tag_draft,
@@ -1672,7 +1676,16 @@ pub(crate) fn resolve_rewriter_override(
 
 #[cfg(test)]
 pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
-    parse_split_output_for_profile(raw, supports_negative, None)
+    parse_split_output_for_profile(raw, supports_negative, None, &Default::default())
+}
+
+/// Today's built-in packages, as the local machine's registry would list them.
+#[cfg(test)]
+pub(crate) fn test_registry() -> &'static ::api::registry::Registry {
+    static REGISTRY: std::sync::OnceLock<::api::registry::Registry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        ::api::registry::Registry::from_describe(&::api::builtins::described(), "test").unwrap()
+    })
 }
 
 #[cfg(test)]
@@ -2626,7 +2639,7 @@ mod tests {
         //    and `bbox`, and restores canonical Ideogram key order.
         let fenced_ideogram = "<think>planning</think>\n```json\n{\n  \"aspect_ratio\": \"3:4\",\n  \"compositional_deconstruction\": {\n    \"elements\": [\n      {\"desc\": \"Bold serif headline\", \"bbox\": [0,0,1,1], \"text\": \"ALPINE\", \"type\": \"text\"},\n      {\"desc\": \"Red vintage train\", \"type\": \"obj\"}\n    ],\n    \"background\": \"Snowy alpine valley at golden sunset\"\n  },\n  \"high_level_description\": \"Vintage travel poster of a mountain train\"\n}\n```";
         let (clean_ideo, neg_ideo) =
-            parse_split_output_for_profile(fenced_ideogram, false, Some("ideogram-4-6"));
+            parse_split_output_for_profile(fenced_ideogram, false, Some("ideogram-4-6"), test_registry());
         assert_eq!(neg_ideo, None);
         assert_eq!(
             clean_ideo,
@@ -2635,7 +2648,7 @@ mod tests {
 
         // 2. Single-line fenced JSON & header-prefixed fenced JSON also clean and compact cleanly.
         let single_line = "```json {\"short_description\":\"A lantern\",\"text_render\":[],\"artistic_style\":\"editorial\"} ```";
-        let (clean_fibo, _) = parse_split_output_for_profile(single_line, false, Some("fibo-2"));
+        let (clean_fibo, _) = parse_split_output_for_profile(single_line, false, Some("fibo-2"), test_registry());
         assert_eq!(
             clean_fibo,
             r#"{"short_description":"A lantern","text_render":[],"artistic_style":"editorial"}"#
@@ -2644,7 +2657,7 @@ mod tests {
         // 3. Conversational preamble on a JSON profile is rescued into canonical compact JSON.
         let with_preamble = "Here is the Fibo JSON prompt:\n```json\n{\n  \"artistic_style\": \"cinematic\",\n  \"short_description\": \"Rainy alley at night\",\n  \"text_render\": []\n}\n```";
         let (rescued_fibo, _) =
-            parse_split_output_for_profile(with_preamble, false, Some("fibo-2"));
+            parse_split_output_for_profile(with_preamble, false, Some("fibo-2"), test_registry());
         assert_eq!(
             rescued_fibo,
             r#"{"short_description":"Rainy alley at night","text_render":[],"artistic_style":"cinematic"}"#
@@ -2652,7 +2665,7 @@ mod tests {
 
         // 4. `fibo-2/generate` split output compacts fenced JSON under `POSITIVE:` and preserves `NEGATIVE:`.
         let fibo_split = "POSITIVE:\n```json\n{\n  \"style_medium\": \"photograph\",\n  \"short_description\": \"Misty harbor at dawn\",\n  \"text_render\": []\n}\n```\nNEGATIVE:\nplastic skin, airbrushed, blurry";
-        let (fibo_pos, fibo_neg) = parse_split_output_for_profile(fibo_split, true, Some("fibo-2"));
+        let (fibo_pos, fibo_neg) = parse_split_output_for_profile(fibo_split, true, Some("fibo-2"), test_registry());
         assert_eq!(
             fibo_pos,
             r#"{"short_description":"Misty harbor at dawn","style_medium":"photograph","text_render":[]}"#
@@ -2665,7 +2678,7 @@ mod tests {
         // 5. Fenced JSON followed directly by `NEGATIVE:` (no `POSITIVE:` header) stays balanced and clean.
         let fenced_no_pos_header = "```json\n{\n  \"style_medium\": \"photograph\",\n  \"short_description\": \"Harbor fog at dawn\",\n  \"text_render\": []\n}\n```\nNEGATIVE:\nplastic skin, blurry";
         let (fibo_pos2, fibo_neg2) =
-            parse_split_output_for_profile(fenced_no_pos_header, true, Some("fibo-2"));
+            parse_split_output_for_profile(fenced_no_pos_header, true, Some("fibo-2"), test_registry());
         assert_eq!(
             fibo_pos2,
             r#"{"short_description":"Harbor fog at dawn","style_medium":"photograph","text_render":[]}"#
@@ -2675,7 +2688,7 @@ mod tests {
         // 6. JSON object followed by trailing commentary on a JSON profile is cleanly extracted & compacted.
         let with_trailing = "{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy alley\",\"elements\":[]}}\nNote: preserved exact mood.";
         let (clean_trailing, _) =
-            parse_split_output_for_profile(with_trailing, false, Some("ideogram-4-6"));
+            parse_split_output_for_profile(with_trailing, false, Some("ideogram-4-6"), test_registry());
         assert_eq!(
             clean_trailing,
             r#"{"high_level_description":"A neon ramen bar","compositional_deconstruction":{"background":"Rainy alley","elements":[]}}"#
@@ -2683,7 +2696,7 @@ mod tests {
 
         // 7. Truncated JSON falls back gracefully (fences stripped, content preserved intact).
         let truncated = "```json\n{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy";
-        let (fallback, _) = parse_split_output_for_profile(truncated, false, Some("ideogram-4-6"));
+        let (fallback, _) = parse_split_output_for_profile(truncated, false, Some("ideogram-4-6"), test_registry());
         assert_eq!(
             fallback,
             "{\"high_level_description\":\"A neon ramen bar\",\"compositional_deconstruction\":{\"background\":\"Rainy"
@@ -2695,7 +2708,7 @@ mod tests {
         // 1. `fibo-2-edit` compacts fenced JSON in canonical 11-key order with `edit_instruction` last.
         let fibo_edit_raw = "```json\n{\n  \"edit_instruction\": \"Change the coat to forest green while keeping face and pose unchanged.\",\n  \"artistic_style\": \"naturalistic\",\n  \"short_description\": \"Portrait of a woman in a forest green coat\",\n  \"text_render\": []\n}\n```";
         let (clean_fibo_edit, neg) =
-            parse_split_output_for_profile(fibo_edit_raw, false, Some("fibo-2-edit"));
+            parse_split_output_for_profile(fibo_edit_raw, false, Some("fibo-2-edit"), test_registry());
         assert_eq!(neg, None);
         assert_eq!(
             clean_fibo_edit,
@@ -2705,7 +2718,7 @@ mod tests {
         // 2. `fibo-2-edit` repairs EOF-missing `}` cleanly and preserves `edit_instruction`.
         let fibo_edit_unclosed = r#"{"short_description":"Snowy Kyoto street","text_render":[],"edit_instruction":"Replace rain with gentle snowfall""#;
         let (repaired_fibo_edit, _) =
-            parse_split_output_for_profile(fibo_edit_unclosed, false, Some("fibo-2-edit"));
+            parse_split_output_for_profile(fibo_edit_unclosed, false, Some("fibo-2-edit"), test_registry());
         assert_eq!(
             repaired_fibo_edit,
             r#"{"short_description":"Snowy Kyoto street","text_render":[],"edit_instruction":"Replace rain with gentle snowfall"}"#
@@ -2716,7 +2729,7 @@ mod tests {
         let fibo_edit_missing_inst =
             r#"{"short_description":"Portrait in a crimson wool coat","text_render":[]}"#;
         let (safe_fibo_edit, _) =
-            parse_split_output_for_profile(fibo_edit_missing_inst, false, Some("fibo-2-edit"));
+            parse_split_output_for_profile(fibo_edit_missing_inst, false, Some("fibo-2-edit"), test_registry());
         assert_eq!(
             safe_fibo_edit,
             r#"{"short_description":"Portrait in a crimson wool coat","text_render":[],"edit_instruction":"Portrait in a crimson wool coat"}"#
@@ -2729,7 +2742,7 @@ mod tests {
             r#"{}"#,
             r#"{"edit_instruction":"   "}"#,
         ] {
-            let (out, _) = parse_split_output_for_profile(empty_json, false, Some("fibo-2-edit"));
+            let (out, _) = parse_split_output_for_profile(empty_json, false, Some("fibo-2-edit"), test_registry());
             assert!(
                 serde_json::from_str::<serde_json::Value>(&out).is_err(),
                 "fibo-2-edit must not emit JSON without edit_instruction for {empty_json}: {out}"
@@ -2739,7 +2752,7 @@ mod tests {
         // 4. `fibo-2` T2I drops accidental `edit_instruction`.
         let fibo_t2i_extra = r#"{"short_description":"A copper kettle","text_render":[],"edit_instruction":"should drop"}"#;
         let (clean_fibo_t2i, _) =
-            parse_split_output_for_profile(fibo_t2i_extra, false, Some("fibo-2"));
+            parse_split_output_for_profile(fibo_t2i_extra, false, Some("fibo-2"), test_registry());
         assert_eq!(
             clean_fibo_t2i,
             r#"{"short_description":"A copper kettle","text_render":[]}"#
@@ -2748,13 +2761,13 @@ mod tests {
         // 5. `fibo-2-edit` truncated JSON falls back cleanly to non-JSON text (accepted by `fibo2_app.rs`).
         let fibo_edit_truncated = "```json\n{\"short_description\":\"Snowy Kyoto street\",\"edit_instruction\":\"Replace rain";
         let (fallback_fibo_edit, _) =
-            parse_split_output_for_profile(fibo_edit_truncated, false, Some("fibo-2-edit"));
+            parse_split_output_for_profile(fibo_edit_truncated, false, Some("fibo-2-edit"), test_registry());
         assert!(serde_json::from_str::<serde_json::Value>(&fallback_fibo_edit).is_err());
 
         // 6. `ideogram-4-6-edit` drops `target_canvas` & `bbox`, orders `instruction_caption` canonically.
         let ideo_edit_raw = "```json\n{\n  \"target_canvas\": \"3:4\",\n  \"instruction_caption\": {\n    \"style_that_stay_the_same\": [{\"desc\": \"Editorial film look\", \"type\": \"style\"}],\n    \"content_change_instructions\": [{\"bbox\": [0,0,1,1], \"desc\": \"Change jacket in image 1 to forest green\", \"type\": \"clothing\"}],\n    \"high_level_instruction\": \"Recolor jacket to forest green\",\n    \"content_that_stay_the_same\": [{\"desc\": \"Subject face and background\", \"type\": \"subject\"}],\n    \"style_change_instructions\": []\n  }\n}\n```";
         let (clean_ideo_edit, neg_ideo_edit) =
-            parse_split_output_for_profile(ideo_edit_raw, false, Some("ideogram-4-6-edit"));
+            parse_split_output_for_profile(ideo_edit_raw, false, Some("ideogram-4-6-edit"), test_registry());
         assert_eq!(neg_ideo_edit, None);
         assert_eq!(
             clean_ideo_edit,
@@ -2764,7 +2777,7 @@ mod tests {
         // 7. `ideogram-4-6-edit` repairs EOF-missing `}` and wraps bare `high_level_instruction`.
         let ideo_edit_unclosed = r#"{"instruction_caption":{"high_level_instruction":"Add warm sunset light","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[{"type":"lighting","desc":"Golden sunset"}],"style_that_stay_the_same":[]}"#;
         let (repaired_ideo_edit, _) =
-            parse_split_output_for_profile(ideo_edit_unclosed, false, Some("ideogram-4-6-edit"));
+            parse_split_output_for_profile(ideo_edit_unclosed, false, Some("ideogram-4-6-edit"), test_registry());
         assert_eq!(
             repaired_ideo_edit,
             r#"{"instruction_caption":{"high_level_instruction":"Add warm sunset light","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[{"type":"lighting","desc":"Golden sunset"}],"style_that_stay_the_same":[]}}"#
@@ -2772,7 +2785,7 @@ mod tests {
 
         let ideo_edit_bare = r#"{"target_canvas":"3:4","aspect_ratio":"3:4","high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}"#;
         let (wrapped_ideo_edit, _) =
-            parse_split_output_for_profile(ideo_edit_bare, false, Some("ideogram-4-6-edit"));
+            parse_split_output_for_profile(ideo_edit_bare, false, Some("ideogram-4-6-edit"), test_registry());
         assert_eq!(
             wrapped_ideo_edit,
             r#"{"instruction_caption":{"high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}}"#
@@ -2787,7 +2800,7 @@ mod tests {
         // Exact live H100 `ideogram-4-6::poster` output missing 1 trailing `}` (`"}]}` -> `"}]}}`).
         let live_ideogram_poster = r#"{"high_level_description":"A vintage travel poster featuring a steaming pour-over kettle, rendered in a warm, nostalgic color palette with rich earthy tones and soft golden light, evoking the artisanal ritual of morning coffee in a mid-century Japanese aesthetic.","compositional_deconstruction":{"background":"Full-bleed richly illustrated poster ground in a warm gradient of burnt sienna, muted gold, and deep forest green, evoking a soft dawn sky over the misty hills of Kyoto. Three depth layers: a concrete tactile foreground anchor of a weathered wooden café counter with visible grain and patina; an active midground featuring the pour-over kettle and brewing apparatus as the focal subject; atmospheric background storytelling with soft silhouettes of traditional Kyoto temple rooftops and bamboo groves shrouded in golden morning haze, all rendered in a flat lithographic print style with subtle halftone texture and slight paper grain.","elements":[{"type":"obj","desc":"An elegant vintage gooseneck pour-over kettle, rendered in warm copper and brass tones with a dark wooden handle, positioned slightly off-center in the midground. A graceful ribbon of steam rises from the spout in soft curling wisps, rendered in translucent white and pale gold, catching the warm directional light from the upper left. The kettle sits on a simple ceramic dripper atop a glass carafe, all resting on the textured wooden counter surface. The illustration style mimics 1960s Japanese travel poster lithography with clean linework, limited flat color fields, and subtle screen-print texture."},{"type":"text","text":"MORNING ROAST","desc":"Large bold serif lettering in a warm cream-white color with slight letterpress texture, placed prominently in the upper third of the poster. The font evokes mid-century typographic style with generous spacing and a subtle drop shadow in deep brown, creating a sense of depth against the warm background."},{"type":"text","text":"KYOTO 1968","desc":"Smaller complementary text in a clean geometric sans-serif typeface, rendered in muted gold, placed below the main title or in the lower portion of the poster as a secondary line. The text is well-spaced with a vintage travel-poster feel, maintaining visual harmony with the overall composition."}]}"#;
         let (repaired, neg) =
-            parse_split_output_for_profile(live_ideogram_poster, false, Some("ideogram-4-6"));
+            parse_split_output_for_profile(live_ideogram_poster, false, Some("ideogram-4-6"), test_registry());
         assert_eq!(neg, None);
         assert!(
             repaired.ends_with(r#""}]}}"#),
@@ -2806,7 +2819,7 @@ mod tests {
         // Depth-2 LIFO closing (`]` then `}`) also repairs cleanly when ending on a clean token.
         let missing_two =
             r#"{"short_description":"Steaming kettle","objects":[{"description":"Copper kettle"}"#;
-        let (repaired_two, _) = parse_split_output_for_profile(missing_two, false, Some("fibo-2"));
+        let (repaired_two, _) = parse_split_output_for_profile(missing_two, false, Some("fibo-2"), test_registry());
         assert_eq!(
             repaired_two,
             r#"{"short_description":"Steaming kettle","objects":[{"description":"Copper kettle"}]}"#
@@ -2838,7 +2851,7 @@ mod tests {
                 r#"{"short_description":"Ramen alley","lighting":{"conditions":"rainy night"},"#,
             ),
         ] {
-            let (out, _) = parse_split_output_for_profile(broken, false, Some(profile_id));
+            let (out, _) = parse_split_output_for_profile(broken, false, Some(profile_id), test_registry());
             assert_eq!(
                 out, broken,
                 "broken JSON must pass through untouched without amputation: {broken}"
@@ -2849,7 +2862,7 @@ mod tests {
         // object without amputating trailing fields back to an earlier closed nested object.
         let preamble_unclosed_fibo = "Here is the Fibo JSON:\n```json\n{\"short_description\":\"Ramen alley\",\"lighting\":{\"conditions\":\"warm lanterns\"},\"style_medium\":\"photograph\",\"text_render\":[],\"context\":\"night street scene\",\"artistic_style\":\"cinematic\"\n```";
         let (repaired_preamble, _) =
-            parse_split_output_for_profile(preamble_unclosed_fibo, false, Some("fibo-2"));
+            parse_split_output_for_profile(preamble_unclosed_fibo, false, Some("fibo-2"), test_registry());
         let parsed_fibo: serde_json::Value = serde_json::from_str(&repaired_preamble)
             .expect("preamble EOF-unclosed Fibo JSON must parse validly");
         assert_eq!(parsed_fibo["lighting"]["conditions"], "warm lanterns");
@@ -2868,14 +2881,14 @@ mod tests {
             "POSITIVE:\n{want_pos}\nNEGATIVE:\n{want_neg}\n\n# Top 10 Most Popular AI Anime Models (2025)\n\nThe anime AI art scene has exploded, and choosing the right model can make or break your results.\n\n## 1. Pony Diffusion V6 XL\n\nPony Diffusion V6 XL remains the undisputed king of anime AI generation."
         );
         let (pos, neg) =
-            parse_split_output_for_profile(&live_pony_pinup, true, Some("dialect-pony"));
+            parse_split_output_for_profile(&live_pony_pinup, true, Some("dialect-pony"), test_registry());
         assert_eq!(pos, want_pos);
         assert_eq!(neg.as_deref(), Some(want_neg));
 
         // Single-newline `\n#` heading commentary on both positive and negative tag lines is clipped.
         for profile_id in ["dialect-pony", "dialect-illustrious", "sdxl"] {
             let raw = "POSITIVE:\nmasterpiece, best quality, 1girl, rooftop sunset\n# Commentary\nKept within CLIP budget.\nNEGATIVE:\nworst quality, low quality, blurry\n# Model Notes\nAvoid flat shading.";
-            let (p, n) = parse_split_output_for_profile(raw, true, Some(profile_id));
+            let (p, n) = parse_split_output_for_profile(raw, true, Some(profile_id), test_registry());
             assert_eq!(
                 p, "masterpiece, best quality, 1girl, rooftop sunset",
                 "positive heading drift not stripped for {profile_id}"
@@ -2890,7 +2903,7 @@ mod tests {
         // Multi-paragraph prose profiles (e.g. `qwen-image-2`) preserve paragraph breaks intact.
         let prose = "A neon-lit ramen alley in steady rain.\n\nIn the foreground, wet cobblestones mirror amber lantern glow.";
         let (clean_prose, neg_prose) =
-            parse_split_output_for_profile(prose, false, Some("qwen-image-2"));
+            parse_split_output_for_profile(prose, false, Some("qwen-image-2"), test_registry());
         assert_eq!(clean_prose, prose);
         assert_eq!(neg_prose, None);
     }
@@ -2924,7 +2937,7 @@ mod tests {
         let split_raw = "ASPECT_RATIO: 3:4\nPOSITIVE:\nscore_9, 1girl, portrait\nNEGATIVE:\nblurry";
         let (split_ratio, split_body) = strip_leading_aspect_ratio(split_raw);
         assert_eq!(split_ratio.as_deref(), Some("3:4"));
-        let (pos, neg) = parse_split_output_for_profile(&split_body, true, Some("dialect-pony"));
+        let (pos, neg) = parse_split_output_for_profile(&split_body, true, Some("dialect-pony"), test_registry());
         assert_eq!(pos, "score_9, 1girl, portrait");
         assert_eq!(neg.as_deref(), Some("blurry"));
 
@@ -3337,6 +3350,7 @@ mod tests {
                 &profile,
                 1024,
                 false,
+                test_registry(),
             )
             .unwrap()
             .expect("fibo-2 auto resolves to native")
@@ -3360,6 +3374,7 @@ mod tests {
                 &profile,
                 1024,
                 false,
+                test_registry(),
             )
             .unwrap()
             .is_none()
@@ -3381,6 +3396,7 @@ mod tests {
                 &profile,
                 1024,
                 true,
+                test_registry(),
             )
             .unwrap()
             .is_none()
@@ -3404,6 +3420,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("minimax-h3-image native plan");
@@ -3432,6 +3449,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("fibo-2 native plan");
@@ -3465,6 +3483,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("fibo-2 edit native plan");
@@ -3492,6 +3511,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("ideogram native plan");
@@ -3535,6 +3555,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("ideogram i2i native plan");
@@ -3562,6 +3583,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("flux.3-klein native plan");
@@ -3603,6 +3625,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("p-h3-image edit plan");
@@ -3630,6 +3653,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("qwen-image-2 native t2i plan");
@@ -3672,6 +3696,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("qwen-image-2 native i2i plan");
@@ -3697,6 +3722,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("ltx native plan");
@@ -3720,6 +3746,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("kandinsky-6 native plan");
@@ -3747,6 +3774,7 @@ mod tests {
             &hy_profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap()
         .expect("hunyuan-image-3 must resolve native think/recaption plan");
@@ -3778,6 +3806,7 @@ mod tests {
             &profile,
             1024,
             false,
+            test_registry(),
         )
         .unwrap_err();
         assert_eq!(err.code, "rewriter_unsupported");
@@ -3817,8 +3846,7 @@ mod tests {
         );
 
         let qwen_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
-            "qwen-image-2",
-            None,
+            Some(&::api::builtins::find("qwen-image-2").unwrap().interface()),
             "image",
         )
         .unwrap()

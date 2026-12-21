@@ -845,11 +845,9 @@ pub fn native_rewriter_for_callable(
             .any(|m| crate::model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(want))
     };
 
-    if let Some(cfg) = crate::prompt_compiler::resolve_native_rewriter_config(
-        package,
-        Some(interface),
-        &callable.name,
-    ) {
+    if let Some(cfg) =
+        crate::prompt_compiler::resolve_native_rewriter_config(Some(interface), &callable.name)
+    {
         if !cfg.matches_slots(has_slot) {
             return None;
         }

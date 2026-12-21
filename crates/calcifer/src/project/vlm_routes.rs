@@ -791,6 +791,7 @@ pub(super) async fn prepare_asset_enhancement(
             &project.root,
             Some(&project.id),
         )),
+        registry: api.registry.known(&api.calcifer).await,
     };
     let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;
     Ok((prepared.model_key, outcome))
@@ -953,6 +954,7 @@ pub(super) async fn rewrite_prompt(
                 &project.root,
                 Some(&project.id),
             )),
+            registry: api.registry.known(&api.calcifer).await,
         };
         return match api.enhance_prep.prepare_or_join(spec, speculative).await {
             Ok(outcome) => {
@@ -1148,6 +1150,7 @@ pub(super) async fn rewrite_prompt(
             started: Some(started),
         },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
+        api.registry.known(&api.calcifer).await,
     ))
 }
 
@@ -1188,6 +1191,7 @@ fn rewrite_sse_response(
     enhancer: Enhancer,
     drafted: Drafted,
     keep_alive_interval: Duration,
+    registry: Arc<::api::registry::Registry>,
 ) -> Response {
     struct SseState {
         inner: Option<futures_util::stream::BoxStream<'static, Result<String, Error>>>,
@@ -1201,6 +1205,7 @@ fn rewrite_sse_response(
         pending_events: VecDeque<sse::Event>,
         accumulated: String,
         finished: bool,
+        registry: Arc<::api::registry::Registry>,
     }
 
     let state = SseState {
@@ -1212,6 +1217,7 @@ fn rewrite_sse_response(
         enhancer,
         drafted,
         parser: SplitStreamParser::new(supports_negative),
+        registry,
         pending_events: VecDeque::new(),
         accumulated: String::new(),
         finished: false,
@@ -1261,6 +1267,7 @@ fn rewrite_sse_response(
                         st.supports_negative,
                         &st.enhancer,
                         &st.drafted,
+                        &st.registry,
                     ) {
                         Ok(done) => sse::Event::default().event("done").data(done.to_string()),
                         Err(refused) => sse::Event::default().event("error").data(refused.to_string()),
@@ -1303,6 +1310,7 @@ fn rewrite_done(
     supports_negative: bool,
     enhancer: &Enhancer,
     drafted: &Drafted,
+    registry: &::api::registry::Registry,
 ) -> Result<Value, Value> {
     let unwrapped = rewrite::unwrap_native_output_with_aspect(
         accumulated,
@@ -1312,7 +1320,7 @@ fn rewrite_done(
     let cleaned = vlm::strip_think_blocks(&unwrapped.text);
     let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&cleaned);
     let (pos, neg) =
-        rewrite::parse_split_output_for_profile(&body, supports_negative, Some(profile_id));
+        rewrite::parse_split_output_for_profile(&body, supports_negative, Some(profile_id), registry);
     if pos.trim().is_empty() {
         return Err(json!({
             "code": "rewrite_empty",
@@ -1956,6 +1964,7 @@ mod tests {
             true,
             &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done["text"], json!("score_9, <hero>, moonlight"));
@@ -1975,6 +1984,7 @@ mod tests {
             false,
             &Enhancer { id: "native".into(), label: "FLUX.3 Klein Upsampler".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_single["text"], json!("A red fox in winter snow"));
@@ -1993,6 +2003,7 @@ mod tests {
             false,
             &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(
@@ -2023,6 +2034,7 @@ mod tests {
             false,
             &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(
@@ -2040,6 +2052,7 @@ mod tests {
             false,
             &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_ideogram_omitted["prompt"], json!("Warm natural-light portrait sipping espresso at a Parisian cafe."));
@@ -2053,6 +2066,7 @@ mod tests {
             false,
             &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(
@@ -2070,15 +2084,13 @@ mod tests {
             ..Drafted::default()
         };
         let mm_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
-            "minimax-h3-image",
-            None,
+            Some(&::api::builtins::find("minimax-h3-image").unwrap().interface()),
             "generate",
         )
         .unwrap()
         .unwrap;
         let qwen_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
-            "qwen-image-2",
-            None,
+            Some(&::api::builtins::find("qwen-image-2").unwrap().interface()),
             "image",
         )
         .unwrap()
@@ -2096,6 +2108,7 @@ mod tests {
                 unwrap_kind: mm_unwrap,
             },
             &suggest_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_mm["prompt"], json!("A sunlit coastal cliff"));
@@ -2114,6 +2127,7 @@ mod tests {
                 unwrap_kind: qwen_unwrap.clone(),
             },
             &suggest_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_qwen_pe["prompt"], json!("A tall cathedral nave"));
@@ -2140,6 +2154,7 @@ mod tests {
                 unwrap_kind: qwen_unwrap.clone(),
             },
             &follow_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_qwen_follow["prompt"], json!("Place <image1> into <image2>"));
@@ -2164,6 +2179,7 @@ mod tests {
                 unwrap_kind: qwen_unwrap,
             },
             &follow_suppressed,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert!(done_qwen_follow_suppressed.get("aspect_ratio").is_none());
@@ -2181,6 +2197,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &suggest_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_ideo_ar["aspect_ratio"], json!("2:3"));
@@ -2199,6 +2216,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &suggest_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_qwen4_ar["prompt"], json!("A sweeping desert highway at sunset."));
@@ -2218,6 +2236,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(done_suppressed["prompt"], json!("A sweeping desert highway at sunset."));
@@ -2243,6 +2262,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &ideo_edit_drafted,
+            rewrite::test_registry(),
         )
         .unwrap_err();
         assert_eq!(ideo_dropped_target["code"], json!("rewrite_lost_references"));
@@ -2266,6 +2286,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &ideo_edit_drafted,
+            rewrite::test_registry(),
         )
         .unwrap();
         assert!(
@@ -2294,6 +2315,7 @@ mod tests {
                 pictures: 1,
                 ..Drafted::default()
             },
+            rewrite::test_registry(),
         )
         .unwrap();
         assert_eq!(
@@ -2314,6 +2336,7 @@ mod tests {
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &Drafted::default(),
+            rewrite::test_registry(),
         )
         .unwrap_err();
         assert_eq!(err_empty["code"], json!("rewrite_empty"));
@@ -2375,6 +2398,7 @@ mod tests {
             Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             Drafted::default(),
             Duration::from_millis(15),
+            Arc::new(rewrite::test_registry().clone()),
         );
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)

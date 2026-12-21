@@ -14,7 +14,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    builtins,
     calcifer::tool::{Tool, ToolRewriter},
     error::{Error, Kind},
     guides,
@@ -24,6 +23,7 @@ use crate::{
         JsonPromptSchema, NativeOutputUnwrapConfig, NativeRewriterConfig, NativeUserFormatConfig,
         PromptDialectProfile, PromptOutput,
     },
+    registry::Registry,
 };
 
 /// Default JSON envelope keys inspected by generic custom/WASM native prompt expanders.
@@ -417,38 +417,30 @@ pub struct NativeRewriterPlan {
     pub unwrap_kind: NativeOutputUnwrapConfig,
 }
 
-/// Resolve a declarative [`NativeRewriterConfig`] for `(package, entrypoint)` from a loaded
-/// `cozy.package/1` [`Interface`] or Cozy's built-in [`cozy_model_catalog::CATALOG`].
+/// Resolve a declarative [`NativeRewriterConfig`] for `entrypoint` from its package's
+/// `cozy.package/1` [`Interface`], wherever the package came from (cr-426).
 pub fn resolve_native_rewriter_config(
-    package: &str,
     iface: Option<&Interface>,
     entrypoint: &str,
 ) -> Option<NativeRewriterConfig> {
-    if let Some(iface) = iface {
-        let set_name = (!entrypoint.is_empty())
-            .then(|| {
-                iface
-                    .callables
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(entrypoint))
-                    .and_then(|c| c.prompting.as_deref())
-            })
-            .flatten()
-            .or_else(|| iface.callables.iter().find_map(|c| c.prompting.as_deref()))
-            .or_else(|| iface.prompting.keys().next().map(String::as_str));
-        if let Some(dialects) = set_name.and_then(|s| iface.prompting.get(s))
-            && let Some(cfg) = dialects
-                .get("default")
-                .and_then(|d| d.native_rewriter.as_ref())
-            && cfg.applies_to_entrypoint(entrypoint)
-        {
-            return Some(cfg.clone());
-        }
-    }
-    let spec = builtins::find(package)?.spec;
-    let nr = spec.prompting.native_rewriter.as_ref()?;
-    nr.applies_to_entrypoint(entrypoint)
-        .then(|| NativeRewriterConfig::from(nr))
+    let iface = iface?;
+    let set_name = (!entrypoint.is_empty())
+        .then(|| {
+            iface
+                .callables
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(entrypoint))
+                .and_then(|c| c.prompting.as_deref())
+        })
+        .flatten()
+        .or_else(|| iface.callables.iter().find_map(|c| c.prompting.as_deref()))
+        .or_else(|| iface.prompting.keys().next().map(String::as_str));
+    let cfg = set_name
+        .and_then(|s| iface.prompting.get(s))?
+        .get("default")?
+        .native_rewriter
+        .as_ref()?;
+    cfg.applies_to_entrypoint(entrypoint).then(|| cfg.clone())
 }
 
 /// Format a native rewriter's user prompt declaratively according to [`NativeUserFormatConfig`].
@@ -529,11 +521,10 @@ fn model_ref_from_entry(entry: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn resolve_slot_components(pkg: &str, slot_leaf_name: &str) -> Vec<String> {
-    let Some(bp) = builtins::find(pkg) else {
+fn resolve_slot_components(interface: Option<&Interface>, slot_leaf_name: &str) -> Vec<String> {
+    let Some(iface) = interface else {
         return Vec::new();
     };
-    let iface = bp.interface();
     for call in &iface.callables {
         if let Some(slot) = call
             .models
@@ -547,11 +538,15 @@ fn resolve_slot_components(pkg: &str, slot_leaf_name: &str) -> Vec<String> {
     Vec::new()
 }
 
-fn append_slot_components(pkg: &str, slot_leaf_name: &str, checkpoint: String) -> String {
+fn append_slot_components(
+    interface: Option<&Interface>,
+    slot_leaf_name: &str,
+    checkpoint: String,
+) -> String {
     if !model_ref::components(&checkpoint).1.is_empty() {
         return checkpoint;
     }
-    let components: Vec<String> = resolve_slot_components(pkg, slot_leaf_name)
+    let components: Vec<String> = resolve_slot_components(interface, slot_leaf_name)
         .into_iter()
         .map(|c| c.trim().to_owned())
         .filter(|c| !c.is_empty())
@@ -563,7 +558,7 @@ fn append_slot_components(pkg: &str, slot_leaf_name: &str, checkpoint: String) -
 }
 
 fn resolve_slot_checkpoint(
-    pkg: &str,
+    interface: Option<&Interface>,
     slot_leaf_name: &str,
     asset_models: Option<&Value>,
     resolved_tool: Option<&Tool>,
@@ -575,7 +570,7 @@ fn resolve_slot_checkpoint(
             .find(|(k, _)| model_ref::slot_leaf(k).eq_ignore_ascii_case(slot_leaf_name))
             .and_then(|(_, v)| model_ref_from_entry(v))
     {
-        return Some(append_slot_components(pkg, slot_leaf_name, found));
+        return Some(append_slot_components(interface, slot_leaf_name, found));
     }
     for tool_opt in [resolved_tool, builtin_tool] {
         if let Some(tool) = tool_opt
@@ -588,15 +583,14 @@ fn resolve_slot_checkpoint(
                 .filter(|s| !s.is_empty())
         {
             return Some(append_slot_components(
-                pkg,
+                interface,
                 slot_leaf_name,
                 default_ref.to_owned(),
             ));
         }
     }
-    // Also inspect all built-in callables when the tool card belongs to a non-UI callable (e.g. `generate`).
-    if let Some(bp) = builtins::find(pkg) {
-        let iface = bp.interface();
+    // Also inspect the package's other callables when the tool card belongs to a non-UI callable (e.g. `generate`).
+    if let Some(iface) = interface {
         for call in &iface.callables {
             if let Some(default_ref) = call
                 .models
@@ -607,7 +601,7 @@ fn resolve_slot_checkpoint(
                 .filter(|s| !s.is_empty())
             {
                 return Some(append_slot_components(
-                    pkg,
+                    interface,
                     slot_leaf_name,
                     default_ref.to_owned(),
                 ));
@@ -620,11 +614,12 @@ fn resolve_slot_checkpoint(
 /// Parameters required to compile a declarative [`NativeRewriterPlan`] for a tool.
 pub struct NativePlanInputs<'a> {
     pub tool: &'a str,
-    pub pkg: &'a str,
     pub entrypoint: &'a str,
     pub native_meta: &'a ToolRewriter,
     pub resolved_tool: Option<&'a Tool>,
     pub builtin_tool: Option<&'a Tool>,
+    /// The target package's `cozy.package/1` interface, for its slots' defaults and components.
+    pub interface: Option<&'a Interface>,
     pub asset_models: Option<&'a Value>,
     pub uniform_draft: &'a str,
     pub angle_tag_draft: &'a str,
@@ -664,7 +659,7 @@ pub fn compile_native_plan(
             .map(String::as_str)
             .unwrap_or("expander");
         let checkpoint = resolve_slot_checkpoint(
-            inputs.pkg,
+            inputs.interface,
             slot,
             inputs.asset_models,
             inputs.resolved_tool,
@@ -707,7 +702,7 @@ pub fn compile_native_plan(
         .iter()
         .find_map(|slot| {
             resolve_slot_checkpoint(
-                inputs.pkg,
+                inputs.interface,
                 slot,
                 inputs.asset_models,
                 inputs.resolved_tool,
@@ -719,7 +714,7 @@ pub fn compile_native_plan(
     let mut loras = Vec::new();
     if let Some(lora_slot) = cfg.lora_slot.as_deref() {
         let lora = resolve_slot_checkpoint(
-            inputs.pkg,
+            inputs.interface,
             lora_slot,
             inputs.asset_models,
             inputs.resolved_tool,
@@ -1264,34 +1259,23 @@ impl OutputParseSpec {
         }
     }
 
-    /// Resolve declarative output parsing rules for a stable `profile_id` by scanning
-    /// [`cozy_model_catalog::CATALOG`] (zero hardcoded model/profile names).
-    pub fn for_profile_id(profile_id: Option<&str>) -> Self {
+    /// Resolve declarative output parsing rules for a stable `profile_id` from the prompting
+    /// profiles `registry`'s packages declare (zero hardcoded model/profile names).
+    pub fn for_profile_id(profile_id: Option<&str>, registry: &Registry) -> Self {
         let Some(id) = profile_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self::default();
         };
-        for spec in cozy_model_catalog::CATALOG {
-            for set in spec.prompting_profiles {
-                for d in set.dialects {
-                    let is_edit = d
-                        .edit_id
-                        .is_some_and(|eid| eid == id)
-                        || (d.edit_rules.is_some()
-                            && d.edit_id.is_none()
-                            && format!("{}-edit", d.id) == id);
-                    if d.id == id || is_edit {
-                        let json_schema = if is_edit {
-                            d.edit_json_schema.or(d.json_schema)
-                        } else {
-                            d.json_schema
-                        };
-                        return Self {
-                            json_output: d.output == "json",
-                            single_block_tags: d.visual_traits_only
-                                || matches!(d.dialect, "danbooru" | "pony"),
-                            json_schema: json_schema.map(JsonPromptSchema::from),
-                        };
-                    }
+        for entry in &registry.packages {
+            let Ok(interface) = Interface::parse(&entry.interface) else {
+                continue;
+            };
+            for dialect in interface.prompting.values().flat_map(|set| set.values()) {
+                let is_edit = dialect.edit_id.as_deref() == Some(id)
+                    || (dialect.edit_rules.is_some()
+                        && dialect.edit_id.is_none()
+                        && format!("{}-edit", dialect.id) == id);
+                if dialect.id == id || is_edit {
+                    return Self::from_dialect(dialect, is_edit);
                 }
             }
         }
@@ -1386,8 +1370,9 @@ pub fn parse_split_output_for_profile_id(
     raw: &str,
     supports_negative: bool,
     profile_id: Option<&str>,
+    registry: &Registry,
 ) -> (String, Option<String>) {
-    let spec = OutputParseSpec::for_profile_id(profile_id);
+    let spec = OutputParseSpec::for_profile_id(profile_id, registry);
     parse_split_output(raw, supports_negative, &spec)
 }
 
@@ -1896,38 +1881,152 @@ mod tests {
     }
 
     #[test]
-    fn all_9_builtin_native_rewriters_resolve_declaratively_from_model_specs() {
+    fn profile_output_rules_come_from_package_interfaces_as_from_model_specs() {
+        let registry = Registry::from_describe(&crate::builtins::described(), "test").unwrap();
+        let mut checked = 0;
+        for builtin in crate::builtins::all() {
+            for set in builtin.spec.prompting_profiles {
+                for d in set.dialects {
+                    let mut ids = vec![(d.id.to_owned(), false)];
+                    match d.edit_id {
+                        Some(edit) => ids.push((edit.to_owned(), true)),
+                        None if d.edit_rules.is_some() => {
+                            ids.push((format!("{}-edit", d.id), true))
+                        }
+                        None => {}
+                    }
+                    for (id, is_edit) in ids {
+                        let schema = if is_edit {
+                            d.edit_json_schema.or(d.json_schema)
+                        } else {
+                            d.json_schema
+                        };
+                        let expected = OutputParseSpec {
+                            json_output: d.output == "json",
+                            single_block_tags: d.visual_traits_only
+                                || matches!(d.dialect, "danbooru" | "pony"),
+                            json_schema: schema.map(JsonPromptSchema::from),
+                        };
+                        assert_eq!(
+                            OutputParseSpec::for_profile_id(Some(&id), &registry),
+                            expected,
+                            "{id}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 20);
+        assert_eq!(
+            OutputParseSpec::for_profile_id(None, &registry),
+            OutputParseSpec::default()
+        );
+        assert_eq!(
+            OutputParseSpec::for_profile_id(Some("ideogram-4-6"), &Registry::default()),
+            OutputParseSpec::default()
+        );
+    }
+
+    #[test]
+    fn all_9_builtin_native_rewriters_resolve_declaratively_from_their_interfaces() {
+        let interface = |pkg: &str| crate::builtins::find(pkg).unwrap().interface();
         let expected = [
-            ("minimax-h3-image", "generate", "MiniMax-H3-Image PE", "qwen3.5/ask"),
+            (
+                "minimax-h3-image",
+                "generate",
+                "MiniMax-H3-Image PE",
+                "qwen3.5/ask",
+            ),
             ("fibo-2", "image", "Fibo-2 VLM", "qwen3.5/ask"),
-            ("qwen-image-2", "image", "Qwen-Image 2.1 Enhancer", "qwen3.5/ask"),
-            ("flux.3-klein", "image", "FLUX.3 Klein Upsampler", "qwen3.5/ask"),
-            ("p-h3-image", "generate", "P-H3-Image Upsampler", "qwen3.5/ask"),
-            ("ideogram-4-6", "image", "Ideogram 4.6 Magic Prompt", "qwen3.5/ask"),
-            ("ltx-2.5", "generate", "LTX-2.5 Gemma-4 Upsampler", "qwen3.5/ask"),
-            ("kandinsky-6", "generate", "Kandinsky 6.0 Expander", "qwen3.5/ask"),
-            ("hunyuan-image-3", "image", "HunyuanImage 3.0 Think", "hunyuan-image-3/think"),
+            (
+                "qwen-image-2",
+                "image",
+                "Qwen-Image 2.1 Enhancer",
+                "qwen3.5/ask",
+            ),
+            (
+                "flux.3-klein",
+                "image",
+                "FLUX.3 Klein Upsampler",
+                "qwen3.5/ask",
+            ),
+            (
+                "p-h3-image",
+                "generate",
+                "P-H3-Image Upsampler",
+                "qwen3.5/ask",
+            ),
+            (
+                "ideogram-4-6",
+                "image",
+                "Ideogram 4.6 Magic Prompt",
+                "qwen3.5/ask",
+            ),
+            (
+                "ltx-2.5",
+                "generate",
+                "LTX-2.5 Gemma-4 Upsampler",
+                "qwen3.5/ask",
+            ),
+            (
+                "kandinsky-6",
+                "generate",
+                "Kandinsky 6.0 Expander",
+                "qwen3.5/ask",
+            ),
+            (
+                "hunyuan-image-3",
+                "image",
+                "HunyuanImage 3.0 Think",
+                "hunyuan-image-3/think",
+            ),
         ];
         for (pkg, ep, label, target) in expected {
-            let cfg = resolve_native_rewriter_config(pkg, None, ep)
+            let cfg = resolve_native_rewriter_config(Some(&interface(pkg)), ep)
                 .unwrap_or_else(|| panic!("expected native rewriter config for {pkg}/{ep}"));
             assert_eq!(cfg.label, label);
             assert_eq!(cfg.target, target);
-            // Round-trip through generated cozy.package/1 Interface JSON as well.
-            let bp = builtins::find(pkg).unwrap();
-            let iface = bp.interface();
-            let from_iface = resolve_native_rewriter_config(pkg, Some(&iface), ep)
-                .unwrap_or_else(|| panic!("expected native rewriter in cozy.package/1 JSON for {pkg}/{ep}"));
-            assert_eq!(from_iface, cfg);
+        }
+
+        // cr-426: the interface alone gives what the deleted `ModelSpec` fallback gave, for every
+        // built-in entrypoint.
+        for builtin in crate::builtins::all() {
+            let iface = builtin.interface();
+            for ep in builtin.spec.entrypoints {
+                let from_spec = builtin
+                    .spec
+                    .prompting
+                    .native_rewriter
+                    .as_ref()
+                    .filter(|nr| nr.applies_to_entrypoint(ep.name))
+                    .map(NativeRewriterConfig::from);
+                assert_eq!(
+                    resolve_native_rewriter_config(Some(&iface), ep.name),
+                    from_spec,
+                    "{}/{}",
+                    builtin.package,
+                    ep.name
+                );
+            }
         }
 
         // Excluded entrypoints return None declaratively.
-        assert!(resolve_native_rewriter_config("ltx-2.5", None, "retake").is_none());
-        assert!(resolve_native_rewriter_config("kandinsky-6", None, "upscale").is_none());
-        assert!(resolve_native_rewriter_config("hunyuan-image-3", None, "think").is_none());
-        assert!(resolve_native_rewriter_config("hunyuan-image-3", None, "quantize").is_none());
+        assert!(resolve_native_rewriter_config(Some(&interface("ltx-2.5")), "retake").is_none());
+        assert!(
+            resolve_native_rewriter_config(Some(&interface("kandinsky-6")), "upscale").is_none()
+        );
+        assert!(
+            resolve_native_rewriter_config(Some(&interface("hunyuan-image-3")), "think").is_none()
+        );
+        assert!(
+            resolve_native_rewriter_config(Some(&interface("hunyuan-image-3")), "quantize")
+                .is_none()
+        );
+        assert!(resolve_native_rewriter_config(None, "image").is_none());
 
-        let ideo_cfg = resolve_native_rewriter_config("ideogram-4-6", None, "image").unwrap();
+        let ideo_cfg =
+            resolve_native_rewriter_config(Some(&interface("ideogram-4-6")), "image").unwrap();
         assert_eq!(ideo_cfg.top_k, Some(20));
         // Ideogram 4.6 runs single-call T2I (0.28 parity; no extra stage-1 brief call).
         assert!(ideo_cfg.t2i_brief_system.is_none());

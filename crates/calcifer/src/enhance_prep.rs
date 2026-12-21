@@ -98,6 +98,8 @@ pub(crate) struct PrepSpec {
     pub(crate) image_sizes: Vec<Option<(u32, u32)>>,
     pub(crate) labels: Vec<String>,
     pub(crate) cancel: Option<watch::Receiver<bool>>,
+    /// The local machine's packages, for the target's interface and prompting profiles (cr-426).
+    pub(crate) registry: Arc<::api::registry::Registry>,
 }
 
 struct InFlight {
@@ -458,6 +460,7 @@ async fn execute_prep_spec(
         &spec.profile,
         spec.max_tokens,
         spec.request.supports_negative,
+        &spec.registry,
     )?;
 
     let labels = match &native_plan {
@@ -587,6 +590,7 @@ async fn execute_prep_spec(
         &body,
         supports_negative,
         Some(&spec.profile.id),
+        &spec.registry,
     );
 
     if pos.trim().is_empty() {

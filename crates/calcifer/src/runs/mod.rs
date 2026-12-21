@@ -718,6 +718,7 @@ async fn maybe_enhance_headless_submit(
         image_sizes,
         labels: Vec::new(),
         cancel: Some(api.stop_signal()),
+        registry: api.registry.known(&api.calcifer).await,
     };
 
     let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;
