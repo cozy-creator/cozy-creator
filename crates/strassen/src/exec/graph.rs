@@ -1966,6 +1966,12 @@ pub struct OpGraph {
 }
 
 impl OpGraph {
+    /// One physical transfer per value, in first-return order.
+    pub(crate) fn unique_outputs(&self) -> impl Iterator<Item = ValId> + '_ {
+        let mut seen = BTreeSet::new();
+        self.outputs.iter().copied().filter(move |id| seen.insert(*id))
+    }
+
     /// Look up the [`TensorDesc`] of a recorded value.
     pub fn value_desc(&self, id: ValId) -> Option<&TensorDesc> {
         self.values.get(id.index()).map(|v| &v.desc)
@@ -2140,20 +2146,23 @@ impl GraphBuilder {
         id
     }
 
+    pub(crate) fn state_desc(&self, id: StateId) -> Option<&TensorDesc> {
+        self.states.get(id.index()).map(|state| &state.desc)
+    }
+
     /// Query the current version of a declared state.
     pub fn state_version(&self, state: StateId) -> Option<u64> {
         self.state_versions.get(&state).copied()
     }
 
-    /// Mark an existing value as a graph output.
+    /// Append a logical result in return order. Returning the same value twice
+    /// declares two positions backed by a single value.
     pub fn mark_output(&mut self, val: ValId) {
         if val.index() >= self.values.len() {
             self.record_error(GraphError::UnknownValue(val).to_string());
             return;
         }
-        if !self.outputs.contains(&val) {
-            self.outputs.push(val);
-        }
+        self.outputs.push(val);
     }
 
     /// Open a block region (`OpKind::BlockEnter`). All ops recorded until the matching

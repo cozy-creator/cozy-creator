@@ -263,10 +263,7 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
     // 3. Reserve one host destination per distinct tiled output before entering Ready.
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
-        for &out_val in &graph.outputs {
-            if tiled_outputs.contains_key(&out_val) {
-                continue;
-            }
+        for out_val in graph.unique_outputs() {
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
                 detail: "missing value descriptor".to_owned(),
@@ -339,10 +336,7 @@ fn run_prepared<B: ExecBackend>(
         tiled_outputs
     } else {
         let mut out = BTreeMap::new();
-        for &out_val in &graph.outputs {
-            if out.contains_key(&out_val) {
-                continue;
-            }
+        for out_val in graph.unique_outputs() {
             let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
                 ExecError::Backend {
                     context: format!("output {out_val}"),

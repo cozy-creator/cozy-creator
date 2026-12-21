@@ -19,7 +19,7 @@ pub mod pipeline;
 pub mod tiling;
 
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Value, WeightMeta,
+    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
 };
 pub use pipeline::compile_plan_for;
@@ -783,5 +783,41 @@ mod tests {
             slot_err,
             AuthorError::UnknownSlot { ref slot } if slot == "missing_control"
         ));
+    }
+
+    #[test]
+    fn declared_output_order_and_aliases_survive_recording_and_striping() {
+        use crate::exec::{HardwareBudget, ResidencyMode, ScheduleOp, compile_plan_ladder};
+        let record = |alias: bool| {
+            let x = TensorDesc::contiguous(vec![2048, 1024], DType::F32);
+            Net::record_multi(&[("x", x)], &MemoryWeightResolver::new(), |net, inputs| {
+                let y = net.rms_norm("rms", inputs[0], 1e-5)?;
+                Ok(if alias { vec![y, y] } else { vec![y] })
+            })
+            .unwrap()
+        };
+        let one = record(false);
+        let two = record(true);
+        assert_eq!(two.outputs, [one.outputs[0], one.outputs[0]]);
+        assert_ne!(one.fingerprint, two.fingerprint);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let plan = |g: &crate::exec::OpGraph| {
+            compile_plan_ladder(g, crate::exec::ExecTarget::CpuRef, &budget)
+                .unwrap().plans.remove(0)
+        };
+        let (a, b) = (plan(&one), plan(&two));
+        assert!(matches!(b.residency_mode, ResidencyMode::ActivationStriped { .. }));
+        assert_eq!(a.bytes_moved_per_step, b.bytes_moved_per_step);
+        let writes = |p: &crate::exec::CompiledPlan| p.schedule.iter()
+            .filter(|op| matches!(op, ScheduleOp::TileOutputWrite { .. })).count();
+        assert!(writes(&b) > 0);
+        assert_eq!(writes(&a), writes(&b));
+        verify_schedule(&two, &b).expect("one write per unique output and tile");
     }
 }
