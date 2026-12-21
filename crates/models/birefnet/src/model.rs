@@ -18,7 +18,6 @@ use strassen::exec::{
     TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::tensor::DType;
-use strassen::weights::WeightLoader;
 use strassen::{Engine, Error, Layout, Result};
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
@@ -920,21 +919,6 @@ impl BiRefNet {
             }
         }
         Self::from_resolver_and_backend(config, resolver, backend, true)
-    }
-
-    /// Register all eval weights onto a legacy [`WeightLoader`] (manifest/test compatibility)
-    /// and construct a synthetic `strassen::author` [`BiRefNet`].
-    pub fn from_loader(wl: &WeightLoader, config: BiRefNetConfig) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        wl.pinned_group("birefnet", |g| {
-            for (key, shape, dtype) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
-            }
-            Ok(())
-        })?;
-        let seed = wl.synthetic_seed().unwrap_or(42);
-        let engine = Engine::cpu(wl.target_arch());
-        Self::synthetic(engine, config, seed)
     }
 
     #[inline]

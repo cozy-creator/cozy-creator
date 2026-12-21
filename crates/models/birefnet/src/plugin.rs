@@ -24,9 +24,7 @@ use strassen_model::{
     Result, RunCtx, WeightSlots, emit_rgba8_image,
 };
 
-use crate::config::{
-    BiRefNetConfig, infer_birefnet_config_from_component, looks_like_birefnet_component,
-};
+use crate::config::{infer_birefnet_config_from_component, looks_like_birefnet_component};
 use crate::model::{
     BiRefNet, RgbImage, composite_on_rgb, composite_on_white, composite_rgba_cutout,
 };
@@ -282,21 +280,17 @@ impl ModelPlugin for BiRefNetPlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        if let Some(loader) = weights.loader("model") {
-            let cfg = weights
-                .resource::<BiRefNetConfig>("birefnet_config")
-                .map(|c| (*c).clone())
-                .unwrap_or_else(BiRefNetConfig::tiny_test);
-            let model = BiRefNet::from_loader(loader, cfg)?;
-            return Ok(Box::new(BiRefNetSession::from_model(engine, model)?));
+        // CPU and Metal engines would run the scalar reference kernels (#5306 review MF5a).
+        if !engine.is_cuda() {
+            let why = "birefnet runs on CUDA engines only";
+            return Err(strassen::Error::Unsupported(why.into()).into());
         }
-
         let ckpt = weights
             .checkpoint("model")
             .or_else(|| weights.checkpoint("transformer"))
             .ok_or_else(|| {
                 ModelError::Weights(
-                    "birefnet load_session requires a bound `model` checkpoint or loader".into(),
+                    "birefnet load_session requires a bound `model` checkpoint".into(),
                 )
             })?;
 
@@ -383,11 +377,11 @@ mod tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
     use strassen::author::Net;
     use strassen::exec::TensorDesc;
-    use strassen::weights::WeightLoader;
-    use strassen::{DType, Layout, QuantLane, SmArch};
+    use strassen::{DType, Layout, SmArch};
     use strassen_model::{ErasedModelPlugin, LocalRunHarness, compare_against_oracle};
 
     use super::*;
+    use crate::config::BiRefNetConfig;
     use crate::model::birefnet_alpha_forward;
 
     #[test]
@@ -454,13 +448,8 @@ mod tests {
         .unwrap();
 
         let engine = Engine::cpu(SmArch::Sm120);
-        let wl = Arc::new(WeightLoader::synthetic_on(
-            Arc::clone(&engine),
-            QuantLane::Bf16,
-            73,
-        ));
-        let cfg = BiRefNetConfig::tiny_test();
-        let model = BiRefNet::from_loader(&wl, cfg).unwrap();
+        let model =
+            BiRefNet::synthetic(Arc::clone(&engine), BiRefNetConfig::tiny_test(), 73).unwrap();
         let session = BiRefNetSession::from_model(Arc::clone(&engine), model).unwrap();
         assert!(!session.supports_host_ram_demotion());
 
@@ -541,5 +530,28 @@ mod tests {
         let emitted = ctx.emitted_images();
         assert_eq!(&emitted[0].bytes[..4], b"RIFF");
         assert_eq!(&emitted[0].bytes[8..12], b"WEBP");
+    }
+
+    /// #5306 review MF5: a CPU engine is refused with a typed error instead of running the scalar
+    /// reference kernels, with or without a bound `WeightLoader` (once turned into seed-42 weights).
+    #[test]
+    fn load_session_refuses_non_cuda_engines_and_bound_loaders() {
+        use strassen::QuantLane;
+        use strassen::weights::WeightLoader;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut with_loader = WeightSlots::new();
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
+        with_loader.insert_loader("model", Arc::new(loader));
+        let plugin = BiRefNetPlugin::new();
+        for weights in [WeightSlots::new(), with_loader] {
+            match ModelPlugin::load_session(&plugin, Arc::clone(&engine), &weights) {
+                Err(ModelError::Strassen(strassen::Error::Unsupported(why))) => {
+                    assert!(why.contains("CUDA"), "{why}");
+                }
+                Err(other) => panic!("expected a CUDA-only refusal, got {other}"),
+                Ok(_) => panic!("a CPU engine must not load BiRefNet"),
+            }
+        }
     }
 }

@@ -17,9 +17,9 @@ use crate::model::{
 #[test]
 fn config_canonical_dat2_manifest_roundtrip_and_rpe_check() {
     let cfg = Dat2Config::canonical_dat2();
-    let wl = WeightLoader::manifest();
-    Dat2Model::from_loader(&wl, cfg.clone()).expect("build canonical DAT2 manifest");
-    let manifest = wl.finish_manifest();
+    let manifest = cfg
+        .canonical_manifest()
+        .expect("build canonical DAT2 manifest");
     assert!(!manifest.weights.is_empty());
     assert!(
         manifest.weights.iter().all(|w| w.group == "upscale_dat2"),
@@ -65,9 +65,9 @@ fn config_direct_3conv_scale3_single_block_inference_and_prefix() {
         scale: 3,
         img_range: 1.0,
     };
-    let wl = WeightLoader::manifest();
-    Dat2Model::from_loader(&wl, cfg.clone()).expect("build direct+3conv manifest");
-    let manifest = wl.finish_manifest();
+    let manifest = cfg
+        .canonical_manifest()
+        .expect("build direct+3conv manifest");
 
     let inferred = Dat2Config::from_manifest(&manifest).expect("infer direct+3conv config");
     assert_eq!(inferred, cfg);
@@ -90,6 +90,33 @@ fn config_direct_3conv_scale3_single_block_inference_and_prefix() {
     assert_eq!(inferred_prefixed.scale, 3);
 
     assert!(Dat2Config::from_shapes(&BTreeMap::new()).is_err());
+}
+
+/// #5306 review MF5: CPU and Metal engines refuse with a typed error instead of running the
+/// scalar reference kernels, and a bound `WeightLoader` no longer becomes seed-42 weights.
+#[test]
+fn load_session_refuses_non_cuda_engines_and_bound_loaders() {
+    use std::sync::Arc;
+
+    use strassen::QuantLane;
+    use strassen_model::{ModelError, ModelPlugin, WeightSlots};
+
+    use crate::plugin::UpscaleDat2Plugin;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let mut with_loader = WeightSlots::new();
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
+    with_loader.insert_loader("model", Arc::new(loader));
+    let plugin = UpscaleDat2Plugin::new();
+    for weights in [WeightSlots::new(), with_loader] {
+        match ModelPlugin::load_session(&plugin, Arc::clone(&engine), &weights) {
+            Err(ModelError::Strassen(strassen::Error::Unsupported(why))) => {
+                assert!(why.contains("CUDA"), "{why}");
+            }
+            Err(other) => panic!("expected a CUDA-only refusal, got {other}"),
+            Ok(_) => panic!("a CPU engine must not load DAT2"),
+        }
+    }
 }
 
 #[test]

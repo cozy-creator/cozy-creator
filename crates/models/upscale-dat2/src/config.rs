@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::weights::WeightManifest;
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
@@ -492,6 +492,19 @@ impl Dat2Config {
         let cfg = Self::from_shapes(shapes)?;
         cfg.verify_rpe_biases_last(rpe_biases_last)?;
         Ok(cfg)
+    }
+
+    /// Canonical weight manifest for this configuration (pinned group `upscale_dat2`).
+    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
+        let specs = self.weight_specs()?;
+        let wl = WeightLoader::manifest();
+        wl.pinned_group("upscale_dat2", |g| {
+            for (key, shape, dtype) in &specs {
+                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
+            }
+            Ok(())
+        })?;
+        Ok(wl.finish_manifest())
     }
 
     /// Declarative list of `(key, shape, dtype)` for every weight tensor belonging to this DAT2

@@ -4370,7 +4370,7 @@ mod tests {
         use strassen::internal::weights::{
             COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
         };
-        use strassen::weights::{WeightLoader, WeightManifest};
+        use strassen::weights::WeightManifest;
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
         };
@@ -4544,9 +4544,8 @@ mod tests {
         assert_eq!(resolve_checkpoint(&ph3_header).unwrap().family(), "p-h3-image");
 
         // Non-DiT models: upscale-dat2, bi-ref-net, face-identity.
-        let dat2_wl = WeightLoader::manifest();
-        let _ = upscale_dat2::Dat2Model::from_loader(&dat2_wl, upscale_dat2::Dat2Config::tiny_test()).unwrap();
-        let dat2_hdr = header_from_manifest("model", "DAT", &dat2_wl.finish_manifest());
+        let dat2_manifest = upscale_dat2::Dat2Config::tiny_test().canonical_manifest().unwrap();
+        let dat2_hdr = header_from_manifest("model", "DAT", &dat2_manifest);
         let dat2 = resolve_checkpoint(&dat2_hdr).unwrap();
         assert_eq!(dat2.family(), "upscale-dat2");
         assert!(dat2.as_dit().is_none());

@@ -29,9 +29,7 @@ use strassen_model::{
     Result, RunCtx, RunProgressSink, WeightSlots,
 };
 
-use crate::config::{
-    Dat2Config, infer_dat2_config_from_component, looks_like_upscale_dat2_component,
-};
+use crate::config::{infer_dat2_config_from_component, looks_like_upscale_dat2_component};
 use crate::model::{
     Dat2Model, OVERLAP, Resolution, RgbaImage, TILE, upscale_rgba_with_fn,
 };
@@ -273,22 +271,17 @@ impl ModelPlugin for UpscaleDat2Plugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        if let Some(loader) = weights.loader("model") {
-            let cfg = weights
-                .resource::<Dat2Config>("dat2_config")
-                .map(|c| (*c).clone())
-                .unwrap_or_else(Dat2Config::tiny_test);
-            let model = Dat2Model::from_loader(loader, cfg)?;
-            return Ok(Box::new(UpscaleDat2Session::from_model(engine, model)?));
+        // CPU and Metal engines would run the scalar reference kernels (#5306 review MF5a).
+        if !engine.is_cuda() {
+            let why = "upscale-dat2 runs on CUDA engines only";
+            return Err(strassen::Error::Unsupported(why.into()).into());
         }
-
         let ckpt = weights
             .checkpoint("model")
             .or_else(|| weights.checkpoint("transformer"))
             .ok_or_else(|| {
                 ModelError::Weights(
-                    "upscale-dat2 load_session requires a bound `model` checkpoint or loader"
-                        .into(),
+                    "upscale-dat2 load_session requires a bound `model` checkpoint".into(),
                 )
             })?;
 
@@ -378,13 +371,13 @@ impl ModelPlugin for UpscaleDat2Plugin {
 #[cfg(test)]
 mod tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
+    use strassen::SmArch;
     use strassen::ctx::StepCtx;
     use strassen::model::NoopCallbacks;
-    use strassen::weights::WeightLoader;
-    use strassen::{QuantLane, SmArch};
     use strassen_model::{ErasedModelPlugin, LocalRunHarness, compare_against_oracle};
 
     use super::*;
+    use crate::config::Dat2Config;
     use crate::model::{RgbImage, nchw_f32_to_rgb8, rgb8_to_nchw_f32};
 
     #[test]
@@ -465,13 +458,8 @@ mod tests {
         .unwrap();
 
         let engine = Engine::cpu(SmArch::Sm120);
-        let wl = Arc::new(WeightLoader::synthetic_on(
-            Arc::clone(&engine),
-            QuantLane::Bf16,
-            41,
-        ));
-        let cfg = Dat2Config::tiny_test();
-        let mut model = Dat2Model::from_loader(&wl, cfg.clone()).unwrap();
+        let mut model =
+            Dat2Model::synthetic(Arc::clone(&engine), Dat2Config::tiny_test(), 41).unwrap();
         let tiny_rgb = RgbImage::new(4, 4, vec![128u8; 4 * 4 * 3]).unwrap();
         let up = model.upscale_rgb8(&tiny_rgb).unwrap();
         assert_eq!((up.width, up.height), (8, 8));
@@ -491,8 +479,6 @@ mod tests {
             .with_staged_inputs(staged)
             .with_session(Box::new(session))
             .with_taps_enabled();
-        harness.weights.insert_loader("model", wl);
-        harness.weights.insert_resource("dat2_config", Arc::new(cfg));
 
         let plugin = UpscaleDat2Plugin::new();
         let mut ctx = harness.ctx().unwrap();

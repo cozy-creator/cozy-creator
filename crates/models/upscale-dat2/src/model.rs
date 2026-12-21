@@ -24,7 +24,6 @@ use strassen::exec::{
     TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::model::{NoopCallbacks, RunCallbacks};
-use strassen::weights::WeightLoader;
 use strassen::{DType, Engine, Error, Layout, Result};
 use strassen_media::resize::RoundingMode;
 use tensorfs::format::Dtype as CozyDtype;
@@ -719,21 +718,6 @@ impl Dat2Model {
             rpe_last: None,
             abs_var: true,
         })
-    }
-
-    /// Register all DAT2 weights onto a legacy [`WeightLoader`] (manifest/test compatibility)
-    /// and construct a synthetic `strassen::author` [`Dat2Model`].
-    pub fn from_loader(wl: &WeightLoader, config: Dat2Config) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        wl.pinned_group("upscale_dat2", |g| {
-            for (key, shape, dtype) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
-            }
-            Ok(())
-        })?;
-        let seed = wl.synthetic_seed().unwrap_or(42);
-        let engine = Engine::cpu(wl.target_arch());
-        Self::synthetic(engine, config, seed)
     }
 
     #[inline]
