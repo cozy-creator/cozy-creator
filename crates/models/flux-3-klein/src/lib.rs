@@ -1,7 +1,8 @@
 //! FLUX.3 Image Klein DiT [`Flux3KleinPlugin`] (`Flux3Transformer2DModel` — 359/357 zero-bias
 //! tensors, 43 uniform parallel blocks: 5×3 mode blocks + 28 single blocks, FP32 Q/K RMSNorm + 4D
 //! interleaved RoPE, condition caching + `flow_map` target timestep embedder, rational flow-match
-//! schedule, and shared `AutoencoderKLFlux2`) built cleanly on `strassen::v1` + `strassen_model`.
+//! schedule, and shared `AutoencoderKLFlux2`) authored directly on `strassen::author` +
+//! `strassen::exec::CudaExecBackend`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -25,8 +26,8 @@ pub use config::{
     FLUX3_ROPE_AXES_DIMS, FLUX3_ROPE_THETA, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
     FLUX3_TURBO_DEFAULT_STEPS, FLUX3_TURBO_MAX_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
     Flux3AlphaSchedule, Flux3KleinConfig, Flux3KleinEndpoint, Flux3KleinModel, Flux3KleinRegime,
-    Flux3KleinSamplingPlan, alpha_shift_schedule, default_guidance,
-    default_steps, flux3_klein_tensor_lane, looks_like_flux3_klein_component,
+    Flux3KleinSamplingPlan, alpha_shift_schedule, default_guidance, default_steps,
+    flux3_klein_tensor_lane, looks_like_flux3_klein_component, padded_text_token_len,
     parse_family_manifest_json, resolve_sampling_plan, truncate_schedule_for_denoise,
     verify_manifest_bijection,
 };
@@ -39,9 +40,12 @@ pub use layout::{
     resolve_flux3_klein_size, split_layout_table, valid_box, with_layout_table,
 };
 pub use model::{
-    Flux3Embedders, Flux3ParallelBlock, Flux3StepLayout, Flux3Transformer2DModel, ModeModSegment,
-    image_position_ids, joint_position_ids, read_latent_as_bf16, reference_position_ids,
-    text_position_ids, timestep_sinusoidal_bf16, upload_latent_f32,
+    compute_nd_rope_tables_f32, derive_manifest_from_author_forward, encode_rope_tables_f32,
+    flux3_klein_cached_step_forward, flux3_klein_conditions_forward, flux3_klein_forward,
+    image_position_ids, joint_position_ids, populate_synthetic_klein_weights,
+    record_flux3_cached_step_graph, record_flux3_conditions_graph, record_flux3_klein_graph,
+    reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
+    timestep_sinusoidal_bytes,
 };
 pub use plugin::{
     Flux3GenerateInputs, Flux3GenerateInputsFields, Flux3KleinPlugin, Flux3KleinSession,
