@@ -1,6 +1,6 @@
 //! Unit test suite for `krea-2`:
 //! - Exact 430/430 transformer & 194/194 shared `AutoencoderKLQwenImage` manifest bijection
-//!   against `crates/tensorfs/families/krea-2.json`.
+//!   against `crates/tensorfs-tools/families/krea-2.json`.
 //! - Component detection, `Krea2ShiftSchedule` defaults, 3D RoPE position IDs, builtin adapters,
 //!   latent pack/unpack round-trip, Krea CFG formula parity, scratch-storage branch bias segments,
 //!   and negative `Error::Config` validation.
@@ -37,7 +37,7 @@ fn family_json_path() -> PathBuf {
 
 fn load_family_component_keys(component_name: &str) -> Vec<(String, Vec<u64>)> {
     let raw = std::fs::read_to_string(family_json_path())
-        .expect("crates/tensorfs/families/krea-2.json must exist in workspace");
+        .expect("crates/tensorfs-tools/families/krea-2.json must exist in workspace");
     let json: serde_json::Value = serde_json::from_str(&raw).expect("parse krea-2.json");
     let keys = json["components"][component_name]["keys"]
         .as_array()

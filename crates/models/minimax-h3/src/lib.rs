@@ -1,6 +1,6 @@
 //! Complete MiniMax-H3 flagship 15-second joint audio-video DiT topology
 //! (`MiniMaxH3Transformer3DModel`), matching `packages/minimax-h3/` and
-//! `crates/tensorfs/families/minimax-h3.json` 100% accurately.
+//! `crates/tensorfs-tools/families/minimax-h3.json` 100% accurately.
 //!
 //! Architecture summary (`MiniMax-H3` FL2VA / Ref2VA):
 //! - Packed unified 1-D sequence: `[text | keyframe_cond | target_audio | target_video]`.
@@ -213,7 +213,7 @@ pub const H3_TURBO_EVALUATIONS: usize = H3_PDD_NUM_STEPS / H3_PDD_BLOCK_SIZE;
 pub const H3_SOL_DENSE_STEPS_TURBO: usize = 4;
 pub const H3_SOL_DENSE_STEPS_FULL: usize = 10;
 
-/// Total canonical tensor count in `crates/tensorfs/families/minimax-h3.json`.
+/// Total canonical tensor count in `crates/tensorfs-tools/families/minimax-h3.json`.
 pub const H3_CANONICAL_TENSOR_COUNT: usize = 638;
 /// Reviewed quantizable linear weight count in `h3-dit-quantization-plan.json`.
 pub const H3_QUANTIZABLE_LINEAR_COUNT: usize = 313;
@@ -328,7 +328,7 @@ pub struct MinimaxH3Config {
 }
 
 impl MinimaxH3Config {
-    /// Canonical MiniMax-H3 FL2VA configuration matching `crates/tensorfs/families/minimax-h3.json`
+    /// Canonical MiniMax-H3 FL2VA configuration matching `crates/tensorfs-tools/families/minimax-h3.json`
     /// and `packages/minimax-h3/minimax_h3/preparation/assets/model-config.json`.
     pub fn fl2va() -> Self {
         Self {
@@ -2107,7 +2107,7 @@ mod tests {
     use super::*;
 
     /// Verifies 100% bijective equality (every single key name AND exact tensor shape — all 638
-    /// tensors!) between `MinimaxH3Model::fl2va()` and the real `crates/tensorfs/families/minimax-h3.json`
+    /// tensors!) between `MinimaxH3Model::fl2va()` and the real `crates/tensorfs-tools/families/minimax-h3.json`
     /// canonical checkpoint specification!
     #[test]
     fn minimax_h3_keys_and_shapes_match_tensorfs_family_100_percent() {

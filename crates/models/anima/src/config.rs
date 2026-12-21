@@ -61,7 +61,7 @@ pub const ANIMA_CARD_NEGATIVE: &str = "worst quality, low quality, score_1, scor
 pub const ANIMA_MAX_TEXT_TOKENS: usize = 512;
 pub const ANIMA_MIN_CONDITIONER_SEQ_LEN: usize = 512;
 
-/// Exact canonical tensor counts verified against `crates/tensorfs/families/anima.json`.
+/// Exact canonical tensor counts verified against `crates/tensorfs-tools/families/anima.json`.
 pub const ANIMA_DIT_EXPECTED_TENSORS: usize = 567;
 pub const ANIMA_CONDITIONER_EXPECTED_TENSORS: usize = 118;
 pub const ANIMA_VAE_EXPECTED_TENSORS: usize = QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;

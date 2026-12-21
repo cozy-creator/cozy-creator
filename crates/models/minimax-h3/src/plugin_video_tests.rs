@@ -1,5 +1,4 @@
-//! Migrated MiniMax-H3 video/upscale/orbit unit tests preserving 100% of original invariants
-//! from deleted `crates/cozy-runtime/src/minimax_h3_app.rs` (`cr-408` Wave 3C, Rule #5).
+//! MiniMax-H3 video, upscale and orbit unit tests.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]

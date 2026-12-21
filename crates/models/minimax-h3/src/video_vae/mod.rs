@@ -484,7 +484,7 @@ mod tests {
         let ph3 = H3VideoVae::ph3_image_3d_manifest().unwrap();
         assert_eq!(ph3.weights.len(), H3_VIDEO_VAE_CANONICAL_TENSOR_COUNT);
 
-        // Verify exact key + shape bijection against `crates/tensorfs/families/minimax-h3.json`.
+        // Verify exact key + shape bijection against `crates/tensorfs-tools/families/minimax-h3.json`.
         let json_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tensorfs-tools/families/minimax-h3.json");
         assert!(

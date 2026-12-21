@@ -16,7 +16,7 @@ use tensorfs::format::Component;
 
 use crate::model::BriaFibo2Transformer2DModel;
 
-/// Canonical tensor count of `BriaFibo2Transformer2DModel` (`crates/tensorfs/families/fibo-2.json`).
+/// Canonical tensor count of `BriaFibo2Transformer2DModel` (`crates/tensorfs-tools/families/fibo-2.json`).
 pub const FIBO2_EXPECTED_TRANSFORMER_TENSORS: usize = 783;
 
 /// Canonical tensor count of the shared `AutoencoderKLFlux2` VAE (`fibo-2.json`).
@@ -602,7 +602,7 @@ pub fn fibo2_sigmas_with_terminal(steps: usize, image_seq_len: usize) -> Vec<f64
     sigmas
 }
 
-/// Parse a `crates/tensorfs/families/fibo-2.json` family manifest and verify bijective
+/// Parse a `crates/tensorfs-tools/families/fibo-2.json` family manifest and verify bijective
 /// tensor-key + shape equality against `model.expected_tensors()`.
 pub fn verify_manifest_bijection(
     model: &Fibo2Model,

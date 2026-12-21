@@ -3,7 +3,7 @@
 //! `pose`, `lineart`, `inpaint`), Krea CFG, `Krea2ShiftSchedule`, and shared 194-tensor
 //! `AutoencoderKLQwenImage` VAE built cleanly on `strassen::v1`.
 //!
-//! Architecture (bijective 430/430 with `crates/tensorfs/families/krea-2.json`):
+//! Architecture (bijective 430/430 with `crates/tensorfs-tools/families/krea-2.json`):
 //! - **Pinned shared group (66 tensors):** `img_in` (`64 -> 6144`), `time_embed`
 //!   (`256 -> 6144 -> 6144`), `time_mod_proj` (`6144 -> 36864`), `text_fusion` (2 layerwise blocks +
 //!   `projector [1, 12]` + 2 refiner blocks = 49 tensors), `txt_in` (`norm + linear_1 + linear_2`),

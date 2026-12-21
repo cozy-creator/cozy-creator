@@ -331,7 +331,7 @@ pub fn moss_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
 }
 
 /// Result of verifying an exact 1-to-1 bijection between a [`MossImageModel`]'s declared
-/// tensor manifest and an external checkpoint manifest (such as `crates/tensorfs/families/moss.json`).
+/// tensor manifest and an external checkpoint manifest (such as `crates/tensorfs-tools/families/moss.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBijectionReport {
     pub expected_count: usize,
@@ -374,7 +374,7 @@ impl MossImageModel {
     }
 
     /// Verify exact 1-to-1 key and shape bijection against an external `(key, shape)` manifest
-    /// (e.g., `crates/tensorfs/families/moss.json` `components.transformer.keys`: 463/463).
+    /// (e.g., `crates/tensorfs-tools/families/moss.json` `components.transformer.keys`: 463/463).
     pub fn verify_manifest_bijection<'a>(
         &self,
         actual_keys: impl IntoIterator<Item = (&'a str, &'a [u64])>,

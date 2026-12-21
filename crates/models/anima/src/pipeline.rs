@@ -1047,7 +1047,7 @@ mod tests {
             ANIMA_CONDITIONER_EXPECTED_TENSORS
         );
 
-        // Verify bijective match against `crates/tensorfs/families/anima.json`.
+        // Verify bijective match against `crates/tensorfs-tools/families/anima.json`.
         let family_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tensorfs-tools/families/anima.json");
         if family_path.is_file() {

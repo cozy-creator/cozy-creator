@@ -1070,7 +1070,7 @@ impl H3ViTDecoder {
 
     /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
     ///
-    /// Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
+    /// Tensor keys match `crates/tensorfs-tools/families/minimax-h3.json` 100% bijectively.
     pub fn load(config: H3ViTDecoderConfig, loader: &WeightLoader) -> Result<Self> {
         config.validate()?;
         let pinned = loader.pinned_group("vae_decoder_pinned", |g| {

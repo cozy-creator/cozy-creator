@@ -1,6 +1,6 @@
 //! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on `strassen` v1.
 //!
-//! Architecture (`Qwen-Image 2.1`, bijective with `crates/tensorfs/families/qwen-image-2.json`):
+//! Architecture (`Qwen-Image 2.1`, bijective with `crates/tensorfs-tools/families/qwen-image-2.json`):
 //! - 32 uniform MMDiT blocks (`transformer_blocks.0..31`, 9 tensors each = 288) + 9 pinned
 //!   non-block tensors = **297** tensors total, declared once via [`WeightLoader`].
 //! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, `GateMode::Tanh` residuals, zero biases.

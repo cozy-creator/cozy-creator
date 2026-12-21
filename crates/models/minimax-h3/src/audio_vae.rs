@@ -1,7 +1,7 @@
 //! Strict-FP32 MiniMax-H3 Audio VAE (`AutoencoderKLMiniMaxH3Audio`) on `strassen::v1`.
 //!
 //! Architecture (1,087 FP32 checkpoint tensors, exact bijection with
-//! `crates/tensorfs/families/minimax-h3.json` and Diffusers `AutoencoderKLMiniMaxH3Audio`):
+//! `crates/tensorfs-tools/families/minimax-h3.json` and Diffusers `AutoencoderKLMiniMaxH3Audio`):
 //! - **Waveform-in / waveform-out at 32 kHz stereo (`batch = 2`)**, `hop = 800` samples/tick
 //!   (`40 Hz` latent ticks), **NO mel spectrogram, NO separate vocoder**.
 //! - **STRICT FP32 THROUGHOUT (`DType::F32` enforced loudly):** BF16/FP16 downcasting causes
@@ -45,7 +45,7 @@ use crate::{
 };
 
 /// Exact canonical tensor count of `AutoencoderKLMiniMaxH3Audio` in
-/// `crates/tensorfs/families/minimax-h3.json`.
+/// `crates/tensorfs-tools/families/minimax-h3.json`.
 pub const H3_AUDIO_VAE_CANONICAL_TENSOR_COUNT: usize = 1087;
 
 /// Official 32-channel per-channel audio latent means (`model-config.json`).
@@ -150,7 +150,7 @@ impl Default for H3AudioVaeConfig {
 }
 
 impl H3AudioVaeConfig {
-    /// Canonical MiniMax-H3 Audio VAE config matching `crates/tensorfs/families/minimax-h3.json`
+    /// Canonical MiniMax-H3 Audio VAE config matching `crates/tensorfs-tools/families/minimax-h3.json`
     /// and `model-config.json` (1,087 FP32 tensors, 32 kHz, hop = 800, 40 Hz latent rate).
     pub fn canonical() -> Self {
         Self {
@@ -501,7 +501,7 @@ fn push_wn_conv1d_weights(
 }
 
 /// Declare all checkpoint weights of `AutoencoderKLMiniMaxH3Audio` onto `loader` in strict
-/// `DType::F32`, matching `crates/tensorfs/families/minimax-h3.json` 1-to-1.
+/// `DType::F32`, matching `crates/tensorfs-tools/families/minimax-h3.json` 1-to-1.
 pub fn declare_audio_vae_weights(
     cfg: &H3AudioVaeConfig,
     loader: &WeightLoader,
@@ -1460,7 +1460,7 @@ impl H3AudioVae {
     }
 
     /// Load `H3AudioVae` from raw checkpoint FP32 tensors (`weight_g` / `weight_v` keys matching
-    /// `crates/tensorfs/families/minimax-h3.json`), folding all weight-norm pairs at load time and
+    /// `crates/tensorfs-tools/families/minimax-h3.json`), folding all weight-norm pairs at load time and
     /// uploading directly into `ctx.engine()` pinned weight regions via
     /// [`WeightLoader::from_host_bytes_on_engine`].
     pub fn from_f32_weights(

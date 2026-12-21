@@ -1,7 +1,7 @@
 //! Executable `CosmosTransformer3DModel` (567-tensor Anima Base 1.0 DiT) on `strassen::v1`.
 //!
 //! Architecture (100% bijective with Diffusers `CosmosTransformer3DModel` and
-//! `crates/tensorfs/families/anima.json`):
+//! `crates/tensorfs-tools/families/anima.json`):
 //! - Zero padding channel concat (`16 -> 17`) + `patch_embed.proj (68 -> 2048, no bias)`.
 //! - `CosmosEmbedding`: `Timesteps(2048, flip_sin_to_cos=True, downscale_freq_shift=0.0)`
 //!   (`unscaled_f32`), `t_embedder` (`2048 -> 2048 -> 6144` SiLU, no bias),
