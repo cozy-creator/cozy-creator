@@ -1,17 +1,18 @@
 //! MOSS-Image configuration, `DitArchitecture` implementation (`MossImageModel`),
 //! component detection (`looks_like_moss_image_component`), quantization policy, and
-//! exact 463/463 checkpoint manifest bijection verification against `moss.json`.
+//! exact 463/463 checkpoint manifest bijection verification derived directly from
+//! `strassen::author::Net`.
+
+#![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
-use strassen::models::{
-    BlockGroupSpec, DitArchitecture, ExpectedTensor,
-};
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
+use strassen::weights::WeightManifest;
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
-use crate::model::MOSSImageTransformer;
+use crate::model::{derive_manifest_from_author_forward, derive_weight_manifest_from_author_forward};
 use crate::{
     MOSS_DEFAULT_EPS, MOSS_DEFAULT_ROPE_BASE, MOSS_DEFAULT_UNCOND_SKIP,
     MOSS_TEXT_ENCODER_MODEL, MOSS_TEXT_ENCODER_NORM_KEY,
@@ -364,12 +365,10 @@ impl MossImageModel {
         })
     }
 
-    /// Single-source-of-truth manifest derived directly from [`MOSSImageTransformer::load`].
+    /// Single-source-of-truth manifest derived directly from `strassen::author::Net` recording.
     pub fn weight_manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        MOSSImageTransformer::load(self.config.clone(), &loader)
-            .expect("validated MossImageConfig manifest dry-run")
-            .manifest
+        derive_weight_manifest_from_author_forward(&self.config)
+            .expect("validated MossImageConfig author manifest")
     }
 
     /// Verify exact 1-to-1 key and shape bijection against an external `(key, shape)` manifest
@@ -378,22 +377,21 @@ impl MossImageModel {
         &self,
         actual_keys: impl IntoIterator<Item = (&'a str, &'a [u64])>,
     ) -> strassen::Result<ManifestBijectionReport> {
-        let manifest = self.weight_manifest();
-        let count = manifest.verify_bijection("MOSS-Image", actual_keys)?;
+        let (expected, groups) = derive_manifest_from_author_forward(&self.config)?;
+        let count = strassen::weights::verify_manifest_bijection("MOSS-Image", &expected, actual_keys)?;
 
-        let groups = manifest.to_block_group_specs();
         let pinned_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::PinnedShared)
+            .filter(|g| g.kind == BlockGroupKind::PinnedShared)
             .map(|g| g.tensor_keys.len())
             .sum();
         let streamed_block_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
             .count();
         let streamed_tensor_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
             .map(|g| g.tensor_keys.len())
             .sum();
 
@@ -434,25 +432,29 @@ impl DitArchitecture for MossImageModel {
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weight_manifest().to_expected_tensors()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("validated MossImageConfig author manifest")
+            .0
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.weight_manifest().to_block_group_specs()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("validated MossImageConfig author manifest")
+            .1
     }
 }
 
-/// MOSS-Image default training grid size (`packages/moss-image/moss_image/model.py::MossScheduler`).
+/// MOSS-Image default training grid size (`packages/moss-image/moss_image/model.py`).
 pub const MOSS_DEFAULT_TRAIN_TIMESTEPS: usize = 1000;
 /// MOSS-Image default inference shift (`shift = 5.0`).
 pub const MOSS_DEFAULT_SHIFT: f64 = 5.0;
 /// MOSS-Image default training grid shift (`training_shift = 1.0`).
 pub const MOSS_DEFAULT_TRAINING_SHIFT: f64 = 1.0;
 
-/// Exact MOSS-Image snapped sigma schedule (`packages/moss-image/moss_image/model.py::MossScheduler`):
-/// builds the shifted inference grid over `linspace(1, lower, steps)` and snaps each value to the
-/// nearest point on the `num_train_timesteps`-step `training_shift` grid, deduplicating consecutive
-/// entries and appending terminal `0.0`.
+/// Exact MOSS-Image snapped sigma schedule: builds the shifted inference grid over
+/// `linspace(1, lower, steps)` and snaps each value to the nearest point on the
+/// `num_train_timesteps`-step `training_shift` grid, deduplicating consecutive entries and
+/// appending terminal `0.0`.
 pub fn moss_snapped_schedule(
     steps: usize,
     num_train_timesteps: usize,
@@ -468,15 +470,19 @@ pub fn moss_snapped_schedule(
     .into_sigmas()
 }
 
-/// Reusable MOSS-Image snapped schedule builder (`1000`-step `training_shift = 1.0` grid, `shift = 5.0`).
+/// Reusable MOSS-Image snapped denoising sampler (`1000`-step `training_shift = 1.0` grid,
+/// `shift = 5.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MossSnappedSchedule {
+pub struct MossSnappedSampler {
     pub num_train_timesteps: usize,
     pub shift: f64,
     pub training_shift: f64,
 }
 
-impl Default for MossSnappedSchedule {
+/// Backwards-compatible alias for [`MossSnappedSampler`].
+pub type MossSnappedSchedule = MossSnappedSampler;
+
+impl Default for MossSnappedSampler {
     fn default() -> Self {
         Self {
             num_train_timesteps: MOSS_DEFAULT_TRAIN_TIMESTEPS,
@@ -486,7 +492,7 @@ impl Default for MossSnappedSchedule {
     }
 }
 
-impl MossSnappedSchedule {
+impl MossSnappedSampler {
     pub fn new(num_train_timesteps: usize, shift: f64, training_shift: f64) -> Self {
         Self {
             num_train_timesteps,

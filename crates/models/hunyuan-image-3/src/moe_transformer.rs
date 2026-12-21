@@ -1,25 +1,23 @@
-//! 32-layer 83B 64-expert MoE Transformer (`HunyuanImage3Transformer`) with `ExpertBank` dynamic
-//! per-expert dynamic streaming, KV-group interleaved QKV, 2D RoPE strictly BEFORE Q/K RMSNorm,
-//! and hybrid causal/bidirectional segment attention (zero 4D mask kernel!).
+//! 32-layer 83B 64-expert MoE Transformer (`Hunyuan-Image-3`) on `strassen::author::Net`:
+//! - KV-group interleaved `qkv_proj` (`[B, S, H_kv, G + 2, D]`)
+//! - 2D split-half RoPE strictly BEFORE Q/K RMSNorm (`rms_norm_eps = 1e-5`)
+//! - Explicit versioned `State<'p>` (`StateKind::KvCache`) prefix reuse & incremental decode
+//! - Hybrid causal/bidirectional segment attention (zero 4D mask kernel!)
+//! - Per-layer dense graph + exact FP32 top-k routing + single-expert streamed execution so at
+//!   most ONE 72 MiB expert is ever resident in VRAM (never all 64 experts!).
 //!
 //! Strictly `#![forbid(unsafe_code)]`.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
-use strassen::nn::moe::{moe_for_each_token_chunk_from_logits, moe_router_logits_f32};
-use strassen::nn::{
-    Attention, AttnSpec, KvCacheOp, Linear, MoeRouting, RMSNorm, RopeLayout, RopeTable,
-    UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
-    has_moe_grouped_gemm_swiglu, moe_combine_scatter_add_device, moe_gather_rows_device,
-    moe_grouped_gemm_ptrs_bf16, moe_grouped_gemm_swiglu_ptrs_bf16,
-};
-use strassen::ctx::StepCtx;
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{ExpertBank, PinnedModule, WeightLoader, WeightTensor};
-use strassen::{Error, Result};
+use strassen::author::{AuthorResult, Net, State, Value, WeightResolver, encode_f32_slice};
+use strassen::exec::{AttentionMask, AttentionParams, OpGraph, StateKind, TensorDesc};
+use strassen::{DType, Error, Result};
 use strassen_components::hires::ntk_by_parts_effective_pos;
 
 use crate::config::HunyuanImage3Config;
+use crate::unet_proj::repeat_axis;
 
 /// NTK-by-parts low-frequency ramp lower bound (`alpha`) for HunyuanImage 3.0's 2D RoPE.
 pub const HUNYUAN_ROPE_NTK_ALPHA: f64 = 1.0;
@@ -27,16 +25,12 @@ pub const HUNYUAN_ROPE_NTK_ALPHA: f64 = 1.0;
 /// NTK-by-parts high-frequency ramp upper bound (`beta`) for HunyuanImage 3.0's 2D RoPE.
 pub const HUNYUAN_ROPE_NTK_BETA: f64 = 8.0;
 
-/// Token chunk size bounding per-layer MoE activation scratch (`[chunk * K, D]`,
-/// `[chunk * K, inter_dim]`) so 1 MP and 4 MP stay inside the 6 GiB VMM budget while
-/// full-sequence FP32 router logits are computed once across all `num_tokens`.
-const MOE_TOKEN_CHUNK: usize = 1024;
-
-/// Number of upcoming active experts prefetched asynchronously ahead of execution.
-const EXPERT_PREFETCH_LOOKAHEAD: usize = 4;
+/// Token chunk size bounding per-expert MoE activation scratch while full-sequence FP32 router
+/// logits are computed once across all `num_tokens`.
+pub const MOE_TOKEN_CHUNK: usize = 1024;
 
 /// One contiguous attention segment inside a multimodal prefix or denoise sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttnSegment {
     pub start: usize,
     pub end: usize,
@@ -85,14 +79,56 @@ pub fn build_attn_segments(seq_len: usize, full_attn_slices: &[Range<usize>]) ->
     segs
 }
 
-/// One 2D image slice descriptor for [`build_2d_rope`]: `(token_slice, (grid_h, grid_w))`.
+/// One 2D image slice descriptor for [`build_2d_rope_positions`]: `(token_slice, (grid_h, grid_w))`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopeImageSlice {
     pub range: Range<usize>,
     pub grid_hw: (usize, usize),
 }
 
-/// Build Hunyuan-Image-3's 2D multimodal RoPE table (`SplitHalf`, FP32 `[seq_len, head_dim/2]`):
+/// Pure host FP32 SplitHalf 2D RoPE cos/sin tables (`[seq_len, head_dim / 2]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RopeTablesF32 {
+    pub cos: Vec<f32>,
+    pub sin: Vec<f32>,
+    pub seq_len: usize,
+    pub head_dim: usize,
+}
+
+impl RopeTablesF32 {
+    #[inline]
+    pub fn half_dim(&self) -> usize {
+        self.head_dim / 2
+    }
+
+    /// Slice a contiguous token range `range` into a sub-table.
+    pub fn slice(&self, range: Range<usize>) -> Result<Self> {
+        if range.end > self.seq_len || range.start > range.end {
+            return Err(Error::Config(format!(
+                "RopeTablesF32 slice {range:?} out of bounds for seq_len={}",
+                self.seq_len
+            )));
+        }
+        let half = self.half_dim();
+        let len = range.end - range.start;
+        Ok(Self {
+            cos: self.cos[range.start * half..range.end * half].to_vec(),
+            sin: self.sin[range.start * half..range.end * half].to_vec(),
+            seq_len: len,
+            head_dim: self.head_dim,
+        })
+    }
+
+    pub fn cos_bytes(&self) -> Result<Vec<u8>> {
+        encode_f32_slice(&self.cos, DType::F32).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    pub fn sin_bytes(&self) -> Result<Vec<u8>> {
+        encode_f32_slice(&self.sin, DType::F32).map_err(|e| Error::Config(e.to_string()))
+    }
+}
+
+/// Build Hunyuan-Image-3's 2D multimodal RoPE positions:
 /// - Text tokens get 1D position `(p, p)`.
 /// - Image slice starting at `L` with grid `(h, w)` gets:
 ///   `beta_y = L + (w * h - h) / 2`, `beta_x = L + (w * h - w) / 2`,
@@ -142,45 +178,6 @@ pub fn build_2d_rope_positions(
     y_pos.into_iter().zip(x_pos).collect()
 }
 
-/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) from Hunyuan-Image-3's 2D positions.
-pub fn build_2d_rope_table(
-    ctx: &StepCtx,
-    seq_len: usize,
-    head_dim: usize,
-    base: f64,
-    image_slices: &[RopeImageSlice],
-) -> Result<RopeTable> {
-    if head_dim == 0 || !head_dim.is_multiple_of(4) {
-        return Err(Error::Config(format!(
-            "build_2d_rope_table requires head_dim divisible by 4, got {head_dim}"
-        )));
-    }
-    let half = head_dim / 2;
-    let quarter = head_dim / 4;
-    let theta: Vec<f64> = (0..half)
-        .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
-        .collect();
-    let positions = build_2d_rope_positions(seq_len, image_slices);
-
-    let mut cos_vals = Vec::with_capacity(seq_len * half);
-    let mut sin_vals = Vec::with_capacity(seq_len * half);
-    for &(y, x) in &positions {
-        let yf = y as f64;
-        let xf = x as f64;
-        for i in 0..quarter {
-            let ay = yf * theta[2 * i];
-            let ax = xf * theta[2 * i + 1];
-            cos_vals.push(ay.cos() as f32);
-            cos_vals.push(ax.cos() as f32);
-            sin_vals.push(ay.sin() as f32);
-            sin_vals.push(ax.sin() as f32);
-        }
-    }
-    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
-    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
-    RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)
-}
-
 #[inline]
 fn push_2d_rope_int_pos(
     cos_vals: &mut Vec<f32>,
@@ -202,40 +199,61 @@ fn push_2d_rope_int_pos(
     }
 }
 
-/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) from Hunyuan-Image-3's 2D positions,
-/// optionally applying anchored 2D NTK-by-parts scaling to the final (generated) image slice
-/// relative to a 1 MP base grid `base_gen_hw = Some((base_h, base_w))`.
-///
-/// - When `base_gen_hw` is `None`, `image_slices` is empty, or the generated image grid equals
-///   `base_gen_hw`, delegates directly to [`build_2d_rope_table`] (bit-exact match).
-/// - Otherwise, text and reference slices stay identical to [`build_2d_rope_table`], while the
-///   generated image slice `(gen_h, gen_w)` at offset `L` anchors its origin
-///   `beta_y = L + (base_w * base_h - base_h) / 2`, `beta_x = L + (base_w * base_h - base_w) / 2`
-///   to the 1 MP base grid so the text-to-image offset stays invariant, and scales ONLY
-///   intra-image `(r, c)` per frequency band via [`ntk_by_parts_effective_pos`] (`alpha = 1.0`,
-///   `beta = 8.0`).
-pub fn build_2d_rope_table_scaled(
-    ctx: &StepCtx,
+/// Build pure FP32 SplitHalf 2D RoPE cos/sin tables (`[seq_len, head_dim / 2]`).
+pub fn build_2d_rope_table_f32(
+    seq_len: usize,
+    head_dim: usize,
+    base: f64,
+    image_slices: &[RopeImageSlice],
+) -> Result<RopeTablesF32> {
+    if head_dim == 0 || !head_dim.is_multiple_of(4) {
+        return Err(Error::Config(format!(
+            "build_2d_rope_table_f32 requires head_dim divisible by 4, got {head_dim}"
+        )));
+    }
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    let theta: Vec<f64> = (0..half)
+        .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
+        .collect();
+    let positions = build_2d_rope_positions(seq_len, image_slices);
+
+    let mut cos = Vec::with_capacity(seq_len * half);
+    let mut sin = Vec::with_capacity(seq_len * half);
+    for &(y, x) in &positions {
+        push_2d_rope_int_pos(&mut cos, &mut sin, &theta, quarter, y, x);
+    }
+    Ok(RopeTablesF32 {
+        cos,
+        sin,
+        seq_len,
+        head_dim,
+    })
+}
+
+/// Build pure FP32 SplitHalf 2D RoPE tables with optional anchored NTK-by-parts scaling on the
+/// final (generated) image slice relative to a 1 MP base grid `base_gen_hw`.
+pub fn build_2d_rope_table_scaled_f32(
     seq_len: usize,
     head_dim: usize,
     base: f64,
     image_slices: &[RopeImageSlice],
     base_gen_hw: Option<(usize, usize)>,
-) -> Result<RopeTable> {
+) -> Result<RopeTablesF32> {
     let Some((base_h, base_w)) = base_gen_hw else {
-        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+        return build_2d_rope_table_f32(seq_len, head_dim, base, image_slices);
     };
     if image_slices.is_empty() || base_h == 0 || base_w == 0 {
-        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+        return build_2d_rope_table_f32(seq_len, head_dim, base, image_slices);
     }
     let last_idx = image_slices.len() - 1;
     let (gen_h, gen_w) = image_slices[last_idx].grid_hw;
     if gen_h == base_h && gen_w == base_w {
-        return build_2d_rope_table(ctx, seq_len, head_dim, base, image_slices);
+        return build_2d_rope_table_f32(seq_len, head_dim, base, image_slices);
     }
     if head_dim == 0 || !head_dim.is_multiple_of(4) {
         return Err(Error::Config(format!(
-            "build_2d_rope_table_scaled requires head_dim divisible by 4, got {head_dim}"
+            "build_2d_rope_table_scaled_f32 requires head_dim divisible by 4, got {head_dim}"
         )));
     }
 
@@ -245,8 +263,8 @@ pub fn build_2d_rope_table_scaled(
         .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
         .collect();
 
-    let mut cos_vals = Vec::with_capacity(seq_len * half);
-    let mut sin_vals = Vec::with_capacity(seq_len * half);
+    let mut cos = Vec::with_capacity(seq_len * half);
+    let mut sin = Vec::with_capacity(seq_len * half);
     let mut emitted = 0usize;
     let mut last_pos = 0usize;
 
@@ -257,7 +275,7 @@ pub fn build_2d_rope_table_scaled(
                 if emitted >= seq_len {
                     break;
                 }
-                push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, p as i64, p as i64);
+                push_2d_rope_int_pos(&mut cos, &mut sin, &theta, quarter, p as i64, p as i64);
                 emitted += 1;
             }
         }
@@ -297,10 +315,10 @@ pub fn build_2d_rope_table_scaled(
                         );
                         let ay = (beta_y + eff_r) * omega_y;
                         let ax = (beta_x + eff_c) * omega_x;
-                        cos_vals.push(ay.cos() as f32);
-                        cos_vals.push(ax.cos() as f32);
-                        sin_vals.push(ay.sin() as f32);
-                        sin_vals.push(ax.sin() as f32);
+                        cos.push(ay.cos() as f32);
+                        cos.push(ax.cos() as f32);
+                        sin.push(ay.sin() as f32);
+                        sin.push(ax.sin() as f32);
                     }
                     emitted += 1;
                 }
@@ -318,7 +336,7 @@ pub fn build_2d_rope_table_scaled(
                         break 'ref_loop;
                     }
                     let xv = ((beta_x + c as f64) as f32) as i64;
-                    push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, yv, xv);
+                    push_2d_rope_int_pos(&mut cos, &mut sin, &theta, quarter, yv, xv);
                     emitted += 1;
                 }
             }
@@ -331,113 +349,161 @@ pub fn build_2d_rope_table_scaled(
             if emitted >= seq_len {
                 break;
             }
-            push_2d_rope_int_pos(&mut cos_vals, &mut sin_vals, &theta, quarter, p as i64, p as i64);
+            push_2d_rope_int_pos(&mut cos, &mut sin, &theta, quarter, p as i64, p as i64);
             emitted += 1;
         }
     }
 
-    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
-    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
-    RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)
+    Ok(RopeTablesF32 {
+        cos,
+        sin,
+        seq_len,
+        head_dim,
+    })
 }
 
-/// SwiGLU MLP block (`gate_and_up_proj [2*inter, hidden]`, `down_proj [hidden, inter]`) used for
-/// both `shared_mlp` and every routed `HunyuanExpert`.
-///
-/// Layout: `gate_and_up_proj` outputs `[up | gate]`, so SwiGLU computes `up * silu(gate)` ->
-/// `down_proj.forward_with_swiglu_prologue(ctx, &gate_up, false)`!
+/// Persistent per-layer host KV cache (`[B, max_cache_len, num_kv_heads, head_dim]`) used across
+/// `think` autoregressive decode tokens and `paint` denoising / tiled MultiDiffusion steps.
 #[derive(Debug, Clone)]
-pub struct HunyuanExpert {
-    pub gate_and_up_proj: Linear,
-    pub down_proj: Linear,
-}
-
-impl HunyuanExpert {
-    pub fn load(wl: &WeightLoader, hidden_size: usize, intermediate_size: usize) -> Result<Self> {
-        Ok(Self {
-            gate_and_up_proj: wl.linear("gate_and_up_proj", hidden_size, 2 * intermediate_size)?,
-            down_proj: wl.linear("down_proj", intermediate_size, hidden_size)?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let gate_up = self.gate_and_up_proj.forward(ctx, x)?;
-        self.down_proj
-            .forward_with_swiglu_prologue(ctx, &gate_up, false)
-    }
-}
-
-/// Persistent per-layer KV cache (`[B, max_cache_len, num_kv_heads, head_dim]` BF16) used across
-/// `think` autoregressive decode tokens and `paint` denoising steps.
 pub struct HunyuanKvCache {
-    pub keys: Vec<Tensor>,
-    pub values: Vec<Tensor>,
+    pub keys: Vec<Vec<u8>>,
+    pub values: Vec<Vec<u8>>,
+    pub batch_size: usize,
     pub max_cache_len: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub dtype: DType,
     pub seq_len: usize,
 }
 
 impl HunyuanKvCache {
     pub fn allocate(
-        ctx: &StepCtx,
         num_layers: usize,
         batch_size: usize,
         max_cache_len: usize,
         num_kv_heads: usize,
         head_dim: usize,
         dtype: DType,
-    ) -> Result<Self> {
-        let mut keys = Vec::with_capacity(num_layers);
-        let mut values = Vec::with_capacity(num_layers);
-        for _ in 0..num_layers {
-            keys.push(ctx.alloc_persistent([batch_size, max_cache_len, num_kv_heads, head_dim], dtype)?);
-            values.push(ctx.alloc_persistent([batch_size, max_cache_len, num_kv_heads, head_dim], dtype)?);
-        }
-        Ok(Self {
-            keys,
-            values,
+    ) -> Self {
+        let per_layer_bytes = batch_size * max_cache_len * num_kv_heads * head_dim * dtype.byte_size();
+        Self {
+            keys: (0..num_layers).map(|_| vec![0u8; per_layer_bytes]).collect(),
+            values: (0..num_layers).map(|_| vec![0u8; per_layer_bytes]).collect(),
+            batch_size,
             max_cache_len,
+            num_kv_heads,
+            head_dim,
+            dtype,
             seq_len: 0,
-        })
+        }
+    }
+
+    #[inline]
+    fn tok_stride_bytes(&self) -> usize {
+        self.num_kv_heads * self.head_dim * self.dtype.byte_size()
+    }
+
+    /// Read contiguous prefix `[B, prefix_len, H_kv, D]` bytes for `layer_idx`.
+    pub fn read_prefix(&self, layer_idx: usize, prefix_len: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        if prefix_len > self.max_cache_len {
+            return Err(Error::Config(format!(
+                "HunyuanKvCache prefix_len {prefix_len} > max_cache_len {}",
+                self.max_cache_len
+            )));
+        }
+        let tok_bytes = self.tok_stride_bytes();
+        let copy_len = prefix_len * tok_bytes;
+        let batch_stride = self.max_cache_len * tok_bytes;
+        let mut k_out = vec![0u8; self.batch_size * copy_len];
+        let mut v_out = vec![0u8; self.batch_size * copy_len];
+        let k_src = &self.keys[layer_idx];
+        let v_src = &self.values[layer_idx];
+        for bi in 0..self.batch_size {
+            let s_off = bi * batch_stride;
+            let d_off = bi * copy_len;
+            k_out[d_off..d_off + copy_len].copy_from_slice(&k_src[s_off..s_off + copy_len]);
+            v_out[d_off..d_off + copy_len].copy_from_slice(&v_src[s_off..s_off + copy_len]);
+        }
+        Ok((k_out, v_out))
+    }
+
+    /// Write `[B, s_q, H_kv, D]` bytes into `[.., write_offset..write_offset + s_q, ..]`.
+    pub fn write_slice(
+        &mut self,
+        layer_idx: usize,
+        write_offset: usize,
+        s_q: usize,
+        k_new: &[u8],
+        v_new: &[u8],
+    ) -> Result<()> {
+        if write_offset + s_q > self.max_cache_len {
+            return Err(Error::Config(format!(
+                "HunyuanKvCache write [{write_offset}..{}) exceeds max_cache_len {}",
+                write_offset + s_q,
+                self.max_cache_len
+            )));
+        }
+        let tok_bytes = self.tok_stride_bytes();
+        let copy_len = s_q * tok_bytes;
+        let batch_stride = self.max_cache_len * tok_bytes;
+        let expected = self.batch_size * copy_len;
+        if k_new.len() != expected || v_new.len() != expected {
+            return Err(Error::Config(format!(
+                "HunyuanKvCache write_slice bytes ({}, {}) != expected {expected}",
+                k_new.len(),
+                v_new.len()
+            )));
+        }
+        let k_dst = &mut self.keys[layer_idx];
+        let v_dst = &mut self.values[layer_idx];
+        for bi in 0..self.batch_size {
+            let s_off = bi * copy_len;
+            let d_off = bi * batch_stride + write_offset * tok_bytes;
+            k_dst[d_off..d_off + copy_len].copy_from_slice(&k_new[s_off..s_off + copy_len]);
+            v_dst[d_off..d_off + copy_len].copy_from_slice(&v_new[s_off..s_off + copy_len]);
+        }
+        Ok(())
     }
 }
 
 /// Routing statistics collected across layers during a `think` or `paint` stage.
-/// Separates measured active expert counts (streamed route) from theoretical upper bounds on
-/// zero-D2H full-bank grouped BF16 layers.
 #[derive(Debug, Clone, Default)]
 pub struct RoutingStats {
     pub forwards: usize,
-    /// Total measured per-layer active expert invocations (streamed/host-scheduled layers only).
+    /// Total measured per-layer active expert invocations.
     pub total_expert_invocations: usize,
     pub total_routed_tokens: usize,
-    /// Measured per-layer active expert counts (excludes unmeasured zero-D2H grouped layers).
+    /// Measured per-layer active expert counts.
     pub per_layer_active_counts: Vec<usize>,
-    /// Layers executed via the zero-D2H full-bank grouped BF16 path.
+    /// Layers executed via a grouped full-bank path (0 on single-expert streamed execution).
     pub grouped_full_bank_layers: usize,
-    /// Sum of `min(num_tokens * top_k, num_experts)` upper bounds across zero-D2H grouped layers.
+    /// Sum of upper bounds across grouped layers (0 on single-expert streamed execution).
     pub grouped_upper_bound_expert_invocations: usize,
-    /// Per-layer active-expert upper bounds for zero-D2H grouped layers.
+    /// Per-layer active-expert upper bounds for grouped layers.
     pub per_layer_grouped_upper_bounds: Vec<usize>,
 }
 
 impl RoutingStats {
-    pub fn record(&mut self, layer_idx: usize, routing: &MoeRouting) {
-        let active = routing.counts.iter().filter(|&&c| c > 0).count();
-        self.record_layer(layer_idx, routing.num_tokens * routing.top_k, active);
-    }
-
     /// Record exact measured per-layer active expert routing telemetry.
     pub fn record_layer(&mut self, layer_idx: usize, routed_tokens: usize, active_experts: usize) {
-        if layer_idx == 0 { self.forwards += 1; }
+        if layer_idx == 0 {
+            self.forwards += 1;
+        }
         self.total_expert_invocations += active_experts;
         self.total_routed_tokens += routed_tokens;
         self.per_layer_active_counts.push(active_experts);
     }
 
-    /// Record a zero-D2H full-bank grouped layer strictly in the upper-bound counters without
-    /// fabricating a measured active-expert count.
-    pub fn record_grouped_layer_upper_bound(&mut self, layer_idx: usize, routed_tokens: usize, max_active_experts: usize) {
-        if layer_idx == 0 { self.forwards += 1; }
+    /// Record a grouped full-bank layer upper bound cleanly without fabricating measured counts.
+    pub fn record_grouped_layer_upper_bound(
+        &mut self,
+        layer_idx: usize,
+        routed_tokens: usize,
+        max_active_experts: usize,
+    ) {
+        if layer_idx == 0 {
+            self.forwards += 1;
+        }
         self.total_routed_tokens += routed_tokens;
         self.grouped_full_bank_layers += 1;
         self.grouped_upper_bound_expert_invocations += max_active_experts;
@@ -445,478 +511,185 @@ impl RoutingStats {
     }
 
     pub fn mean_active_experts_per_layer(&self) -> f64 {
-        if self.per_layer_active_counts.is_empty() { 0.0 }
-        else { self.per_layer_active_counts.iter().sum::<usize>() as f64 / (self.per_layer_active_counts.len() as f64) }
+        if self.per_layer_active_counts.is_empty() {
+            0.0
+        } else {
+            self.per_layer_active_counts.iter().sum::<usize>() as f64
+                / (self.per_layer_active_counts.len() as f64)
+        }
     }
 
     pub fn mean_grouped_upper_bound_per_layer(&self) -> f64 {
-        if self.per_layer_grouped_upper_bounds.is_empty() { 0.0 }
-        else { self.per_layer_grouped_upper_bounds.iter().sum::<usize>() as f64 / (self.per_layer_grouped_upper_bounds.len() as f64) }
+        if self.per_layer_grouped_upper_bounds.is_empty() {
+            0.0
+        } else {
+            self.per_layer_grouped_upper_bounds.iter().sum::<usize>() as f64
+                / (self.per_layer_grouped_upper_bounds.len() as f64)
+        }
     }
 }
 
-/// Dense weights for one decoder layer (stays permanently pinned in `decoder_dense`).
+/// Exact FP32 sparse top-k MoE routing schedule for one token chunk (`[chunk_len, num_experts]`).
+/// Matches `strassen::v1::nn::moe::route_from_fp32_logits` bit-for-bit:
+/// full-expert FP32 softmax -> descending top-k (ascending expert-id tie break) ->
+/// renormalize selected top-k weights by `top_sum.max(1e-8)`.
 #[derive(Debug, Clone)]
-pub struct HunyuanDecoderLayerDense {
-    pub layer_idx: usize,
-    pub input_layernorm: RMSNorm,
-    pub post_attention_layernorm: RMSNorm,
-    pub qkv_proj: Linear,
-    pub o_proj: Linear,
-    pub query_layernorm: RMSNorm,
-    pub key_layernorm: RMSNorm,
-    pub gate_wg: WeightTensor,
-    pub shared_mlp: HunyuanExpert,
-    pub num_heads: usize,
-    pub num_kv_heads: usize,
-    pub num_kv_groups: usize,
-    pub head_dim: usize,
-    pub moe_topk: usize,
-    pub use_qk_norm: bool,
+pub struct MoeChunkSchedule {
+    /// For each active expert `(expert_id, assignments)`: `assignments` is `(local_token_idx, weight)`.
+    pub active_experts: Vec<(usize, Vec<(usize, f32)>)>,
 }
 
-impl HunyuanDecoderLayerDense {
-    pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config, layer_idx: usize) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let eps = cfg.rms_norm_eps;
-        let attn = wl.pp("self_attn");
-        let mlp = wl.pp("mlp");
-        Ok(Self {
-            layer_idx,
-            input_layernorm: wl.rms_norm("input_layernorm", d, eps)?,
-            post_attention_layernorm: wl.rms_norm("post_attention_layernorm", d, eps)?,
-            qkv_proj: attn.linear("qkv_proj", d, cfg.qkv_out_dim())?,
-            o_proj: attn.linear("o_proj", cfg.num_attention_heads * cfg.attention_head_dim, d)?,
-            query_layernorm: attn.rms_norm("query_layernorm", cfg.attention_head_dim, eps)?,
-            key_layernorm: attn.rms_norm("key_layernorm", cfg.attention_head_dim, eps)?,
-            gate_wg: mlp
-                .pp("gate")
-                .pp("wg")
-                .tensor("weight", [cfg.num_experts, d])?,
-            shared_mlp: HunyuanExpert::load(
-                &mlp.pp("shared_mlp"),
-                d,
-                cfg.shared_intermediate_size(),
-            )?,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            num_kv_groups: cfg.num_key_value_groups(),
-            head_dim: cfg.attention_head_dim,
-            moe_topk: cfg.moe_topk,
-            use_qk_norm: cfg.use_qk_norm,
-        })
+/// Compute exact sparse top-k routing from FP32 router logits `[num_tokens, num_experts]`.
+pub fn route_moe_topk_f32(
+    logits: &[f32],
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+) -> Result<MoeChunkSchedule> {
+    if logits.len() != num_tokens * num_experts {
+        return Err(Error::Config(format!(
+            "route_moe_topk_f32 len {} != {num_tokens} * {num_experts}",
+            logits.len()
+        )));
     }
-
-    /// Split KV-group interleaved `qkv` (`[B, S, num_kv_heads * (num_kv_groups + 2) * head_dim]`)
-    /// into `(q [B, S, H, D], k [B, S, H_kv, D], v [B, S, H_kv, D])`, apply 2D RoPE strictly
-    /// BEFORE Q/K RMSNorm!
-    pub fn project_qkv_rope_norm(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        rope: &RopeTable,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        let (b, s, _) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let mut q_out = ctx.alloc([b, s, self.num_heads, self.head_dim], x.dtype())?;
-        let mut k_out = ctx.alloc([b, s, self.num_kv_heads, self.head_dim], x.dtype())?;
-        let mut v_out = ctx.alloc([b, s, self.num_kv_heads, self.head_dim], x.dtype())?;
-        ctx.scope(|ps| {
-            let qkv = self.qkv_proj.forward(ps, x)?;
-            let qkv_5d = qkv.view([
-                b,
-                s,
-                self.num_kv_heads,
-                self.num_kv_groups + 2,
-                self.head_dim,
-            ])?;
-            let parts = qkv_5d.split(&[self.num_kv_groups, 1, 1], 3)?;
-            ps.scope(|cs| {
-                let q = parts[0].contiguous(cs)?.view([b, s, self.num_heads, self.head_dim])?;
-                copy_into(cs, &q, &mut q_out)
-            })?;
-            ps.scope(|cs| {
-                let k = parts[1].contiguous(cs)?.view([b, s, self.num_kv_heads, self.head_dim])?;
-                copy_into(cs, &k, &mut k_out)
-            })?;
-            ps.scope(|cs| {
-                let v = parts[2].contiguous(cs)?.view([b, s, self.num_kv_heads, self.head_dim])?;
-                copy_into(cs, &v, &mut v_out)
-            })
-        })?;
-
-        // CRITICAL: 2D RoPE runs strictly BEFORE Q/K RMSNorm (do NOT fuse!).
-        rope.apply_qk_in_place(ctx, &mut q_out, &mut k_out, None, None)?;
-
-        if self.use_qk_norm {
-            ctx.scope(|ns| {
-                let qn = self.query_layernorm.forward(ns, &q_out)?;
-                copy_into(ns, &qn, &mut q_out)?;
-                let kn = self.key_layernorm.forward(ns, &k_out)?;
-                copy_into(ns, &kn, &mut k_out)
-            })?;
-        }
-
-        Ok((q_out, k_out, v_out))
+    if top_k == 0 || top_k > num_experts {
+        return Err(Error::Config(format!(
+            "route_moe_topk_f32 invalid top_k={top_k} for num_experts={num_experts}"
+        )));
     }
+    let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+    let mut probs = vec![0.0_f32; num_experts];
+    let mut ranked: Vec<(usize, f32)> = Vec::with_capacity(num_experts);
 
-    /// Run attention for either:
-    /// - Full/prefill pass (`write_offset == 0`, `segments` partitioning `0..S_q`)
-    /// - Incremental decode (`write_offset > 0`, `segments` partitioning `0..S_q` relative to
-    ///   `write_offset`, attending over cached `0..write_offset + seg.end`).
-    #[allow(clippy::too_many_arguments)]
-    fn forward_attention(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        rope: &RopeTable,
-        kv_cache: Option<(&mut Tensor, &mut Tensor, usize)>,
-        segments: &[AttnSegment],
-    ) -> Result<Tensor> {
-        let (b, s_q, _) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let flat = ctx.scoped_out([b, s_q, self.num_heads * self.head_dim], x.dtype(), |as_ctx, dst| {
-            let (q, k, v) = {
-                let mut q_out = as_ctx.alloc([b, s_q, self.num_heads, self.head_dim], x.dtype())?;
-                let mut k_out = as_ctx.alloc([b, s_q, self.num_kv_heads, self.head_dim], x.dtype())?;
-                let mut v_out = as_ctx.alloc([b, s_q, self.num_kv_heads, self.head_dim], x.dtype())?;
-                as_ctx.scope(|ps| {
-                    // Scope `xn` strictly around `qkv_proj` via `scoped_out` + `forward_into` so
-                    // the `[B, S, hidden]` pre-norm buffer is reclaimed before `parts[0].contiguous`
-                    // allocates `[B, S, H, D]` (saves 132 MiB peak activation scratch at 4 MP).
-                    let qkv_dim = self.num_kv_heads * (self.num_kv_groups + 2) * self.head_dim;
-                    let qkv = ps.scoped_out([b, s_q, qkv_dim], x.dtype(), |qs, qkv_dst| {
-                        let xn = self.input_layernorm.forward(qs, x)?;
-                        self.qkv_proj.forward_into(qs, &xn, qkv_dst)
-                    })?;
-                    let qkv_5d = qkv.view([
-                        b,
-                        s_q,
-                        self.num_kv_heads,
-                        self.num_kv_groups + 2,
-                        self.head_dim,
-                    ])?;
-                    let parts = qkv_5d.split(&[self.num_kv_groups, 1, 1], 3)?;
-                    ps.scope(|cs| {
-                        let q = parts[0].contiguous(cs)?.view([b, s_q, self.num_heads, self.head_dim])?;
-                        copy_into(cs, &q, &mut q_out)
-                    })?;
-                    ps.scope(|cs| {
-                        let k = parts[1].contiguous(cs)?.view([b, s_q, self.num_kv_heads, self.head_dim])?;
-                        copy_into(cs, &k, &mut k_out)
-                    })?;
-                    ps.scope(|cs| {
-                        let v = parts[2].contiguous(cs)?.view([b, s_q, self.num_kv_heads, self.head_dim])?;
-                        copy_into(cs, &v, &mut v_out)
-                    })
-                })?;
-                rope.apply_qk_in_place(as_ctx, &mut q_out, &mut k_out, None, None)?;
-                if self.use_qk_norm {
-                    as_ctx.scope(|ns| {
-                        let qn = self.query_layernorm.forward(ns, &q_out)?;
-                        copy_into(ns, &qn, &mut q_out)
-                    })?;
-                    as_ctx.scope(|ns| {
-                        let kn = self.key_layernorm.forward(ns, &k_out)?;
-                        copy_into(ns, &kn, &mut k_out)
-                    })?;
-                }
-                (q_out, k_out, v_out)
-            };
-            let attn = Attention::gqa(self.num_heads, self.num_kv_heads, self.head_dim)?;
-
-            let attn_out = match kv_cache {
-                Some((k_cache, v_cache, write_offset)) => {
-                    // Write current K/V into persistent cache at `[.., write_offset .. write_offset + s_q]`.
-                    let mut k_slot = k_cache.narrow(1, write_offset, s_q)?;
-                    let mut v_slot = v_cache.narrow(1, write_offset, s_q)?;
-                    // Note: narrow on dim 1 of [B, max_len, H_kv, D] is non-contiguous when B > 1;
-                    // copy per batch item cleanly (B is 1 for Distil/think, 2 for Base Instruct CFG).
-                    if b == 1 {
-                        copy_into(as_ctx, &k, &mut k_slot)?;
-                        copy_into(as_ctx, &v, &mut v_slot)?;
-                    } else {
-                        for bi in 0..b {
-                            let k_b = k.narrow(0, bi, 1)?;
-                            let v_b = v.narrow(0, bi, 1)?;
-                            let mut ks_b = k_cache.narrow(0, bi, 1)?.narrow(1, write_offset, s_q)?;
-                            let mut vs_b = v_cache.narrow(0, bi, 1)?.narrow(1, write_offset, s_q)?;
-                            copy_into(as_ctx, &k_b, &mut ks_b)?;
-                            copy_into(as_ctx, &v_b, &mut vs_b)?;
-                        }
-                    }
-
-                    // Single-token decode fast path: 1 query attends to `0..write_offset + 1`.
-                    if s_q == 1 {
-                        let k_full = k_cache.narrow(1, 0, write_offset + 1)?.contiguous(as_ctx)?;
-                        let v_full = v_cache.narrow(1, 0, write_offset + 1)?.contiguous(as_ctx)?;
-                        attn.forward(
-                            as_ctx,
-                            &q,
-                            &k_full,
-                            &v_full,
-                            AttnSpec::new()
-                                .with_layer(self.layer_idx)
-                                .with_causal(false)
-                                .with_ulysses(UlyssesMode::Disabled)
-                                .with_exact_layer(true),
-                        )?
-                    } else {
-                        let total_k = write_offset + s_q;
-                        let k_narrow = k_cache.narrow(1, 0, total_k)?;
-                        let v_narrow = v_cache.narrow(1, 0, total_k)?;
-                        let (k_full, v_full) = if b == 1 {
-                            (k_narrow, v_narrow)
-                        } else {
-                            (k_narrow.contiguous(as_ctx)?, v_narrow.contiguous(as_ctx)?)
-                        };
-                        run_segmented_attention(
-                            as_ctx,
-                            &attn,
-                            self.layer_idx,
-                            &q,
-                            &k_full,
-                            &v_full,
-                            write_offset,
-                            segments,
-                        )?
-                    }
-                }
-                None => run_segmented_attention(
-                    as_ctx,
-                    &attn,
-                    self.layer_idx,
-                    &q,
-                    &k,
-                    &v,
-                    0,
-                    segments,
-                )?,
-            };
-            let view_3d = attn_out.view([b, s_q, self.num_heads * self.head_dim])?;
-            copy_into(as_ctx, &view_3d, dst)
-        })?;
-        self.o_proj.forward(ctx, &flat)
-    }
-
-    /// Execute `shared_mlp` + sparse top-k routed `ExpertBank` MoE for this layer.
-    ///
-    /// Routes via Strassen's device-side router (`moe_router_logits_f32` once across the full
-    /// sequence + per-chunk `moe_route_topk_from_logits_device`), taking the zero-D2H full-bank
-    /// grouped BF16 SwiGLU path ONLY when [`ExpertBank::can_pin_full_layer_bank`] admits it
-    /// (already GPU-resident or explicitly admitted within VRAM headroom); otherwise streams
-    /// only active experts via `ExpertBank::with_expert`.
-    fn forward_moe(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        experts: &ExpertBank<HunyuanExpert>,
-        stats: Option<&mut RoutingStats>,
-    ) -> Result<Tensor> {
-        self.forward_moe_with_chunk(ctx, x, experts, stats, MOE_TOKEN_CHUNK)
-    }
-
-    fn forward_moe_with_chunk(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        experts: &ExpertBank<HunyuanExpert>,
-        stats: Option<&mut RoutingStats>,
-        max_chunk_tokens: usize,
-    ) -> Result<Tensor> {
-        let (b, s, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let num_tokens = b * s;
-        let num_experts = experts.experts_per_layer().max(1);
-        let max_active_experts = num_tokens.saturating_mul(self.moe_topk).min(num_experts);
-
-        let out = ctx.scoped_out([b, s, d], x.dtype(), |s_ctx, dst| {
-            let shared = self.shared_mlp.forward(s_ctx, x)?;
-            copy_into(s_ctx, &shared, dst)
-        })?;
-        if num_tokens == 0 {
-            return Ok(out);
-        }
-
-        let x_flat = x
-            .view([num_tokens, d])
-            .or_else(|_| contiguous(ctx, x)?.view([num_tokens, d]))?;
-        let out_flat = out.view([num_tokens, d])?;
-
-        // Scope full-sequence router logits `[T, E]` (FP32) so they are freed immediately when
-        // this MoE layer finishes, while computing the router GEMM ONCE at full `M = num_tokens`
-        // so token chunking never changes cuBLASLt algorithm selection or near-tie top-k routing.
-        ctx.scope(|rs| {
-            let logits_full = moe_router_logits_f32(rs, &x_flat, &self.gate_wg)?;
-
-            // Hot path: fuse all BF16 experts' `gate_and_up_proj + SwiGLU` (`gate_first = false`
-            // for Hunyuan-Image-3's `[up | gate]` layout) + `down_proj` into persistent grouped
-            // GEMM launches using device-resident `MoeRoutingDevice` — ZERO D2H readback and
-            // ONE layer-level pin across all chunks.
-            let all_experts_grouped_bf16 = x_flat.dtype() == DType::Bf16
-                && (0..num_experts).all(|exp_id| {
-                    experts.get(self.layer_idx, exp_id).is_some_and(|exp| {
-                        exp.gate_and_up_proj.is_unquantized_bf16_no_lora(rs)
-                            && exp.down_proj.is_unquantized_bf16_no_lora(rs)
-                            && exp.gate_and_up_proj.bias.is_none()
-                            && exp.down_proj.bias.is_none()
-                    })
-                });
-
-            if has_moe_grouped_gemm_swiglu(rs)
-                && all_experts_grouped_bf16
-                && self.try_forward_moe_grouped_bf16(
-                    rs,
-                    &x_flat,
-                    &logits_full,
-                    &out_flat,
-                    experts,
-                    num_experts,
-                    max_active_experts,
-                    max_chunk_tokens,
-                )?
-            {
-                if let Some(st) = stats {
-                    st.record_grouped_layer_upper_bound(
-                        self.layer_idx,
-                        num_tokens * self.moe_topk,
-                        max_active_experts,
-                    );
-                }
-                return Ok(());
+    for t in 0..num_tokens {
+        let row = &logits[t * num_experts..(t + 1) * num_experts];
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut exp_sum = 0.0_f32;
+        if max_v.is_finite() {
+            for (e, &v) in row.iter().enumerate() {
+                let p = if v.is_finite() {
+                    let ex = (v - max_v).exp();
+                    if ex.is_finite() { ex } else { 0.0 }
+                } else {
+                    0.0
+                };
+                probs[e] = p;
+                exp_sum += p;
             }
+        } else {
+            probs.fill(0.0);
+        }
+        let inv_sum = if exp_sum.is_finite() && exp_sum > 0.0 {
+            1.0 / exp_sum
+        } else {
+            0.0
+        };
+        ranked.clear();
+        for (e, &p) in probs.iter().enumerate() {
+            ranked.push((e, p * inv_sum));
+        }
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
-            // Streamed / quantized / tight-VRAM / CPU fallback: routing, gather, and
-            // combine still run through the device-side MoE ops; only the compact `(E + 1) * 4`
-            // expert offset schedule drives `ExpertBank::with_expert` streaming.
-            let mut seen_active = vec![false; num_experts];
-            moe_for_each_token_chunk_from_logits(
-                rs,
-                &x_flat,
-                &logits_full,
-                self.moe_topk,
-                max_chunk_tokens,
-                |cs, range, x_sub, routing| {
-                    let schedule = routing.active_expert_schedule(cs)?;
-                    if schedule.is_empty() {
-                        return Ok(());
-                    }
-                    let active_ids: Vec<usize> = schedule.iter().map(|&(e, _, _)| e).collect();
-                    for &exp_id in &active_ids {
-                        seen_active[exp_id] = true;
-                    }
-                    let initial_prefetch = active_ids.len().min(EXPERT_PREFETCH_LOOKAHEAD);
-                    let _ = experts.prefetch(cs, self.layer_idx, &active_ids[..initial_prefetch]);
-
-                    let selected = moe_gather_rows_device(cs, x_sub, routing)?;
-                    let total_tokens = routing.num_tokens * routing.top_k;
-                    let all_exp_out = cs.alloc([total_tokens, d], selected.dtype())?;
-                    for (pos_in_active, &(exp_id, start, count)) in schedule.iter().enumerate() {
-                        if let Some(&ahead_id) =
-                            active_ids.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD)
-                        {
-                            let _ = experts.prefetch(cs, self.layer_idx, &[ahead_id]);
-                        }
-                        let x_exp = selected.narrow(0, start, count)?;
-                        let mut dst = all_exp_out.narrow(0, start, count)?;
-                        cs.scope(|es| {
-                            let y_exp = experts.with_expert(es, self.layer_idx, exp_id, |exp| {
-                                exp.forward(es, &x_exp)
-                            })?;
-                            copy_into(es, &y_exp, &mut dst)
-                        })?;
-                    }
-                    let routed = moe_combine_scatter_add_device(cs, &all_exp_out, routing)?;
-                    let mut dst = out_flat.narrow(0, range.start, range.len())?;
-                    add_in_place(cs, &mut dst, &routed)
-                },
-            )?;
-            if let Some(st) = stats {
-                let active_count = seen_active.iter().filter(|&&b| b).count();
-                st.record_layer(self.layer_idx, num_tokens * self.moe_topk, active_count);
-            }
-            Ok(())
-        })?;
-        Ok(out)
+        let top_sum: f32 = ranked.iter().take(top_k).map(|&(_, p)| p).sum();
+        let denom = top_sum.max(1e-8);
+        for &(e, p) in ranked.iter().take(top_k) {
+            per_expert[e].push((t, p / denom));
+        }
     }
 
-    /// Execute routed MoE FFN 100% device-side with persistent BF16 grouped GEMMs
-    /// (`moe_grouped_gemm_swiglu_ptrs_bf16` + `moe_grouped_gemm_ptrs_bf16`) and zero D2H copies.
-    ///
-    /// Guards full-bank pinning via [`ExpertBank::can_pin_full_layer_bank`]: returns `Ok(false)`
-    /// cleanly without pinning/evicting unless already GPU-resident or explicitly admitted in VRAM.
-    #[allow(clippy::too_many_arguments)]
-    fn try_forward_moe_grouped_bf16(
-        &self,
-        ctx: &StepCtx,
-        x_flat: &Tensor,
-        logits_full: &Tensor,
-        out_flat: &Tensor,
-        experts: &ExpertBank<HunyuanExpert>,
-        num_experts: usize,
-        max_active_experts: usize,
-        max_chunk_tokens: usize,
-    ) -> Result<bool> {
-        if !experts.can_pin_full_layer_bank(ctx, self.layer_idx, max_active_experts)? { return Ok(false); }
-        let d = x_flat.dim(1)?;
-        let all_expert_ids: Vec<usize> = (0..num_experts).collect();
-        let ran =
-            experts.try_with_experts_pinned(ctx, self.layer_idx, &all_expert_ids, |pinned| {
-                let mut gate_up_ws: Vec<Option<&WeightTensor>> = vec![None; num_experts];
-                let mut down_ws: Vec<Option<&WeightTensor>> = vec![None; num_experts];
-                for &(exp_id, exp) in pinned {
-                    gate_up_ws[exp_id] = Some(&exp.gate_and_up_proj.weight);
-                    down_ws[exp_id] = Some(&exp.down_proj.weight);
-                }
-                let inter_dim = pinned[0].1.down_proj.in_features;
+    let active_experts = per_expert
+        .into_iter()
+        .enumerate()
+        .filter(|(_, assigns)| !assigns.is_empty())
+        .collect();
+    Ok(MoeChunkSchedule { active_experts })
+}
 
-                moe_for_each_token_chunk_from_logits(
-                    ctx,
-                    x_flat,
-                    logits_full,
-                    self.moe_topk,
-                    max_chunk_tokens,
-                    |cs, range, x_sub, routing| {
-                        let selected = moe_gather_rows_device(cs, x_sub, routing)?;
-                        // Hunyuan-Image-3 `gate_and_up_proj` is `[up | gate]` => `gate_first = false`.
-                        let swiglu_out = moe_grouped_gemm_swiglu_ptrs_bf16(
-                            cs,
-                            &selected,
-                            &gate_up_ws,
-                            None,
-                            &routing.expert_offsets,
-                            inter_dim,
-                            false,
-                        )?;
-                        let exp_out = moe_grouped_gemm_ptrs_bf16(
-                            cs,
-                            &swiglu_out,
-                            &down_ws,
-                            None,
-                            &routing.expert_offsets,
-                            d,
-                        )?;
-                        let routed = moe_combine_scatter_add_device(cs, &exp_out, routing)?;
-                        let mut dst = out_flat.narrow(0, range.start, range.len())?;
-                        add_in_place(cs, &mut dst, &routed)
-                    },
-                )
-            })?;
-        Ok(ran.is_some())
+/// Expand GQA K/V `[B, S, H_kv, D]` -> `[B, S, H, D]` using `reshape + repeat_axis + reshape`
+/// so `OpKind::Attention` receives `kv_heads == heads` (required by `cuda_bind.rs`).
+fn expand_kv_heads<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    b: usize,
+    seq: usize,
+    h_kv: usize,
+    groups: usize,
+    hd: usize,
+) -> AuthorResult<Value<'p>> {
+    if groups == 1 {
+        return Ok(x);
+    }
+    let x5 = net.reshape(x, vec![b, seq, h_kv, 1, hd])?;
+    let rep = repeat_axis(net, x5, 3, groups)?;
+    net.reshape(rep, vec![b, seq, h_kv * groups, hd])
+}
+
+/// Record KV-group interleaved `qkv_proj` -> 2D split-half RoPE STRICTLY BEFORE Q/K RMSNorm.
+/// Returns `(q [B, S, H, D], k [B, S, H_kv, D], v [B, S, H_kv, D])`.
+fn project_qkv_rope_norm_net<'p>(
+    attn: &Net<'p>,
+    x: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    cfg: &HunyuanImage3Config,
+) -> AuthorResult<(Value<'p>, Value<'p>, Value<'p>)> {
+    let s = attn.shape(x)?;
+    let (b, seq_q) = (s[0], s[1]);
+    let h = cfg.num_attention_heads;
+    let h_kv = cfg.num_key_value_heads;
+    let g = cfg.num_key_value_groups();
+    let hd = cfg.attention_head_dim;
+
+    let qkv = attn.linear("qkv_proj", x, cfg.qkv_out_dim())?;
+    let qkv_5d = attn.reshape(qkv, vec![b, seq_q, h_kv, g + 2, hd])?;
+    let q = attn.reshape(attn.slice(qkv_5d, 3, 0, g)?, vec![b, seq_q, h, hd])?;
+    let k = attn.reshape(attn.slice(qkv_5d, 3, g, 1)?, vec![b, seq_q, h_kv, hd])?;
+    let v = attn.reshape(attn.slice(qkv_5d, 3, g + 1, 1)?, vec![b, seq_q, h_kv, hd])?;
+
+    // CRITICAL: 2D split-half RoPE runs strictly BEFORE Q/K RMSNorm (do NOT fuse!).
+    let q = attn.rope(q, cos, sin, false, cfg.rope_theta as f32)?;
+    let k = attn.rope(k, cos, sin, false, cfg.rope_theta as f32)?;
+
+    if cfg.use_qk_norm {
+        let q = attn.rms_norm_weighted("query_layernorm", q, cfg.rms_norm_eps)?;
+        let k = attn.rms_norm_weighted("key_layernorm", k, cfg.rms_norm_eps)?;
+        Ok((q, k, v))
+    } else {
+        Ok((q, k, v))
     }
 }
 
-/// Execute hybrid causal/bidirectional attention over `segments` (relative to `q_offset` into
-/// `k_full`/`v_full`) with zero 4D mask kernel!
+/// Record hybrid causal/bidirectional segmented attention over `segments` (with GQA KV expansion
+/// and optional explicit `State<'p>` KV cache reads).
 #[allow(clippy::too_many_arguments)]
-pub fn run_segmented_attention(
-    ctx: &StepCtx,
-    attn: &Attention,
-    layer_idx: usize,
-    q: &Tensor,
-    k_full: &Tensor,
-    v_full: &Tensor,
-    q_offset: usize,
+fn segmented_attention_net<'p>(
+    net: &Net<'p>,
+    q: Value<'p>,
+    k_exp: Value<'p>,
+    v_exp: Value<'p>,
+    s_q: usize,
+    prefix_len: usize,
+    heads: usize,
+    head_dim: usize,
     segments: &[AttnSegment],
-) -> Result<Tensor> {
-    let (b, s_q, num_heads, head_dim) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+    state_reads: &[State<'p>],
+) -> AuthorResult<Value<'p>> {
+    // Single-token incremental decode fast path: 1 query attends densely to `0..prefix_len + 1`.
+    if s_q == 1 && prefix_len > 0 {
+        let params = AttentionParams {
+            heads,
+            kv_heads: heads,
+            head_dim,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+        return net.attention_with_state("decode_attn", q, k_exp, v_exp, params, state_reads, &[]);
+    }
+
     let default_seg = [AttnSegment {
         start: 0,
         end: s_q,
@@ -928,365 +701,277 @@ pub fn run_segmented_attention(
         segments
     };
 
-    let mut seg_outs = Vec::with_capacity(segs.len());
-    for &seg in segs {
+    let mut outs = Vec::with_capacity(segs.len());
+    for (idx, &seg) in segs.iter().enumerate() {
         let seg_len = seg.end.saturating_sub(seg.start);
         if seg_len == 0 {
             continue;
         }
-        let out_seg = ctx.scoped_out([b, seg_len, num_heads, head_dim], q.dtype(), |s, out| {
-            let mut q_seg = q.narrow(1, seg.start, seg_len)?;
-            let k_end = q_offset + seg.end;
-            let mut k_seg = k_full.narrow(1, 0, k_end)?;
-            let mut v_seg = v_full.narrow(1, 0, k_end)?;
-            // `narrow(1, ...)` produces a non-contiguous batch stride when `b > 1` (Base Instruct
-            // CFG batch=2); materialize contiguous slices inside this segment scope so every CUDA
-            // SDPA backend (including scalar/fallback paths) reads batch 1 with exact strides.
-            if b > 1 {
-                q_seg = q_seg.contiguous(s)?;
-                k_seg = k_seg.contiguous(s)?;
-                v_seg = v_seg.contiguous(s)?;
-            }
-            let seg_res = attn.forward(
-                s,
-                &q_seg,
-                &k_seg,
-                &v_seg,
-                AttnSpec::new()
-                    .with_layer(layer_idx)
-                    .with_causal(!seg.bidirectional)
-                    .with_ulysses(UlyssesMode::Disabled),
-            )?;
-            copy_into(s, &seg_res, out)
-        })?;
-        seg_outs.push(out_seg);
-    }
-
-    if seg_outs.len() == 1 {
-        Ok(seg_outs.into_iter().next().unwrap())
-    } else {
-        let refs: Vec<&Tensor> = seg_outs.iter().collect();
-        cat(ctx, &refs, 1)
-    }
-}
-
-/// All always-pinned decoder dense weights (`289` keys = 32 layers × 9 + `model.ln_f`).
-#[derive(Debug, Clone)]
-pub struct HunyuanDecoderDense {
-    pub layers: Vec<HunyuanDecoderLayerDense>,
-    pub ln_f: RMSNorm,
-}
-
-/// Complete 32-layer MoE transformer backbone with:
-/// - Pinned `decoder_dense` (289 keys, ~2.38 GiB INT8)
-/// - Streamed `experts: ExpertBank<HunyuanExpert>` (2,048 individual per-expert streaming regions)
-/// - Stage-scoped `wte` (`model.wte.weight`) & `lm_head` (`lm_head.weight`)
-pub struct HunyuanImage3Transformer {
-    pub config: HunyuanImage3Config,
-    pub wte: PinnedModule<WeightTensor>,
-    pub decoder_dense: PinnedModule<HunyuanDecoderDense>,
-    pub experts: ExpertBank<HunyuanExpert>,
-    pub lm_head: PinnedModule<Linear>,
-}
-
-impl HunyuanImage3Transformer {
-    pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config) -> Result<Self> {
-        let wte = wl.stage_group("hunyuan_wte", |g| {
-            g.pp("model")
-                .pp("wte")
-                .tensor("weight", [cfg.vocab_size, cfg.hidden_size])
-        })?;
-
-        let decoder_dense = wl.pinned_group("hunyuan_decoder_dense", |g| {
-            let m = g.pp("model");
-            let layers_wl = m.pp("layers");
-            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-            for i in 0..cfg.num_hidden_layers {
-                layers.push(HunyuanDecoderLayerDense::load(
-                    &layers_wl.pp(i.to_string()),
-                    cfg,
-                    i,
-                )?);
-            }
-            let ln_f = m.rms_norm("ln_f", cfg.hidden_size, cfg.rms_norm_eps)?;
-            Ok(HunyuanDecoderDense { layers, ln_f })
-        })?;
-
-        let experts = wl.expert_bank(
-            cfg.num_hidden_layers,
-            cfg.num_experts,
-            |l, e| format!("hunyuan_l{l}_e{e}"),
-            |l, e, loader| {
-                HunyuanExpert::load(
-                    &loader
-                        .pp("model")
-                        .pp("layers")
-                        .pp(l.to_string())
-                        .pp("mlp")
-                        .pp("experts")
-                        .pp(e.to_string()),
-                    cfg.hidden_size,
-                    cfg.moe_intermediate_size,
-                )
+        let q_seg = if seg.start == 0 && seg_len == s_q {
+            q
+        } else {
+            net.slice(q, 1, seg.start, seg_len)?
+        };
+        let k_end = prefix_len + seg.end;
+        let k_total = net.shape(k_exp)?[1];
+        let (k_seg, v_seg) = if k_end == k_total {
+            (k_exp, v_exp)
+        } else {
+            (net.slice(k_exp, 1, 0, k_end)?, net.slice(v_exp, 1, 0, k_end)?)
+        };
+        let params = AttentionParams {
+            heads,
+            kv_heads: heads,
+            head_dim,
+            mask: if seg.bidirectional {
+                AttentionMask::Dense
+            } else {
+                AttentionMask::Causal
             },
+            scale: None,
+        };
+        let out_seg = net.attention_with_state(
+            &format!("seg_attn_{idx}"),
+            q_seg,
+            k_seg,
+            v_seg,
+            params,
+            state_reads,
+            &[],
         )?;
-
-        let lm_head = wl.stage_group("hunyuan_lm_head", |g| {
-            g.linear("lm_head", cfg.hidden_size, cfg.vocab_size)
-        })?;
-
-        Ok(Self {
-            config: cfg.clone(),
-            wte,
-            decoder_dense,
-            experts,
-            lm_head,
-        })
+        outs.push(out_seg);
     }
 
-    /// Stage-scoped token embedding lookup (`[B, S]` -> `[B, S, hidden_size]` BF16).
-    /// Unpins `wte` immediately after lookup so VRAM is free during denoising!
-    pub fn embed_tokens(&self, ctx: &StepCtx, batch_ids: &[&[u32]]) -> Result<Tensor> {
-        if batch_ids.is_empty() {
-            return Err(Error::Config("embed_tokens requires batch_size >= 1".into()));
-        }
-        let seq_len = batch_ids[0].len();
-        for (bi, row) in batch_ids.iter().enumerate() {
-            if row.len() != seq_len {
-                return Err(Error::Config(format!(
-                    "embed_tokens batch[{bi}] len {} != {seq_len}",
-                    row.len()
-                )));
-            }
-        }
-        self.wte.with_pinned(ctx, |w| {
-            let mut flat_ids = Vec::with_capacity(batch_ids.len() * seq_len);
-            for row in batch_ids {
-                flat_ids.extend_from_slice(row);
-            }
-            let emb = embedding_lookup(ctx, w, &flat_ids)?;
-            emb.view([batch_ids.len(), seq_len, self.config.hidden_size])
-        })
-    }
-
-    /// Forward all 32 MoE decoder layers (WITHOUT `ln_f`, matching `HunyuanImage3Model.forward`
-    /// where `ln_f` is applied only on the text logits path).
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_hidden(
-        &self,
-        ctx: &StepCtx,
-        inputs_embeds: &Tensor,
-        rope: &RopeTable,
-        mut kv_cache: Option<&mut HunyuanKvCache>,
-        write_offset: usize,
-        segments: &[AttnSegment],
-        mut stats: Option<&mut RoutingStats>,
-    ) -> Result<Tensor> {
-        self.decoder_dense.with_pinned(ctx, |dense| {
-            let mut hidden = ctx.alloc(inputs_embeds.dim_vec(), inputs_embeds.dtype())?;
-            copy_into(ctx, inputs_embeds, &mut hidden)?;
-            let s_q = hidden.dim(1)?;
-            for (layer_idx, layer) in dense.layers.iter().enumerate() {
-                ctx.check_cancelled()?;
-                ctx.scope(|s| {
-                    let kv_layer = kv_cache.as_deref_mut().map(|c| {
-                        let k = &mut c.keys[layer_idx];
-                        let v = &mut c.values[layer_idx];
-                        (k, v, write_offset)
-                    });
-                    let attn_delta = layer.forward_attention(s, &hidden, rope, kv_layer, segments)?;
-                    add_in_place(s, &mut hidden, &attn_delta)?;
-                    Ok(())
-                })?;
-
-                ctx.scope(|s| {
-                    let xn2 = layer.post_attention_layernorm.forward(s, &hidden)?;
-                    let moe_delta =
-                        layer.forward_moe(s, &xn2, &self.experts, stats.as_deref_mut())?;
-                    add_in_place(s, &mut hidden, &moe_delta)?;
-                    Ok(())
-                })?;
-            }
-            if let Some(cache) = kv_cache {
-                cache.seq_len = write_offset + s_q;
-            }
-            Ok(hidden)
-        })
-    }
-
-    /// Compute next-token FP32 logits `[B, vocab_size]` from the last hidden state position
-    /// (`ln_f(h[:, -1:]) -> lm_head`), pinning `lm_head` only for this projection.
-    pub fn project_last_logits(&self, ctx: &StepCtx, hidden_states: &Tensor) -> Result<Vec<f32>> {
-        let (b, s, d) = (
-            hidden_states.dim(0)?,
-            hidden_states.dim(1)?,
-            hidden_states.dim(2)?,
-        );
-        let last = hidden_states.narrow(1, s - 1, 1)?.contiguous(ctx)?.view([b, d])?;
-        let normed = self
-            .decoder_dense
-            .with_pinned(ctx, |dense| dense.ln_f.forward(ctx, &last))?;
-        let logits = self
-            .lm_head
-            .with_pinned(ctx, |head| head.forward(ctx, &normed))?;
-        ctx.to_host_f32(&logits)
-    }
-
-    /// Forward helper for `KvCacheOp::Append` reference check (no-op re-export).
-    #[allow(dead_code)]
-    fn _keep_kv_cache_import() {
-        let _ = std::mem::size_of::<KvCacheOp<'static>>();
+    if outs.len() == 1 {
+        Ok(outs[0])
+    } else {
+        net.concat(&outs, 1)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
+/// Standalone graph recorder for KV-group interleaved `qkv_proj` + 2D RoPE strictly BEFORE
+/// Q/K RMSNorm (used for direct numerical parity testing).
+pub fn record_hunyuan_qkv_rope_norm_graph(
+    layer_prefix: &str,
+    batch: usize,
+    seq_len: usize,
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let half_hd = cfg.attention_head_dim / 2;
+    let descs = [
+        ("x", TensorDesc::contiguous(vec![batch, seq_len, cfg.hidden_size], dtype)),
+        ("cos", TensorDesc::contiguous(vec![seq_len, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![seq_len, half_hd], DType::F32)),
+    ];
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let attn = if layer_prefix.is_empty() {
+            net.sub("self_attn")
+        } else {
+            net.sub(layer_prefix).sub("self_attn")
+        };
+        let (q, k, v) = project_qkv_rope_norm_net(&attn, ins[0], ins[1], ins[2], cfg)?;
+        Ok(vec![q, k, v])
+    })
+}
 
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
+/// Standalone graph recorder for hybrid segmented attention (used for direct 4D mask parity tests).
+#[allow(clippy::too_many_arguments)]
+pub fn record_hunyuan_segmented_attention_graph(
+    batch: usize,
+    seq_q: usize,
+    seq_k: usize,
+    q_offset: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    segments: &[AttnSegment],
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        ("q", TensorDesc::contiguous(vec![batch, seq_q, heads, head_dim], dtype)),
+        ("k", TensorDesc::contiguous(vec![batch, seq_k, kv_heads, head_dim], dtype)),
+        ("v", TensorDesc::contiguous(vec![batch, seq_k, kv_heads, head_dim], dtype)),
+    ];
+    let groups = heads / kv_heads;
+    Net::record(&descs, resolver, |net, ins| {
+        let k_exp = expand_kv_heads(net, ins[1], batch, seq_k, kv_heads, groups, head_dim)?;
+        let v_exp = expand_kv_heads(net, ins[2], batch, seq_k, kv_heads, groups, head_dim)?;
+        segmented_attention_net(
+            net,
+            ins[0],
+            k_exp,
+            v_exp,
+            seq_q,
+            q_offset,
+            heads,
+            head_dim,
+            segments,
+            &[],
+        )
+    })
+}
 
-    use super::*;
+/// Record ONE MoE decoder layer's dense + router graph (`model.layers.{layer_idx}`):
+/// `input_layernorm -> qkv_proj -> 2D RoPE -> Q/K RMSNorm -> KV State -> GQA segmented attn ->
+/// o_proj + residual -> post_attention_layernorm -> shared_mlp + residual -> mlp.gate.wg (F32)`.
+///
+/// Inputs:
+/// - `hidden`: `[B, s_q, D]`
+/// - `cos`, `sin`: `[s_q, head_dim / 2]` F32
+/// - If `prefix_len > 0`: `k_prev`, `v_prev`: `[B, prefix_len, H_kv, head_dim]`
+///
+/// Outputs:
+/// - `[h_plus_shared [B, s_q, D], xn2 [B, s_q, D], router_logits_f32 [B, s_q, E], k_new [B, s_q, H_kv, head_dim], v_new [B, s_q, H_kv, head_dim]]`
+#[allow(clippy::too_many_arguments)]
+pub fn record_hunyuan_layer_dense_graph(
+    layer_idx: usize,
+    batch: usize,
+    s_q: usize,
+    prefix_len: usize,
+    segments: &[AttnSegment],
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let d = cfg.hidden_size;
+    let h = cfg.num_attention_heads;
+    let h_kv = cfg.num_key_value_heads;
+    let g = cfg.num_key_value_groups();
+    let hd = cfg.attention_head_dim;
+    let shared_inter = cfg.shared_intermediate_size();
 
-    #[test]
-    fn forward_moe_device_router_grouped_and_chunked_match_streamed_reference() {
-        let mut cfg = HunyuanImage3Config::tiny(true);
-        cfg.num_hidden_layers = 1;
-        cfg.hidden_size = 16;
-        cfg.intermediate_size = 8;
-        cfg.moe_intermediate_size = 8;
-        cfg.num_experts = 8;
-        cfg.moe_topk = 2;
-
-        let engine = Engine::cpu(SmArch::Sm89);
-        let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
-        let transformer = HunyuanImage3Transformer::load(&wl, &cfg).unwrap();
-        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
-
-        let (b, s, d) = (1usize, 7usize, cfg.hidden_size);
-        let x_vals: Vec<f32> = (0..b * s * d).map(|i| ((i as f32) * 0.23).sin() * 0.5).collect();
-        let x = ctx.from_host_f32_as_bf16(&x_vals, [b, s, d]).unwrap();
-
-        transformer
-            .decoder_dense
-            .with_pinned(&ctx, |dense| {
-                let layer = &dense.layers[0];
-
-                // 1. Streamed device-routed path: unchunked vs chunked (chunk=3 -> 3+3+1) must be
-                //    bit-identical and record routing stats across ALL chunks.
-                let mut stats_full = RoutingStats::default();
-                let out_full = layer.forward_moe_with_chunk(
-                    &ctx,
-                    &x,
-                    &transformer.experts,
-                    Some(&mut stats_full),
-                    64,
-                )?;
-                let mut stats_chunk = RoutingStats::default();
-                let out_chunk = layer.forward_moe_with_chunk(
-                    &ctx,
-                    &x,
-                    &transformer.experts,
-                    Some(&mut stats_chunk),
-                    3,
-                )?;
-
-                let full_v = ctx.to_host_f32(&out_full)?;
-                let chunk_v = ctx.to_host_f32(&out_chunk)?;
-                assert_eq!(
-                    chunk_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    full_v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "chunked and unchunked forward_moe outputs must be bit-identical"
-                );
-                assert_eq!(stats_chunk.forwards, 1);
-                assert_eq!(stats_chunk.total_routed_tokens, s * cfg.moe_topk);
-                assert_eq!(
-                    stats_chunk.total_expert_invocations,
-                    stats_full.total_expert_invocations
-                );
-
-                // 2. Direct zero-D2H grouped BF16 SwiGLU pipeline (used on CUDA hot path) matches
-                //    both chunked vs unchunked bit-for-bit and agrees with streamed BF16 reference.
-                let x_flat = x.view([b * s, d])?;
-                let logits = moe_router_logits_f32(&ctx, &x_flat, &layer.gate_wg)?;
-                let run_grouped = |chunk: usize| -> Result<Vec<f32>> {
-                    let out = ctx.scoped_out([b, s, d], DType::Bf16, |sc, dst| {
-                        let shared = layer.shared_mlp.forward(sc, &x)?;
-                        copy_into(sc, &shared, dst)
-                    })?;
-                    let out_flat = out.view([b * s, d])?;
-                    let max_active = (b * s * cfg.moe_topk).min(cfg.num_experts);
-                    assert!(layer.try_forward_moe_grouped_bf16(
-                        &ctx,
-                        &x_flat,
-                        &logits,
-                        &out_flat,
-                        &transformer.experts,
-                        cfg.num_experts,
-                        max_active,
-                        chunk,
-                    )?);
-                    ctx.to_host_f32(&out)
-                };
-                let grp_full = run_grouped(64)?;
-                let grp_chunk = run_grouped(3)?;
-                assert_eq!(
-                    grp_chunk.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    grp_full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "grouped device MoE chunked vs unchunked must be bit-identical"
-                );
-                let max_diff = full_v
-                    .iter()
-                    .zip(grp_full.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    max_diff < 2e-2,
-                    "grouped BF16 SwiGLU vs streamed BF16 MoE max_diff={max_diff}"
-                );
-                Ok(())
-            })
-            .unwrap();
+    let mut descs = vec![
+        ("hidden".to_owned(), TensorDesc::contiguous(vec![batch, s_q, d], dtype)),
+        ("cos".to_owned(), TensorDesc::contiguous(vec![s_q, hd / 2], DType::F32)),
+        ("sin".to_owned(), TensorDesc::contiguous(vec![s_q, hd / 2], DType::F32)),
+    ];
+    if prefix_len > 0 {
+        let kv_desc = TensorDesc::contiguous(vec![batch, prefix_len, h_kv, hd], dtype);
+        descs.push(("k_prev".to_owned(), kv_desc.clone()));
+        descs.push(("v_prev".to_owned(), kv_desc));
     }
+    let desc_refs: Vec<(&str, TensorDesc)> = descs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
 
-    #[test]
-    fn grouped_bf16_full_bank_guard_rejects_tight_budget_and_partial_active() {
-        // 1. Canonical 64-expert Hunyuan-Image-3 (64 × 72 MiB = 4,608 MiB/layer) rejects full-bank
-        //    pin under the default 6 GiB budget for both 1-token (8 active) and 64 active experts.
-        let distil_t = HunyuanImage3Transformer::load(&WeightLoader::manifest(), &HunyuanImage3Config::distil()).unwrap();
-        let default_ctx = StepCtx::new(64 * 1024);
-        assert_eq!(distil_t.experts.layer_bytes(0).unwrap(), 64 * 72 * 1024 * 1024);
-        assert!(!distil_t.experts.can_pin_full_layer_bank(&default_ctx, 0, 8).unwrap());
-        assert!(!distil_t.experts.can_pin_full_layer_bank(&default_ctx, 0, 64).unwrap());
+    Net::record_multi(&desc_refs, resolver, |net, ins| {
+        let hidden = ins[0];
+        let cos = ins[1];
+        let sin = ins[2];
+        let ln = net.sub("model").sub("layers").sub(layer_idx.to_string());
 
-        // 2. Tiny runnable model: 1-token decode (max_active=2 < 8) rejects full-bank grouped pin
-        //    and routes to streamed execution; full active count (8) fits budget and is eligible.
-        let mut cfg = HunyuanImage3Config::tiny(true);
-        (cfg.num_hidden_layers, cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size, cfg.num_experts, cfg.moe_topk) = (1, 16, 8, 8, 8, 2);
-        let engine = Engine::cpu(SmArch::Sm89);
-        let transformer = HunyuanImage3Transformer::load(&WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 53), &cfg).unwrap();
-        let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
-        let x1 = ctx.from_host_f32_as_bf16(&vec![0.25f32; cfg.hidden_size], [1, 1, cfg.hidden_size]).unwrap();
+        let xn = ln.rms_norm_weighted("input_layernorm", hidden, cfg.rms_norm_eps)?;
+        let attn = ln.sub("self_attn");
+        let (q, k_new, v_new) = project_qkv_rope_norm_net(&attn, xn, cos, sin, cfg)?;
 
-        transformer.decoder_dense.with_pinned(&ctx, |dense| {
-            let (layer, x_flat) = (&dense.layers[0], x1.view([1, cfg.hidden_size])?);
-            let logits = moe_router_logits_f32(&ctx, &x_flat, &layer.gate_wg)?;
-            let out_buf = ctx.alloc([1, cfg.hidden_size], DType::Bf16)?;
-            assert!(!layer.try_forward_moe_grouped_bf16(&ctx, &x_flat, &logits, &out_buf, &transformer.experts, cfg.num_experts, cfg.moe_topk, 64)?);
-            assert_eq!(transformer.experts.total_runs(), 0);
+        let total_k = prefix_len + s_q;
+        let (k_full, v_full) = if prefix_len > 0 {
+            (
+                attn.concat(&[ins[3], k_new], 1)?,
+                attn.concat(&[ins[4], v_new], 1)?,
+            )
+        } else {
+            (k_new, v_new)
+        };
 
-            let mut stats = RoutingStats::default();
-            let _ = layer.forward_moe_with_chunk(&ctx, &x1, &transformer.experts, Some(&mut stats), 64)?;
-            assert_eq!((stats.total_expert_invocations, stats.grouped_full_bank_layers, transformer.experts.total_runs()), (cfg.moe_topk, 0, cfg.moe_topk as u64));
-            assert_eq!(stats.per_layer_active_counts, vec![cfg.moe_topk]);
-            assert!(transformer.experts.can_pin_full_layer_bank(&ctx, 0, cfg.num_experts)?);
-            Ok(())
-        }).unwrap();
+        // Explicit versioned `State<'p>` KV cache lifecycle (`#5338`).
+        let kv_full_desc = TensorDesc::contiguous(vec![batch, total_k, h_kv, hd], dtype);
+        let k_state = attn.declare_state(format!("kv.l{layer_idx}.k"), StateKind::KvCache, kv_full_desc.clone());
+        let v_state = attn.declare_state(format!("kv.l{layer_idx}.v"), StateKind::KvCache, kv_full_desc);
+        let (k_committed, _) = attn.state_out(&format!("kv.l{layer_idx}.k.commit"), k_full, k_state)?;
+        let (v_committed, _) = attn.state_out(&format!("kv.l{layer_idx}.v.commit"), v_full, v_state)?;
+        let _ = (attn.state_in(k_state)?, attn.state_in(v_state)?);
 
-        // 3. RoutingStats separates zero-D2H grouped upper bounds from measured active counts.
-        let mut s = RoutingStats::default();
-        s.record_grouped_layer_upper_bound(0, 8192, 64);
-        assert_eq!((s.forwards, s.total_routed_tokens, s.total_expert_invocations, s.grouped_full_bank_layers, s.grouped_upper_bound_expert_invocations), (1, 8192, 0, 1, 64));
-        assert_eq!((s.mean_active_experts_per_layer(), s.mean_grouped_upper_bound_per_layer()), (0.0, 64.0));
-    }
+        let k_exp = expand_kv_heads(&attn, k_committed, batch, total_k, h_kv, g, hd)?;
+        let v_exp = expand_kv_heads(&attn, v_committed, batch, total_k, h_kv, g, hd)?;
+        let attn_out = segmented_attention_net(
+            &attn,
+            q,
+            k_exp,
+            v_exp,
+            s_q,
+            prefix_len,
+            h,
+            hd,
+            segments,
+            &[k_state, v_state],
+        )?;
+        let flat = attn.reshape(attn_out, vec![batch, s_q, h * hd])?;
+        let attn_delta = attn.linear("o_proj", flat, d)?;
+        let h_after_attn = ln.add(hidden, attn_delta)?;
+
+        let xn2 = ln.rms_norm_weighted("post_attention_layernorm", h_after_attn, cfg.rms_norm_eps)?;
+        let mlp = ln.sub("mlp");
+        let sh = mlp.sub("shared_mlp");
+        let gu = sh.linear("gate_and_up_proj", xn2, 2 * shared_inter)?;
+        // Hunyuan-Image-3 `gate_and_up_proj` layout is `[up | gate]` -> `silu_mul(gate, up)`.
+        let up = sh.slice(gu, 2, 0, shared_inter)?;
+        let gate = sh.slice(gu, 2, shared_inter, shared_inter)?;
+        let act = sh.silu_mul(gate, up)?;
+        let shared_delta = sh.linear("down_proj", act, d)?;
+        let h_plus_shared = ln.add(h_after_attn, shared_delta)?;
+
+        let router_out = mlp.sub("gate").linear("wg", xn2, cfg.num_experts)?;
+        let router_logits_f32 = if dtype == DType::F32 {
+            router_out
+        } else {
+            mlp.cast(router_out, DType::F32)?
+        };
+
+        Ok(vec![h_plus_shared, xn2, router_logits_f32, k_new, v_new])
+    })
+}
+
+/// Record ONE individual MoE expert (`model.layers.{layer_idx}.mlp.experts.{expert_idx}`) as a
+/// single streamed `block_named` region so at most ONE expert (`~72 MiB`) ever enters VRAM!
+///
+/// Input: `x [num_tokens, hidden_size]`. Output: `[num_tokens, hidden_size]`.
+pub fn record_hunyuan_expert_graph(
+    layer_idx: usize,
+    expert_idx: usize,
+    num_tokens: usize,
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let d = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let descs = [("x", TensorDesc::contiguous(vec![num_tokens, d], dtype))];
+    let block_name = format!("model.layers.{layer_idx}.mlp.experts.{expert_idx}");
+    Net::record(&descs, resolver, |net, ins| {
+        net.block_named(&block_name, |blk| {
+            let gu = blk.linear("gate_and_up_proj", ins[0], 2 * inter)?;
+            // Hunyuan-Image-3 `[up | gate]` layout -> `silu_mul(gate, up)`.
+            let up = blk.slice(gu, 1, 0, inter)?;
+            let gate = blk.slice(gu, 1, inter, inter)?;
+            let act = blk.silu_mul(gate, up)?;
+            blk.linear("down_proj", act, d)
+        })
+    })
+}
+
+/// Record `model.ln_f -> lm_head -> F32 logits` for next-token prediction.
+/// Input: `last_hidden [B, hidden_size]`. Output: `logits_f32 [B, vocab_size] F32`.
+pub fn record_hunyuan_lm_head_graph(
+    batch: usize,
+    cfg: &HunyuanImage3Config,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [(
+        "last_hidden",
+        TensorDesc::contiguous(vec![batch, cfg.hidden_size], dtype),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        let normed = net
+            .sub("model")
+            .rms_norm_weighted("ln_f", ins[0], cfg.rms_norm_eps)?;
+        let logits = net.linear("lm_head", normed, cfg.vocab_size)?;
+        if dtype == DType::F32 {
+            Ok(logits)
+        } else {
+            net.cast(logits, DType::F32)
+        }
+    })
 }

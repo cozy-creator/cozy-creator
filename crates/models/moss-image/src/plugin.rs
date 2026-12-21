@@ -1,82 +1,82 @@
-//! Complete Strassen v1 [`ModelPlugin`] implementation for **MOSS-Image** (`_/moss-image`:
+//! Thin `ModelPlugin` and warm `ModelSession` adapter for **MOSS-Image** (`_/moss-image`:
 //! `generate`, `image`, `text_to_image`, `edit`, `control` with 5 ControlNets,
-//! `image_to_image`, `upscale`, `edit_lora`, and LoRA hot-swap — `cr-406` Wave 1B).
-//!
-//! Architecture invariants:
-//! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime` dependency.
-//! - Every declared entrypoint parses a typed `#[derive(ModelInputs)]` contract from
-//!   `cozy_model_catalog::models::moss_image::*`.
-//! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool` (`MossStepLayout`),
-//!   `StepGraph`, `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`),
-//!   `MossSnappedSchedule`, Gaussian `strassen::noise::Noise`, `MossVae` (`SharedFlux2VaeHandle`),
-//!   and `emit_rgba8_image`.
-//! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
-//!   `image`) whenever `ctx.tap_enabled()` is active.
+//! `image_to_image`, `upscale`, `edit_lora`, and LoRA/DoRA hot-swap), delegating planning,
+//! residency, CUDA graph capture, and execution directly to `strassen::author` +
+//! `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 
 #![forbid(unsafe_code)]
 
 use std::any::Any;
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 use cozy_model_catalog::models::moss_image::{
-    GenerateInputFields, ImageInputFields, EditInputFields, ControlInputFields,
-    TextToImageInputFields, ImageToImageInputFields, UpscaleInputFields,
-    ControlInput, EditInput, GenerateInput, ImageInput, ImageToImageInput,
-    SPEC as MOSS_IMAGE_SPEC, TextToImageInput, UpscaleInput,
+    ControlInput, ControlInputFields, EditInput, EditInputFields, GenerateInput,
+    GenerateInputFields, ImageInput, ImageInputFields, ImageToImageInput, ImageToImageInputFields,
+    SPEC as MOSS_IMAGE_SPEC, TextToImageInput, TextToImageInputFields, UpscaleInput,
+    UpscaleInputFields,
 };
 use cozy_plugin_spec::{
-    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
-    OutputArtifact, PromptInput, StagedInputs, StagedMedia,
+    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraDelta, LoraSet, QuantPolicy, QuantPreference,
+};
+use strassen::author::{
+    AuthorError, MemoryWeightResolver, compile_plan_for, decode_f32_slice, encode_f32_slice,
+};
 use strassen::ctx::StepCtx;
-use strassen::diffusion::TimestepSchedule;
+use strassen::diffusion::{
+    CfgArgs, TimestepSchedule, cfg_blend_slice_f32, f32_to_bf16_bits,
+    truncate_schedule_for_denoise,
+};
 use strassen::engine::Engine;
-use strassen::graph::StepGraph;
-use strassen::nn::RopeTable;
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::DenoiseGeometry;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
+    OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, StepDownAttempt,
+    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding,
+};
+use strassen::kernels::QuantLane;
+use strassen::{DType, DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::fixture::noise_start_latent_bf16;
-use strassen_components::rope::persist_rope;
-use strassen::diffusion::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_model::media::parse_role_is_edit;
-use strassen_model::prepare::parse_aspect_or_square;
-use strassen_model::vram::{resolve_image_vae, trim_for_vae};
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
 use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, downsample_rgb8_max_pixels, resize_cover_crop_rgb8};
-use strassen_model::prepare::take_wire_field;
-use strassen_model::media::probe_staged_image_dims;
-use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
-use strassen_model::{
-    decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
-    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
-    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
-    TextEncodeRequest, TextEncodeRgbImage, WeightSlots,
+use strassen_model::media::{parse_role_is_edit, probe_staged_image_dims};
+use strassen_model::prepare::{
+    bounded_steps, denoise_strength, image_guidance, parse_aspect_or_square, take_wire_field,
 };
+use strassen_model::vram::resolve_image_vae;
+use strassen_model::{
+    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin,
+    PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest, TextEncodeRgbImage,
+    VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
+    decode_staged_image_rgb, emit_rgba8_image,
+};
+use tensorfs::format::{Body, Dtype as CozyDtype};
+use tensorfs::sha256::hex_digest;
+use tensorfs::store::Checkpoint;
 
 use crate::model::{
-    MOSSImageTransformer, MossEndpoint, MossRefKvCache, MossStepLayout, MossVae, SLOT_LATENT_X,
-    SLOT_REF_LATENTS, SLOT_TEXT_HIDDEN_COND, SLOT_TEXT_HIDDEN_UNCOND, build_moss_rope_table,
-    moss_gaussian_latent_bf16, moss_joint_positions_with_offset, moss_reference_positions,
-    prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    MossEndpoint, MossRefKv, MossStepSpec, MossVae, derive_manifest_from_author_forward,
+    encode_moss_rope_tables_f32, moss_gaussian_latent_bf16, moss_joint_positions_with_offset,
+    moss_reference_positions, moss_text_positions_with_offset, moss_timestep_sinusoidal_bytes,
+    one_f32_bytes, prepare_moss_control_rgb, prepare_moss_reference_rgb, record_moss_ref_kv_graph,
+    record_moss_step_graph, record_moss_text_projection_graph, synthetic_tensor_values,
 };
 use crate::{
     LayoutRegion, MOSS_CONTROL_DEFAULT_GUIDANCE, MOSS_CONTROL_DEFAULT_STEPS,
     MOSS_CONTROL_NEGATIVE, MOSS_CONTROL_VISION_MAX_PIXELS, MOSS_DEFAULT_GUIDANCE,
     MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_MEGAPIXELS,
     MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MOSS_MAX_STEPS, MOSS_MAX_TEXT_TOKENS,
-    MOSS_PATCH_PX, MOSS_REFERENCE_EDGE, MossImageConfig, MossSnappedSchedule, compile_layout_prompt,
+    MOSS_PATCH_PX, MOSS_REFERENCE_EDGE, MossImageConfig, MossSnappedSampler, compile_layout_prompt,
     resolve_moss_edit_dimensions,
 };
 
@@ -89,8 +89,6 @@ pub const MOSS_DEFAULT_I2I_STRENGTH: f64 = 0.75;
 
 const MOSS_MIN_SIDE: u32 = 64;
 const MOSS_MAX_SIDE: u32 = 4096;
-const MOSS_CORESIDENT_VAE_MIN_VRAM: u64 = 20 * 1024 * 1024 * 1024;
-const MOSS_VAE_MIN_FREE_VRAM: u64 = 2 * 1024 * 1024 * 1024;
 
 // Keep the public type names tied to the catalog contracts.
 pub type MossGenerateInputs = GenerateInput;
@@ -393,10 +391,15 @@ fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<Prepa
             prompt.references.len()
         )));
     }
-    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
-        media: r.media,
-        is_edit: idx == 0 && has_edit,
-    }).collect();
+    let refs = prompt
+        .references
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| PreparedReference {
+            media: r.media,
+            is_edit: idx == 0 && has_edit,
+        })
+        .collect();
     Ok((prompt.text, refs))
 }
 
@@ -497,11 +500,24 @@ fn normalize_moss_request(
     options: RenderOptions,
 ) -> Result<NormalizedMossRequest> {
     let GenerateInputFields {
-        prompt: prompt_input, aspect_ratio, megapixels, seed: seed_opt, steps: steps_opt,
-        guidance: guidance_opt, negative_prompt, regions: regions_raw, control: control_raw,
+        prompt: prompt_input,
+        aspect_ratio,
+        megapixels,
+        seed: seed_opt,
+        steps: steps_opt,
+        guidance: guidance_opt,
+        negative_prompt,
+        regions: regions_raw,
+        control: control_raw,
     } = fields;
     let RenderOptions {
-        width_opt, height_opt, num_images, direct_references, init_image, denoise_opt, upscale,
+        width_opt,
+        height_opt,
+        num_images,
+        direct_references,
+        init_image,
+        denoise_opt,
+        upscale,
     } = options;
     let ep_lower = entrypoint.to_ascii_lowercase();
     let is_i2i = ep_lower == "image_to_image" || ep_lower == "img2img";
@@ -682,8 +698,6 @@ fn build_prepared_invocation(
         .with_reference_tokens(estimate_moss_reference_tokens(req.width, req.height, &req))
         .with_batch(if req.guidance_scale > 1.0 { 2 } else { 1 });
 
-    // Pre-encode text only when no control VLM images need decoding first and no layout regions
-    // depend on dynamic canvas dimensions.
     let text_pre_encode = if req.controls.is_empty() && req.regions.is_empty() {
         let base_prompt = req.effective_prompt();
         Some(moss_image_text_encode_request(
@@ -715,78 +729,571 @@ fn build_prepared_invocation(
 }
 
 // ============================================================================
+// Backend-Agnostic WeightByteSource (Checkpoint + Memory + Full LoRA/DoRA)
+// ============================================================================
+
+fn convert_cozy_bytes(
+    raw: &[u8],
+    src: &CozyDtype,
+    dst: DType,
+    key: &str,
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let src_dt = match src {
+        CozyDtype::F32 => DType::F32,
+        CozyDtype::F16 => DType::Fp16,
+        CozyDtype::BF16 => DType::Bf16,
+        other => {
+            return Err(ExecError::Backend {
+                context: key.to_owned(),
+                detail: format!("unsupported checkpoint weight dtype {other:?}"),
+            });
+        }
+    };
+    if src_dt == dst {
+        return Ok(raw.to_vec());
+    }
+    let vals = decode_f32_slice(raw, src_dt).map_err(|e| ExecError::Backend {
+        context: format!("decode {key}"),
+        detail: e.to_string(),
+    })?;
+    encode_f32_slice(&vals, dst).map_err(|e| ExecError::Backend {
+        context: format!("encode {key}"),
+        detail: e.to_string(),
+    })
+}
+
+/// Apply standard LoRA and full DoRA (preserving `dora_magnitude` row magnitudes, `#5357`)
+/// deltas in FP32 directly onto a dense `[out_features, in_features]` weight buffer.
+pub(crate) fn apply_lora_deltas_bytes(
+    base_bytes: &[u8],
+    dtype: DType,
+    deltas: &[LoraDelta<'_>],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let mut w = decode_f32_slice(base_bytes, dtype).map_err(|e| ExecError::Backend {
+        context: "moss lora decode".into(),
+        detail: e.to_string(),
+    })?;
+    for d in deltas {
+        let (out_f, in_f, rank) = (d.out_features, d.in_features, d.rank);
+        if w.len() != out_f.saturating_mul(in_f) {
+            return Err(ExecError::Backend {
+                context: format!("moss lora({})", d.target_module),
+                detail: format!("weight len {} != [{out_f}, {in_f}]", w.len()),
+            });
+        }
+        if let Some(mag) = d.dora_magnitude {
+            if mag.len() != out_f {
+                return Err(ExecError::Backend {
+                    context: format!("moss dora({})", d.target_module),
+                    detail: format!("dora_magnitude len {} != out_features {out_f}", mag.len()),
+                });
+            }
+            for (o, &mag_o) in mag.iter().enumerate().take(out_f) {
+                let row = o * in_f;
+                let mut v_row = vec![0.0_f32; in_f];
+                let mut sq = 0.0_f32;
+                for i in 0..in_f {
+                    let ba: f32 = (0..rank)
+                        .map(|r| d.up[o * rank + r] * d.down[r * in_f + i])
+                        .sum();
+                    v_row[i] = w[row + i] + d.lora_scale * ba;
+                    sq += v_row[i] * v_row[i];
+                }
+                let inv = if sq > 0.0 { mag_o / sq.sqrt() } else { 0.0 };
+                for i in 0..in_f {
+                    w[row + i] += d.strength * (v_row[i] * inv - w[row + i]);
+                }
+            }
+        } else {
+            for o in 0..out_f {
+                let row = o * in_f;
+                for r in 0..rank {
+                    let u = d.up[o * rank + r] * d.effective_scale;
+                    if u == 0.0 {
+                        continue;
+                    }
+                    for i in 0..in_f {
+                        w[row + i] += u * d.down[r * in_f + i];
+                    }
+                }
+            }
+        }
+    }
+    encode_f32_slice(&w, dtype).map_err(|e| ExecError::Backend {
+        context: "moss lora encode".into(),
+        detail: e.to_string(),
+    })
+}
+
+enum MossBaseStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        key_map: BTreeMap<String, (String, CozyDtype)>,
+    },
+    Memory(BTreeMap<String, Vec<u8>>),
+}
+
+struct MossWeightSource {
+    base: MossBaseStore,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+}
+
+impl WeightByteSource for MossWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let base_bytes = match &self.base {
+            MossBaseStore::Checkpoint {
+                checkpoint,
+                component,
+                key_map,
+            } => {
+                let (phys, src_dt) = key_map.get(key).ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                let raw = checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{phys})"),
+                    detail: e.to_string(),
+                })?;
+                convert_cozy_bytes(&raw, src_dt, self.target_dtype, phys)?
+            }
+            MossBaseStore::Memory(map) => {
+                map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?
+            }
+        };
+
+        let Some(module_key) = key.strip_suffix(".weight") else {
+            return Ok(base_bytes);
+        };
+        let loras = self.loras.read().unwrap_or_else(|e| e.into_inner());
+        if loras.is_empty() {
+            return Ok(base_bytes);
+        }
+        let deltas = loras.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base_bytes);
+        }
+        apply_lora_deltas_bytes(&base_bytes, self.target_dtype, &deltas)
+    }
+}
+
+fn build_checkpoint_source(
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(MossImageConfig, MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let comp = checkpoint
+        .component(component)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let cfg = MossImageConfig::from_component(comp)?;
+    let encoding = dtype_to_encoding(target_dtype)?;
+    let (mut resolver, mut key_map) = (MemoryWeightResolver::new(), BTreeMap::new());
+    for t in &comp.tensors {
+        if matches!(t.body, Body::Encoded { .. }) {
+            return Err(ModelError::Weights(format!(
+                "MOSS-Image checkpoint tensor `{}` uses encoded quantized storage which is not supported by the dense strassen::author path",
+                t.key
+            )));
+        }
+        if !matches!(t.dtype, CozyDtype::F32 | CozyDtype::F16 | CozyDtype::BF16) {
+            return Err(ModelError::Weights(format!(
+                "MOSS-Image checkpoint tensor `{}` has unsupported dtype {:?} for the dense strassen::author path",
+                t.key, t.dtype
+            )));
+        }
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        resolver
+            .insert_shaped("model", &t.key, shape, encoding)
+            .map_err(map_author_err)?;
+        key_map.insert(t.key.clone(), (t.key.clone(), t.dtype.clone()));
+    }
+    let src: Arc<dyn WeightByteSource> = Arc::new(MossWeightSource {
+        base: MossBaseStore::Checkpoint {
+            checkpoint,
+            component: component.to_owned(),
+            key_map,
+        },
+        target_dtype,
+        loras,
+    });
+    Ok((cfg, resolver, src))
+}
+
+// ============================================================================
+// Request Settings Guard (`#5355`: Loud Refusal of Unsupported Settings)
+// ============================================================================
+
+fn validate_quant_policy_supported(policy: &QuantPolicy, act_dtype: DType) -> Result<()> {
+    let allowed_lane = match act_dtype {
+        DType::Bf16 => QuantLane::Bf16,
+        DType::Fp16 => QuantLane::Fp16,
+        DType::F32 => QuantLane::Bf16,
+        _ => QuantLane::Bf16,
+    };
+    let pref_ok = matches!(
+        (policy.preference, act_dtype),
+        (QuantPreference::Auto, _)
+            | (QuantPreference::ForceBf16, DType::Bf16)
+            | (QuantPreference::ForceFp16, DType::Fp16)
+    );
+    let overrides_ok = policy
+        .layer_overrides
+        .values()
+        .all(|&lane| lane == allowed_lane);
+    if !pref_ok || !overrides_ok {
+        return Err(ModelError::InvalidInput(format!(
+            "MOSS-Image strassen::author dense execution path cannot honor explicit quant policy {policy:?} on {act_dtype}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_request_settings(ctx: &RunCtx<'_>, act_dtype: DType) -> Result<()> {
+    if let Some(backend) = ctx.attention_backend()
+        && backend != AttentionBackend::Auto
+    {
+        return Err(ModelError::InvalidInput(format!(
+            "MOSS-Image strassen::author selects attention kernels from the Strassen kernel table and cannot honor explicit attention backend {backend:?}"
+        )));
+    }
+    validate_quant_policy_supported(ctx.quant_policy(), act_dtype)?;
+    match ctx.profile() {
+        InferenceProfile::Exact | InferenceProfile::Quality => Ok(()),
+        other => Err(ModelError::InvalidInput(format!(
+            "MOSS-Image strassen::author lossless execution path does not support explicit inference profile {other:?}"
+        ))),
+    }
+}
+
+// ============================================================================
 // Resident Warm Session (`MossImageSession: ModelSession`)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MossRopeCacheKey {
-    rows: usize,
-    cols: usize,
-    txt_tokens: usize,
-    f_offset: i64,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MossPlanKey {
+    TextProjection {
+        txt_tokens: usize,
+        dtype: DType,
+        usable_vram_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    },
+    RefKv {
+        ref_tokens: usize,
+        dtype: DType,
+        usable_vram_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    },
+    Step {
+        spec: MossStepSpec,
+        dtype: DType,
+        usable_vram_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    },
 }
 
-/// Resident warm MOSS-Image execution session cached by `PluginHost`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextProjCacheKey {
+    model_fingerprint: String,
+    lora_epoch: u64,
+    dtype: DType,
+    txt_tokens: usize,
+    f_offset: i64,
+    raw_sha256: String,
+}
+
+/// Resident warm MOSS-Image execution session backed by `strassen::author` + `CudaExecBackend`.
 ///
-/// Field drop order is safety-critical: captured CUDA graphs, fixed-VA slots, cached RoPE tables,
-/// reference KV cache, and VMM-backed transformer weights MUST drop strictly before `engine`.
+/// Field drop order is safety-critical: `backend` and `shared_vae` drop strictly BEFORE `engine`.
 pub struct MossImageSession {
-    graph: StepGraph,
-    slots: SlotPool,
-    cond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
-    uncond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
-    ref_kv: Option<MossRefKvCache>,
-    ref_rope: Option<RopeTable>,
-    ref_grids: Vec<(usize, usize)>,
-    transformer: MOSSImageTransformer,
+    pub config: MossImageConfig,
+    pub activation_dtype: DType,
+    resolver: MemoryWeightResolver,
+    pub backend: CudaExecBackend,
     shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
-    loras: Arc<LoraSet>,
-    use_graphs: bool,
+    primary_sha256: String,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+    lora_epoch: u64,
+    plan_cache: HashMap<MossPlanKey, (OpGraph, PlanLadder)>,
+    text_proj_cache: Option<(TextProjCacheKey, Vec<u8>)>,
+    last_residency_modes: Vec<ResidencyMode>,
+    last_step_downs: usize,
     engine: Arc<Engine>,
 }
 
 impl MossImageSession {
-    /// Construct a new resident session directly from an already-loaded [`MOSSImageTransformer`].
-    pub fn from_transformer(
+    #[allow(clippy::too_many_arguments)]
+    fn from_source(
         engine: Arc<Engine>,
-        transformer: MOSSImageTransformer,
+        config: MossImageConfig,
+        resolver: MemoryWeightResolver,
+        source: Arc<dyn WeightByteSource>,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+        primary_sha256: impl Into<String>,
+        activation_dtype: DType,
         shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
+        use_graphs: bool,
     ) -> Self {
-        let use_graphs = engine.is_cuda();
+        let mut backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: use_graphs && engine.is_cuda(),
+                oom_limit_bytes: None,
+            },
+        );
+        backend.bind_weight_source(source);
         Self {
-            graph: StepGraph::new(use_graphs),
-            slots: SlotPool::new(),
-            cond_rope_cache: None,
-            uncond_rope_cache: None,
-            ref_kv: None,
-            ref_rope: None,
-            ref_grids: Vec::new(),
-            transformer,
+            config,
+            activation_dtype,
+            resolver,
+            backend,
             shared_vae,
-            loras: LoraSet::empty_arc(),
-            use_graphs,
+            primary_sha256: primary_sha256.into(),
+            loras,
+            lora_epoch: 0,
+            plan_cache: HashMap::new(),
+            text_proj_cache: None,
+            last_residency_modes: Vec::new(),
+            last_step_downs: 0,
             engine,
         }
     }
 
+    /// Construct a deterministic synthetic MOSS-Image session (for offline & parity tests).
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: MossImageConfig,
+        seed: u64,
+        activation_dtype: DType,
+        shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
+        use_graphs: bool,
+    ) -> Result<Self> {
+        let (tensors, _) = derive_manifest_from_author_forward(&config)?;
+        let encoding = dtype_to_encoding(activation_dtype)?;
+        let (mut resolver, mut mem) = (MemoryWeightResolver::new(), BTreeMap::new());
+        for (idx, exp) in tensors.iter().enumerate() {
+            let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+            let vals = synthetic_tensor_values(&exp.key, idx, shape.iter().product(), seed);
+            resolver
+                .insert_shaped("model", &exp.key, shape, encoding)
+                .map_err(map_author_err)?;
+            mem.insert(
+                exp.key.clone(),
+                encode_f32_slice(&vals, activation_dtype).map_err(map_author_err)?,
+            );
+        }
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let source: Arc<dyn WeightByteSource> = Arc::new(MossWeightSource {
+            base: MossBaseStore::Memory(mem),
+            target_dtype: activation_dtype,
+            loras: Arc::clone(&loras),
+        });
+        Ok(Self::from_source(
+            engine,
+            config,
+            resolver,
+            source,
+            loras,
+            format!("synthetic:{seed}:{activation_dtype}"),
+            activation_dtype,
+            shared_vae,
+            use_graphs,
+        ))
+    }
+
     /// Loaded MOSS-Image transformer configuration.
+    #[inline]
     pub fn config(&self) -> &MossImageConfig {
-        &self.transformer.config
+        &self.config
     }
 
-    fn clear_graphs(&mut self) {
-        let _ = self.engine.sync_compute();
-        self.graph.clear_and_destroy(&self.engine);
-    }
-}
-
-impl VmmDenoiseSession for MossImageSession {
-    fn suspend_vmm_plans(&mut self) {
-        self.transformer.suspend_vmm_plans();
+    #[inline]
+    pub fn cached_plan_count(&self) -> usize {
+        self.plan_cache.len()
     }
 
-    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
-        self.transformer.resume_vmm_plans(loras, allow)
+    #[inline]
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+
+    #[inline]
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+
+    #[inline]
+    pub fn last_residency_modes(&self) -> &[ResidencyMode] {
+        &self.last_residency_modes
+    }
+
+    #[inline]
+    pub fn last_step_downs(&self) -> usize {
+        self.last_step_downs
+    }
+
+    fn run_plan_inputs(
+        &mut self,
+        key: MossPlanKey,
+        hw_budget: &HardwareBudget,
+        ordered_inputs: Vec<Vec<u8>>,
+    ) -> Result<(ExecOutput, Vec<ValId>)> {
+        if !self.plan_cache.contains_key(&key) {
+            let graph = match &key {
+                MossPlanKey::TextProjection { txt_tokens, dtype, .. } => {
+                    record_moss_text_projection_graph(&self.config, *txt_tokens, *dtype, &self.resolver)
+                }
+                MossPlanKey::RefKv { ref_tokens, dtype, .. } => {
+                    record_moss_ref_kv_graph(&self.config, *ref_tokens, *dtype, &self.resolver)
+                }
+                MossPlanKey::Step { spec, dtype, .. } => {
+                    record_moss_step_graph(&self.config, spec, *dtype, &self.resolver)
+                }
+            }
+            .map_err(map_author_err)?;
+            let ladder =
+                compile_plan_for(&graph, &self.backend, hw_budget).map_err(map_plan_err)?;
+            self.plan_cache.insert(key.clone(), (graph, ladder));
+        }
+        let (graph, ladder) = &self.plan_cache[&key];
+        let mut input_map = BTreeMap::new();
+        for (&val_id, bytes) in graph.inputs.iter().zip(ordered_inputs) {
+            input_map.insert(val_id, bytes);
+        }
+        let output_ids = graph.outputs.clone();
+        let (exec_out, receipt) =
+            execute_plan_with_stepdown(&mut self.backend, graph, ladder, &input_map)
+                .map_err(map_exec_err)?;
+        self.last_residency_modes.push(receipt.winning_mode);
+        self.last_step_downs = self.last_step_downs.saturating_add(receipt.step_downs);
+        Ok((exec_out, output_ids))
+    }
+
+    /// Project step-invariant Qwen3.5-9B hidden states `[txt_tokens, text_dim]` -> `[txt_tokens, dim]`
+    /// through `text_embedder`, caching warm repeated prompts.
+    pub fn encode_text_cached(
+        &mut self,
+        hw_budget: &HardwareBudget,
+        txt_tokens: usize,
+        f_offset: i64,
+        raw_act_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let cache_key = TextProjCacheKey {
+            model_fingerprint: self.primary_sha256.clone(),
+            lora_epoch: self.lora_epoch,
+            dtype: self.activation_dtype,
+            txt_tokens,
+            f_offset,
+            raw_sha256: hex_digest(&raw_act_bytes),
+        };
+        if let Some((ref ck, ref cached)) = self.text_proj_cache
+            && *ck == cache_key
+        {
+            return Ok(cached.clone());
+        }
+        let positions = moss_text_positions_with_offset(txt_tokens, f_offset);
+        let (cos_txt, sin_txt) = encode_moss_rope_tables_f32(&self.config, &positions)?;
+        let key = MossPlanKey::TextProjection {
+            txt_tokens,
+            dtype: self.activation_dtype,
+            usable_vram_bytes: hw_budget.usable_vram_bytes,
+            vram_cap_bytes: hw_budget.vram_cap_bytes,
+        };
+        let (out, ids) = self.run_plan_inputs(
+            key,
+            hw_budget,
+            vec![raw_act_bytes, cos_txt, sin_txt, one_f32_bytes()],
+        )?;
+        let projected = out.outputs[&ids[0]].clone();
+        self.text_proj_cache = Some((cache_key, projected.clone()));
+        Ok(projected)
+    }
+
+    /// Precompute per-layer reference K/V cache once at `t = 0.0` for `ref_grids`.
+    pub fn precompute_ref_kv(
+        &mut self,
+        hw_budget: &HardwareBudget,
+        ref_grids: &[(usize, usize)],
+        ref_latents_bytes: Vec<u8>,
+    ) -> Result<MossRefKv> {
+        let ref_tokens: usize = ref_grids.iter().map(|&(r, c)| r * c).sum();
+        if ref_tokens == 0 {
+            return Err(ModelError::InvalidInput(
+                "MOSS precompute_ref_kv requires ref_tokens > 0".into(),
+            ));
+        }
+        let ref_pos = moss_reference_positions(ref_grids);
+        let (cos_ref, sin_ref) = encode_moss_rope_tables_f32(&self.config, &ref_pos)?;
+        let t0_sin = moss_timestep_sinusoidal_bytes(0.0, self.config.freq_dim, self.activation_dtype)?;
+        let key = MossPlanKey::RefKv {
+            ref_tokens,
+            dtype: self.activation_dtype,
+            usable_vram_bytes: hw_budget.usable_vram_bytes,
+            vram_cap_bytes: hw_budget.vram_cap_bytes,
+        };
+        let (out, ids) = self.run_plan_inputs(
+            key,
+            hw_budget,
+            vec![ref_latents_bytes, t0_sin, cos_ref, sin_ref, one_f32_bytes()],
+        )?;
+        let mut layers = Vec::with_capacity(self.config.num_layers);
+        for &[k_id, v_id] in ids.as_chunks::<2>().0 {
+            layers.push((out.outputs[&k_id].clone(), out.outputs[&v_id].clone()));
+        }
+        Ok(MossRefKv {
+            ref_tokens,
+            num_heads: self.config.num_heads,
+            head_dim: self.config.head_dim,
+            dtype: self.activation_dtype,
+            layers,
+        })
+    }
+
+    /// Execute one MOSS DiT velocity pass (conditional or unconditional with `UNCOND_SKIP`),
+    /// returning FP32 predicted velocity `[img_tokens * latent_channels]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_velocity_pass(
+        &mut self,
+        hw_budget: &HardwareBudget,
+        spec: MossStepSpec,
+        latent_bytes: Vec<u8>,
+        text_hidden_bytes: Vec<u8>,
+        t_sin_bytes: Vec<u8>,
+        cos_joint_bytes: Vec<u8>,
+        sin_joint_bytes: Vec<u8>,
+        ref_kv: Option<&MossRefKv>,
+    ) -> Result<Vec<f32>> {
+        let mut ins = Vec::with_capacity(6 + self.config.num_layers * 2);
+        ins.push(latent_bytes);
+        ins.push(text_hidden_bytes);
+        ins.push(t_sin_bytes);
+        ins.push(cos_joint_bytes);
+        ins.push(sin_joint_bytes);
+        ins.push(one_f32_bytes());
+        if spec.ref_tokens > 0 {
+            let kv = ref_kv.ok_or_else(|| {
+                ModelError::Execution("MOSS step with ref_tokens > 0 missing precomputed MossRefKv".into())
+            })?;
+            for (idx, (k_bytes, v_bytes)) in kv.layers.iter().enumerate() {
+                if spec.is_uncond && self.config.is_uncond_skip_layer(idx) {
+                    continue;
+                }
+                ins.push(k_bytes.clone());
+                ins.push(v_bytes.clone());
+            }
+        }
+        let key = MossPlanKey::Step {
+            spec,
+            dtype: self.activation_dtype,
+            usable_vram_bytes: hw_budget.usable_vram_bytes,
+            vram_cap_bytes: hw_budget.vram_cap_bytes,
+        };
+        let (out, ids) = self.run_plan_inputs(key, hw_budget, ins)?;
+        decode_f32_slice(&out.outputs[&ids[0]], self.activation_dtype).map_err(map_author_err)
     }
 }
 
@@ -801,30 +1308,22 @@ impl ModelSession for MossImageSession {
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let _ = self.engine.sync_compute();
-        self.loras = loras;
-        self.graph.clear_and_destroy(&self.engine);
+        *self.loras.write().unwrap_or_else(|e| e.into_inner()) = loras;
+        self.lora_epoch = self.lora_epoch.wrapping_add(1);
+        self.text_proj_cache = None;
+        self.backend.drain_and_release_ephemeral();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph.clear_and_destroy(&self.engine);
-        self.slots.clear();
-        self.cond_rope_cache = None;
-        self.uncond_rope_cache = None;
-        self.ref_kv = None;
-        self.ref_rope = None;
-        self.ref_grids.clear();
-        self.engine.release_ephemeral_buffers();
-        if let Some(vae) = self.shared_vae.take() {
-            vae.engine.release_ephemeral_buffers();
-            drop(vae);
-        }
+        self.backend.drain_and_release_ephemeral();
+        self.text_proj_cache = None;
+        self.shared_vae = None;
     }
 
     fn demote(&mut self) {
         self.release_scratch();
-        let _ = self.engine.reclaim_own_vmm_weights();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -832,14 +1331,63 @@ impl ModelSession for MossImageSession {
     }
 }
 
+fn execute_plan_with_stepdown(
+    backend: &mut CudaExecBackend,
+    graph: &OpGraph,
+    ladder: &PlanLadder,
+    inputs: &BTreeMap<ValId, Vec<u8>>,
+) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
+    if backend.config().enable_cuda_graphs
+        && backend.engine().is_cuda()
+        && let Some(primary) = ladder.plans.first()
+        && primary.residency_mode == ResidencyMode::FullResident
+    {
+        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
+            Ok(out) => {
+                return Ok((
+                    out,
+                    StepDownReceipt {
+                        winning_tier_index: 0,
+                        winning_mode: primary.residency_mode,
+                        step_downs: 0,
+                        attempts: vec![StepDownAttempt {
+                            tier_index: 0,
+                            residency_mode: primary.residency_mode,
+                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
+                            outcome: StepDownOutcome::Succeeded,
+                        }],
+                    },
+                ));
+            }
+            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
+                backend.drain_and_release_ephemeral();
+                let remaining = PlanLadder {
+                    graph_fingerprint: ladder.graph_fingerprint,
+                    min_floor_bytes: ladder.min_floor_bytes,
+                    effective_cap_bytes: ladder.effective_cap_bytes,
+                    plans: ladder.plans[1..].to_vec(),
+                };
+                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
+                receipt.winning_tier_index += 1;
+                receipt.step_downs += 1;
+                return Ok((out, receipt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    OomStepDownRunner::run(graph, ladder, backend, inputs)
+}
+
 // ============================================================================
 // MOSS-Image ModelPlugin Implementation
 // ============================================================================
 
-/// Complete Strassen v1 [`ModelPlugin`] for **MOSS-Image** (`_/moss-image`).
+/// Complete Strassen `ModelPlugin` for **MOSS-Image** (`_/moss-image`) backed by
+/// `strassen::author` + `CudaExecBackend` + `OomStepDownRunner`.
 #[derive(Debug, Clone)]
 pub struct MossImagePlugin {
-    schedule: MossSnappedSchedule,
+    sampler: MossSnappedSampler,
+    use_graphs: bool,
 }
 
 impl Default for MossImagePlugin {
@@ -851,8 +1399,14 @@ impl Default for MossImagePlugin {
 impl MossImagePlugin {
     pub fn new() -> Self {
         Self {
-            schedule: MossSnappedSchedule::default(),
+            sampler: MossSnappedSampler::default(),
+            use_graphs: true,
         }
+    }
+
+    pub fn with_graphs(mut self, use_graphs: bool) -> Self {
+        self.use_graphs = use_graphs;
+        self
     }
 
     fn execute_normalized(
@@ -864,7 +1418,23 @@ impl MossImagePlugin {
         let is_control = req.is_control();
         let is_edit = req.is_edit();
 
-        // 1. Decode staged media (init_image, references, controls) and resolve effective dimensions.
+        // 1. Validate request settings loudly (`#5355`) and sync session LoRAs.
+        let ctx_loras = Arc::clone(ctx.loras());
+        let (model_cfg, act_dtype) = {
+            let sess = ctx.ensure_session::<MossImageSession>(self)?;
+            let dt = sess.activation_dtype;
+            if !ctx_loras.is_empty()
+                && !Arc::ptr_eq(&*sess.loras.read().unwrap_or_else(|e| e.into_inner()), &ctx_loras)
+            {
+                sess.set_loras(ctx_loras)?;
+            }
+            sess.last_residency_modes.clear();
+            sess.last_step_downs = 0;
+            (sess.config.clone(), dt)
+        };
+        validate_request_settings(ctx, act_dtype)?;
+
+        // 2. Decode staged media (init_image, references, controls) and resolve effective dimensions.
         let mut bound_refs: Vec<BoundReferenceRecord> = Vec::new();
         let decoded_init = if let Some(ref media) = req.init_image {
             let (w, h, rgb, digest) = decode_staged_image_rgb(media)?;
@@ -877,8 +1447,6 @@ impl MossImagePlugin {
             None
         };
 
-        // Control adapters read control maps only — never decode/encode mentioned subject
-        // references when a control map is active (matching `54bf79feb5:moss_image_app.rs:884-892`).
         let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = if is_control {
             Vec::new()
         } else {
@@ -916,8 +1484,6 @@ impl MossImagePlugin {
             decoded_init.as_ref().map(|(w, h, _)| (*w, *h)),
         )?;
 
-        // Prepare full-canvas control RGB maps (for t=0 reference KV cache) + 384² VLM thumbnails
-        // (for Qwen3.5 vision conditioning in both positive and negative branches).
         let mut prepared_controls: Vec<(u32, u32, Vec<u8>)> =
             Vec::with_capacity(decoded_controls.len());
         let mut control_vlm_images: Vec<TextEncodeRgbImage> =
@@ -934,7 +1500,7 @@ impl MossImagePlugin {
             prepared_controls.push((eff_w, eff_h, sized));
         }
 
-        // 2. Compile prompt (layout JSON on pure T2I; caption verbatim on edit/control).
+        // 3. Compile prompt (layout JSON on pure T2I; caption verbatim on edit/control).
         let base_prompt = req.effective_prompt();
         let compiled_prompt = if is_edit || is_control {
             base_prompt
@@ -942,20 +1508,9 @@ impl MossImagePlugin {
             compile_layout_prompt(&base_prompt, &req.regions, eff_w, eff_h)?
         };
         let effective_negative = req.effective_negative_prompt();
-
-        let (model_cfg, dit_dominant_lane, session_loras, use_graphs) = {
-            let sess = ctx.session_as_mut::<MossImageSession>()?;
-            (
-                sess.transformer.config.clone(),
-                sess.transformer.manifest.dominant_lane(),
-                Arc::clone(&sess.loras),
-                sess.use_graphs,
-            )
-        };
         let expected_dim = model_cfg.text_dim;
 
-        // 3. Encode positive (and optional negative) Qwen3.5-9B conditioning in ONE `encode_batch`
-        //    checkout so CFG avoids post-TE VRAM reclaim between pos & neg prompts.
+        // 4. Encode positive (and optional negative) Qwen3.5-9B conditioning in ONE `encode_batch`.
         let use_cfg = req.guidance_scale > 1.0;
         let same_pos_neg = use_cfg && compiled_prompt == effective_negative;
         let pos_req = moss_image_text_encode_request(
@@ -1013,8 +1568,9 @@ impl MossImagePlugin {
                 &pos_f32,
             );
         }
+        let pos_act_bytes = convert_bf16_bytes_to_dtype(&pos_bf16, act_dtype)?;
 
-        let (uncond_txt_tokens, neg_bf16) = if let Some(ref neg) = neg_out {
+        let neg_act_pair = if let Some(ref neg) = neg_out {
             let ut = if neg.shape.len() == 2 {
                 neg.shape[0]
             } else {
@@ -1032,45 +1588,18 @@ impl MossImagePlugin {
                     nb.len()
                 )));
             }
-            (Some(ut), Some(nb))
+            Some((ut, convert_bf16_bytes_to_dtype(&nb, act_dtype)?))
         } else {
-            (None, None)
+            None
         };
-
-        // 4. Configure `StepCtx` with live attention policy, quant policy, LoRAs, and cancellation.
-        let dit_engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let dit_lane = quant_policy.resolve_lane("", dit_dominant_lane, dit_engine.arch());
-        let mut attn_policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            dit_engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, dit_engine.arch())?;
-        }
-        let effective_loras = if ctx.loras().is_empty() {
-            session_loras
-        } else {
-            Arc::clone(ctx.loras())
-        };
-        let cancel_tok = Arc::clone(ctx.cancellation());
-        {
-            let step_ctx = ctx.step_ctx_mut();
-            step_ctx.replace_quant_policy(quant_policy);
-            step_ctx.replace_attn_policy(attn_policy);
-            step_ctx.set_loras(Arc::clone(&effective_loras));
-            step_ctx.set_cancel(cancel_tok);
-            step_ctx.begin_step();
-        }
 
         // 5. Resolve shared/bound MossVae and encode any reference/control/start-frame images.
+        let dit_engine = Arc::clone(ctx.engine());
         let needs_vae_for_inputs =
             !decoded_refs.is_empty() || !prepared_controls.is_empty() || decoded_init.is_some();
-        let weights = ctx.weights();
+        let weights = ctx.weights().clone();
         let vae_handle = resolve_image_vae(
-            weights,
+            &weights,
             &mut ctx.session_as_mut::<MossImageSession>()?.shared_vae,
             SHARED_FLUX2_VAE_RESOURCE_KEY,
             needs_vae_for_inputs,
@@ -1105,17 +1634,14 @@ impl MossImagePlugin {
                     "MOSS-Image edit/control/upscale/i2i requires a bound `vae` / `SharedFlux2VaeHandle`".into(),
                 )
             })?;
-            trim_for_vae(&dit_engine, MOSS_CORESIDENT_VAE_MIN_VRAM, MOSS_VAE_MIN_FREE_VRAM);
             let enc_ctx = StepCtx::with_engine(Arc::clone(&vae.engine), 64 * 1024 * 1024)?;
 
-            // Control maps first (at full output canvas, no 512 px cap).
             for (cw, ch, crgb) in &prepared_controls {
                 enc_ctx.begin_step();
                 let (toks, rr, rc) = vae.vae.encode_rgb8_to_tokens(&enc_ctx, crgb, *cw, *ch)?;
                 ref_tokens_bf16.extend_from_slice(&toks);
                 ref_grids.push((rr as usize, rc as usize));
             }
-            // Edit references (512 px max longest edge, 16px grid).
             for (rw, rh, rrgb) in &decoded_refs {
                 let (prep_rgb, pw, ph) = if patch_px == MOSS_PATCH_PX {
                     prepare_moss_reference_rgb(rrgb, *rw, *rh)?
@@ -1127,8 +1653,6 @@ impl MossImagePlugin {
                 ref_tokens_bf16.extend_from_slice(&toks);
                 ref_grids.push((rr as usize, rc as usize));
             }
-            // StartFrame (image_to_image / upscale); on upscale with no other refs, also condition
-            // reference KV cache on the resized canvas.
             if let Some((iw, ih, irgb)) = &decoded_init {
                 let canvas_rgb = if *iw != eff_w || *ih != eff_h {
                     resize_cover_crop_rgb8(
@@ -1154,326 +1678,187 @@ impl MossImagePlugin {
                     start_latent_bf16 = Some(toks);
                 }
             }
-            vae.engine.release_ephemeral_buffers();
         }
         let total_ref_tokens: usize = ref_grids.iter().map(|&(r, c)| r * c).sum();
 
-        // 6. Build persistent RoPE tables, prepare fixed-VA `SlotPool` (`MossStepLayout`),
-        //    project text embeddings through 2-block `TextProjection`, and precompute t=0 `MossRefKvCache`.
+        // 6. Build MOSS snapped sigma schedule (`shift = 5.0` -> `1000`-step grid), optionally
+        //    truncated for img2img / upscale `denoise < 1.0`.
+        let mut sigmas = self.sampler.sigmas(req.steps.max(1));
+        if start_latent_bf16.is_some() && req.denoise < 1.0 {
+            sigmas = truncate_schedule_for_denoise(&sigmas, req.denoise)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        }
+        let actual_steps = sigmas.len().saturating_sub(1).max(1);
+        let time_scale = self.sampler.num_train_timesteps.max(1) as f64;
+        let schedule = TimestepSchedule::from_sigmas(sigmas.clone())
+            .map_err(|e| ModelError::InvalidInput(format!("invalid MOSS schedule: {e}")))?;
+        let hw_budget = build_hardware_budget(ctx, actual_steps);
+        let tile_cfg = VaeTileConfig::for_vram(hw_budget.effective_cap_bytes());
+
+        // 7. Pre-encode text projections, RoPE tables, and optional `t = 0` reference KV cache.
         let use_ai_toolkit_rope = endpoint == MossEndpoint::Control && total_ref_tokens > 0;
         let cond_f_offset = if use_ai_toolkit_rope {
             -(cond_txt_tokens as i64)
         } else {
             0
         };
+        let cond_pos = moss_joint_positions_with_offset(rows, cols, cond_txt_tokens, cond_f_offset);
+        let (cos_cond, sin_cond) = encode_moss_rope_tables_f32(&model_cfg, &cond_pos)?;
+        let cond_spec = MossStepSpec::new(img_tokens, cond_txt_tokens, total_ref_tokens, false);
 
-        let (layout, warm_slots) = {
-            let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
-            let sess = sess_opt
-                .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-                .ok_or_else(|| {
-                    ModelError::Execution("MOSS-Image requires MossImageSession attached".into())
-                })?;
-            step_ctx.begin_step();
-
-            let mut rope_reallocated = false;
-            let cond_rope_key = MossRopeCacheKey {
-                rows,
-                cols,
-                txt_tokens: cond_txt_tokens,
-                f_offset: cond_f_offset,
-            };
-            let rope_cond = if let Some((cached_key, cached_rope)) = sess.cond_rope_cache.as_ref()
-                && cached_key == &cond_rope_key
-            {
-                cached_rope.clone()
-            } else {
-                let cond_pos =
-                    moss_joint_positions_with_offset(rows, cols, cond_txt_tokens, cond_f_offset);
-                let built = persist_rope(
-                    step_ctx,
-                    &build_moss_rope_table(step_ctx, &model_cfg, &cond_pos)?,
-                )?;
-                sess.cond_rope_cache = Some((cond_rope_key, built.clone()));
-                rope_reallocated = true;
-                built
-            };
-            let rope_uncond = match uncond_txt_tokens {
-                Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
-                Some(ut) => {
-                    let uncond_f_offset = if use_ai_toolkit_rope {
-                        -(ut as i64)
+        let (text_cond_bytes, neg_branch, ref_kv) = {
+            let sess = ctx.session_as_mut::<MossImageSession>()?;
+            let tc = sess.encode_text_cached(&hw_budget, cond_txt_tokens, cond_f_offset, pos_act_bytes)?;
+            let nb = match neg_act_pair {
+                Some((ut, n_act)) => {
+                    let uncond_f_offset = if use_ai_toolkit_rope { -(ut as i64) } else { 0 };
+                    let tu = sess.encode_text_cached(&hw_budget, ut, uncond_f_offset, n_act)?;
+                    let (cu, su) = if ut == cond_txt_tokens && uncond_f_offset == cond_f_offset {
+                        (cos_cond.clone(), sin_cond.clone())
                     } else {
-                        0
+                        let upos = moss_joint_positions_with_offset(rows, cols, ut, uncond_f_offset);
+                        encode_moss_rope_tables_f32(&model_cfg, &upos)?
                     };
-                    let uncond_rope_key = MossRopeCacheKey {
-                        rows,
-                        cols,
-                        txt_tokens: ut,
-                        f_offset: uncond_f_offset,
-                    };
-                    if let Some((cached_key, cached_rope)) = sess.uncond_rope_cache.as_ref()
-                        && cached_key == &uncond_rope_key
-                    {
-                        Some(cached_rope.clone())
-                    } else {
-                        let uncond_pos =
-                            moss_joint_positions_with_offset(rows, cols, ut, uncond_f_offset);
-                        let built = persist_rope(
-                            step_ctx,
-                            &build_moss_rope_table(step_ctx, &model_cfg, &uncond_pos)?,
-                        )?;
-                        sess.uncond_rope_cache = Some((uncond_rope_key, built.clone()));
-                        rope_reallocated = true;
-                        Some(built)
-                    }
+                    Some((
+                        MossStepSpec::new(img_tokens, ut, total_ref_tokens, true),
+                        tu,
+                        cu,
+                        su,
+                    ))
                 }
                 None => None,
             };
-
-            let (layout, mut any_reallocated) = MossStepLayout::prepare(
-                &mut sess.slots,
-                step_ctx,
-                &model_cfg,
-                img_tokens,
-                cond_txt_tokens,
-                rope_cond,
-                uncond_txt_tokens,
-                rope_uncond,
-                total_ref_tokens,
-            )?;
-            any_reallocated |= rope_reallocated;
-
-            if total_ref_tokens > 0 {
-                let need_new_kv = sess
-                    .ref_kv
-                    .as_ref()
-                    .is_none_or(|kv| kv.ref_tokens != total_ref_tokens);
-                if need_new_kv {
-                    sess.ref_kv = Some(MossRefKvCache::allocate(
-                        step_ctx,
-                        &model_cfg,
-                        total_ref_tokens,
-                    )?);
-                    any_reallocated = true;
-                }
-                if sess.ref_grids != ref_grids || sess.ref_rope.is_none() {
-                    let ref_pos = moss_reference_positions(&ref_grids);
-                    sess.ref_rope = Some(persist_rope(
-                        step_ctx,
-                        &build_moss_rope_table(step_ctx, &model_cfg, &ref_pos)?,
-                    )?);
-                    sess.ref_grids = ref_grids.clone();
-                    any_reallocated = true;
-                }
-            } else if sess.ref_kv.is_some() {
-                sess.ref_kv = None;
-                sess.ref_rope = None;
-                sess.ref_grids.clear();
-                any_reallocated = true;
-            }
-
-            if any_reallocated {
-                sess.clear_graphs();
-            }
-
-            if total_ref_tokens > 0 {
-                let mut ref_lat = sess
-                    .slots
-                    .get(SLOT_REF_LATENTS)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ModelError::Execution("MOSS SlotPool missing ref_latents".into())
-                    })?;
-                step_ctx.upload_bf16_into(&mut ref_lat, &ref_tokens_bf16)?;
-                let ref_rope = sess.ref_rope.as_ref().expect("allocated ref_rope");
-                let ref_kv = sess.ref_kv.as_mut().expect("allocated ref_kv");
-                sess.transformer
-                    .precompute_ref_kv_into(step_ctx, &ref_lat, ref_rope, ref_kv, None)?;
-            }
-
-            step_ctx.begin_step();
-            let pos_t = step_ctx.from_host_bf16(&pos_bf16, [cond_txt_tokens, expected_dim])?;
-            let mut text_cond_dst = sess
-                .slots
-                .get(SLOT_TEXT_HIDDEN_COND)
-                .cloned()
-                .ok_or_else(|| {
-                    ModelError::Execution("MOSS SlotPool missing text_hidden_cond".into())
-                })?;
-            sess.transformer.encode_text_into_with_offset(
-                step_ctx,
-                &pos_t,
-                &mut text_cond_dst,
-                cond_f_offset,
-            )?;
-
-            if let (Some(ut), Some(nb)) = (uncond_txt_tokens, neg_bf16.as_ref()) {
-                let uncond_f_offset = if use_ai_toolkit_rope {
-                    -(ut as i64)
-                } else {
-                    0
-                };
-                let neg_t = step_ctx.from_host_bf16(nb, [ut, expected_dim])?;
-                let mut text_uncond_dst = sess
-                    .slots
-                    .get(SLOT_TEXT_HIDDEN_UNCOND)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ModelError::Execution("MOSS SlotPool missing text_hidden_uncond".into())
-                    })?;
-                sess.transformer.encode_text_into_with_offset(
-                    step_ctx,
-                    &neg_t,
-                    &mut text_uncond_dst,
-                    uncond_f_offset,
-                )?;
-            }
-
-            let slots_taken = std::mem::take(&mut sess.slots);
-            (layout, slots_taken)
+            let rkv = if total_ref_tokens > 0 {
+                let ref_act = convert_bf16_bytes_to_dtype(&ref_tokens_bf16, act_dtype)?;
+                Some(sess.precompute_ref_kv(&hw_budget, &ref_grids, ref_act)?)
+            } else {
+                None
+            };
+            (tc, nb, rkv)
         };
 
-        dit_engine.set_planned_denoise_steps(Some(req.steps.max(1)));
-
-        // 7. Build MOSS snapped sigma schedule (`shift = 5.0` -> `1000`-step grid), optionally
-        //    truncated for img2img / upscale `denoise < 1.0`.
-        let mut sigmas = self.schedule.sigmas(req.steps.max(1));
-        if start_latent_bf16.is_some() && req.denoise < 1.0 {
-            sigmas = truncate_schedule_for_denoise(&sigmas, req.denoise)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        }
-        let actual_steps = sigmas.len().saturating_sub(1).max(1);
-        let time_scale = self.schedule.num_train_timesteps.max(1) as f64;
-        let schedule = TimestepSchedule::from_sigmas(sigmas.clone())
-            .map_err(|e| ModelError::InvalidInput(format!("invalid MOSS schedule: {e}")))?;
-
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default()).with_slots(warm_slots);
-
+        // 8. Multi-step Euler denoising loop on `strassen::author` + `CudaExecBackend` + `OomStepDownRunner`.
         let num_images = req.num_images.max(1);
         let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
         let mut peak_vram_bytes = 0u64;
+        let (yield_gate, cancel) = (ctx.yield_gate().cloned(), Arc::clone(ctx.cancellation()));
 
-        let batch_result: Result<()> = (|| {
-            for img_idx in 0..num_images {
-                if ctx.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
-                let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_bf16 = moss_gaussian_latent_bf16(img_seed, img_tokens * latent_channels);
-                let init_bf16 = match start_latent_bf16.as_deref() {
-                    Some(start_bf16) if req.denoise < 1.0 => {
-                        noise_start_latent_bf16(start_bf16, &noise_bf16, sigmas[0])
-                            .map_err(|e| ModelError::Execution(e.to_string()))?
-                    }
-                    _ => noise_bf16,
-                };
-                if let Some(mut lat_slot) = denoiser.slots().get(SLOT_LATENT_X).cloned() {
-                    ctx.step_ctx().upload_bf16_into(&mut lat_slot, &init_bf16)?;
-                }
-
-                ctx.set_stage("denoising");
-                let _plan_guard = dit_engine.denoise_plan_guard();
-                let loras_for_resume = Arc::clone(&effective_loras);
-                let last_step_completed = Cell::new(0usize);
-                let mut v0_captured: Option<Vec<f32>> = None;
-
-                denoiser.run(
-                    ctx,
-                    &schedule,
-                    MossImageSession::suspend,
-                    |c| MossImageSession::resume(
-                        c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1,
-                    ),
-                    |c, slots, step| {
-                        let timestep = (step.sigma_now * time_scale) as f32;
-                        let dt = (step.sigma_next - step.sigma_now) as f32;
-                        let capture_v0 = c.tap_enabled() && img_idx == 0 && step.step_index == 0;
-                        let v0 = {
-                            let (step_ctx, sess_opt) = c.step_ctx_and_session_mut();
-                            let sess = sess_opt
-                                .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-                                .ok_or_else(|| {
-                                    ModelError::Execution(
-                                        "MossImageSession missing during denoise step".into(),
-                                    )
-                                })?;
-                            let graphs = sess.use_graphs.then_some(&mut sess.graph);
-                            if use_cfg {
-                                sess.transformer.denoise_step_cfg(
-                                    step_ctx,
-                                    slots,
-                                    &layout,
-                                    graphs,
-                                    timestep,
-                                    req.guidance_scale,
-                                    dt,
-                                    sess.ref_kv.as_ref(),
-                                    step.step_index,
-                                    actual_steps,
-                                    capture_v0,
-                                )?
-                            } else {
-                                sess.transformer.denoise_step(
-                                    step_ctx,
-                                    slots,
-                                    &layout,
-                                    graphs,
-                                    timestep,
-                                    dt,
-                                    sess.ref_kv.as_ref(),
-                                    step.step_index,
-                                    actual_steps,
-                                    capture_v0,
-                                )?
-                            }
-                        };
-                        if let Some(v) = v0 {
-                            v0_captured = Some(v);
-                        }
-                        last_step_completed.set(step.step_index);
-                        Ok(DenoiseStepOutput::default())
-                    },
-                )?;
-                drop(_plan_guard);
-                dit_engine.sync_compute()?;
-
-                peak_vram_bytes = peak_vram_bytes
-                    .max(ctx.step_ctx().telemetry().scratch_high_water_bytes as u64);
-                if let Some((used, _)) = dit_engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
-
-                if let Some(v0) = v0_captured {
-                    ctx.tap_f32("v.step0", Some(0), vec![img_tokens, latent_channels], &v0);
-                }
-
-                let lat_slot = denoiser.slots().get(SLOT_LATENT_X).ok_or_else(|| {
-                    ModelError::Execution("MOSS-Image SlotPool missing latent_x after denoise".into())
-                })?;
-                let latent_f32 = ctx.step_ctx().to_host_f32(lat_slot)?;
-                if img_idx == 0 && ctx.tap_enabled() {
-                    ctx.tap_f32(
-                        "latent.final",
-                        Some(actual_steps.saturating_sub(1)),
-                        vec![img_tokens, latent_channels],
-                        &latent_f32,
-                    );
-                }
-                denoised_latents.push((img_seed, latent_f32));
+        for img_idx in 0..num_images {
+            if ctx.is_cancelled() {
+                return Err(ModelError::Cancelled);
             }
-            Ok(())
-        })();
+            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
+            let noise_bf16 = moss_gaussian_latent_bf16(img_seed, img_tokens * latent_channels);
+            let init_bf16 = match start_latent_bf16.as_deref() {
+                Some(start_bf16) if req.denoise < 1.0 => {
+                    noise_start_latent_bf16(start_bf16, &noise_bf16, sigmas[0])
+                        .map_err(|e| ModelError::Execution(e.to_string()))?
+                }
+                _ => noise_bf16,
+            };
+            let mut latent_f32 =
+                decode_f32_slice(&init_bf16, DType::Bf16).map_err(map_author_err)?;
 
-        // Always return fixed-VA `SlotPool` to `MossImageSession`!
-        let reclaimed_slots = denoiser.into_slots();
-        ctx.session_as_mut::<MossImageSession>()?.slots = reclaimed_slots;
-        batch_result?;
+            ctx.set_stage("denoising");
+            let mut v0_captured: Option<Vec<f32>> = None;
+            {
+                let _loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
+                for step_idx in 0..actual_steps {
+                    if ctx.is_cancelled() {
+                        return Err(ModelError::Cancelled);
+                    }
+                    let (sigma_now, sigma_next) = schedule.step_pair(step_idx).ok_or_else(|| {
+                        ModelError::Execution(format!("MOSS schedule missing step {step_idx}"))
+                    })?;
+                    let timestep = (sigma_now * time_scale) as f32;
+                    let dt = (sigma_next - sigma_now) as f32;
+                    let lat_bytes =
+                        encode_f32_slice(&latent_f32, act_dtype).map_err(map_author_err)?;
+                    let t_sin =
+                        moss_timestep_sinusoidal_bytes(timestep, model_cfg.freq_dim, act_dtype)?;
 
-        // 8. Decode every denoised latent through `MossVae`, encode PNG/WebP, and emit!
-        trim_for_vae(&dit_engine, MOSS_CORESIDENT_VAE_MIN_VRAM, MOSS_VAE_MIN_FREE_VRAM);
-        let tile_cfg = VaeTileConfig::full();
+                    let vel_f32 = {
+                        let sess = ctx.session_as_mut::<MossImageSession>()?;
+                        let v_cond = sess.run_velocity_pass(
+                            &hw_budget,
+                            cond_spec,
+                            lat_bytes.clone(),
+                            text_cond_bytes.clone(),
+                            t_sin.clone(),
+                            cos_cond.clone(),
+                            sin_cond.clone(),
+                            ref_kv.as_ref(),
+                        )?;
+                        if let Some((u_spec, ref tu, ref cu, ref su)) = neg_branch {
+                            let v_uncond = sess.run_velocity_pass(
+                                &hw_budget,
+                                u_spec,
+                                lat_bytes,
+                                tu.clone(),
+                                t_sin,
+                                cu.clone(),
+                                su.clone(),
+                                ref_kv.as_ref(),
+                            )?;
+                            let mut blended = vec![0.0_f32; v_cond.len()];
+                            cfg_blend_slice_f32(
+                                CfgArgs {
+                                    cond: &v_cond,
+                                    uncond: &v_uncond,
+                                    scale: req.guidance_scale,
+                                },
+                                &mut blended,
+                            )?;
+                            blended
+                        } else {
+                            v_cond
+                        }
+                    };
 
+                    if img_idx == 0 && step_idx == 0 && ctx.tap_enabled() {
+                        v0_captured = Some(vel_f32.clone());
+                    }
+                    for (x, &v) in latent_f32.iter_mut().zip(vel_f32.iter()) {
+                        *x += dt * v;
+                    }
+                    ctx.progress_with_sigma(step_idx + 1, actual_steps, sigma_now);
+
+                    if step_idx + 1 < actual_steps
+                        && let Some(ref gate) = yield_gate
+                    {
+                        let sess = ctx.session_as_mut::<MossImageSession>()?;
+                        gate.maybe_yield_at_step_boundary_with(
+                            step_idx,
+                            Some(cancel.as_ref()),
+                            sess,
+                            |s| {
+                                s.backend.drain_and_release_ephemeral();
+                                Ok(0)
+                            },
+                            |_| Ok(()),
+                        )?;
+                    }
+                }
+            }
+
+            if let Some((used, _)) = dit_engine.mem_info() {
+                peak_vram_bytes = peak_vram_bytes.max(used);
+            }
+            if let Some(v0) = v0_captured {
+                ctx.tap_f32("v.step0", Some(0), vec![img_tokens, latent_channels], &v0);
+            }
+            if img_idx == 0 && ctx.tap_enabled() {
+                ctx.tap_f32(
+                    "latent.final",
+                    Some(actual_steps.saturating_sub(1)),
+                    vec![img_tokens, latent_channels],
+                    &latent_f32,
+                );
+            }
+            denoised_latents.push((img_seed, latent_f32));
+        }
+
+        // 9. Decode every denoised latent through `MossVae`, encode WebP/PNG, and emit!
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());
         let mut final_out_dims = (eff_w, eff_h);
         for (idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
@@ -1490,7 +1875,6 @@ impl MossImagePlugin {
                     .map_err(|e| {
                         ModelError::Execution(format!("MOSS-Image VAE decode failed: {e}"))
                     })?;
-                vae.engine.release_ephemeral_buffers();
                 tracing::info!(
                     width = decoded.width,
                     height = decoded.height,
@@ -1517,8 +1901,14 @@ impl MossImagePlugin {
             ctx.set_stage("decoding");
             ctx.progress(idx + 1, num_images as usize);
             let artifact = emit_rgba8_image(
-                ctx, &rgba8, out_w, out_h, req.output_format, Some(img_seed),
-                Some(compiled_prompt.clone()), false,
+                ctx,
+                &rgba8,
+                out_w,
+                out_h,
+                req.output_format,
+                Some(img_seed),
+                Some(compiled_prompt.clone()),
+                false,
             )?;
             artifacts.push(artifact);
         }
@@ -1572,54 +1962,51 @@ impl ModelPlugin for MossImagePlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        let transformer = if let Some(ckpt) = weights
+        let shared_vae = weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY);
+        let quant_policy = weights.quant_policy();
+        validate_quant_policy_supported(&quant_policy, DType::Bf16)?;
+
+        if let Some(ckpt) = weights
             .checkpoint("transformer")
             .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(feature = "cuda")]
-            {
-                let comp_name = weights
-                    .component_name("transformer")
-                    .or_else(|| weights.component_name("model"))
-                    .unwrap_or("transformer");
-                let dit_comp = ckpt
-                    .component(comp_name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_cfg = MossImageConfig::from_component(dit_comp)?;
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                let loader = strassen_model::open_component_loader(&engine, ckpt, comp_name, quant_policy)?
-                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                MOSSImageTransformer::load(dit_cfg, &loader)?
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = ckpt;
-                return Err(ModelError::Execution(
-                    "MOSS-Image live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
-                ));
-            }
+            let comp_name = weights
+                .component_name("transformer")
+                .or_else(|| weights.component_name("model"))
+                .unwrap_or("transformer");
+            let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+            let (cfg, resolver, source) =
+                build_checkpoint_source(Arc::clone(ckpt), comp_name, DType::Bf16, Arc::clone(&loras))?;
+            Ok(Box::new(MossImageSession::from_source(
+                engine,
+                cfg,
+                resolver,
+                source,
+                loras,
+                ckpt.id().sha256.clone(),
+                DType::Bf16,
+                shared_vae,
+                self.use_graphs,
+            )))
         } else if let Some(loader) = weights.loader("transformer") {
             let cfg = weights
                 .resource::<MossImageConfig>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(MossImageConfig::production);
-            MOSSImageTransformer::load(cfg, loader)?
+            let session = MossImageSession::synthetic(
+                engine,
+                cfg,
+                loader.synthetic_seed().unwrap_or(42),
+                DType::Bf16,
+                shared_vae,
+                self.use_graphs,
+            )?;
+            Ok(Box::new(session))
         } else {
-            return Err(ModelError::Weights(
+            Err(ModelError::Weights(
                 "MOSS-Image load_session requires a bound `transformer` or `model` slot".into(),
-            ));
-        };
-
-        let shared_vae = weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY);
-        Ok(Box::new(MossImageSession::from_transformer(
-            engine,
-            transformer,
-            shared_vae,
-        )))
+            ))
+        }
     }
 
     fn prepare(
@@ -1638,93 +2025,217 @@ impl ModelPlugin for MossImagePlugin {
             "generate" => {
                 let width = take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
                 let height = take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
-                let provided = normalized_payload.get("num_images").or_else(|| normalized_payload.get("batch_size")).is_some();
-                let num_images = take_wire_field::<u32>(&mut normalized_payload, "generate", "num_images", &["batch_size"])?;
+                let provided = normalized_payload
+                    .get("num_images")
+                    .or_else(|| normalized_payload.get("batch_size"))
+                    .is_some();
+                let num_images = take_wire_field::<u32>(
+                    &mut normalized_payload,
+                    "generate",
+                    "num_images",
+                    &["batch_size"],
+                )?;
                 if provided && num_images.is_none() {
                     return Err(cozy_plugin_spec::SchemaError::InvalidType {
-                        field: "num_images".into(), message: "expected a count".into(),
-                    }.into());
+                        field: "num_images".into(),
+                        message: "expected a count".into(),
+                    }
+                    .into());
                 }
                 let num_images = num_images.unwrap_or(1);
                 if !(1..=16).contains(&num_images) {
                     return Err(cozy_plugin_spec::SchemaError::OutOfRangeI64 {
-                        field: "num_images".into(), value: num_images.into(), min: 1, max: 16,
-                    }.into());
+                        field: "num_images".into(),
+                        value: num_images.into(),
+                        min: 1,
+                        max: 16,
+                    }
+                    .into());
                 }
-                (GenerateInput::from_wire_value(normalized_payload)?.into_fields(), RenderOptions {
-                    width_opt: width, height_opt: height, num_images,
-                    ..Default::default()
-                })
+                (
+                    GenerateInput::from_wire_value(normalized_payload)?.into_fields(),
+                    RenderOptions {
+                        width_opt: width,
+                        height_opt: height,
+                        num_images,
+                        ..Default::default()
+                    },
+                )
             }
             "image" => {
                 let ImageInputFields {
-                    prompt, aspect_ratio, megapixels, negative_prompt, seed, control,
+                    prompt,
+                    aspect_ratio,
+                    megapixels,
+                    negative_prompt,
+                    seed,
+                    control,
                     regions,
                 } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels: Some(megapixels as f64),
-                    seed, steps: None, guidance: None, negative_prompt, regions, control,
-                }, RenderOptions::default())
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels: Some(megapixels as f64),
+                        seed,
+                        steps: None,
+                        guidance: None,
+                        negative_prompt,
+                        regions,
+                        control,
+                    },
+                    RenderOptions::default(),
+                )
             }
             "edit" => {
-                let references = take_wire_field(&mut normalized_payload, "edit", "references", &["reference_images", "pictures"])?;
+                let references = take_wire_field(
+                    &mut normalized_payload,
+                    "edit",
+                    "references",
+                    &["reference_images", "pictures"],
+                )?;
                 let EditInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
+                    prompt,
+                    aspect_ratio,
+                    megapixels,
+                    seed,
+                    steps,
+                    guidance,
+                    negative_prompt,
+                    regions,
+                    control,
                 } = EditInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
-                }, RenderOptions {
-                    direct_references: references,
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels,
+                        seed,
+                        steps,
+                        guidance,
+                        negative_prompt,
+                        regions,
+                        control,
+                    },
+                    RenderOptions {
+                        direct_references: references,
+                        ..Default::default()
+                    },
+                )
             }
             "control" => {
                 let ControlInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
+                    prompt,
+                    aspect_ratio,
+                    megapixels,
+                    seed,
+                    steps,
+                    guidance,
+                    negative_prompt,
+                    regions,
+                    control,
                 } = ControlInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
-                }, RenderOptions::default())
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels,
+                        seed,
+                        steps,
+                        guidance,
+                        negative_prompt,
+                        regions,
+                        control,
+                    },
+                    RenderOptions::default(),
+                )
             }
             "text_to_image" => {
                 let TextToImageInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
+                    prompt,
+                    aspect_ratio,
+                    megapixels,
+                    seed,
+                    steps,
+                    guidance,
+                    negative_prompt,
+                    regions,
+                    control,
                 } = TextToImageInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
-                    regions, control,
-                }, RenderOptions::default())
+                (
+                    GenerateInputFields {
+                        prompt,
+                        aspect_ratio,
+                        megapixels,
+                        seed,
+                        steps,
+                        guidance,
+                        negative_prompt,
+                        regions,
+                        control,
+                    },
+                    RenderOptions::default(),
+                )
             }
             "image_to_image" => {
                 let ImageToImageInputFields {
-                    image, prompt, strength, megapixels, steps, guidance, negative_prompt, seed,
+                    image,
+                    prompt,
+                    strength,
+                    megapixels,
+                    steps,
+                    guidance,
+                    negative_prompt,
+                    seed,
                 } = ImageToImageInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt: PromptInput { text: prompt, references: Vec::new(), },
-                    aspect_ratio: None, megapixels, seed, steps, guidance, negative_prompt,
-                    regions: None, control: Vec::new(),
-                }, RenderOptions {
-                    init_image: Some(image), denoise_opt: Some(strength),
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt: PromptInput {
+                            text: prompt,
+                            references: Vec::new(),
+                        },
+                        aspect_ratio: None,
+                        megapixels,
+                        seed,
+                        steps,
+                        guidance,
+                        negative_prompt,
+                        regions: None,
+                        control: Vec::new(),
+                    },
+                    RenderOptions {
+                        init_image: Some(image),
+                        denoise_opt: Some(strength),
+                        ..Default::default()
+                    },
+                )
             }
             "upscale" => {
                 let UpscaleInputFields {
-                    image, megapixels, denoise, seed,
+                    image,
+                    megapixels,
+                    denoise,
+                    seed,
                 } = UpscaleInput::from_wire_value(normalized_payload)?.into_fields();
-                (GenerateInputFields {
-                    prompt: PromptInput::default(), aspect_ratio: None,
-                    megapixels: Some(megapixels as f64), seed, steps: None, guidance: None,
-                    negative_prompt: None, regions: None, control: Vec::new(),
-                }, RenderOptions {
-                    init_image: Some(image), denoise_opt: Some(denoise), upscale: true,
-                    ..Default::default()
-                })
+                (
+                    GenerateInputFields {
+                        prompt: PromptInput::default(),
+                        aspect_ratio: None,
+                        megapixels: Some(megapixels as f64),
+                        seed,
+                        steps: None,
+                        guidance: None,
+                        negative_prompt: None,
+                        regions: None,
+                        control: Vec::new(),
+                    },
+                    RenderOptions {
+                        init_image: Some(image),
+                        denoise_opt: Some(denoise),
+                        upscale: true,
+                        ..Default::default()
+                    },
+                )
             }
             other => {
                 return Err(ModelError::InvalidInput(format!(
@@ -1765,10 +2276,15 @@ impl ModelPlugin for MossImagePlugin {
         let first_ref_dims = (!req.is_control())
             .then(|| req.references.first().and_then(|r| probe_staged_image_dims(&r.media)))
             .flatten();
-        let first_ctrl_dims = req.controls.first().and_then(|c| probe_staged_image_dims(&c.media));
+        let first_ctrl_dims = req
+            .controls
+            .first()
+            .and_then(|c| probe_staged_image_dims(&c.media));
         let init_dims = req.init_image.as_ref().and_then(probe_staged_image_dims);
         let activations = req.companion_lora_activations();
-        if let Ok((w, h)) = req.resolve_effective_dimensions(first_ref_dims, first_ctrl_dims, init_dims) {
+        if let Ok((w, h)) =
+            req.resolve_effective_dimensions(first_ref_dims, first_ctrl_dims, init_dims)
+        {
             prepared.geometry = Some(
                 DenoiseGeometry::image(w, h)
                     .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
@@ -1790,7 +2306,8 @@ impl ModelPlugin for MossImagePlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let mut req = normalize_moss_request("generate", inputs.into_fields(), RenderOptions::default())?;
+        let mut req =
+            normalize_moss_request("generate", inputs.into_fields(), RenderOptions::default())?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media.resolve(
                 &format!("references[{i}]"),
@@ -1812,6 +2329,83 @@ impl ModelPlugin for MossImagePlugin {
     }
 }
 
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+fn build_hardware_budget(ctx: &RunCtx<'_>, steps: usize) -> HardwareBudget {
+    let vram_cap_bytes = ctx
+        .invoke_meta()
+        .vram_cap_bytes
+        .or_else(|| ctx.weights().resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+    let usable_vram_bytes = ctx
+        .weights()
+        .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .or_else(|| ctx.engine().mem_info().map(|(_, total)| total))
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: steps.max(1),
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+fn dtype_to_encoding(dtype: DType) -> Result<WeightEncoding> {
+    match dtype {
+        DType::F32 => Ok(WeightEncoding::F32),
+        DType::Fp16 => Ok(WeightEncoding::F16),
+        DType::Bf16 => Ok(WeightEncoding::Bf16),
+        other => Err(ModelError::Weights(format!(
+            "unsupported MOSS-Image weight dtype {other}"
+        ))),
+    }
+}
+
+fn convert_bf16_bytes_to_dtype(bf16_bytes: &[u8], target: DType) -> Result<Vec<u8>> {
+    if target == DType::Bf16 {
+        return Ok(bf16_bytes.to_vec());
+    }
+    let vals = decode_f32_slice(bf16_bytes, DType::Bf16).map_err(map_author_err)?;
+    encode_f32_slice(&vals, target).map_err(map_author_err)
+}
+
+fn map_author_err(err: AuthorError) -> ModelError {
+    match err {
+        AuthorError::Cancelled => ModelError::Cancelled,
+        AuthorError::Strassen(e) => ModelError::from(e),
+        AuthorError::MissingWeight { .. }
+        | AuthorError::UnknownSlot { .. }
+        | AuthorError::WeightShapeMismatch { .. } => ModelError::Weights(err.to_string()),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+fn map_plan_err(err: PlanError) -> ModelError {
+    match err {
+        PlanError::InfeasibleFloor { .. } => {
+            ModelError::Strassen(Error::OutOfMemory(err.to_string()))
+        }
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+fn map_exec_err(err: ExecError) -> ModelError {
+    match err {
+        ExecError::OutOfMemory {
+            location,
+            requested_bytes,
+            available_bytes,
+        } => ModelError::Strassen(Error::OutOfMemory(format!(
+            "{location}: requested {requested_bytes} B > available {available_bytes} B"
+        ))),
+        ExecError::MissingWeight { .. } => ModelError::Weights(err.to_string()),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod plugin_regression_tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
@@ -1822,18 +2416,30 @@ mod plugin_regression_tests {
     fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
         let plugin = MossImagePlugin::new();
         let meta = PrepareMeta::default();
-        let prepared = plugin.prepare("", json!({
-            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
-        }), &meta).unwrap();
+        let prepared = plugin
+            .prepare(
+                "",
+                json!({
+                    "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
+                }),
+                &meta,
+            )
+            .unwrap();
         let req = prepared.into_request::<NormalizedMossRequest>().unwrap();
-        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
+        assert_eq!(
+            (req.width, req.height, req.seed, req.num_images),
+            (1024, 1024, 42, 1)
+        );
         assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
-        for bad in [json!({"batch_size":2,"num_images":1}), json!({"num_images":0}),
-                    json!({"batch_size":17}), json!({"num_images":null})] {
+        for bad in [
+            json!({"batch_size":2,"num_images":1}),
+            json!({"num_images":0}),
+            json!({"batch_size":17}),
+            json!({"num_images":null}),
+        ] {
             assert!(plugin.prepare("generate", bad, &meta).is_err());
         }
     }
-
 
     #[test]
     fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_draws_torch_cpu_noise() {
@@ -1848,7 +2454,11 @@ mod plugin_regression_tests {
         let meta = PrepareMeta::default();
         let mut staged = StagedInputs::new();
         for (id, w, h) in [("ref0", 1920, 1080), ("ctrl0", 1024, 1024)] {
-            let mut m = ResolvedStagedMedia::from_path(id, MediaKind::Image, std::path::PathBuf::from(format!("/tmp/{id}.png")));
+            let mut m = ResolvedStagedMedia::from_path(
+                id,
+                MediaKind::Image,
+                std::path::PathBuf::from(format!("/tmp/{id}.png")),
+            );
             (m.width, m.height) = (Some(w), Some(h));
             staged.insert(m);
         }
@@ -1858,17 +2468,31 @@ mod plugin_regression_tests {
             "references": [{"key": "hero", "type": "image", "file": "ref0", "role": "edit"}]
         });
         let mut ctrl_prep = plugin
-            .prepare("generate", json!({"prompt": prompt, "width": 1024, "height": 1024, "control": [{"kind": "depth", "image": {"file": "ctrl0"}}]}), &meta)
+            .prepare(
+                "generate",
+                json!({"prompt": prompt, "width": 1024, "height": 1024, "control": [{"kind": "depth", "image": {"file": "ctrl0"}}]}),
+                &meta,
+            )
             .unwrap();
         assert!(ctrl_prep.features.get("edit_preserve").is_none());
         ModelPlugin::resolve_staged_prepared(&plugin, &mut ctrl_prep, &staged).unwrap();
-        assert_eq!(ctrl_prep.geometry.as_ref().unwrap().reference_tokens, (1024 / 16) * (1024 / 16));
+        assert_eq!(
+            ctrl_prep.geometry.as_ref().unwrap().reference_tokens,
+            (1024 / 16) * (1024 / 16)
+        );
 
         let mut edit_prep = plugin
-            .prepare("generate", json!({"prompt": prompt, "width": 1024, "height": 1024}), &meta)
+            .prepare(
+                "generate",
+                json!({"prompt": prompt, "width": 1024, "height": 1024}),
+                &meta,
+            )
             .unwrap();
         assert_eq!(edit_prep.features["edit_preserve"], json!(true));
         ModelPlugin::resolve_staged_prepared(&plugin, &mut edit_prep, &staged).unwrap();
-        assert_eq!(edit_prep.geometry.as_ref().unwrap().reference_tokens, (512 / 16) * (288 / 16));
+        assert_eq!(
+            edit_prep.geometry.as_ref().unwrap().reference_tokens,
+            (512 / 16) * (288 / 16)
+        );
     }
 }
