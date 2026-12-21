@@ -7,12 +7,16 @@
 #![forbid(unsafe_code)]
 
 pub mod check;
+pub mod cuda_backend;
 pub mod executor;
 pub mod graph;
 pub mod kernels;
 pub mod planner;
 
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
+pub use cuda_backend::{
+    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
+};
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
