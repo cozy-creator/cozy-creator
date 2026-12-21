@@ -59,8 +59,9 @@ use crate::worker_state::WorkerState;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 use crate::gpu_residency::{
-    GpuDeviceResidency, LlmMemorySource, LlmSidecarResidency, ModelResidencyTier,
-    NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile, query_physical_gpu_uuid,
+    GpuDeviceResidency, LiveAdmissionRefusal, LiveAdmissionSpec, LlmMemorySource,
+    LlmSidecarResidency, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
+    RegimeWeightProfile, estimate_invoke_activation_working_set, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -671,11 +672,207 @@ impl LoadedConstruction {
             tiled_activation_bytes: 0,
         }
     }
+
+    /// Infer the model's hidden dimension directly from its resolved block tensor shapes
+    /// (zero hardcoded model names; defaults to `3072` when no 2D block weights exist).
+    fn inferred_hidden_dim(&self) -> usize {
+        let Some(plan) = self.dit_plan.as_ref() else {
+            return 3072;
+        };
+        let mut dims: Vec<usize> = Vec::new();
+        if let Some(first_block) = plan.weights.blocks.first() {
+            for t in &first_block.tensors {
+                if t.logical_shape.len() == 2 {
+                    let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
+                    let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+                    let smaller = d0.min(d1);
+                    if smaller >= 512 && smaller <= 16384 {
+                        dims.push(smaller);
+                    }
+                }
+            }
+        }
+        if dims.is_empty() {
+            return 3072;
+        }
+        dims.sort_unstable();
+        dims[dims.len() / 2].clamp(256, 8192)
+    }
+
+    /// Build a non-zero [`LiveAdmissionSpec`] for `strassen::exec` lookahead admission using this
+    /// construction's resolved block/pinned weights and concrete request geometry (`Zero DryRun`).
+    fn live_admission_spec(
+        &self,
+        geometry: Option<DenoiseGeometry>,
+        steps: usize,
+        ranks: usize,
+    ) -> LiveAdmissionSpec {
+        let weight_bytes = self.estimated_gpu_weight_bytes();
+        let (total_weight_bytes, pinned_weight_bytes, block_vmm_bytes) =
+            if let Some(plan) = self.dit_plan.as_ref() {
+                let blocks: Vec<u64> = plan
+                    .weights
+                    .blocks
+                    .iter()
+                    .map(|b| crate::gpu_residency::vmm_align_saturating(b.aligned_bytes))
+                    .collect();
+                (
+                    plan.weights.total_stored_bytes.max(weight_bytes),
+                    plan.weights.pinned.aligned_bytes,
+                    blocks,
+                )
+            } else {
+                (weight_bytes, weight_bytes, Vec::new())
+            };
+        let hidden_dim = self.inferred_hidden_dim();
+        let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
+            geometry,
+            hidden_dim,
+            total_weight_bytes,
+            ranks,
+        );
+        LiveAdmissionSpec {
+            total_weight_bytes,
+            pinned_weight_bytes,
+            block_vmm_bytes,
+            peak_activation_bytes,
+            min_activation_bytes,
+            steps: steps.max(1),
+        }
+    }
+
+    /// Returns `true` when `slot_name` / `ck` represents a runtime adapter/LoRA or non-base
+    /// companion slot that can hot-swap atop a shared resident base `ConstructionWarmCache`.
+    fn is_adapter_or_lora_slot(&self, slot_name: &str, ck: &Checkpoint) -> bool {
+        if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
+            return true;
+        }
+        let leaf = slot_leaf_name(slot_name)
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        if matches!(leaf.as_str(), "pdd8" | "turbo" | "restore" | "adapter")
+            || leaf.starts_with("lora_")
+            || leaf.contains("_lora_")
+            || leaf.ends_with("_adapter")
+        {
+            return true;
+        }
+        let sha = ck.id().sha256.as_str();
+        self.pdd8_checkpoint
+            .as_ref()
+            .is_some_and(|p| p.id().sha256 == sha)
+            || self
+                .regenerate_lora_checkpoint
+                .as_ref()
+                .is_some_and(|p| p.id().sha256 == sha)
+    }
+
+    /// Base-checkpoint identity excluding runtime adapter/LoRA/text-encoder/optional-companion
+    /// slots, allowing constructions differing ONLY in adapter/LoRA slots (e.g.,
+    /// `qwen-image-2/generate` vs `qwen-image-2/generate_turbo`) to share one resident
+    /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE.
+    fn base_warm_cache_key(&self) -> BaseWarmCacheKey {
+        let opt_sha = |ck: &Option<Arc<Checkpoint>>| ck.as_ref().map(|c| c.id().sha256.clone());
+        let primary_sha256 = self.primary_checkpoint.id().sha256.clone();
+        let vae_sha256 = opt_sha(&self.vae_checkpoint);
+        let audio_vae_sha256 = opt_sha(&self.audio_vae_checkpoint);
+        let connectors_sha256 = opt_sha(&self.connectors_checkpoint);
+        let text_connector_sha256 = opt_sha(&self.text_connector_checkpoint);
+        let flash_vsr_sha256 = opt_sha(&self.flash_vsr_checkpoint);
+        let latent_upsampler_sha256 = opt_sha(&self.latent_upsampler_checkpoint);
+        let vocoder_sha256 = opt_sha(&self.vocoder_checkpoint);
+
+        let mut known_base_shas: BTreeSet<&str> = BTreeSet::new();
+        known_base_shas.insert(primary_sha256.as_str());
+        for s in [
+            vae_sha256.as_deref(),
+            audio_vae_sha256.as_deref(),
+            connectors_sha256.as_deref(),
+            text_connector_sha256.as_deref(),
+            flash_vsr_sha256.as_deref(),
+            latent_upsampler_sha256.as_deref(),
+            vocoder_sha256.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            known_base_shas.insert(s);
+        }
+
+        let mut extra_base_slots = BTreeSet::new();
+        for (slot_name, slot) in &self.slots {
+            if self.is_adapter_or_lora_slot(slot_name, &slot.checkpoint) {
+                continue;
+            }
+            let sha = slot.checkpoint.id().sha256.as_str();
+            if known_base_shas.contains(sha) {
+                continue;
+            }
+            extra_base_slots.insert((
+                slot_leaf_name(slot_name).trim().to_ascii_lowercase(),
+                sha.to_owned(),
+            ));
+        }
+
+        BaseWarmCacheKey {
+            family: self.family(),
+            variant: self.variant_name(),
+            primary_sha256,
+            vae_sha256,
+            audio_vae_sha256,
+            connectors_sha256,
+            text_connector_sha256,
+            flash_vsr_sha256,
+            latent_upsampler_sha256,
+            vocoder_sha256,
+            extra_base_slots,
+        }
+    }
+
+    /// Exact slot-name -> checkpoint-SHA signature across all bound slots (including adapter/LoRA
+    /// slots and qualified entrypoint paths) to distinguish base vs adapter-overlay constructions.
+    fn full_slot_signature(&self) -> BTreeMap<String, String> {
+        let mut sig: BTreeMap<String, String> = self
+            .slots
+            .iter()
+            .map(|(k, s)| (k.clone(), s.checkpoint.id().sha256.clone()))
+            .collect();
+        if let Some(ref pdd8) = self.pdd8_checkpoint {
+            sig.entry("__pdd8".into())
+                .or_insert_with(|| pdd8.id().sha256.clone());
+        }
+        if let Some(ref regen) = self.regenerate_lora_checkpoint {
+            sig.entry("__regenerate_lora".into())
+                .or_insert_with(|| regen.id().sha256.clone());
+        }
+        sig
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseWarmCacheKey {
+    family: &'static str,
+    variant: String,
+    primary_sha256: String,
+    vae_sha256: Option<String>,
+    audio_vae_sha256: Option<String>,
+    connectors_sha256: Option<String>,
+    text_connector_sha256: Option<String>,
+    flash_vsr_sha256: Option<String>,
+    latent_upsampler_sha256: Option<String>,
+    vocoder_sha256: Option<String>,
+    extra_base_slots: BTreeSet<(String, String)>,
 }
 
 impl Drop for LoadedConstruction {
     fn drop(&mut self) {
-        self.clear_warm_runner(false);
+        // Only clear the warm runner when this is the last LoadedConstruction sharing it
+        // (preserving warm base-checkpoint caches shared across adapter/LoRA constructions,
+        // Owner decision 2026-12-21 / `2eb14e403`).
+        if Arc::strong_count(&self.warm_runner) == 1 {
+            self.clear_warm_runner(false);
+        }
     }
 }
 
@@ -2621,6 +2818,8 @@ impl ExecutorSession {
             record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
             let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut seen_warm_caches: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
             for (name, c) in &self.constructions {
                 let engines = c.warm_runner.resident_engines();
                 let engine_devs: Vec<i32> = engines.iter().map(|e| e.device_ordinal()).collect();
@@ -2630,6 +2829,8 @@ impl ExecutorSession {
                     ctx.remove_model(name);
                     continue;
                 }
+                let is_primary_cache_owner =
+                    seen_warm_caches.insert(Arc::as_ptr(&c.warm_runner) as usize);
                 let mut live_vmm_weight_bytes = 0u64;
                 let mut any_vmm_on_dev = false;
                 let mut any_mapped_vmm_on_dev = false;
@@ -2661,22 +2862,31 @@ impl ExecutorSession {
                     Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
                     None => ModelResidencyTier::Cold,
                 };
+                // Charge shared base-checkpoint VRAM/host-RAM weight bytes strictly ONCE across
+                // alias constructions sharing the same `Arc<ConstructionWarmCache>`.
                 let weight_vram_bytes = match tier {
-                    ModelResidencyTier::Gpu => {
+                    ModelResidencyTier::Gpu if is_primary_cache_owner => {
                         if live_vmm_weight_bytes > 0 {
                             live_vmm_weight_bytes
                         } else {
                             c.estimated_gpu_weight_bytes()
                         }
                     }
-                    ModelResidencyTier::HostRam | ModelResidencyTier::Cold => 0,
+                    ModelResidencyTier::Gpu
+                    | ModelResidencyTier::HostRam
+                    | ModelResidencyTier::Cold => 0,
+                };
+                let host_ram_bytes = if is_primary_cache_owner {
+                    c.estimated_host_ram_bytes()
+                } else {
+                    0
                 };
                 ctx.set_model_residency(
                     name,
                     tier,
                     weight_vram_bytes,
                     c.default_peak_vram_bytes(),
-                    c.estimated_host_ram_bytes(),
+                    host_ram_bytes,
                     c.warm_runner.last_used_seq().unwrap_or(0),
                 );
             }
@@ -4221,40 +4431,56 @@ impl ExecutorSession {
         let has_text_encoder = text_encoder_binding.is_some();
         let has_pdd8_turbo = pdd8_checkpoint.is_some();
 
-        let warm_runner = Arc::new(ConstructionWarmCache::new());
         let face_identity_bindings = extract_face_identity_bindings(
             &primary_checkpoint,
             slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)),
         );
-        self.constructions.insert(
-            load.construction.clone(),
-            LoadedConstruction {
-                application: construction_application,
-                package_interface: construction_interface,
-                model,
-                dit_plan,
-                primary_checkpoint,
-                vae_checkpoint,
-                vae_explicit,
-                audio_vae_checkpoint,
-                pdd8_checkpoint,
-                regenerate_lora_checkpoint,
-                connectors_checkpoint,
-                text_connector_checkpoint,
-                flash_vsr_checkpoint,
-                latent_upsampler_checkpoint,
-                vocoder_checkpoint,
-                text_encoder_binding,
-                text_encoder_weights_fingerprint,
-                text_encoder_model_name,
-                tokenizer,
-                tokenizer_2,
-                slots,
-                face_identity_bindings,
-                store_root: self.config.root.clone(),
-                warm_runner,
-            },
-        );
+        let mut loaded = LoadedConstruction {
+            application: construction_application,
+            package_interface: construction_interface,
+            model,
+            dit_plan,
+            primary_checkpoint,
+            vae_checkpoint,
+            vae_explicit,
+            audio_vae_checkpoint,
+            pdd8_checkpoint,
+            regenerate_lora_checkpoint,
+            connectors_checkpoint,
+            text_connector_checkpoint,
+            flash_vsr_checkpoint,
+            latent_upsampler_checkpoint,
+            vocoder_checkpoint,
+            text_encoder_binding,
+            text_encoder_weights_fingerprint,
+            text_encoder_model_name,
+            tokenizer,
+            tokenizer_2,
+            slots,
+            face_identity_bindings,
+            store_root: self.config.root.clone(),
+            warm_runner: Arc::new(ConstructionWarmCache::new()),
+        };
+        // Share warm base-checkpoint `ConstructionWarmCache` across constructions that share the
+        // exact same base DiT/VAE/companions and differ ONLY in adapter/LoRA slots or entrypoint
+        // slot paths (e.g. `qwen-image-2/generate` <-> `qwen-image-2/generate_turbo`), so
+        // attaching a 0.3 GB Turbo LoRA NEVER evicts and reloads an 18.5 GB base DiT + VAE
+        // (Owner decision 2026-12-21 / `2eb14e403`).
+        let base_cache_key = loaded.base_warm_cache_key();
+        let full_slot_sig = loaded.full_slot_signature();
+        if let Some((shared_with, existing)) = self.constructions.iter().find(|(_, existing)| {
+            existing.base_warm_cache_key() == base_cache_key
+                && existing.full_slot_signature() != full_slot_sig
+        }) {
+            loaded.warm_runner = Arc::clone(&existing.warm_runner);
+            tracing::info!(
+                construction = %load.construction,
+                shared_with = %shared_with,
+                family,
+                "reusing shared base-checkpoint ConstructionWarmCache across adapter/LoRA construction"
+            );
+        }
+        self.constructions.insert(load.construction.clone(), loaded);
         // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
         let loaded_ref = &self.constructions[&load.construction];
         let load_profile = loaded_ref.regime_weight_profile();
@@ -5273,9 +5499,13 @@ impl ExecutorSession {
     }
 
     fn retained_host_ram_bytes(&self) -> u64 {
+        let mut seen_caches: std::collections::HashSet<usize> = std::collections::HashSet::new();
         self.constructions
             .values()
-            .filter(|c| c.warm_runner.residency() == Some(WarmResidency::HostRam))
+            .filter(|c| {
+                c.warm_runner.residency() == Some(WarmResidency::HostRam)
+                    && seen_caches.insert(Arc::as_ptr(&c.warm_runner) as usize)
+            })
             .map(LoadedConstruction::estimated_host_ram_bytes)
             .fold(0u64, u64::saturating_add)
     }
@@ -5291,23 +5521,31 @@ impl ExecutorSession {
     /// construction about to be invoked) from both prewarm-slab dropping and host-RAM eviction.
     fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
         let budget = self.effective_host_ram_budget_bytes();
-        let mut host_entries: Vec<(u64, String, u64)> = self
+        let exclude_cache_ptr = exclude
+            .and_then(|ex| self.constructions.get(ex))
+            .map(|c| Arc::as_ptr(&c.warm_runner) as usize);
+        let mut seen_caches: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut host_entries: Vec<(u64, String, u64, usize)> = self
             .constructions
             .iter()
-            .filter(|(_, c)| c.warm_runner.residency() == Some(WarmResidency::HostRam))
+            .filter(|(_, c)| {
+                c.warm_runner.residency() == Some(WarmResidency::HostRam)
+                    && seen_caches.insert(Arc::as_ptr(&c.warm_runner) as usize)
+            })
             .map(|(name, c)| {
                 (
                     c.warm_runner.last_used_seq().unwrap_or(0),
                     name.clone(),
                     c.estimated_host_ram_bytes(),
+                    Arc::as_ptr(&c.warm_runner) as usize,
                 )
             })
             .collect();
-        host_entries.sort_by_key(|(seq, _, _)| *seq);
+        host_entries.sort_by_key(|(seq, _, _, _)| *seq);
 
         let mut retained: u64 = host_entries
             .iter()
-            .map(|(_, _, bytes)| *bytes)
+            .map(|(_, _, bytes, _)| *bytes)
             .fold(0u64, u64::saturating_add);
         let mut exclude_owners: Vec<&str> = Vec::new();
         if let Some(ex) = exclude {
@@ -5365,11 +5603,13 @@ impl ExecutorSession {
         let reclaim_device_idle = !self.has_active_gpu_construction();
         let session_devs = parse_all_cuda_devices(&self.devices);
         let mut evicted = 0usize;
-        for (_, name, bytes) in host_entries {
+        for (_, name, bytes, cache_ptr) in host_entries {
             if retained <= budget {
                 break;
             }
-            if exclude.is_some_and(|keep| keep == name.as_str()) {
+            if exclude.is_some_and(|keep| keep == name.as_str())
+                || exclude_cache_ptr.is_some_and(|ptr| ptr == cache_ptr)
+            {
                 continue;
             }
             if let Some(loaded) = self.constructions.get_mut(&name) {
@@ -5455,6 +5695,8 @@ impl ExecutorSession {
         incoming_name: &str,
         devs: &[i32],
         regime: varena::ExecutionRegime,
+        admitted_activation_bytes: u64,
+        admitted_stream_slots: usize,
     ) -> varena::Result<(u64, u64, Vec<Arc<strassen::engine::Engine>>)> {
         let Some(&dev) = devs.first() else {
             return Ok((0, 0, Vec::new()));
@@ -5536,13 +5778,19 @@ impl ExecutorSession {
         let active_required = regime_required_free_vram_bytes(
             profile,
             regime,
-            0,
+            admitted_activation_bytes,
             incoming_resident_weight_bytes,
             incoming_already_on_gpu,
             total_vram,
         );
-        let cold_plan_peak =
-            regime_required_free_vram_bytes(profile, regime, 0, 0, false, total_vram);
+        let cold_plan_peak = regime_required_free_vram_bytes(
+            profile,
+            regime,
+            admitted_activation_bytes,
+            0,
+            false,
+            total_vram,
+        );
         let post_te_required_headroom =
             post_te_required_headroom_bytes(cold_plan_peak, weight_bytes, total_vram);
         tracing::debug!(
@@ -5606,6 +5854,21 @@ impl ExecutorSession {
             }
             if let Some(mgr) = varena::GpuMemoryManager::get(d) {
                 mgr.set_upcoming_region_order(&dev_regions);
+                if let Some(pin_summary) = crate::gpu_residency::apply_live_loop_prefix_pinning(
+                    &mgr,
+                    &dev_regions,
+                    admitted_activation_bytes,
+                    admitted_stream_slots,
+                ) {
+                    tracing::debug!(
+                        construction = %incoming_name,
+                        device = d,
+                        pinned_regions = pin_summary.pinned_count,
+                        streamed_regions = pin_summary.streamed_count,
+                        full_resident = pin_summary.full_resident,
+                        "varena::pin_loop_prefix applied for live invoke"
+                    );
+                }
             }
         }
         let worker_state = Arc::clone(&self.worker_state);
@@ -5704,11 +5967,17 @@ impl ExecutorSession {
             self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
-                let mut owner_refs = Vec::new();
-                collect_construction_pinned_owners(name, &loaded, &mut owner_refs);
-                for o in owner_refs {
-                    if !removed_owners.iter().any(|existing| existing == o) {
-                        removed_owners.push(o.to_owned());
+                let still_shared = self
+                    .constructions
+                    .values()
+                    .any(|other| Arc::ptr_eq(&other.warm_runner, &loaded.warm_runner));
+                if !still_shared {
+                    let mut owner_refs = Vec::new();
+                    collect_construction_pinned_owners(name, &loaded, &mut owner_refs);
+                    for o in owner_refs {
+                        if !removed_owners.iter().any(|existing| existing == o) {
+                            removed_owners.push(o.to_owned());
+                        }
                     }
                 }
                 if let Some(te) = te_key(&loaded)
@@ -5727,8 +5996,10 @@ impl ExecutorSession {
                         }
                     }
                 }
-                let reclaim_device_idle = !self.has_active_gpu_construction();
-                loaded.clear_warm_runner(reclaim_device_idle);
+                if !still_shared {
+                    let reclaim_device_idle = !self.has_active_gpu_construction();
+                    loaded.clear_warm_runner(reclaim_device_idle);
+                }
                 drop(loaded);
             }
             self.weightless_constructions.remove(name);
@@ -5866,8 +6137,16 @@ impl ExecutorSession {
             );
         }
         let session_devs = parse_all_cuda_devices(&self.devices);
+        let target_warm_runner = self
+            .constructions
+            .get(&map.construction)
+            .map(|c| Arc::clone(&c.warm_runner));
         let any_other_gpu = self.constructions.iter().any(|(name, c)| {
-            name != &map.construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
+            name != &map.construction
+                && target_warm_runner
+                    .as_ref()
+                    .is_none_or(|tw| !Arc::ptr_eq(&c.warm_runner, tw))
+                && c.warm_runner.residency() == Some(WarmResidency::Gpu)
         });
         if map.level == Level::Ram {
             self.prewarm.release(&map.construction);
@@ -6610,9 +6889,10 @@ impl ExecutorSession {
             construction: invoke.construction.clone(),
         };
 
-        // Thin pass-through invoke admission using live `varena` device capacity +
-        // `varena::select_regime` directly (zero DryRun tapes / DevicePrepPlan / StepVerifier).
-        // D17: wire strassen::exec::PlanLadder here
+        // Live non-zero invoke admission using `strassen::exec::HardwareBudget` + `varena` live
+        // device capacity + non-zero weight/working-set floors (refusing genuinely impossible
+        // floors upfront while admitting feasible requests optimistically for hybrid OOM-catch
+        // step-down — zero `DryRun`).
         let quant_policy = strassen::adapter::QuantPolicy::auto();
         let (effective_profile, effective_attention_backend) = (prepared_app.call.profile, prepared_app.call.attention_backend);
         let effective_vram_budget = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
@@ -6623,25 +6903,135 @@ impl ExecutorSession {
                 .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
+        let incoming_warm_runner = self
+            .constructions
+            .get(&invoke.construction)
+            .map(|c| Arc::clone(&c.warm_runner));
         let admitted_regime_and_guard = if !target_devs.is_empty() {
-            let profile = self
+            let steps = prepared_app
+                .call
+                .features
+                .get("steps")
+                .and_then(Value::as_u64)
+                .and_then(|s| usize::try_from(s).ok())
+                .unwrap_or(1);
+            let admission_spec = self
                 .constructions
                 .get(&invoke.construction)
-                .map(|c| c.regime_weight_profile())
-                .unwrap_or_default();
-            let protected = BTreeSet::from([invoke.construction.clone()]);
-            let mut regimes = Vec::with_capacity(target_devs.len());
+                .map(|c| c.live_admission_spec(prepared_app.geometry, steps, target_devs.len()))
+                .unwrap_or_else(|| {
+                    let (peak_act, min_act) = estimate_invoke_activation_working_set(
+                        prepared_app.geometry,
+                        3072,
+                        0,
+                        target_devs.len(),
+                    );
+                    LiveAdmissionSpec {
+                        total_weight_bytes: 0,
+                        pinned_weight_bytes: 0,
+                        block_vmm_bytes: Vec::new(),
+                        peak_activation_bytes: peak_act,
+                        min_activation_bytes: min_act,
+                        steps: steps.max(1),
+                    }
+                });
+            let mut protected = BTreeSet::from([invoke.construction.clone()]);
+            if let Some(ref inc_wr) = incoming_warm_runner {
+                for (name, c) in &self.constructions {
+                    if Arc::ptr_eq(&c.warm_runner, inc_wr) {
+                        protected.insert(name.clone());
+                    }
+                }
+            }
+            let mut decisions = Vec::with_capacity(target_devs.len());
+            let mut per_gpu_floors: Vec<(i32, u64)> = Vec::with_capacity(target_devs.len());
             for &dev in &target_devs {
                 let ctx = self.vram_authority.get_or_create_device(dev, 0);
-                let snap = ctx.snapshot();
-                if snap.effective_capacity_bytes == 0 || snap.usable_capacity_bytes == 0 {
-                    let (code, msg) = if snap.effective_capacity_bytes == 0 {
-                        ("unknown_device_capacity", format!("unknown device VRAM capacity on gpu={dev}"))
-                    } else {
-                        ("zero_usable_capacity", format!("zero usable VRAM capacity on gpu={dev}"))
-                    };
+                match ctx.evaluate_live_admission(&admission_spec, &protected) {
+                    Ok(decision) => {
+                        per_gpu_floors.push((dev, decision.min_floor_bytes));
+                        decisions.push(decision);
+                    }
+                    Err(refusal) => {
+                        let (variant_name, block_count, peak) = construction_meta(self);
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        let (code, msg, extra_fields) = match refusal {
+                            LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
+                                "unknown_device_capacity",
+                                format!("unknown device VRAM capacity on gpu={gpu_id}"),
+                                json!({
+                                    "variant": variant_name,
+                                    "block_count": block_count,
+                                }),
+                            ),
+                            LiveAdmissionRefusal::ZeroUsableCapacity { gpu_id } => (
+                                "zero_usable_capacity",
+                                format!("zero usable VRAM capacity on gpu={gpu_id}"),
+                                json!({
+                                    "variant": variant_name,
+                                    "block_count": block_count,
+                                }),
+                            ),
+                            LiveAdmissionRefusal::InfeasibleFloor {
+                                gpu_id,
+                                required_bytes,
+                                available_bytes,
+                                shortfall_bytes,
+                                pinned_bytes,
+                                largest_block_bytes,
+                                min_activation_bytes,
+                            } => (
+                                "device_out_of_memory",
+                                format!(
+                                    "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
+                                ),
+                                json!({
+                                    "variant": variant_name,
+                                    "block_count": block_count,
+                                    "gpu_id": gpu_id,
+                                    "required_bytes": required_bytes,
+                                    "available_bytes": available_bytes,
+                                    "shortfall_bytes": shortfall_bytes,
+                                    "pinned_bytes": pinned_bytes,
+                                    "largest_block_bytes": largest_block_bytes,
+                                    "min_activation_bytes": min_activation_bytes,
+                                }),
+                            ),
+                        };
+                        return Ok(Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: invoke.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "refused".into(),
+                                origin: "runtime".into(),
+                                code: code.into(),
+                                message: msg,
+                                traceback: String::new(),
+                            }),
+                            metrics: Some(Metrics {
+                                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                                peak_vram_bytes: Some(peak as i64),
+                                gpu_count: Some(target_devs.len().max(1) as u32),
+                                ..Default::default()
+                            }),
+                            fields: extra_fields,
+                            ..Frame::default()
+                        });
+                    }
+                }
+            }
+            let gang_guard = match self.vram_authority.reserve_gang_floor_per_gpu(
+                &per_gpu_floors,
+                &invoke.request_id,
+                &protected,
+            ) {
+                Ok(g) => g,
+                Err(insuff) => {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    let available_bytes = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
                     return Ok(Frame {
                         reply: "invoke".into(),
                         ok: true,
@@ -6650,55 +7040,61 @@ impl ExecutorSession {
                         outcome: Some(Outcome {
                             terminal: "refused".into(),
                             origin: "runtime".into(),
-                            code: code.into(),
-                            message: msg,
+                            code: "device_out_of_memory".into(),
+                            message: format!(
+                                "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
+                                insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
+                            ),
                             traceback: String::new(),
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                             peak_vram_bytes: Some(peak as i64),
-                            gpu_count: Some(1),
+                            gpu_count: Some(target_devs.len().max(1) as u32),
                             ..Default::default()
                         }),
                         fields: json!({
                             "variant": variant_name,
                             "block_count": block_count,
+                            "gpu_id": insuff.gpu_id,
+                            "required_bytes": insuff.needed_bytes,
+                            "available_bytes": available_bytes,
+                            "shortfall_bytes": insuff.shortfall_bytes,
                         }),
                         ..Frame::default()
                     });
                 }
-                regimes.push(ctx.select_regime(profile.to_regime_input(0, 0)));
-            }
-            let gang_guard = match self.vram_authority.reserve_gang(
-                &target_devs,
-                0,
-                &invoke.request_id,
-                &protected,
-            ) {
-                Ok(g) => g,
-                Err(insuff) => {
-                    let (variant_name, block_count, peak) = construction_meta(self);
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return invoke_error_to_frame(
-                        map_strassen_invoke_err(Error::OutOfMemory(insuff.to_string())),
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        peak,
-                        t0,
-                    );
-                }
             };
-            let primary_regime = regimes
+            let primary_decision = decisions
                 .first()
-                .map_or(varena::ExecutionRegime::SingleBlock, |r| r.regime);
+                .expect("non-empty target_devs produces at least one LiveAdmissionDecision");
+            let primary_regime = primary_decision.varena_regime;
+            let primary_activation_bytes = if matches!(
+                primary_decision.residency_mode,
+                strassen::exec::ResidencyMode::ActivationStriped { .. }
+            ) {
+                primary_decision.min_activation_bytes
+            } else {
+                primary_decision.peak_activation_bytes
+            };
+            let primary_stream_slots = primary_decision.tail_ring_slots.max(1);
             tracing::debug!(
                 construction = %invoke.construction,
                 request_id = %invoke.request_id,
-                regimes = ?regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
-                "pass-through varena regime selected"
+                mode = ?primary_decision.residency_mode,
+                regime = execution_regime_name(primary_regime),
+                min_floor_mib = primary_decision.min_floor_bytes >> 20,
+                activation_mib = primary_activation_bytes >> 20,
+                pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
+                stream_slots = primary_stream_slots,
+                "live strassen::exec + varena admission granted"
             );
-            Some((primary_regime, gang_guard))
+            Some((
+                primary_regime,
+                primary_activation_bytes,
+                primary_stream_slots,
+                gang_guard,
+            ))
         } else {
             None
         };
@@ -6732,12 +7128,20 @@ impl ExecutorSession {
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_gang_vram_guard, _post_te_headroom_guard, _active_model_leases) =
-            if let Some((admitted_regime, gang_guard)) = admitted_regime_and_guard {
+            if let Some((
+                admitted_regime,
+                admitted_activation_bytes,
+                admitted_stream_slots,
+                gang_guard,
+            )) = admitted_regime_and_guard
+            {
                 let (required_headroom, effective_total_vram, incoming_engines) = match self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
                         &target_devs,
                         admitted_regime,
+                        admitted_activation_bytes,
+                        admitted_stream_slots,
                     ) {
                     Ok(triple) => triple,
                     Err(err) => {
@@ -6784,7 +7188,12 @@ impl ExecutorSession {
                 let sibling_caches: Vec<(String, Arc<ConstructionWarmCache>)> = self
                     .constructions
                     .iter()
-                    .filter(|(name, _)| name.as_str() != invoke.construction.as_str())
+                    .filter(|(name, loaded)| {
+                        name.as_str() != invoke.construction.as_str()
+                            && incoming_warm_runner
+                                .as_ref()
+                                .is_none_or(|inc| !Arc::ptr_eq(&loaded.warm_runner, inc))
+                    })
                     .map(|(name, loaded)| (name.clone(), Arc::clone(&loaded.warm_runner)))
                     .collect();
                 invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(ServerPreLlmVramHost {
@@ -19480,5 +19889,371 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             4 * MIB
         );
         assert!(!slot.is_present() && host_budget.used_bytes() == 0);
+    }
+
+    /// Codex Counterexample #4 (`design/strassen-model-cutover.md`):
+    /// (a) Impossible memory floor is refused upfront before preparation with nonzero
+    ///     `required_bytes > available_bytes` and nonzero `min_activation_bytes`.
+    /// (b) Feasible request is admitted with nonzero `HardwareBudget`, nonzero activation floor,
+    ///     and nonzero per-GPU reservation on `vram_authority` (never a 0-byte placeholder!).
+    #[test]
+    fn codex_counterexample_4_live_admission_refuses_impossible_floor_and_admits_feasible_nonzero() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        let qwen_hdr = dir.path().join("qwen21-admission.cozytensors");
+        fs::write(
+            &qwen_hdr,
+            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
+        )
+        .unwrap();
+
+        // (a) Tight 768 MiB cap (usable ~384 MiB) cannot fit Qwen-Image 2.1's minimum viable floor
+        //     (`pinned + largest_block + min_activation > 1 GiB`) -> MUST refuse upfront!
+        let mut tight_sess = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(2 * GIB));
+        let Command::Start(mut start_tight) = sample_start_command() else {
+            unreachable!()
+        };
+        start_tight.application = "qwen_image_2:app".into();
+        start_tight.gpu_memory_limit = Some(768 * MIB);
+        assert!(tight_sess.handle_command(Command::Start(start_tight)).unwrap().ok);
+        assert!(tight_sess.handle_command(sample_load_command(&qwen_hdr)).unwrap().ok);
+        assert!(
+            tight_sess
+                .handle_command(make_test_prepare(
+                    "req-impossible",
+                    "c1",
+                    "generate",
+                    json!({"prompt": "fox", "megapixels": 1}),
+                ))
+                .unwrap()
+                .ok
+        );
+        let refused = tight_sess
+            .handle_command(sample_invoke_command(
+                "req-impossible",
+                &dir.path().join("spool-impossible"),
+            ))
+            .unwrap();
+        assert!(refused.ok && refused.quiescent);
+        let outcome = refused.outcome.as_ref().expect("typed refusal outcome");
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.origin, "runtime");
+        assert_eq!(outcome.code, "device_out_of_memory");
+        let required_bytes = refused.fields["required_bytes"].as_u64().unwrap_or(0);
+        let available_bytes = refused.fields["available_bytes"].as_u64().unwrap_or(0);
+        let min_act_bytes = refused.fields["min_activation_bytes"].as_u64().unwrap_or(0);
+        assert!(
+            required_bytes > available_bytes && available_bytes > 0,
+            "refusal must report nonzero required ({required_bytes}) > available ({available_bytes})"
+        );
+        assert!(
+            min_act_bytes > 0,
+            "live admission must enforce nonzero activation working-set floor (got 0)"
+        );
+
+        // (b) 24 GiB GPU admits Qwen-Image 2.1 with real nonzero floor reservation & HardwareBudget.
+        let mut ok_sess = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB));
+        let Command::Start(mut start_ok) = sample_start_command() else {
+            unreachable!()
+        };
+        start_ok.application = "qwen_image_2:app".into();
+        start_ok.gpu_memory_limit = Some(24 * GIB);
+        assert!(ok_sess.handle_command(Command::Start(start_ok)).unwrap().ok);
+        assert!(ok_sess.handle_command(sample_load_command(&qwen_hdr)).unwrap().ok);
+
+        let gpu0 = ok_sess.vram_authority.get_or_create_device(0, 24 * GIB);
+        gpu0.set_software_vram_cap(Some(24 * GIB));
+        let spec = ok_sess.constructions["c1"].live_admission_spec(
+            Some(DenoiseGeometry::image(1024, 1024)),
+            8,
+            1,
+        );
+        assert!(spec.peak_activation_bytes > 0 && spec.min_activation_bytes > 0);
+        assert!(!spec.block_vmm_bytes.is_empty());
+
+        let protected = BTreeSet::from(["c1".to_owned()]);
+        let decision = gpu0
+            .evaluate_live_admission(&spec, &protected)
+            .expect("24 GiB GPU must admit Qwen-Image 2.1");
+        assert!(decision.min_floor_bytes > 0);
+        assert!(decision.min_floor_bytes <= decision.available_bytes);
+        assert_eq!(
+            decision.hardware_budget.effective_cap_bytes(),
+            decision.available_bytes
+        );
+
+        let guard = ok_sess
+            .vram_authority
+            .reserve_gang_floor_per_gpu(&[(0, decision.min_floor_bytes)], "req-ok", &protected)
+            .expect("non-zero gang floor reservation must succeed");
+        assert_eq!(
+            gpu0.snapshot().reserved_vram_bytes,
+            decision.min_floor_bytes,
+            "live reservation must hold real nonzero floor bytes, never 0"
+        );
+        drop(guard);
+        assert_eq!(gpu0.snapshot().reserved_vram_bytes, 0);
+
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            assert!(
+                ok_sess
+                    .handle_command(make_test_prepare(
+                        "req-ok-invoke",
+                        "c1",
+                        "generate",
+                        json!({"prompt": "fox", "megapixels": 1}),
+                    ))
+                    .unwrap()
+                    .ok
+            );
+            let inv_reply = ok_sess
+                .handle_command(sample_invoke_command(
+                    "req-ok-invoke",
+                    &dir.path().join("spool-ok"),
+                ))
+                .unwrap();
+            assert_eq!(
+                inv_reply.outcome.as_ref().map(|o| o.code.as_str()),
+                Some("cuda_kernels_unavailable"),
+                "feasible 24 GiB request must pass live admission and reach device probe (not device_out_of_memory)"
+            );
+        }
+    }
+
+    /// Qwen-Image 2.1 Turbo construction warm-cache sharing (`server.rs` `on_load`, Owner decision
+    /// 2026-12-21 / `2eb14e403`): switching between base (`qwen-image-2/generate`) and base+LoRA
+    /// (`qwen-image-2/generate_turbo` with `turbo_lora`) shares the exact same
+    /// `Arc<ConstructionWarmCache>` without evicting base DiT + VAE weights, while a construction
+    /// with a different base DiT stays isolated.
+    #[test]
+    fn qwen_image_2_turbo_construction_shares_base_warm_cache_without_evicting_base_dit() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+
+        let qwen_dit_path = dir.path().join("qwen21-dit.cozytensors");
+        fs::write(
+            &qwen_dit_path,
+            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
+        )
+        .unwrap();
+        let flux_dit_path = dir.path().join("flux2-dit.cozytensors");
+        fs::write(&flux_dit_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let make_small_ckpt = |file_name: &str, comp_name: &str, class_name: &str, sha_ch: &str| {
+            let chunk = ObjectRef {
+                sha256: sha_ch.repeat(64),
+                length: align_chunk(16),
+            };
+            let comp = Component {
+                name: comp_name.into(),
+                class: ClassRef::new("cozy", "1", class_name),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: format!("{comp_name}.weight"),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 16,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let p = dir.path().join(file_name);
+            fs::write(
+                &p,
+                Header::new(vec![chunk], None, vec![comp], Metadata::new())
+                    .unwrap()
+                    .to_cbor()
+                    .unwrap(),
+            )
+            .unwrap();
+            p
+        };
+        let vae_path = make_small_ckpt("qwen21-vae.cozytensors", "vae", "AutoencoderKL", "a");
+        let turbo_lora_path =
+            make_small_ckpt("qwen21-turbo-lora.cozytensors", "lora", "FunAccPddLora", "b");
+
+        let mk_binding = |path: &str, ck: &Path| Binding {
+            model_binding_path: path.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
+            application: "qwen_image_2:app".into(),
+            snapshot: ck.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB));
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "qwen_image_2:app".into();
+        start.gpu_memory_limit = Some(24 * GIB);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        // 1. Load base construction `qwen-base` (base DiT + VAE).
+        let load_base = Command::Load(Box::new(Load {
+            construction: "qwen-base".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            models: vec![
+                mk_binding("generate.models.model", &qwen_dit_path),
+                mk_binding("generate.models.vae", &vae_path),
+            ],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        }));
+        assert!(session.handle_command(load_base).unwrap().ok);
+
+        // 2. Load turbo construction `qwen-turbo` (SAME base DiT + VAE, PLUS 0.3 GB `turbo_lora`).
+        let load_turbo = Command::Load(Box::new(Load {
+            construction: "qwen-turbo".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            models: vec![
+                mk_binding("generate_turbo.models.model", &qwen_dit_path),
+                mk_binding("generate_turbo.models.vae", &vae_path),
+                mk_binding("generate_turbo.models.turbo_lora", &turbo_lora_path),
+            ],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        }));
+        assert!(session.handle_command(load_turbo).unwrap().ok);
+
+        // 3. Load unrelated base checkpoint `flux-other`.
+        let load_other = Command::Load(Box::new(Load {
+            construction: "flux-other".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            models: vec![Binding {
+                model_binding_path: "generate.models.model".into(),
+                model_parameter_name: "model".into(),
+                application: "flux_2:app".into(),
+                snapshot: flux_dit_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        }));
+        assert!(session.handle_command(load_other).unwrap().ok);
+
+        // Core sharing invariant: `qwen-base` & `qwen-turbo` share the EXACT `Arc<ConstructionWarmCache>`,
+        // while `flux-other` (different base DiT) gets a distinct cache!
+        assert!(
+            Arc::ptr_eq(
+                &session.constructions["qwen-base"].warm_runner,
+                &session.constructions["qwen-turbo"].warm_runner
+            ),
+            "constructions differing only in adapter/LoRA slots must share base ConstructionWarmCache"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &session.constructions["qwen-base"].warm_runner,
+                &session.constructions["flux-other"].warm_runner
+            ),
+            "different base DiT checkpoints must NOT share ConstructionWarmCache"
+        );
+
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            use crate::warm_cache::WarmRunnerKey;
+
+            let dit_sha = session.constructions["qwen-base"]
+                .primary_checkpoint
+                .id()
+                .sha256
+                .clone();
+            let vae_sha = session.constructions["qwen-base"]
+                .vae_checkpoint
+                .as_ref()
+                .unwrap()
+                .id()
+                .sha256
+                .clone();
+            let warm_key = WarmRunnerKey::new(
+                "qwen-image-2",
+                0,
+                &dit_sha,
+                &vae_sha,
+                strassen::adapter::QuantPolicy::auto(),
+            );
+            // Warm the 18.5 GB base DiT + VAE via `qwen-base`.
+            session.constructions["qwen-base"]
+                .warm_runner
+                .insert(warm_key.clone(), ());
+
+            // Switching to `qwen-turbo` sees an immediate warm GPU hit (zero eviction / reload)!
+            assert_eq!(
+                session.constructions["qwen-turbo"].warm_runner.residency(),
+                Some(WarmResidency::Gpu)
+            );
+            assert_eq!(
+                session.constructions["qwen-turbo"].warm_runner.cached_key(),
+                Some(warm_key.clone())
+            );
+
+            // `ServerPreLlmVramHost` for `qwen-turbo` MUST exclude `qwen-base` (shared cache!),
+            // while still including unrelated `flux-other`.
+            let turbo_wr = Arc::clone(&session.constructions["qwen-turbo"].warm_runner);
+            let siblings_for_turbo: Vec<(String, Arc<ConstructionWarmCache>)> = session
+                .constructions
+                .iter()
+                .filter(|(name, loaded)| {
+                    name.as_str() != "qwen-turbo" && !Arc::ptr_eq(&loaded.warm_runner, &turbo_wr)
+                })
+                .map(|(name, loaded)| (name.clone(), Arc::clone(&loaded.warm_runner)))
+                .collect();
+            assert_eq!(siblings_for_turbo.len(), 1);
+            assert_eq!(siblings_for_turbo[0].0, "flux-other");
+
+            // Host-RAM accounting counts the shared cache strictly ONCE (not 2x), and excluding
+            // `qwen-turbo` protects the shared cache from eviction!
+            let base_ram = session.constructions["qwen-base"].estimated_host_ram_bytes();
+            session.constructions["qwen-base"]
+                .demote_warm_runner_to_ram(false);
+            assert_eq!(session.retained_host_ram_bytes(), base_ram);
+            session.config.host_ram_budget_bytes = Some(base_ram / 2);
+            assert_eq!(
+                session.enforce_host_ram_budget_excluding(Some("qwen-turbo")),
+                0,
+                "excluding qwen-turbo must protect its shared base cache from eviction"
+            );
+            assert_eq!(
+                session.constructions["qwen-turbo"].warm_runner.residency(),
+                Some(WarmResidency::HostRam)
+            );
+
+            // Re-promote to GPU and release `qwen-base`: `qwen-turbo` MUST retain the warm base
+            // DiT + VAE (`2eb14e403` cache independence) until the LAST owner is released!
+            session.constructions["qwen-turbo"]
+                .warm_runner
+                .insert(warm_key, ());
+            let _ = session.handle_command(Command::Release(executor_api::Release {
+                constructions: vec!["qwen-base".into()],
+            }));
+            assert_eq!(
+                session.constructions["qwen-turbo"].warm_runner.residency(),
+                Some(WarmResidency::Gpu),
+                "releasing qwen-base while qwen-turbo remains loaded must NOT evict shared base DiT"
+            );
+
+            // Releasing the final owner (`qwen-turbo`) clears the cache cleanly.
+            let _ = session.handle_command(Command::Release(executor_api::Release {
+                constructions: vec!["qwen-turbo".into()],
+            }));
+            assert!(!turbo_wr.is_occupied());
+        }
     }
 }

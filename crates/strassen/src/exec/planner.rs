@@ -29,9 +29,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, ValId, WeightRef,
+    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId,
+    WeightRef,
 };
-use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError, select_kernels_for_graph};
+use crate::exec::kernels::{
+    ExecTarget, KERNEL_TABLE, KernelChoice, PlanError, select_kernels_for_graph,
+};
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
 pub const DEFAULT_TENSOR_ALIGN_BYTES: u64 = 256;
@@ -154,6 +157,24 @@ pub fn allocate_arena_with_base(
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
+    let mut value_byte_lens = BTreeMap::new();
+    for val in &graph.values {
+        let len = val
+            .desc
+            .byte_len()
+            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+        value_byte_lens.insert(val.id, len);
+    }
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens, base_va, align_bytes)
+}
+
+fn allocate_arena_from_byte_lens(
+    graph: &OpGraph,
+    choices: &[KernelChoice],
+    value_byte_lens: &BTreeMap<ValId, u64>,
+    base_va: u64,
+    align_bytes: u64,
+) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
             "kernel choices count {} does not match graph node count {}",
@@ -197,10 +218,9 @@ pub fn allocate_arena_with_base(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
-        let len = val
-            .desc
-            .byte_len()
-            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+        let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
+            PlanError::InvalidGraph(format!("missing byte length for value {}", val.id))
+        })?;
         let (first_def, last_use) = intervals.get(&val.id).copied().unwrap_or((0, 0));
         items.push(AllocItem {
             kind: AllocItemKind::Value(val.id),
@@ -413,6 +433,16 @@ pub enum StreamKind {
     Copy,
 }
 
+/// Explicit row-tile bounds for physically-tiled [`ResidencyMode::ActivationStriped`] schedules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowTile {
+    pub tile_index: usize,
+    pub total_tiles: usize,
+    pub row_start: usize,
+    pub row_count: usize,
+    pub total_rows: usize,
+}
+
 /// One lowered operation in the explicit two-stream schedule consumed by both the verifier
 /// (`check::verify_schedule`) and the executor (`executor::execute_plan`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +466,15 @@ pub enum ScheduleOp {
         event: EventId,
         slot: SlotRef,
     },
+    /// Copy one contiguous row tile `[row_start..row_start + row_count)` of a graph input from
+    /// host bytes (`host_byte_offset`) into its physically-tiled arena slice.
+    TileInputRead {
+        stream: StreamKind,
+        val_id: ValId,
+        tile: RowTile,
+        host_byte_offset: u64,
+        slice: ArenaSlice,
+    },
     ComputeNode {
         stream: StreamKind,
         node_id: NodeId,
@@ -444,6 +483,15 @@ pub enum ScheduleOp {
         output_slices: Vec<(ValId, ArenaSlice)>,
         workspace_slice: Option<ArenaSlice>,
         weight_slot: Option<SlotRef>,
+    },
+    /// Copy one contiguous row tile `[row_start..row_start + row_count)` of a graph output out of
+    /// its physically-tiled arena slice to host output bytes (`host_byte_offset`).
+    TileOutputWrite {
+        stream: StreamKind,
+        val_id: ValId,
+        tile: RowTile,
+        host_byte_offset: u64,
+        slice: ArenaSlice,
     },
     SignalCopyFree {
         stream: StreamKind,
@@ -527,15 +575,362 @@ fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
         })
 }
 
-fn striped_arena_vmm_bytes(arena: &ArenaLayout, stripes: usize) -> Result<u64, PlanError> {
-    let s = stripes.max(1) as u64;
-    let striped_act = arena.peak_activation_bytes.div_ceil(s);
-    let combined = checked_add_u64(
-        striped_act,
-        arena.peak_workspace_bytes,
-        "striped arena activation + workspace",
+/// Returns `true` when `op` is physically row-independent and can be lowered into a real
+/// tiled `TileInputRead -> ComputeNode -> TileOutputWrite` sequence over the leading row dimension.
+pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::RmsNorm { .. }
+            | OpKind::LayerNorm { .. }
+            | OpKind::Linear { .. }
+            | OpKind::SiluMul
+            | OpKind::Elementwise(_)
+            | OpKind::Cast { .. }
+            | OpKind::WeightH2D { .. }
+            | OpKind::BlockEnter(_)
+            | OpKind::BlockExit(_)
+    )
+}
+
+/// If `graph` can be physically row-tiled (every op row-independent, zero mutable states, every
+/// value contiguous with rank >= 2 and identical leading row count `R > 0`), returns `Ok(Some(R))`.
+/// Otherwise returns `Ok(None)` so the planner refuses rather than dividing an untiled estimate.
+pub fn physically_stripeable_rows(graph: &OpGraph) -> Result<Option<usize>, PlanError> {
+    if !graph.is_stripeable
+        || !graph.states.is_empty()
+        || graph.nodes.is_empty()
+        || graph.inputs.is_empty()
+        || graph.outputs.is_empty()
+    {
+        return Ok(None);
+    }
+    if !graph
+        .nodes
+        .iter()
+        .all(|n| op_is_physically_row_stripeable(&n.op))
+    {
+        return Ok(None);
+    }
+    let mut shared_rows: Option<usize> = None;
+    for val in &graph.values {
+        if val.desc.layout != Layout::Contiguous || val.desc.shape.len() < 2 {
+            return Ok(None);
+        }
+        let trailing_dim = *val.desc.shape.last().unwrap_or(&0);
+        let leading = val
+            .desc
+            .leading_rows()
+            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+        let Ok(rows) = usize::try_from(leading) else {
+            return Ok(None);
+        };
+        if rows == 0 || trailing_dim == 0 {
+            return Ok(None);
+        }
+        match shared_rows {
+            None => shared_rows = Some(rows),
+            Some(prev) if prev != rows => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    Ok(shared_rows)
+}
+
+/// Construct a tiled [`TensorDesc`] for `desc` covering `tile_rows` leading rows.
+pub fn tiled_tensor_desc(desc: &TensorDesc, tile_rows: usize) -> Result<TensorDesc, PlanError> {
+    let trailing_dim = *desc.shape.last().ok_or_else(|| {
+        PlanError::InvalidGraph(format!("cannot row-tile rank-0 tensor {:?}", desc.shape))
+    })?;
+    Ok(TensorDesc::contiguous(
+        vec![tile_rows, trailing_dim],
+        desc.dtype,
+    ))
+}
+
+/// Build a real physically-tiled [`ArenaLayout`] and exact [`RowTile`] partition for `stripes`
+/// row stripes. Never divides an untiled estimate: every value slice and workspace slice in the
+/// returned `ArenaLayout` is re-allocated for `max_tile_rows = ceil(total_rows / stripes)`.
+fn allocate_tiled_arena(
+    graph: &OpGraph,
+    untiled_arena: &ArenaLayout,
+    stripes: usize,
+) -> Result<Option<(ArenaLayout, Vec<RowTile>)>, PlanError> {
+    if stripes < 2 {
+        return Ok(None);
+    }
+    let Some(total_rows) = physically_stripeable_rows(graph)? else {
+        return Ok(None);
+    };
+    if total_rows < stripes {
+        return Ok(None);
+    }
+    let max_tile_rows = total_rows.div_ceil(stripes);
+    let mut raw_ranges = Vec::new();
+    let mut row_start = 0usize;
+    while row_start < total_rows {
+        let row_count = (total_rows - row_start).min(max_tile_rows);
+        raw_ranges.push((row_start, row_count));
+        row_start += row_count;
+    }
+    if raw_ranges.len() < 2 {
+        return Ok(None);
+    }
+    let total_tiles = raw_ranges.len();
+    let tiles: Vec<RowTile> = raw_ranges
+        .into_iter()
+        .enumerate()
+        .map(|(tile_index, (row_start, row_count))| RowTile {
+            tile_index,
+            total_tiles,
+            row_start,
+            row_count,
+            total_rows,
+        })
+        .collect();
+
+    let mut tiled_descs: BTreeMap<ValId, TensorDesc> = BTreeMap::new();
+    let mut tiled_byte_lens: BTreeMap<ValId, u64> = BTreeMap::new();
+    for val in &graph.values {
+        let t_desc = tiled_tensor_desc(&val.desc, max_tile_rows)?;
+        let len = t_desc
+            .byte_len()
+            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+        tiled_descs.insert(val.id, t_desc);
+        tiled_byte_lens.insert(val.id, len);
+    }
+
+    // Re-evaluate per-op workspace on exact tiled shapes (FixedBytes / VendorPrepared are preserved
+    // verbatim; only PerRowBytes / OutputMultiple scale with the tiled tensor descriptors).
+    let mut tiled_choices = Vec::with_capacity(untiled_arena.kernel_choices.len());
+    for (node, choice) in graph.nodes.iter().zip(untiled_arena.kernel_choices.iter()) {
+        let in_descs: Vec<&TensorDesc> = node
+            .inputs
+            .iter()
+            .map(|id| {
+                tiled_descs.get(id).ok_or_else(|| {
+                    PlanError::InvalidGraph(format!("missing tiled desc for input {id}"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let out_descs: Vec<&TensorDesc> = node
+            .outputs
+            .iter()
+            .map(|id| {
+                tiled_descs.get(id).ok_or_else(|| {
+                    PlanError::InvalidGraph(format!("missing tiled desc for output {id}"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let workspace_bytes = if let Some(row) = KERNEL_TABLE
+            .iter()
+            .find(|r| r.kernel_id == choice.kernel_id)
+        {
+            row.workspace.evaluate(&in_descs, &out_descs)?
+        } else {
+            choice.workspace_bytes
+        };
+        let mut tiled_choice = choice.clone();
+        tiled_choice.workspace_bytes = workspace_bytes;
+        tiled_choices.push(tiled_choice);
+    }
+
+    let tiled_arena = allocate_arena_from_byte_lens(
+        graph,
+        &tiled_choices,
+        &tiled_byte_lens,
+        untiled_arena.base_va,
+        untiled_arena.align_bytes,
     )?;
-    round_vmm_window(combined)
+    Ok(Some((tiled_arena, tiles)))
+}
+
+/// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
+/// (shared single source of truth between [`plan_residency_ladder`] and `cozy-runtime` live
+/// admission).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookaheadResidencyDecision {
+    pub mode: ResidencyMode,
+    pub pinned_prefix_blocks: usize,
+    pub ring_slots: usize,
+    pub peak_total_vram_bytes: u64,
+    pub min_floor_bytes: u64,
+}
+
+/// Evaluate the nonmonotonic suffix-max lookahead residency decision and minimum viable floor for
+/// a block sequence under `hw_budget` (refusing with [`PlanError::InfeasibleFloor`] ONLY when the
+/// true minimum floor exceeds `hw_budget.effective_cap_bytes()`).
+pub fn select_lookahead_residency_mode(
+    pinned_non_block_vmm: u64,
+    block_vmm_bytes: &[u64],
+    unstriped_arena_vmm: u64,
+    min_activation_vmm: u64,
+    hw_budget: &HardwareBudget,
+) -> Result<LookaheadResidencyDecision, PlanError> {
+    let cap = hw_budget.effective_cap_bytes();
+    let largest_block_vmm = block_vmm_bytes.iter().copied().max().unwrap_or(0);
+    let min_floor_bytes = checked_add_u64(
+        checked_add_u64(
+            min_activation_vmm,
+            largest_block_vmm,
+            "min_activations + largest_block",
+        )?,
+        pinned_non_block_vmm,
+        "min_floor + pinned",
+    )?;
+    if min_floor_bytes > cap {
+        return Err(PlanError::InfeasibleFloor {
+            min_floor_bytes,
+            cap_bytes: cap,
+            min_activation_bytes: min_activation_vmm,
+            largest_block_bytes: largest_block_vmm,
+            pinned_bytes: pinned_non_block_vmm,
+        });
+    }
+
+    let num_blocks = block_vmm_bytes.len();
+    let base_fixed_unstriped =
+        checked_add_u64(unstriped_arena_vmm, pinned_non_block_vmm, "arena + pinned")?;
+    let total_blocks_vmm = block_vmm_bytes.iter().try_fold(0u64, |acc, &b| {
+        checked_add_u64(acc, b, "total block VMM bytes")
+    })?;
+
+    // Tier 1: FullResident.
+    let full_peak = checked_add_u64(
+        base_fixed_unstriped,
+        total_blocks_vmm,
+        "FullResident peak VRAM",
+    )?;
+    if full_peak <= cap {
+        return Ok(LookaheadResidencyDecision {
+            mode: ResidencyMode::FullResident,
+            pinned_prefix_blocks: num_blocks,
+            ring_slots: 0,
+            peak_total_vram_bytes: full_peak,
+            min_floor_bytes,
+        });
+    }
+
+    // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 } using full
+    // suffix-max scan (no early break on nonmonotonic block sizes).
+    if num_blocks >= 3 && base_fixed_unstriped <= cap {
+        let block_budget = cap - base_fixed_unstriped;
+        let max_k = find_max_pinned_prefix(block_vmm_bytes, block_budget, 2)?;
+        if max_k >= 1 && num_blocks - max_k >= 2 {
+            let peak = compute_tier_peak_vram(
+                unstriped_arena_vmm,
+                pinned_non_block_vmm,
+                0,
+                block_vmm_bytes,
+                max_k,
+                2,
+            )?;
+            if peak <= cap {
+                return Ok(LookaheadResidencyDecision {
+                    mode: ResidencyMode::PartialResidentPin {
+                        pinned_prefix_blocks: max_k,
+                        tail_ring_slots: 2,
+                    },
+                    pinned_prefix_blocks: max_k,
+                    ring_slots: 2,
+                    peak_total_vram_bytes: peak,
+                    min_floor_bytes,
+                });
+            }
+        }
+    }
+
+    // Tier 3: FullDoubleBuffered { ring_slots: 2 }.
+    if num_blocks >= 2 && base_fixed_unstriped <= cap {
+        let peak = compute_tier_peak_vram(
+            unstriped_arena_vmm,
+            pinned_non_block_vmm,
+            0,
+            block_vmm_bytes,
+            0,
+            2,
+        )?;
+        if peak <= cap {
+            return Ok(LookaheadResidencyDecision {
+                mode: ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
+                pinned_prefix_blocks: 0,
+                ring_slots: 2,
+                peak_total_vram_bytes: peak,
+                min_floor_bytes,
+            });
+        }
+    }
+
+    // Tier 4: SingleSlot (unstriped activations).
+    if num_blocks >= 1 && base_fixed_unstriped <= cap {
+        let peak = compute_tier_peak_vram(
+            unstriped_arena_vmm,
+            pinned_non_block_vmm,
+            0,
+            block_vmm_bytes,
+            0,
+            1,
+        )?;
+        if peak <= cap {
+            return Ok(LookaheadResidencyDecision {
+                mode: ResidencyMode::SingleSlot,
+                pinned_prefix_blocks: 0,
+                ring_slots: 1,
+                peak_total_vram_bytes: peak,
+                min_floor_bytes,
+            });
+        }
+    }
+
+    // Tier 5: ActivationStriped { stripes: 4 } (at min_activation_vmm).
+    let ring_slots = usize::from(num_blocks >= 1);
+    Ok(LookaheadResidencyDecision {
+        mode: ResidencyMode::ActivationStriped { stripes: 4 },
+        pinned_prefix_blocks: 0,
+        ring_slots,
+        peak_total_vram_bytes: min_floor_bytes,
+        min_floor_bytes,
+    })
+}
+
+fn compute_tier_peak_vram(
+    arena_vmm: u64,
+    pinned_non_block_vmm: u64,
+    explicit_slots_vmm: u64,
+    block_vmm_bytes: &[u64],
+    pinned_prefix: usize,
+    ring_slots: usize,
+) -> Result<u64, PlanError> {
+    let num_blocks = block_vmm_bytes.len();
+    let mut pinned_blocks_vmm: u64 = 0;
+    for &b_bytes in block_vmm_bytes.iter().take(pinned_prefix) {
+        pinned_blocks_vmm = checked_add_u64(pinned_blocks_vmm, b_bytes, "pinned prefix VMM bytes")?;
+    }
+    let max_tail_vmm = block_vmm_bytes
+        .iter()
+        .skip(pinned_prefix)
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let effective_ring_slots = if pinned_prefix < num_blocks {
+        ring_slots.min(num_blocks - pinned_prefix)
+    } else {
+        0
+    };
+    let ring_vmm = checked_mul_u64(
+        max_tail_vmm,
+        effective_ring_slots as u64,
+        "tail ring slot VMM bytes",
+    )?;
+    let fixed = checked_add_u64(
+        checked_add_u64(arena_vmm, pinned_non_block_vmm, "arena + pinned")?,
+        explicit_slots_vmm,
+        "arena + pinned + explicit slots",
+    )?;
+    checked_add_u64(
+        fixed,
+        checked_add_u64(pinned_blocks_vmm, ring_vmm, "pinned_blocks + ring")?,
+        "peak total VRAM",
+    )
 }
 
 /// End-to-end convenience planner: selects kernels, allocates static liveness arena, and builds
@@ -553,7 +948,12 @@ pub fn compile_plan_ladder(
 /// Plan the ordered [`PlanLadder`] for `graph` and its static [`ArenaLayout`] under `hw_budget`.
 ///
 /// Refuses upfront ONLY if the minimum viable floor (`min_activations + largest_single_block +
-/// pinned_non_block`) exceeds `hw_budget.effective_cap_bytes()`.
+/// pinned_non_block + explicit_staging_slots`) exceeds `hw_budget.effective_cap_bytes()`.
+/// Guaranteed invariants:
+/// - `PlanLadder.plans` is **strictly decreasing** in `peak_total_vram_bytes`.
+/// - Every `ActivationStriped` candidate carries a real physically-tiled [`ArenaLayout`] and
+///   explicit `TileInputRead -> ComputeNode -> TileOutputWrite` schedule (never a fake divided
+///   estimate over an untiled arena).
 pub fn plan_residency_ladder(
     graph: &OpGraph,
     arena: &ArenaLayout,
@@ -580,20 +980,50 @@ pub fn plan_residency_ladder(
         }
     }
 
-    let min_activation_vmm = if graph.is_stripeable {
-        striped_arena_vmm_bytes(arena, 4)?
-    } else {
-        arena.vmm_window_bytes
-    };
+    // Reserve real VMM backing for every explicit `OpKind::WeightH2D` staging slot so the
+    // verifier can check every transfer against its reservation.
+    let mut explicit_slot_vmm: BTreeMap<SlotId, u64> = BTreeMap::new();
+    for node in &graph.nodes {
+        if let OpKind::WeightH2D { weight, slot, .. } = &node.op {
+            let aligned = round_vmm_window(weight.bytes)?;
+            let entry = explicit_slot_vmm.entry(*slot).or_insert(0);
+            if aligned > *entry {
+                *entry = aligned;
+            }
+        }
+    }
+    let mut explicit_slots_total_vmm: u64 = 0;
+    for &aligned in explicit_slot_vmm.values() {
+        explicit_slots_total_vmm =
+            checked_add_u64(explicit_slots_total_vmm, aligned, "explicit WeightH2D slot VMM")?;
+    }
+
+    // Build REAL physically-tiled `ArenaLayout` candidates (never divide the untiled estimate).
+    let mut tiled_candidates: Vec<(usize, ArenaLayout, Vec<RowTile>)> = Vec::new();
+    let mut min_activation_vmm = arena.vmm_window_bytes;
+    for stripes in [2usize, 4usize] {
+        if let Some((tiled_arena, tiles)) = allocate_tiled_arena(graph, arena, stripes)? {
+            if tiled_arena.vmm_window_bytes < min_activation_vmm {
+                min_activation_vmm = tiled_arena.vmm_window_bytes;
+            }
+            if tiled_arena.vmm_window_bytes < arena.vmm_window_bytes {
+                tiled_candidates.push((stripes, tiled_arena, tiles));
+            }
+        }
+    }
 
     let min_floor_bytes = checked_add_u64(
         checked_add_u64(
-            min_activation_vmm,
-            largest_single_block_vmm,
-            "min_activations + largest_block",
+            checked_add_u64(
+                min_activation_vmm,
+                largest_single_block_vmm,
+                "min_activations + largest_block",
+            )?,
+            pinned_non_block_vmm,
+            "min_floor + pinned",
         )?,
-        pinned_non_block_vmm,
-        "min_floor + pinned",
+        explicit_slots_total_vmm,
+        "min_floor + explicit_slots",
     )?;
 
     if min_floor_bytes > cap {
@@ -607,18 +1037,24 @@ pub fn plan_residency_ladder(
     }
 
     let num_blocks = graph.blocks.len();
-    let base_fixed_unstriped =
-        checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?;
+    let base_fixed_unstriped = checked_add_u64(
+        checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
+        explicit_slots_total_vmm,
+        "arena + pinned + explicit_slots",
+    )?;
 
-    let mut plans = Vec::new();
+    let mut plans: Vec<CompiledPlan> = Vec::new();
     let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
 
-    // Helper closure to build and push a candidate tier if feasible under `cap`.
+    // Helper closure to build and push a candidate tier if feasible under `cap` AND strictly
+    // lower in `peak_total_vram_bytes` than every previously emitted rung. Returns
+    // `Ok(Some(peak_total))` when pushed, or `Ok(None)` when skipped.
     let mut try_push_tier = |mode: ResidencyMode,
                              pinned_prefix: usize,
                              ring_slots: usize,
-                             arena_vmm: u64|
-     -> Result<bool, PlanError> {
+                             tier_arena: &ArenaLayout,
+                             tiles: Option<&[RowTile]>|
+     -> Result<Option<u64>, PlanError> {
         let mode_key = match mode {
             ResidencyMode::FullResident => (0, 0, 0),
             ResidencyMode::PartialResidentPin {
@@ -630,14 +1066,9 @@ pub fn plan_residency_ladder(
             ResidencyMode::ActivationStriped { stripes } => (4, stripes, ring_slots),
         };
         if !seen_modes.insert(mode_key) {
-            return Ok(false);
+            return Ok(None);
         }
 
-        let mut pinned_blocks_vmm: u64 = 0;
-        for &b_bytes in block_vmm_bytes.iter().take(pinned_prefix) {
-            pinned_blocks_vmm =
-                checked_add_u64(pinned_blocks_vmm, b_bytes, "pinned prefix VMM bytes")?;
-        }
         let max_tail_vmm = block_vmm_bytes
             .iter()
             .skip(pinned_prefix)
@@ -649,113 +1080,132 @@ pub fn plan_residency_ladder(
         } else {
             0
         };
-        let ring_vmm = checked_mul_u64(
-            max_tail_vmm,
-            effective_ring_slots as u64,
-            "tail ring slot VMM bytes",
-        )?;
-
-        let peak_total = checked_add_u64(
-            checked_add_u64(arena_vmm, pinned_non_block_vmm, "arena + pinned")?,
-            checked_add_u64(pinned_blocks_vmm, ring_vmm, "pinned_blocks + ring")?,
-            "peak total VRAM",
+        let peak_total = compute_tier_peak_vram(
+            tier_arena.vmm_window_bytes,
+            pinned_non_block_vmm,
+            explicit_slots_total_vmm,
+            &block_vmm_bytes,
+            pinned_prefix,
+            effective_ring_slots,
         )?;
         if peak_total > cap {
-            return Ok(false);
+            return Ok(None);
+        }
+        // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
+        // be emitted as a lower-memory retry below an earlier tier!
+        if let Some(prev) = plans.last()
+            && peak_total >= prev.peak_total_vram_bytes
+        {
+            return Ok(None);
         }
 
         let compiled = build_compiled_plan(
             graph,
-            arena,
+            tier_arena,
             hw_budget,
             mode,
             pinned_prefix,
             effective_ring_slots,
-            arena_vmm,
+            tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
+            &explicit_slot_vmm,
             &block_vmm_bytes,
             max_tail_vmm,
             peak_total,
+            tiles,
         )?;
         plans.push(compiled);
-        Ok(true)
+        Ok(Some(peak_total))
     };
 
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
-    let full_resident_fit = try_push_tier(
-        ResidencyMode::FullResident,
-        num_blocks,
-        0,
-        arena.vmm_window_bytes,
-    )?;
-    let mut any_pushed = full_resident_fit;
+    let full_resident_peak = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?;
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
-    // Maximizes permanently pinned prefix 0..K to eliminate LRU Belady thrashing!
+    // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
+    // nonmonotonic block sizes!).
     if num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
         let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
-        if full_resident_fit {
-            // FullResident already fits; emit a strictly smaller step-down rung (requires
-            // pinned_prefix + 2 ring slots < num_blocks, i.e., num_blocks >= 4) so runtime OOM
+        if let Some(full_peak) = full_resident_peak {
+            // FullResident already fits; emit a strictly smaller step-down rung so runtime OOM
             // under external pressure steps down cleanly without LRU thrashing.
             if num_blocks >= 4 {
-                let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3);
-                let k = stepdown_k.min(max_k);
-                if k >= 1 && k + 2 < num_blocks {
-                    any_pushed |= try_push_tier(
+                let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
+                let mut pushed_partial = false;
+                if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
+                    pushed_partial = try_push_tier(
                         ResidencyMode::PartialResidentPin {
-                            pinned_prefix_blocks: k,
+                            pinned_prefix_blocks: stepdown_k,
                             tail_ring_slots: 2,
                         },
-                        k,
+                        stepdown_k,
                         2,
-                        arena.vmm_window_bytes,
-                    )?;
+                        arena,
+                        None,
+                    )?
+                    .is_some();
+                }
+                if !pushed_partial && full_peak > base_fixed_unstriped {
+                    // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
+                    // search ALL prefix lengths strictly cheaper than FullResident.
+                    let strict_block_budget = (full_peak - base_fixed_unstriped).saturating_sub(1);
+                    let alt_k = find_max_pinned_prefix(&block_vmm_bytes, strict_block_budget, 2)?;
+                    if alt_k >= 1 && num_blocks - alt_k >= 2 {
+                        let _ = try_push_tier(
+                            ResidencyMode::PartialResidentPin {
+                                pinned_prefix_blocks: alt_k,
+                                tail_ring_slots: 2,
+                            },
+                            alt_k,
+                            2,
+                            arena,
+                            None,
+                        )?;
+                    }
                 }
             }
         } else if max_k >= 1 && num_blocks - max_k >= 2 {
-            any_pushed |= try_push_tier(
+            let _ = try_push_tier(
                 ResidencyMode::PartialResidentPin {
                     pinned_prefix_blocks: max_k,
                     tail_ring_slots: 2,
                 },
                 max_k,
                 2,
-                arena.vmm_window_bytes,
+                arena,
+                None,
             )?;
         }
     }
 
-    // Tier 3: FullDoubleBuffered { ring_slots: 2 }.
+    // Tier 3: FullDoubleBuffered { ring_slots: 2 } (emitted only when strictly smaller than
+    // previous tiers — never below a smaller FullResident or PartialResidentPin plan!).
     if num_blocks >= 2 {
-        any_pushed |= try_push_tier(
+        let _ = try_push_tier(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
             2,
-            arena.vmm_window_bytes,
+            arena,
+            None,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if num_blocks >= 1 {
-        any_pushed |= try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena.vmm_window_bytes)?;
+        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena, None)?;
     }
 
-    // Tier 5: ActivationStriped { stripes: 2 | 4 } (when graph is stripeable).
-    if graph.is_stripeable {
-        let ring_for_striped = usize::from(num_blocks >= 1);
-        for stripes in [2usize, 4usize] {
-            let striped_vmm = striped_arena_vmm_bytes(arena, stripes)?;
-            if striped_vmm < arena.vmm_window_bytes || !any_pushed {
-                any_pushed |= try_push_tier(
-                    ResidencyMode::ActivationStriped { stripes },
-                    0,
-                    ring_for_striped,
-                    striped_vmm,
-                )?;
-            }
-        }
+    // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
+    let ring_for_striped = usize::from(num_blocks >= 1);
+    for (stripes, tiled_arena, tiles) in &tiled_candidates {
+        let _ = try_push_tier(
+            ResidencyMode::ActivationStriped { stripes: *stripes },
+            0,
+            ring_for_striped,
+            tiled_arena,
+            Some(tiles.as_slice()),
+        )?;
     }
 
     if plans.is_empty() {
@@ -778,7 +1228,12 @@ pub fn plan_residency_ladder(
 
 /// Find the largest prefix `K` (`0 <= K <= B - tail_slots`) such that
 /// `sum(blocks[0..K]) + tail_slots * max(blocks[K..B]) <= block_budget`.
-fn find_max_pinned_prefix(
+///
+/// Uses precomputed suffix maxima and evaluates **all** candidate prefix lengths `K` without
+/// breaking early so nonmonotonic block sequences (e.g., `[2, 16, 2, 2, 2]` MiB in a `22 MiB`
+/// weight window) discover fits past an initial giant-tail spike (`K = 1` costs `34 MiB`,
+/// `K = 2` costs `22 MiB`).
+pub fn find_max_pinned_prefix(
     block_vmm_bytes: &[u64],
     block_budget: u64,
     tail_slots: usize,
@@ -788,7 +1243,8 @@ fn find_max_pinned_prefix(
         return Ok(0);
     }
 
-    // Precompute suffix maximums so each candidate K is evaluated in O(1).
+    // Precompute suffix maximums so each candidate K is evaluated in O(1):
+    // `suffix_max[k] = max(block_vmm_bytes[k..n])`.
     let mut suffix_max = vec![0u64; n + 1];
     for i in (0..n).rev() {
         suffix_max[i] = suffix_max[i + 1].max(block_vmm_bytes[i]);
@@ -811,8 +1267,6 @@ fn find_max_pinned_prefix(
         let total = checked_add_u64(prefix_sum, ring_bytes, "prefix + tail ring")?;
         if total <= block_budget {
             best_k = k;
-        } else {
-            break;
         }
     }
     Ok(best_k)
@@ -828,24 +1282,32 @@ fn build_compiled_plan(
     ring_slots: usize,
     arena_vmm: u64,
     pinned_non_block_vmm: u64,
+    explicit_slot_vmm: &BTreeMap<SlotId, u64>,
     block_vmm_bytes: &[u64],
     max_tail_vmm: u64,
     peak_total_vram_bytes: u64,
+    tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
     let num_blocks = graph.blocks.len();
     let steps = hw_budget.steps.max(1) as u64;
+    let tile_multiplier = tiles.map_or(1u64, |t| t.len().max(1) as u64);
 
     // 1. Compute exact memory-movement and uncovered transfer stall metrics.
     let mut bytes_moved_per_step: u64 = 0;
     let mut estimated_transfer_stall_ms: f64 = 0.0;
 
     for (idx, block) in graph.blocks.iter().enumerate().skip(pinned_prefix_blocks) {
+        let block_moved = checked_mul_u64(
+            block.weight_bytes,
+            tile_multiplier,
+            "tiled streamed block bytes per step",
+        )?;
         bytes_moved_per_step = checked_add_u64(
             bytes_moved_per_step,
-            block.weight_bytes,
+            block_moved,
             "streamed block bytes per step",
         )?;
-        let xfer_ms = hw_budget.transfer_ms(block.weight_bytes);
+        let xfer_ms = hw_budget.transfer_ms(block_moved);
         let overlap_ms = match mode {
             ResidencyMode::FullResident => xfer_ms,
             ResidencyMode::PartialResidentPin { .. } => {
@@ -868,8 +1330,11 @@ fn build_compiled_plan(
     let mut explicit_h2d_bytes: u64 = 0;
     for node in &graph.nodes {
         if let OpKind::WeightH2D { weight, .. } = &node.op {
-            explicit_h2d_bytes =
-                checked_add_u64(explicit_h2d_bytes, weight.bytes, "explicit WeightH2D bytes")?;
+            explicit_h2d_bytes = checked_add_u64(
+                explicit_h2d_bytes,
+                checked_mul_u64(weight.bytes, tile_multiplier, "tiled explicit WeightH2D bytes")?,
+                "explicit WeightH2D bytes",
+            )?;
         }
     }
     bytes_moved_per_step = checked_add_u64(
@@ -877,6 +1342,27 @@ fn build_compiled_plan(
         explicit_h2d_bytes,
         "total bytes moved per step",
     )?;
+
+    // Account for real host<->device tile input/output transfers on `ActivationStriped` plans.
+    if tiles.is_some() {
+        let mut tile_io_bytes: u64 = 0;
+        for &val_id in graph.inputs.iter().chain(graph.outputs.iter()) {
+            let desc = graph.value_desc(val_id).ok_or_else(|| {
+                PlanError::InvalidGraph(format!("missing value desc for tiled IO {val_id}"))
+            })?;
+            let bytes = desc
+                .byte_len()
+                .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
+            tile_io_bytes = checked_add_u64(tile_io_bytes, bytes, "tiled host/device IO bytes")?;
+        }
+        bytes_moved_per_step = checked_add_u64(
+            bytes_moved_per_step,
+            tile_io_bytes,
+            "bytes moved per step + tiled IO",
+        )?;
+        estimated_transfer_stall_ms += hw_budget.transfer_ms(tile_io_bytes);
+    }
+
     let warm_request_bytes_moved = checked_mul_u64(
         bytes_moved_per_step,
         steps,
@@ -920,6 +1406,16 @@ fn build_compiled_plan(
             next_handle += 1;
         }
     }
+    for (&slot_id, &aligned) in explicit_slot_vmm {
+        if aligned > 0 {
+            vmm_reservations.push(VmmReservation {
+                handle_id: next_handle,
+                role: VmmHandleRole::RingSlot(slot_id),
+                aligned_bytes: aligned,
+            });
+            next_handle += 1;
+        }
+    }
     for s in 0..ring_slots {
         if max_tail_vmm > 0 {
             vmm_reservations.push(VmmReservation {
@@ -932,14 +1428,25 @@ fn build_compiled_plan(
     }
 
     // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
-    let schedule = emit_two_stream_schedule(
-        graph,
-        arena,
-        pinned_prefix_blocks,
-        ring_slots,
-        ring_slot_base,
-        num_blocks,
-    )?;
+    let schedule = match tiles {
+        Some(row_tiles) => emit_tiled_two_stream_schedule(
+            graph,
+            arena,
+            row_tiles,
+            pinned_prefix_blocks,
+            ring_slots,
+            ring_slot_base,
+            num_blocks,
+        )?,
+        None => emit_two_stream_schedule(
+            graph,
+            arena,
+            pinned_prefix_blocks,
+            ring_slots,
+            ring_slot_base,
+            num_blocks,
+        )?,
+    };
 
     Ok(CompiledPlan {
         graph_fingerprint: graph.fingerprint,
@@ -1308,6 +1815,382 @@ fn emit_two_stream_schedule(
             });
             state.free_event = Some(ev);
             state.freed = true;
+        }
+    }
+
+    let drain_events = last_copy_ready_event.into_iter().collect();
+    schedule.push(ScheduleOp::TerminalJoin {
+        stream: StreamKind::Compute,
+        drain_events,
+    });
+
+    Ok(schedule)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tiled_two_stream_schedule(
+    graph: &OpGraph,
+    arena: &ArenaLayout,
+    tiles: &[RowTile],
+    pinned_prefix_blocks: usize,
+    ring_slots: usize,
+    ring_slot_base: u32,
+    num_blocks: usize,
+) -> Result<Vec<ScheduleOp>, PlanError> {
+    let mut schedule = Vec::new();
+    let mut next_event_id: u32 = 0;
+    let mut alloc_event = || -> EventId {
+        let ev = EventId(next_event_id);
+        next_event_id = next_event_id.saturating_add(1);
+        ev
+    };
+
+    // Map BlockId -> index in `graph.blocks`.
+    let block_index_by_id: BTreeMap<BlockId, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // Pre-scan explicit OpKind::WeightH2D nodes to find each staging slot's last reader per tile.
+    let mut explicit_last_reader: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if let OpKind::WeightH2D { weight, slot, .. } = &node.op {
+            let mut last_reader = None;
+            for (next_idx, next_node) in graph.nodes.iter().enumerate().skip(idx + 1) {
+                if let OpKind::WeightH2D {
+                    slot: next_slot, ..
+                } = &next_node.op
+                    && next_slot == slot
+                {
+                    break;
+                }
+                if next_node
+                    .op
+                    .weight_refs()
+                    .iter()
+                    .any(|w| w.slot == weight.slot)
+                {
+                    last_reader = Some(next_idx);
+                }
+            }
+            explicit_last_reader.insert(idx, last_reader);
+        }
+    }
+
+    let tile_slice_and_host_off =
+        |val_id: ValId, tile: RowTile| -> Result<(ArenaSlice, u64), PlanError> {
+            let base_slice = arena.value_slices.get(&val_id).copied().ok_or_else(|| {
+                PlanError::InvalidGraph(format!("missing tiled arena slice for value {val_id}"))
+            })?;
+            let desc = graph.value_desc(val_id).ok_or_else(|| {
+                PlanError::InvalidGraph(format!("missing value descriptor for {val_id}"))
+            })?;
+            let trailing_dim = *desc.shape.last().ok_or_else(|| {
+                PlanError::InvalidGraph(format!("cannot tile rank-0 value {val_id}"))
+            })?;
+            let row_bytes = checked_mul_u64(
+                trailing_dim as u64,
+                desc.dtype.byte_size() as u64,
+                "row bytes for tiled slice",
+            )?;
+            let tile_len = checked_mul_u64(
+                tile.row_count as u64,
+                row_bytes,
+                "tile byte length",
+            )?;
+            let host_byte_offset = checked_mul_u64(
+                tile.row_start as u64,
+                row_bytes,
+                "tile host byte offset",
+            )?;
+            if tile_len > base_slice.len {
+                return Err(PlanError::InvalidGraph(format!(
+                    "tiled slice for {val_id} ({tile_len} B) exceeds allocated tile slice ({} B)",
+                    base_slice.len
+                )));
+            }
+            Ok((
+                ArenaSlice {
+                    len: tile_len,
+                    ..base_slice
+                },
+                host_byte_offset,
+            ))
+        };
+
+    let mut slot_next_gen: BTreeMap<SlotId, u64> = BTreeMap::new();
+    let mut slot_last_free: BTreeMap<SlotId, (SlotRef, EventId)> = BTreeMap::new();
+    let mut last_copy_ready_event: Option<EventId> = None;
+
+    for &tile in tiles {
+        // 1. Read each graph input's row tile from host bytes into the tiled arena.
+        for &inp_val in &graph.inputs {
+            let (slice, host_byte_offset) = tile_slice_and_host_off(inp_val, tile)?;
+            schedule.push(ScheduleOp::TileInputRead {
+                stream: StreamKind::Compute,
+                val_id: inp_val,
+                tile,
+                host_byte_offset,
+                slice,
+            });
+        }
+
+        // 2. Run all graph nodes for this tile (with strict monotonic slot generations & waits).
+        let mut explicit_slots: BTreeMap<SlotId, ExplicitSlotState> = BTreeMap::new();
+        let mut active_streamed_block: Option<(BlockId, SlotRef, EventId)> = None;
+
+        for (node_idx, node) in graph.nodes.iter().enumerate() {
+            let choice = &arena.kernel_choices[node_idx];
+
+            match &node.op {
+                OpKind::WeightH2D {
+                    weight,
+                    slot,
+                    block,
+                } => {
+                    if let Some(prev) = explicit_slots.get_mut(slot)
+                        && !prev.freed
+                    {
+                        let ev = alloc_event();
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: ev,
+                            slot: prev.slot_ref,
+                        });
+                        prev.free_event = Some(ev);
+                        prev.freed = true;
+                        slot_last_free.insert(*slot, (prev.slot_ref, ev));
+                    }
+                    if let Some(&(prev_ref, prev_free_ev)) = slot_last_free.get(slot) {
+                        schedule.push(ScheduleOp::WaitCopyFree {
+                            stream: StreamKind::Copy,
+                            event: prev_free_ev,
+                            slot: prev_ref,
+                        });
+                    }
+                    let generation = {
+                        let g = slot_next_gen.entry(*slot).or_insert(0);
+                        *g = g.saturating_add(1);
+                        *g
+                    };
+                    let slot_ref = SlotRef {
+                        slot: *slot,
+                        generation,
+                    };
+                    let ready_ev = alloc_event();
+
+                    schedule.push(ScheduleOp::WeightH2D {
+                        stream: StreamKind::Copy,
+                        node_id: Some(node.id),
+                        block: *block,
+                        weights: vec![weight.clone()],
+                        slot: slot_ref,
+                        bytes: weight.bytes,
+                    });
+                    schedule.push(ScheduleOp::SignalCopyReady {
+                        stream: StreamKind::Copy,
+                        event: ready_ev,
+                        slot: slot_ref,
+                    });
+                    last_copy_ready_event = Some(ready_ev);
+                    schedule.push(ScheduleOp::WaitCopyReady {
+                        stream: StreamKind::Compute,
+                        event: ready_ev,
+                        slot: slot_ref,
+                    });
+
+                    let last_reader = explicit_last_reader.get(&node_idx).copied().flatten();
+                    let mut free_event = None;
+                    let mut freed = false;
+                    if last_reader.is_none() {
+                        let ev = alloc_event();
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: ev,
+                            slot: slot_ref,
+                        });
+                        free_event = Some(ev);
+                        freed = true;
+                        slot_last_free.insert(*slot, (slot_ref, ev));
+                    }
+                    explicit_slots.insert(
+                        *slot,
+                        ExplicitSlotState {
+                            weight_slot_name: weight.slot.clone(),
+                            slot_ref,
+                            free_event,
+                            last_reader_node: last_reader,
+                            freed,
+                        },
+                    );
+                }
+                OpKind::BlockEnter(block_id) => {
+                    if let Some(&b_idx) = block_index_by_id.get(block_id)
+                        && ring_slots > 0
+                        && b_idx >= pinned_prefix_blocks
+                        && b_idx < num_blocks
+                    {
+                        let block = &graph.blocks[b_idx];
+                        let tail_pos = b_idx - pinned_prefix_blocks;
+                        let slot = SlotId(ring_slot_base + (tail_pos % ring_slots) as u32);
+                        if let Some(&(prev_ref, prev_free_ev)) = slot_last_free.get(&slot) {
+                            schedule.push(ScheduleOp::WaitCopyFree {
+                                stream: StreamKind::Copy,
+                                event: prev_free_ev,
+                                slot: prev_ref,
+                            });
+                        }
+                        let generation = {
+                            let g = slot_next_gen.entry(slot).or_insert(0);
+                            *g = g.saturating_add(1);
+                            *g
+                        };
+                        let slot_ref = SlotRef { slot, generation };
+                        let ready_ev = alloc_event();
+                        let free_ev = alloc_event();
+                        schedule.push(ScheduleOp::WeightH2D {
+                            stream: StreamKind::Copy,
+                            node_id: None,
+                            block: Some(*block_id),
+                            weights: block.weights.clone(),
+                            slot: slot_ref,
+                            bytes: block.weight_bytes,
+                        });
+                        schedule.push(ScheduleOp::SignalCopyReady {
+                            stream: StreamKind::Copy,
+                            event: ready_ev,
+                            slot: slot_ref,
+                        });
+                        last_copy_ready_event = Some(ready_ev);
+                        schedule.push(ScheduleOp::WaitCopyReady {
+                            stream: StreamKind::Compute,
+                            event: ready_ev,
+                            slot: slot_ref,
+                        });
+                        active_streamed_block = Some((*block_id, slot_ref, free_ev));
+                    }
+                    schedule.push(ScheduleOp::ComputeNode {
+                        stream: StreamKind::Compute,
+                        node_id: node.id,
+                        kernel_id: choice.kernel_id.clone(),
+                        input_slices: Vec::new(),
+                        output_slices: Vec::new(),
+                        workspace_slice: None,
+                        weight_slot: None,
+                    });
+                }
+                OpKind::BlockExit(block_id) => {
+                    schedule.push(ScheduleOp::ComputeNode {
+                        stream: StreamKind::Compute,
+                        node_id: node.id,
+                        kernel_id: choice.kernel_id.clone(),
+                        input_slices: Vec::new(),
+                        output_slices: Vec::new(),
+                        workspace_slice: None,
+                        weight_slot: None,
+                    });
+                    if let Some((active_id, slot_ref, free_ev)) = active_streamed_block
+                        && active_id == *block_id
+                    {
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: free_ev,
+                            slot: slot_ref,
+                        });
+                        slot_last_free.insert(slot_ref.slot, (slot_ref, free_ev));
+                        active_streamed_block = None;
+                    }
+                }
+                _ => {
+                    let mut input_slices = Vec::with_capacity(node.inputs.len());
+                    for &val_id in &node.inputs {
+                        let (slice, _) = tile_slice_and_host_off(val_id, tile)?;
+                        input_slices.push((val_id, slice));
+                    }
+                    let mut output_slices = Vec::with_capacity(node.outputs.len());
+                    for &val_id in &node.outputs {
+                        let (slice, _) = tile_slice_and_host_off(val_id, tile)?;
+                        output_slices.push((val_id, slice));
+                    }
+                    let workspace_slice = arena.workspace_slices.get(&node.id).copied();
+
+                    let mut matched_explicit_slot: Option<SlotId> = None;
+                    let node_weights = node.op.weight_refs();
+                    for (&slot_id, state) in &explicit_slots {
+                        if !state.freed
+                            && node_weights
+                                .iter()
+                                .any(|w| w.slot == state.weight_slot_name)
+                        {
+                            matched_explicit_slot = Some(slot_id);
+                            break;
+                        }
+                    }
+
+                    let weight_slot = if let Some(slot_id) = matched_explicit_slot {
+                        explicit_slots.get(&slot_id).map(|s| s.slot_ref)
+                    } else if !node_weights.is_empty() {
+                        active_streamed_block.map(|(_, slot_ref, _)| slot_ref)
+                    } else {
+                        None
+                    };
+
+                    schedule.push(ScheduleOp::ComputeNode {
+                        stream: StreamKind::Compute,
+                        node_id: node.id,
+                        kernel_id: choice.kernel_id.clone(),
+                        input_slices,
+                        output_slices,
+                        workspace_slice,
+                        weight_slot,
+                    });
+
+                    if let Some(slot_id) = matched_explicit_slot
+                        && let Some(state) = explicit_slots.get_mut(&slot_id)
+                        && state.last_reader_node == Some(node_idx)
+                        && !state.freed
+                    {
+                        let ev = alloc_event();
+                        schedule.push(ScheduleOp::SignalCopyFree {
+                            stream: StreamKind::Compute,
+                            event: ev,
+                            slot: state.slot_ref,
+                        });
+                        state.free_event = Some(ev);
+                        state.freed = true;
+                        slot_last_free.insert(slot_id, (state.slot_ref, ev));
+                    }
+                }
+            }
+        }
+
+        // Free any remaining explicit staging slots for this tile before advancing to the next tile.
+        for (&slot_id, state) in &mut explicit_slots {
+            if !state.freed {
+                let ev = alloc_event();
+                schedule.push(ScheduleOp::SignalCopyFree {
+                    stream: StreamKind::Compute,
+                    event: ev,
+                    slot: state.slot_ref,
+                });
+                state.free_event = Some(ev);
+                state.freed = true;
+                slot_last_free.insert(slot_id, (state.slot_ref, ev));
+            }
+        }
+
+        // 3. Write each graph output's row tile back out to host output bytes.
+        for &out_val in &graph.outputs {
+            let (slice, host_byte_offset) = tile_slice_and_host_off(out_val, tile)?;
+            schedule.push(ScheduleOp::TileOutputWrite {
+                stream: StreamKind::Compute,
+                val_id: out_val,
+                tile,
+                host_byte_offset,
+                slice,
+            });
         }
     }
 

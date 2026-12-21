@@ -155,6 +155,115 @@ impl RegimeWeightProfile {
     }
 }
 
+/// Round a positive byte size up to [`strassen::exec::VMM_PAGE_GRANULARITY_BYTES`] (2 MiB)
+/// without overflowing.
+pub(crate) fn vmm_align_saturating(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    strassen::exec::round_vmm_window(bytes).unwrap_or(u64::MAX)
+}
+
+/// Estimate non-zero per-rank `(peak_activation_bytes, min_activation_bytes)` working-set floors
+/// from concrete request geometry (`DenoiseGeometry`) and model hidden dimension (zero `DryRun`,
+/// zero hardcoded model names; always `>= VMM_PAGE_GRANULARITY_BYTES`).
+pub fn estimate_invoke_activation_working_set(
+    geometry: Option<strassen::DenoiseGeometry>,
+    hidden_dim: usize,
+    total_weight_bytes: u64,
+    ranks: usize,
+) -> (u64, u64) {
+    let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
+    if let Some(g) = geometry {
+        let spatial = (u64::from(g.width).div_ceil(16).max(1))
+            .saturating_mul(u64::from(g.height).div_ceil(16).max(1));
+        let temporal = u64::from(g.frames).max(1).div_ceil(4).max(1);
+        let tokens = u64::from(g.batch)
+            .max(1)
+            .saturating_mul(spatial)
+            .saturating_mul(temporal)
+            .saturating_add(u64::from(g.text_tokens))
+            .saturating_add(u64::from(g.reference_tokens));
+        let rank_tokens = tokens.div_ceil(ranks.max(1) as u64).max(1);
+        let h = (hidden_dim as u64).max(256);
+        // 8 concurrent BF16 live working tensors `[rank_tokens, h]` (residual + QKV/MLP ping-pong).
+        let raw_peak = rank_tokens.saturating_mul(h).saturating_mul(16);
+        let peak_vmm = vmm_align_saturating(raw_peak).max(min_page);
+        let min_vmm = vmm_align_saturating(raw_peak.div_ceil(4)).max(min_page);
+        (peak_vmm, min_vmm)
+    } else {
+        let max_default = 256 * 1024 * 1024;
+        let raw = (total_weight_bytes / 16).clamp(min_page, max_default);
+        let peak_vmm = vmm_align_saturating(raw).max(min_page);
+        let min_vmm = vmm_align_saturating(raw.div_ceil(4)).max(min_page);
+        (peak_vmm, min_vmm)
+    }
+}
+
+/// Explicit per-invoke weight, block, and activation working-set inputs for live
+/// `strassen::exec` + `varena` admission (zero `DryRun`, always non-zero working-set floor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAdmissionSpec {
+    pub total_weight_bytes: u64,
+    pub pinned_weight_bytes: u64,
+    pub block_vmm_bytes: Vec<u64>,
+    pub peak_activation_bytes: u64,
+    pub min_activation_bytes: u64,
+    pub steps: usize,
+}
+
+/// Admitted optimistic lookahead residency plan and non-zero floor reservation for one GPU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveAdmissionDecision {
+    pub gpu_id: i32,
+    pub hardware_budget: strassen::exec::HardwareBudget,
+    pub residency_mode: strassen::exec::ResidencyMode,
+    pub varena_regime: varena::ExecutionRegime,
+    pub min_floor_bytes: u64,
+    pub peak_total_vram_bytes: u64,
+    pub available_bytes: u64,
+    pub pinned_prefix_blocks: usize,
+    pub tail_ring_slots: usize,
+    pub peak_activation_bytes: u64,
+    pub min_activation_bytes: u64,
+}
+
+/// Upfront admission refusal emitted when device capacity is unknown/zero or the true minimum
+/// viable memory floor (`pinned + largest_block + min_activation`) exceeds available VRAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveAdmissionRefusal {
+    UnknownDeviceCapacity {
+        gpu_id: i32,
+    },
+    ZeroUsableCapacity {
+        gpu_id: i32,
+    },
+    InfeasibleFloor {
+        gpu_id: i32,
+        required_bytes: u64,
+        available_bytes: u64,
+        shortfall_bytes: u64,
+        pinned_bytes: u64,
+        largest_block_bytes: u64,
+        min_activation_bytes: u64,
+    },
+}
+
+/// Map a [`strassen::exec::ResidencyMode`] onto the corresponding [`varena::ExecutionRegime`].
+pub fn residency_mode_to_varena_regime(mode: strassen::exec::ResidencyMode) -> varena::ExecutionRegime {
+    match mode {
+        strassen::exec::ResidencyMode::FullResident => varena::ExecutionRegime::FullResident,
+        strassen::exec::ResidencyMode::PartialResidentPin { .. }
+        | strassen::exec::ResidencyMode::FullDoubleBuffered { .. } => {
+            varena::ExecutionRegime::DoubleBuffered
+        }
+        strassen::exec::ResidencyMode::SingleSlot => varena::ExecutionRegime::SingleBlock,
+        strassen::exec::ResidencyMode::ActivationStriped { .. } => {
+            varena::ExecutionRegime::TiledFallback
+        }
+    }
+}
+
 /// Error returned when a multi-GPU gang floor reservation cannot fit on a target GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsufficientVram {
@@ -544,6 +653,109 @@ impl GpuDeviceResidency {
             .unwrap_or_else(|e| e.into_inner())
             .llm
             .clone()
+    }
+
+    /// Evaluate live non-zero `strassen::exec` lookahead admission against this GPU's live
+    /// `varena`-reconciled capacity and active non-evictable holdings (`Zero DryRun`).
+    ///
+    /// Refuses upfront ONLY when device capacity is unknown/zero or the true minimum viable floor
+    /// (`pinned + largest_block + min_activation`, strictly `> 0`) exceeds live available VRAM.
+    /// Otherwise returns the optimistic fastest [`strassen::exec::ResidencyMode`] and exact
+    /// non-zero `min_floor_bytes` to reserve before execution.
+    pub fn evaluate_live_admission(
+        &self,
+        spec: &LiveAdmissionSpec,
+        protected_models: &BTreeSet<String>,
+    ) -> std::result::Result<LiveAdmissionDecision, LiveAdmissionRefusal> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = st.snapshot(self.gpu_id);
+        if snap.effective_capacity_bytes == 0 {
+            return Err(LiveAdmissionRefusal::UnknownDeviceCapacity {
+                gpu_id: self.gpu_id,
+            });
+        }
+        if snap.usable_capacity_bytes == 0 {
+            return Err(LiveAdmissionRefusal::ZeroUsableCapacity {
+                gpu_id: self.gpu_id,
+            });
+        }
+        let non_evictable = st.non_evictable_bytes(&snap, protected_models);
+        let available_bytes = snap.usable_capacity_bytes.saturating_sub(non_evictable);
+        drop(st);
+
+        let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
+        let pinned_vmm = vmm_align_saturating(spec.pinned_weight_bytes);
+        let peak_act_vmm = vmm_align_saturating(spec.peak_activation_bytes).max(min_page);
+        let min_act_vmm = vmm_align_saturating(spec.min_activation_bytes)
+            .max(min_page)
+            .min(peak_act_vmm);
+        let aligned_blocks: Vec<u64> = spec
+            .block_vmm_bytes
+            .iter()
+            .map(|&b| vmm_align_saturating(b))
+            .collect();
+
+        let hardware_budget = strassen::exec::HardwareBudget {
+            usable_vram_bytes: available_bytes,
+            vram_cap_bytes: snap.software_cap_bytes.map(|c| c.min(available_bytes)),
+            pcie_h2d_gbps: 25.0,
+            steps: spec.steps.max(1),
+            block_compute_ms_hint: 5.0,
+        };
+
+        let lookahead = strassen::exec::planner::select_lookahead_residency_mode(
+            pinned_vmm,
+            &aligned_blocks,
+            peak_act_vmm,
+            min_act_vmm,
+            &hardware_budget,
+        )
+        .map_err(|err| match err {
+            strassen::exec::PlanError::InfeasibleFloor {
+                min_floor_bytes,
+                cap_bytes,
+                min_activation_bytes,
+                largest_block_bytes,
+                pinned_bytes,
+            } => LiveAdmissionRefusal::InfeasibleFloor {
+                gpu_id: self.gpu_id,
+                required_bytes: min_floor_bytes,
+                available_bytes: cap_bytes,
+                shortfall_bytes: min_floor_bytes.saturating_sub(cap_bytes),
+                pinned_bytes,
+                largest_block_bytes,
+                min_activation_bytes,
+            },
+            _ => {
+                let largest = aligned_blocks.iter().copied().max().unwrap_or(0);
+                let req = pinned_vmm
+                    .saturating_add(largest)
+                    .saturating_add(min_act_vmm);
+                LiveAdmissionRefusal::InfeasibleFloor {
+                    gpu_id: self.gpu_id,
+                    required_bytes: req,
+                    available_bytes,
+                    shortfall_bytes: req.saturating_sub(available_bytes),
+                    pinned_bytes: pinned_vmm,
+                    largest_block_bytes: largest,
+                    min_activation_bytes: min_act_vmm,
+                }
+            }
+        })?;
+
+        Ok(LiveAdmissionDecision {
+            gpu_id: self.gpu_id,
+            hardware_budget,
+            residency_mode: lookahead.mode,
+            varena_regime: residency_mode_to_varena_regime(lookahead.mode),
+            min_floor_bytes: lookahead.min_floor_bytes,
+            peak_total_vram_bytes: lookahead.peak_total_vram_bytes,
+            available_bytes,
+            pinned_prefix_blocks: lookahead.pinned_prefix_blocks,
+            tail_ring_slots: lookahead.ring_slots,
+            peak_activation_bytes: peak_act_vmm,
+            min_activation_bytes: min_act_vmm,
+        })
     }
 
     pub fn try_reserve_floor(
@@ -1149,6 +1361,28 @@ impl CudaDeviceVramReclaimer {
     }
 }
 
+/// Apply persistent `varena::PinClass::LoopPrefix` / `StreamTail` classification to an ordered
+/// block region sequence on `mgr`, reserving `activation_reserve_bytes` and `stream_slots`
+/// concurrent ring slots (`#5263`, Owner decision 2026-12-21).
+#[cfg(feature = "cuda")]
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) fn apply_live_loop_prefix_pinning(
+    mgr: &varena::GpuMemoryManager,
+    regions: &[varena::RegionId],
+    activation_reserve_bytes: u64,
+    stream_slots: usize,
+) -> Option<varena::PrefixPinSummary> {
+    if regions.is_empty() {
+        return None;
+    }
+    let reserve = usize::try_from(activation_reserve_bytes).unwrap_or(usize::MAX);
+    let weight_budget = mgr.usable_capacity_bytes().saturating_sub(reserve);
+    Some(mgr.pin_loop_prefix_with_stream_slots(regions, weight_budget, stream_slots.max(1)))
+}
+
 /// Register a `HookPriority::WarmCache` `varena::ReclaimHook` for `SharedFlux2VaeCache` on
 /// `gpu_id`'s `GpuMemoryManager` so Rung 2 automatically evicts cached VAE weights on pressure.
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -1576,5 +1810,101 @@ mod tests {
             Some(2 * GIB + GIB / 2),
             "cozy-llama Start cap under 6 GiB cap with 3.5 GiB worker committed must be 2.5 GiB"
         );
+
+        // 5. `apply_live_loop_prefix_pinning` wires `varena::GpuMemoryManager::pin_loop_prefix_with_stream_slots`
+        //    to classify the maximum fitting prefix `0..K` as persistent `LoopPrefix` and tail
+        //    `K..N` as `StreamTail` after subtracting `activation_reserve_bytes`.
+        struct NoopWeightSource;
+        impl varena::Source for NoopWeightSource {
+            fn fill(
+                &self,
+                _fill: varena::Fill,
+                _consumer: Option<u64>,
+            ) -> varena::Result<Option<varena::Pin>> {
+                Err(varena::Error::Busy)
+            }
+        }
+        let pin_mgr = varena::GpuMemoryManager::with_backend_and_reserve(
+            Arc::new(SharedGpuMockBackend::new(24 * MIB as usize, 0)),
+            0,
+        );
+        let mut regs = Vec::new();
+        for _ in 0..8 {
+            regs.push(
+                pin_mgr
+                    .weight_region(2 * MIB as usize, Arc::new(NoopWeightSource), Some("blk"), None)
+                    .expect("register 2 MiB region"),
+            );
+        }
+        let ids: Vec<varena::RegionId> = regs.iter().map(|r| r.id()).collect();
+        // Usable = 24 MiB, activation_reserve = 8 MiB -> weight budget = 16 MiB (exact fit for 8x2 MiB).
+        let full_pin = apply_live_loop_prefix_pinning(&pin_mgr, &ids, 8 * MIB, 2)
+            .expect("non-empty region list returns PrefixPinSummary");
+        assert!(full_pin.full_resident && full_pin.pinned_count == 8 && full_pin.streamed_count == 0);
+        // Reserve 12 MiB activations -> weight budget = 12 MiB with 2 stream slots -> 4 pinned + 4 tail!
+        let partial_pin = apply_live_loop_prefix_pinning(&pin_mgr, &ids, 12 * MIB, 2)
+            .expect("partial prefix pin");
+        assert!(!partial_pin.full_resident);
+        assert_eq!(partial_pin.pinned_count, 4);
+        assert_eq!(partial_pin.streamed_count, 4);
+    }
+
+    #[test]
+    fn live_admission_refuses_impossible_floor_and_admits_feasible_with_nonzero_reservation() {
+        let dev_tight = Arc::new(GpuDeviceResidency::new(-1, 2 * GIB));
+        let impossible_spec = LiveAdmissionSpec {
+            total_weight_bytes: 18 * GIB,
+            pinned_weight_bytes: 1500 * MIB,
+            block_vmm_bytes: vec![800 * MIB; 20],
+            peak_activation_bytes: 512 * MIB,
+            min_activation_bytes: 256 * MIB,
+            steps: 20,
+        };
+        let refusal = dev_tight
+            .evaluate_live_admission(&impossible_spec, &BTreeSet::new())
+            .expect_err("2.5 GiB floor on 2 GiB GPU must be refused upfront");
+        match refusal {
+            LiveAdmissionRefusal::InfeasibleFloor {
+                required_bytes,
+                available_bytes,
+                shortfall_bytes,
+                pinned_bytes,
+                largest_block_bytes,
+                min_activation_bytes,
+                ..
+            } => {
+                assert!(required_bytes > available_bytes && available_bytes > 0);
+                assert_eq!(shortfall_bytes, required_bytes - available_bytes);
+                assert!(pinned_bytes > 0 && largest_block_bytes > 0 && min_activation_bytes > 0);
+            }
+            other => panic!("expected InfeasibleFloor, got {other:?}"),
+        }
+
+        // Feasible nonmonotonic block sequence under 6 GiB cap: admitted with non-zero floor reservation!
+        let dev_6g = Arc::new(GpuDeviceResidency::new(-1, 6 * GIB));
+        let feasible_spec = LiveAdmissionSpec {
+            total_weight_bytes: 10 * GIB,
+            pinned_weight_bytes: 1 * GIB,
+            block_vmm_bytes: vec![200 * MIB, 1600 * MIB, 200 * MIB, 200 * MIB, 200 * MIB],
+            peak_activation_bytes: 256 * MIB,
+            min_activation_bytes: 64 * MIB,
+            steps: 8,
+        };
+        let decision = dev_6g
+            .evaluate_live_admission(&feasible_spec, &BTreeSet::new())
+            .expect("feasible request must be admitted");
+        assert!(decision.min_floor_bytes > 0);
+        assert!(decision.peak_activation_bytes > 0);
+        assert!(decision.min_floor_bytes <= decision.available_bytes);
+
+        let guard = dev_6g
+            .try_reserve_floor(decision.min_floor_bytes, &BTreeSet::new())
+            .expect("non-zero floor reservation must succeed");
+        assert_eq!(
+            dev_6g.snapshot().reserved_vram_bytes,
+            decision.min_floor_bytes
+        );
+        drop(guard);
+        assert_eq!(dev_6g.snapshot().reserved_vram_bytes, 0);
     }
 }

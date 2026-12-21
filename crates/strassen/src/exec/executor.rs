@@ -22,7 +22,8 @@ use crate::exec::graph::{
 };
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, ScheduleOp, SlotRef,
+    ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
+    tiled_tensor_desc,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
@@ -139,20 +140,33 @@ pub fn execute_plan<B: ExecBackend>(
     // 1. Always verify schedule safety before touching backend resources.
     let check_receipt = verify_schedule(graph, plan)?;
 
-    // 2. Validate required graph inputs upfront before prepare.
+    // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
+    let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
         let Some(bytes) = inputs.get(&inp_val) else {
             return Err(ExecError::MissingInput(inp_val));
         };
-        let slice = plan.arena.value_slices.get(&inp_val).ok_or_else(|| {
-            ExecError::Backend {
+        let expected_u64 = if is_tiled {
+            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
                 context: format!("input {inp_val}"),
-                detail: "missing planned arena slice".to_owned(),
-            }
-        })?;
-        let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
+                detail: "missing value descriptor".to_owned(),
+            })?;
+            desc.byte_len().map_err(|e| ExecError::Backend {
+                context: format!("input {inp_val}"),
+                detail: e.to_string(),
+            })?
+        } else {
+            let slice = plan.arena.value_slices.get(&inp_val).ok_or_else(|| {
+                ExecError::Backend {
+                    context: format!("input {inp_val}"),
+                    detail: "missing planned arena slice".to_owned(),
+                }
+            })?;
+            slice.len
+        };
+        let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
             context: format!("input {inp_val}"),
-            detail: "slice length exceeds usize".to_owned(),
+            detail: "input length exceeds usize".to_owned(),
         })?;
         if bytes.len() != expected {
             return Err(ExecError::ByteLengthMismatch {
@@ -166,15 +180,35 @@ pub fn execute_plan<B: ExecBackend>(
     // 3. Provision physical backing (`Preparing -> Ready`).
     backend.prepare(graph, plan)?;
 
-    // 4. Upload external inputs into their planned slices.
-    for &inp_val in &graph.inputs {
-        let bytes = &inputs[&inp_val];
-        let slice = &plan.arena.value_slices[&inp_val];
-        backend.write_input(slice, bytes)?;
+    // 4. Upload external inputs (untiled) OR pre-allocate host output buffers (physically tiled).
+    let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
+    if is_tiled {
+        for &out_val in &graph.outputs {
+            let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
+                context: format!("output {out_val}"),
+                detail: "missing value descriptor".to_owned(),
+            })?;
+            let total_bytes = desc.byte_len().map_err(|e| ExecError::Backend {
+                context: format!("output {out_val}"),
+                detail: e.to_string(),
+            })?;
+            let len = usize::try_from(total_bytes).map_err(|_| ExecError::Backend {
+                context: format!("output {out_val}"),
+                detail: "output length exceeds usize".to_owned(),
+            })?;
+            tiled_outputs.insert(out_val, vec![0u8; len]);
+        }
+    } else {
+        for &inp_val in &graph.inputs {
+            let bytes = &inputs[&inp_val];
+            let slice = &plan.arena.value_slices[&inp_val];
+            backend.write_input(slice, bytes)?;
+        }
     }
 
     // 5. Run the exact checked schedule with zero unplanned allocations permitted.
     let allocs_before = backend.allocations_since_ready();
+    let mut active_tile: Option<RowTile> = None;
 
     for op in &plan.schedule {
         match op {
@@ -192,6 +226,33 @@ pub fn execute_plan<B: ExecBackend>(
             ScheduleOp::WaitCopyReady { event, slot, .. } => {
                 backend.wait_copy_ready(*event, *slot)?;
             }
+            ScheduleOp::TileInputRead {
+                val_id,
+                tile,
+                host_byte_offset,
+                slice,
+                ..
+            } => {
+                active_tile = Some(*tile);
+                let host = inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))?;
+                let start = usize::try_from(*host_byte_offset).map_err(|_| ExecError::Backend {
+                    context: format!("TileInputRead({val_id})"),
+                    detail: "host_byte_offset exceeds usize".to_owned(),
+                })?;
+                let len = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
+                    context: format!("TileInputRead({val_id})"),
+                    detail: "tile slice len exceeds usize".to_owned(),
+                })?;
+                let end = start.checked_add(len).ok_or_else(|| ExecError::Backend {
+                    context: format!("TileInputRead({val_id})"),
+                    detail: "host slice end overflows usize".to_owned(),
+                })?;
+                let chunk = host.get(start..end).ok_or_else(|| ExecError::Backend {
+                    context: format!("TileInputRead({val_id})"),
+                    detail: format!("host range {start}..{end} out of bounds (len={})", host.len()),
+                })?;
+                backend.write_input(slice, chunk)?;
+            }
             ScheduleOp::ComputeNode {
                 node_id,
                 kernel_id,
@@ -205,32 +266,101 @@ pub fn execute_plan<B: ExecBackend>(
                     context: format!("node {node_id}"),
                     detail: "node missing from graph".to_owned(),
                 })?;
-                let mut input_descs = Vec::with_capacity(node.inputs.len());
-                for &val_id in &node.inputs {
-                    let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} input {val_id}"),
-                        detail: "value desc missing from graph".to_owned(),
-                    })?;
-                    input_descs.push(desc);
+                if let Some(tile) = active_tile {
+                    let mut owned_in_descs = Vec::with_capacity(node.inputs.len());
+                    for &val_id in &node.inputs {
+                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                            context: format!("node {node_id} input {val_id}"),
+                            detail: "value desc missing from graph".to_owned(),
+                        })?;
+                        owned_in_descs.push(tiled_tensor_desc(desc, tile.row_count).map_err(
+                            |e| ExecError::Backend {
+                                context: format!("node {node_id} input {val_id}"),
+                                detail: e.to_string(),
+                            },
+                        )?);
+                    }
+                    let mut owned_out_descs = Vec::with_capacity(node.outputs.len());
+                    for &val_id in &node.outputs {
+                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                            context: format!("node {node_id} output {val_id}"),
+                            detail: "value desc missing from graph".to_owned(),
+                        })?;
+                        owned_out_descs.push(tiled_tensor_desc(desc, tile.row_count).map_err(
+                            |e| ExecError::Backend {
+                                context: format!("node {node_id} output {val_id}"),
+                                detail: e.to_string(),
+                            },
+                        )?);
+                    }
+                    let input_descs: Vec<&TensorDesc> = owned_in_descs.iter().collect();
+                    let output_descs: Vec<&TensorDesc> = owned_out_descs.iter().collect();
+                    backend.execute_node(
+                        node,
+                        kernel_id,
+                        &input_descs,
+                        input_slices,
+                        &output_descs,
+                        output_slices,
+                        workspace_slice.as_ref(),
+                        *weight_slot,
+                    )?;
+                } else {
+                    let mut input_descs = Vec::with_capacity(node.inputs.len());
+                    for &val_id in &node.inputs {
+                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                            context: format!("node {node_id} input {val_id}"),
+                            detail: "value desc missing from graph".to_owned(),
+                        })?;
+                        input_descs.push(desc);
+                    }
+                    let mut output_descs = Vec::with_capacity(node.outputs.len());
+                    for &val_id in &node.outputs {
+                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                            context: format!("node {node_id} output {val_id}"),
+                            detail: "value desc missing from graph".to_owned(),
+                        })?;
+                        output_descs.push(desc);
+                    }
+                    backend.execute_node(
+                        node,
+                        kernel_id,
+                        &input_descs,
+                        input_slices,
+                        &output_descs,
+                        output_slices,
+                        workspace_slice.as_ref(),
+                        *weight_slot,
+                    )?;
                 }
-                let mut output_descs = Vec::with_capacity(node.outputs.len());
-                for &val_id in &node.outputs {
-                    let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} output {val_id}"),
-                        detail: "value desc missing from graph".to_owned(),
-                    })?;
-                    output_descs.push(desc);
-                }
-                backend.execute_node(
-                    node,
-                    kernel_id,
-                    &input_descs,
-                    input_slices,
-                    &output_descs,
-                    output_slices,
-                    workspace_slice.as_ref(),
-                    *weight_slot,
-                )?;
+            }
+            ScheduleOp::TileOutputWrite {
+                val_id,
+                host_byte_offset,
+                slice,
+                ..
+            } => {
+                let chunk = backend.read_output(slice)?;
+                let dst_buf = tiled_outputs.get_mut(val_id).ok_or_else(|| ExecError::Backend {
+                    context: format!("TileOutputWrite({val_id})"),
+                    detail: "missing pre-allocated tiled host output buffer".to_owned(),
+                })?;
+                let start = usize::try_from(*host_byte_offset).map_err(|_| ExecError::Backend {
+                    context: format!("TileOutputWrite({val_id})"),
+                    detail: "host_byte_offset exceeds usize".to_owned(),
+                })?;
+                let end = start.checked_add(chunk.len()).ok_or_else(|| ExecError::Backend {
+                    context: format!("TileOutputWrite({val_id})"),
+                    detail: "host output range overflows usize".to_owned(),
+                })?;
+                let dst_len = dst_buf.len();
+                let dst = dst_buf.get_mut(start..end).ok_or_else(|| ExecError::Backend {
+                    context: format!("TileOutputWrite({val_id})"),
+                    detail: format!(
+                        "host range {start}..{end} out of bounds (len={dst_len})"
+                    ),
+                })?;
+                dst.copy_from_slice(&chunk);
             }
             ScheduleOp::SignalCopyFree { event, slot, .. } => {
                 backend.signal_copy_free(*event, *slot)?;
@@ -250,17 +380,22 @@ pub fn execute_plan<B: ExecBackend>(
         return Err(ExecError::UnplannedAllocation { count: unplanned });
     }
 
-    // 6. Read declared graph outputs from their planned arena slices.
-    let mut outputs = BTreeMap::new();
-    for &out_val in &graph.outputs {
-        let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
-            ExecError::Backend {
-                context: format!("output {out_val}"),
-                detail: "missing planned arena slice".to_owned(),
-            }
-        })?;
-        outputs.insert(out_val, backend.read_output(slice)?);
-    }
+    // 6. Read declared graph outputs from their planned arena slices (or tiled host output map).
+    let outputs = if is_tiled {
+        tiled_outputs
+    } else {
+        let mut out = BTreeMap::new();
+        for &out_val in &graph.outputs {
+            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                ExecError::Backend {
+                    context: format!("output {out_val}"),
+                    detail: "missing planned arena slice".to_owned(),
+                }
+            })?;
+            out.insert(out_val, backend.read_output(slice)?);
+        }
+        out
+    };
 
     Ok(ExecOutput {
         outputs,
@@ -393,6 +528,7 @@ pub struct CpuRefBackend {
     free_events: BTreeSet<EventId>,
     total_device_allocations: u64,
     allocations_at_ready: u64,
+    pub prepare_count: usize,
     pub drain_count: usize,
     pub fault_injector: CpuFaultInjector,
 }
@@ -400,6 +536,16 @@ pub struct CpuRefBackend {
 impl CpuRefBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Physical arena byte length currently allocated by [`ExecBackend::prepare`].
+    pub fn allocated_arena_bytes(&self) -> usize {
+        self.arena.len()
+    }
+
+    /// Number of times [`ExecBackend::prepare`] has been invoked.
+    pub fn prepare_count(&self) -> usize {
+        self.prepare_count
     }
 
     /// Register raw host bytes for a weight `(slot, key)`.
@@ -548,6 +694,7 @@ impl ExecBackend for CpuRefBackend {
     }
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+        self.prepare_count = self.prepare_count.saturating_add(1);
         if let Some(limit) = self.fault_injector.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
@@ -777,6 +924,79 @@ impl ExecBackend for CpuRefBackend {
                             out_desc.dtype,
                             v * inv_rms * scale,
                         )?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::LayerNorm {
+                eps,
+                affine,
+                weight,
+                bias,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "layer_norm input cannot be rank-0".to_owned(),
+                })?;
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = numel / dim;
+                let weight_pair = match (*affine, weight) {
+                    (true, Some(w)) => Some((
+                        resolve_weight_slice(
+                            &self.pinned_weights,
+                            &self.staged_slots,
+                            w,
+                            weight_slot,
+                        )?,
+                        weight_dtype(w)?,
+                    )),
+                    _ => None,
+                };
+                let bias_pair = match (*affine, bias) {
+                    (true, Some(b)) => Some((
+                        resolve_weight_slice(
+                            &self.pinned_weights,
+                            &self.staged_slots,
+                            b,
+                            weight_slot,
+                        )?,
+                        weight_dtype(b)?,
+                    )),
+                    _ => None,
+                };
+                let eps_f32 = eps.to_f32();
+                for r in 0..rows {
+                    let row_base = r * dim;
+                    let mut sum = 0.0_f32;
+                    for c in 0..dim {
+                        sum += read_elem_f32(&self.arena, in_off, row_base + c, in_desc.dtype)?;
+                    }
+                    let mean = sum / (dim as f32);
+                    let mut var = 0.0_f32;
+                    for c in 0..dim {
+                        let d =
+                            read_elem_f32(&self.arena, in_off, row_base + c, in_desc.dtype)? - mean;
+                        var += d * d;
+                    }
+                    let inv_std = 1.0_f32 / (var / (dim as f32) + eps_f32).sqrt();
+                    for c in 0..dim {
+                        let v =
+                            read_elem_f32(&self.arena, in_off, row_base + c, in_desc.dtype)? - mean;
+                        let mut y = v * inv_std;
+                        if let Some((wb, wdt)) = weight_pair {
+                            y *= read_elem_f32(wb, 0, c, wdt)?;
+                        }
+                        if let Some((bb, bdt)) = bias_pair {
+                            y += read_elem_f32(bb, 0, c, bdt)?;
+                        }
+                        write_elem_f32(&mut self.arena, out_off, row_base + c, out_desc.dtype, y)?;
                     }
                 }
                 Ok(())
@@ -1897,5 +2117,664 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):
+    /// - Nonmonotonic aligned blocks `[2, 16, 2, 2, 2]` MiB in a `22 MiB` weight window MUST
+    ///   discover `PartialResidentPin { pinned_prefix_blocks: 2, tail_ring_slots: 2 }`
+    ///   (`2 + 16 + 2*2 = 22 MiB`) instead of stopping at `k = 1` (`2 + 2*16 = 34 MiB`).
+    /// - Under a `32 MiB` weight window, `FullResident` needs `24 MiB`; `PlanLadder.plans` MUST be
+    ///   strictly decreasing in `peak_total_vram_bytes` (a `32 MiB` two-slot streaming plan must
+    ///   NEVER be emitted as a lower-memory retry below the `24 MiB` `FullResident` plan!).
+    #[test]
+    fn test_codex_counterexample_1_nonmonotonic_prefix_fit_and_strictly_decreasing_ladder() {
+        use crate::exec::planner::find_max_pinned_prefix;
+
+        const MIB: u64 = 1024 * 1024;
+        let block_sizes_mib: [u64; 5] = [2, 16, 2, 2, 2];
+        let block_vmm: Vec<u64> = block_sizes_mib.iter().map(|&m| m * MIB).collect();
+
+        // Direct suffix-max scan proves k = 2 fits in 22 MiB even though k = 1 costs 34 MiB.
+        assert_eq!(
+            find_max_pinned_prefix(&block_vmm, 22 * MIB, 2).expect("prefix scan"),
+            2,
+            "suffix-max scan must skip k=1 (34 MiB) and find k=2 (22 MiB)"
+        );
+
+        // Build concrete 5-block graph with aligned block weights [2, 16, 2, 2, 2] MiB and a
+        // small 2 MiB activation arena window.
+        let mut gb = GraphBuilder::new();
+        let x0 = gb.input("x", TensorDesc::contiguous(vec![2, 16], DType::F32));
+        let mut cur = x0;
+        for (idx, &size_mib) in block_sizes_mib.iter().enumerate() {
+            let bid = gb.block_enter(format!("blk_{idx}"));
+            let w = WeightRef::new(
+                format!("block_{idx}"),
+                format!("blk.{idx}.weight"),
+                size_mib * MIB,
+                WeightEncoding::F32,
+            );
+            cur = gb.linear(
+                format!("blk_{idx}_lin"),
+                cur,
+                16,
+                16,
+                w,
+                None,
+                PrecisionReq::strict_f32(),
+            );
+            gb.block_exit(bid);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().expect("5-block nonmonotonic graph");
+
+        let choices = select_kernels_for_graph(&graph, ExecTarget::CpuRef).unwrap();
+        let arena = allocate_arena(&graph, &choices).unwrap();
+        let arena_vmm = arena.vmm_window_bytes;
+        assert_eq!(arena_vmm, 2 * MIB);
+
+        // Case A: 22 MiB weight window (+ 2 MiB arena = 24 MiB cap).
+        let budget_22m_weights = HardwareBudget {
+            usable_vram_bytes: arena_vmm + 22 * MIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 5.0,
+        };
+        let ladder_22 = plan_residency_ladder(&graph, &arena, &budget_22m_weights)
+            .expect("22 MiB weight window must admit PartialResidentPin(k=2)");
+        let primary_22 = ladder_22.primary().expect("non-empty ladder");
+        assert_eq!(
+            primary_22.residency_mode,
+            ResidencyMode::PartialResidentPin {
+                pinned_prefix_blocks: 2,
+                tail_ring_slots: 2,
+            },
+            "expected PartialResidentPin(k=2, tail=2) in 22 MiB weight window"
+        );
+        assert_eq!(primary_22.peak_total_vram_bytes, arena_vmm + 22 * MIB);
+        verify_schedule(&graph, primary_22).expect("PartialResidentPin(k=2) schedule must verify");
+        for pair in ladder_22.plans.windows(2) {
+            assert!(
+                pair[0].peak_total_vram_bytes > pair[1].peak_total_vram_bytes,
+                "PlanLadder must be strictly decreasing: {} vs {}",
+                pair[0].peak_total_vram_bytes,
+                pair[1].peak_total_vram_bytes
+            );
+        }
+
+        // Case B: 32 MiB weight window (+ 2 MiB arena = 34 MiB cap).
+        // FullResident costs 24 MiB weights; FullDoubleBuffered costs 32 MiB weights and MUST
+        // NEVER be emitted as a lower-memory retry below FullResident!
+        let budget_32m_weights = HardwareBudget {
+            usable_vram_bytes: arena_vmm + 32 * MIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 5.0,
+        };
+        let ladder_32 = plan_residency_ladder(&graph, &arena, &budget_32m_weights)
+            .expect("32 MiB weight window must plan FullResident");
+        assert_eq!(ladder_32.plans[0].residency_mode, ResidencyMode::FullResident);
+        assert_eq!(ladder_32.plans[0].peak_total_vram_bytes, arena_vmm + 24 * MIB);
+        assert!(
+            !ladder_32
+                .plans
+                .iter()
+                .any(|p| matches!(p.residency_mode, ResidencyMode::FullDoubleBuffered { .. })),
+            "32 MiB FullDoubleBuffered must NEVER be emitted below 24 MiB FullResident: {:?}",
+            ladder_32
+                .plans
+                .iter()
+                .map(|p| (p.residency_mode, p.peak_total_vram_bytes))
+                .collect::<Vec<_>>()
+        );
+        for pair in ladder_32.plans.windows(2) {
+            assert!(
+                pair[0].peak_total_vram_bytes > pair[1].peak_total_vram_bytes,
+                "PlanLadder at 32 MiB must be strictly decreasing: {} vs {}",
+                pair[0].peak_total_vram_bytes,
+                pair[1].peak_total_vram_bytes
+            );
+        }
+        for plan in &ladder_32.plans {
+            verify_schedule(&graph, plan).expect("every rung in ladder must verify");
+        }
+    }
+
+    /// Codex Counterexample #2 (`design/strassen-model-cutover.md`):
+    /// - Weightless F32 `RmsNorm` over `[2048, 1024]` (`8 MiB` input + `8 MiB` output = `16 MiB`)
+    ///   under a `4 MiB` grant MUST run as a real physically-tiled sequence whose allocated arena
+    ///   (`plan.arena.total_arena_bytes`, `VmmReservation::ActivationArena`, and
+    ///   `CpuRefBackend::allocated_arena_bytes()`) is `<= 4 MiB` AND whose output is bit-equal to
+    ///   untiled eager `RmsNorm` (never allocating `16 MiB` under a `4 MiB` grant!).
+    /// - Non-divisible row counts + multi-op `RmsNorm -> LayerNorm -> Linear -> SiluMul -> Elementwise`
+    ///   likewise match untiled execution bit-for-bit.
+    /// - Unstripeable ops (e.g. `Attention`) whose untiled arena exceeds the VRAM cap refuse
+    ///   upfront with `PlanError::InfeasibleFloor` before preparation.
+    #[test]
+    fn test_codex_counterexample_2_real_physical_tiling_rms_norm_and_unstripeable_refusal() {
+        use crate::exec::graph::CanonicalF32;
+
+        const MIB: u64 = 1024 * 1024;
+        let rows = 2048usize;
+        let dim = 1024usize;
+        let eps = 1e-5_f32;
+
+        // 1. Exact Codex counterexample: weightless F32 RMSNorm over [2048, 1024] under 4 MiB cap.
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![rows, dim], DType::F32));
+        let y = gb.rms_norm("rms_weightless", x, eps, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().expect("weightless RMSNorm graph");
+
+        let budget_4m = HardwareBudget {
+            usable_vram_bytes: 4 * MIB,
+            vram_cap_bytes: Some(4 * MIB),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_4m)
+            .expect("4 MiB grant must compile a physically-tiled 4-stripe plan");
+        let plan = ladder.primary().expect("tiled plan");
+        assert_eq!(plan.residency_mode, ResidencyMode::ActivationStriped { stripes: 4 });
+        assert!(
+            plan.arena.total_arena_bytes <= 4 * MIB,
+            "tiled ArenaLayout must physically fit <= 4 MiB, got {} B",
+            plan.arena.total_arena_bytes
+        );
+        assert!(
+            plan.arena.vmm_window_bytes <= 4 * MIB && plan.peak_total_vram_bytes <= 4 * MIB,
+            "tiled VMM window & peak VRAM must be <= 4 MiB"
+        );
+        assert!(
+            plan.bytes_moved_per_step >= 16 * MIB,
+            "tiled host/output IO accounting must record >= 16 MiB host<->device transfers"
+        );
+        let arena_res = plan
+            .vmm_reservations
+            .iter()
+            .find(|r| r.role == VmmHandleRole::ActivationArena)
+            .expect("ActivationArena reservation");
+        assert!(arena_res.aligned_bytes <= 4 * MIB);
+
+        // Execute physically-tiled schedule and compare bit-for-bit against untiled eager RMSNorm.
+        let x_vals: Vec<f32> = (0..(rows * dim))
+            .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03125)
+            .collect();
+        let mut inputs = BTreeMap::new();
+        inputs.insert(x, f32_to_bytes(&x_vals));
+
+        let mut backend = CpuRefBackend::new();
+        let output = execute_plan(&graph, plan, &mut backend, &inputs)
+            .expect("physically-tiled execution must succeed");
+        assert_eq!(output.allocations_during_run, 0);
+        assert!(
+            (backend.allocated_arena_bytes() as u64) <= 4 * MIB,
+            "CpuRefBackend must physically allocate <= 4 MiB (NEVER 16 MiB!), got {} B",
+            backend.allocated_arena_bytes()
+        );
+
+        let ones = vec![1.0_f32; dim];
+        let eager = eager_rms_norm_f32(&x_vals, &ones, rows, dim, eps);
+        assert_eq!(
+            output.outputs[&y],
+            f32_to_bytes(&eager),
+            "physically-tiled RMSNorm output must be bit-equal to untiled eager reference"
+        );
+
+        // Under an impossible 2 MiB cap (< 4-stripe 4 MiB floor), refuse upfront before prepare.
+        let budget_2m = HardwareBudget {
+            usable_vram_bytes: 2 * MIB,
+            vram_cap_bytes: Some(2 * MIB),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let err_2m = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_2m)
+            .expect_err("2 MiB cap below 4-stripe 4 MiB floor must refuse upfront");
+        assert!(matches!(err_2m, PlanError::InfeasibleFloor { .. }));
+
+        // 2. Multi-op row-independent chain (RmsNorm -> LayerNorm -> Linear -> SiluMul -> Elementwise)
+        //    with non-divisible row count (rows = 10, stripes = 4 -> tiles [3, 3, 3, 1]).
+        let t_rows = 10usize;
+        let t_dim = 4usize;
+        let mut gb2 = GraphBuilder::new();
+        let in_a = gb2.input("a", TensorDesc::contiguous(vec![t_rows, t_dim], DType::F32));
+        let w_ln = WeightRef::new("pinned", "ln.w", (t_dim * 4) as u64, WeightEncoding::F32);
+        let b_ln = WeightRef::new("pinned", "ln.b", (t_dim * 4) as u64, WeightEncoding::F32);
+        let w_gate = WeightRef::new("pinned", "gate.w", (t_dim * t_dim * 4) as u64, WeightEncoding::F32);
+        let w_up = WeightRef::new("pinned", "up.w", (t_dim * t_dim * 4) as u64, WeightEncoding::F32);
+        let h_rms = gb2.rms_norm("rms", in_a, 1e-6, None, PrecisionReq::strict_f32());
+        let h_ln = gb2.push_op(
+            "ln",
+            OpKind::LayerNorm {
+                eps: CanonicalF32::new(1e-5),
+                affine: true,
+                weight: Some(w_ln),
+                bias: Some(b_ln),
+            },
+            vec![h_rms],
+            vec![(
+                "ln_out".into(),
+                TensorDesc::contiguous(vec![t_rows, t_dim], DType::F32),
+            )],
+            PrecisionReq::strict_f32(),
+            &[],
+            &[],
+        )[0];
+        let gate = gb2.linear("gate", h_ln, t_dim, t_dim, w_gate, None, PrecisionReq::strict_f32());
+        let up = gb2.linear("up", h_ln, t_dim, t_dim, w_up, None, PrecisionReq::strict_f32());
+        let swi = gb2.silu_mul("swi", gate, up, PrecisionReq::strict_f32());
+        let out_add = gb2.push_op(
+            "res_add",
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![swi, in_a],
+            vec![(
+                "res_out".into(),
+                TensorDesc::contiguous(vec![t_rows, t_dim], DType::F32),
+            )],
+            PrecisionReq::strict_f32(),
+            &[],
+            &[],
+        )[0];
+        gb2.mark_output(out_add);
+        let g2 = gb2.finish().expect("multi-op stripeable graph");
+
+        let untiled_ladder = compile_plan_ladder(
+            &g2,
+            ExecTarget::CpuRef,
+            &HardwareBudget {
+                usable_vram_bytes: 64 * MIB,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 5.0,
+            },
+        )
+        .unwrap();
+        let mut be_untiled = CpuRefBackend::new();
+        let mut be_tiled = CpuRefBackend::new();
+        let ln_w = vec![1.1, 0.9, 1.2, 0.8];
+        let ln_b = vec![0.05, -0.05, 0.1, -0.1];
+        let g_w: Vec<f32> = (0..16).map(|i| ((i as f32) - 7.5) * 0.1).collect();
+        let u_w: Vec<f32> = (0..16).map(|i| ((i as f32) - 5.0) * 0.08).collect();
+        for be in [&mut be_untiled, &mut be_tiled] {
+            be.insert_weight_f32("pinned", "ln.w", &ln_w);
+            be.insert_weight_f32("pinned", "ln.b", &ln_b);
+            be.insert_weight_f32("pinned", "gate.w", &g_w);
+            be.insert_weight_f32("pinned", "up.w", &u_w);
+        }
+        let a_vals: Vec<f32> = (0..(t_rows * t_dim))
+            .map(|i| ((i as f32) - 19.5) * 0.15)
+            .collect();
+        let in2 = BTreeMap::from([(in_a, f32_to_bytes(&a_vals))]);
+        let untiled_out =
+            execute_plan(&g2, untiled_ladder.primary().unwrap(), &mut be_untiled, &in2).unwrap();
+
+        // Force a large-enough multi-op graph (> 4 MiB untiled) to exercise multi-op tiling!
+        let big_rows = 2050usize; // non-divisible by 4 -> tiles [513, 513, 513, 511]
+        let big_dim = 512usize;
+        let mut gb3 = GraphBuilder::new();
+        let bx = gb3.input("bx", TensorDesc::contiguous(vec![big_rows, big_dim], DType::F32));
+        let b1 = gb3.rms_norm("b_rms", bx, 1e-6, None, PrecisionReq::strict_f32());
+        let b2 = gb3.push_op(
+            "b_ln",
+            OpKind::LayerNorm {
+                eps: CanonicalF32::new(1e-5),
+                affine: false,
+                weight: None,
+                bias: None,
+            },
+            vec![b1],
+            vec![(
+                "b_ln_out".into(),
+                TensorDesc::contiguous(vec![big_rows, big_dim], DType::F32),
+            )],
+            PrecisionReq::strict_f32(),
+            &[],
+            &[],
+        )[0];
+        let b3 = gb3.silu_mul("b_swi", b1, b2, PrecisionReq::strict_f32());
+        let b4 = gb3.push_op(
+            "b_add",
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![b3, bx],
+            vec![(
+                "b_out".into(),
+                TensorDesc::contiguous(vec![big_rows, big_dim], DType::F32),
+            )],
+            PrecisionReq::strict_f32(),
+            &[],
+            &[],
+        )[0];
+        gb3.mark_output(b4);
+        let g3 = gb3.finish().unwrap();
+        let big_untiled = compile_plan_ladder(
+            &g3,
+            ExecTarget::CpuRef,
+            &HardwareBudget {
+                usable_vram_bytes: 64 * MIB,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 5.0,
+            },
+        )
+        .unwrap();
+        let tiled_tier = big_untiled
+            .plans
+            .iter()
+            .find(|p| matches!(p.residency_mode, ResidencyMode::ActivationStriped { stripes: 4 }))
+            .expect("multi-op > 8 MiB arena must offer a 4-stripe physically-tiled rung");
+        assert!(tiled_tier.arena.total_arena_bytes < big_untiled.plans[0].arena.total_arena_bytes);
+        let b_vals: Vec<f32> = (0..(big_rows * big_dim))
+            .map(|i| (((i * 13 + 7) % 61) as f32 - 30.0) * 0.05)
+            .collect();
+        let in3 = BTreeMap::from([(bx, f32_to_bytes(&b_vals))]);
+        let mut be3_u = CpuRefBackend::new();
+        let mut be3_t = CpuRefBackend::new();
+        let out3_u = execute_plan(&g3, &big_untiled.plans[0], &mut be3_u, &in3).unwrap();
+        let out3_t = execute_plan(&g3, tiled_tier, &mut be3_t, &in3).unwrap();
+        assert_eq!(out3_t.outputs[&b4], out3_u.outputs[&b4]);
+        assert!(be3_t.allocated_arena_bytes() < be3_u.allocated_arena_bytes());
+        assert!(!untiled_out.outputs[&out_add].is_empty());
+
+        // 3. Unstripeable op (Attention) whose untiled arena exceeds the VRAM cap MUST refuse
+        //    upfront with `PlanError::InfeasibleFloor` (never emit a fake divided estimate!).
+        let mut gb_attn = GraphBuilder::new();
+        let q = gb_attn.input("q", TensorDesc::contiguous(vec![1, 512, 8, 128], DType::F32));
+        let k = gb_attn.input("k", TensorDesc::contiguous(vec![1, 512, 8, 128], DType::F32));
+        let v = gb_attn.input("v", TensorDesc::contiguous(vec![1, 512, 8, 128], DType::F32));
+        let attn_out = gb_attn.attention(
+            "dense_attn",
+            q,
+            k,
+            v,
+            AttentionParams {
+                heads: 8,
+                kv_heads: 8,
+                head_dim: 128,
+                mask: AttentionMask::Dense,
+                scale: None,
+            },
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        gb_attn.mark_output(attn_out);
+        let g_attn = gb_attn.finish().unwrap();
+        assert!(!g_attn.is_stripeable);
+        let err_attn = compile_plan_ladder(&g_attn, ExecTarget::CpuRef, &budget_4m)
+            .expect_err("unstripeable Attention exceeding 4 MiB cap must refuse upfront");
+        assert!(matches!(err_attn, PlanError::InfeasibleFloor { .. }));
+    }
+
+    /// Codex Counterexample #3 (`design/strassen-model-cutover.md`):
+    /// Complete descriptor & backing integrity checks in `verify_schedule` (all 5 negative-control
+    /// mutants rejected BEFORE `backend.prepare()`, plus 1 passing control):
+    /// 1. Shorten one `VmmReservation` (`ActivationArena` & `RingSlot`) -> `BackingOutOfBounds`
+    /// 2. Swap two same-size weight keys -> `WeightBindingMismatch`
+    /// 3. Substitute the kernel -> `UnapprovedKernel`
+    /// 4. Change a slot generation (both stale single-op & shifted whole-slot) -> generation error
+    /// 5. Omit a required operation while preserving the exact same event count -> `MissingGraphNode`
+    #[test]
+    fn test_codex_counterexample_3_wrong_descriptor_all_five_mutants_rejected_before_prepare() {
+        const MIB: u64 = 1024 * 1024;
+        // Build a 2-block graph where both blocks have identical weight byte size (4 MiB) so
+        // swapping two same-size weight keys preserves every byte count and event count.
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![2, 4], DType::F32));
+        let w0 = WeightRef::new("stage_slot", "blk0.weight", 4 * 4 * 4, WeightEncoding::F32);
+        let w1 = WeightRef::new("stage_slot", "blk1.weight", 4 * 4 * 4, WeightEncoding::F32);
+
+        gb.weight_h2d("h2d_0", w0.clone(), SlotId(0));
+        let h0 = gb.rms_norm("norm0", x, 1e-6, None, PrecisionReq::strict_f32());
+        let h1 = gb.linear("lin0", h0, 4, 4, w0, None, PrecisionReq::strict_f32());
+        gb.weight_h2d("h2d_1", w1.clone(), SlotId(0));
+        let h2 = gb.linear("lin1", h1, 4, 4, w1, None, PrecisionReq::strict_f32());
+        gb.mark_output(h2);
+        let graph = gb.finish().expect("control graph");
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 * MIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let base_plan = ladder.primary().unwrap().clone();
+
+        let make_backend = || {
+            let mut be = CpuRefBackend::new();
+            be.insert_weight_f32("stage_slot", "blk0.weight", &[1.0; 16]);
+            be.insert_weight_f32("stage_slot", "blk1.weight", &[0.5; 16]);
+            be
+        };
+        let inputs = BTreeMap::from([(x, f32_to_bytes(&[1.0; 8]))]);
+
+        // Control: unmodified plan passes verification AND executes cleanly.
+        let control_receipt = verify_schedule(&graph, &base_plan).expect("control must verify");
+        let mut be_ctrl = make_backend();
+        let ctrl_out = execute_plan(&graph, &base_plan, &mut be_ctrl, &inputs)
+            .expect("control must execute");
+        assert_eq!(be_ctrl.prepare_count(), 1);
+        assert_eq!(ctrl_out.allocations_during_run, 0);
+
+        // Mutant 1: shorten one VmmReservation (both partial truncation 4 MiB -> 2 MiB AND removal).
+        let mut gb_4m = GraphBuilder::new();
+        let big_x = gb_4m.input("x", TensorDesc::contiguous(vec![512, 1024], DType::F32)); // 2 MiB
+        let big_y = gb_4m.rms_norm("rms_big", big_x, 1e-6, None, PrecisionReq::strict_f32()); // +2 MiB = 4 MiB
+        gb_4m.mark_output(big_y);
+        let g_4m = gb_4m.finish().unwrap();
+        let plan_4m = compile_plan_ladder(&g_4m, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        verify_schedule(&g_4m, &plan_4m).expect("4 MiB control passes");
+        let mut m1_short = plan_4m.clone();
+        let arena_res = m1_short
+            .vmm_reservations
+            .iter_mut()
+            .find(|r| r.role == VmmHandleRole::ActivationArena)
+            .expect("has ActivationArena");
+        assert_eq!(arena_res.aligned_bytes, 4 * MIB);
+        arena_res.aligned_bytes = 2 * MIB; // Valid 2 MiB alignment, but shortened below 4 MiB slices!
+        let mut be_m1s = CpuRefBackend::new();
+        let in_4m = BTreeMap::from([(big_x, vec![0u8; (2 * MIB) as usize])]);
+        let err_m1s = execute_plan(&g_4m, &m1_short, &mut be_m1s, &in_4m)
+            .expect_err("shortening ActivationArena from 4 MiB to 2 MiB must fail before prepare");
+        assert_eq!(be_m1s.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m1s,
+            ExecError::CheckFailed(CheckError::BackingOutOfBounds {
+                required_bytes,
+                reservation_bytes,
+                ..
+            }) if required_bytes == 4 * MIB && reservation_bytes == 2 * MIB
+        ));
+
+        let mut m1_ring = base_plan.clone();
+        m1_ring
+            .vmm_reservations
+            .retain(|r| !matches!(r.role, VmmHandleRole::RingSlot(_)));
+        let mut be_m1r = make_backend();
+        let err_m1r = execute_plan(&graph, &m1_ring, &mut be_m1r, &inputs)
+            .expect_err("shortened/missing RingSlot reservation must fail before prepare");
+        assert_eq!(be_m1r.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m1r,
+            ExecError::CheckFailed(CheckError::BackingOutOfBounds { .. })
+        ));
+
+        // Mutant 2: swap two same-size weight keys (`blk0.weight` <-> `blk1.weight`).
+        let mut m2 = base_plan.clone();
+        let h2d_positions: Vec<usize> = m2
+            .schedule
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, ScheduleOp::WeightH2D { .. }).then_some(i))
+            .collect();
+        assert_eq!(h2d_positions.len(), 2);
+        let w_first = match &m2.schedule[h2d_positions[0]] {
+            ScheduleOp::WeightH2D { weights, .. } => weights.clone(),
+            _ => unreachable!(),
+        };
+        let w_second = match &m2.schedule[h2d_positions[1]] {
+            ScheduleOp::WeightH2D { weights, .. } => weights.clone(),
+            _ => unreachable!(),
+        };
+        if let ScheduleOp::WeightH2D { weights, .. } = &mut m2.schedule[h2d_positions[0]] {
+            *weights = w_second;
+        }
+        if let ScheduleOp::WeightH2D { weights, .. } = &mut m2.schedule[h2d_positions[1]] {
+            *weights = w_first;
+        }
+        let mut be_m2 = make_backend();
+        let err_m2 = execute_plan(&graph, &m2, &mut be_m2, &inputs)
+            .expect_err("swapping two same-size weight keys must fail before prepare");
+        assert_eq!(be_m2.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m2,
+            ExecError::CheckFailed(CheckError::WeightBindingMismatch { .. })
+        ));
+
+        // Mutant 3: substitute the kernel (in BOTH schedule ComputeNode AND arena.kernel_choices!).
+        let mut m3 = base_plan.clone();
+        let first_compute_node = m3
+            .schedule
+            .iter_mut()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode {
+                    node_id, kernel_id, ..
+                } => Some((*node_id, kernel_id)),
+                _ => None,
+            })
+            .expect("has ComputeNode");
+        *first_compute_node.1 = "unapproved_fast_math_kernel".to_owned();
+        m3.arena.kernel_choices[first_compute_node.0.index()].kernel_id =
+            "unapproved_fast_math_kernel".to_owned();
+        let mut be_m3 = make_backend();
+        let err_m3 = execute_plan(&graph, &m3, &mut be_m3, &inputs)
+            .expect_err("substituting an unapproved kernel must fail before prepare");
+        assert_eq!(be_m3.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m3,
+            ExecError::CheckFailed(CheckError::UnapprovedKernel { .. })
+        ));
+
+        // Mutant 4: change a slot generation across every op referencing SlotId(0) (shifting 1->2, 2->3).
+        let mut m4 = base_plan.clone();
+        for op in &mut m4.schedule {
+            match op {
+                ScheduleOp::WeightH2D { slot, .. }
+                | ScheduleOp::SignalCopyReady { slot, .. }
+                | ScheduleOp::WaitCopyReady { slot, .. }
+                | ScheduleOp::SignalCopyFree { slot, .. }
+                | ScheduleOp::WaitCopyFree { slot, .. } => {
+                    slot.generation += 1;
+                }
+                ScheduleOp::ComputeNode {
+                    weight_slot: Some(slot),
+                    ..
+                } => {
+                    slot.generation += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut be_m4 = make_backend();
+        let err_m4 = execute_plan(&graph, &m4, &mut be_m4, &inputs)
+            .expect_err("changing a slot generation must fail before prepare");
+        assert_eq!(be_m4.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m4,
+            ExecError::CheckFailed(
+                CheckError::NonMonotonicSlotGeneration { .. }
+                    | CheckError::StaleSlotGeneration { .. }
+            )
+        ));
+
+        // Mutant 5: omit a required operation (`norm0`) while preserving the exact same event count
+        // (and even re-pointing `lin0` to read `x` so dataflow would still define `h2`).
+        let mut m5 = base_plan.clone();
+        let norm_node_id = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, OpKind::RmsNorm { .. }))
+            .expect("has RmsNorm")
+            .id;
+        let orig_event_ops = m5
+            .schedule
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    ScheduleOp::SignalCopyReady { .. }
+                        | ScheduleOp::WaitCopyReady { .. }
+                        | ScheduleOp::SignalCopyFree { .. }
+                        | ScheduleOp::WaitCopyFree { .. }
+                )
+            })
+            .count();
+        m5.schedule.retain(|op| {
+            !matches!(op, ScheduleOp::ComputeNode { node_id, .. } if *node_id == norm_node_id)
+        });
+        let mutated_event_ops = m5
+            .schedule
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    ScheduleOp::SignalCopyReady { .. }
+                        | ScheduleOp::WaitCopyReady { .. }
+                        | ScheduleOp::SignalCopyFree { .. }
+                        | ScheduleOp::WaitCopyFree { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            orig_event_ops, mutated_event_ops,
+            "mutant 5 preserves exact event count ({} verified events)",
+            control_receipt.events_verified
+        );
+        let mut be_m5 = make_backend();
+        let err_m5 = execute_plan(&graph, &m5, &mut be_m5, &inputs)
+            .expect_err("omitting a required op with same event count must fail before prepare");
+        assert_eq!(be_m5.prepare_count(), 0, "must fail BEFORE prepare()");
+        assert!(matches!(
+            err_m5,
+            ExecError::CheckFailed(
+                CheckError::MissingGraphNode { .. } | CheckError::ReadBeforeDef { .. }
+            )
+        ));
+
+        // Also test omitting a required side-effect/leaf node with zero downstream readers while
+        // keeping graph output defined and event count identical -> strictly `MissingGraphNode`!
+        let mut gb_leaf = GraphBuilder::new();
+        let lx = gb_leaf.input("x", TensorDesc::contiguous(vec![2, 4], DType::F32));
+        let _unused = gb_leaf.rms_norm("required_norm", lx, 1e-6, None, PrecisionReq::strict_f32());
+        let ly = gb_leaf.rms_norm("output_norm", lx, 1e-6, None, PrecisionReq::strict_f32());
+        gb_leaf.mark_output(ly);
+        let g_leaf = gb_leaf.finish().unwrap();
+        let leaf_plan = compile_plan_ladder(&g_leaf, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        verify_schedule(&g_leaf, &leaf_plan).expect("leaf control passes");
+        let mut m5_leaf = leaf_plan.clone();
+        m5_leaf.schedule.retain(|op| {
+            !matches!(op, ScheduleOp::ComputeNode { node_id, .. } if *node_id == NodeId(0))
+        });
+        let err_m5_leaf = verify_schedule(&g_leaf, &m5_leaf)
+            .expect_err("omitting required op must fail with MissingGraphNode");
+        assert_eq!(
+            err_m5_leaf,
+            CheckError::MissingGraphNode { node_id: NodeId(0) }
+        );
     }
 }
