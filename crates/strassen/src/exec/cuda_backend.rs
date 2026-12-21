@@ -48,13 +48,20 @@ use crate::v1::engine::Engine;
 use crate::Error;
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, DeviceMemView, SyncEvent};
+use crate::cuda_ffi::{
+    CuDevice, CuDevicePtr, CudaDriver, DeviceBuf, DeviceMemView, StreamHandle, SyncEvent,
+};
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
 #[cfg(any(feature = "cuda", test))]
-use crate::v1::engine::{GraphSlotKey, GraphSlotLease};
+use crate::v1::engine::GraphSlotKey;
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
+
+mod residency;
+use residency::{ArenaResizeAction, PinnedWeightCache, WeightKey, plan_arena_resize};
+#[cfg(any(feature = "cuda", test))]
+use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 
 /// Canonical alias emphasizing CUDA GPU execution support on [`LiveExecBackend`].
 pub type CudaExecBackend = LiveExecBackend;
@@ -108,6 +115,14 @@ pub struct LiveBackendStats {
     pub cuda_graph_replays: u64,
     /// Number of recoverable CUDA Graph capture declines that fell back cleanly to eager launch.
     pub cuda_graph_fallbacks: u64,
+    /// Cumulative number of non-required pinned weights evicted by LRU under budget pressure.
+    pub pinned_weights_evicted_total: u64,
+    /// Cumulative bytes of non-required pinned weights evicted by LRU under budget pressure.
+    pub pinned_bytes_evicted_total: u64,
+    /// Current total bytes held in the cross-plan pinned weight cache.
+    pub resident_pinned_bytes: u64,
+    /// Current number of live captured CUDA Graphs retained in the multi-plan capture cache.
+    pub captured_graph_count: u64,
 }
 
 struct CpuStagedSlot {
@@ -125,13 +140,6 @@ struct CudaStagedSlot {
     offsets: BTreeMap<(String, String), (usize, usize)>,
 }
 
-#[cfg(any(feature = "cuda", test))]
-struct CapturedComputeGraph {
-    fingerprint: GraphFingerprint,
-    arena_va: u64,
-    lease: GraphSlotLease,
-}
-
 /// Engine graph-slot key private to one backend (`backend_ns`), so two backends with the same
 /// plan never share or collide on a slot.
 #[cfg(any(feature = "cuda", test))]
@@ -145,29 +153,15 @@ fn graph_slot_key(backend_ns: usize, fp: GraphFingerprint) -> GraphSlotKey {
     )
 }
 
-/// Slot to replay, or `None` to re-capture: only the exact captured plan, on the same arena,
-/// through a lease the engine's slot table still holds for this backend (an evicted slot may
-/// already hold another owner's graph).
-#[cfg(any(feature = "cuda", test))]
-fn replayable_slot(
-    captured: Option<&CapturedComputeGraph>,
-    fingerprint: GraphFingerprint,
-    arena_va: u64,
-    lease_live: impl Fn(GraphSlotLease) -> bool,
-) -> Option<usize> {
-    let c = captured?;
-    (c.fingerprint == fingerprint && c.arena_va == arena_va && lease_live(c.lease))
-        .then_some(c.lease.slot_idx)
-}
-
 #[cfg(feature = "cuda")]
 static NEXT_GRAPH_NS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 #[cfg(test)]
 mod graph_lease_tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{CapturedComputeGraph, graph_slot_key, replayable_slot};
+    use super::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key};
     use crate::exec::graph::GraphFingerprint;
     use crate::v1::engine::GraphSlotTable;
 
@@ -179,16 +173,23 @@ mod graph_lease_tests {
         let (lease, _) = table
             .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&ours), &[], &[])
             .unwrap();
-        let captured = CapturedComputeGraph {
+        let mut cache = CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS);
+        cache.insert(CapturedComputeGraph {
             fingerprint: fp,
             arena_va: 0x1000,
+            pinned_vas: BTreeMap::new(),
             lease,
-        };
-        let live = |t: &GraphSlotTable, va| {
-            replayable_slot(Some(&captured), fp, va, |l| t.is_lease_live(l))
-        };
-        assert_eq!(live(&table, 0x1000), Some(lease.slot_idx));
-        assert_eq!(live(&table, 0x2000), None);
+            last_touch: 0,
+        });
+        let empty = BTreeMap::new();
+        assert_eq!(
+            cache.replayable_slot(fp, 0x1000, &empty, |l| table.is_lease_live(l)),
+            Some(lease.slot_idx)
+        );
+        assert_eq!(
+            cache.replayable_slot(fp, 0x2000, &empty, |l| table.is_lease_live(l)),
+            None
+        );
 
         // Another backend's capture LRU-evicts our only slot and takes its index.
         let (other, evicted) = table
@@ -199,7 +200,7 @@ mod graph_lease_tests {
             (lease.slot_idx, vec![lease.slot_idx])
         );
         assert_eq!(
-            live(&table, 0x1000),
+            cache.replayable_slot(fp, 0x1000, &empty, |l| table.is_lease_live(l)),
             None,
             "must re-capture, not launch the other owner's graph"
         );
@@ -224,12 +225,12 @@ mod graph_lease_tests {
 struct CudaExecState {
     arena: Option<DeviceBuf>,
     alloc_witness: Option<StreamAllocWitness>,
-    pinned: BTreeMap<(String, String), DeviceBuf>,
+    pinned: PinnedWeightCache<DeviceBuf>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
     graph_ns: usize,
-    captured_plan: Option<CapturedComputeGraph>,
+    captured_plans: CapturedGraphCache,
 }
 
 #[cfg(feature = "cuda")]
@@ -238,12 +239,12 @@ impl CudaExecState {
         Self {
             arena: None,
             alloc_witness: None,
-            pinned: BTreeMap::new(),
+            pinned: PinnedWeightCache::new(),
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            captured_plan: None,
+            captured_plans: CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS),
         }
     }
 }
@@ -290,11 +291,12 @@ impl DeviceMemView for ArenaSliceMemView {
 /// and (under `--features cuda`) live CUDA GPUs.
 pub struct LiveExecBackend {
     config: LiveBackendConfig,
+    require_cuda: bool,
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
     weight_source: Option<Arc<dyn WeightByteSource>>,
     cpu_arena: Vec<u8>,
-    cpu_pinned: BTreeMap<(String, String), Vec<u8>>,
+    cpu_pinned: PinnedWeightCache<Vec<u8>>,
     cpu_staged: BTreeMap<SlotId, CpuStagedSlot>,
     cpu_ready_events: BTreeSet<EventId>,
     cpu_free_events: BTreeSet<EventId>,
@@ -305,9 +307,22 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
-    // Fields drop in declaration order. DeviceBuf records its final event on an engine
-    // stream, so release all CUDA state before dropping the last owner of those streams.
+    // Fields drop in declaration order. `DeviceBuf` records its final event on an engine
+    // stream, so release all CUDA state before dropping the last owner of those streams (`#5369`).
     engine: Arc<Engine>,
+}
+
+impl Drop for LiveExecBackend {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(mut state) = self.cuda_state.take() {
+            let leases = state.captured_plans.retire_all();
+            if !leases.is_empty() {
+                self.engine.destroy_graph_slots(&leases);
+            }
+            drop(state);
+        }
+    }
 }
 
 impl LiveExecBackend {
@@ -321,13 +336,13 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         let cuda_state = engine.is_cuda().then(CudaExecState::new);
         Self {
-            engine,
             config,
+            require_cuda: false,
             stats: LiveBackendStats::default(),
             host_weights: BTreeMap::new(),
             weight_source: None,
             cpu_arena: Vec::new(),
-            cpu_pinned: BTreeMap::new(),
+            cpu_pinned: PinnedWeightCache::new(),
             cpu_staged: BTreeMap::new(),
             cpu_ready_events: BTreeSet::new(),
             cpu_free_events: BTreeSet::new(),
@@ -336,7 +351,84 @@ impl LiveExecBackend {
             allocations_at_ready: 0,
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
+            engine,
         }
+    }
+
+    /// Construct a CUDA-required backend that loudly refuses non-CUDA engines or builds without
+    /// `--features cuda` instead of falling back to scalar CPU reference loops (`MF10`).
+    pub fn new_cuda(engine: Arc<Engine>) -> Result<Self, ExecError> {
+        Self::with_config_cuda(engine, LiveBackendConfig::default())
+    }
+
+    /// Construct a CUDA-required backend with explicit [`LiveBackendConfig`], loudly refusing
+    /// non-CUDA engines or builds without `--features cuda` (`MF10`).
+    pub fn with_config_cuda(
+        engine: Arc<Engine>,
+        config: LiveBackendConfig,
+    ) -> Result<Self, ExecError> {
+        Self::with_config(engine, config).with_require_cuda(true)
+    }
+
+    /// Require live CUDA execution on this backend, returning [`ExecError::CudaRequired`]
+    /// immediately if `require_cuda` is true and the bound engine is not live CUDA (`MF10`).
+    pub fn with_require_cuda(mut self, require_cuda: bool) -> Result<Self, ExecError> {
+        self.set_require_cuda(require_cuda)?;
+        Ok(self)
+    }
+
+    /// Toggle strict CUDA execution enforcement (`MF10`).
+    pub fn set_require_cuda(&mut self, require_cuda: bool) -> Result<(), ExecError> {
+        self.require_cuda = require_cuda;
+        self.check_cuda_required("set_require_cuda")
+    }
+
+    /// True if this backend refuses non-CUDA engines rather than falling back to CPU loops.
+    #[inline]
+    pub fn require_cuda(&self) -> bool {
+        self.require_cuda
+    }
+
+    fn check_cuda_required(&self, context: &str) -> Result<(), ExecError> {
+        if !self.require_cuda {
+            return Ok(());
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(ExecError::CudaRequired {
+                context: context.to_owned(),
+                actual_target: self.target(),
+                detail: "strassen built without the `cuda` feature; refusing silent CPU fallback"
+                    .to_owned(),
+            })
+        }
+        #[cfg(feature = "cuda")]
+        {
+            if !self.engine.is_cuda() {
+                return Err(ExecError::CudaRequired {
+                    context: context.to_owned(),
+                    actual_target: self.target(),
+                    detail: "non-CUDA engine supplied while CUDA execution is required; refusing silent CPU fallback"
+                        .to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    fn effective_residency_budget_bytes(&self) -> u64 {
+        let engine_budget = self.engine.vram_budget_bytes();
+        match self.config.oom_limit_bytes {
+            Some(limit) if engine_budget > 0 => limit.min(engine_budget),
+            Some(limit) => limit,
+            None if engine_budget > 0 => engine_budget,
+            None => u64::MAX,
+        }
+    }
+
+    #[inline]
+    fn non_evictable_device_bytes(&self) -> u64 {
+        0
     }
 
     /// Access the underlying Strassen [`Engine`].
@@ -388,29 +480,57 @@ impl LiveExecBackend {
     /// Plans keep their keys and shapes across value changes. Retire a single
     /// override or all keys backed by the outgoing provider.
     fn invalidate_weight_bindings(&mut self, replaced: Option<&(String, String)>) {
-        let affected = |key: &(String, String)| match replaced {
+        let host_weights = &self.host_weights;
+        let affected = |key: &WeightKey| match replaced {
             Some(binding) => key == binding,
-            None => !self.host_weights.contains_key(key),
+            None => !host_weights.contains_key(key),
         };
         if let Some(binding) = replaced {
             self.cpu_pinned.remove(binding);
         } else {
-            self.cpu_pinned.retain(|key, _| !affected(key));
+            let _ = self.cpu_pinned.retain(|key| !affected(key));
         }
         for slot in self.cpu_staged.values_mut() {
             slot.offsets.retain(|key, _| !affected(key));
         }
+        self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
-            if state.pinned.keys().any(affected) {
-                // A captured graph can reference these addresses. Drain both
-                // streams and retire replay before releasing their storage.
-                self.drain_and_release_ephemeral();
+            if state.pinned.keys_any(|k| affected(k)) {
+                // Captured graphs may reference these addresses. Drain both streams, retire
+                // affected graphs, and release only affected pinned weights so unrelated warm
+                // plans stay resident.
+                let _ = self.engine.sync_compute();
+                let _ = self.engine.sync_copy();
+                let removed: BTreeSet<WeightKey> = if let Some(binding) = replaced {
+                    state
+                        .pinned
+                        .remove(binding)
+                        .map(|_| binding.clone())
+                        .into_iter()
+                        .collect()
+                } else {
+                    state
+                        .pinned
+                        .retain(|key| !affected(key))
+                        .into_iter()
+                        .collect()
+                };
+                let retired = state.captured_plans.retire_referencing_keys(&removed);
+                if !retired.is_empty() {
+                    self.engine.destroy_graph_slots(&retired);
+                }
+                for slot in state.staged.values_mut() {
+                    slot.offsets.retain(|key, _| !affected(key));
+                }
+                self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+                self.stats.captured_graph_count = state.captured_plans.len() as u64;
             } else {
                 // Staged values are never captured. Keep the ring allocation.
                 for slot in state.staged.values_mut() {
                     slot.offsets.retain(|key, _| !affected(key));
                 }
+                self.stats.resident_pinned_bytes = state.pinned.total_bytes();
             }
         }
     }
@@ -466,6 +586,33 @@ impl LiveExecBackend {
         self.cpu_pinned.len()
     }
 
+    /// Total bytes currently held in the cross-plan pinned weight cache.
+    pub fn resident_pinned_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.pinned.total_bytes();
+        }
+        self.cpu_pinned.total_bytes()
+    }
+
+    /// Current byte capacity of the high-water activation arena.
+    pub fn allocated_arena_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.arena.as_ref().map_or(0, DeviceBuf::bytes);
+        }
+        self.cpu_arena.len()
+    }
+
+    /// Number of live captured CUDA Graphs currently cached across plans.
+    pub fn cached_captured_graph_count(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.captured_plans.len();
+        }
+        0
+    }
+
     /// Execute `plan` using optional CUDA Graph capture/replay when enabled and eligible
     /// (`FullResident`, compute-only schedule, all kernels `capture_safe`), falling back cleanly
     /// to verified eager execution via [`execute_plan`] on CPU or whenever capture declines.
@@ -475,6 +622,7 @@ impl LiveExecBackend {
         plan: &CompiledPlan,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<ExecOutput, ExecError> {
+        self.check_cuda_required("execute_plan_with_graph_capture")?;
         let eligible = self.config.enable_cuda_graphs
             && self.engine.is_cuda()
             && plan.residency_mode == ResidencyMode::FullResident
@@ -499,18 +647,7 @@ impl LiveExecBackend {
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
-        super::cancel::check()?;
-        let lookup = (slot.to_owned(), key.to_owned());
-        let data = if let Some(bytes) = self.host_weights.get(&lookup) {
-            bytes.clone()
-        } else if let Some(src) = &self.weight_source {
-            src.load_weight_bytes(slot, key)?
-        } else {
-            return Err(ExecError::MissingWeight { slot: lookup.0, key: lookup.1 });
-        };
-        // The provider may have been reading and decoding a large matrix when Cancel arrived.
-        super::cancel::check()?;
-        Ok(data)
+        load_host_weight_from(&self.host_weights, self.weight_source.as_ref(), slot, key)
     }
 
     fn host_weight_len_hint(&self, w: &WeightRef) -> usize {
@@ -570,22 +707,31 @@ impl LiveExecBackend {
             .as_ref()
             .and_then(|s| s.arena.as_ref())
             .map_or(0, DeviceBuf::ptr);
+        let required_pinned_vas = self
+            .cuda_state
+            .as_ref()
+            .map(|s| collect_required_pinned_vas(graph, plan, s))
+            .unwrap_or_default();
 
-        let replay_slot = replayable_slot(
-            self.cuda_state
-                .as_ref()
-                .and_then(|s| s.captured_plan.as_ref()),
-            plan.graph_fingerprint,
-            arena_va,
-            |lease| self.engine.is_graph_slot_live(lease),
-        );
+        let replay_slot = self.cuda_state.as_mut().and_then(|s| {
+            let engine = &self.engine;
+            s.captured_plans.replayable_slot(
+                plan.graph_fingerprint,
+                arena_va,
+                &required_pinned_vas,
+                |lease| engine.is_graph_slot_live(lease),
+            )
+        });
         if replay_slot.is_none()
-            && let Some(stale) = self
+            && let Some(stale_lease) = self
                 .cuda_state
                 .as_mut()
-                .and_then(|s| s.captured_plan.take())
+                .and_then(|s| s.captured_plans.take_entry(plan.graph_fingerprint))
         {
-            self.engine.destroy_graph_slots(&[stale.lease]);
+            self.engine.destroy_graph_slots(&[stale_lease]);
+            if let Some(state) = self.cuda_state.as_ref() {
+                self.stats.captured_graph_count = state.captured_plans.len() as u64;
+            }
         }
 
         if let Some(slot_idx) = replay_slot {
@@ -655,11 +801,20 @@ impl LiveExecBackend {
                                         map_strassen_err("cuda_graph_sync", 0, e)
                                     })?;
                                     if let Some(state) = self.cuda_state.as_mut() {
-                                        state.captured_plan = Some(CapturedComputeGraph {
-                                            fingerprint: plan.graph_fingerprint,
-                                            arena_va,
-                                            lease: slot_lease,
-                                        });
+                                        let evicted = state.captured_plans.insert(
+                                            CapturedComputeGraph {
+                                                fingerprint: plan.graph_fingerprint,
+                                                arena_va,
+                                                pinned_vas: required_pinned_vas,
+                                                lease: slot_lease,
+                                                last_touch: 0,
+                                            },
+                                        );
+                                        if !evicted.is_empty() {
+                                            self.engine.destroy_graph_slots(&evicted);
+                                        }
+                                        self.stats.captured_graph_count =
+                                            state.captured_plans.len() as u64;
                                     }
                                     self.stats.cuda_graph_captures =
                                         self.stats.cuda_graph_captures.saturating_add(1);
@@ -992,8 +1147,100 @@ fn weight_dtype(w: &WeightRef) -> Result<DType, ExecError> {
     }
 }
 
+fn load_host_weight_from(
+    host_weights: &BTreeMap<(String, String), Vec<u8>>,
+    weight_source: Option<&Arc<dyn WeightByteSource>>,
+    slot: &str,
+    key: &str,
+) -> Result<Vec<u8>, ExecError> {
+    super::cancel::check()?;
+    let lookup = (slot.to_owned(), key.to_owned());
+    let data = if let Some(bytes) = host_weights.get(&lookup) {
+        bytes.clone()
+    } else if let Some(src) = weight_source {
+        src.load_weight_bytes(slot, key)?
+    } else {
+        return Err(ExecError::MissingWeight {
+            slot: lookup.0,
+            key: lookup.1,
+        });
+    };
+    // The provider may have been reading and decoding a large matrix when Cancel arrived.
+    super::cancel::check()?;
+    Ok(data)
+}
+
+#[cfg(feature = "cuda")]
+fn collect_required_pinned_vas(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    state: &CudaExecState,
+) -> BTreeMap<WeightKey, u64> {
+    let mut vas = BTreeMap::new();
+    for w in &graph.pinned_weights {
+        let key = (w.slot.clone(), w.key.clone());
+        if let Some(buf) = state.pinned.get(&key) {
+            vas.insert(key, buf.ptr());
+        }
+    }
+    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+        for w in &block.weights {
+            let key = (w.slot.clone(), w.key.clone());
+            if let Some(buf) = state.pinned.get(&key) {
+                vas.insert(key, buf.ptr());
+            }
+        }
+    }
+    vas
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn alloc_cuda_buf_with_lru_retry(
+    engine: &Engine,
+    driver: &Arc<CudaDriver>,
+    device: CuDevice,
+    bytes: usize,
+    stream: StreamHandle,
+    location: &str,
+    required_keys: &BTreeSet<WeightKey>,
+    state: &mut CudaExecState,
+    stats: &mut LiveBackendStats,
+) -> Result<DeviceBuf, ExecError> {
+    match DeviceBuf::alloc_on_stream(Arc::clone(driver), device, bytes, stream) {
+        Ok(buf) => Ok(buf),
+        Err(first_err) => {
+            let mapped = map_strassen_err(location, bytes as u64, first_err);
+            if !matches!(mapped, ExecError::OutOfMemory { .. }) {
+                return Err(mapped);
+            }
+            let _ = engine.sync_compute();
+            let (evicted_keys, freed_bytes) = state.pinned.evict_all_non_required(required_keys);
+            if evicted_keys.is_empty() {
+                return Err(mapped);
+            }
+            let evicted_set: BTreeSet<WeightKey> = evicted_keys.iter().cloned().collect();
+            let retired = state.captured_plans.retire_referencing_keys(&evicted_set);
+            if !retired.is_empty() {
+                engine.destroy_graph_slots(&retired);
+            }
+            stats.pinned_weights_evicted_total = stats
+                .pinned_weights_evicted_total
+                .saturating_add(evicted_keys.len() as u64);
+            stats.pinned_bytes_evicted_total = stats
+                .pinned_bytes_evicted_total
+                .saturating_add(freed_bytes);
+            stats.resident_pinned_bytes = state.pinned.total_bytes();
+            stats.captured_graph_count = state.captured_plans.len() as u64;
+            let _ = engine.trim_device_graph_mempool();
+            DeviceBuf::alloc_on_stream(Arc::clone(driver), device, bytes, stream)
+                .map_err(|e| map_strassen_err(location, bytes as u64, e))
+        }
+    }
+}
+
 fn resolve_cpu_weight_slice<'a>(
-    pinned: &'a BTreeMap<(String, String), Vec<u8>>,
+    pinned: &'a PinnedWeightCache<Vec<u8>>,
     staged: &'a BTreeMap<SlotId, CpuStagedSlot>,
     weight: &WeightRef,
     weight_slot: Option<SlotRef>,
@@ -1089,6 +1336,17 @@ impl ExecBackend for LiveExecBackend {
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
         super::cancel::check()?;
+        self.check_cuda_required("prepare")?;
+        if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
+            return Err(ExecError::CudaRequired {
+                context: "prepare".to_owned(),
+                actual_target: self.target(),
+                detail: format!(
+                    "plan targets {}, but engine is non-CUDA; refusing silent CPU fallback",
+                    plan.target
+                ),
+            });
+        }
         if let Some(limit) = self.config.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
@@ -1104,7 +1362,7 @@ impl ExecBackend for LiveExecBackend {
         self.stats.streamed_bytes_h2d_last_run = 0;
 
         // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K).
-        let mut required_pinned: BTreeMap<(String, String), WeightRef> = BTreeMap::new();
+        let mut required_pinned: BTreeMap<WeightKey, WeightRef> = BTreeMap::new();
         for w in &graph.pinned_weights {
             required_pinned
                 .entry((w.slot.clone(), w.key.clone()))
@@ -1138,20 +1396,69 @@ impl ExecBackend for LiveExecBackend {
             return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes);
         }
 
-        // CPU execution path: reuse pre-allocated arena and persistent pinned prefix weights.
+        // CPU execution path: keep high-water arena and cross-plan LRU pinned weights, evicting
+        // only non-required LRU weights when retained + new + arena + ring exceeds budget_limit.
+        let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
+        let budget_limit = self.effective_residency_budget_bytes();
         let arena_len =
             usize::try_from(plan.arena.total_arena_bytes).map_err(|_| ExecError::Backend {
                 context: "prepare_cpu arena".to_owned(),
                 detail: "arena size exceeds usize".to_owned(),
             })?;
-        if self.cpu_arena.len() < arena_len {
-            self.cpu_arena = vec![0u8; arena_len];
-            self.stats.total_device_allocations =
-                self.stats.total_device_allocations.saturating_add(1);
+        let ring_bytes: u64 = slot_max_bytes.values().map(|&b| b as u64).sum();
+
+        for key in &required_keys {
+            self.cpu_pinned.touch(key);
+        }
+        let mut required_resident_bytes: u64 = 0;
+        let mut needed_new_pinned_bytes: u64 = 0;
+        for (key, w) in &required_pinned {
+            if let Some(bytes) = self.cpu_pinned.entry_bytes(key) {
+                required_resident_bytes = required_resident_bytes.saturating_add(bytes);
+            } else {
+                needed_new_pinned_bytes =
+                    needed_new_pinned_bytes.saturating_add(self.host_weight_len_hint(w) as u64);
+            }
         }
 
-        // Evict stale pinned entries (e.g., when stepping down to fewer pinned blocks).
-        self.cpu_pinned.retain(|k, _| required_pinned.contains_key(k));
+        let target_arena_len = match plan_arena_resize(
+            self.cpu_arena.len(),
+            arena_len,
+            ring_bytes,
+            required_resident_bytes.saturating_add(needed_new_pinned_bytes),
+            self.non_evictable_device_bytes(),
+            budget_limit,
+        ) {
+            ArenaResizeAction::Keep => self.cpu_arena.len(),
+            ArenaResizeAction::Grow(next) | ArenaResizeAction::Shrink(next) => {
+                self.cpu_arena = vec![0u8; next];
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
+                next
+            }
+        };
+
+        let plan_arena_and_ring_bytes = (target_arena_len as u64)
+            .saturating_add(ring_bytes)
+            .saturating_add(self.non_evictable_device_bytes());
+        let evict_keys = self.cpu_pinned.select_lru_evictions(
+            &required_keys,
+            needed_new_pinned_bytes,
+            plan_arena_and_ring_bytes,
+            budget_limit,
+        );
+        if !evict_keys.is_empty() {
+            let evicted_count = evict_keys.len() as u64;
+            let freed_bytes = self.cpu_pinned.evict_keys(&evict_keys);
+            self.stats.pinned_weights_evicted_total = self
+                .stats
+                .pinned_weights_evicted_total
+                .saturating_add(evicted_count);
+            self.stats.pinned_bytes_evicted_total = self
+                .stats
+                .pinned_bytes_evicted_total
+                .saturating_add(freed_bytes);
+        }
 
         let mut uploaded_bytes: u64 = 0;
         for (key, _w) in &required_pinned {
@@ -1159,8 +1466,9 @@ impl ExecBackend for LiveExecBackend {
                 continue;
             }
             let bytes = self.load_host_weight(&key.0, &key.1)?;
-            uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
-            self.cpu_pinned.insert(key.clone(), bytes);
+            let len = bytes.len() as u64;
+            uploaded_bytes = uploaded_bytes.saturating_add(len);
+            self.cpu_pinned.insert(key.clone(), bytes, len);
             self.stats.total_device_allocations =
                 self.stats.total_device_allocations.saturating_add(1);
         }
@@ -1169,6 +1477,7 @@ impl ExecBackend for LiveExecBackend {
             .stats
             .pinned_bytes_uploaded_total
             .saturating_add(uploaded_bytes);
+        self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
         if !required_pinned.is_empty() && uploaded_bytes == 0 {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
@@ -1475,6 +1784,7 @@ impl ExecBackend for LiveExecBackend {
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
         super::cancel::check()?;
+        self.check_cuda_required(&node.name)?;
         if self.inject_oom_once_at_node == Some(node.id) {
             return Err(ExecError::OutOfMemory {
                 location: format!("execute_node({})", node.id),
@@ -1603,27 +1913,44 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn drain_and_release_ephemeral(&mut self) {
+        self.drain_ephemeral_internal(true);
+    }
+
+    fn drain_ephemeral_keep_pinned(&mut self) {
+        self.drain_ephemeral_internal(false);
+    }
+}
+
+impl LiveExecBackend {
+    fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             if let Some(state) = self.cuda_state.as_mut() {
-                if let Some(captured) = state.captured_plan.take() {
-                    self.engine.destroy_graph_slots(&[captured.lease]);
+                let leases = state.captured_plans.retire_all();
+                if !leases.is_empty() {
+                    self.engine.destroy_graph_slots(&leases);
                 }
                 state.events.clear();
                 state.staged.clear();
                 state.alloc_witness = None;
                 state.arena = None;
-                state.pinned.clear();
+                if clear_pinned {
+                    state.pinned.clear();
+                }
             }
         }
         self.cpu_arena.clear();
         self.cpu_staged.clear();
-        self.cpu_pinned.clear();
+        if clear_pinned {
+            self.cpu_pinned.clear();
+        }
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();
         self.inject_oom_once_at_node = None;
+        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+        self.stats.captured_graph_count = 0;
         self.stats.drain_count = self.stats.drain_count.saturating_add(1);
     }
 }
@@ -1960,10 +2287,22 @@ impl LiveExecBackend {
         &mut self,
         graph: &OpGraph,
         plan: &CompiledPlan,
-        required_pinned: &BTreeMap<(String, String), WeightRef>,
+        required_pinned: &BTreeMap<WeightKey, WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
     ) -> Result<(), ExecError> {
         bind_cuda_plan(graph, plan)?;
+        let required_arena_bytes = arena_reservation(plan)?;
+        let slot_bytes = ring_slot_reservations(plan)?;
+        for (slot, &need) in slot_max_bytes {
+            if slot_bytes.get(slot).is_none_or(|&cap| need > cap) {
+                return Err(ExecError::UnplannedAllocation { count: 1 });
+            }
+        }
+
+        let budget_limit = self.effective_residency_budget_bytes();
+        let non_evictable_bytes = self.non_evictable_device_bytes();
+        let ring_total_bytes: u64 = slot_bytes.values().map(|&b| b as u64).sum();
+
         let cuda = self
             .engine
             .cuda_inner()
@@ -1974,91 +2313,175 @@ impl LiveExecBackend {
         let compute_stream = cuda.compute_stream();
         let copy_stream = cuda.copy_stream();
 
-        let state = self
-            .cuda_state
-            .get_or_insert_with(CudaExecState::new);
+        let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+        let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
 
-        // 1. Back exactly the plan's ActivationArena reservation (`verify_schedule` proves every
-        //    slice fits it), reallocating when a tier reserves a different size.
-        let arena_bytes = arena_reservation(plan)?;
-        if state.arena.as_ref().map_or(0, DeviceBuf::bytes) != arena_bytes {
-            state.captured_plan = None;
+        // Touch all already-resident required weights so hot alternating plans stay fresh in LRU.
+        for key in &required_keys {
+            state.pinned.touch(key);
+        }
+        let mut required_resident_bytes: u64 = 0;
+        let mut needed_new_pinned_bytes: u64 = 0;
+        for (key, w) in required_pinned {
+            if let Some(bytes) = state.pinned.entry_bytes(key) {
+                required_resident_bytes = required_resident_bytes.saturating_add(bytes);
+            } else {
+                needed_new_pinned_bytes =
+                    needed_new_pinned_bytes.saturating_add(w.bytes.max(256));
+            }
+        }
+
+        // 1. High-water ActivationArena sizing: keep existing arena at its stable VA when
+        //    switching to a smaller plan so cached CUDA graphs stay replayable; only grow when
+        //    needed or shrink when the oversized arena itself would exceed budget_limit.
+        let current_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
+        let arena_action = plan_arena_resize(
+            current_arena_bytes,
+            required_arena_bytes,
+            ring_total_bytes,
+            required_resident_bytes.saturating_add(needed_new_pinned_bytes),
+            non_evictable_bytes,
+            budget_limit,
+        );
+        let target_arena_bytes = match arena_action {
+            ArenaResizeAction::Keep => current_arena_bytes,
+            ArenaResizeAction::Grow(n) | ArenaResizeAction::Shrink(n) => n,
+        };
+
+        // 2. Cross-plan LRU eviction: evict ONLY oldest non-required pinned weights when
+        //    retained_pinned + needed_new_pinned + arena + ring + non_evictable > budget_limit.
+        let plan_arena_and_ring_bytes = (target_arena_bytes as u64)
+            .saturating_add(ring_total_bytes)
+            .saturating_add(non_evictable_bytes);
+        let evict_keys = state.pinned.select_lru_evictions(
+            &required_keys,
+            needed_new_pinned_bytes,
+            plan_arena_and_ring_bytes,
+            budget_limit,
+        );
+        if !evict_keys.is_empty() {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
+            let evict_set: BTreeSet<WeightKey> = evict_keys.iter().cloned().collect();
+            let retired = state.captured_plans.retire_referencing_keys(&evict_set);
+            if !retired.is_empty() {
+                self.engine.destroy_graph_slots(&retired);
+            }
+            let evicted_count = evict_keys.len() as u64;
+            let freed_bytes = state.pinned.evict_keys(&evict_keys);
+            self.stats.pinned_weights_evicted_total = self
+                .stats
+                .pinned_weights_evicted_total
+                .saturating_add(evicted_count);
+            self.stats.pinned_bytes_evicted_total = self
+                .stats
+                .pinned_bytes_evicted_total
+                .saturating_add(freed_bytes);
+            self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+            self.stats.captured_graph_count = state.captured_plans.len() as u64;
+        }
+
+        // Apply arena grow/shrink only when required (retiring captured graphs whose arena VA
+        // will change).
+        if let ArenaResizeAction::Grow(next) | ArenaResizeAction::Shrink(next) = arena_action {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_arena_sync", 0, e))?;
+            let retired = state.captured_plans.retire_all();
+            if !retired.is_empty() {
+                self.engine.destroy_graph_slots(&retired);
+            }
+            self.stats.captured_graph_count = 0;
             state.arena = None;
-            if arena_bytes > 0 {
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
+            if next > 0 {
+                let buf = alloc_cuda_buf_with_lru_retry(
+                    &self.engine,
+                    &driver,
                     device,
-                    arena_bytes,
+                    next,
                     compute_stream,
-                )
-                .map_err(|e| map_strassen_err("prepare_cuda_arena", arena_bytes as u64, e))?;
+                    "prepare_cuda_arena",
+                    &required_keys,
+                    state,
+                    &mut self.stats,
+                )?;
                 state.arena = Some(buf);
                 self.stats.total_device_allocations =
                     self.stats.total_device_allocations.saturating_add(1);
             }
         }
 
-        // 2. Retain warm pinned prefix weights (0 B movement!) and upload only missing ones.
-        let had_stale = state.pinned.keys().any(|k| !required_pinned.contains_key(k));
-        if had_stale {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
-            state.pinned.retain(|k, _| required_pinned.contains_key(k));
-            state.captured_plan = None;
-        }
-
-        let mut allocations = 0u64;
-        let mut uploaded_bytes = 0u64;
-        let resident = &self.cuda_state.as_ref().expect("cuda_state initialized above").pinned;
-        let pending = pinned::stage(
-            required_pinned,
-            resident,
-            |key| {
-                super::cancel::check()?;
-                self.load_host_weight(&key.0, &key.1)
-            },
+        // 3. Stage missing pinned weights one at a time (bounded host payload, atomic publish).
+        let missing_keys: Vec<(WeightKey, u64)> = required_pinned
+            .iter()
+            .filter(|(k, _)| !state.pinned.contains_key(k))
+            .map(|(k, w)| (k.clone(), w.bytes))
+            .collect();
+        let mut uploaded_bytes: u64 = 0;
+        let host_weights = &self.host_weights;
+        let weight_source = self.weight_source.as_ref();
+        let engine = &self.engine;
+        let stats = &mut self.stats;
+        let pending = pinned::stage_missing(
+            &missing_keys,
+            |key| load_host_weight_from(host_weights, weight_source, &key.0, &key.1),
             |data| {
                 super::cancel::check()?;
                 let alloc_len = data.len().max(256);
-                let buf = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
-                    .map_err(|e| map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e))?;
-                allocations += 1;
+                let buf = alloc_cuda_buf_with_lru_retry(
+                    engine,
+                    &driver,
+                    device,
+                    alloc_len,
+                    copy_stream,
+                    "prepare_cuda_pinned",
+                    &required_keys,
+                    state,
+                    stats,
+                )?;
+                stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
                 buf.record_stream(compute_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
                 if !data.is_empty() {
-                    buf.upload_sync(data, copy_stream)
-                        .map_err(|e| map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e))?;
+                    buf.upload_sync(data, copy_stream).map_err(|e| {
+                        map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e)
+                    })?;
                 }
                 uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
-                Ok(buf)
+                Ok((buf, alloc_len as u64))
             },
         );
-        // Count actual allocations and completed transfers even on a failed attempt.
-        self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(allocations);
+        // Count completed transfers even on a failed attempt.
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
-        self.stats.pinned_bytes_uploaded_total = self.stats.pinned_bytes_uploaded_total.saturating_add(uploaded_bytes);
-        let state = self.cuda_state.as_mut().expect("cuda_state initialized above");
-        state.pinned.extend(pending?);
+        self.stats.pinned_bytes_uploaded_total = self
+            .stats
+            .pinned_bytes_uploaded_total
+            .saturating_add(uploaded_bytes);
+        for (key, (buf, alloc_bytes)) in pending? {
+            state.pinned.insert(key, buf, alloc_bytes);
+        }
+        self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+        self.stats.captured_graph_count = state.captured_plans.len() as u64;
         if !required_pinned.is_empty() && uploaded_bytes == 0 {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
 
-        // 3. Back each RingSlot reservation at its reserved size; a transfer into a slot the plan
-        //    never reserved is refused rather than sized from host bytes.
-        let slot_bytes = ring_slot_reservations(plan)?;
-        for (slot, &need) in slot_max_bytes {
-            if slot_bytes.get(slot).is_none_or(|&cap| need > cap) {
-                return Err(ExecError::UnplannedAllocation { count: 1 });
-            }
-        }
+        // 4. Back each RingSlot reservation at its reserved size.
         state
             .staged
             .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
         for (&slot_id, &alloc_len) in &slot_bytes {
             if !state.staged.contains_key(&slot_id) {
-                let buf =
-                    DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
-                        .map_err(|e| map_strassen_err("prepare_cuda_slot", alloc_len as u64, e))?;
+                let buf = alloc_cuda_buf_with_lru_retry(
+                    &self.engine,
+                    &driver,
+                    device,
+                    alloc_len,
+                    copy_stream,
+                    "prepare_cuda_slot",
+                    &required_keys,
+                    state,
+                    &mut self.stats,
+                )?;
                 buf.record_stream(compute_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_slot_stream", 0, e))?;
                 state.staged.insert(
@@ -2078,7 +2501,7 @@ impl LiveExecBackend {
             }
         }
 
-        // 4. Pre-allocate SyncEvents for every event referenced in the schedule.
+        // 5. Pre-allocate SyncEvents for every event referenced in the schedule.
         for op in &plan.schedule {
             let ev_id = match op {
                 ScheduleOp::SignalCopyReady { event, .. }
@@ -2096,6 +2519,8 @@ impl LiveExecBackend {
             }
         }
 
+        self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+        self.stats.captured_graph_count = state.captured_plans.len() as u64;
         let mgr = varena::GpuMemoryManager::open(device).map_err(|e| ExecError::Backend {
             context: "prepare_cuda allocation witness".to_owned(),
             detail: e.to_string(),

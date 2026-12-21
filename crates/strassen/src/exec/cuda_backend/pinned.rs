@@ -1,38 +1,51 @@
 //! Stage only missing weights. The caller publishes a complete batch after success.
+#[cfg(test)]
 use std::collections::BTreeMap;
 
-use super::{ExecError, WeightRef};
+use super::ExecError;
+#[cfg(test)]
+use super::WeightRef;
 
 type Key = (String, String);
 
-pub(super) fn stage<Host: AsRef<[u8]>, Device>(
-    required: &BTreeMap<Key, WeightRef>,
-    resident: &BTreeMap<Key, Device>,
+pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
+    missing: &[(Key, u64)],
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
     mut upload_sync: impl FnMut(&[u8]) -> Result<Device, ExecError>,
-) -> Result<BTreeMap<Key, Device>, ExecError> {
+) -> Result<Vec<(Key, Device)>, ExecError> {
     // Pending devices stay private until every miss succeeds. On any error,
-    // dropping this map releases all new allocations through their stream.
-    let mut pending = BTreeMap::new();
-    for (key, weight) in required {
-        if resident.contains_key(key) {
-            continue;
-        }
-        let declared = weight.bytes;
+    // dropping this vec releases all new allocations through their stream.
+    let mut pending = Vec::with_capacity(missing.len());
+    for (key, declared) in missing {
         let data = load(key)?;
         let data = data.as_ref();
-        if data.len() as u64 != declared {
+        if data.len() as u64 != *declared {
             return Err(ExecError::ByteLengthMismatch {
                 context: format!("pinned weight '{}'", key.1),
-                expected: usize::try_from(declared).unwrap_or(usize::MAX),
+                expected: usize::try_from(*declared).unwrap_or(usize::MAX),
                 actual: data.len(),
             });
         }
         let buf = upload_sync(data)?;
-        pending.insert(key.clone(), buf);
+        pending.push((key.clone(), buf));
         // The synchronous upload completed. Drop this payload before loading the next.
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+pub(super) fn stage<Host: AsRef<[u8]>, Device>(
+    required: &BTreeMap<Key, WeightRef>,
+    resident: &BTreeMap<Key, Device>,
+    load: impl FnMut(&Key) -> Result<Host, ExecError>,
+    upload_sync: impl FnMut(&[u8]) -> Result<Device, ExecError>,
+) -> Result<BTreeMap<Key, Device>, ExecError> {
+    let missing: Vec<(Key, u64)> = required
+        .iter()
+        .filter(|(key, _)| !resident.contains_key(*key))
+        .map(|(key, weight)| (key.clone(), weight.bytes))
+        .collect();
+    Ok(stage_missing(&missing, load, upload_sync)?.into_iter().collect())
 }
 
 #[cfg(test)]

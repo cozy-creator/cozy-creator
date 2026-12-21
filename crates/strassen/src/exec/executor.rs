@@ -67,6 +67,14 @@ pub enum ExecError {
         attempted: usize,
         last_error: String,
     },
+    #[error(
+        "CUDA execution required at {context}, but backend target is {actual_target} ({detail})"
+    )]
+    CudaRequired {
+        context: String,
+        actual_target: ExecTarget,
+        detail: String,
+    },
 }
 
 /// Output bytes and execution receipt returned by [`execute_plan`].
@@ -152,6 +160,13 @@ pub trait ExecBackend {
 
     /// Drain in-flight work and release all ephemeral arena and staging buffers before retry/exit.
     fn drain_and_release_ephemeral(&mut self);
+
+    /// Drain in-flight work and release ephemeral arena/staging buffers while keeping shared
+    /// immutable pinned weights warm (`cr-434` §6 rule 6: canceling one borrower must not evict
+    /// shared immutable weights). Defaults to [`Self::drain_and_release_ephemeral`].
+    fn drain_ephemeral_keep_pinned(&mut self) {
+        self.drain_and_release_ephemeral();
+    }
 }
 
 /// Execute a single [`CompiledPlan`] after verifying its two-stream schedule, asserting zero
@@ -508,7 +523,7 @@ impl OomStepDownRunner {
                     backend.drain_and_release_ephemeral();
                 }
                 Err(non_oom) => {
-                    backend.drain_and_release_ephemeral();
+                    backend.drain_ephemeral_keep_pinned();
                     return Err(non_oom);
                 }
             }
