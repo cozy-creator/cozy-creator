@@ -38,10 +38,19 @@ use crate::seam;
 use crate::storage::SharedStoreWriter;
 use executor_api::{JobId, PhysicalGpuId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchedulerReleaseOutcome { NotManaged, Confirmed, Unconfirmed }
+
 struct PendingUnloadConfirm {
-    owner: WorkerLeaseOwner,
-    lease_ids: Vec<String>,
-    waiter: Option<(WorkerClient, mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)>,
+    gpu: PhysicalGpuId, owner: WorkerLeaseOwner, constructions: Vec<String>, lease_ids: Vec<String>,
+    client: WorkerClient, waiter: Option<(mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)>,
+}
+
+fn hello_confirms_unload(frame: &Frame, constructions: &[String], lease_ids: &[String]) -> bool {
+    lease_ids.iter().all(|id| !frame.hello.active_leases.iter().any(|a| a == id))
+        && frame.resident_models.as_deref().is_none_or(|models| {
+            !models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && constructions.iter().any(|c| c == &m.construction))
+        })
 }
 
 /// Lock-free per-GPU occupancy snapshot exported by the reactor for status and quoting.
@@ -440,6 +449,9 @@ struct WorkerClient {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// Deferred async `(constructions, lease_ids)` unloads enqueued while busy; reconciled when
+    /// the matching FIFO `Hello` reply arrives in `handle_worker_frame` (`#5158`).
+    pending_async_unloads: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -448,6 +460,16 @@ struct WorkerClient {
 }
 
 impl WorkerClient {
+    fn has_blocking_rpc(&self) -> bool {
+        self.pending_replies.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.expected_reply != "hello")
+            || !self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+    fn clear_loaded_constructions(&self, constructions: &[String]) {
+        for set in [&self.loaded, &self.wasm_loaded] {
+            let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+            for name in constructions { g.remove(name); }
+        }
+    }
     fn cmd_request_id(cmd: &WireCommand) -> Option<String> {
         match cmd {
             WireCommand::PrepareRequest(p) if !p.request_id.is_empty() => Some(p.request_id.clone()),
@@ -648,7 +670,7 @@ enum InboxMsg {
     ReleaseConstructions {
         pid: u32,
         constructions: Vec<String>,
-        reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
+        reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
     ActiveWorkerLine {
         gpu: PhysicalGpuId,
@@ -913,21 +935,23 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
     }
 
-    fn confirm_unloads_with_liveness(&self, pending: Vec<PendingUnloadConfirm>, liveness: &RpcLivenessCtx<'_>) -> u32 {
-        pending.into_iter().filter(|item| match &item.waiter {
-            Some((client, rx, wake)) => match client.wait_rpc_observed("hello", false, rx, wake.as_deref(), liveness, &self.inbox) {
+    fn confirm_unloads_with_liveness(&self, pending: Vec<PendingUnloadConfirm>, liveness: &RpcLivenessCtx<'_>) -> BTreeSet<PhysicalGpuId> {
+        let mut confirmed = BTreeSet::new();
+        for item in pending {
+            let Some((rx, wake)) = item.waiter else { continue; };
+            let ok = match item.client.wait_rpc_observed("hello", false, &rx, wake.as_deref(), liveness, &self.inbox) {
                 Ok(frame) if frame.ok => {
                     let _ = self.leases.reconcile_unloading_from_hello(&item.owner, &frame.hello.active_leases);
-                    item.lease_ids.iter().all(|id| !frame.hello.active_leases.iter().any(|a| a == id))
+                    hello_confirms_unload(&frame, &item.constructions, &item.lease_ids)
                 }
                 _ => false,
-            },
-            // Busy worker: Release + FIFO Hello were enqueued; `handle_worker_frame` confirms & releases once processed.
-            None => true,
-        }).count() as u32
+            };
+            if ok { item.client.clear_loaded_constructions(&item.constructions); confirmed.insert(item.gpu); }
+        }
+        confirmed
     }
 
-    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> u32 {
+    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeSet<PhysicalGpuId> {
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             yield_flag: None,
@@ -949,15 +973,30 @@ impl NodeScheduler {
             liveness_floor,
             busy_without_progress_kill_after: platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER,
         };
-        rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness))
+        rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness).len() as u32)
     }
 
-    pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
+    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String]) -> SchedulerReleaseOutcome {
         let (reply, rx) = mpsc::channel();
         if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), reply }).is_err() {
-            return false;
+            return SchedulerReleaseOutcome::Unconfirmed;
         }
-        rx.recv().map_or(false, |pending| self.confirm_unloads(pending) > 0)
+        match rx.recv() {
+            Ok(None) => SchedulerReleaseOutcome::NotManaged,
+            Ok(Some(pending)) => {
+                if !pending.is_empty() && !self.confirm_unloads(pending).is_empty() {
+                    SchedulerReleaseOutcome::Confirmed
+                } else {
+                    SchedulerReleaseOutcome::Unconfirmed
+                }
+            }
+            Err(_) => SchedulerReleaseOutcome::Unconfirmed,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
+        matches!(self.release_constructions_outcome(pid, constructions), SchedulerReleaseOutcome::Confirmed)
     }
 
     pub(crate) fn active_worker_line(
@@ -974,10 +1013,14 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers(&self) -> u32 {
+    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeSet<PhysicalGpuId> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
-        rx.recv().map_or(0, |pending| self.confirm_unloads(pending))
+        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeSet::new(); }
+        rx.recv().map_or_else(|_| BTreeSet::new(), |pending| self.confirm_unloads(pending))
+    }
+
+    pub(crate) fn evict_idle_workers(&self) -> u32 {
+        self.evict_idle_workers_confirmed().len() as u32
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -1206,21 +1249,12 @@ impl Reactor {
 
     fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
-        if constructions.is_empty() || c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() {
-            return None;
-        }
-        {
-            let mut loaded = c.loaded.lock().unwrap_or_else(|e| e.into_inner());
-            for name in constructions { loaded.remove(name); }
-        }
-        {
-            let mut wasm_loaded = c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner());
-            for name in constructions { wasm_loaded.remove(name); }
-        }
+        if constructions.is_empty() || c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
         let lease_ids = self.leases.begin_unload(&owner, constructions);
         let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, wait_confirm && c.birth.is_some()).ok()?;
-        Some(PendingUnloadConfirm { owner, lease_ids, waiter: wait_confirm.then(|| (c.clone(), rx, wake)) })
+        if !wait_confirm { c.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).push((constructions.to_vec(), lease_ids.clone())); }
+        Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
     fn run(mut self, rx: mpsc::Receiver<InboxMsg>) {
@@ -1380,14 +1414,13 @@ impl Reactor {
                     }
                 }
                 InboxMsg::ReleaseConstructions { pid, constructions, reply } => {
-                    let pending: Vec<_> = self.workers.iter()
-                        .filter(|(_, w)| w.pid == Some(pid))
-                        .filter_map(|(gpu, w)| {
-                            let idle = matches!(self.core.gpu_state(gpu), Some(GpuState::Healthy { .. }));
-                            self.begin_worker_unload(gpu, w, &constructions, idle)
-                        })
-                        .collect();
-                    let _ = reply.send(pending);
+                    let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
+                    let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
+                        let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
+                            && !matches!(self.core.gpu_state(gpu), Some(GpuState::Suspended { .. }));
+                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
+                    }).collect());
+                    let _ = reply.send(out);
                 }
                 InboxMsg::ActiveWorkerLine { gpu, reply } => {
                     let line = self
@@ -2110,6 +2143,7 @@ impl Reactor {
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
+                    pending_async_unloads: Arc::new(Mutex::new(Vec::new())),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -3017,9 +3051,6 @@ fn handle_worker_frame(
     }
 
     // Command reply frames (`event: None`).
-    if frame.ok && frame.reply == "hello" {
-        let _ = leases.reconcile_unloading_from_hello(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation }, &frame.hello.active_leases);
-    }
     if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
         let _ = inbox.send(InboxMsg::NcclRefused {
             gpu: gpu.clone(),
@@ -3031,6 +3062,25 @@ fn handle_worker_frame(
             },
         });
         return;
+    }
+    let pending = {
+        let mut list = client.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
+        let matched = if !frame.request_id.is_empty() {
+            list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.as_deref() == Some(frame.request_id.as_str()))
+                .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none()))
+        } else {
+            list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none())
+                .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply))
+        };
+        matched.map(|idx| list.remove(idx))
+    };
+    if frame.ok && frame.reply == "hello" {
+        let _ = leases.reconcile_unloading_from_hello(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation }, &frame.hello.active_leases);
+        let mut cleared = Vec::new();
+        client.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cs, lids)| {
+            if hello_confirms_unload(&frame, cs, lids) { cleared.extend(cs.iter().cloned()); false } else { true }
+        });
+        if !cleared.is_empty() { client.clear_loaded_constructions(&cleared); }
     }
     if let Some(ref models) = frame.resident_models {
         let warm_models: Vec<String> = models
@@ -3044,16 +3094,7 @@ fn handle_worker_frame(
             warm_models,
         }));
     }
-    let mut list = client.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
-    let matched = if !frame.request_id.is_empty() {
-        list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.as_deref() == Some(frame.request_id.as_str()))
-            .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none()))
-    } else {
-        list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none())
-            .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply))
-    };
-    if let Some(idx) = matched {
-        let pending = list.remove(idx);
+    if let Some(pending) = pending {
         let _ = pending.tx.send(Ok(frame));
         if let Some(wake) = pending.wake { wake.set(); }
     }
@@ -4389,6 +4430,32 @@ mod tests {
         assert!(!sched.release_constructions(gpu0_pid, &["model-a".into()]));
         assert_eq!(lease_counts(&writer), (2, 4096));
         spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+
+        // Busy worker (active Invoke in flight): release_constructions MUST return false while
+        // enqueued and keep pending bytes charged until Invoke finishes and FIFO Hello acks (#5158).
+        let gpu1_pid = sched.gpu_occupancy()[1].worker_pid.expect("gpu1 pid");
+        let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+        let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+        spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(1));
+        let mut busy_payload = make_leased_payload("busy-inv", "model-busy", digests_a.clone(), BTreeSet::new(), false);
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _| {
+            let _ = in_tx.lock().unwrap().send(());
+            let _ = go_rx.lock().unwrap().recv();
+            Ok((Answer::ok(frame.seq), None))
+        }));
+        let sched_bg = Arc::clone(&sched);
+        let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 33, 1, vec![gpu_id(1)], busy_payload, false));
+        in_rx.recv_timeout(Duration::from_secs(3)).expect("gpu1 entered Invoke");
+        assert!(!sched.release_constructions(gpu1_pid, &["model-a".into()]));
+        assert_eq!(lease_counts(&writer), (3, 4096));
+        let _ = go_tx.send(());
+        assert!(busy_thr.join().expect("busy join").expect("busy ok").ok);
+        assert!(wait_until(Duration::from_secs(3), || lease_counts(&writer) == (2, 4096)));
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        assert!(sched.release_constructions(gpu1_pid, &["model-busy".into()]));
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        assert!(submit_c2_job(&sched, 34, 1, vec![gpu_id(1)], make_leased_payload("l-a1-back", "model-a", digests_a.clone(), BTreeSet::new(), true), false).expect("a1 back").ok);
+        assert_eq!(lease_counts(&writer), (2, 4096));
 
         // Crash GPU-0 (inc 1) via EOF -> respawns inc 2, releases ONLY GPU-0's lease (GPU-1 stays).
         let _ = spawner.peer_streams.lock().unwrap().get(&(gpu_id(0), 1)).unwrap().lock().unwrap().shutdown(std::net::Shutdown::Both);

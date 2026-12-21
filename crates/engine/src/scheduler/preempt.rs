@@ -111,14 +111,17 @@ impl Core {
     pub(super) fn try_preempt_or_coreside(&mut self, at: Tick, spec: &JobSpec, cmds: &mut Vec<Command>) -> bool {
         if self.interactive_consecutive >= MAX_INTERACTIVE_CONSECUTIVE || self.has_starved_background(at) { return false; }
         // Tier 1 co-residency runs concurrently alongside a 1-GPU non-peak job without suspending it,
-        // so host RAM MUST fit right now (`host_ram_fits_now`).
-        let need = spec.per_rank_vram_bytes.saturating_add(TIER1_HEADROOM_BYTES);
+        // so host RAM MUST fit right now (`host_ram_fits_now`) AND VRAM MUST satisfy the uncapped
+        // concurrent demand (`effective_concurrent_vram_bytes`), never a down-clamped exclusive
+        // placement estimate (`#5158`).
+        let concurrent_vram = spec.effective_concurrent_vram_bytes();
+        let need = concurrent_vram.saturating_add(TIER1_HEADROOM_BYTES);
         if self.host_ram_fits_now(spec, 1) {
             if let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
                 let r = &self.gpus[g];
                 let vram_ok = r.nvml_free.is_some_and(|free| {
                     let avail = free.saturating_add(r.reclaimable);
-                    if spec.per_rank_vram_bytes > 0 { avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
+                    if concurrent_vram > 0 { avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
                 });
                 r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
                     && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && self.running.get(job_id).is_some_and(|run| run.priority.is_non_interactive() && run.canceling.is_none()))

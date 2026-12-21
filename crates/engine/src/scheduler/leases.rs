@@ -38,7 +38,7 @@ impl WorkerLeaseOwner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ResidentLease { lease_id: String, digests: BTreeSet<String> }
+struct ResidentLease { lease_id: String, construction: String, digests: BTreeSet<String> }
 
 /// Armed RAII guard for one TensorFS lease ID; releases on `Drop` unless disarmed.
 pub(crate) struct ScopedLeaseGuard {
@@ -78,7 +78,8 @@ impl LoadLeaseAttempt {
             Self::Reused { lease_id } => Some(lease_id),
             Self::Pending { table, key, digests, mut guard } => {
                 let lease_id = guard.disarm()?;
-                table.commit_resident(key, ResidentLease { lease_id: lease_id.clone(), digests }).then_some(lease_id)
+                let construction = key.1.clone();
+                table.commit_resident(key, ResidentLease { lease_id: lease_id.clone(), construction, digests }).then_some(lease_id)
             }
         }
     }
@@ -240,6 +241,8 @@ impl WorkerLeaseTable {
             if let Some(rec) = st.resident.remove(&(owner.clone(), c.clone())) {
                 pending.push(rec.lease_id.clone());
                 st.unloading.entry(owner.clone()).or_default().insert(rec.lease_id.clone(), rec);
+            } else if let Some(u) = st.unloading.get(owner) {
+                pending.extend(u.values().filter(|r| &r.construction == c).map(|r| r.lease_id.clone()));
             }
         }
         pending
