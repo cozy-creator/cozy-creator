@@ -68,8 +68,8 @@ fn words(tool: &str) -> Vec<Word> {
 
 /// Identical words can request different guidance after the field rename.
 /// Namespace only the built-in keys whose meaning could actually change.
-pub(in crate::project) fn changed_meaning(tool: &str, inputs: &Value) -> bool {
-    (inputs.get("guidance").is_some() || inputs.get("guidance_scale").is_some()) && words(tool).iter().any(|word| word.ran)
+pub(in crate::project) fn changed_meaning(tool: &str, inputs: &Map<String, Value>) -> bool {
+    (inputs.contains_key("guidance") || inputs.contains_key("guidance_scale")) && words(tool).iter().any(|word| word.ran)
 }
 
 /// Keep shared defaults available to other tools without recording an inherited, retired
@@ -107,9 +107,7 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
             let inherited = defaults.and_then(|d| d.get(kind)).and_then(Value::as_object);
             migrate_box_word(held, &tool, &word, inherited, &mut warnings);
         }
-        if held.fields != before {
-            names.push(held.name.clone());
-        }
+        if held.fields != before { names.push(held.name.clone()); }
     }
     Boxes { after, names, warnings }
 }
@@ -208,9 +206,7 @@ fn restamps(keys: &mut Keys, folder: &Folder, before: &Written, boxes: &Boxes, l
 }
 
 fn restamp(keys: &Keys, name: &str, inputs: &mut String) {
-    if let Some(new) = keys.get(&name_key(name)).and_then(|asset| asset.get(inputs.as_str())) {
-        inputs.clone_from(new);
-    }
+    if let Some(new) = keys.get(&name_key(name)).and_then(|asset| asset.get(inputs.as_str())) { inputs.clone_from(new); }
 }
 
 /// Each queued render goes by its own migrated snapshot. Keep its id and frozen words.
@@ -246,9 +242,7 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
 fn due(folder: &Folder) -> Result<bool, Error> {
     if folder.reading_boxes(Written::current_vocab)? { return Ok(false); }
     let makes = folder.reading_lock(|lock| lock.makes.clone())?;
-    if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? {
-        return Ok(true);
-    }
+    if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? { return Ok(true); }
     let tools = folder.reading_boxes(box_tools)?;
     if folder.reading_lock(|lock| lock.assets.values().any(|held| {
         let tool = tool_of(&tools, &held.name);
@@ -262,9 +256,7 @@ fn due(folder: &Folder) -> Result<bool, Error> {
     }
     for ask in walk.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
         let snapshot = folder.asked(ask)?;
-        if !snapshot.current_vocab() && !migrate_boxes(&snapshot, &makes).names.is_empty() {
-            return Ok(true);
-        }
+        if !snapshot.current_vocab() && !migrate_boxes(&snapshot, &makes).names.is_empty() { return Ok(true); }
     }
     Ok(false)
 }

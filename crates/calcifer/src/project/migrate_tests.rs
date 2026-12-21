@@ -680,6 +680,9 @@ async fn takes_and_queued_renders_keep_what_ran() {
     assert_eq!(folder.seq(), seq);
     assert_eq!(folder.walk_now().unwrap().walk.asks[0].digest, asked_digest);
     assert_eq!(key_of(&folder), old_key);
+    let unready = Doc::load(&folder).unwrap();
+    let refusal = bind_box(&unready, &folder.lock().unwrap(), "cello", "kandinsky-6", "generate").err().unwrap();
+    assert_eq!(refusal.code, "request_migration_pending");
     folder.edit(|written| written.set("cello", &serde_json::Map::from_iter([("description".into(), json!("test"))])).map(drop)).unwrap();
     folder.update_walk(|walk| walk.walk.asks[1].digest.clone_from(&asked_digest)).unwrap();
     migrate::on_open(&folder).unwrap();

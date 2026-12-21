@@ -472,7 +472,7 @@ pub(crate) enum Tool {
 
 /// The project as Calcifer reads it: its boxes, what each reads, and in what order they can be made.
 pub(crate) struct Doc {
-    current_vocab: bool,
+    pub(super) current_vocab: bool,
     pub assets: Vec<Asset>,
     /// What each reads.
     pub upstream: Vec<Vec<usize>>,
@@ -1437,7 +1437,7 @@ impl Doc {
         );
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
-        if self.current_vocab && super::migrate::request_vocab::changed_meaning(&asset.target, &inputs) {
+        if self.current_vocab && inputs.as_object().is_some_and(|v| super::migrate::request_vocab::changed_meaning(&asset.target, v)) {
             own.insert("request_vocab".into(), json!(1));
         }
         own.insert("inputs".into(), inputs);
