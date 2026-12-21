@@ -38,10 +38,12 @@ pub use author::{
     run_tiled_2d,
 };
 pub use exec::{
-    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, CachedLoraWeightSource, CompiledPlan,
-    CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, ExecTarget,
-    GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
-    OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
+    CachedLoraWeightSource, CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec,
+    DeviceTensorId, DeviceTensorStore, EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding,
+    ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
+    OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode, StateSlot, StateSlotId,
+    execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

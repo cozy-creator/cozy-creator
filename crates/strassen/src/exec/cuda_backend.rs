@@ -31,7 +31,15 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::verify_schedule;
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan, gelu_erf};
+#[cfg(feature = "cuda")]
+use crate::exec::executor::export_bound_outputs;
+use crate::exec::executor::{
+    ExecBackend, ExecError, ExecOutput, execute_plan, execute_plan_with_bindings, gelu_erf,
+};
+use crate::exec::tensor_store::{
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
+    StateSlotId,
+};
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
@@ -123,6 +131,16 @@ pub struct LiveBackendStats {
     pub resident_pinned_bytes: u64,
     /// Current number of live captured CUDA Graphs retained in the multi-plan capture cache.
     pub captured_graph_count: u64,
+    /// Bytes transferred device-to-device (or intra-store resident copy on CPU) during the last run.
+    pub device_to_device_bytes_last_run: u64,
+    /// Bytes transferred host-to-device for graph inputs (and spill restores) during the last run.
+    pub host_to_device_input_bytes_last_run: u64,
+    /// Bytes transferred device-to-host for graph outputs during the last run.
+    pub device_to_host_output_bytes_last_run: u64,
+    /// Total bytes currently held resident in the backend's [`DeviceTensorStore`].
+    pub resident_tensor_bytes: u64,
+    /// Total bytes currently held spilled to accounted host storage in [`DeviceTensorStore`].
+    pub spilled_tensor_bytes: u64,
 }
 
 struct CpuStagedSlot {
@@ -302,13 +320,14 @@ pub struct LiveExecBackend {
     cpu_free_events: BTreeSet<EventId>,
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
+    tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
-    // Fields drop in declaration order. `DeviceBuf` records its final event on an engine
-    // stream, so release all CUDA state before dropping the last owner of those streams (`#5369`).
+    // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
+    // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
 }
 
@@ -348,6 +367,7 @@ impl LiveExecBackend {
             cpu_free_events: BTreeSet::new(),
             #[cfg(feature = "cuda")]
             cuda_state,
+            tensor_store: DeviceTensorStore::new(),
             allocations_at_ready: 0,
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
@@ -428,7 +448,90 @@ impl LiveExecBackend {
 
     #[inline]
     fn non_evictable_device_bytes(&self) -> u64 {
-        0
+        self.tensor_store.resident_tensor_bytes()
+    }
+
+    #[inline]
+    pub fn tensor_store(&self) -> &DeviceTensorStore {
+        &self.tensor_store
+    }
+
+    #[inline]
+    pub fn tensor_generation(&self) -> u64 {
+        self.tensor_store.generation()
+    }
+
+    fn sync_tensor_store_stats(&mut self) {
+        self.stats.resident_tensor_bytes = self.tensor_store.resident_tensor_bytes();
+        self.stats.spilled_tensor_bytes = self.tensor_store.spilled_tensor_bytes();
+    }
+
+    pub fn import_tensor(&mut self, desc: TensorDesc, bytes: &[u8]) -> Result<DeviceTensorId, ExecError> {
+        self.import_device_tensor(desc, bytes)
+    }
+
+    pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> Result<Vec<u8>, ExecError> {
+        self.readback_device_tensor(handle)
+    }
+
+    pub fn spill_tensor(&mut self, handle: &DeviceTensorId) -> Result<u64, ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("spill_tensor", handle.byte_len(), e))?;
+            let moved = self.tensor_store.spill_cuda(cuda, handle)?;
+            self.sync_tensor_store_stats();
+            return Ok(moved);
+        }
+        let moved = self.tensor_store.spill_cpu(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(moved)
+    }
+
+    pub fn retain_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        self.tensor_store.retain_tensor(handle)
+    }
+
+    pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        let remaining = self.tensor_store.release_tensor(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(remaining)
+    }
+
+    pub fn invalidate_tensor_generation(&mut self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+        }
+        let next_gen = self.tensor_store.invalidate_generation();
+        self.sync_tensor_store_stats();
+        next_gen
+    }
+
+    pub fn create_state(&mut self, initial: DeviceTensorId) -> Result<StateSlotId, ExecError> {
+        self.tensor_store.create_state(initial)
+    }
+
+    pub fn state_slot(&self, slot_id: StateSlotId) -> Result<StateSlot, ExecError> {
+        self.tensor_store.state_slot(slot_id)
+    }
+
+    pub fn commit_state(&mut self, slot_id: StateSlotId, next: DeviceTensorId) -> Result<StateSlot, ExecError> {
+        let slot = self.tensor_store.commit_state(slot_id, next)?;
+        self.sync_tensor_store_stats();
+        Ok(slot)
+    }
+
+    pub fn abort_state(&mut self, slot_id: StateSlotId, tentative_outputs: &[DeviceTensorId]) -> Result<StateSlot, ExecError> {
+        let slot = self.tensor_store.abort_state(slot_id, tentative_outputs)?;
+        self.sync_tensor_store_stats();
+        Ok(slot)
+    }
+
+    pub fn drop_state(&mut self, slot_id: StateSlotId) -> Result<(), ExecError> {
+        self.tensor_store.drop_state(slot_id)?;
+        self.sync_tensor_store_stats();
+        Ok(())
     }
 
     /// Access the underlying Strassen [`Engine`].
@@ -646,6 +749,39 @@ impl LiveExecBackend {
         }
     }
 
+    /// Execute `plan` with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s, using
+    /// CUDA Graph capture/replay when enabled and eligible, with zero host round-trips for
+    /// device-resident inputs and outputs (`cr-434` §6).
+    pub fn execute_plan_with_bindings(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<BoundExecOutput, ExecError> {
+        let eligible = self.config.enable_cuda_graphs
+            && self.engine.is_cuda()
+            && plan.residency_mode == ResidencyMode::FullResident
+            && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
+            && !plan
+                .schedule
+                .iter()
+                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
+
+        if !eligible {
+            return execute_plan_with_bindings(graph, plan, self, inputs, output_bindings);
+        }
+
+        #[cfg(feature = "cuda")]
+        {
+            self.execute_cuda_graphed_with_bindings(graph, plan, inputs, output_bindings, true)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            execute_plan_with_bindings(graph, plan, self, inputs, output_bindings)
+        }
+    }
+
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
         load_host_weight_from(&self.host_weights, self.weight_source.as_ref(), slot, key)
     }
@@ -666,12 +802,45 @@ impl LiveExecBackend {
         plan: &CompiledPlan,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<ExecOutput, ExecError> {
+        let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+            .iter()
+            .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+            .collect();
+        let bound_outputs = BTreeMap::new();
+        let out = self.execute_cuda_graphed_with_bindings(
+            graph,
+            plan,
+            &bound_inputs,
+            &bound_outputs,
+            false,
+        )?;
+        Ok(ExecOutput {
+            outputs: out.host_outputs,
+            residency_mode: out.residency_mode,
+            allocations_during_run: out.allocations_during_run,
+            check_receipt: out.check_receipt,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn execute_cuda_graphed_with_bindings(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+    ) -> Result<BoundExecOutput, ExecError> {
         let check_receipt = verify_schedule(graph, plan)?;
 
         for &inp_val in &graph.inputs {
-            let Some(bytes) = inputs.get(&inp_val) else {
+            let Some(input) = inputs.get(&inp_val) else {
                 return Err(ExecError::MissingInput(inp_val));
             };
+            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                context: format!("input {inp_val}"),
+                detail: "missing value descriptor".to_owned(),
+            })?;
             let slice = plan
                 .arena
                 .value_slices
@@ -680,25 +849,41 @@ impl LiveExecBackend {
                     context: format!("input {inp_val}"),
                     detail: "missing planned arena slice".to_owned(),
                 })?;
-            let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "slice length exceeds usize".to_owned(),
-            })?;
-            if bytes.len() != expected {
-                return Err(ExecError::ByteLengthMismatch {
-                    context: format!("input {inp_val}"),
-                    expected,
-                    actual: bytes.len(),
-                });
+            match input {
+                ExecInput::Host(bytes) => {
+                    let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "slice length exceeds usize".to_owned(),
+                    })?;
+                    if bytes.len() != expected {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("input {inp_val}"),
+                            expected,
+                            actual: bytes.len(),
+                        });
+                    }
+                }
+                ExecInput::Device(handle) => {
+                    self.validate_device_input(desc, slice.len, handle)?;
+                }
             }
         }
 
+        self.begin_run_telemetry();
         self.prepare(graph, plan)?;
 
         for &inp_val in &graph.inputs {
-            let bytes = &inputs[&inp_val];
             let slice = &plan.arena.value_slices[&inp_val];
-            self.write_input(slice, bytes)?;
+            match &inputs[&inp_val] {
+                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Device(handle) => {
+                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing value descriptor".to_owned(),
+                    })?;
+                    self.copy_device_input(slice, desc, handle)?;
+                }
+            }
         }
 
         let allocs_before = self.allocations_since_ready();
@@ -866,21 +1051,13 @@ impl LiveExecBackend {
             return Err(ExecError::UnplannedAllocation { count: unplanned });
         }
 
-        let mut outputs = BTreeMap::new();
-        for out_val in graph.unique_outputs() {
-            let slice = plan
-                .arena
-                .value_slices
-                .get(&out_val)
-                .ok_or_else(|| ExecError::Backend {
-                    context: format!("output {out_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                })?;
-            outputs.insert(out_val, self.read_output(slice)?);
-        }
+        let (host_outputs, device_outputs, ordered_outputs) =
+            export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
 
-        Ok(ExecOutput {
-            outputs,
+        Ok(BoundExecOutput {
+            ordered_outputs,
+            host_outputs,
+            device_outputs,
             residency_mode: plan.residency_mode,
             allocations_during_run: unplanned,
             check_receipt,
@@ -1561,9 +1738,14 @@ impl ExecBackend for LiveExecBackend {
                 context: "write_input".to_owned(),
                 detail: "CUDA arena not allocated".to_owned(),
             })?;
-            return arena
+            arena
                 .upload_at_sync(off, bytes, cuda.compute_stream())
-                .map_err(|e| map_strassen_err("write_input", len as u64, e));
+                .map_err(|e| map_strassen_err("write_input", len as u64, e))?;
+            self.stats.host_to_device_input_bytes_last_run = self
+                .stats
+                .host_to_device_input_bytes_last_run
+                .saturating_add(len as u64);
+            return Ok(());
         }
 
         let dst = self
@@ -1574,6 +1756,10 @@ impl ExecBackend for LiveExecBackend {
                 detail: "slice out of arena bounds".to_owned(),
             })?;
         dst.copy_from_slice(bytes);
+        self.stats.host_to_device_input_bytes_last_run = self
+            .stats
+            .host_to_device_input_bytes_last_run
+            .saturating_add(len as u64);
         Ok(())
     }
 
@@ -1953,6 +2139,177 @@ impl LiveExecBackend {
         self.stats.captured_graph_count = 0;
         self.stats.drain_count = self.stats.drain_count.saturating_add(1);
     }
+
+    fn begin_run_telemetry(&mut self) {
+        self.stats.device_to_device_bytes_last_run = 0;
+        self.stats.host_to_device_input_bytes_last_run = 0;
+        self.stats.device_to_host_output_bytes_last_run = 0;
+        self.sync_tensor_store_stats();
+    }
+
+    fn record_host_output_readback(&mut self, bytes: u64) {
+        self.stats.device_to_host_output_bytes_last_run = self
+            .stats
+            .device_to_host_output_bytes_last_run
+            .saturating_add(bytes);
+    }
+
+    fn validate_device_input(
+        &self,
+        expected_desc: &TensorDesc,
+        expected_bytes: u64,
+        handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        self.tensor_store.validate_handle(
+            handle,
+            Some(expected_desc),
+            Some(expected_bytes),
+            "device_input",
+        )
+    }
+
+    fn copy_device_input(&mut self, slice: &ArenaSlice, expected_desc: &TensorDesc, handle: &DeviceTensorId) -> Result<(), ExecError> {
+        let (off, len) = slice_bounds(slice, "copy_device_input")?;
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("copy_device_input", len as u64, e))?;
+            let dst_ptr = if len == 0 { 0 } else { cuda_arena_ptr(self.cuda_state.as_ref(), off, "copy_device_input")? };
+            let (restored_h2d, dtod) = self.tensor_store.copy_to_cuda_arena(cuda, handle, expected_desc, dst_ptr, len)?;
+            self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(restored_h2d);
+            self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(dtod);
+            self.sync_tensor_store_stats();
+            return Ok(());
+        }
+        let (bytes, restored_h2d) = self.tensor_store.read_cpu_or_restore(handle, expected_desc)?;
+        if bytes.len() != len {
+            return Err(ExecError::ByteLengthMismatch { context: "copy_device_input".to_owned(), expected: len, actual: bytes.len() });
+        }
+        let dst = self.cpu_arena.get_mut(off..off + len).ok_or_else(|| ExecError::Backend {
+            context: "copy_device_input".to_owned(),
+            detail: "slice out of arena bounds".to_owned(),
+        })?;
+        dst.copy_from_slice(&bytes);
+        self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(restored_h2d);
+        self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+        self.sync_tensor_store_stats();
+        Ok(())
+    }
+
+    fn retain_device_output(&mut self, slice: &ArenaSlice, desc: &TensorDesc) -> Result<DeviceTensorId, ExecError> {
+        let (off, len) = slice_bounds(slice, "retain_device_output")?;
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("retain_device_output", len as u64, e))?;
+            let alloc_len = if len == 0 { 0 } else { len.max(256) };
+            let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
+                .map_err(|e| map_strassen_err("retain_device_output_alloc", alloc_len as u64, e))?;
+            if len > 0 {
+                let src_ptr = cuda_arena_ptr(self.cuda_state.as_ref(), off, "retain_device_output")?;
+                cuda.dtod_async(buf.ptr(), src_ptr, len).map_err(|e| map_strassen_err("retain_device_output_dtod", len as u64, e))?;
+                cuda.sync_compute_stream().map_err(|e| map_strassen_err("retain_device_output_sync", len as u64, e))?;
+            }
+            let handle = self.tensor_store.insert_cuda_device(desc.clone(), buf, len as u64)?;
+            self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
+            self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+            self.sync_tensor_store_stats();
+            return Ok(handle);
+        }
+        let src = self.cpu_arena.get(off..off + len).ok_or_else(|| ExecError::Backend {
+            context: "retain_device_output".to_owned(),
+            detail: "slice out of arena bounds".to_owned(),
+        })?;
+        let handle = self.tensor_store.insert_cpu_resident(desc.clone(), src.to_vec())?;
+        self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+        self.sync_tensor_store_stats();
+        Ok(handle)
+    }
+
+    fn retain_device_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        self.tensor_store.retain_tensor(handle)
+    }
+
+    fn release_device_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        let remaining = self.tensor_store.release_tensor(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(remaining)
+    }
+
+    fn readback_device_tensor(&mut self, handle: &DeviceTensorId) -> Result<Vec<u8>, ExecError> {
+        let (out, was_resident) = {
+            #[cfg(feature = "cuda")]
+            if self.engine.is_cuda() {
+                let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("readback_tensor", handle.byte_len(), e))?;
+                self.tensor_store.readback_cuda(cuda, handle)?
+            } else {
+                self.tensor_store.readback_cpu(handle)?
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                self.tensor_store.readback_cpu(handle)?
+            }
+        };
+        if was_resident {
+            self.stats.device_to_host_output_bytes_last_run =
+                self.stats.device_to_host_output_bytes_last_run.saturating_add(out.len() as u64);
+        }
+        Ok(out)
+    }
+
+    fn import_device_tensor(&mut self, desc: TensorDesc, bytes: &[u8]) -> Result<DeviceTensorId, ExecError> {
+        let declared = desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
+            context: "import_tensor".to_owned(),
+            detail: e.to_string(),
+        })?;
+        if bytes.len() as u64 != declared {
+            return Err(ExecError::ByteLengthMismatch {
+                context: "import_tensor".to_owned(),
+                expected: usize::try_from(declared).unwrap_or(usize::MAX),
+                actual: bytes.len(),
+            });
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("import_tensor", declared, e))?;
+            let alloc_len = if bytes.is_empty() { 0 } else { bytes.len().max(256) };
+            let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
+                .map_err(|e| map_strassen_err("import_tensor_alloc", alloc_len as u64, e))?;
+            if !bytes.is_empty() {
+                buf.upload_sync(bytes, cuda.compute_stream()).map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+            }
+            let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
+            self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
+            self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(declared);
+            self.sync_tensor_store_stats();
+            return Ok(handle);
+        }
+        let handle = self.tensor_store.insert_cpu_resident(desc, bytes.to_vec())?;
+        self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(declared);
+        self.sync_tensor_store_stats();
+        Ok(handle)
+    }
+}
+
+fn slice_bounds(slice: &ArenaSlice, ctx: &str) -> Result<(usize, usize), ExecError> {
+    let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
+        context: ctx.to_owned(),
+        detail: "slice offset exceeds usize".to_owned(),
+    })?;
+    let len = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
+        context: ctx.to_owned(),
+        detail: "slice len exceeds usize".to_owned(),
+    })?;
+    Ok((off, len))
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_arena_ptr(state: Option<&CudaExecState>, off: usize, ctx: &str) -> Result<CuDevicePtr, ExecError> {
+    let arena = state
+        .and_then(|s| s.arena.as_ref())
+        .ok_or_else(|| ExecError::Backend {
+            context: ctx.to_owned(),
+            detail: "CUDA arena not allocated".to_owned(),
+        })?;
+    arena.ptr_at(off).map_err(|e| map_strassen_err(ctx, 0, e))
 }
 
 // ============================================================================

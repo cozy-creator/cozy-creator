@@ -25,6 +25,9 @@ use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
     tiled_tensor_desc,
 };
+use crate::exec::tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
+};
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 /// Typed execution failure surface.
@@ -75,6 +78,15 @@ pub enum ExecError {
         actual_target: ExecTarget,
         detail: String,
     },
+    #[error("tensor value {tensor_id} (gen {handle_generation}) lost: {reason}")]
+    ValueLost {
+        tensor_id: u64,
+        handle_generation: u64,
+        live_generation: u64,
+        reason: String,
+    },
+    #[error("invalid tensor binding at {context}: {detail}")]
+    InvalidTensorBinding { context: String, detail: String },
 }
 
 /// Output bytes and execution receipt returned by [`execute_plan`].
@@ -167,6 +179,62 @@ pub trait ExecBackend {
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_and_release_ephemeral();
     }
+
+    fn begin_run_telemetry(&mut self) {}
+    fn record_host_output_readback(&mut self, _bytes: u64) {}
+
+    fn validate_device_input(
+        &self,
+        _expected_desc: &TensorDesc,
+        _expected_bytes: u64,
+        _handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        unsupported_device_tensors("validate_device_input")
+    }
+
+    fn copy_device_input(
+        &mut self,
+        _slice: &ArenaSlice,
+        _expected_desc: &TensorDesc,
+        _handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        unsupported_device_tensors("copy_device_input")
+    }
+
+    fn retain_device_output(
+        &mut self,
+        _slice: &ArenaSlice,
+        _desc: &TensorDesc,
+    ) -> Result<DeviceTensorId, ExecError> {
+        unsupported_device_tensors("retain_device_output")
+    }
+
+    fn retain_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        unsupported_device_tensors("retain_device_tensor")
+    }
+
+    fn release_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        unsupported_device_tensors("release_device_tensor")
+    }
+
+    fn readback_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<Vec<u8>, ExecError> {
+        unsupported_device_tensors("readback_device_tensor")
+    }
+
+    fn import_device_tensor(
+        &mut self,
+        _desc: TensorDesc,
+        _bytes: &[u8],
+    ) -> Result<DeviceTensorId, ExecError> {
+        unsupported_device_tensors("import_device_tensor")
+    }
+}
+
+fn unsupported_device_tensors<T>(context: &str) -> Result<T, ExecError> {
+    Err(ExecError::Backend {
+        context: context.to_owned(),
+        detail: "backend does not support device-resident tensors".to_owned(),
+    })
 }
 
 /// Execute a single [`CompiledPlan`] after verifying its two-stream schedule, asserting zero
@@ -177,20 +245,56 @@ pub fn execute_plan<B: ExecBackend>(
     backend: &mut B,
     inputs: &BTreeMap<ValId, Vec<u8>>,
 ) -> Result<ExecOutput, ExecError> {
+    let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+        .iter()
+        .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+        .collect();
+    let bound_outputs = BTreeMap::new();
+    let out = execute_plan_inner(graph, plan, backend, &bound_inputs, &bound_outputs, false)?;
+    Ok(ExecOutput {
+        outputs: out.host_outputs,
+        residency_mode: out.residency_mode,
+        allocations_during_run: out.allocations_during_run,
+        check_receipt: out.check_receipt,
+    })
+}
+
+/// Execute a single [`CompiledPlan`] accepting mixed host and backend-owned device inputs
+/// ([`ExecInput`]) and retaining requested outputs directly on device ([`ExecOutputBinding`])
+/// with zero per-step host round-trips and repeated-output alias refcounting (`cr-434` §6).
+pub fn execute_plan_with_bindings<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+) -> Result<BoundExecOutput, ExecError> {
+    execute_plan_inner(graph, plan, backend, inputs, output_bindings, true)
+}
+
+fn execute_plan_inner<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    build_ordered: bool,
+) -> Result<BoundExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
     let check_receipt = verify_schedule(graph, plan)?;
 
-    // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
+    // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
+    //    before prepare() mutates warm backend state.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
-        let Some(bytes) = inputs.get(&inp_val) else {
+        let Some(input) = inputs.get(&inp_val) else {
             return Err(ExecError::MissingInput(inp_val));
         };
+        let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+            context: format!("input {inp_val}"),
+            detail: "missing value descriptor".to_owned(),
+        })?;
         let expected_u64 = if is_tiled {
-            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "missing value descriptor".to_owned(),
-            })?;
             desc.byte_len().map_err(|e| ExecError::Backend {
                 context: format!("input {inp_val}"),
                 detail: e.to_string(),
@@ -204,25 +308,39 @@ pub fn execute_plan<B: ExecBackend>(
             })?;
             slice.len
         };
-        let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
-            context: format!("input {inp_val}"),
-            detail: "input length exceeds usize".to_owned(),
-        })?;
-        if bytes.len() != expected {
-            return Err(ExecError::ByteLengthMismatch {
-                context: format!("input {inp_val}"),
-                expected,
-                actual: bytes.len(),
-            });
+        match input {
+            ExecInput::Host(bytes) => {
+                let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
+                    context: format!("input {inp_val}"),
+                    detail: "input length exceeds usize".to_owned(),
+                })?;
+                if bytes.len() != expected {
+                    return Err(ExecError::ByteLengthMismatch {
+                        context: format!("input {inp_val}"),
+                        expected,
+                        actual: bytes.len(),
+                    });
+                }
+            }
+            ExecInput::Device(handle) => {
+                backend.validate_device_input(desc, expected_u64, handle)?;
+            }
         }
     }
 
-    // 3. Provision physical backing (`Preparing -> Ready`).
+    // 3. Reset per-run transfer counters and provision physical backing (`Preparing -> Ready`).
+    backend.begin_run_telemetry();
     backend.prepare(graph, plan)?;
 
-    // 4. Upload external inputs (untiled) OR pre-allocate host output buffers (physically tiled).
+    // 4. Bind external inputs (untiled: direct H2D or DtoD) OR prepare tiled host views.
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
+    let mut tiled_device_inputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
+        for &inp_val in &graph.inputs {
+            if let ExecInput::Device(handle) = &inputs[&inp_val] {
+                tiled_device_inputs.insert(inp_val, backend.readback_device_tensor(handle)?);
+            }
+        }
         for out_val in graph.unique_outputs() {
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
@@ -240,9 +358,17 @@ pub fn execute_plan<B: ExecBackend>(
         }
     } else {
         for &inp_val in &graph.inputs {
-            let bytes = &inputs[&inp_val];
             let slice = &plan.arena.value_slices[&inp_val];
-            backend.write_input(slice, bytes)?;
+            match &inputs[&inp_val] {
+                ExecInput::Host(bytes) => backend.write_input(slice, bytes)?,
+                ExecInput::Device(handle) => {
+                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing value descriptor".to_owned(),
+                    })?;
+                    backend.copy_device_input(slice, desc, handle)?;
+                }
+            }
         }
     }
 
@@ -274,7 +400,13 @@ pub fn execute_plan<B: ExecBackend>(
                 ..
             } => {
                 active_tile = Some(*tile);
-                let host = inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))?;
+                let host: &[u8] = match inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))? {
+                    ExecInput::Host(bytes) => bytes,
+                    ExecInput::Device(_) => tiled_device_inputs
+                        .get(val_id)
+                        .map(Vec::as_slice)
+                        .ok_or(ExecError::MissingInput(*val_id))?,
+                };
                 let start = usize::try_from(*host_byte_offset).map_err(|_| ExecError::Backend {
                     context: format!("TileInputRead({val_id})"),
                     detail: "host_byte_offset exceeds usize".to_owned(),
@@ -381,6 +513,7 @@ pub fn execute_plan<B: ExecBackend>(
                 ..
             } => {
                 let chunk = backend.read_output(slice)?;
+                backend.record_host_output_readback(chunk.len() as u64);
                 let dst_buf = tiled_outputs.get_mut(val_id).ok_or_else(|| ExecError::Backend {
                     context: format!("TileOutputWrite({val_id})"),
                     detail: "missing pre-allocated tiled host output buffer".to_owned(),
@@ -420,29 +553,138 @@ pub fn execute_plan<B: ExecBackend>(
         return Err(ExecError::UnplannedAllocation { count: unplanned });
     }
 
-    // 6. Read declared graph outputs from their planned arena slices (or tiled host output map).
-    let outputs = if is_tiled {
-        tiled_outputs
-    } else {
-        let mut out = BTreeMap::new();
-        for out_val in graph.unique_outputs() {
-            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
-                ExecError::Backend {
-                    context: format!("output {out_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                }
-            })?;
-            out.insert(out_val, backend.read_output(slice)?);
-        }
-        out
-    };
+    // 6. Export declared graph outputs into host buffers and/or backend-owned device storage.
+    let (host_outputs, device_outputs, ordered_outputs) = export_bound_outputs(
+        graph,
+        plan,
+        backend,
+        output_bindings,
+        is_tiled.then_some(tiled_outputs),
+        build_ordered,
+    )?;
 
-    Ok(ExecOutput {
-        outputs,
+    Ok(BoundExecOutput {
+        ordered_outputs,
+        host_outputs,
+        device_outputs,
         residency_mode: plan.residency_mode,
         allocations_during_run: unplanned,
         check_receipt,
     })
+}
+
+pub(crate) fn export_bound_outputs<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    mut tiled_outputs: Option<BTreeMap<ValId, Vec<u8>>>,
+    build_ordered: bool,
+) -> Result<
+    (
+        BTreeMap<ValId, Vec<u8>>,
+        BTreeMap<ValId, DeviceTensorId>,
+        Vec<BoundOutputValue>,
+    ),
+    ExecError,
+> {
+    let mut host_outputs = BTreeMap::new();
+    let mut device_outputs = BTreeMap::new();
+    let mut ordered_outputs = if build_ordered {
+        Vec::with_capacity(graph.outputs.len())
+    } else {
+        Vec::new()
+    };
+
+    let res: Result<(), ExecError> = (|| {
+        for out_val in graph.unique_outputs() {
+            let binding = output_bindings
+                .get(&out_val)
+                .copied()
+                .unwrap_or(ExecOutputBinding::Host);
+            let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
+                context: format!("output {out_val}"),
+                detail: "missing value descriptor".to_owned(),
+            })?;
+            match binding {
+                ExecOutputBinding::Host => {
+                    let bytes = if let Some(ref mut tiled) = tiled_outputs {
+                        tiled.remove(&out_val).ok_or_else(|| ExecError::Backend {
+                            context: format!("output {out_val}"),
+                            detail: "missing tiled output buffer".to_owned(),
+                        })?
+                    } else {
+                        let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("output {out_val}"),
+                                detail: "missing planned arena slice".to_owned(),
+                            }
+                        })?;
+                        let b = backend.read_output(slice)?;
+                        backend.record_host_output_readback(b.len() as u64);
+                        b
+                    };
+                    host_outputs.insert(out_val, bytes);
+                }
+                ExecOutputBinding::Device => {
+                    let handle = if let Some(ref mut tiled) = tiled_outputs {
+                        let bytes = tiled.remove(&out_val).ok_or_else(|| ExecError::Backend {
+                            context: format!("output {out_val}"),
+                            detail: "missing tiled output buffer".to_owned(),
+                        })?;
+                        backend.import_device_tensor(desc.clone(), &bytes)?
+                    } else {
+                        let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("output {out_val}"),
+                                detail: "missing planned arena slice".to_owned(),
+                            }
+                        })?;
+                        backend.retain_device_output(slice, desc)?
+                    };
+                    device_outputs.insert(out_val, handle);
+                }
+            }
+        }
+
+        if build_ordered {
+            let mut seen_device = BTreeSet::new();
+            for &out_val in &graph.outputs {
+                if let Some(handle) = device_outputs.get(&out_val) {
+                    if !seen_device.insert(out_val) {
+                        backend.retain_device_tensor(handle)?;
+                    }
+                    ordered_outputs.push(BoundOutputValue::Device(handle.clone()));
+                } else if let Some(bytes) = host_outputs.get(&out_val) {
+                    ordered_outputs.push(BoundOutputValue::Host(bytes.clone()));
+                } else {
+                    return Err(ExecError::Backend {
+                        context: format!("output {out_val}"),
+                        detail: "missing exported output".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for item in &ordered_outputs {
+            if let BoundOutputValue::Device(h) = item {
+                *counts.entry(h.id()).or_insert(0) += 1;
+            }
+        }
+        for handle in device_outputs.values() {
+            let n = counts.get(&handle.id()).copied().unwrap_or(1);
+            for _ in 0..n {
+                let _ = backend.release_device_tensor(handle);
+            }
+        }
+        return Err(err);
+    }
+
+    Ok((host_outputs, device_outputs, ordered_outputs))
 }
 
 /// Outcome of one tier attempt in [`OomStepDownRunner`].
@@ -485,11 +727,49 @@ impl OomStepDownRunner {
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+            .iter()
+            .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+            .collect();
+        let (out, receipt) =
+            Self::run_inner(graph, ladder, backend, &bound_inputs, &BTreeMap::new(), false)?;
+        Ok((
+            ExecOutput {
+                outputs: out.host_outputs,
+                residency_mode: out.residency_mode,
+                allocations_during_run: out.allocations_during_run,
+                check_receipt: out.check_receipt,
+            },
+            receipt,
+        ))
+    }
+
+    /// Execute `ladder` with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s,
+    /// stepping down cleanly on [`ExecError::OutOfMemory`] while preserving surviving
+    /// device-resident tensors across retries (`cr-434` §6 & §7).
+    pub fn run_with_bindings<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        Self::run_inner(graph, ladder, backend, inputs, output_bindings, true)
+    }
+
+    fn run_inner<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
 
         for (tier_index, plan) in ladder.plans.iter().enumerate() {
-            match execute_plan(graph, plan, backend, inputs) {
+            match execute_plan_inner(graph, plan, backend, inputs, output_bindings, build_ordered) {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -497,13 +777,15 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::Succeeded,
                     });
-                    let receipt = StepDownReceipt {
-                        winning_tier_index: tier_index,
-                        winning_mode: plan.residency_mode,
-                        step_downs: tier_index,
-                        attempts,
-                    };
-                    return Ok((output, receipt));
+                    return Ok((
+                        output,
+                        StepDownReceipt {
+                            winning_tier_index: tier_index,
+                            winning_mode: plan.residency_mode,
+                            step_downs: tier_index,
+                            attempts,
+                        },
+                    ));
                 }
                 Err(ExecError::OutOfMemory {
                     location,
