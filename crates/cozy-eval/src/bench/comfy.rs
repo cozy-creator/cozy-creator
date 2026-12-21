@@ -2371,6 +2371,7 @@ mod tests {
             duration_s: None,
             expect_audio: false,
             is_human: false,
+            identity_subjects: Default::default(),
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),

@@ -436,6 +436,9 @@ pub struct EvalItem {
     /// Whether the subject is a human (enables FaceID evaluation).
     #[serde(default)]
     pub is_human: bool,
+    /// Identity label per reference. Repeat a name for alternate views. Null excludes a donor.
+    #[serde(default, skip_serializing_if = "crate::metrics::identity::IdentitySubjects::unspecified")]
+    pub identity_subjects: crate::metrics::identity::IdentitySubjects,
     /// Whether the prompt requests a scene/background/style change (arms verbatim-copy guard).
     #[serde(default)]
     pub expect_scene_change: bool,
@@ -744,6 +747,7 @@ impl BenchmarkSuite {
                     item.id, self.suite_name
                 )));
             }
+            item.identity_subjects.validate(&item.id, item.is_human, item.all_reference_paths().len())?;
             if item.prompt.trim().is_empty() {
                 return Err(EvalError::Manifest(format!(
                     "item `{}` has an empty prompt",

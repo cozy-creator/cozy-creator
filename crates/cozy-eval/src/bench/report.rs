@@ -42,7 +42,7 @@ use crate::metrics::ssim::{
 };
 use crate::metrics::video::{
     VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome,
-    compute_video_face_id_report_multi_ref, compute_video_motion_amplitude, extract_video_data,
+    compute_video_motion_amplitude, extract_video_data,
 };
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
@@ -212,7 +212,11 @@ pub fn score_record_if_needed(
     }
 
     let is_video = rec.media_kind.eq_ignore_ascii_case("video");
-    let is_human_case = case.is_some_and(|c| c.is_human);
+    let identity = case.filter(|c| c.identity_subjects.applies(c.is_human));
+    if let Some(c) = identity {
+        c.identity_subjects.check_scorer(&c.id, scorers.face_id.is_some())?;
+    }
+    let is_human_case = identity.is_some();
     if is_video && scorers.vlm_judge.is_none() && !(is_human_case && scorers.face_id.is_some()) {
         return Ok(None);
     }
@@ -312,8 +316,7 @@ pub fn score_record_if_needed(
     // Native VLM judging + 16-frame multi-ref FaceID & motion check for video blobs.
     if is_video {
         let mut score = BenchEvalScore::default();
-        let is_human = case.is_some_and(|c| c.is_human);
-        if is_human
+        if let Some(c) = identity
             && let Some(ref face) = scorers.face_id
         {
             let vcfg = VideoEvalConfig {
@@ -328,7 +331,7 @@ pub fn score_record_if_needed(
                     let motion = compute_video_motion_amplitude(&vdata.keyframes)?;
                     (motion.motion_amplitude, motion.is_static_video)
                 } else {
-                    let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
+                    let vf = c.identity_subjects.score_video(face, &ref_imgs, &vdata.keyframes)?;
                     if let Some(reason) = vf.error {
                         return Err(EvalError::Metric(format!("{}: {reason}", rec.cache_key)));
                     }
@@ -338,6 +341,9 @@ pub fn score_record_if_needed(
                     score.face_id = target.similarity;
                     if target.status == crate::metrics::face_id::FaceIdStatus::MissingFaceInOutput {
                         score.failure_flags.push("missing_face".into());
+                        if c.identity_subjects.required() {
+                            score.failure_flags.push("required_identity_missing".into());
+                        }
                     }
                     score.face_detection_coverage = Some(vf.face_detection_coverage);
                     if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
@@ -375,6 +381,7 @@ pub fn score_record_if_needed(
                         duration_s: None,
                         expect_audio: false,
                         is_human: false,
+                        identity_subjects: Default::default(),
                         expect_scene_change: false,
                         expected_text: Vec::new(),
                         expected_outputs: Vec::new(),
@@ -466,14 +473,16 @@ pub fn score_record_if_needed(
                 }
             }
         }
-        let is_human = case.is_some_and(|c| c.is_human);
-        if is_human
+        if let Some(c) = identity
             && let Some(ref face) = scorers.face_id
         {
-            let fid = face.score_multi_ref(&ref_imgs, &out_img);
+            let fid = c.identity_subjects.score_image(face, &ref_imgs, &out_img)?;
             score.face_id = fid.similarity.map(round4);
             if fid.status == crate::metrics::face_id::FaceIdStatus::MissingFaceInOutput {
                 score.failure_flags.push("missing_face".into());
+                if c.identity_subjects.required() {
+                    score.failure_flags.push("required_identity_missing".into());
+                }
             }
         }
         if let Some(ref clip) = scorers.clip {
@@ -582,6 +591,7 @@ pub fn score_record_if_needed(
                     duration_s: None,
                     expect_audio: false,
                     is_human: false,
+                    identity_subjects: Default::default(),
                     expect_scene_change: false,
                     expected_text: Vec::new(),
                     expected_outputs: Vec::new(),
@@ -883,7 +893,7 @@ pub fn compute_kernel_ref_comparison(
 /// A blank or verbatim-copied render never exercised the model, so nothing can be compared
 /// against it. Motion heuristics and a VLM's copy suspicion remain diagnostics.
 fn hard_failure(score: &BenchEvalScore) -> bool {
-    score.verbatim_input_copy || score.failure_flags.iter().any(|f| f == "degenerate_signal")
+    score.verbatim_input_copy || score.failure_flags.iter().any(|f| matches!(f.as_str(), "degenerate_signal" | "required_identity_missing"))
 }
 
 /// The scorer emits `missing_face` only for identity cases with references and FaceID.
@@ -905,6 +915,11 @@ pub fn generate_report(
     cfg: &BenchReportConfig,
     scorers: &BenchScorers,
 ) -> Result<GeneratedReportSummary> {
+    if !cfg.skip_eval {
+        for case in &cfg.cases {
+            case.identity_subjects.check_scorer(&case.id, scorers.face_id.is_some())?;
+        }
+    }
     let assets_dir = out_dir.join("assets");
     fs::create_dir_all(&assets_dir)?;
 
@@ -1343,7 +1358,7 @@ pub fn generate_report(
         });
 
         let scoring_incomplete = |rec: &CacheRecord| {
-            let face_required = scorers.face_id.is_some() && case_map.get(case_id).is_some_and(|c| c.is_human);
+            let face_required = scorers.face_id.is_some() && case_map.get(case_id).is_some_and(|c| c.identity_subjects.applies(c.is_human));
             !cfg.skip_eval && (scorers.vlm_judge.is_some() || !rec.media_kind.eq_ignore_ascii_case("video") || face_required)
                 && !eval_by_record_key.contains_key(&rec.cache_key)
         };
@@ -2425,6 +2440,7 @@ mod tests {
             duration_s: None,
             expect_audio: false,
             is_human: false,
+            identity_subjects: Default::default(),
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: vec![expected_path.to_string_lossy().into_owned()],

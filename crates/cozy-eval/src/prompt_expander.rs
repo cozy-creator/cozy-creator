@@ -1189,6 +1189,7 @@ impl PromptExpanderItem {
             audio_prompt: None,
             seed: Some(self.seed),
             is_human: self.is_human,
+            identity_subjects: Default::default(),
             expect_scene_change: self.expect_scene_change,
             diagnostic_priority: false,
             expected_checks: self.expected_checks.clone(),

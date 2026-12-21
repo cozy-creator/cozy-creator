@@ -597,20 +597,28 @@ pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
     anchor_refs: &[RgbImage],
     scorer: &FaceIdScorer<D, E>,
 ) -> VideoFaceIdReport {
+    let (refs, targets) = if anchor_refs.is_empty() {
+        frames.split_at(1.min(frames.len()))
+    } else {
+        (anchor_refs, frames)
+    };
+    measure_identity(frames, targets, !anchor_refs.is_empty(), |frame| {
+        Ok(scorer.score_multi_ref(refs, frame))
+    })
+}
+
+pub(super) fn measure_identity(
+    frames: &[RgbImage],
+    targets: &[RgbImage],
+    anchored: bool,
+    score_frame: impl Fn(&RgbImage) -> Result<FaceIdScore>,
+) -> VideoFaceIdReport {
     let motion = compute_video_motion_amplitude(frames).ok();
     let motion_amplitude = motion.as_ref().map_or(0.0, |m| m.motion_amplitude);
     let is_static_video = motion.as_ref().is_none_or(|m| m.is_static_video);
     let incomplete = |reason| VideoFaceIdReport {
         error: Some(reason),
         ..empty_video_face_id_report(motion_amplitude, is_static_video)
-    };
-    let anchored = !anchor_refs.is_empty();
-    let (refs, targets) = if anchored {
-        (anchor_refs, frames)
-    } else if let Some((first, rest)) = frames.split_first() {
-        (std::slice::from_ref(first), rest)
-    } else {
-        return incomplete("no video frames".to_owned());
     };
     if targets.is_empty() {
         return incomplete("no target frames for identity".to_owned());
@@ -621,7 +629,10 @@ pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
     let mut expected_faces = None;
     let mut matched_faces = 0usize;
     for (i, frame) in targets.iter().enumerate() {
-        let score = scorer.score_multi_ref(refs, frame);
+        let score = match score_frame(frame) {
+            Ok(score) => score,
+            Err(error) => return incomplete(format!("sample {i}: {error}")),
+        };
         match score.status {
             FaceIdStatus::Error(reason) => return incomplete(format!("sample {i}: {reason}")),
             FaceIdStatus::MissingFaceInRef => {

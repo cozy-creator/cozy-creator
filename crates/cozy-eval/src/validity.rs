@@ -200,6 +200,8 @@ pub enum FailureFlag {
     VerbatimCopy,
     /// Human portrait prompt produced an image with no detectable face.
     MissingFace,
+    /// An explicitly named person was missing or could not be evaluated.
+    RequiredIdentityMissing,
     /// Detected face cosine similarity fell below the configured minimum threshold.
     LowIdentity,
     /// VIEScore Semantic Consistency (`SC`) fell below the configured floor.
@@ -235,6 +237,9 @@ pub struct ItemEvalScore {
     pub category: String,
     #[serde(default)]
     pub is_human: bool,
+    /// The dataset explicitly named at least one required identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_required: bool,
     #[serde(default)]
     pub expect_scene_change: bool,
     #[serde(default)]
@@ -368,6 +373,13 @@ impl ItemEvalScore {
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
         if cp_vlm || self.extra_metrics.get("verbatim_input_copy") == Some(&1.0) {
             flags.insert(FailureFlag::VerbatimCopy);
+        }
+        if self.identity_required && !self.face_id.as_ref().is_some_and(|score| {
+            score.status == FaceIdStatus::Scored
+                && score.ref_faces_detected > 0
+                && score.similarity.is_some_and(f64::is_finite)
+        }) {
+            flags.insert(FailureFlag::RequiredIdentityMissing);
         }
         if self.is_human
             && let Some(ref fid) = self.face_id
@@ -1204,6 +1216,13 @@ pub fn evaluate_gate(
                 any_fail = true;
                 reasons.push(format!("{model}: {count} video item(s) with {reason}"));
             }
+        }
+
+        if let Some(&count) = agg.flag_counts.get(&FailureFlag::RequiredIdentityMissing)
+            && count != 0
+        {
+            any_fail = true;
+            reasons.push(format!("{model}: {count} items missing required identity evidence"));
         }
 
         let frozen_count = agg

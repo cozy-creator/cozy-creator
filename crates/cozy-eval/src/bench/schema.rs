@@ -408,6 +408,9 @@ pub struct PromptCase {
     /// Whether the scene centers on human face identity (enables FaceID evaluation).
     #[serde(default)]
     pub is_human: bool,
+    /// Identity label per reference. Repeat a name for alternate views. Null excludes a donor.
+    #[serde(default, skip_serializing_if = "crate::metrics::identity::IdentitySubjects::unspecified")]
+    pub identity_subjects: crate::metrics::identity::IdentitySubjects,
     /// Whether an edit/reference scene intentionally transforms background/lighting.
     #[serde(default)]
     pub expect_scene_change: bool,
@@ -502,6 +505,7 @@ impl PromptCase {
             audio_prompt: None,
             seed: Some(self.seed),
             is_human: self.is_human,
+            identity_subjects: self.identity_subjects.clone(),
             expect_scene_change: self.expect_scene_change,
             diagnostic_priority: true,
             expected_checks: Vec::new(),
@@ -570,6 +574,7 @@ fn load_prompt_suite_inner(path: &Path, allow_absolute_paths: bool) -> Result<Ve
         Ok(())
     };
     for case in &mut cases {
+        case.identity_subjects.validate(&case.id, case.is_human, case.ref_paths.len())?;
         resolve_list(&case.id, "ref_paths", &mut case.ref_paths)?;
         resolve_list(&case.id, "expected_outputs", &mut case.expected_outputs)?;
     }
@@ -2361,6 +2366,7 @@ mod tests {
             duration_s: None,
             expect_audio: false,
             is_human: false,
+            identity_subjects: Default::default(),
             expect_scene_change: true,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
@@ -2383,6 +2389,7 @@ mod tests {
             duration_s: None,
             expect_audio: false,
             is_human: false,
+            identity_subjects: Default::default(),
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: vec!["/nonexistent/desired_output.png".to_owned()],

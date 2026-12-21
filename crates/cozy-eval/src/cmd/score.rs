@@ -19,7 +19,7 @@ use cozy_eval::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
 use cozy_eval::metrics::video::{
-    DEFAULT_VIDEO_KEYFRAMES, VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
+    DEFAULT_VIDEO_KEYFRAMES, VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig,
     evaluate_video_file, paired_video_psnr, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
@@ -340,7 +340,10 @@ fn paired_source(
         )));
     }
     let mut hash = Sha256::new();
-    hash.update(serde_json_canonicalizer::to_vec(&(model, item, seed, key))?);
+    // Subject labels affect scoring, never the paired render's inputs.
+    let mut render_item = item.clone();
+    render_item.identity_subjects = Default::default();
+    hash.update(serde_json_canonicalizer::to_vec(&(model, &render_item, seed, key))?);
     let mut file = fs::File::open(baseline)?;
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -434,6 +437,13 @@ impl ScoreArgs {
             self.face_id_dir.as_deref(),
             &mut strassen_engine,
         )?;
+        let mut identity_roles = BTreeMap::new();
+        for item in &filtered {
+            if !item.identity_subjects.unspecified() {
+                identity_roles.insert(&item.id, &item.identity_subjects);
+            }
+            item.identity_subjects.check_scorer(&item.id, face_scorer.is_some())?;
+        }
         let native = self.native_scorers.load(&mut strassen_engine)?;
         let clip_scorer = native.clip;
         let dinov2_scorer = native.dinov2;
@@ -518,6 +528,7 @@ impl ScoreArgs {
                     item_id: item.id.clone(),
                     category: item.category.clone(),
                     is_human: item.is_human,
+                    identity_required: item.identity_subjects.required(),
                     expect_audio: item.expect_audio,
                     expect_scene_change: item.expect_scene_change,
                     status: if media_present {
@@ -565,6 +576,9 @@ impl ScoreArgs {
                         } else {
                             ds_dir.join(p)
                         };
+                        if item.identity_subjects.required() && !full.is_file() {
+                            return Err(EvalError::Metric(format!("{}: missing identity input {rel}", item.id)));
+                        }
                         if full.is_file() {
                             let (rw, rh, rdata) = decode_image_file_rgb(&full)?;
                             ref_imgs.push(RgbImage::new(rw as usize, rh as usize, rdata)?);
@@ -577,14 +591,12 @@ impl ScoreArgs {
                                 if let Some(first) = keyframes.first() {
                                     row.signal = Some(compute_image_signal_stats(first)?);
                                 }
-                                if item.is_human
+                                if item.identity_subjects.applies(item.is_human)
                                     && let Some(ref scorer) = face_scorer
                                 {
-                                    let vf_report = compute_video_face_id_report_multi_ref(
-                                        &keyframes,
-                                        &ref_imgs,
-                                        scorer,
-                                    );
+                                    let vf_report = item.identity_subjects.score_video(
+                                        scorer, &ref_imgs, &keyframes,
+                                    )?;
                                     if let Some(error) = vf_report.error {
                                         row.protocol_errors.insert("face_id".into(), error);
                                     } else {
@@ -754,11 +766,11 @@ impl ScoreArgs {
                                         &ref_imgs,
                                         &out_img,
                                     )?;
-                                    if item.is_human
+                                    if item.identity_subjects.applies(item.is_human)
                                         && let Some(ref scorer) = face_scorer
                                     {
                                         row.face_id =
-                                            Some(scorer.score_multi_ref(&ref_imgs, &out_img));
+                                            Some(item.identity_subjects.score_image(scorer, &ref_imgs, &out_img)?);
                                     }
                                     if let Some(ref clip) = clip_scorer {
                                         row.clip_i_sim =
@@ -893,6 +905,10 @@ impl ScoreArgs {
             protocol.dinov2_backend = dinov2.backend_label().to_owned();
         }
         protocol.metric_impls = registry.impl_versions();
+        if !identity_roles.is_empty() {
+            let digest = Sha256::digest(serde_json_canonicalizer::to_vec(&identity_roles)?);
+            protocol.metric_impls.insert("identity_subjects".into(), format!("joint-cosine@1:{}", hex::encode(digest)));
+        }
         protocol.metric_impls.insert("edit_copy".into(), "exact-rgb-or-judge@1".into());
         protocol.metric_impls.insert("ocr_exact".into(), "disjoint-spans@1".into());
         if dinov2_scorer.is_some() {

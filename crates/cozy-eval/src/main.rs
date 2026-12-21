@@ -231,6 +231,7 @@ mod tests {
             audio_prompt: None,
             seed: Some(42),
             is_human: false,
+            identity_subjects: Default::default(),
             expect_scene_change: false,
             diagnostic_priority: false,
             expected_checks: Vec::new(),
