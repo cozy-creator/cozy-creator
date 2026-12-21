@@ -4,8 +4,10 @@
 // temporal causal padding).
 //
 // Zero link-time `libcudnn` dependency (symbols resolved lazily via `cudnn_dlopen_trampoline.cpp`),
-// zero `cudaMalloc` (caller-supplied `varena` workspace), bounded LRU plan cache, and 100% CUDA
-// Graph capture safety.
+// zero `cudaMalloc`, zero hidden per-device fallback workspace (strictly caller-owned workspace
+// & scratch), zero runtime-compiled engines (`RUNTIME_COMPILATION` deselected + post-build verified),
+// total workspace cap (`engine workspace + fe_workspace_size`), bounded LRU plan cache, and 100%
+// CUDA Graph capture safety.
 
 #include <cuda_runtime.h>
 
@@ -72,6 +74,61 @@ constexpr size_t kMaxCachedPlans = 512;
 constexpr size_t kMaxCachedPlanBytesPerPool = 64u * 1024u * 1024u;
 constexpr size_t kEstimatedPlanDescBytes = 256u * 1024u;
 constexpr size_t kEstimatedNegativeEntryBytes = 4u * 1024u;
+constexpr int64_t kMaxTotalWorkspaceBytes = 256LL * 1024LL * 1024LL;
+
+// Subclass `fe::graph::Graph` strictly to read the protected frontend-subtree workspace size
+// (`INode::get_fe_workspace_size_subtree`) and the selected candidate's numerical notes populated
+// from `CUDNN_ATTR_ENGINE_NUMERICAL_NOTE` (`ICudnn::plans`), without patching upstream headers.
+class StrassenFeGraph : public fe::graph::Graph {
+public:
+    int64_t fe_workspace_bytes() const { return get_fe_workspace_size_subtree(); }
+
+    bool selected_plan_is_valid() const {
+        return plans.candidate >= 0 &&
+               static_cast<size_t>(plans.candidate) < plans.execution_plans.size() &&
+               plans.execution_plans[static_cast<size_t>(plans.candidate)] != nullptr;
+    }
+
+    bool selected_numeric_notes(std::vector<fe::NumericalNote_t>& out) const {
+        if (plans.candidate < 0 ||
+            static_cast<size_t>(plans.candidate) >= plans.numeric_notes.size()) {
+            return false;
+        }
+        out = plans.numeric_notes[static_cast<size_t>(plans.candidate)];
+        return true;
+    }
+};
+
+inline const std::vector<fe::BehaviorNote_t>& denied_behavior_notes() {
+    static const std::vector<fe::BehaviorNote_t> kNotes = {
+        fe::BehaviorNote_t::RUNTIME_COMPILATION,
+    };
+    return kNotes;
+}
+
+inline const std::vector<fe::NumericalNote_t>& denied_numeric_notes() {
+    static const std::vector<fe::NumericalNote_t> kNotes = {
+        fe::NumericalNote_t::DOWN_CONVERT_INPUTS,
+        fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION,
+        fe::NumericalNote_t::NONDETERMINISTIC,
+        fe::NumericalNote_t::FFT,
+        fe::NumericalNote_t::WINOGRAD,
+        fe::NumericalNote_t::WINOGRAD_TILE_4x4,
+        fe::NumericalNote_t::WINOGRAD_TILE_6x6,
+        fe::NumericalNote_t::WINOGRAD_TILE_13x13,
+    };
+    return kNotes;
+}
+
+inline bool is_denied_behavior_note(fe::BehaviorNote_t note) {
+    const auto& denied = denied_behavior_notes();
+    return std::find(denied.begin(), denied.end(), note) != denied.end();
+}
+
+inline bool is_denied_numeric_note(fe::NumericalNote_t note) {
+    const auto& denied = denied_numeric_notes();
+    return std::find(denied.begin(), denied.end(), note) != denied.end();
+}
 
 inline size_t align_up_256(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
 
@@ -141,8 +198,9 @@ inline fe::DataType_t to_fe_dt(int dt) {
 template <typename Key>
 struct PlanCache {
     struct Entry {
-        std::shared_ptr<fe::graph::Graph> graph;
+        std::shared_ptr<StrassenFeGraph> graph;
         int64_t workspace_bytes = 0;
+        int64_t fe_workspace_bytes = 0;
         size_t host_bytes = 0;
         bool supported = false;
         typename std::list<Key>::iterator lru_it;
@@ -152,7 +210,7 @@ struct PlanCache {
     std::list<Key> lru;
     size_t bytes = 0;
 
-    static size_t estimate_bytes(const std::shared_ptr<fe::graph::Graph>& g, int64_t ws) {
+    static size_t estimate_bytes(const std::shared_ptr<StrassenFeGraph>& g, int64_t ws) {
         if (!g) return kEstimatedNegativeEntryBytes;
         const size_t meta = ws > 0 ? std::min<size_t>(static_cast<size_t>(ws) / 64u, 512u * 1024u) : 0u;
         return kEstimatedPlanDescBytes + meta;
@@ -192,86 +250,8 @@ struct PlanCache {
     }
 };
 
-struct SharedBufState {
-    void* ptr = nullptr;
-    size_t cap = 0;
-    cudaStream_t last_stream = nullptr;
-    bool has_last_stream = false;
-    bool captured_without_event = false;
-    cudaEvent_t done_event = nullptr;
-};
-
 struct DeviceState {
     cudnnHandle_t handle = nullptr;
-    SharedBufState workspace;
-    SharedBufState conv_scratch;
-    uint64_t scratch_generation = 0;
-};
-
-struct SharedBufGuard {
-    cudaStream_t stream = nullptr;
-    bool capturing = false;
-    bool active = false;
-    bool finished = false;
-    SharedBufState* buf = nullptr;
-
-    SharedBufGuard() = default;
-    SharedBufGuard(const SharedBufGuard&) = delete;
-    SharedBufGuard& operator=(const SharedBufGuard&) = delete;
-
-    // Acquire exclusive fenced access to a device-shared buffer for `s`.
-    // Uses explicit `has_last_stream` (never `last_stream == nullptr`, since stream 0 is valid),
-    // rejects unsafe cross-stream reuse during/after CUDA graph capture, and propagates every
-    // CUDA event creation / wait error cleanly.
-    cudaError_t acquire(cudaStream_t s, bool cap, SharedBufState& b) {
-        if (cap) {
-            if (b.has_last_stream && b.last_stream != s) {
-                return cudaErrorNotSupported;
-            }
-        } else {
-            if (b.done_event == nullptr) {
-                const cudaError_t err = cudaEventCreateWithFlags(&b.done_event, cudaEventDisableTiming);
-                if (err != cudaSuccess) return err;
-            }
-            if (b.has_last_stream && b.last_stream != s) {
-                if (b.captured_without_event || b.done_event == nullptr) {
-                    return cudaErrorNotSupported;
-                }
-                const cudaError_t err = cudaStreamWaitEvent(s, b.done_event, 0);
-                if (err != cudaSuccess) return err;
-            }
-        }
-        stream = s;
-        capturing = cap;
-        buf = &b;
-        active = true;
-        finished = false;
-        return cudaSuccess;
-    }
-
-    // Record completion fence after GPU work has been enqueued and propagate any CUDA error.
-    cudaError_t finish() {
-        if (!active || finished) return cudaSuccess;
-        finished = true;
-        buf->last_stream = stream;
-        buf->has_last_stream = true;
-        if (capturing) {
-            buf->captured_without_event = true;
-            return cudaSuccess;
-        }
-        buf->captured_without_event = false;
-        if (buf->done_event == nullptr) {
-            const cudaError_t err = cudaEventCreateWithFlags(&buf->done_event, cudaEventDisableTiming);
-            if (err != cudaSuccess) return err;
-        }
-        return cudaEventRecord(buf->done_event, stream);
-    }
-
-    ~SharedBufGuard() {
-        if (active && !finished) {
-            (void)finish();
-        }
-    }
 };
 
 struct GlobalState {
@@ -365,20 +345,105 @@ DeviceState* ensure_device_handle_locked(
     return &ds;
 }
 
+inline PlanStatus classify_check_support_error(fe::error_object err) {
+    const PlanStatus base = classify_fe_error(err);
+    if (base == PlanStatus::Transient &&
+        err.get_code() == fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED) {
+        // `check_support()` on cuDNN 9.2+ only inspects deselected note filters, shared memory,
+        // and workspace caps (`plans.h:check_support_at_index`); non-OOM rejection means no
+        // eligible precompiled engine satisfies the policy and total workspace cap.
+        return PlanStatus::Unsupported;
+    }
+    return base;
+}
+
+inline PlanStatus classify_build_plans_error(fe::error_object err) {
+    const PlanStatus base = classify_fe_error(err);
+    if (base == PlanStatus::Transient &&
+        err.get_code() == fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED) {
+        const std::string& msg = err.get_message();
+        if (msg.find("NOT_SUPPORTED") != std::string::npos ||
+            msg.find("Deselecting execution plan") != std::string::npos ||
+            msg.find("workspace violation") != std::string::npos ||
+            msg.find("Workspace size is too large") != std::string::npos ||
+            msg.find("shared memory violation") != std::string::npos) {
+            return PlanStatus::Unsupported;
+        }
+    }
+    return base;
+}
+
 PlanStatus finalize_fe_graph(
-    fe::graph::Graph& graph,
+    StrassenFeGraph& graph,
     cudnnHandle_t handle,
     const std::vector<fe::HeurMode_t>& modes,
-    int64_t& out_ws) {
+    int64_t max_total_ws_bytes,
+    int64_t& out_ws,
+    int64_t& out_fe_ws) {
     if (auto err = graph.validate(); err.is_bad()) return classify_fe_error(err);
     if (auto err = graph.build_operation_graph(handle); err.is_bad()) return classify_fe_error(err);
     if (auto err = graph.create_execution_plans(modes); err.is_bad()) return classify_fe_error(err);
-    if (auto err = graph.check_support(); err.is_bad()) return classify_fe_error(err);
+
+    // Owner decision (2026-12-20): never allow runtime-compiled cuDNN engines (no JIT/NVRTC).
+    // cudnn-frontend note filters mutate existing `engine_configs`, so they MUST run strictly
+    // AFTER `create_execution_plans(...)` and BEFORE `check_support()`.
+    graph.deselect_behavior_notes({fe::BehaviorNote_t::RUNTIME_COMPILATION});
+    graph.deselect_numeric_notes(denied_numeric_notes());
+
+    // Cap TOTAL workspace (`engine workspace + fe_workspace_size`): `deselect_workspace_greater_than`
+    // only checks backend engine workspace (`plans.h`), while `get_workspace_size()` adds
+    // `fe_workspace_size` (`graph_interface.h`).
+    const int64_t fe_ws = graph.fe_workspace_bytes();
+    if (fe_ws < 0) return PlanStatus::Transient;
+    if (max_total_ws_bytes >= 0) {
+        if (fe_ws > max_total_ws_bytes) return PlanStatus::Unsupported;
+        graph.deselect_workspace_greater_than(max_total_ws_bytes - fe_ws);
+    }
+
+    if (auto err = graph.check_support(); err.is_bad()) return classify_check_support_error(err);
     if (auto err = graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE); err.is_bad())
+        return classify_build_plans_error(err);
+
+    // Explicitly inspect the selected execution plan after `build_plans(...)` because
+    // `deselect_*` returns `*this` without error propagation.
+    if (!graph.selected_plan_is_valid()) {
+        return PlanStatus::Unsupported;
+    }
+    std::vector<fe::BehaviorNote_t> selected_behavior_notes;
+    if (auto err = graph.get_behavior_notes(selected_behavior_notes); err.is_bad()) {
         return classify_fe_error(err);
+    }
+    for (fe::BehaviorNote_t note : selected_behavior_notes) {
+        if (is_denied_behavior_note(note)) {
+            std::fprintf(
+                stderr,
+                "[strassen_cudnn_fe] refusing execution plan with forbidden behavior note (%d)\n",
+                static_cast<int>(note));
+            return PlanStatus::Unsupported;
+        }
+    }
+    std::vector<fe::NumericalNote_t> selected_num_notes;
+    if (!graph.selected_numeric_notes(selected_num_notes)) {
+        return PlanStatus::Unsupported;
+    }
+    for (fe::NumericalNote_t note : selected_num_notes) {
+        if (is_denied_numeric_note(note)) {
+            std::fprintf(
+                stderr,
+                "[strassen_cudnn_fe] refusing execution plan with forbidden numerical note (%d)\n",
+                static_cast<int>(note));
+            return PlanStatus::Unsupported;
+        }
+    }
+
     int64_t ws = 0;
     if (auto err = graph.get_workspace_size(ws); err.is_bad()) return classify_fe_error(err);
-    out_ws = ws > 0 ? ws : 0;
+    if (ws < 0 || ws < fe_ws) return PlanStatus::Transient;
+    if (max_total_ws_bytes >= 0 && ws > max_total_ws_bytes) {
+        return PlanStatus::Unsupported;
+    }
+    out_ws = ws;
+    out_fe_ws = fe_ws;
     return PlanStatus::Ok;
 }
 
@@ -443,7 +508,7 @@ PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
     const auto io_dt = to_fe_dt(k.dt);
     auto try_build = [&](fe::AttentionImplementation_t impl) -> PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> {
         PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> res;
-        auto graph = std::make_shared<fe::graph::Graph>();
+        auto graph = std::make_shared<StrassenFeGraph>();
         graph->set_io_data_type(io_dt)
             .set_intermediate_data_type(fe::DataType_t::FLOAT)
             .set_compute_data_type(fe::DataType_t::FLOAT);
@@ -496,10 +561,14 @@ PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
             .set_stride({k.o_bs, k.head_dim, k.o_s, 1});
 
         int64_t ws = 0;
-        res.status = finalize_fe_graph(*graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}, ws);
+        int64_t fe_ws = 0;
+        res.status = finalize_fe_graph(
+            *graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK},
+            kMaxTotalWorkspaceBytes, ws, fe_ws);
         if (res.status == PlanStatus::Ok) {
             res.entry.graph = std::move(graph);
             res.entry.workspace_bytes = ws;
+            res.entry.fe_workspace_bytes = fe_ws;
             res.entry.supported = true;
         }
         return res;
@@ -535,7 +604,7 @@ PlanBuildResult<EntryT> build_conv_nd_plan_locked(
     const std::vector<int64_t>& dilations,
     int x_align, int w_align, int y_align) {
     PlanBuildResult<EntryT> out;
-    auto graph = std::make_shared<fe::graph::Graph>();
+    auto graph = std::make_shared<StrassenFeGraph>();
     graph->set_io_data_type(to_fe_dt(dt))
         .set_intermediate_data_type(fe::DataType_t::FLOAT)
         .set_compute_data_type(fe::DataType_t::FLOAT);
@@ -553,10 +622,14 @@ PlanBuildResult<EntryT> build_conv_nd_plan_locked(
     t_y->set_output(true).set_uid(kUidConvY).set_dim(y_dims).set_stride(y_strides).set_alignment(y_align);
 
     int64_t ws = 0;
-    out.status = finalize_fe_graph(*graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK}, ws);
+    int64_t fe_ws = 0;
+    out.status = finalize_fe_graph(
+        *graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK},
+        kMaxTotalWorkspaceBytes, ws, fe_ws);
     if (out.status == PlanStatus::Ok) {
         out.entry.graph = std::move(graph);
         out.entry.workspace_bytes = ws;
+        out.entry.fe_workspace_bytes = fe_ws;
         out.entry.supported = true;
     }
     return out;
@@ -631,27 +704,21 @@ PlanStatus get_or_build_plan_locked(
 
 int execute_graph_with_workspace(
     DeviceState& ds,
-    const fe::graph::Graph& graph,
-    int64_t ws_bytes,
+    const StrassenFeGraph& graph,
+    int64_t total_ws_bytes,
+    int64_t fe_ws_bytes,
     std::unordered_map<int64_t, void*>& vpack,
     void* caller_ws,
     size_t caller_ws_bytes,
-    bool capturing,
     cudaStream_t stream) {
-    void* ws_ptr = nullptr;
-    SharedBufGuard ws_guard;
-    const size_t ws_needed = ws_bytes > 0 ? static_cast<size_t>(ws_bytes) : 0u;
-    if (ws_needed > 0) {
-        if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
-            ws_ptr = caller_ws;
-        } else if (ds.workspace.ptr != nullptr && ds.workspace.cap >= ws_needed) {
-            const cudaError_t acq = ws_guard.acquire(stream, capturing, ds.workspace);
-            if (acq != cudaSuccess) return static_cast<int>(acq);
-            ws_ptr = ds.workspace.ptr;
-        } else {
-            return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
-        }
+    // Enforce total workspace (`engine workspace + fe_workspace_size`) strictly against the
+    // caller-supplied slice; never fall back to any hidden per-device shared buffer.
+    const int64_t required_ws = std::max<int64_t>(total_ws_bytes, fe_ws_bytes);
+    const size_t ws_needed = required_ws > 0 ? static_cast<size_t>(required_ws) : 0u;
+    if (ws_needed > 0 && (caller_ws == nullptr || caller_ws_bytes < ws_needed)) {
+        return static_cast<int>(cudaErrorMemoryAllocation);
     }
+    void* ws_ptr = ws_needed > 0 ? caller_ws : nullptr;
     if (cudnnSetStream(ds.handle, stream) != CUDNN_STATUS_SUCCESS) return static_cast<int>(cudaErrorUnknown);
     auto st = graph.execute(ds.handle, vpack, ws_ptr);
     if (st.is_bad()) {
@@ -659,8 +726,7 @@ int execute_graph_with_workspace(
         const PlanStatus ps = classify_fe_error(st);
         return plan_status_to_cuda_error(ps == PlanStatus::Ok ? PlanStatus::Transient : ps);
     }
-    const cudaError_t fin = ws_guard.finish();
-    return static_cast<int>(fin);
+    return static_cast<int>(cudaSuccess);
 }
 
 int prepare_sdpa_desc_impl(const StrassenCudnnSdpaDesc& desc, size_t* out_ws_bytes) {
@@ -775,7 +841,8 @@ int execute_sdpa_ex_impl(
         {kUidScale, &eff_scale}, {kUidO, out},
     };
     if (has_bias) vpack[kUidBias] = const_cast<void*>(bias);
-    return execute_graph_with_workspace(*ds, *entry.graph, entry.workspace_bytes, vpack, ws, ws_bytes, capturing, stream);
+    return execute_graph_with_workspace(
+        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv2d_nhwc_impl(
@@ -808,7 +875,8 @@ int execute_conv2d_nhwc_impl(
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, const_cast<void*>(x)}, {kUidConvW, const_cast<void*>(w)}, {kUidConvY, y}};
-    return execute_graph_with_workspace(*ds, *entry.graph, entry.workspace_bytes, vpack, ws, ws_bytes, capturing, stream);
+    return execute_graph_with_workspace(
+        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv2d_nchw_impl(
@@ -842,23 +910,22 @@ int execute_conv2d_nchw_impl(
         g.conv_plans, key, capturing, [&]() { return build_conv2d_plan_locked(*ds, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
 
-    const size_t ws_need = entry.workspace_bytes > 0 ? size_t(entry.workspace_bytes) : 0u;
+    const int64_t total_ws = std::max<int64_t>(entry.workspace_bytes, entry.fe_workspace_bytes);
+    const size_t ws_need = total_ws > 0 ? static_cast<size_t>(total_ws) : 0u;
     void* base_ptr = nullptr;
     void* cws = ws;
     size_t cws_bytes = ws_bytes;
-    SharedBufGuard scratch_guard;
     if (scratch != nullptr && scratch_bytes >= need) {
         base_ptr = scratch;
-    } else if (ws != nullptr && ws_bytes >= need + ws_need) {
+    } else if (ws != nullptr && ws_bytes >= need && (ws_bytes - need) >= ws_need) {
         base_ptr = ws;
         cws = static_cast<uint8_t*>(ws) + need;
         cws_bytes = ws_bytes - need;
-    } else if (ds->conv_scratch.ptr != nullptr && ds->conv_scratch.cap >= need) {
-        const cudaError_t acq = scratch_guard.acquire(stream, capturing, ds->conv_scratch);
-        if (acq != cudaSuccess) return static_cast<int>(acq);
-        base_ptr = ds->conv_scratch.ptr;
     } else {
-        return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+        return static_cast<int>(cudaErrorMemoryAllocation);
+    }
+    if (ws_need > 0 && (cws == nullptr || cws_bytes < ws_need)) {
+        return static_cast<int>(cudaErrorMemoryAllocation);
     }
 
     auto* base = static_cast<uint8_t*>(base_ptr);
@@ -872,11 +939,12 @@ int execute_conv2d_nchw_impl(
     }
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, x_nhwc}, {kUidConvW, const_cast<void*>(skip_w ? w : w_buf)}, {kUidConvY, y_nhwc}};
-    const int rc = execute_graph_with_workspace(*ds, *entry.graph, entry.workspace_bytes, vpack, cws, cws_bytes, capturing, stream);
+    const int rc = execute_graph_with_workspace(
+        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
     if (rc != static_cast<int>(cudaSuccess)) return rc;
     if (auto err = launch_batched_transpose_bf16(y_nhwc, y, n, int64_t(ho) * wo, co, stream); err != cudaSuccess)
         return static_cast<int>(err);
-    return static_cast<int>(scratch_guard.finish());
+    return static_cast<int>(cudaSuccess);
 }
 
 int execute_conv3d_ndhwc_impl(
@@ -912,7 +980,8 @@ int execute_conv3d_ndhwc_impl(
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, const_cast<void*>(x)}, {kUidConvW, const_cast<void*>(w)}, {kUidConvY, y}};
-    return execute_graph_with_workspace(*ds, *entry.graph, entry.workspace_bytes, vpack, ws, ws_bytes, capturing, stream);
+    return execute_graph_with_workspace(
+        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, ws, ws_bytes, stream);
 }
 
 int execute_conv3d_ncdhw_impl(
@@ -949,34 +1018,22 @@ int execute_conv3d_ncdhw_impl(
         g.conv3d_plans, key, capturing, [&]() { return build_conv3d_plan_locked(*ds, key); }, &entry);
     if (ps != PlanStatus::Ok) return plan_status_to_cuda_error(ps);
 
-    const size_t ws_need = entry.workspace_bytes > 0 ? size_t(entry.workspace_bytes) : 0u;
+    const int64_t total_ws = std::max<int64_t>(entry.workspace_bytes, entry.fe_workspace_bytes);
+    const size_t ws_need = total_ws > 0 ? static_cast<size_t>(total_ws) : 0u;
     void* base_ptr = nullptr;
     void* cws = ws;
     size_t cws_bytes = ws_bytes;
-    bool use_shared = false;
     if (scratch != nullptr && scratch_bytes >= need) {
         base_ptr = scratch;
-    } else if (ws != nullptr && ws_bytes >= need + ws_need) {
+    } else if (ws != nullptr && ws_bytes >= need && (ws_bytes - need) >= ws_need) {
         base_ptr = ws;
         cws = static_cast<uint8_t*>(ws) + need;
         cws_bytes = ws_bytes - need;
-    } else if (ds->conv_scratch.ptr != nullptr && ds->conv_scratch.cap >= need) {
-        base_ptr = ds->conv_scratch.ptr;
-        use_shared = true;
     } else {
-        return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+        return static_cast<int>(cudaErrorMemoryAllocation);
     }
-
-    if (ws_need > 0) {
-        const bool c_ok = (cws != nullptr && cws_bytes >= ws_need);
-        const bool d_ok = (ds->workspace.ptr != nullptr && ds->workspace.cap >= ws_need &&
-                           (!capturing || !ds->workspace.has_last_stream || ds->workspace.last_stream == stream));
-        if (!c_ok && !d_ok) return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
-    }
-    SharedBufGuard scratch_guard;
-    if (use_shared) {
-        const cudaError_t acq = scratch_guard.acquire(stream, capturing, ds->conv_scratch);
-        if (acq != cudaSuccess) return static_cast<int>(acq);
+    if (ws_need > 0 && (cws == nullptr || cws_bytes < ws_need)) {
+        return static_cast<int>(cudaErrorMemoryAllocation);
     }
 
     auto* base = static_cast<uint8_t*>(base_ptr);
@@ -992,10 +1049,11 @@ int execute_conv3d_ncdhw_impl(
     }
     std::unordered_map<int64_t, void*> vpack = {
         {kUidConvX, x_ndhwc}, {kUidConvW, const_cast<void*>(skip_w ? w : w_buf)}, {kUidConvY, y_ndhwc}};
-    const int rc = execute_graph_with_workspace(*ds, *entry.graph, entry.workspace_bytes, vpack, cws, cws_bytes, capturing, stream);
+    const int rc = execute_graph_with_workspace(
+        *ds, *entry.graph, entry.workspace_bytes, entry.fe_workspace_bytes, vpack, cws, cws_bytes, stream);
     if (rc != static_cast<int>(cudaSuccess)) return rc;
     if (auto err = launch_tx(y_ndhwc, y, n, d_out * h_out * w_out, co); err != cudaSuccess) return static_cast<int>(err);
-    return static_cast<int>(scratch_guard.finish());
+    return static_cast<int>(cudaSuccess);
 }
 
 int64_t conv2d_ws_impl(
@@ -1031,42 +1089,6 @@ int64_t conv2d_ws_impl(
 }  // namespace strassen_cudnn
 
 extern "C" {
-
-STRASSEN_EXPORT uint64_t cudnn_scratch_generation(int device) {
-    auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lk(g.mu);
-    auto it = g.devices.find(device >= 0 ? device : strassen_cudnn::current_cuda_device());
-    return it == g.devices.end() ? 0 : it->second.scratch_generation;
-}
-
-STRASSEN_EXPORT int cudnn_set_external_workspace(
-    int device, void* workspace, size_t workspace_bytes, void* conv_scratch, size_t conv_scratch_bytes) {
-    auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lk(g.mu);
-    auto& ds = g.devices[device >= 0 ? device : strassen_cudnn::current_cuda_device()];
-    const bool ws_ch = (ds.workspace.ptr != nullptr && ds.workspace.ptr != workspace);
-    const bool cs_ch = (ds.conv_scratch.ptr != nullptr && ds.conv_scratch.ptr != conv_scratch);
-    ds.workspace.ptr = workspace;
-    ds.workspace.cap = workspace ? workspace_bytes : 0u;
-    if (ws_ch || !workspace) {
-        ds.workspace.last_stream = nullptr;
-        ds.workspace.has_last_stream = false;
-        ds.workspace.captured_without_event = false;
-    }
-    ds.conv_scratch.ptr = conv_scratch;
-    ds.conv_scratch.cap = conv_scratch ? conv_scratch_bytes : 0u;
-    if (cs_ch || !conv_scratch) {
-        ds.conv_scratch.last_stream = nullptr;
-        ds.conv_scratch.has_last_stream = false;
-        ds.conv_scratch.captured_without_event = false;
-    }
-    if (ws_ch || cs_ch) ds.scratch_generation += 1;
-    return static_cast<int>(cudaSuccess);
-}
-
-STRASSEN_EXPORT int cudnn_release_scratch(int device) {
-    return cudnn_set_external_workspace(device, nullptr, 0, nullptr, 0);
-}
 
 STRASSEN_EXPORT int cudnn_sdpa_available() {
     if (!strassen_cudnn_loader::ensure_loaded()) return 0;
@@ -1111,31 +1133,35 @@ STRASSEN_EXPORT int cudnn_sdpa_causal_prepare(
 
 STRASSEN_EXPORT int cudnn_sdpa_bf16(
     const void* q, const void* k, const void* v, void* out, int b, int h, int sq, int sk, int d,
-    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale, cudaStream_t stream) {
+    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale,
+    void* ws, size_t ws_bytes, cudaStream_t stream) {
     return strassen_cudnn::execute_sdpa_ex_impl(
         strassen_cudnn::kDtBfloat16, q, k, v, out, b, h, h, sq, sk, d,
-        -1, qs, -1, ks, -1, vs, -1, os, scale, false, nullptr, 0, 0, 0, 0, false, nullptr, 0, stream);
+        -1, qs, -1, ks, -1, vs, -1, os, scale, false, nullptr, 0, 0, 0, 0, false, ws, ws_bytes, stream);
 }
 STRASSEN_EXPORT int cudnn_sdpa_f16(
     const void* q, const void* k, const void* v, void* out, int b, int h, int sq, int sk, int d,
-    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale, cudaStream_t stream) {
+    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale,
+    void* ws, size_t ws_bytes, cudaStream_t stream) {
     return strassen_cudnn::execute_sdpa_ex_impl(
         strassen_cudnn::kDtHalf, q, k, v, out, b, h, h, sq, sk, d,
-        -1, qs, -1, ks, -1, vs, -1, os, scale, false, nullptr, 0, 0, 0, 0, false, nullptr, 0, stream);
+        -1, qs, -1, ks, -1, vs, -1, os, scale, false, nullptr, 0, 0, 0, 0, false, ws, ws_bytes, stream);
 }
 STRASSEN_EXPORT int cudnn_sdpa_causal_bf16(
     const void* q, const void* k, const void* v, void* out, int b, int h, int sq, int sk, int d,
-    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale, cudaStream_t stream) {
+    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale,
+    void* ws, size_t ws_bytes, cudaStream_t stream) {
     return strassen_cudnn::execute_sdpa_ex_impl(
         strassen_cudnn::kDtBfloat16, q, k, v, out, b, h, h, sq, sk, d,
-        -1, qs, -1, ks, -1, vs, -1, os, scale, true, nullptr, 0, 0, 0, 0, false, nullptr, 0, stream);
+        -1, qs, -1, ks, -1, vs, -1, os, scale, true, nullptr, 0, 0, 0, 0, false, ws, ws_bytes, stream);
 }
 STRASSEN_EXPORT int cudnn_sdpa_causal_f16(
     const void* q, const void* k, const void* v, void* out, int b, int h, int sq, int sk, int d,
-    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale, cudaStream_t stream) {
+    int64_t qs, int64_t ks, int64_t vs, int64_t os, float scale,
+    void* ws, size_t ws_bytes, cudaStream_t stream) {
     return strassen_cudnn::execute_sdpa_ex_impl(
         strassen_cudnn::kDtHalf, q, k, v, out, b, h, h, sq, sk, d,
-        -1, qs, -1, ks, -1, vs, -1, os, scale, true, nullptr, 0, 0, 0, 0, false, nullptr, 0, stream);
+        -1, qs, -1, ks, -1, vs, -1, os, scale, true, nullptr, 0, 0, 0, 0, false, ws, ws_bytes, stream);
 }
 STRASSEN_EXPORT int cudnn_sdpa_bf16_ex(
     const void* q, const void* k, const void* v, void* out, int b, int hq, int hkv, int sq, int sk, int d,

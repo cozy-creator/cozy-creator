@@ -1278,7 +1278,7 @@ impl Attention {
                                     stream,
                                 )
                             } else if use_cudnn_dense {
-                                cuda.ops().cudnn_sdpa_bf16(
+                                cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                     q_va,
                                     k_va,
                                     v_va,
@@ -1293,6 +1293,7 @@ impl Attention {
                                     stride,
                                     stride,
                                     scale,
+                                    Some(cuda.cublas_workspace()),
                                     stream,
                                 )
                             } else if use_scalar_fallback {
@@ -1469,7 +1470,7 @@ impl Attention {
                                             stream,
                                         )?;
                                     } else if use_cudnn_pref {
-                                        cuda.ops().cudnn_sdpa_bf16(
+                                        cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                             q_va,
                                             k_va,
                                             v_va,
@@ -1484,6 +1485,7 @@ impl Attention {
                                             stride,
                                             stride,
                                             scale,
+                                            Some(cuda.cublas_workspace()),
                                             stream,
                                         )?;
                                     } else {
@@ -1555,7 +1557,7 @@ impl Attention {
                                             stream,
                                         )?;
                                     } else if use_cudnn_pref {
-                                        cuda.ops().cudnn_sdpa_bf16(
+                                        cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                             q_va,
                                             k_va,
                                             v_va,
@@ -1570,6 +1572,7 @@ impl Attention {
                                             stride,
                                             stride,
                                             scale,
+                                            Some(cuda.cublas_workspace()),
                                             stream,
                                         )?;
                                     } else {
@@ -1802,7 +1805,7 @@ impl Attention {
                 let q_stride = q.strides()[1] as i64;
                 let k_stride = k_mha.strides()[1] as i64;
                 let v_stride = v_mha.strides()[1] as i64;
-                cuda.ops().cudnn_sdpa_causal_bf16(
+                cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
                     q_va,
                     k_va,
                     v_va,
@@ -1817,6 +1820,7 @@ impl Attention {
                     v_stride,
                     o_stride,
                     scale,
+                    Some(cuda.cublas_workspace()),
                     cuda.compute_stream(),
                 )?;
             } else if d > 256 {
@@ -2341,7 +2345,7 @@ impl Attention {
                                                 cuda.compute_stream(),
                                             )?;
                                         } else if use_cudnn_pref {
-                                            cuda.ops().cudnn_sdpa_bf16(
+                                            cuda.ops().cudnn_sdpa_bf16_with_workspace(
                                                 q_va,
                                                 k_va,
                                                 v_va,
@@ -2356,6 +2360,7 @@ impl Attention {
                                                 v_stride,
                                                 o_stride,
                                                 scale,
+                                                Some(cuda.cublas_workspace()),
                                                 cuda.compute_stream(),
                                             )?;
                                         } else {
@@ -2438,7 +2443,7 @@ impl Attention {
                             cuda.compute_stream(),
                         )?;
                     } else if use_cudnn {
-                        cuda.ops().cudnn_sdpa_bf16(
+                        cuda.ops().cudnn_sdpa_bf16_with_workspace(
                             q_va,
                             k_va,
                             v_va,
@@ -2453,6 +2458,7 @@ impl Attention {
                             v_stride,
                             o_stride,
                             scale,
+                            Some(cuda.cublas_workspace()),
                             cuda.compute_stream(),
                         )?;
                     } else if select_sdpa_backend(ctx.engine().arch(), d, false)
@@ -2714,7 +2720,7 @@ impl Attention {
             let o_stride = out_target.strides()[1] as i64;
 
             if spec.causal {
-                cuda.ops().cudnn_sdpa_causal_f16(
+                cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
                     cuda.resolve_va(q)?,
                     cuda.resolve_va(&k_mha)?,
                     cuda.resolve_va(&v_mha)?,
@@ -2729,6 +2735,7 @@ impl Attention {
                     v_mha.strides()[1] as i64,
                     o_stride,
                     scale,
+                    Some(cuda.cublas_workspace()),
                     cuda.compute_stream(),
                 )?;
             } else if d > 256 {
@@ -2774,7 +2781,7 @@ impl Attention {
                     crate::v1::telemetry::inc_attn_conv_vae_sdpa();
                 }
             } else {
-                cuda.ops().cudnn_sdpa_f16(
+                cuda.ops().cudnn_sdpa_f16_with_workspace(
                     cuda.resolve_va(q)?,
                     cuda.resolve_va(&k_mha)?,
                     cuda.resolve_va(&v_mha)?,
@@ -2789,6 +2796,7 @@ impl Attention {
                     v_mha.strides()[1] as i64,
                     o_stride,
                     scale,
+                    Some(cuda.cublas_workspace()),
                     cuda.compute_stream(),
                 )?;
             }

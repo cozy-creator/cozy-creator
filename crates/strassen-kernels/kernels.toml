@@ -2288,34 +2288,6 @@ args = [
 ]
 
 [[kernel]]
-name = "cudnn_release_scratch"
-fn_type = "FnStrassenCudnnReleaseScratch"
-unit = "shims/cudnn_fe.cpp"
-group = "cudnn"
-precision = "cudnn"
-sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
-os = ["linux", "windows"]
-optional = false
-ret = "CuResult"
-args = [
-    ["device", "c_int"],
-]
-
-[[kernel]]
-name = "cudnn_scratch_generation"
-fn_type = "FnStrassenCudnnScratchGeneration"
-unit = "shims/cudnn_fe.cpp"
-group = "cudnn"
-precision = "cudnn"
-sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
-os = ["linux", "windows"]
-optional = false
-ret = "u64"
-args = [
-    ["device", "c_int"],
-]
-
-[[kernel]]
 name = "cudnn_sdpa_available"
 fn_type = "FnStrassenCudnnAvailable"
 unit = "shims/cudnn_fe.cpp"
@@ -2372,7 +2344,7 @@ args = [
 
 [[kernel]]
 name = "cudnn_sdpa_bf16"
-fn_type = "FnStrassenFlashSdpaBf16"
+fn_type = "FnStrassenCudnnSdpa"
 unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
@@ -2396,12 +2368,14 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["scale", "f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
     ["stream", "CuStream"],
 ]
 
 [[kernel]]
 name = "cudnn_sdpa_causal_bf16"
-fn_type = "FnStrassenFlashSdpaBf16"
+fn_type = "FnStrassenCudnnSdpa"
 unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
@@ -2425,12 +2399,14 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["scale", "f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
     ["stream", "CuStream"],
 ]
 
 [[kernel]]
 name = "cudnn_sdpa_causal_f16"
-fn_type = "FnStrassenFlashSdpaBf16"
+fn_type = "FnStrassenCudnnSdpa"
 unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
@@ -2454,6 +2430,8 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["scale", "f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
     ["stream", "CuStream"],
 ]
 
@@ -2524,7 +2502,7 @@ args = [
 
 [[kernel]]
 name = "cudnn_sdpa_f16"
-fn_type = "FnStrassenFlashSdpaBf16"
+fn_type = "FnStrassenCudnnSdpa"
 unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
@@ -2548,6 +2526,8 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["scale", "f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
     ["stream", "CuStream"],
 ]
 
@@ -2634,24 +2614,6 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["causal", "c_int"],
-]
-
-[[kernel]]
-name = "cudnn_set_external_workspace"
-fn_type = "FnStrassenCudnnSetExternalWorkspace"
-unit = "shims/cudnn_fe.cpp"
-group = "cudnn"
-precision = "cudnn"
-sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
-os = ["linux", "windows"]
-optional = false
-ret = "CuResult"
-args = [
-    ["device", "c_int"],
-    ["workspace", "*mut c_void"],
-    ["workspace_bytes", "usize"],
-    ["conv_scratch", "*mut c_void"],
-    ["conv_scratch_bytes", "usize"],
 ]
 
 [[kernel]]
@@ -6726,9 +6688,6 @@ fields = [
     ["sdpa_causal_prepare", "cudnn_sdpa_causal_prepare", false],
     ["sdpa_causal_bf16", "cudnn_sdpa_causal_bf16", false],
     ["sdpa_bf16_ex", "cudnn_sdpa_bf16_ex", false],
-    ["scratch_generation", "cudnn_scratch_generation", false],
-    ["release_scratch", "cudnn_release_scratch", false],
-    ["set_external_workspace", "cudnn_set_external_workspace", false],
     ["sdpa_workspace_bytes", "cudnn_sdpa_workspace_bytes", false],
     ["conv2d_workspace_bytes", "cudnn_conv2d_workspace_bytes", false],
     ["conv2d_available", "cudnn_conv2d_available", false],

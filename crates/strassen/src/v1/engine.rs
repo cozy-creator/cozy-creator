@@ -1932,7 +1932,6 @@ impl Engine {
             varena::GpuMemoryManager::open(config.device).map_err(map_varena_err)?;
         varena_device.set_shared(shared);
         varena_device.set_vram_cap(limit);
-        crate::cuda_ffi::ensure_cudnn_reclaim_hook_registered(&varena_device);
         let varena_owner = varena_device.register_owner("strassen-engine");
 
         let runtime =
@@ -2428,8 +2427,7 @@ impl Engine {
         }
     }
 
-    /// Monotonic scratch-buffer reallocation generation combining Engine-owned Conv2d scratch and
-    /// cuDNN persistent workspace / NHWC scratch.
+    /// Monotonic scratch-buffer reallocation generation for Engine-owned Conv2d scratch.
     ///
     /// Any increment invalidates captured [`crate::v1::graph::StepGraph`] slots whose
     /// `CUgraphExec` may have baked now-freed scratch device virtual addresses.
@@ -2438,29 +2436,18 @@ impl Engine {
             EngineBackend::Cpu(cpu) => cpu.scratch_generation.load(Ordering::Acquire),
             EngineBackend::DryRun(dr) => dr.lock().unwrap_or_else(|e| e.into_inner()).scratch_generation,
             #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                let conv_gen = cuda.conv_scratch_generation.load(Ordering::Acquire);
-                let cudnn_gen = cuda
-                    .ops
-                    .cudnn_scratch_generation(self.device_ordinal)
-                    .unwrap_or(0);
-                conv_gen.wrapping_add(cudnn_gen)
-            }
+            EngineBackend::Cuda(cuda) => cuda.conv_scratch_generation.load(Ordering::Acquire),
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => metal.scratch_generation.load(Ordering::Acquire),
         }
     }
 
-    /// Whether the active CUDA sidecar exports `strassen_cudnn_scratch_generation`.
+    /// Whether cuDNN scratch cannot silently reallocate behind captured CUDA graphs.
+    ///
+    /// Since P0.37 removed cuDNN's hidden per-device fallback workspace completely (every cuDNN
+    /// op takes explicit caller-owned workspace/scratch), CUDA engines always uphold this invariant.
     pub fn has_cudnn_scratch_generation(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            return cuda
-                .ops
-                .cudnn_scratch_generation(self.device_ordinal)
-                .is_some();
-        }
-        false
+        self.is_cuda()
     }
 
     /// Whether runtime-loaded cuDNN 9 bottom-right causal Flash SDPA is available on this engine.
@@ -3031,17 +3018,9 @@ impl Engine {
         0
     }
 
-    /// Release persistent cuDNN workspace and NHWC scratch buffers on this engine's device
-    /// (freeing VRAM under pressure and bumping `graph_scratch_generation` so captured graphs
-    /// recapture cleanly). Safe no-op on CPU/Metal or older sidecars.
+    /// Compatibility no-op (`P0.37`): cuDNN holds zero persistent per-device fallback workspace
+    /// (every cuDNN call uses explicit caller-owned workspace/scratch).
     pub fn release_cudnn_scratch(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ctx = cuda.driver.push_context(cuda.context).ok();
-            let _ = cuda.sync_compute_stream();
-            let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-            return cuda.ops.cudnn_release_scratch(cuda.device);
-        }
         false
     }
 
@@ -3663,7 +3642,6 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
-                let _ = cuda.ops.cudnn_release_scratch(cuda.device);
                 let _ = cuda
                     .varena_device
                     .trim_fast_on_stream(cuda.compute_stream.as_u64());
