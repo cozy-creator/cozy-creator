@@ -1069,10 +1069,10 @@ impl strassen_model::TextEncoderService for TinyMockIdeogramTextEncoder {
 fn build_tiny_flux2_vae_32() -> crate::Flux2Vae {
     let mut cfg = VaeConfig::flux2();
     cfg.latent_channels = 32;
-    cfg.block_out_channels = vec![8, 8, 8, 8];
+    cfg.block_out_channels = vec![2, 2, 2, 2];
     cfg.decoder_block_out_channels = None;
     cfg.layers_per_block = 1;
-    cfg.norm_num_groups = 4;
+    cfg.norm_num_groups = 1;
     cfg.patch_size = 2;
     cfg.has_batch_norm = false;
     let loader = WeightLoader::synthetic(QuantLane::Bf16, 99);
