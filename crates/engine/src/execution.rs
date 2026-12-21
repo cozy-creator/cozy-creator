@@ -2597,7 +2597,7 @@ impl Engine {
                 length,
             });
         }
-        if !self.zero_trace {
+        if !self.zero_trace && !encrypt {
             platform::durable::sync_dir(&destination)?;
             platform::durable::sync_dir(&storage_root.join("results"))?;
         }
@@ -3549,5 +3549,38 @@ mod tests {
         // Once the execution thread drops its RunKey from `owned`, it is no longer in flight.
         engine.owned.lock().remove(&run_key);
         assert!(!engine.root_in_flight(&root_key));
+    }
+
+    #[test]
+    fn ephemeral_encrypt_custody_skips_plaintext_result_dir_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_options(
+            &dir.path().join("exec"),
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .unwrap();
+        let scope = "project:ephemeral-custody";
+        engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+        crate::sealed_vault::within_scope(scope.into(), || {
+            let accepting = crate::journal::Accepting {
+                id: "req-eph-1",
+                digest: "sha256:eph-1",
+                invocation: Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() },
+                objects: &[],
+                spec: b"{}",
+            };
+            let (rec, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+            let spool = engine.staging(&rec.id).unwrap();
+            fs::write(spool.join("out.bin"), b"sealed-artifact").unwrap();
+            let res = engine
+                .custody(&rec.id, &spool, serde_json::json!({"ok": true}), vec!["out.bin".into()])
+                .expect("EncryptObjects::Ephemeral custody with zero_trace=false must not ENOENT syncing skipped plaintext results dir");
+            assert_eq!(res.artifacts.len(), 1);
+            assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
+        });
     }
 }
