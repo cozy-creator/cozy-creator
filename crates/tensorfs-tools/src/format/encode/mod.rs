@@ -1,6 +1,6 @@
 //! The writer side of each scheme TensorFS produces (spec §6): its complete `Encoding`, and the
 //! versioned producers `quantize_measured` runs (fp8.rowwise, int8.convrot, nvfp4's minimum-error
-//! search, w4a8.convrot, SVDQuant's fit, ggml's reference quantizers). Shared math: `elem` (f32 to
+//! search, w4a8.convrot, ggml's reference quantizers). Shared math: `elem` (f32 to
 //! element codes) and `affine` (codes to packed words, the inverse of the decode's unpack). A
 //! producer has an explicit numerical revision: stored encoding semantics do not identify a
 //! quantizer.
@@ -26,8 +26,6 @@ pub use ggml::{GGML_REF_STRATEGY, written as ggml_written};
 pub use int8::CONVROT_STRATEGY;
 pub use nvfp4::MIN_SSE_STRATEGY;
 pub use svdq::SVDQ_FIT_STRATEGY;
-#[cfg(feature = "svdq")]
-pub use svdq::{svdq_fit, svdq_fit_workspace};
 pub use w4a8::W4A8_STRATEGY;
 
 /// What a producer encodes: the logical tensor, the target encoding and the source arrays by name.
@@ -204,11 +202,8 @@ mod tests {
             "src/format/encode/affine.rs",
             "src/format/encode/nvfp4.rs",
             "src/format/encode/svdq.rs",
-            "src/format/encode/svdq_fit.rs",
             "Cargo.toml",
             "../../Cargo.lock",
-            "../../vendor/faer/TENSORFS-PATCH.json",
-            "../../vendor/faer/src/linalg/svd/mod.rs",
             "src/format/encode/elem.rs",
             "../cozytensors/src/format/decode/elem.rs",
         ] {

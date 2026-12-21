@@ -117,7 +117,7 @@ if [[ ${1:-} != --once ]]; then
     page=()
     vite || page=(--watch web)
     exec watchexec --debounce 500ms --on-busy-update queue --shell none \
-        --watch crates "${page[@]}" --watch vendor --watch scripts/dev-local.sh \
+        --watch crates "${page[@]}" --watch scripts/dev-local.sh \
         --watch scripts/prepare-securefs.py --watch scripts/restart-calcifer-when-idle.py \
         --watch Cargo.toml --watch Cargo.lock --watch rust-toolchain.toml \
         --ignore '**/target/**' --ignore '**/node_modules/**' --ignore '**/dist/**' \

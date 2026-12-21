@@ -11,6 +11,3 @@ targets = [
 [advisories]
 unmaintained = "all"
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "paste: compile-time proc macro under vendor/faer's gemm for tensorfs/quantize (SVDQ fit, enabled by embedded cozy-runtime)" },
-]

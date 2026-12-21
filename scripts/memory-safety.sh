@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 
-git grep -nE '\bunsafe ?(\{|fn |impl |extern |\()' -- '*.rs' ':!vendor/' | grep -vE '^[^:]+:[0-9]+:\s*//' | cut -d: -f1 | sort -u \
+git grep -nE '\bunsafe ?(\{|fn |impl |extern |\()' -- '*.rs' | grep -vE '^[^:]+:[0-9]+:\s*//' | cut -d: -f1 | sort -u \
   | diff -u <(grep -v '^#' unsafe-boundaries.txt | sort) -
 
 # Owner decision (2026-12-17, cr-368): Structural VRAM reclamation lockdown.

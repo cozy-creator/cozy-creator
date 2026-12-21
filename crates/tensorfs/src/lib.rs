@@ -2,7 +2,7 @@
 //! and (with `net`, on by default) Hub/S3/R2 fetch, `hf_remote` HTTP helper, and the async
 //! `Client` session API.
 //!
-//! Offline ETL, model converters, families, quantizers (`faer`/`rayon`/`pulp`), repacking, export,
+//! Offline ETL, model converters, families, quantizers, repacking, export,
 //! and the `tfs` CLI live in `tensorfs-tools`. Pure zero-network runtime reading lives in `cozytensors`.
 #![deny(unreachable_pub)]
 
