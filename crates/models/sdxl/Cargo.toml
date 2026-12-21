@@ -1,6 +1,6 @@
 [package]
 name = "sdxl"
-description = "Zero-Python Rust SDXL UNet2DConditionModel + shared Conv2d AutoencoderKL / AutoencoderKLFlux2 VAE decoder"
+description = "SDXL UNet2DConditionModel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
