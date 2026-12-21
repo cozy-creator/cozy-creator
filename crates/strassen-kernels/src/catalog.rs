@@ -1202,7 +1202,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         id: "attention_cudnn",
         category: KernelCategory::Attention,
         csrc_files: &["csrc/shims/cudnn_fe.cpp", "csrc/custom/flash_attention.cu"],
-        entrypoints: &["cudnn_sdpa_bf16", "flash_attention_d128"],
+        entrypoints: &["cudnn_sdpa_bf16", "flash_attention_d128", "flash_attention_d128_causal"],
         supported_arches: ALL_ARCHES,
         lanes: &[
             QuantLane::Bf16,

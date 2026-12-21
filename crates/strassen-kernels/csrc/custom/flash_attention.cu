@@ -239,6 +239,7 @@ __device__ __forceinline__ void fa_cp_async_tile_64x128(
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
+template <bool CAUSAL>
 __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -307,14 +308,25 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
     float l0 = 0.0f;
     float l1 = 0.0f;
 
+    int effective_seq_k = seq_k;
+    if constexpr (CAUSAL) {
+        // Bottom-right causal mask: query row `r` attends to keys `c <= r + (seq_k - seq_q)`.
+        // Highest query row in this CTA is `q_block_start + kFaBr - 1`, so keys at or beyond
+        // `q_block_start + kFaBr + (seq_k - seq_q)` are completely masked for every row in CTA.
+        const int causal_limit = q_block_start + kFaBr + (seq_k - seq_q);
+        effective_seq_k = causal_limit <= 0 ? 0 : (causal_limit < seq_k ? causal_limit : seq_k);
+    }
+
     // 3. Prologue: prefetch K_0[64, 128] into k_smem.
-    fa_cp_async_tile_64x128(k_smem, k_head, 0, seq_k, k_seq_stride, tid);
-    fa_cp_async_commit();
-    fa_cp_async_wait_all();
-    __syncthreads();
+    if (effective_seq_k > 0) {
+        fa_cp_async_tile_64x128(k_smem, k_head, 0, seq_k, k_seq_stride, tid);
+        fa_cp_async_commit();
+        fa_cp_async_wait_all();
+        __syncthreads();
+    }
 
     // 4. Pipelined K/V loop: overlap V_t DMA with Q@K_t^T + softmax, and K_{t+1} DMA with P@V_t.
-    for (int k_start = 0; k_start < seq_k; k_start += kFaBc) {
+    for (int k_start = 0; k_start < effective_seq_k; k_start += kFaBc) {
         // 4a. Start async DMA of V_t[64, 128] into v_smem while Tensor Cores compute S = Q @ K_t^T.
         fa_cp_async_tile_64x128(v_smem, v_head, k_start, seq_k, v_seq_stride, tid);
         fa_cp_async_commit();
@@ -348,26 +360,54 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
             }
         }
 
-        // 4c. Scale + tail masking + in-register FP32 online softmax (4-thread quad reduction).
+        // 4c. Scale + tail/causal masking + in-register FP32 online softmax (4-thread quad reduction).
         float m_tile0 = -INFINITY;
         float m_tile1 = -INFINITY;
         const bool partial_tile = (k_start + kFaBc) > seq_k;
+        bool need_mask = partial_tile;
+        if constexpr (CAUSAL) {
+            need_mask = need_mask || ((k_start + kFaBc - 1) > (q_block_start + (seq_k - seq_q)));
+        }
+        if (need_mask) {
+            if constexpr (CAUSAL) {
+                const int causal_offset = seq_k - seq_q;
+                const int r0 = q_block_start + warp * 16 + group_id;
+                const int lim0 = r0 + causal_offset;
+                const int lim1 = (r0 + 8) + causal_offset;
+                const int max_c0 = (lim0 + 1) < seq_k ? (lim0 + 1) : seq_k;
+                const int max_c1 = (lim1 + 1) < seq_k ? (lim1 + 1) : seq_k;
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            if (partial_tile) {
-                const int c0 = k_start + nt * 8 + tid_in_group * 2;
-                s_acc[nt][0] = (c0 < seq_k) ? (s_acc[nt][0] * scale) : -INFINITY;
-                s_acc[nt][1] = ((c0 + 1) < seq_k) ? (s_acc[nt][1] * scale) : -INFINITY;
-                s_acc[nt][2] = (c0 < seq_k) ? (s_acc[nt][2] * scale) : -INFINITY;
-                s_acc[nt][3] = ((c0 + 1) < seq_k) ? (s_acc[nt][3] * scale) : -INFINITY;
+                for (int nt = 0; nt < 8; ++nt) {
+                    const int c0 = k_start + nt * 8 + tid_in_group * 2;
+                    s_acc[nt][0] = (c0 < max_c0) ? (s_acc[nt][0] * scale) : -INFINITY;
+                    s_acc[nt][1] = ((c0 + 1) < max_c0) ? (s_acc[nt][1] * scale) : -INFINITY;
+                    s_acc[nt][2] = (c0 < max_c1) ? (s_acc[nt][2] * scale) : -INFINITY;
+                    s_acc[nt][3] = ((c0 + 1) < max_c1) ? (s_acc[nt][3] * scale) : -INFINITY;
+                    m_tile0 = fmaxf(m_tile0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                    m_tile1 = fmaxf(m_tile1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+                }
             } else {
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const int c0 = k_start + nt * 8 + tid_in_group * 2;
+                    s_acc[nt][0] = (c0 < seq_k) ? (s_acc[nt][0] * scale) : -INFINITY;
+                    s_acc[nt][1] = ((c0 + 1) < seq_k) ? (s_acc[nt][1] * scale) : -INFINITY;
+                    s_acc[nt][2] = (c0 < seq_k) ? (s_acc[nt][2] * scale) : -INFINITY;
+                    s_acc[nt][3] = ((c0 + 1) < seq_k) ? (s_acc[nt][3] * scale) : -INFINITY;
+                    m_tile0 = fmaxf(m_tile0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                    m_tile1 = fmaxf(m_tile1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
                 s_acc[nt][0] *= scale;
                 s_acc[nt][1] *= scale;
                 s_acc[nt][2] *= scale;
                 s_acc[nt][3] *= scale;
+                m_tile0 = fmaxf(m_tile0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                m_tile1 = fmaxf(m_tile1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
             }
-            m_tile0 = fmaxf(m_tile0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
-            m_tile1 = fmaxf(m_tile1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
         m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 1));
         m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 2));
@@ -456,7 +496,7 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
 
         // 4e. Start async DMA of K_{t+1}[64, 128] into k_smem while Tensor Cores compute O += P @ V_t.
         const int next_k = k_start + kFaBc;
-        if (next_k < seq_k) {
+        if (next_k < effective_seq_k) {
             fa_cp_async_tile_64x128(k_smem, k_head, next_k, seq_k, k_seq_stride, tid);
             fa_cp_async_commit();
         }
@@ -483,7 +523,7 @@ __global__ void __launch_bounds__(kFaWarps * kWarpSize, 2) flash_attention_d128_
         }
 
         // 4g. Wait for K_{t+1} DMA to finish and ensure all warps are done reading v_smem.
-        if (next_k < seq_k) {
+        if (next_k < effective_seq_k) {
             fa_cp_async_wait_all();
             __syncthreads();
         }
@@ -806,7 +846,7 @@ STRASSEN_EXPORT int flash_attention_d128(
             static_cast<unsigned int>(heads),
             static_cast<unsigned int>(batch));
         const dim3 block(kFaWarps * kWarpSize, 1, 1);
-        flash_attention_d128_kernel<<<grid, block, kFaSmemBytes, stream>>>(
+        flash_attention_d128_kernel<false><<<grid, block, kFaSmemBytes, stream>>>(
             static_cast<const __nv_bfloat16*>(q),
             static_cast<const __nv_bfloat16*>(k),
             static_cast<const __nv_bfloat16*>(v),
@@ -838,6 +878,70 @@ STRASSEN_EXPORT int flash_attention_d128(
         eff_o,
         eff_scale,
         stream);
+}
+
+STRASSEN_EXPORT int flash_attention_d128_causal(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0
+        || head_dim > kFlashMaxHeadDim) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_stride;
+    const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
+    const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+    const uintptr_t ptr_align =
+        reinterpret_cast<uintptr_t>(q)
+        | reinterpret_cast<uintptr_t>(k)
+        | reinterpret_cast<uintptr_t>(v)
+        | reinterpret_cast<uintptr_t>(out);
+    const bool aligned_16b =
+        (ptr_align & 15u) == 0u
+        && (eff_q & 7) == 0
+        && (eff_k & 7) == 0
+        && (eff_v & 7) == 0
+        && (eff_o & 7) == 0;
+
+    if (head_dim == kFaD && aligned_16b) {
+        const dim3 grid(
+            static_cast<unsigned int>((seq_q + kFaBr - 1) / kFaBr),
+            static_cast<unsigned int>(heads),
+            static_cast<unsigned int>(batch));
+        const dim3 block(kFaWarps * kWarpSize, 1, 1);
+        flash_attention_d128_kernel<true><<<grid, block, kFaSmemBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __nv_bfloat16*>(k),
+            static_cast<const __nv_bfloat16*>(v),
+            static_cast<__nv_bfloat16*>(out),
+            heads,
+            seq_q,
+            seq_k,
+            eff_q,
+            eff_k,
+            eff_v,
+            eff_o,
+            eff_scale);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    return static_cast<int>(cudaErrorNotSupported);
 }
 
 STRASSEN_EXPORT int flash_attention_d512_bf16(

@@ -49,7 +49,9 @@ use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
-use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
+use strassen::diffusion::quantize_bf16;
+#[cfg(test)]
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::weights::{WeightLoader, WeightManifest};
 pub use strassen::diffusion::{
     linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
@@ -1070,6 +1072,7 @@ pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
 ///   `0..=(start + q_rel)`.
 /// - **Bidirectional image / target segments** (`is_causal = false`): every query in
 ///   `start..end` attends to keys `0..key_end`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn block_causal_sdpa_segment_bf16(
     q_bf16: &[u8],

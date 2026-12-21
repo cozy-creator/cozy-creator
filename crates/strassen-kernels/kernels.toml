@@ -2790,6 +2790,35 @@ args = [
 ]
 
 [[kernel]]
+name = "flash_attention_d128_causal"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "custom/flash_attention.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "head_dim_128", "causal"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "flash_attention_d512_bf16"
 fn_type = "FnStrassenFlashSdpaHd512Bf16"
 unit = "custom/flash_attention.cu"
@@ -6628,6 +6657,7 @@ fields = [
     ["silu_mul_bf16", "swiglu_bf16", true],
     ["rope_4d_bf16", "rope_4d_bf16", true],
     ["flash_sdpa_bf16", "flash_attention_d128", true],
+    ["flash_sdpa_d128_causal", "flash_attention_d128_causal", false],
     ["flash_sdpa_bf16_scalar", "flash_attention_bf16", false],
     ["flash_sdpa_bf16_fp16acc", "flash_attention_fp16acc", false],
     ["euler_step_bf16", "euler_step_bf16", true],

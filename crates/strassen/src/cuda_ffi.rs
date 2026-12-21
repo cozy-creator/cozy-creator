@@ -6580,18 +6580,28 @@ impl StrassenKernelOps {
         check_cu("cudnn_sdpa_prepare", rc)
     }
 
-    /// Query exact `cudnn-frontend` SDPA workspace bytes (MHA/GQA, BF16/FP16) with zero GPU alloc.
-    /// Returns `Ok(None)` when cuDNN is unavailable or declines the shape (never fabricates `0`).
+    /// Query exact `cudnn-frontend` SDPA workspace bytes (MHA/GQA, optional row_bias, BF16/FP16)
+    /// with zero GPU alloc. Returns `Ok(None)` when cuDNN is unavailable or declines the shape
+    /// (never fabricates `0`).
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_workspace_bytes(
-        &self, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, causal: bool, is_f16: bool,
+        &self,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        causal: bool,
+        has_bias: bool,
+        is_f16: bool,
     ) -> Result<Option<u64>> {
         if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 {
             return Ok(None);
         }
         let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
         let (q_s, kv_s) = (i64::from(h_q) * i64::from(head_dim), i64::from(h_kv) * i64::from(head_dim));
-        if h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
+        if !has_bias && h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
             // SAFETY: Validated positive dims/strides; sidecar workspace query performs zero GPU allocation.
             let ws = unsafe { f(batch, h_q, seq_q, seq_k, head_dim, q_s, kv_s, kv_s, q_s, c_int::from(causal)) };
             return Ok((ws >= 0).then_some(ws as u64));
@@ -6601,7 +6611,12 @@ impl StrassenKernelOps {
             batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal),
             q_batch_stride: -1, q_seq_stride: q_s, k_batch_stride: -1, k_seq_stride: kv_s,
             v_batch_stride: -1, v_seq_stride: kv_s, o_batch_stride: -1, o_seq_stride: q_s,
-            has_bias: 0, bias_b: 0, bias_h: 0, bias_q: 0, bias_k: 0, bias_is_f32: 0,
+            has_bias: i32::from(has_bias),
+            bias_b: i32::from(has_bias),
+            bias_h: i32::from(has_bias),
+            bias_q: i32::from(has_bias),
+            bias_k: if has_bias { seq_k } else { 0 },
+            bias_is_f32: 0,
         };
         let mut ws: usize = 0;
         // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU allocation.
@@ -6699,23 +6714,43 @@ impl StrassenKernelOps {
                 );
             });
         }
-        self.flash_sdpa_bf16(
-            q,
-            k,
-            v,
-            out,
-            batch,
-            heads,
-            seq_q,
-            seq_k,
-            head_dim,
-            q_seq_stride,
-            k_seq_stride,
-            v_seq_stride,
-            o_seq_stride,
-            scale,
-            stream,
-        )
+        if head_dim == 128 {
+            self.flash_sdpa_bf16(
+                q,
+                k,
+                v,
+                out,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream,
+            )
+        } else {
+            self.flash_sdpa_bf16_scalar(
+                q,
+                k,
+                v,
+                out,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream,
+            )
+        }
     }
 
     /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA),
@@ -7009,7 +7044,9 @@ impl StrassenKernelOps {
     }
 
     /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`) with explicit
-    /// caller-owned workspace.
+    /// caller-owned workspace, rebinding deterministically to `flash_attention_d128_causal` when
+    /// cuDNN is absent or returns `CUDA_ERROR_NOT_SUPPORTED` and `head_dim == 128` (preserving
+    /// all real CUDA/OOM/workspace errors and failing closed for `head_dim != 128`).
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_sdpa_causal_bf16_with_workspace(
         &self,
@@ -7030,34 +7067,52 @@ impl StrassenKernelOps {
         workspace: Option<&DeviceBuf>,
         stream: StreamHandle,
     ) -> Result<()> {
-        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_bf16".into())
-        })?;
-        let func = cudnn.sdpa_causal_bf16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_bf16".into())
-        })?;
-        let outcome = launch_cudnn_with_ws(
-            workspace,
-            stream,
-            || {
-                query_cudnn_sdpa_ws_bytes(
-                    cudnn, false, batch, heads, seq_q, seq_k, head_dim,
-                    q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, true,
-                )
-            },
-            |ws_ptr, ws_bytes| unsafe {
-                // SAFETY: Caller supplies valid BF16 Q/K/V/O buffers and live workspace on `stream`.
-                func(
-                    q as *const c_void, k as *const c_void, v as *const c_void, out as *mut c_void,
-                    batch, heads, seq_q, seq_k, head_dim,
-                    q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                    scale, ws_ptr, ws_bytes, stream.raw(),
-                )
-            },
-        );
-        check_cudnn_launch("cudnn_sdpa_causal_bf16", outcome)?;
-        crate::v1::telemetry::inc_attn_cudnn9_causal();
-        Ok(())
+        if let Some(cudnn) = self.sidecar.cudnn()
+            && let Some(func) = cudnn.sdpa_causal_bf16
+        {
+            let outcome = launch_cudnn_with_ws(
+                workspace,
+                stream,
+                || {
+                    query_cudnn_sdpa_ws_bytes(
+                        cudnn, false, batch, heads, seq_q, seq_k, head_dim,
+                        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, true,
+                    )
+                },
+                |ws_ptr, ws_bytes| unsafe {
+                    // SAFETY: Caller supplies valid BF16 Q/K/V/O buffers and live workspace on `stream`.
+                    func(
+                        q as *const c_void, k as *const c_void, v as *const c_void, out as *mut c_void,
+                        batch, heads, seq_q, seq_k, head_dim,
+                        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
+                        scale, ws_ptr, ws_bytes, stream.raw(),
+                    )
+                },
+            );
+            if classify_cudnn_try_outcome("cudnn_sdpa_causal_bf16", outcome)? {
+                crate::v1::telemetry::inc_attn_cudnn9_causal();
+                return Ok(());
+            }
+            if head_dim == 128 && self.has_flash_sdpa_d128_causal() {
+                crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
+                return self.flash_sdpa_d128_causal(
+                    q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+                    q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, stream,
+                );
+            }
+            return Err(Error::Unsupported(format!(
+                "cudnn_sdpa_causal_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}) and no native causal fallback exists"
+            )));
+        }
+        if head_dim == 128 && self.has_flash_sdpa_d128_causal() {
+            return self.flash_sdpa_d128_causal(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+                q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, stream,
+            );
+        }
+        Err(Error::Unsupported(format!(
+            "loaded sidecar lacks cudnn_sdpa_causal_bf16 and native causal fallback for head_dim={head_dim}"
+        )))
     }
 
     /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`).
@@ -7717,6 +7772,70 @@ impl StrassenKernelOps {
             )
         })?;
         crate::v1::telemetry::inc_attn_fa2_mma();
+        Ok(())
+    }
+
+    /// Whether the loaded sidecar exports native bottom-right causal BF16 `head_dim == 128`
+    /// FlashAttention-2 (`flash_attention_d128_causal` in `custom/flash_attention.cu`).
+    #[inline]
+    pub fn has_flash_sdpa_d128_causal(&self) -> bool {
+        self.sidecar.has_flash_sdpa_d128_causal()
+    }
+
+    /// Launch bottom-right causal BF16 `head_dim == 128` FlashAttention-2
+    /// (`flash_attention_d128_causal`): exact bottom-right mask `c <= r + (seq_k - seq_q)` with
+    /// zero extra device workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_d128_causal(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().flash_sdpa_d128_causal.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export flash_attention_d128_causal; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid 16B-aligned BF16 Q/K/V/O buffers matching shapes & strides.
+        let rc = unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_NOT_SUPPORTED {
+            return Err(Error::Unsupported(format!(
+                "flash_attention_d128_causal declined shape/alignment (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
+        check_cu("flash_attention_d128_causal", rc)?;
+        crate::v1::telemetry::inc_attn_fa2_causal_d128();
         Ok(())
     }
 
