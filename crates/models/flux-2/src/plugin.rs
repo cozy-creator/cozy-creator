@@ -37,7 +37,7 @@ use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
     OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, StepDownAttempt,
-    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding,
 };
 use strassen::{DType, DenoiseGeometry};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
@@ -998,7 +998,7 @@ impl Flux2Session {
                 &self.resolver,
             )
             .map_err(map_author_err)?;
-            let ladder = compile_plan_ladder(&graph, self.backend.target(), hw_budget)
+            let ladder = strassen::author::compile_plan_for(&graph, &self.backend, hw_budget)
                 .map_err(map_plan_err)?;
             self.plan_cache.insert(key.clone(), (graph, ladder));
         }

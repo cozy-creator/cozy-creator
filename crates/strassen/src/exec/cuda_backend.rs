@@ -33,7 +33,7 @@ use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
     TensorDesc, ValId, WeightEncoding, WeightRef,
 };
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ScheduleOp, SlotRef, VmmHandleRole,
 };
@@ -824,6 +824,24 @@ impl ExecBackend for LiveExecBackend {
         }
     }
 
+    fn workspace_bytes(
+        &self,
+        graph: &OpGraph,
+        node: &OpNode,
+        choice: &KernelChoice,
+    ) -> Result<u64, PlanError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            return self.cuda_workspace_bytes(graph, node, choice);
+        }
+        let _ = (graph, node);
+        Err(PlanError::WorkspaceUnresolved {
+            node_id: choice.node_id,
+            kernel_id: choice.kernel_id.clone(),
+            query: choice.workspace_query.clone().unwrap_or_default(),
+        })
+    }
+
     #[cfg(feature = "cuda")]
     fn validate_bindings(&self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
         if self.engine.is_cuda() {
@@ -1373,8 +1391,213 @@ impl ExecBackend for LiveExecBackend {
 // CUDA Prepare + Per-Op Kernel Dispatch (`--features cuda`, zero `unsafe`)
 // ============================================================================
 
+#[cfg(test)]
+mod workspace_query_tests {
+    use super::*;
+    use crate::author::{MemoryWeightResolver, Net, compile_plan_for};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use crate::kernels::SmArch;
+
+    /// #5314: planning asks the backend to prepare vendor workspaces instead of guessing them.
+    #[test]
+    fn planning_asks_the_backend_for_prepared_workspaces() {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "proj.weight", vec![16, 16]).unwrap();
+        let x = TensorDesc::contiguous(vec![4, 16], DType::Bf16);
+        let g = Net::record(&[("x", x)], &r, |net, x| net.linear("proj", x[0], 16)).unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        compile_plan_for(&g, &backend, &budget).expect("CpuRef kernels need no prepared workspace");
+
+        // An sm_120 cuBLASLt linear does; a backend that cannot measure it refuses.
+        let mut asked = Vec::new();
+        let err = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |node, choice| {
+            asked.push(choice.workspace_query.clone());
+            backend.workspace_bytes(&g, node, choice)
+        })
+        .expect_err("no device to measure on");
+        assert!(matches!(err, PlanError::WorkspaceUnresolved { .. }));
+        assert_eq!(
+            asked,
+            vec![Some("cublasLtMatmulAlgoGetHeuristic".to_owned())]
+        );
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl LiveExecBackend {
+    /// Answer `choice.workspace_query` by building the vendor plan for `node`'s shapes now, so
+    /// the plan records the exact workspace and nothing is compiled while running (D18).
+    fn cuda_workspace_bytes(
+        &self,
+        graph: &OpGraph,
+        node: &OpNode,
+        choice: &KernelChoice,
+    ) -> Result<u64, PlanError> {
+        let query = choice.workspace_query.as_deref().unwrap_or_default();
+        let refuse = |detail: String| {
+            PlanError::InvalidGraph(format!(
+                "workspace query `{query}` for node '{}' ({}): {detail}",
+                node.name, choice.kernel_id
+            ))
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| refuse(e.to_string()))?;
+        let input = |i: usize, rank: usize| {
+            node.inputs
+                .get(i)
+                .and_then(|&v| graph.value_desc(v))
+                .filter(|d| d.shape.len() >= rank)
+                .ok_or_else(|| refuse(format!("input {i} is not rank {rank}")))
+        };
+        let as_i32 = |v: usize| i32::try_from(v).map_err(|_| refuse(format!("{v} exceeds i32")));
+        let bytes = match (query, &node.op) {
+            (
+                "cublasLtMatmulAlgoGetHeuristic",
+                OpKind::Linear {
+                    in_features,
+                    out_features,
+                    ..
+                },
+            ) => {
+                let x = input(0, 1)?;
+                let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
+                cuda.cublas().linear_plan_workspace_bytes(
+                    x.dtype,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    cuda.cublas_workspace().bytes(),
+                )
+            }
+            // The arm writes the modulated input into the planned slice, then runs the cuBLASLt
+            // GEMM (plan built here) with the engine workspace.
+            (
+                "cublasLtMatmulAlgoGetHeuristic",
+                OpKind::ModulateLinear {
+                    in_features,
+                    out_features,
+                    ..
+                },
+            ) => {
+                let x = input(0, 1)?;
+                let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
+                let x_bytes = x.byte_len().map_err(|e| refuse(e.to_string()))?;
+                cuda.cublas()
+                    .linear_plan_workspace_bytes(
+                        x.dtype,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        cuda.cublas_workspace().bytes(),
+                    )
+                    .map(|_| x_bytes)
+            }
+            ("cudnn_sdpa_workspace_bytes", OpKind::Attention(p)) => {
+                let (q, k) = (input(0, 4)?, input(1, 4)?);
+                let q_stride = i64::from(as_i32(p.heads * p.head_dim)?);
+                let kv_stride = i64::from(as_i32(p.kv_heads * p.head_dim)?);
+                cuda.ops().cudnn_sdpa_plan_workspace_bytes(
+                    q.dtype == DType::Fp16,
+                    as_i32(q.shape[0])?,
+                    as_i32(p.heads)?,
+                    as_i32(q.shape[1])?,
+                    as_i32(k.shape[1])?,
+                    as_i32(p.head_dim)?,
+                    q_stride,
+                    kv_stride,
+                    kv_stride,
+                    q_stride,
+                    p.mask == AttentionMask::Causal,
+                )
+            }
+            ("attention_workspace_bytes", OpKind::Attention(p)) => {
+                let (q, k) = (input(0, 4)?, input(1, 4)?);
+                cuda.ops()
+                    .attn_workspace_bytes(
+                        as_i32(q.shape[0])?,
+                        as_i32(p.heads)?,
+                        as_i32(q.shape[1])?,
+                        as_i32(k.shape[1])?,
+                        as_i32(p.head_dim)?,
+                        crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE,
+                    )
+                    .map(|b| b as u64)
+            }
+            (
+                "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    ..
+                },
+            ) if choice.kernel_id == "cuda_backend::conv2d_f32" => {
+                // conv_vae `conv2d_f32` splits the slice into equal im2col and output halves.
+                let w_out = node
+                    .outputs
+                    .first()
+                    .and_then(|&v| graph.value_desc(v))
+                    .and_then(|d| d.shape.get(3).copied())
+                    .ok_or_else(|| refuse("output is not NCHW".to_owned()))?;
+                let batch = input(0, 4)?.shape[0];
+                crate::cuda_ffi::conv2d_f32_im2col_min_scratch_bytes(
+                    batch,
+                    *in_channels,
+                    *out_channels,
+                    kernel[0],
+                    kernel[1],
+                    w_out,
+                )
+                .map(|(col, out)| 2 * (col.max(out) as u64))
+            }
+            (
+                "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    stride,
+                    padding,
+                    ..
+                },
+            ) => {
+                let x = input(0, 4)?;
+                cuda.ops()
+                    .conv2d_workspace_bytes(
+                        as_i32(x.shape[0])?,
+                        as_i32(*in_channels)?,
+                        as_i32(x.shape[2])?,
+                        as_i32(x.shape[3])?,
+                        as_i32(*out_channels)?,
+                        as_i32(kernel[0])?,
+                        as_i32(kernel[1])?,
+                        as_i32(stride[0])?,
+                        as_i32(stride[1])?,
+                        as_i32(padding[0])?,
+                        as_i32(padding[1])?,
+                        1,
+                        1,
+                        false,
+                        query == "cudnn_conv2d_f16_workspace_bytes",
+                    )
+                    .and_then(|b| {
+                        b.ok_or_else(|| Error::Unsupported("cuDNN conv2d declined".into()))
+                    })
+            }
+            _ => return Err(refuse("the CUDA backend has no such query".to_owned())),
+        };
+        bytes.map_err(|e| refuse(e.to_string()))
+    }
+
     fn prepare_cuda(
         &mut self,
         plan: &CompiledPlan,
@@ -1919,22 +2142,18 @@ impl LiveExecBackend {
                 let out_ptr = ptr_of(&output_slices[0].1)?;
 
                 let res = match kernel_id {
-                    "strassen_flash_attn_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
+                    "flash_attention_d128_causal" => cuda.ops().flash_sdpa_d128_causal(
                         q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
                         q_stride, kv_stride, kv_stride, q_stride, scale, stream,
                     ),
-                    "strassen_flash_attn_d128" => cuda.ops().flash_sdpa_bf16(
+                    "flash_attention_bf16" => cuda.ops().flash_sdpa_bf16(
                         q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
                         q_stride, kv_stride, kv_stride, q_stride, scale, stream,
                     ),
-                    "strassen_flash_attn_dense_fp16acc" => cuda.ops().flash_sdpa_bf16_fp16acc(
-                        q_ptr, k_ptr, v_ptr, out_ptr, batch, heads, seq_q, seq_k, head_dim,
-                        q_stride, kv_stride, kv_stride, q_stride, scale, stream,
-                    ),
-                    "strassen_attn_int8_mma" => {
+                    "attention_int8_mma" => {
                         let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: "strassen_attn_int8_mma requires workspace slice".to_owned(),
+                            detail: "attention_int8_mma requires workspace slice".to_owned(),
                         })?;
                         let ws_ptr = ptr_of(ws)?;
                         cuda.ops().attn_int8_dense_bf16(
@@ -1943,7 +2162,7 @@ impl LiveExecBackend {
                             q_stride, scale, None, None, stream,
                         )
                     }
-                    "cudnn_sdpa_fa3_hopper_causal" | "cudnn_sdpa_causal_prepared" => {
+                    "cudnn_sdpa_causal_bf16" | "cudnn_sdpa_causal_f16" => {
                         match q_desc.dtype {
                             DType::Fp16 => cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
                                 q_ptr,
@@ -1984,7 +2203,7 @@ impl LiveExecBackend {
                             dt => Err(Error::Unsupported(format!("cuDNN causal SDPA on {dt}"))),
                         }
                     }
-                    "cudnn_sdpa_fa3_hopper" | "cudnn_sdpa_dense_prepared" => match q_desc.dtype {
+                    "cudnn_sdpa_bf16" | "cudnn_sdpa_f16" => match q_desc.dtype {
                         DType::Fp16 => cuda.ops().cudnn_sdpa_f16_with_workspace(
                             q_ptr,
                             k_ptr,
