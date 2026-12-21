@@ -6368,30 +6368,6 @@ args = [
 ]
 
 [[kernel]]
-name = "tile_blend_linear_bf16"
-fn_type = "FnStrassenTileBlendLinearBf16"
-unit = "custom/tile_blend.cu"
-group = "vae_3d"
-precision = "ieee"
-sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
-os = ["linux", "windows"]
-domain = ["bf16"]
-optional = false
-required_symbol = true
-ret = "CuResult"
-args = [
-    ["a", "*const c_void"],
-    ["b", "*const c_void"],
-    ["out", "*mut c_void"],
-    ["outer", "i64"],
-    ["a_len", "i64"],
-    ["b_len", "i64"],
-    ["inner", "i64"],
-    ["extent", "i64"],
-    ["stream", "CuStream"],
-]
-
-[[kernel]]
 name = "unary_activation_bf16"
 fn_type = "FnStrassenUnary"
 unit = "custom/activation.cu"
@@ -6952,7 +6928,6 @@ fields = [
     ["conv3d_f16", "conv3d_f16", false],
     ["layerscale_residual_f16_f32", "layer_scale_residual_f16_f32", false],
     ["zero_center_rms_norm_f32", "rms_norm_zero_centered_f32", false],
-    ["tile_blend_linear_bf16", "tile_blend_linear_bf16", false],
 ]
 
 [[bundle]]
