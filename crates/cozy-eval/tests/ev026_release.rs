@@ -13,6 +13,10 @@ use serde_json::json;
 const BIN: &str = env!("CARGO_BIN_EXE_cozy-eval");
 
 fn paired_report(psnr: f64) -> EvalReport {
+    paired_report_items(&[psnr])
+}
+
+fn paired_report_items(psnrs: &[f64]) -> EvalReport {
     let protocol = serde_json::from_value(json!({
         "suite_name": "parity", "eval_lane": "paired-parity", "changes": ["post-latent"],
         "git_sha": "abc", "runtime_version": "rc", "machine": "pod-a", "baseline_machine": "pod-a",
@@ -20,17 +24,22 @@ fn paired_report(psnr: f64) -> EvalReport {
         "same_pod": true, "paired_source": "test-control"
     }))
     .unwrap();
-    let row: ItemEvalScore = serde_json::from_value(json!({
-        "model": "example", "track": "t2i", "item_id": "a", "status": "ok",
-        "extra_metrics": {"paired_native_psnr_db": psnr},
-        "paired_parity": {
-            "ssim_luma": 1., "ssim_rgb": 1., "ms_ssim": 1., "norm_l1": 0.,
-            "mse": 0., "psnr_db": psnr, "frac_changed": 0., "edge_diff": 0., "hist_sim": 1.
-        }
-    }))
-    .unwrap();
-    let models = vec![row.model.clone()];
-    let rows = vec![row];
+    let rows: Vec<ItemEvalScore> = psnrs
+        .iter()
+        .enumerate()
+        .map(|(i, psnr)| {
+            serde_json::from_value(json!({
+                "model": "example", "track": "t2i", "item_id": format!("item-{i}"), "status": "ok",
+                "extra_metrics": {"paired_native_psnr_db": psnr},
+                "paired_parity": {
+                    "ssim_luma": 1., "ssim_rgb": 1., "ms_ssim": 1., "norm_l1": 0.,
+                    "mse": 0., "psnr_db": psnr, "frac_changed": 0., "edge_diff": 0., "hist_sim": 1.
+                }
+            }))
+            .unwrap()
+        })
+        .collect();
+    let models = vec![rows[0].model.clone()];
     let agg = aggregate_report(&rows, &models, &Default::default());
     let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default(), None).unwrap();
     EvalReport::build(
@@ -42,6 +51,14 @@ fn paired_report(psnr: f64) -> EvalReport {
         rows,
     )
     .unwrap()
+}
+
+#[test]
+fn one_broken_item_cannot_be_averaged_away() {
+    let mut psnrs = vec![99.; 9];
+    psnrs.push(20.);
+    assert_eq!(paired_report_items(&psnrs).gate.verdict, Verdict::Fail);
+    assert_eq!(paired_report_items(&[99.; 10]).gate.verdict, Verdict::Pass);
 }
 
 #[test]

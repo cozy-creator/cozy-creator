@@ -1514,7 +1514,7 @@ fn extract_video_samples(
 
     let adjacent_rgb_reversal = if adjacent && !selected.is_empty() {
         if keyframes.len() != selected.len() {
-            return Err(EvalError::Metric("incomplete adjacent video sample".into()));
+            return extract_video_samples(path, cfg, false);
         }
         let result = rgb_reversal(&keyframes, &selected);
         let mut index = 0;

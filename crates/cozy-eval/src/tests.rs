@@ -2097,8 +2097,14 @@ fn required_audio_survives_judge_rescoring_and_distinguishes_missing_evidence() 
     assert_eq!(row.vlm.as_ref().unwrap().sc, 10.0);
     // One required silent output in twenty must not be hidden by the global pass rate.
     let mut rows = vec![row.clone()];
+    let mut click = vec![0.0; 32_000];
+    click[0..800].fill(0.2);
+    assert_eq!(
+        assess(&mut row, Some(score(&click))),
+        vec![FailureFlag::SilentRequiredAudio]
+    );
     let mut cue = vec![0.0; 32_000];
-    cue[0..800].fill(0.2);
+    cue[0..4_800].fill(0.2);
     assert!(assess(&mut row, Some(score(&cue))).is_empty());
     for i in 1..20 {
         row.item_id = format!("tone-{i}");
