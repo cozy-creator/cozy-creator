@@ -20,7 +20,7 @@ use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     DType, ElementwiseOp, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc, ValId, WeightRef,
 };
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
     tiled_tensor_desc,
@@ -80,6 +80,23 @@ pub struct ExecOutput {
 pub trait ExecBackend {
     /// Target architecture implemented by this backend.
     fn target(&self) -> ExecTarget;
+
+    /// Workspace bytes `choice` needs for `node`'s shapes, measured by preparing the kernel on
+    /// this backend (D18: vendor plans are built here, never while running). Backends that
+    /// measure nothing refuse, so planning cannot proceed on a guess.
+    fn workspace_bytes(
+        &self,
+        graph: &OpGraph,
+        node: &OpNode,
+        choice: &KernelChoice,
+    ) -> Result<u64, PlanError> {
+        let _ = (graph, node);
+        Err(PlanError::WorkspaceUnresolved {
+            node_id: choice.node_id,
+            kernel_id: choice.kernel_id.clone(),
+            query: choice.workspace_query.clone().unwrap_or_default(),
+        })
+    }
 
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.

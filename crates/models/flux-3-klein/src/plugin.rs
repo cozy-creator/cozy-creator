@@ -27,7 +27,7 @@ use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
     OomStepDownRunner, OpGraph, PlanError, PlanLadder, ResidencyMode, StepDownAttempt,
-    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    StepDownOutcome, StepDownReceipt, ValId, WeightByteSource, WeightEncoding,
 };
 use strassen::noise::Noise;
 use strassen::{DType, DenoiseGeometry};
@@ -572,7 +572,7 @@ impl Flux3KleinSession {
                 PlanKind::CachedStep => record_flux3_cached_step_graph(&self.config, key.img_tokens, key.txt_tokens, key.ref_tokens, key.dtype, &self.resolver),
             }
             .map_err(map_author_err)?;
-            let ladder = compile_plan_ladder(&graph, self.backend.target(), hw_budget).map_err(map_plan_err)?;
+            let ladder = strassen::author::compile_plan_for(&graph, &self.backend, hw_budget).map_err(map_plan_err)?;
             self.plan_cache.insert(key.clone(), (graph, ladder));
         }
         let (graph, ladder) = &self.plan_cache[&key];

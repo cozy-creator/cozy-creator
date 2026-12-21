@@ -15,7 +15,7 @@ use strassen::author::{
 };
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner,
-    TensorDesc, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    TensorDesc, WeightByteSource, WeightEncoding,
 };
 use strassen::tensor::DType;
 use strassen::weights::WeightLoader;
@@ -999,7 +999,7 @@ impl BiRefNet {
             })
             .map_err(map_author_err)?;
             let budget = hardware_budget_for_engine(self.host.backend().engine(), vram_cap);
-            let ladder = compile_plan_ladder(&graph, self.host.backend().target(), &budget)
+            let ladder = strassen::author::compile_plan_for(&graph, self.host.backend(), &budget)
                 .map_err(|e| Error::Runtime(e.to_string()))?;
             let mut map = BTreeMap::new();
             map.insert(graph.inputs[0], in_bytes);
