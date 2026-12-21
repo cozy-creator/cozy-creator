@@ -78,8 +78,12 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
             continue;
         }
 
-        let block = block_of(it.key);
-        let group = isolation_group(it.key);
+        // Only sources without placement metadata need name-based fallback.
+        let (block, group) = if it.group_id.is_some() {
+            ("", None)
+        } else {
+            (block_of(it.key), isolation_group(it.key))
+        };
         let start_in_open = pack.and_then(|(c, component, last_block, last_gid, last_group)| {
             if component != it.component || last_gid != it.group_id {
                 return None;

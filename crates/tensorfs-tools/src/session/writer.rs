@@ -58,6 +58,7 @@ pub struct Writer {
 pub struct ComponentWriter<'a> {
     writer: &'a mut Writer,
     name: String,
+    group_id: Option<u32>,
 }
 
 fn from_writer(error: crate::store::Error) -> Failure {
@@ -266,6 +267,7 @@ impl Writer {
         Ok(ComponentWriter {
             writer: self,
             name: name.to_owned(),
+            group_id: None,
         })
     }
     /// Reopen a declared logical component without changing its class or config.
@@ -282,6 +284,7 @@ impl Writer {
         Ok(ComponentWriter {
             writer: self,
             name: name.to_owned(),
+            group_id: None,
         })
     }
     pub fn set_metadata(&mut self, key: &str, value: Value) -> Result<()> {
@@ -395,6 +398,13 @@ impl Writer {
 }
 
 impl ComponentWriter<'_> {
+    /// Force a component-local packing group for puts and copies on this handle.
+    /// Without an override, replacements and copies inherit existing metadata.
+    pub fn with_group_id(mut self, id: u32) -> Self {
+        self.group_id = Some(id);
+        self
+    }
+
     pub fn put(
         &mut self,
         key: &str,
@@ -404,6 +414,7 @@ impl ComponentWriter<'_> {
     ) -> Result<()> {
         self.writer.with(|raw| {
             raw.get(&self.name)
+                .with_group_id(self.group_id)
                 .put(key, &dtype, shape, Data::Plain(Source::Read(data)))
                 .map_err(from_writer)
         })
@@ -427,6 +438,7 @@ impl ComponentWriter<'_> {
             .collect();
         self.writer.with(|raw| {
             raw.get(&self.name)
+                .with_group_id(self.group_id)
                 .put(key, &dtype, shape, Data::Encoded { encoding, parts })
                 .map_err(from_writer)
         })
@@ -434,6 +446,7 @@ impl ComponentWriter<'_> {
     pub fn copy(&mut self, key: &str, source: &Component, as_key: Option<&str>) -> Result<()> {
         self.writer.with(|raw| {
             raw.get(&self.name)
+                .with_group_id(self.group_id)
                 .copy_as(as_key.unwrap_or(key), source.stored(), source.name(), key)
                 .map_err(from_writer)
         })
