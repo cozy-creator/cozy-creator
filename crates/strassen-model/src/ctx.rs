@@ -697,6 +697,33 @@ impl<'a> RunCtx<'a> {
         self.staged_inputs
     }
 
+    /// Bind a newly admitted operation to this invocation's limits and cancellation.
+    /// The worker passes the resulting spec to LocalComputeHost::begin_request.
+    /// Capacity is an upper bound on this request's plan. Sampling free VRAM
+    /// here would charge a warm runner twice for weights it already owns.
+    pub fn author_request_spec(
+        &self,
+        request_id: u64,
+        operation: strassen::author::OperationId,
+        steps: usize,
+    ) -> strassen::author::RequestSpec {
+        let resource = |name| self.weights().resource::<u64>(name).map(|n| *n);
+        let engine_limit = self.engine().vram_budget_bytes();
+        let worker_limit = resource(crate::VRAM_BUDGET_BYTES_RESOURCE_KEY);
+        let cap = self.invoke_meta().vram_cap_bytes.into_iter()
+            .chain(resource(crate::VRAM_CAP_BYTES_RESOURCE_KEY)).min();
+        let budget = strassen::exec::HardwareBudget {
+            usable_vram_bytes: engine_limit.min(worker_limit.unwrap_or(engine_limit)),
+            vram_cap_bytes: cap,
+            steps: steps.max(1),
+            // Existing planning estimates. These affect transfer cost only.
+            pcie_h2d_gbps: 25.0,
+            block_compute_ms_hint: 5.0,
+        };
+        strassen::author::RequestSpec::new(request_id, operation, budget)
+            .with_cancel(Arc::clone(self.cancellation()))
+    }
+
     /// Active inference precision profile (`Exact`, `Quality`, `Fast`, `Aggressive`).
     #[inline]
     pub fn profile(&self) -> InferenceProfile {
@@ -1054,5 +1081,45 @@ impl LocalRunHarness {
             ctx = ctx.with_session(sess.as_mut());
         }
         Ok(ctx)
+    }
+}
+
+#[cfg(test)]
+mod author_request_tests {
+    use super::*;
+    use strassen::author::{AuthorError, LocalComputeHost, OperationId};
+    use strassen::exec::CpuRefBackend;
+
+    #[test]
+    fn author_request_honors_every_ceiling_including_zero_and_the_live_cancel_token() {
+        let operation = OperationId::new("example", "transform");
+        for (worker, saved, live, expected) in [
+            (None, None, None, 32u64),
+            (Some(64u64), None, None, 32),
+            (Some(16), Some(24u64), Some(20), 16),
+            (Some(30), Some(8), Some(20), 8),
+            (Some(30), Some(30), Some(4), 4),
+            (Some(0), Some(32), None, 0),
+        ] {
+            let engine = Engine::cpu_with_vram_budget(strassen::SmArch::Sm89, 32 << 20);
+            let mut harness = LocalRunHarness::new().with_engine(engine);
+            if let Some(n) = worker {
+                harness.weights.insert_resource(crate::VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(n << 20));
+            }
+            if let Some(n) = saved {
+                harness.weights.insert_resource(crate::VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(n << 20));
+            }
+            let ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+                vram_cap_bytes: live.map(|n: u64| n << 20),
+                ..Default::default()
+            });
+            let spec = ctx.author_request_spec(17, operation, 6);
+            assert_eq!(spec.hw_budget.effective_cap_bytes(), expected << 20);
+            assert_eq!(spec.hw_budget.steps, 6);
+            let mut host = LocalComputeHost::new(spec, CpuRefBackend::new());
+            let req = strassen::author::Request::new(&mut host);
+            ctx.cancellation().store(true, Ordering::Release);
+            assert!(matches!(req.check_cancelled(), Err(AuthorError::Cancelled)));
+        }
     }
 }

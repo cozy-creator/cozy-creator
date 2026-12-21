@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -907,17 +907,42 @@ impl<'a, H: ComputeHost> Request<'a, H> {
 pub struct LocalComputeHost<B: ExecBackend> {
     spec: RequestSpec,
     backend: B,
-    plan_cache: BTreeMap<GraphFingerprint, PlanLadder>,
+    plan_cache: VecDeque<CachedPlan>,
     next_child_seq: u64,
 }
 
+#[cfg(test)]
+mod host_tests;
+
+// Bound metadata across arbitrary prompt lengths, tiles and aspect ratios.
+// Plans are cheap to reconstruct and never own the backend's resident weights.
+const HOT_PLANS: usize = 8;
+
+struct CachedPlan {
+    fingerprint: GraphFingerprint,
+    target: crate::exec::ExecTarget,
+    budget: HardwareBudget,
+    ladder: PlanLadder,
+}
+
 impl<B: ExecBackend> LocalComputeHost<B> {
+    /// Attach the next admitted request to this warm backend. A request replaces
+    /// its predecessor's cancellation scope and grant, never its bound weights.
+    /// The owner supplies the spec. A model receives the returned request.
+    pub fn begin_request(&mut self, spec: RequestSpec) -> Request<'_, Self> {
+        if self.spec.request_id != spec.request_id {
+            self.next_child_seq = 1;
+        }
+        self.spec = spec;
+        Request::new(self)
+    }
+
     /// Construct a local single-machine host wrapping `backend`.
     pub fn new(spec: RequestSpec, backend: B) -> Self {
         Self {
             spec,
             backend,
-            plan_cache: BTreeMap::new(),
+            plan_cache: VecDeque::new(),
             next_child_seq: 1,
         }
     }
@@ -934,7 +959,7 @@ impl<B: ExecBackend> LocalComputeHost<B> {
         &mut self.backend
     }
 
-    /// Number of compiled [`PlanLadder`]s cached by [`GraphFingerprint`].
+    /// Number of cached plans across graph shapes, target devices and admitted budgets.
     #[inline]
     pub fn cached_plan_count(&self) -> usize {
         self.plan_cache.len()
@@ -964,12 +989,25 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         if self.spec.cancel.load(Ordering::Acquire) {
             return Err(AuthorError::Cancelled);
         }
-        let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
-        if !cache_hit {
-            let ladder = compile_plan_ladder(graph, self.backend.target(), &self.spec.hw_budget)?;
-            self.plan_cache.insert(graph.fingerprint, ladder);
+        let target = self.backend.target();
+        let budget = self.spec.hw_budget;
+        let fingerprint = graph.fingerprint;
+        let hit = self.plan_cache.iter().position(|cached| {
+            cached.fingerprint == fingerprint && cached.target == target && cached.budget == budget
+        });
+        let cached = match hit.and_then(|pos| self.plan_cache.remove(pos)) {
+            Some(cached) => cached,
+            None => CachedPlan {
+                fingerprint, target, budget,
+                ladder: compile_plan_ladder(graph, target, &budget)?,
+            },
+        };
+        if self.plan_cache.len() == HOT_PLANS {
+            self.plan_cache.pop_back();
         }
-        let ladder = &self.plan_cache[&graph.fingerprint];
+        self.plan_cache.push_front(cached);
+        let cache_hit = hit.is_some();
+        let ladder = &self.plan_cache[0].ladder;
         let (exec, step_down) = OomStepDownRunner::run(graph, ladder, &mut self.backend, inputs)?;
         Ok(ComputeOutcome {
             exec,
