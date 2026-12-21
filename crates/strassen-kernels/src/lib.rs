@@ -14,6 +14,8 @@
 #[doc(hidden)]
 pub mod abi;
 pub mod catalog;
+#[cfg(test)]
+mod kernel_conventions_test;
 pub mod pins;
 pub mod plan_cache;
 pub mod telemetry;

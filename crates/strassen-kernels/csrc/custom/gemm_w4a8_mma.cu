@@ -20,6 +20,7 @@
 
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/w4a8.cu`).
 #include "export.h"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "gemm_int8.h"
 #include "../ptx/mma_sm80.hpp"
@@ -253,13 +254,25 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_w4a8_mma_kernel(const Args a
 }
 
 template <int BM, int BN, int WM, int WN, int Stages, typename Out>
+struct W4A8KernelAttrs {
+    static constexpr int kSmem = kTable + Stages * (BM * kBK + BN * kBK / 2 + BN * 4);
+    inline static strassen::kernels::KernelAttrRegistrar kRegistrar{
+        reinterpret_cast<const void*>(&gemm_w4a8_mma_kernel<BM, BN, WM, WN, Stages, Out>),
+        kSmem};
+};
+
+template <int BM, int BN, int WM, int WN, int Stages, typename Out>
 cudaError_t run(const Args& a, cudaStream_t stream) {
-    constexpr int smem = kTable + Stages * (BM * kBK + BN * kBK / 2 + BN * 4);
+    constexpr int smem = W4A8KernelAttrs<BM, BN, WM, WN, Stages, Out>::kSmem;
     auto* kernel = &gemm_w4a8_mma_kernel<BM, BN, WM, WN, Stages, Out>;
-    if (smem >= (48 << 10)) {
+    if constexpr (smem >= strassen::kernels::kDefaultDynamicSmemLimit) {
+        int device = 0;
         const cudaError_t e =
-            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
         if (e != cudaSuccess) return e;
+        if (!W4A8KernelAttrs<BM, BN, WM, WN, Stages, Out>::kRegistrar.is_configured(device)) {
+            return cudaErrorInvalidConfiguration;
+        }
     }
     const int64_t tiles = int64_t((a.M + BM - 1) / BM) * ((a.N + BN - 1) / BN);
     if (tiles > 0x7fffffff) return cudaErrorNotSupported;

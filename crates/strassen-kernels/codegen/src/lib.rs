@@ -1271,7 +1271,9 @@ pub fn generate_cpp_source(spec: &KernelSpec, sm_raw: &str, os_raw: &str) -> Res
         "// Generated from crates/strassen-kernels/kernels.toml by strassen-kernels-codegen.\n"
     )
     .unwrap();
-    writeln!(out, "#include \"kernel_table.hpp\"\n").unwrap();
+    writeln!(out, "#include \"kernel_table.hpp\"").unwrap();
+    writeln!(out, "#define STRASSEN_KERNEL_ATTRS_IMPL 1").unwrap();
+    writeln!(out, "#include \"kernel_attrs.cuh\"\n").unwrap();
     writeln!(out, "#if defined(STRASSEN_BUILT_SM)").unwrap();
     writeln!(
         out,
@@ -1282,6 +1284,11 @@ pub fn generate_cpp_source(spec: &KernelSpec, sm_raw: &str, os_raw: &str) -> Res
     writeln!(
         out,
         "extern \"C\" KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    strassen::kernels::init_registered_kernel_attrs_for_current_context();"
     )
     .unwrap();
     writeln!(out, "    static const KernelTable kTable = {{").unwrap();
@@ -2875,6 +2882,9 @@ fields = [
         assert!(!hpp.contains("KernelFnPtr"));
 
         let cu = generate_cpp_source(&spec, "sm90", "linux").unwrap();
+        assert!(cu.contains("#define STRASSEN_KERNEL_ATTRS_IMPL 1"));
+        assert!(cu.contains("#include \"kernel_attrs.cuh\""));
+        assert!(cu.contains("init_registered_kernel_attrs_for_current_context();"));
         assert!(cu.contains("static_assert(STRASSEN_BUILT_SM == 90u"));
         assert!(cu.contains(".built_sm = 90u,"));
         assert!(cu.contains(".built_os = 1u,"));

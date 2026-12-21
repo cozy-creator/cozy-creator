@@ -116,6 +116,8 @@ inline CUresult encode_tiled(
 #include <atomic>
 #include <cstring>
 
+#include "kernel_attrs.cuh"
+
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
 
 namespace strassen_nvfp4_sm100 {
@@ -503,6 +505,16 @@ struct Sm100Nvfp4Gemm {
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     using Sm1xxBlkScaledConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
 
+#ifdef _MSC_VER
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&strassen_nvfp4_sm100_msvc_tma_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
+#else
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&cutlass::device_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
+#endif
+
     static typename Kernel::Arguments build_args(
         const uint8_t* a_q,
         const uint8_t* w,
@@ -632,17 +644,13 @@ struct Sm100Nvfp4Gemm {
             return cudaErrorInvalidValue;
         }
 
-        static std::atomic<uint64_t> configured{0};
-        const uint64_t bit = uint64_t{1} << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(
-                strassen_nvfp4_sm100_msvc_tma_kernel<Kernel>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Kernel::SharedStorageSize);
-            if (e != cudaSuccess) {
-                return e;
-            }
-            configured.fetch_or(bit, std::memory_order_relaxed);
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+        if (attr_err != cudaSuccess) {
+            return attr_err;
+        }
+        if (!kAttrRegistrar.is_configured(device)) {
+            return cudaErrorInvalidConfiguration;
         }
 
         auto* d_params = static_cast<typename Kernel::Params*>(msvc_params_slot);
@@ -681,17 +689,13 @@ struct Sm100Nvfp4Gemm {
             sizeof(typename Kernel::Params) <= 4096u,
             "Kernel::Params exceeds 4 KiB CUDA kernel parameter limit");
 
-        static std::atomic<uint64_t> configured{0};
-        const uint64_t bit = uint64_t{1} << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(
-                cutlass::device_kernel<Kernel>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Kernel::SharedStorageSize);
-            if (e != cudaSuccess) {
-                return e;
-            }
-            configured.fetch_or(bit, std::memory_order_relaxed);
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+        if (attr_err != cudaSuccess) {
+            return attr_err;
+        }
+        if (!kAttrRegistrar.is_configured(device)) {
+            return cudaErrorInvalidConfiguration;
         }
 
         cudaLaunchAttribute attributes[2];

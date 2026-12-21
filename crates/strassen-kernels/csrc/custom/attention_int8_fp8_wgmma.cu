@@ -10,10 +10,9 @@
 // so non-Hopper SMs compile cleanly with zero warnings. Compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "../ptx/wgmma_sm90.hpp"
-
-#include <atomic>
 
 namespace strassen_attn {
 namespace {
@@ -550,25 +549,24 @@ __global__ void __launch_bounds__(kThreads, 1) attention_int8_fp8_wgmma_kernel(
 }
 
 template <bool kSparse, bool kReturnLse>
-cudaError_t configure_hopper_smem() {
-    static std::atomic<uint64_t> configured_mask{0};
+struct HopperAttnAttrs {
+    inline static strassen::kernels::KernelAttrRegistrar kRegistrar{
+        reinterpret_cast<const void*>(&attention_int8_fp8_wgmma_kernel<kSparse, kReturnLse>),
+        static_cast<int>(kHopperSmemBytes)};
+};
+
+template <bool kSparse, bool kReturnLse>
+cudaError_t ensure_hopper_smem(cudaStream_t stream) {
     int dev = 0;
-    cudaError_t err = cudaGetDevice(&dev);
+    const cudaError_t err =
+        strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &dev);
     if (err != cudaSuccess) {
         return err;
     }
-    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
-    if (bit != 0ull && (configured_mask.load(std::memory_order_acquire) & bit) != 0ull) {
-        return cudaSuccess;
+    if (!HopperAttnAttrs<kSparse, kReturnLse>::kRegistrar.is_configured(dev)) {
+        return cudaErrorInvalidConfiguration;
     }
-    err = cudaFuncSetAttribute(
-        attention_int8_fp8_wgmma_kernel<kSparse, kReturnLse>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(kHopperSmemBytes));
-    if (err == cudaSuccess && bit != 0ull) {
-        configured_mask.fetch_or(bit, std::memory_order_release);
-    }
-    return err;
+    return cudaSuccess;
 }
 
 }  // namespace
@@ -712,7 +710,7 @@ cudaError_t launch_attn_wgmma_sm90(
     // 6. Native Hopper sm_90a WGMMA mainloop (2 warpgroups = 128 query rows/CTA).
     const dim3 attn_grid(active_q_ctas, heads, batch);
     if (sparse_mode) {
-        err = configure_hopper_smem<true, false>();
+        err = ensure_hopper_smem<true, false>(stream);
         if (err != cudaSuccess) {
             return err;
         }
@@ -735,7 +733,7 @@ cudaError_t launch_attn_wgmma_sm90(
     }
 
     if (lse_out != nullptr) {
-        err = configure_hopper_smem<false, true>();
+        err = ensure_hopper_smem<false, true>(stream);
         if (err != cudaSuccess) {
             return err;
         }
@@ -746,7 +744,7 @@ cudaError_t launch_attn_wgmma_sm90(
             heads, seq_q, seq_k, eff_q_start, q_cta_start, layout.num_q_cta, layout.num_k_blk,
             layout.seq_q_pad, layout.seq_k_pad, q_seq_stride, o_seq_stride, scale_log2);
     } else {
-        err = configure_hopper_smem<false, false>();
+        err = ensure_hopper_smem<false, false>(stream);
         if (err != cudaSuccess) {
             return err;
         }
