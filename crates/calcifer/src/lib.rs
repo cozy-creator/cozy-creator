@@ -3389,6 +3389,7 @@ impl Calcifer {
                             // Its clock is made again for where it goes, from that machine's quote (`quoted`).
                             if let Some(live) = lock(&self.live).get_mut(id) {
                                 live.clock = None;
+                                live.width = 0;
                             }
                             self.publish(id, events);
                             return Ok(());

@@ -2578,8 +2578,11 @@ impl Pool {
     /// Records the granted GPU lane (`state: "grant"`, machine GPU indices, and real width) on the
     /// root run's log and journal width so Calcifer exposes real placement width while executing.
     fn record_gpu_grant(&self, engine: &Engine, id: &str, grant: &GangGrant) {
-        let width = grant.width();
-        let gpus: Vec<u32> = grant.ordered_physical_ranks.iter()
+        self.record_gpu_grant_ordinals(engine, id, &grant.ordered_physical_ranks, grant.width());
+    }
+
+    pub(crate) fn record_gpu_grant_ordinals(&self, engine: &Engine, id: &str, ordinals: &[u32], width: u32) {
+        let gpus: Vec<u32> = ordinals.iter()
             .filter(|&&ord| (ord as usize) < self.devices.len())
             .map(|&ord| self.index(ord as usize))
             .collect();
