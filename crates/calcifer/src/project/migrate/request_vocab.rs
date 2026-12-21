@@ -16,7 +16,7 @@ const TAG: &str = "migration:request_vocab_v1";
 const VOCAB: &str = "request_vocab";
 
 impl Written {
-    fn current_vocab(&self) -> bool {
+    pub(in crate::project) fn current_vocab(&self) -> bool {
         self.head.iter().any(|(name, _)| name == VOCAB)
     }
 
@@ -47,6 +47,7 @@ struct Word {
     old: &'static str,
     new: &'static str,
     ran: bool,
+    output: &'static str,
 }
 
 /// The Diffusers words `tool`'s built-in function takes under a Cozy name: none for a custom package or a function without them.
@@ -60,9 +61,15 @@ fn words(tool: &str) -> Vec<Word> {
         .filter(|&&(old, _)| !takes(old))
         .filter_map(|&(old, news)| {
             let new = *news.iter().find(|name| takes(**name))?;
-            Some(Word { old, new, ran: RAN.contains(&(builtin.package, function.name, old)) })
+            Some(Word { old, new, output: function.output.as_str(), ran: RAN.contains(&(builtin.package, function.name, old)) })
         })
         .collect()
+}
+
+/// Identical words can request different guidance after the field rename.
+/// Namespace only the built-in keys whose meaning could actually change.
+pub(in crate::project) fn changed_meaning(tool: &str, inputs: &Value) -> bool {
+    (inputs.get("guidance").is_some() || inputs.get("guidance_scale").is_some()) && words(tool).iter().any(|word| word.ran)
 }
 
 /// Keep shared defaults available to other tools without recording an inherited, retired
@@ -93,10 +100,11 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let (mut names, mut warnings) = (Vec::new(), Vec::new());
     for held in &mut after.boxes {
         let tool = box_tool(held).to_owned();
-        let inherited = makes.get(plain(&tool)).filter(|kind| crate::project::format::KINDS.contains(&kind.as_str()))
-            .and_then(|kind| defaults?.get(kind)).and_then(Value::as_object);
         let before = held.fields.clone();
         for word in words(&tool) {
+            // A never-rendered box has no lock entry until its first package lookup.
+            let kind = makes.get(plain(&tool)).map_or(word.output, String::as_str);
+            let inherited = defaults.and_then(|d| d.get(kind)).and_then(Value::as_object);
             migrate_box_word(held, &tool, &word, inherited, &mut warnings);
         }
         if held.fields != before {
@@ -123,9 +131,7 @@ fn migrate_box_word(held: &mut Boxed, tool: &str, word: &Word, inherited: Option
     let given = |key: &str| inherited.and_then(|fields| fields.get(key));
     let old_value = held.get(old).or_else(|| given(old)).cloned();
     let ignored = held.get(new).or_else(|| given(new));
-    if old_value.is_none() && ignored.is_none() {
-        return;
-    }
+    if old_value.is_none() && ignored.is_none() { return; }
     let value = old_value.unwrap_or(Value::Null);
     if at.is_none() && !value.is_null() {
         said.push(format!("{name}: its `{old}` from `defaults` ({value}) is its own `{new}` now."));
@@ -147,29 +153,20 @@ fn migrate_box_word(held: &mut Boxed, tool: &str, word: &Word, inherited: Option
 
 /// Take fields were captured after defaults. A missing or null declared field means no value
 /// ran, even if an ignored spelling was also saved.
-fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str, shared: Option<&Value>) {
-    let matched = restamp(keys, name, &mut version.inputs);
+fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str) {
+    restamp(keys, name, &mut version.inputs);
     let tool = version.tool.as_deref().unwrap_or(box_tool);
     let Some(fields) = version.fields.as_mut() else { return };
-    for Word { old, new, ran } in words(tool) {
+    for Word { old, new, ran, .. } in words(tool) {
         let value = fields.remove(old).filter(|value| !value.is_null());
         if !ran {
-            if let Some(value) = value {
-                version.warnings.push(format!("Its `{old}` ({value}) was not read."));
-            }
+            if let Some(value) = value { version.warnings.push(format!("Its `{old}` ({value}) was not read.")); }
             continue;
         }
         if let Some(ignored) = fields.remove(new).filter(|v| !v.is_null() && Some(v) != value.as_ref()) {
             version.warnings.push(format!("Its `{new}` ({ignored}) was not read."));
-            // The same written fields could now mean a different request if the ignored
-            // spelling becomes live and the old one was absent or supplied by defaults.
-            if !matched && (value.is_none() || value.as_ref() == shared) {
-                version.inputs.clear();
-            }
         }
-        if let Some(value) = value {
-            fields.insert(new.to_owned(), value);
-        }
+        if let Some(value) = value { fields.insert(new.to_owned(), value); }
     }
 }
 
@@ -210,12 +207,10 @@ fn restamps(keys: &mut Keys, folder: &Folder, before: &Written, boxes: &Boxes, l
     Ok(())
 }
 
-fn restamp(keys: &Keys, name: &str, inputs: &mut String) -> bool {
+fn restamp(keys: &Keys, name: &str, inputs: &mut String) {
     if let Some(new) = keys.get(&name_key(name)).and_then(|asset| asset.get(inputs.as_str())) {
         inputs.clone_from(new);
-        return true;
     }
-    false
 }
 
 /// Each queued render goes by its own migrated snapshot. Keep its id and frozen words.
@@ -224,13 +219,9 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
     for ask in lock.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
         if moved.contains_key(&ask.digest) { continue; }
         let snapshot = folder.asked(ask)?;
-        if snapshot.current_vocab() {
-            continue;
-        }
+        if snapshot.current_vocab() { continue; }
         let mut boxes = migrate_boxes(&snapshot, &lock.makes);
-        if boxes.names.is_empty() {
-            continue;
-        }
+        if boxes.names.is_empty() { continue; }
         boxes.after.stamp_vocab();
         restamps(keys, folder, &snapshot, &boxes, lock)?;
         let (digest, json) = boxes.after.snapshot();
@@ -253,9 +244,7 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
 }
 
 fn due(folder: &Folder) -> Result<bool, Error> {
-    if folder.reading_boxes(Written::current_vocab)? {
-        return Ok(false);
-    }
+    if folder.reading_boxes(Written::current_vocab)? { return Ok(false); }
     let makes = folder.reading_lock(|lock| lock.makes.clone())?;
     if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? {
         return Ok(true);
@@ -283,18 +272,12 @@ fn due(folder: &Folder) -> Result<bool, Error> {
 /// Commit the stamp, boxes, take fields, keys and queued asks in one act. The stamp survives
 /// a box Undo. A clean project acquires it on its first actual edit, with no write on open.
 pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
-    if !due(folder)? {
-        return Ok(Vec::new());
-    }
+    if !due(folder)? { return Ok(Vec::new()); }
     let (entries, warnings) = folder.act(|| {
         let before = folder.written()?;
-        if before.current_vocab() {
-            return Ok((None, Vec::new()));
-        }
+        if before.current_vocab() { return Ok((None, Vec::new())); }
         let lock = folder.lock()?;
         let tools = box_tools(&before);
-        let shared = before.head.iter().find(|(k, _)| k == "defaults")
-            .and_then(|(_, defaults)| defaults.get("video")?.get("guidance_scale"));
         let mut keys = Keys::new();
         let mut boxes = migrate_boxes(&before, &lock.makes);
         boxes.after.stamp_vocab();
@@ -312,7 +295,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
             for held in lock.assets.values_mut() {
                 let tool = tool_of(&tools, &held.name);
                 for version in held.versions.iter_mut().chain(&mut held.discarded) {
-                    migrate_take(version, tool, &keys, &held.name, shared);
+                    migrate_take(version, tool, &keys, &held.name);
                 }
                 if let Some(tried) = held.tried.as_mut() {
                     restamp(&keys, &held.name, &mut tried.inputs);
@@ -322,7 +305,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
                 }
             }
             for pending in lock.pending.values_mut() {
-                migrate_take(&mut pending.version, tool_of(&tools, &pending.asset), &keys, &pending.asset, shared);
+                migrate_take(&mut pending.version, tool_of(&tools, &pending.asset), &keys, &pending.asset);
             }
         })?;
         Ok((entries, boxes.warnings))

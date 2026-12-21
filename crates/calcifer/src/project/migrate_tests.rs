@@ -760,10 +760,19 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
     let tmp = tempfile::tempdir().unwrap();
     let api = build_test_api(tmp.path());
     let k6 = "kandinsky-6/generate";
+    // A project saved before the first package lookup has no makes map yet.
+    let first = tmp.path().join("never-run");
+    std::fs::create_dir(&first).unwrap();
+    legacy_database(&first, Written { head: vec![("defaults".into(), json!({"video":{"guidance_scale":6.0}}))],
+        boxes: vec![vocab_box("new", vec![("tool", json!(k6)), ("prompt", json!("A flute"))])] });
+    let unseen = Folder::open(&first, &api.machines.home).unwrap();
+    migrate::on_open(&unseen).unwrap();
+    assert_eq!(unseen.written().unwrap().get("new").unwrap().get("guidance"), Some(&json!(6.0)));
     for (n, defaults, expected) in [
         (1, json!({"guidance_scale": 5.0, "guidance": 9.0, "width": 512, "metadata": "keep"}), Some(json!(5.0))),
         (2, json!({"guidance": 9.0}), None),
         (3, json!({}), None),
+        (4, json!({"guidance_scale": 6.0}), Some(json!(6.0))),
     ] {
         let dir = tmp.path().join(n.to_string());
         std::fs::create_dir(&dir).unwrap();
@@ -799,7 +808,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
         let old = capture(&folder, 1);
         // A different historic take named an ignored 4. A real 4 after the upgrade must render afresh.
         let mut historical = saved.clone();
-        historical.set("piano", &serde_json::Map::from_iter([("guidance".into(), json!(4.0))])).unwrap();
+        historical.boxes[0].set("guidance", if n == 4 { Value::Null } else { json!(4.0) });
         let past = Doc::asked(&folder, &historical).unwrap();
         let past_key = past.stand(&folder.lock().unwrap())[0].inputs.clone().unwrap();
         folder.update_lock(|lock| lock.asset_mut("piano", "video").discarded.push(Version {
@@ -819,8 +828,12 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
         assert_eq!(first.inputs, doc.stand(&lock)[doc.find("piano").unwrap()].inputs.clone().unwrap());
         folder.edit(|written| written.set("piano", &serde_json::Map::from_iter([("guidance".into(), json!(4.0))])).map(drop)).unwrap();
         let new = capture(&folder, 2);
-        assert_eq!(new, past_key);
-        assert!(lock.asset("piano").unwrap().discarded[0].inputs.is_empty());
+        assert_eq!(lock.asset("piano").unwrap().discarded[0].inputs, past_key);
+        assert_ne!(new, past_key);
+        historical.stamp_vocab();
+        let replay = Doc::asked(&folder, &historical).unwrap();
+        assert_eq!(replay.assets[0].inputs, past.assets[0].inputs);
+        assert_ne!(replay.stand(&lock)[0].inputs.as_ref(), Some(&past_key));
         assert_ne!(first.inputs, new);
         let seq = folder.seq();
         drop(folder);
