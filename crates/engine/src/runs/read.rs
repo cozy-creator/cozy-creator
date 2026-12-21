@@ -1711,6 +1711,13 @@ impl Runs {
                 let measured = (self.service.engine)
                     .read_journal(|journal| journal.measurements(&record.id))
                     .map_err(problem)?;
+                outcome.gpu_width = (record.width > 0).then_some(record.width).or_else(|| {
+                    let v: Value = serde_json::from_slice(measured.as_deref()?).ok()?;
+                    v.pointer("/execution/degree").and_then(Value::as_u64)
+                        .or_else(|| v.pointer("/execution/ranks").and_then(Value::as_array).map(|r| r.len() as u64))
+                        .filter(|&w| w > 0)
+                        .and_then(|w| u32::try_from(w).ok())
+                });
                 outcome.measurements = measured.and_then(raw);
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;

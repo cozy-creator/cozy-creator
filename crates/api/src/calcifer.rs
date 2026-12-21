@@ -568,6 +568,9 @@ pub struct Run {
     /// Auto-routing provenance when the run was routed via `model: "auto"` or `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<crate::calcifer::project::AutoRouteProvenance>,
+    /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when not yet placed or CPU-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_width: Option<u32>,
 }
 
 impl Run {
@@ -624,6 +627,7 @@ impl Run {
             placed: None,
             retry: None,
             routed: None,
+            gpu_width: None,
         }
     }
 }
@@ -3332,5 +3336,22 @@ mod tests {
         let wire = serde_json::to_value(&active_client).unwrap();
         assert_eq!(wire["gpus"], serde_json::json!([1]));
         assert_eq!(serde_json::from_value::<ClientRun>(wire).unwrap().gpus, vec![1]);
+    }
+
+    #[test]
+    fn run_gpu_width_roundtrips_is_backwards_compatible_and_stripped_for_outsider() {
+        let mut run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-legacy", "number": 1, "kind": "call", "target": "ltx-2.5/generate",
+            "hub": "https://tensorhub.com", "machine": "pod-2gpu", "status": "in_progress", "created_at_ms": 100
+        })).unwrap();
+        assert_eq!(run.gpu_width, None);
+        assert!(serde_json::to_value(&run).unwrap().get("gpu_width").is_none());
+        for width in [1u32, 2u32] {
+            run.gpu_width = Some(width);
+            let wire = serde_json::to_value(&run).unwrap();
+            assert_eq!(wire["gpu_width"], serde_json::json!(width));
+            assert_eq!(serde_json::from_value::<Run>(wire).unwrap().gpu_width, Some(width));
+            assert_eq!(run.outsider().gpu_width, None);
+        }
     }
 }

@@ -824,7 +824,8 @@ pub(crate) async fn show(
     }
     let mut run = api.calcifer.row_store(&row)?.detail(&row)?;
     let record = api.calcifer.record(&row)?;
-    (run.waiting, run.progress, run.queue_position) = (record.waiting, record.progress, record.queue_position);
+    (run.waiting, run.progress, run.queue_position, run.gpu, run.gpu_width) =
+        (record.waiting, record.progress, record.queue_position, record.gpu, record.gpu_width);
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
     run.request = crate::runs::asked(&row);
     run.report = crate::runs::report::of(&run);

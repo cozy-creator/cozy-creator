@@ -73,7 +73,7 @@ pub struct J6bPreemptionObservation {
     pub gpu_count: usize,
     /// Number of GPUs occupied by the background video job (`1` for a single-GPU job eligible for
     /// Tier-2 preemption; `>= 2` for a multi-GPU gang that MUST NEVER be suspended, `#5151`).
-    /// Defaults to `gpu_count` when omitted/zero.
+    /// On multi-GPU nodes (`gpu_count >= 2`), `0`/omitted fails closed rather than defaulting to `gpu_count`.
     #[serde(default)]
     pub bg_gpu_width: usize,
     /// Identifier of the background video job/run being observed (`M07`).
@@ -312,7 +312,22 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
     if obs.gpu_count == 0 {
         return Err(JourneyError::Assertion(format!("J6b requires >= 1 GPU on `{}`, found 0", obs.target_machine)));
     }
-    let bg_width = if obs.bg_gpu_width > 0 { obs.bg_gpu_width } else { obs.gpu_count };
+    let bg_width = if obs.bg_gpu_width > 0 {
+        obs.bg_gpu_width
+    } else if obs.gpu_count == 1 {
+        1
+    } else {
+        return Err(JourneyError::Assertion(format!(
+            "J6b placement width proof missing (M07 / #5180): background job `{}` on {}-GPU machine `{}` did not report `gpu_width` (refusing to default to gpu_count={})",
+            obs.bg_job_id, obs.gpu_count, obs.target_machine, obs.gpu_count
+        )));
+    };
+    if bg_width > obs.gpu_count {
+        return Err(JourneyError::Assertion(format!(
+            "J6b placement width invalid (M07 / #5180): background job `{}` reported gpu_width={bg_width} > gpu_count={} on `{}`",
+            obs.bg_job_id, obs.gpu_count, obs.target_machine
+        )));
+    }
     if obs.bg_denoise_step_before_burst < 1 {
         return Err(JourneyError::Assertion(format!(
             "J6b background video render on `{}` had not entered denoising (step={} < 1) before interactive burst",
@@ -870,7 +885,7 @@ pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPre
         .and_then(Value::as_u64)
         .filter(|&w| w > 0)
         .map(|w| w as usize)
-        .unwrap_or(input.gpu_count);
+        .unwrap_or(usize::from(input.gpu_count == 1));
 
     J6bPreemptionObservation {
         target_machine: input.target_machine.to_owned(),
@@ -1399,8 +1414,17 @@ impl DenoiseWatch {
             && progress.completed >= 1 && progress.total >= 2 && progress.unit.is_empty()
         {
             let mut out = json!({ "source": "run.progress", "run_id": id, "stage": progress.stage, "step": progress.completed, "steps": progress.total });
-            let width = run.get("gpus").or_else(|| run.get("width")).and_then(Value::as_u64)
-                .or_else(|| run.pointer("/placement/gpus").and_then(Value::as_array).map(|a| a.len() as u64));
+            let width = run
+                .get("gpu_width")
+                .or_else(|| run.get("gpus"))
+                .or_else(|| run.get("width"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    run.get("gpus")
+                        .or_else(|| run.pointer("/placement/gpus"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                });
             if let Some(w) = width.filter(|&w| w > 0) { out["gpu_width"] = json!(w); }
             return Ok(Some(out));
         }
@@ -1806,5 +1830,52 @@ mod tests {
         let illegal_logs = "2026-12-20T12:00:10.100Z INFO run_id=bg-gang-99 event=gang_step_stopped step=3\n2026-12-20T12:00:10.250Z INFO run_id=bg-gang-99 event=ack_yielded\n2026-12-20T12:00:11.000Z INFO run_id=bg-gang-99 event=gang_resumed step=3\n";
         let err = validate_j6b_preemption(&mk(2, 250, illegal_logs)).unwrap_err().to_string();
         assert!(err.contains("multi-GPU gang preemption violation"), "got: {err}");
+    }
+
+    #[test]
+    fn j6b_reads_real_gpu_width_from_calcifer_run_and_fails_closed_when_unknown_on_multi_gpu() {
+        let valid_resp = observed_route_response("pod-2gpu", "interactive");
+        let observe_run = |id: &str, gpu_width: Option<u32>| {
+            let mut run = json!({
+                "id": id, "target": "_/ltx-2.5/generate@0.4.0", "status": "in_progress",
+                "progress": { "stage": "denoising", "completed": 2, "total": 12 }
+            });
+            if let Some(w) = gpu_width { run["gpu_width"] = json!(w); }
+            let mut watch = DenoiseWatch::default();
+            let mut obs = watch.observe(&run, "pod-2gpu", "ltx-2.5/generate").unwrap().unwrap();
+            obs["burst_started_utc"] = json!("2026-12-20T12:00:10Z");
+            obs
+        };
+        let extract = |bg: &Value, ms: u64, logs: &str| extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "pod-2gpu", gpu_count: 2, bg_denoise: bg, route_results: &[("r1", &valid_resp, ms)],
+            interactive_burst_ms: ms, interactive_sla_ms: 10_000, machine_show: &json!({}), machine_logs: logs,
+        });
+
+        // 1. 1-GPU bg on 2-GPU node reports real width 1 (NOT 2): SLA runs and valid preemption passes.
+        let bg_1gpu = observe_run("bg-1gpu", Some(1));
+        assert_eq!(bg_1gpu["gpu_width"], 1);
+        let fast = extract(&bg_1gpu, 250, "");
+        assert_eq!(fast.bg_gpu_width, 1);
+        validate_j6b_preemption(&fast).expect("fast free-GPU interactive alongside 1-GPU bg must pass");
+        assert!(validate_j6b_preemption(&extract(&bg_1gpu, 45_000, "")).unwrap_err().to_string().contains("SLA exceeded"));
+        let preempt = "2026-12-20T12:00:10.100Z INFO run_id=bg-1gpu event=gang_step_stopped step=2\n2026-12-20T12:00:10.250Z INFO run_id=bg-1gpu event=ack_yielded\n2026-12-20T12:00:11.000Z INFO run_id=bg-1gpu event=gang_resumed step=2\n";
+        validate_j6b_preemption(&extract(&bg_1gpu, 250, preempt)).expect("valid preemption of 1-GPU bg on 2-GPU node must pass");
+
+        // 2. 2-GPU gang on 2-GPU node reports real width 2: gang preemption is forbidden.
+        let bg_2gpu = observe_run("bg-2gpu", Some(2));
+        assert_eq!(bg_2gpu["gpu_width"], 2);
+        let gang = extract(&bg_2gpu, 45_000, "");
+        assert_eq!(gang.bg_gpu_width, 2);
+        validate_j6b_preemption(&gang).expect("uninterrupted 2-GPU gang must pass");
+        let gang_logs = "2026-12-20T12:00:10.100Z INFO run_id=bg-2gpu event=gang_step_stopped step=2\n2026-12-20T12:00:10.250Z INFO run_id=bg-2gpu event=ack_yielded\n2026-12-20T12:00:11.000Z INFO run_id=bg-2gpu event=gang_resumed step=2\n";
+        assert!(validate_j6b_preemption(&extract(&bg_2gpu, 250, gang_logs)).unwrap_err().to_string().contains("multi-GPU gang preemption violation"));
+
+        // 3. Missing/unknown `gpu_width` on a multi-GPU node fails closed (NEVER defaults to `gpu_count`).
+        let bg_unknown = observe_run("bg-unknown", None);
+        assert!(bg_unknown.get("gpu_width").is_none());
+        let unknown = extract(&bg_unknown, 250, "");
+        assert_eq!(unknown.bg_gpu_width, 0);
+        let err = validate_j6b_preemption(&unknown).unwrap_err().to_string();
+        assert!(err.contains("placement width proof missing") && err.contains("gpu_width"), "got: {err}");
     }
 }

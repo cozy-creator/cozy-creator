@@ -1492,6 +1492,11 @@ components:
           format: int64
           description: 'Its own time running its callable, every attempt summed; 0: unknown.'
           minimum: 0
+        gpu_width:
+          type: [integer, 'null']
+          format: int32
+          description: 'Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); absent when CPU-only or unknown.'
+          minimum: 0
         measurements:
           description: >-
             What its executor measured, canonical JSON: `attribution` (stage and step tracks), `execution`

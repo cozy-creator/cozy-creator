@@ -2261,14 +2261,30 @@ impl Calcifer {
         eta::like(&history, "", ran).map(|(runs, _)| runs).unwrap_or_default()
     }
 
-    /// Its machine's GPU from the moment it has one, not only once it ran (cl-921): on its record and every lifecycle event, as it goes.
+    /// Its machine's GPU (and allocated GPU width) from the moment it has one, not only once it ran
+    /// (cl-921): on its record and every lifecycle event, as it goes.
     pub(crate) fn live_gpu(&self, run: &mut Run) {
+        if run.settled_at_ms.is_some() {
+            return;
+        }
         if run.gpu.is_none()
-            && run.settled_at_ms.is_none()
             && let Some(machine) = run.machine.as_deref()
         {
             run.gpu = Some(self.gpu_of(machine)).filter(|gpu| !gpu.is_empty());
         }
+        if run.gpu_width.is_none() {
+            run.gpu_width = self.live_gpu_width(run);
+        }
+    }
+
+    /// Real allocated GPU width for an unsettled run from live `GpuAllocation` / `RunState` events
+    /// or its machine's latest `StatusFrame`.
+    fn live_gpu_width(&self, run: &Run) -> Option<u32> {
+        if let Some(w) = lock(&self.live).get(&run.id).map(|l| l.width).filter(|&w| w > 0) {
+            return Some(w);
+        }
+        let frame = self.machines()?.frame(run.machine.as_deref()?)?;
+        frame_gpu_width(&frame, run.id.as_str())
     }
 
     /// The GPU `machine` has, by name, as it last said; empty: unknown.
@@ -3273,7 +3289,8 @@ impl Calcifer {
                         let mut live = lock(&self.live);
                         let live = live.entry(id.clone()).or_default();
                         if gpu.state == "grant" {
-                            live.width = gpu.width;
+                            let width = if gpu.width > 0 { gpu.width } else { u32::try_from(gpu.gpus.len()).unwrap_or(0) };
+                            if width > 0 { live.width = width; }
                         }
                         if let Some(clock) = live.clock.as_mut() {
                             clock.has_gpus();
@@ -3324,7 +3341,16 @@ impl Calcifer {
                 }
                 Frame::State(state) => {
                     state_now.clone_from(&state.state);
-                    lock(&self.live).entry(id.clone()).or_default().place = state.place;
+                    {
+                        let mut live = lock(&self.live);
+                        let entry = live.entry(id.clone()).or_default();
+                        entry.place = state.place;
+                        if let Ok(width) = u32::try_from(state.gpus.len())
+                            && width > 0
+                        {
+                            entry.width = width;
+                        }
+                    }
                     if finished(&state.state) {
                         unsent.clone_from(&state.waiting);
                     }
@@ -3376,6 +3402,17 @@ impl Calcifer {
                         // What it ran on, for the runs after it on another machine of that GPU.
                         if outcome.gpu.is_empty() {
                             outcome.gpu = self.gpu_of(machine);
+                        }
+                        if outcome.gpu_width.is_none() {
+                            let live_width = lock(&self.live)
+                                .get(id)
+                                .map(|live| live.width)
+                                .filter(|&w| w > 0);
+                            outcome.gpu_width = live_width.or_else(|| {
+                                self.machines()?
+                                    .frame(machine)
+                                    .and_then(|frame| frame_gpu_width(&frame, id.as_str()))
+                            });
                         }
                         // A machine names itself `<machine>` in the commands its refusal names: this computer's name for it.
                         if let Some(reason) = outcome.reason.as_mut() {
@@ -4247,6 +4284,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Extracts a live run's real allocated GPU width from its machine's latest `StatusFrame`
+/// (`runs[].gpus` or running `queue[].gpus` / `queue[].width`). Returns `None` when not yet placed
+/// or CPU-only.
+fn frame_gpu_width(frame: &v1::StatusFrame, run_id: &str) -> Option<u32> {
+    if let Some(gpus) = frame.runs.iter()
+        .find(|r| store::calcifer_id(&r.id) == run_id)
+        .and_then(|r| u32::try_from(r.gpus.len()).ok())
+        .filter(|&n| n > 0)
+    {
+        return Some(gpus);
+    }
+    frame.queue.as_deref().unwrap_or_default().iter()
+        .find(|q| q.running && !q.run.is_empty() && store::calcifer_id(&q.run) == run_id)
+        .and_then(|q| u32::try_from(q.gpus.len()).ok().filter(|&n| n > 0).or_else(|| (q.width > 0).then_some(q.width)))
+}
+
 /// Whether a run in `state` may already live on its machine and needs a direct machine cancel RPC.
 pub(crate) fn should_stop_at_machine(state: State) -> bool {
     matches!(state, State::Sent | State::Accepted)
@@ -4296,6 +4349,74 @@ mod tests {
 
         let at_floor = v1::Operation { kind: "download".into(), bytes_per_s: 64_000.0, ..Default::default() };
         assert!(download_moving(&at_floor));
+    }
+
+    #[test]
+    fn live_frame_and_settled_gpu_width_expose_real_placement_on_multi_gpu_node() {
+        let frame = v1::StatusFrame {
+            serving_gpus: 2,
+            runs: vec![
+                v1::RunState { id: "run-1gpu~2".into(), state: "running".into(), gpus: vec![0], ..Default::default() },
+                v1::RunState { id: "run-2gpu".into(), state: "running".into(), gpus: vec![0, 1], ..Default::default() },
+                v1::RunState { id: "run-queued".into(), state: "queued".into(), gpus: vec![], ..Default::default() },
+            ],
+            queue: Some(vec![
+                v1::Queued { run: "run-q-1gpu".into(), running: true, width: 1, ..Default::default() },
+                v1::Queued { run: "run-q-wait".into(), running: false, width: 2, ..Default::default() },
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(frame_gpu_width(&frame, "run-1gpu"), Some(1));
+        assert_eq!(frame_gpu_width(&frame, "run-2gpu"), Some(2));
+        assert_eq!(frame_gpu_width(&frame, "run-queued"), None);
+        assert_eq!(frame_gpu_width(&frame, "run-q-1gpu"), Some(1));
+        assert_eq!(frame_gpu_width(&frame, "run-q-wait"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        calcifer.store.put_machine(&MachineRow {
+            name: "pod-2gpu".into(), kind: ::api::calcifer::MachineKind::Rental, trust: store::Trust::Own,
+            hub: String::new(), rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+            state: ::api::calcifer::MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+        let accept_run = |byte: u8, key: &str| -> RunId {
+            let id = RunId::mint([byte; 12]);
+            calcifer.store.submit(key, key, NewRun {
+                project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
+                hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(key),
+                warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(),
+                job: None, task: store::Task::None,
+            }).unwrap();
+            assert!(calcifer.store.place(id.as_str(), "pod-2gpu").unwrap());
+            assert!(calcifer.store.mark_sent(id.as_str(), "pod-2gpu").unwrap());
+            calcifer.store.accept(id.as_str(), "pod-2gpu", &v1::RunState {
+                id: id.to_string(), number: u64::from(byte), state: "running".into(), ..Default::default()
+            }).unwrap();
+            id
+        };
+
+        // In-progress run: exposes real live width (1 vs 2), never defaults to machine GPU count.
+        let live_id = accept_run(9, "k-live");
+        let live_row = calcifer.store.run(live_id.as_str()).unwrap().unwrap();
+        assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, None);
+        lock(&calcifer.live).entry(live_id.clone()).or_default().width = 1;
+        assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, Some(1));
+        lock(&calcifer.live).entry(live_id.clone()).or_default().width = 2;
+        assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, Some(2));
+        lock(&calcifer.live).remove(&live_id);
+
+        // Settled runs: expose outcome.gpu_width, fallback to legacy measurements.execution.degree, or None for CPU.
+        for (byte, key, outcome, expected) in [
+            (1, "k-s1", v1::Outcome { status: "succeeded".into(), gpu_width: Some(1), ..Default::default() }, Some(1)),
+            (2, "k-s2", v1::Outcome { status: "succeeded".into(), gpu_width: Some(2), ..Default::default() }, Some(2)),
+            (3, "k-leg", v1::Outcome { status: "succeeded".into(), measurements: Some(v1::Json::parse(r#"{"execution":{"degree":2}}"#.into()).unwrap()), ..Default::default() }, Some(2)),
+            (4, "k-cpu", v1::Outcome { status: "succeeded".into(), ..Default::default() }, None),
+        ] {
+            let id = accept_run(byte, key);
+            calcifer.store.settle(id.as_str(), &outcome, 1).unwrap();
+            let row = calcifer.store.run(id.as_str()).unwrap().unwrap();
+            assert_eq!(calcifer.record(&row).unwrap().gpu_width, expected, "case {key}");
+        }
     }
 
     // `pod_capability_gates_legacy_card_projection` removed in `cr-405` Wave 3 (Owner decision

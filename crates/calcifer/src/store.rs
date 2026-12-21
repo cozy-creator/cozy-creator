@@ -3786,6 +3786,25 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             .as_ref()
             .map(|outcome| outcome.gpu.clone())
             .filter(|gpu| !gpu.is_empty()),
+        gpu_width: row.outcome.as_ref().and_then(outcome_gpu_width),
+    })
+}
+
+fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+    outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
+        let measured: serde_json::Value =
+            serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;
+        measured
+            .pointer("/execution/degree")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                measured
+                    .pointer("/execution/ranks")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|ranks| ranks.len() as u64)
+            })
+            .filter(|&w| w > 0)
+            .and_then(|w| u32::try_from(w).ok())
     })
 }
 
