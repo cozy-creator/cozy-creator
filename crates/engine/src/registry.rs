@@ -13,7 +13,7 @@ use std::{
 use api::registry::Registry;
 use sha2::{Digest as _, Sha256};
 
-use crate::native_executor::{RUNTIME_SUBCOMMAND, ResolvedRuntime};
+use crate::native_executor::{ResolvedRuntime, RUNTIME_SUBCOMMAND};
 
 /// Today's description is about 440 KB.
 const MAX_DESCRIBE_BYTES: u64 = 64 << 20;
@@ -68,11 +68,10 @@ impl Builtins {
         let binary = fs::canonicalize(&runtime.binary)?;
         let stamp = Stamp::of(&binary)?;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = held.as_ref()
-            && current.binary == binary
-            && current.stamp == stamp
-        {
-            return Ok(current.registry.clone());
+        if let Some(current) = held.as_ref() {
+            if current.binary == binary && current.stamp == stamp {
+                return Ok(current.registry.clone());
+            }
         }
         let sha256 = sha256_file(&binary)?;
         let kept = self.dir.join(format!("{sha256}.json"));
