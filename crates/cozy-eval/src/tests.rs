@@ -1014,6 +1014,7 @@ fn make_scored_item(
         item_id: id.to_owned(),
         category: "test".to_owned(),
         is_human: face_sim.is_some(),
+        expect_audio: false,
         expect_scene_change: track == EvalTrack::ReferenceIdentity,
         status: "ok".to_owned(),
         elapsed_s: Some(3.2),
@@ -2054,6 +2055,73 @@ fn flickering_frame(w: usize, h: usize, bright: bool) -> RgbImage {
 }
 
 #[test]
+fn required_audio_survives_judge_rescoring_and_distinguishes_missing_evidence() {
+    let cfg = VideoEvalConfig::default();
+    let moving: Vec<_> = (0..8).map(|i| moving_object_frame(96, 64, i)).collect();
+    let video = compute_video_frame_metrics(&moving, Some(2.0), None, &cfg).unwrap();
+    let mut row = make_scored_item("av", EvalTrack::VideoGeneration, "tone", 10.0, 10.0, None, false);
+    row.expect_audio = true;
+    row.video = Some(video);
+    let thresholds = GateThresholds::default();
+    let assess = |row: &mut ItemEvalScore, audio: Option<AudioQualityMetrics>| {
+        row.video.as_mut().unwrap().audio = audio;
+        row.compute_failure_flags(&thresholds);
+        row.failure_flags.clone()
+    };
+    assert_eq!(
+        assess(&mut row, None),
+        vec![FailureFlag::AudioEvidenceUnavailable]
+    );
+    let missing = AudioQualityMetrics::absent();
+    assert_eq!(
+        assess(&mut row, Some(missing.clone())),
+        vec![FailureFlag::MissingRequiredAudio]
+    );
+    let score = |samples: &[f32]| compute_audio_metrics(samples, 16_000, Some(2.0), Some(2.0), &cfg);
+    let mut empty = missing;
+    empty.has_audio = true;
+    assert_eq!(
+        assess(&mut row, Some(empty)),
+        vec![FailureFlag::AudioInspectionError]
+    );
+    let silence = score(&vec![0.0; 32_000]);
+    let partial = score(&vec![0.0; 16_000]);
+    assert_eq!(
+        assess(&mut row, Some(partial)),
+        vec![FailureFlag::AudioEvidenceUnavailable]
+    );
+    assert_eq!(
+        assess(&mut row, Some(silence.clone())),
+        vec![FailureFlag::SilentRequiredAudio]
+    );
+    assert_eq!(row.vlm.as_ref().unwrap().sc, 10.0);
+    // One required silent output in twenty must not be hidden by the global pass rate.
+    let mut rows = vec![row.clone()];
+    let mut cue = vec![0.0; 32_000];
+    cue[0..800].fill(0.2);
+    assert!(assess(&mut row, Some(score(&cue))).is_empty());
+    for i in 1..20 {
+        row.item_id = format!("tone-{i}");
+        rows.push(row.clone());
+    }
+    let agg = aggregate_report(&rows, &["av".into()], &BTreeMap::new());
+    assert_eq!(agg["av"].pass_rate, 0.95);
+    let protocol = EvalProtocol::new("av", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
+    assert_eq!(
+        evaluate_gate(&protocol, &agg, &thresholds, None).unwrap().verdict,
+        Verdict::Fail
+    );
+    row.expect_audio = false;
+    assert!(assess(&mut row, Some(silence)).is_empty());
+    assert!(assess(&mut row, Some(AudioQualityMetrics::absent())).is_empty());
+    row.expect_audio = true;
+    row.status = "video_uninspectable".into();
+    row.compute_failure_flags(&thresholds);
+    assert!(row.failure_flags.contains(&FailureFlag::AudioInspectionError));
+    assert!(!row.failure_flags.contains(&FailureFlag::MissingRequiredAudio));
+}
+
+#[test]
 fn video_frame_metrics_distinguish_moving_frozen_flickering_and_blank_sequences() {
     let cfg = VideoEvalConfig::default();
 
@@ -2256,6 +2324,7 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         item_id: video_item.id.clone(),
         category: video_item.category.clone(),
         is_human: false,
+        expect_audio: false,
         expect_scene_change: false,
         status: "ok".to_owned(),
         elapsed_s: Some(12.4),
@@ -2560,6 +2629,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         item_id: item.id.clone(),
         category: item.category.clone(),
         is_human: false,
+        expect_audio: false,
         expect_scene_change: false,
         status: "ok".to_owned(),
         elapsed_s: Some(18.5),
@@ -2940,6 +3010,7 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         item_id: "video_fade_in".to_owned(),
         category: "video_t2v".to_owned(),
         is_human: false,
+        expect_audio: false,
         expect_scene_change: false,
         status: "ok".to_owned(),
         elapsed_s: Some(5.0),
@@ -3036,6 +3107,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
             item_id: "video_av_01".to_owned(),
             category: "video_av".to_owned(),
             is_human: true,
+            expect_audio: false,
             expect_scene_change: false,
             status: "ok".to_owned(),
             elapsed_s: Some(15.0),
@@ -3608,6 +3680,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         item_id: "ref_clip_01".to_owned(),
         category: "subject".to_owned(),
         is_human: false,
+        expect_audio: false,
         expect_scene_change: true,
         status: "ok".to_owned(),
         elapsed_s: Some(4.2),
@@ -3852,6 +3925,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
             item_id: "vid_clip_01".to_owned(),
             category: "i2v".to_owned(),
             is_human: false,
+            expect_audio: false,
             expect_scene_change: false,
             status: "ok".to_owned(),
             elapsed_s: Some(10.0),
