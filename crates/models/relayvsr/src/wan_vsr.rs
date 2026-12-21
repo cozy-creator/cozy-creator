@@ -1105,6 +1105,15 @@ enum WanPlanKey {
     },
 }
 
+impl WanPlanKey {
+    fn is_body(&self) -> bool {
+        matches!(
+            self,
+            Self::AllBlocksAndHead { .. } | Self::Block { .. } | Self::Head { .. }
+        )
+    }
+}
+
 /// Complete 834-tensor `WanVSR` keyframe denoiser backed by `strassen::exec::CudaExecBackend` +
 /// `OomStepDownRunner` + cached `PlanLadder`s.
 pub struct WanVsr {
@@ -1114,7 +1123,12 @@ pub struct WanVsr {
     hw_budget: HardwareBudget,
     resolver: MemoryWeightResolver,
     source: Arc<WanWeightSource>,
-    backend: CudaExecBackend,
+    /// Dedicated backend for transformer blocks + output head so pinned `blocks.*` + `proj_out`
+    /// weights stay 100% resident across keyframes and warm invokes.
+    body_backend: CudaExecBackend,
+    /// Separate backend for lightweight stem / LQ-projection / prompt-conditioning subgraphs so
+    /// running them never evicts pinned transformer weights from `body_backend`.
+    aux_backend: CudaExecBackend,
     plan_cache: HashMap<WanPlanKey, (OpGraph, PlanLadder)>,
     static_prompt: Option<StaticPromptCache>,
     last_residency_modes: Vec<ResidencyMode>,
@@ -1338,14 +1352,22 @@ impl WanVsr {
         });
         let use_macro_tiling = engine.is_cuda();
         let hw_budget = default_hw_budget(&engine, None);
-        let mut backend = CudaExecBackend::with_config(
-            engine,
+        let mut body_backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
             LiveBackendConfig {
                 enable_cuda_graphs: use_macro_tiling,
                 oom_limit_bytes: None,
             },
         );
-        backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        body_backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        let mut aux_backend = CudaExecBackend::with_config(
+            engine,
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                oom_limit_bytes: None,
+            },
+        );
+        aux_backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
 
         Ok(Self {
             config,
@@ -1354,7 +1376,8 @@ impl WanVsr {
             hw_budget,
             resolver,
             source,
-            backend,
+            body_backend,
+            aux_backend,
             plan_cache: HashMap::new(),
             static_prompt: None,
             last_residency_modes: Vec::new(),
@@ -1381,19 +1404,21 @@ impl WanVsr {
         self
     }
 
-    /// Configure a synthetic VRAM limit on `CudaExecBackend` for deterministic OOM step-down tests.
+    /// Configure a synthetic VRAM limit on the main transformer-body `CudaExecBackend` for
+    /// deterministic OOM step-down tests.
     pub fn set_oom_limit_bytes(&mut self, limit: Option<u64>) {
-        self.backend.config_mut().oom_limit_bytes = limit;
+        self.body_backend.config_mut().oom_limit_bytes = limit;
     }
 
     /// Release ephemeral arenas and cached prompt state without dropping loaded weight bindings.
     pub fn drain_ephemeral(&mut self) {
-        self.backend.drain_and_release_ephemeral();
+        self.body_backend.drain_and_release_ephemeral();
+        self.aux_backend.drain_and_release_ephemeral();
     }
 
-    /// Snapshot live `CudaExecBackend` telemetry.
+    /// Snapshot live transformer-body `CudaExecBackend` telemetry.
     pub fn backend_stats(&self) -> &LiveBackendStats {
-        self.backend.stats()
+        self.body_backend.stats()
     }
 
     #[inline]
@@ -1433,14 +1458,20 @@ impl WanVsr {
         input_payloads: Vec<Vec<u8>>,
         allow_graph_capture: bool,
     ) -> std::result::Result<Vec<Vec<u8>>, WanRunErr> {
+        let is_body = key.is_body();
         if self.plan_cache.contains_key(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         } else {
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
             let graph = record_fn(&self.resolver, self.act_dtype)
                 .map_err(|e| WanRunErr::Other(map_author_err(e)))?;
+            let backend = if is_body {
+                &self.body_backend
+            } else {
+                &self.aux_backend
+            };
             let ladder =
-                compile_plan_for(&graph, &self.backend, &self.hw_budget).map_err(|e| match e {
+                compile_plan_for(&graph, backend, &self.hw_budget).map_err(|e| match e {
                     PlanError::InfeasibleFloor { .. } => WanRunErr::NeedPerBlock(map_plan_err(e)),
                     other => WanRunErr::Other(map_plan_err(other)),
                 })?;
@@ -1460,8 +1491,13 @@ impl WanVsr {
             inputs.insert(val_id, bytes);
         }
 
+        let backend = if is_body {
+            &mut self.body_backend
+        } else {
+            &mut self.aux_backend
+        };
         let (exec_out, receipt) = execute_plan_with_stepdown(
-            &mut self.backend,
+            backend,
             graph,
             ladder,
             &inputs,
@@ -1826,7 +1862,7 @@ impl WanVsr {
                     (proj, kv)
                 }
                 Err(WanRunErr::NeedPerBlock(_)) => {
-                    self.backend.drain_and_release_ephemeral();
+                    self.body_backend.drain_and_release_ephemeral();
                     self.run_per_block_and_head(
                         &cfg,
                         &static_prompt,

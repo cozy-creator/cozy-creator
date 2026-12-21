@@ -19,7 +19,7 @@ use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
 use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    OpGraph, PlanError, PlanLadder, ResidencyMode, ValId,
+    OpGraph, PlanError, PlanLadder, ResidencyMode, ValId, WeightByteSource,
 };
 use strassen::tensor::DType;
 
@@ -452,8 +452,26 @@ enum SteppePlanKey {
     },
 }
 
+impl SteppePlanKey {
+    fn is_body(&self) -> bool {
+        matches!(
+            self,
+            Self::BlocksAndHead { .. }
+                | Self::BlockMod { .. }
+                | Self::BlockMixing { .. }
+                | Self::BlockFfn { .. }
+                | Self::Head { .. }
+        )
+    }
+}
+
 struct SteppeExecRuntime {
-    backend: CudaExecBackend,
+    /// Dedicated backend for the main multi-block transformer body + output head so pinned
+    /// transformer weights stay 100% resident across Euler steps and warm invokes.
+    body_backend: CudaExecBackend,
+    /// Separate backend for lightweight stem / conditioning / source-encoder subgraphs so
+    /// running them never evicts pinned body weights from `body_backend`.
+    aux_backend: CudaExecBackend,
     resolver: MemoryWeightResolver,
     act_dtype: DType,
     hw_budget: HardwareBudget,
@@ -473,16 +491,26 @@ impl SteppeExecRuntime {
         enable_cuda_graphs: bool,
     ) -> Result<Self> {
         let resolver = model.build_resolver(act_dtype)?;
-        let mut backend = CudaExecBackend::with_config(
-            engine,
+        let weight_source: Arc<dyn WeightByteSource> = model.weight_source_for_dtype(act_dtype);
+        let mut body_backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
             LiveBackendConfig {
                 enable_cuda_graphs,
                 oom_limit_bytes: None,
             },
         );
-        backend.bind_weight_source(model.weight_source_for_dtype(act_dtype));
+        body_backend.bind_weight_source(Arc::clone(&weight_source));
+        let mut aux_backend = CudaExecBackend::with_config(
+            engine,
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                oom_limit_bytes: None,
+            },
+        );
+        aux_backend.bind_weight_source(weight_source);
         Ok(Self {
-            backend,
+            body_backend,
+            aux_backend,
             resolver,
             act_dtype,
             hw_budget,
@@ -501,14 +529,20 @@ impl SteppeExecRuntime {
         input_payloads: Vec<Vec<u8>>,
         allow_graph_capture: bool,
     ) -> std::result::Result<Vec<u8>, SteppeRunErr> {
+        let is_body = key.is_body();
         if self.plan_cache.contains_key(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         } else {
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
             let graph = record_fn(&self.resolver, self.act_dtype)
                 .map_err(|e| SteppeRunErr::Other(map_author_err(e)))?;
+            let backend = if is_body {
+                &self.body_backend
+            } else {
+                &self.aux_backend
+            };
             let ladder =
-                compile_plan_for(&graph, &self.backend, &self.hw_budget).map_err(|e| match e {
+                compile_plan_for(&graph, backend, &self.hw_budget).map_err(|e| match e {
                     PlanError::InfeasibleFloor { .. } => SteppeRunErr::NeedSmallerTile(map_plan_err(e)),
                     other => SteppeRunErr::Other(map_plan_err(other)),
                 })?;
@@ -528,8 +562,13 @@ impl SteppeExecRuntime {
             inputs.insert(val_id, bytes);
         }
 
+        let backend = if is_body {
+            &mut self.body_backend
+        } else {
+            &mut self.aux_backend
+        };
         let (exec_out, receipt) = execute_plan_with_stepdown(
-            &mut self.backend,
+            backend,
             graph,
             ladder,
             &inputs,
@@ -619,7 +658,7 @@ impl SteppeH3VideoPipeline {
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let hw = rt.hw_budget.clone();
-            let graphs = rt.backend.config().enable_cuda_graphs;
+            let graphs = rt.body_backend.config().enable_cuda_graphs;
             *rt = SteppeExecRuntime::new(
                 Arc::clone(&self.engine),
                 &self.model,
@@ -631,22 +670,25 @@ impl SteppeH3VideoPipeline {
         Ok(self)
     }
 
-    /// Set a synthetic VRAM ceiling on `CudaExecBackend` (deterministic OOM step-down testing).
+    /// Set a synthetic VRAM ceiling on the main transformer-body `CudaExecBackend`
+    /// (deterministic OOM step-down testing).
     pub fn set_oom_limit_bytes(&self, limit: Option<u64>) {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        rt.backend.config_mut().oom_limit_bytes = limit;
+        rt.body_backend.config_mut().oom_limit_bytes = limit;
     }
 
     /// Release ephemeral arenas and staging buffers while keeping pinned resident weights warm.
     pub fn drain_ephemeral(&self) {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        rt.backend.drain_and_release_ephemeral();
+        rt.body_backend.drain_and_release_ephemeral();
+        rt.aux_backend.drain_and_release_ephemeral();
     }
 
-    /// Snapshot live residency, transfer, allocation, and graph-capture telemetry.
+    /// Snapshot live residency, transfer, allocation, and graph-capture telemetry for the main
+    /// transformer body.
     pub fn backend_stats(&self) -> LiveBackendStats {
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        rt.backend.stats().clone()
+        rt.body_backend.stats().clone()
     }
 
     /// Winning residency modes recorded during the most recent `upscale*` / `forward_velocity`.
@@ -918,7 +960,7 @@ impl SteppeH3VideoPipeline {
 
         let host_params = self.model.host_params();
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        rt.backend.config_mut().enable_cuda_graphs = use_cuda_graphs && self.engine.is_cuda();
+        rt.body_backend.config_mut().enable_cuda_graphs = use_cuda_graphs && self.engine.is_cuda();
         let act_dtype = rt.act_dtype;
 
         // 1. Conditioning encoder (`[B, condition_dim]`).
@@ -1018,7 +1060,7 @@ impl SteppeH3VideoPipeline {
                     return Ok(bthwc_to_ncthw_f32(&out_nhwc_f32, batch, t, h, w, c));
                 }
                 Err(SteppeRunErr::NeedSmallerTile(_)) if h > cfg.window_size || w > cfg.window_size => {
-                    rt.backend.drain_and_release_ephemeral();
+                    rt.body_backend.drain_and_release_ephemeral();
                     let fb_h = (h / 2)
                         .max(cfg.window_size)
                         / cfg.window_size

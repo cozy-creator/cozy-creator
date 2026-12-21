@@ -1012,6 +1012,25 @@ enum FlashPlanKey {
     },
 }
 
+#[derive(Clone, Copy)]
+enum FlashBackendSlot {
+    Decode,
+    Condition,
+    Aux,
+}
+
+impl FlashPlanKey {
+    fn backend_slot(&self) -> FlashBackendSlot {
+        match self {
+            Self::DecodeAll { .. } | Self::DecodeBlock { .. } | Self::Head { .. } => {
+                FlashBackendSlot::Decode
+            }
+            Self::ConditionAll { .. } | Self::ConditionBlock { .. } => FlashBackendSlot::Condition,
+            Self::LrConv { .. } | Self::CondConv { .. } => FlashBackendSlot::Aux,
+        }
+    }
+}
+
 /// Complete 200-tensor `FlashVSR` streaming decoder backed by `strassen::exec::CudaExecBackend` +
 /// `OomStepDownRunner` + cached `PlanLadder`s.
 pub struct FlashVsr {
@@ -1020,7 +1039,14 @@ pub struct FlashVsr {
     use_macro_tiling: bool,
     hw_budget: HardwareBudget,
     resolver: MemoryWeightResolver,
-    backend: CudaExecBackend,
+    /// Dedicated backend for video-frame decoding (`DecodeAll` / `DecodeBlock` / `Head`) so
+    /// pinned decoder weights stay 100% resident across all frames and warm invokes.
+    decode_backend: CudaExecBackend,
+    /// Separate backend for keyframe conditioning (`ConditionAll` / `ConditionBlock`) so
+    /// priming new window endpoints never evicts `decode_backend`'s pinned weights.
+    cond_backend: CudaExecBackend,
+    /// Separate backend for lightweight conv encoders (`LrConv` / `CondConv`).
+    aux_backend: CudaExecBackend,
     plan_cache: HashMap<FlashPlanKey, (OpGraph, PlanLadder)>,
     video_type_emb_bytes: Vec<u8>,
     cond_type_emb_bytes: Vec<u8>,
@@ -1241,14 +1267,30 @@ impl FlashVsr {
 
         let use_macro_tiling = engine.is_cuda();
         let hw_budget = default_hw_budget(&engine, None);
-        let mut backend = CudaExecBackend::with_config(
-            engine,
+        let mut decode_backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
             LiveBackendConfig {
                 enable_cuda_graphs: use_macro_tiling,
                 oom_limit_bytes: None,
             },
         );
-        backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        decode_backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        let mut cond_backend = CudaExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: use_macro_tiling,
+                oom_limit_bytes: None,
+            },
+        );
+        cond_backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        let mut aux_backend = CudaExecBackend::with_config(
+            engine,
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                oom_limit_bytes: None,
+            },
+        );
+        aux_backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
 
         Ok(Self {
             config,
@@ -1256,7 +1298,9 @@ impl FlashVsr {
             use_macro_tiling,
             hw_budget,
             resolver,
-            backend,
+            decode_backend,
+            cond_backend,
+            aux_backend,
             plan_cache: HashMap::new(),
             video_type_emb_bytes,
             cond_type_emb_bytes,
@@ -1278,15 +1322,17 @@ impl FlashVsr {
     }
 
     pub fn set_oom_limit_bytes(&mut self, limit: Option<u64>) {
-        self.backend.config_mut().oom_limit_bytes = limit;
+        self.decode_backend.config_mut().oom_limit_bytes = limit;
     }
 
     pub fn drain_ephemeral(&mut self) {
-        self.backend.drain_and_release_ephemeral();
+        self.decode_backend.drain_and_release_ephemeral();
+        self.cond_backend.drain_and_release_ephemeral();
+        self.aux_backend.drain_and_release_ephemeral();
     }
 
     pub fn backend_stats(&self) -> &LiveBackendStats {
-        self.backend.stats()
+        self.decode_backend.stats()
     }
 
     #[inline]
@@ -1326,14 +1372,20 @@ impl FlashVsr {
         input_payloads: Vec<Vec<u8>>,
         allow_graph_capture: bool,
     ) -> std::result::Result<Vec<Vec<u8>>, FlashRunErr> {
+        let slot = key.backend_slot();
         if self.plan_cache.contains_key(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         } else {
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
             let graph = record_fn(&self.resolver, self.act_dtype)
                 .map_err(|e| FlashRunErr::Other(map_author_err(e)))?;
+            let backend = match slot {
+                FlashBackendSlot::Decode => &self.decode_backend,
+                FlashBackendSlot::Condition => &self.cond_backend,
+                FlashBackendSlot::Aux => &self.aux_backend,
+            };
             let ladder =
-                compile_plan_for(&graph, &self.backend, &self.hw_budget).map_err(|e| match e {
+                compile_plan_for(&graph, backend, &self.hw_budget).map_err(|e| match e {
                     PlanError::InfeasibleFloor { .. } => FlashRunErr::NeedPerBlock(map_plan_err(e)),
                     other => FlashRunErr::Other(map_plan_err(other)),
                 })?;
@@ -1353,8 +1405,13 @@ impl FlashVsr {
             inputs.insert(val_id, bytes);
         }
 
+        let backend = match slot {
+            FlashBackendSlot::Decode => &mut self.decode_backend,
+            FlashBackendSlot::Condition => &mut self.cond_backend,
+            FlashBackendSlot::Aux => &mut self.aux_backend,
+        };
         let (exec_out, receipt) = execute_plan_with_stepdown(
-            &mut self.backend,
+            backend,
             graph,
             ladder,
             &inputs,
@@ -1450,7 +1507,7 @@ impl FlashVsr {
                 kv
             }
             Err(FlashRunErr::NeedPerBlock(_)) => {
-                self.backend.drain_and_release_ephemeral();
+                self.cond_backend.drain_and_release_ephemeral();
                 let mut x_bytes = proj_bytes;
                 let mut kv = Vec::with_capacity(cfg.depth);
                 for idx in 0..cfg.depth {
@@ -1640,7 +1697,7 @@ impl FlashVsr {
                 (res_tok, h_kv)
             }
             Err(FlashRunErr::NeedPerBlock(_)) => {
-                self.backend.drain_and_release_ephemeral();
+                self.decode_backend.drain_and_release_ephemeral();
                 let mut x_bytes = lr_nhwc_bytes;
                 let mut h_kv = Vec::with_capacity(if next_hist_frames > 0 { cfg.depth } else { 0 });
                 for idx in 0..cfg.depth {
