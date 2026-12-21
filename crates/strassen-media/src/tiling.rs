@@ -1,12 +1,10 @@
-//! Shared 2D/3D spatial tiling planners, all three distinct overlap ramp formulas,
-//! causal temporal VAE decode/encode window planners, and normalized temporal window blending.
+//! Shared 2D/3D spatial tiling planners, two overlap ramp formulas, causal temporal VAE
+//! decode/encode window planners, and normalized temporal window blending.
 //!
-//! Preserves all three exact blend ramp conventions across Cozy's model families:
+//! Blend ramp conventions (DAT2 tiles through `strassen::author::run_tiled_2d`):
 //! 1. **Centered ramp** (`(pos + 0.5) / ov`, [`centered_linear_ramp_weight`] + [`compute_tile_ranges`]):
 //!    SDXL / FLUX.2 Conv2d tiled VAE decoder.
-//! 2. **Open-interval ramp** (`(i + 1) / (edge + 1)`, [`open_linear_ramp_2d`] + [`plan_uniform_tiles`]):
-//!    DAT2 super-resolution tiled inference.
-//! 3. **Endpoint ramp** (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
+//! 2. **Endpoint ramp** (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
 //!    MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
 
 use serde::{Deserialize, Serialize};
@@ -63,137 +61,7 @@ pub fn centered_linear_ramp_weight(
 }
 
 // ============================================================================
-// 2. Open-Interval Ramp & Uniform Aligned Tiling (DAT2 Super-Resolution)
-// ============================================================================
-
-/// 1D tile origins and shared uniform tile size along one spatial axis.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UniformTileAxisPlan {
-    pub origins: Vec<usize>,
-    pub tile_size: usize,
-}
-
-/// 2D uniform-tile grid plan along vertical (`rows`) and horizontal (`cols`) axes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UniformTileGridPlan {
-    pub rows: UniformTileAxisPlan,
-    pub cols: UniformTileAxisPlan,
-}
-
-/// Plan the fewest uniform-sized tiles (multiple of `align`, capped at `tile`) covering `side`
-/// with at least `overlap` pixels between neighbors.
-pub fn plan_uniform_tiles(
-    side: usize,
-    tile: usize,
-    overlap: usize,
-    align: usize,
-) -> Result<UniformTileAxisPlan> {
-    if tile <= overlap {
-        return Err(MediaError::Geometry(format!(
-            "plan_uniform_tiles tile ({tile}) must exceed overlap ({overlap})"
-        )));
-    }
-    if align == 0 {
-        return Err(MediaError::Geometry(
-            "plan_uniform_tiles align must be >= 1".into(),
-        ));
-    }
-    if side <= tile {
-        return Ok(UniformTileAxisPlan {
-            origins: vec![0],
-            tile_size: side,
-        });
-    }
-    let count = (side - overlap).div_ceil(tile - overlap);
-    let span = (side + (count - 1) * overlap).div_ceil(count);
-    let size = tile.min(span.div_ceil(align) * align);
-    let step = (side - size) as f64 / ((count - 1) as f64);
-    let origins = (0..count)
-        .map(|i| ((i as f64) * step).round_ties_even() as usize)
-        .collect();
-    Ok(UniformTileAxisPlan {
-        origins,
-        tile_size: size,
-    })
-}
-
-/// Plan a 2D uniform tile grid for height `h` and width `w`.
-pub fn plan_uniform_tiles_2d(
-    h: usize,
-    w: usize,
-    tile: usize,
-    overlap: usize,
-    align: usize,
-) -> Result<UniformTileGridPlan> {
-    Ok(UniformTileGridPlan {
-        rows: plan_uniform_tiles(h, tile, overlap, align)?,
-        cols: plan_uniform_tiles(w, tile, overlap, align)?,
-    })
-}
-
-/// Compute a tile's `[oh * ow]` separable open-interval linear blending weight ramp:
-/// `1.0` inside, rising linearly from `1 / (edge + 1)` to `edge / (edge + 1)` across every
-/// overlap edge shared with a neighboring tile, where `edge = overlap * scale`.
-#[allow(clippy::too_many_arguments)]
-pub fn open_linear_ramp_2d(
-    oh: usize,
-    ow: usize,
-    has_top: bool,
-    has_left: bool,
-    has_bottom: bool,
-    has_right: bool,
-    scale: usize,
-    overlap: usize,
-) -> Vec<f32> {
-    let edge = overlap * scale;
-    let mut rows = vec![1.0f32; oh];
-    let mut cols = vec![1.0f32; ow];
-
-    if edge > 0 {
-        let denom = (edge + 1) as f32;
-        let er = edge.min(oh);
-        let ec = edge.min(ow);
-        if has_top {
-            for (i, r) in rows.iter_mut().enumerate().take(er) {
-                let rise = ((i + 1) as f32) / denom;
-                *r = r.min(rise);
-            }
-        }
-        if has_bottom {
-            for i in 0..er {
-                let rise = ((i + 1) as f32) / denom;
-                let idx = oh - 1 - i;
-                rows[idx] = rows[idx].min(rise);
-            }
-        }
-        if has_left {
-            for (i, c) in cols.iter_mut().enumerate().take(ec) {
-                let rise = ((i + 1) as f32) / denom;
-                *c = c.min(rise);
-            }
-        }
-        if has_right {
-            for i in 0..ec {
-                let rise = ((i + 1) as f32) / denom;
-                let idx = ow - 1 - i;
-                cols[idx] = cols[idx].min(rise);
-            }
-        }
-    }
-
-    let mut ramp = vec![0.0f32; oh * ow];
-    for r in 0..oh {
-        let rv = rows[r];
-        let row_out = &mut ramp[r * ow..(r + 1) * ow];
-        for c in 0..ow {
-            row_out[c] = rv * cols[c];
-        }
-    }
-    ramp
-}
-
-// ============================================================================
-// 3. Endpoint Ramp & Round-Robin Aligned Tiling (MiniMax-H3 & LTX-2.5 VAEs)
+// 2. Endpoint Ramp & Round-Robin Aligned Tiling (MiniMax-H3 & LTX-2.5 VAEs)
 // ============================================================================
 
 /// 1-D spatial tile decomposition returned by [`split_tiles_aligned`].
@@ -365,7 +233,7 @@ pub fn linear_blend_weights(extent: usize) -> (Vec<f32>, Vec<f32>) {
 }
 
 // ============================================================================
-// 4. Causal Temporal VAE Decode / Encode Plans & Normalized Temporal Blending
+// 3. Causal Temporal VAE Decode / Encode Plans & Normalized Temporal Blending
 // ============================================================================
 
 /// One temporal latent slice decoded into a `clip` window.
@@ -672,7 +540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_distinct_tile_ramps_preserve_exact_formulas() {
+    fn two_distinct_tile_ramps_preserve_exact_formulas() {
         // 1. Centered ramp: (pos + 0.5) / ov
         let ranges = compute_tile_ranges(100, 64, 32);
         assert_eq!(ranges, vec![(0, 64), (32, 96), (36, 100)]);
@@ -683,15 +551,7 @@ mod tests {
             assert!((w_left - (pos as f64 + 0.5) / 8.0).abs() < 1e-12);
         }
 
-        // 2. Open-interval ramp: (i + 1) / (edge + 1)
-        let u = plan_uniform_tiles(1024, 512, 32, 32).unwrap();
-        assert!(u.origins.len() >= 2);
-        let ramp = open_linear_ramp_2d(8, 8, true, false, false, false, 1, 4);
-        assert!((ramp[0] - 0.2).abs() < 1e-6); // 1/5
-        assert!((ramp[3 * 8] - 0.8).abs() < 1e-6); // 4/5
-        assert!((ramp[4 * 8] - 1.0).abs() < 1e-6);
-
-        // 3. Endpoint ramp: i / extent
+        // 2. Endpoint ramp: i / extent
         let plan = split_tiles_aligned(512, 256, 64, 16).unwrap();
         assert_eq!(plan.num_tiles(), 3);
         assert_eq!(plan.overlaps, vec![128, 128]);
