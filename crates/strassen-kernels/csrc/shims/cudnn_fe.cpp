@@ -281,9 +281,21 @@ inline bool message_looks_like_oom(const std::string& msg) {
            msg.find("MemoryAllocation") != std::string::npos;
 }
 
+inline bool message_indicates_missing_nvrtc_or_sublibrary(const std::string& msg) {
+    return msg.find("libnvrtc") != std::string::npos ||
+           msg.find("nvrtc") != std::string::npos ||
+           msg.find("NVRTC") != std::string::npos ||
+           msg.find("SUBLIBRARY_LOADING_FAILED") != std::string::npos ||
+           msg.find("SUBLIBRARY_UNAVAILABLE") != std::string::npos ||
+           msg.find("SUBLIBRARY_VERSION_MISMATCH") != std::string::npos ||
+           msg.find("RUNTIME_PREREQUISITE_MISSING") != std::string::npos ||
+           msg.find("Unable to load any of") != std::string::npos;
+}
+
 inline PlanStatus classify_fe_error(fe::error_object err) {
     if (err.is_good()) return PlanStatus::Ok;
-    if (message_looks_like_oom(err.get_message())) return PlanStatus::Oom;
+    const std::string& msg = err.get_message();
+    if (message_looks_like_oom(msg)) return PlanStatus::Oom;
     switch (err.get_code()) {
         case fe::error_code_t::OK:
             return PlanStatus::Ok;
@@ -291,14 +303,26 @@ inline PlanStatus classify_fe_error(fe::error_object err) {
         case fe::error_code_t::UNSUPPORTED_GRAPH_FORMAT:
         case fe::error_code_t::SHAPE_DEDUCTION_FAILED:
         case fe::error_code_t::ATTRIBUTE_NOT_SET:
+        case fe::error_code_t::NVRTC_COMPILATION_FAILED:
             return PlanStatus::Unsupported;
         case fe::error_code_t::INVALID_VALUE:
         case fe::error_code_t::INVALID_TENSOR_NAME:
         case fe::error_code_t::INVALID_VARIANT_PACK:
             return PlanStatus::InvalidDescriptor;
+        case fe::error_code_t::HEURISTIC_QUERY_FAILED:
+        case fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED:
+        case fe::error_code_t::CUDNN_BACKEND_API_FAILED:
+            // Driver-only hosts lacking NVRTC or optional cuDNN sublibraries fail
+            // deterministically during heuristic/plan creation; return `Unsupported` (801) so the
+            // negative result is cached and Strassen native kernels take over without retrying.
+            if (message_indicates_missing_nvrtc_or_sublibrary(msg) ||
+                (err.get_code() == fe::error_code_t::HEURISTIC_QUERY_FAILED &&
+                 msg.find("NOT_SUPPORTED") != std::string::npos)) {
+                return PlanStatus::Unsupported;
+            }
+            return PlanStatus::Transient;
         default:
-            // `CUDA_API_FAILED`, `CUDNN_BACKEND_API_FAILED`, `HANDLE_ERROR`,
-            // `GRAPH_EXECUTION_PLAN_CREATION_FAILED`, `HEURISTIC_QUERY_FAILED`, etc.
+            // `CUDA_API_FAILED`, `HANDLE_ERROR`, `GRAPH_EXECUTION_FAILED`, etc.
             // may be caused by transient OOM or context state — NEVER poison the cache.
             return PlanStatus::Transient;
     }

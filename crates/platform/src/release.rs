@@ -552,11 +552,18 @@ fn is_llama_shared_lib(name: &str) -> bool {
     unix_so || macos_dylib || win_dll
 }
 
-/// Verified-release NVIDIA CUDA and cuDNN 9 redistrib runtime shared libraries bundled alongside
-/// `cozy-llama` so consumer Linux and Windows hosts with only the display driver (`libcuda.so.1` /
-/// `nvcuda.dll`) run without installing the CUDA Toolkit or cuDNN separately.
+/// Verified-release NVIDIA CUDA, NVRTC, and cuDNN 9 redistrib runtime shared libraries bundled
+/// alongside `cozy-llama` so consumer Linux and Windows hosts with only the display driver
+/// (`libcuda.so.1` / `nvcuda.dll`) run without installing the CUDA Toolkit or cuDNN separately.
 fn is_cuda_runtime_shared_lib(name: &str) -> bool {
     if let Some(stem) = name.strip_suffix(".dll") {
+        if let Some(ver) = stem.strip_prefix("nvrtc64_") {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            return match ver.split_once('_') {
+                Some((major, minor)) => digits(major) && digits(minor),
+                None => digits(ver),
+            };
+        }
         let rest = [
             "cublasLt64_",
             "cublas64_",
@@ -568,6 +575,7 @@ fn is_cuda_runtime_shared_lib(name: &str) -> bool {
             "cudnn_engines_precompiled64_",
             "cudnn_engines_runtime_compiled64_",
             "cudnn_heuristic64_",
+            "nvrtc-builtins64_",
         ]
         .iter()
         .find_map(|prefix| stem.strip_prefix(prefix));
@@ -577,6 +585,8 @@ fn is_cuda_runtime_shared_lib(name: &str) -> bool {
         "libcudart",
         "libcublas",
         "libcublasLt",
+        "libnvrtc",
+        "libnvrtc-builtins",
         "libcudnn",
         "libcudnn_ops",
         "libcudnn_graph",
@@ -1392,6 +1402,12 @@ mod tests {
             "cublasLt64_12.dll",
             "cublas64_12.dll",
             "cudart64_120.dll",
+            "cudnn64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "nvrtc64_130_0.dll",
+            "nvrtc64_120_0.dll",
+            "nvrtc-builtins64_132.dll",
         ] {
             let err = classify_strassen_file(dll, false).unwrap_err();
             assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dll} when allow_llama_libs=false");
@@ -1411,6 +1427,13 @@ mod tests {
             "cublas64_abc.dll",
             "cudart64_13.dll.bak",
             "cublasLt64_13.so",
+            "nvrtc64_.dll",
+            "nvrtc64_130_.dll",
+            "nvrtc64__0.dll",
+            "nvrtc64_130_0_extra.dll",
+            "nvrtc64_abc.dll",
+            "nvrtc-builtins64_.dll",
+            "nvrtc-builtins64_132_extra.dll",
             "nvcuda.dll",
             "nvblas64_13.dll",
             "evil.dll",
@@ -1449,6 +1472,11 @@ mod tests {
             "strassen-runtime-x86_64-pc-windows-msvc/cublasLt64_13.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cublas64_13.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cudart64_13.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cudnn64_9.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cudnn_graph64_9.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cudnn_engines_runtime_compiled64_9.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/nvrtc64_130_0.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/nvrtc-builtins64_132.dll",
         ];
         {
             let f = fs::File::create(&win_zip).unwrap();
@@ -1467,11 +1495,58 @@ mod tests {
         assert!(out_ok.join("cublasLt64_13.dll").is_file());
         assert!(out_ok.join("cublas64_13.dll").is_file());
         assert!(out_ok.join("cudart64_13.dll").is_file());
+        assert!(out_ok.join("cudnn_engines_runtime_compiled64_9.dll").is_file());
+        assert!(out_ok.join("nvrtc64_130_0.dll").is_file());
+        assert!(out_ok.join("nvrtc-builtins64_132.dll").is_file());
 
         assert_eq!(
             extract_strassen_archive(&win_zip, &dir.path().join("out-unverified"), false)
                 .unwrap_err()
                 .code,
+            "strassen_file_refused"
+        );
+    }
+
+    #[test]
+    fn strassen_linux_cuda_nvrtc_allowlist_and_tar_extraction() {
+        for so in [
+            "libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.13.2.51",
+            "libnvrtc-builtins.so", "libnvrtc-builtins.so.13.2", "libnvrtc-builtins.so.13.2.51",
+            "libcudnn_graph.so.9", "libcudnn_engines_runtime_compiled.so.9",
+        ] {
+            assert_eq!(classify_strassen_file(so, false).unwrap_err().code, "strassen_file_refused");
+            assert_eq!(classify_strassen_file(so, true).unwrap(), StrassenFileKind::Library);
+        }
+        for bad in ["libnvrtc.so.", "libnvrtc_static.a", "libnvrtc-builtins.so.evil", "libnvrtc.so.13.bak"] {
+            assert_eq!(classify_strassen_file(bad, true).unwrap_err().code, "strassen_file_refused");
+        }
+        let dir = TempDir::new("linux-nvrtc-tar");
+        let tar_path = dir.path().join("strassen-runtime-x86_64-unknown-linux-gnu.tar.gz");
+        let members = [
+            "strassen-runtime-x86_64-unknown-linux-gnu/cozy-llama",
+            "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn.so.9",
+            "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_graph.so.9",
+            "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_engines_runtime_compiled.so.9",
+            "strassen-runtime-x86_64-unknown-linux-gnu/libnvrtc.so.13",
+            "strassen-runtime-x86_64-unknown-linux-gnu/libnvrtc-builtins.so.13.2",
+        ];
+        {
+            let enc = flate2::write::GzEncoder::new(fs::File::create(&tar_path).unwrap(), flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            for member in members {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(4);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, member, &b"\x7fELF"[..]).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let out_ok = dir.path().join("out-ok");
+        assert_eq!(extract_strassen_archive(&tar_path, &out_ok, true).unwrap().len(), members.len());
+        assert!(out_ok.join("libnvrtc.so.13").is_file() && out_ok.join("libnvrtc-builtins.so.13.2").is_file());
+        assert_eq!(
+            extract_strassen_archive(&tar_path, &dir.path().join("out-unverified"), false).unwrap_err().code,
             "strassen_file_refused"
         );
     }
