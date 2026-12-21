@@ -1559,48 +1559,53 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[test]
-    fn cudnn_fe_shim_enforces_no_runtime_compilation_caller_workspace_and_total_cap() {
+    fn cudnn_fe_shim_enforces_numeric_notes_caller_workspace_and_total_cap() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir
             .parent()
             .and_then(Path::parent)
             .expect("crates/strassen-kernels must sit two levels below repo root");
 
-        // 1. Static source invariants on `csrc/shims/cudnn_fe.cpp` (P0.37).
+        // 1. Static source invariants on `csrc/shims/cudnn_fe.cpp` (P0.37 / Owner decision 2026-12-20).
         let cudnn_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/cudnn_fe.cpp"))
             .expect("failed to read csrc/shims/cudnn_fe.cpp");
 
-        // Must deselect RUNTIME_COMPILATION strictly AFTER create_execution_plans and BEFORE check_support.
+        // Disallowed numeric notes and total workspace cap MUST run strictly AFTER
+        // `create_execution_plans` and BEFORE `check_support`. Runtime compilation is permitted
+        // (cached in `PlanCache` so compilation happens once at prepare/warm time).
         let create_pos = cudnn_src
             .find("graph.create_execution_plans(")
             .expect("cudnn_fe.cpp must call graph.create_execution_plans");
-        let deselect_pos = cudnn_src
-            .find("graph.deselect_behavior_notes({fe::BehaviorNote_t::RUNTIME_COMPILATION})")
-            .expect("cudnn_fe.cpp must deselect BehaviorNote_t::RUNTIME_COMPILATION");
+        let numeric_pos = cudnn_src
+            .find("graph.deselect_numeric_notes(")
+            .expect("cudnn_fe.cpp must filter disallowed numerical notes before check_support");
+        let ws_cap_pos = cudnn_src
+            .find("graph.deselect_workspace_greater_than(max_total_ws_bytes - fe_ws)")
+            .expect("cudnn_fe.cpp must cap TOTAL workspace (engine + fe_workspace_size)");
         let check_pos = cudnn_src
             .find("graph.check_support()")
             .expect("cudnn_fe.cpp must call graph.check_support()");
         let build_pos = cudnn_src
             .find("graph.build_plans(")
             .expect("cudnn_fe.cpp must call graph.build_plans");
-        let inspect_pos = cudnn_src
-            .find("graph.get_behavior_notes(")
-            .expect("cudnn_fe.cpp must inspect selected plan behavior notes via get_behavior_notes");
+        let inspect_num_pos = cudnn_src
+            .find("graph.selected_numeric_notes(")
+            .expect("cudnn_fe.cpp must inspect selected plan numerical notes after build_plans");
         assert!(
-            create_pos < deselect_pos && deselect_pos < check_pos,
-            "deselect_behavior_notes(RUNTIME_COMPILATION) must run AFTER create_execution_plans and BEFORE check_support"
+            create_pos < numeric_pos && numeric_pos < check_pos,
+            "deselect_numeric_notes must run AFTER create_execution_plans and BEFORE check_support"
         );
         assert!(
-            build_pos < inspect_pos,
-            "get_behavior_notes post-build verification must run AFTER build_plans"
+            create_pos < ws_cap_pos && ws_cap_pos < check_pos,
+            "deselect_workspace_greater_than(max_total_ws_bytes - fe_ws) must run AFTER create_execution_plans and BEFORE check_support"
         );
         assert!(
-            cudnn_src.contains("graph.deselect_numeric_notes("),
-            "cudnn_fe.cpp must filter disallowed numerical notes before check_support"
+            build_pos < inspect_num_pos,
+            "selected_numeric_notes post-build verification must run AFTER build_plans"
         );
         assert!(
-            cudnn_src.contains("graph.deselect_workspace_greater_than(max_total_ws_bytes - fe_ws)"),
-            "cudnn_fe.cpp must cap TOTAL workspace (engine + fe_workspace_size)"
+            !cudnn_src.contains("RUNTIME_COMPILATION"),
+            "cudnn_fe.cpp must allow cuDNN runtime-compiled engines (Owner decision 2026-12-20)"
         );
 
         let forbidden_cudnn_cpp = [
@@ -1665,33 +1670,31 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             }
         }
 
-        // 3. Workflow bundle guards: never ship runtime-compiled cuDNN engines or NVRTC.
+        // 3. Workflow bundle guards: ship both precompiled & runtime-compiled cuDNN 9 engines
+        //    (required for Hopper FA3 / Blackwell FMHA SDPA), while keeping ~100 MiB NVRTC out.
         let build_llama = std::fs::read_to_string(repo_root.join(".github/workflows/_build-llama.yaml"))
             .expect("failed to read .github/workflows/_build-llama.yaml");
         assert!(
-            !build_llama.contains("libcudnn_engines_runtime_compiled.so.9"),
-            "_build-llama.yaml must not bundle libcudnn_engines_runtime_compiled.so.9"
-        );
-        assert!(
-            !build_llama.contains("cudnn_engines_runtime_compiled64_9.dll"),
-            "_build-llama.yaml must not bundle cudnn_engines_runtime_compiled64_9.dll"
-        );
-        assert!(
             build_llama.contains("libcudnn_engines_precompiled.so.9")
                 && build_llama.contains("cudnn_engines_precompiled64_9.dll"),
-            "_build-llama.yaml must keep shipping precompiled cuDNN engine libraries"
+            "_build-llama.yaml must ship precompiled cuDNN engine libraries"
         );
         assert!(
-            build_llama.contains("cudnn_engines_runtime_compiled") && build_llama.contains("nvrtc"),
-            "_build-llama.yaml must actively assert neither runtime-compiled cuDNN nor NVRTC is bundled"
+            build_llama.contains("libcudnn_engines_runtime_compiled.so.9")
+                && build_llama.contains("cudnn_engines_runtime_compiled64_9.dll"),
+            "_build-llama.yaml must ship NVIDIA runtime-compiled cuDNN 9 engine libraries"
+        );
+        assert!(
+            build_llama.contains("nvrtc"),
+            "_build-llama.yaml must keep asserting NVRTC is not unnecessarily bundled"
         );
 
         let build_kernels =
             std::fs::read_to_string(repo_root.join(".github/workflows/_build-kernels.yaml"))
                 .expect("failed to read .github/workflows/_build-kernels.yaml");
         assert!(
-            build_kernels.contains("cudnn_engines_runtime_compiled") && build_kernels.contains("nvrtc"),
-            "_build-kernels.yaml must actively assert neither runtime-compiled cuDNN nor NVRTC is bundled"
+            build_kernels.contains("nvrtc"),
+            "_build-kernels.yaml must keep asserting NVRTC is not bundled or linked"
         );
     }
 }

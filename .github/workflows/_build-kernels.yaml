@@ -513,13 +513,14 @@ jobs:
           chmod 0755 "dist/${asset_name}"
           ldd "dist/${asset_name}" || true
 
-          # Owner decision (P0.37): verify zero runtime-compiled cuDNN or NVRTC libs/deps are bundled.
-          if find dist -maxdepth 2 \( -iname '*cudnn_engines_runtime_compiled*' -o -iname '*nvrtc*' \) | grep -q .; then
-            echo "::error::forbidden runtime-compiled cuDNN or NVRTC artifact found in dist/"
+          # Keep kernel sidecars free of bundled NVRTC artifacts or link-time libnvrtc deps
+          # (zero DT_NEEDED libcudnn/libnvrtc is also enforced by verify_sidecar.cmake).
+          if find dist -maxdepth 2 -iname '*nvrtc*' | grep -q .; then
+            echo "::error::unexpected NVRTC artifact found in dist/"
             exit 1
           fi
-          if readelf -d "dist/${asset_name}" | grep -iE 'cudnn_engines_runtime_compiled|libnvrtc'; then
-            echo "::error::dist/${asset_name} has forbidden DT_NEEDED dependency on runtime-compiled cuDNN or NVRTC"
+          if readelf -d "dist/${asset_name}" | grep -iE 'libnvrtc'; then
+            echo "::error::dist/${asset_name} has forbidden DT_NEEDED dependency on libnvrtc"
             exit 1
           fi
 
@@ -769,10 +770,11 @@ jobs:
           $BuiltDll = Join-Path $RepoRoot "crates\strassen-kernels\build\sm$Sm\$LocalName"
           Copy-Item -Path $BuiltDll -Destination $OutDll -Force
 
-          # Owner decision (P0.37): verify zero runtime-compiled cuDNN or NVRTC libs are bundled.
-          $ForbiddenKernelFiles = @(Get-ChildItem -LiteralPath $DistDir -File | Where-Object { $_.Name -match '(?i)cudnn_engines_runtime_compiled|nvrtc' })
+          # Keep kernel sidecars free of bundled NVRTC artifacts (zero libcudnn/libnvrtc
+          # imports are also enforced by verify_sidecar.cmake).
+          $ForbiddenKernelFiles = @(Get-ChildItem -LiteralPath $DistDir -File | Where-Object { $_.Name -match '(?i)nvrtc' })
           if ($ForbiddenKernelFiles.Count -gt 0) {
-            throw "Forbidden runtime-compiled cuDNN or NVRTC artifact in ${DistDir}: $(($ForbiddenKernelFiles | ForEach-Object Name) -join ', ')"
+            throw "Unexpected NVRTC artifact in ${DistDir}: $(($ForbiddenKernelFiles | ForEach-Object Name) -join ', ')"
           }
 
           $Hash = (Get-FileHash -Path $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
