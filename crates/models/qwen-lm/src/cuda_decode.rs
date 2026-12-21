@@ -5173,7 +5173,7 @@ fn forward_moe_per_expert_fallback(
 
 /// Prefill MoE execution under [`MemoryRegime::StreamedExperts`]: executes Segment A (router +
 /// explicit host ID readback), materializes active experts in chunks strictly bounded by the
-/// `varena` LRU slot capacity (safe even when `seq_len` activates more experts than fit at once!),
+/// GPU LRU slot pool capacity (safe even when `seq_len` activates more experts than fit at once!),
 /// and executes Segment B (routed expert projections + weighted combine + resident shared expert).
 #[allow(clippy::too_many_arguments)]
 fn forward_moe_streamed_cuda_or_host(
@@ -7923,7 +7923,7 @@ fn decode_moe_graph_layer(
 
 /// Explicit split-at-routing CUDA MoE layer (`MemoryRegime::StreamedExperts`, `cr-417`):
 /// 1. Segment A: router logits -> explicit host readback of active top-k expert IDs.
-/// 2. Materialization: bounded `varena` LRU lookup/streaming via [`StreamedExpertRuntime`].
+/// 2. Materialization: bounded GPU LRU slot pool lookup/streaming via [`StreamedExpertRuntime`].
 /// 3. Segment B: execute materialized expert slots + weighted combine + resident shared expert +
 ///    residual add (never falsely claiming 1-segment graph capture!).
 #[allow(clippy::too_many_arguments)]
@@ -7976,7 +7976,7 @@ fn decode_moe_streamed_cuda_layer(
     let active_experts = routing.active_experts();
     rt.record_segment_boundary();
 
-    // Materialization: bounded `varena` LRU cache lookup & miss streaming!
+    // Materialization: bounded GPU LRU slot pool cache lookup & miss streaming!
     let chunk_cap = rt.stats().max_slots_capacity.max(1);
     let total_assignments = routing.sorted_token_indices.len();
     let gathered = moe_gather_rows(ctx, &bufs.d_norm, &routing.sorted_token_indices)?;
@@ -10804,7 +10804,7 @@ impl QwenDecodeSession {
     /// Execute one explicit split-at-routing decode step under [`MemoryRegime::StreamedExperts`].
     ///
     /// Never claims monolithic 1-segment graph capture: executes Segment A (router + explicit host
-    /// top-k ID readback) -> bounded `varena` LRU materialization -> Segment B (routed experts +
+    /// top-k ID readback) -> bounded GPU LRU slot pool materialization -> Segment B (routed experts +
     /// shared expert) across every MoE layer, plus the final tail segment (`graph_segments > 1`).
     pub fn step_streamed_token(
         &mut self,

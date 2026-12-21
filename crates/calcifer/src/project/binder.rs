@@ -3296,13 +3296,14 @@ mod tests {
         let bound = bind(&call).unwrap();
         assert_eq!(bound.payload["prompt"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
         assert_eq!(bound.payload["negative_prompt"], json!("score_4, blurry, watermark"));
+        // Under cl-1386 (#4784, 61314bcad), Original owns all media attachments and edit roles:
+        // Enhanced supplies the rendered text without adding `<raw>` or promoting `<hero>` to `edit`.
         let refs = bound.payload["prompt"]["references"].as_array().unwrap();
-        assert_eq!(refs.len(), 2);
+        assert_eq!(refs.len(), 1);
         assert_eq!(refs[0]["key"], json!("hero"));
-        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[0]["role"], json!("reference"));
         assert_eq!(refs[0]["file"], json!(hero_orig));
-        assert_eq!(refs[1]["key"], json!("raw"));
-        assert_eq!(refs[1]["role"], json!("reference"));
+        assert!(!refs.iter().any(|r| r["key"] == json!("raw")));
         // `foreseen` also uses the active enhanced prompt + negative_prompt.
         let prev = foreseen(&call);
         assert_eq!(prev["prompt"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
@@ -3568,24 +3569,22 @@ mod tests {
         );
         // 2. Original's `<first-frame:opening>` slot is still bound!
         assert_eq!(bound.payload["first_frame"], json!(opening_orig));
-        // 3. Under xs-253 (`promote_edit_to_front`), `<edit:scene>` (edit target) is
-        //    promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>`
-        //    and Enhanced's `<prop>`, while `<notes>` text box is NOT attached as a media reference.
+        // 3. Under xs-253 (`promote_edit_to_front`) + cl-1386 (#4784, 61314bcad), `<edit:scene>`
+        //    is promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>`, while
+        //    Enhanced's extra `<prop>` does NOT invent an attachment and `<notes>` stays a text box.
         let refs = bound.payload["prompt"]["references"].as_array().unwrap();
-        assert_eq!(refs.len(), 3);
+        assert_eq!(refs.len(), 2);
         assert_eq!(refs[0]["key"], json!("scene"));
         assert_eq!(refs[0]["role"], json!("edit"));
         assert_eq!(refs[0]["file"], json!(scene_orig));
         assert_eq!(refs[1]["key"], json!("alice"));
         assert_eq!(refs[1]["role"], json!("reference"));
         assert_eq!(refs[1]["file"], json!(alice_orig));
-        assert_eq!(refs[2]["key"], json!("prop"));
-        assert_eq!(refs[2]["role"], json!("reference"));
-        assert_eq!(refs[2]["file"], json!(prop_orig));
+        assert!(!refs.iter().any(|r| r["file"] == json!(prop_orig)));
         // 6. `foreseen` carries Original refs + slot bindings identically.
         let prev = foreseen(&call);
         assert_eq!(prev["first_frame"], json!(opening_orig));
-        assert_eq!(prev["prompt"]["references"].as_array().unwrap().len(), 3);
+        assert_eq!(prev["prompt"]["references"].as_array().unwrap().len(), 2);
 
         // 7. Native-bracket model (e.g. MiniMax-H3) mentioning `<alice>` & `<edit:scene>` in BOTH
         //    Original and Enhanced never duplicates references or triggers `multiple_edit_targets`.

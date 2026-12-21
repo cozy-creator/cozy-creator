@@ -1844,7 +1844,7 @@ impl MinimaxH3Block {
 
             // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
             // chunks directly into the already-mapped scratch slab (`cs.alloc` + `upload_bf16_into`,
-            // zero extra persistent `DeviceBuf` allocation!) for `to_out` + fused residual +
+            // zero extra persistent GPU buffer allocation!) for `to_out` + fused residual +
             // `norm2` + SwiGLU FFN + residual.
             let mut gather_buf = if matches!(attn_accum, StripedAttnAccum::HostGroups(..)) {
                 vec![0u8; ffn_chunk * row_bytes_full]
@@ -2661,7 +2661,7 @@ impl H3GraphRegime {
 
 /// Baseline non-activation VRAM reserve subtracted before checking unstriped headroom:
 /// accounts for co-resident idle `cozy-llama` CUDA context (~560 MiB), `next_scratch_capacity_bytes`
-/// `+12.5%` VMM scratch slab growth cushion (~300 MiB on 5s 38k tokens), and `varena` safety slack
+/// `+12.5%` VMM scratch slab growth cushion (~300 MiB on 5s 38k tokens), and GPU allocator safety slack
 /// (~192 MiB) so 5s `1344×768` under `--gpu-memory-limit 6GiB` engages host-staged striping instead
 /// of mapping an unstriped `~2.65 GiB` scratch slab.
 const H3_STRIPING_RUNTIME_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;

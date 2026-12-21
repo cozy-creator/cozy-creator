@@ -31,7 +31,7 @@ use crate::wan_vsr::{KvRingCache, WanKeyframeCache, WanVsr};
 
 /// CUDA VMM physical allocation granularity (`2 MiB`) for FlashVSR cache budgeting.
 const FLASH_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
-/// Threshold above which `varena::PersistentPool` allocates dedicated 2 MiB-aligned VMM ranges.
+/// Threshold above which the persistent GPU memory pool allocates dedicated 2 MiB-aligned VMM ranges.
 const FLASH_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
 
 #[inline]

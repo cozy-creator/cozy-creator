@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn with_tool_preserves_enhanced_and_renamed_updates_mentions_inside_enhanced() {
+    fn with_tool_preserves_enhanced_and_renamed_leaves_enhanced_literal() {
         let enhanced = json!({
             "sdxl/image@purplesmartai/pony-diffusion-v6-xl": {
                 "prompt": "score_9, <edit:hero> holding <sword>",
@@ -534,16 +534,21 @@ mod tests {
         assert_eq!(remove_fields.get("guidance"), Some(&Value::Null));
         assert!(!remove_fields.contains_key(ENHANCED));
 
-        // Renaming `hero` -> `ranger` updates mentions inside all per-model `enhanced` prompts.
+        // Under cl-1386 (#4784, 61314bcad), renaming `hero` -> `ranger` updates authored Original
+        // mentions while keeping per-model `enhanced` prompts literal so native labels stay intact.
         written.renamed("hero", "ranger").unwrap();
+        assert_eq!(
+            written.get("shot").unwrap().get("prompt"),
+            Some(&json!("<ranger> in rain"))
+        );
         let after = written.get("shot").unwrap().get(ENHANCED).unwrap();
         assert_eq!(
             after["sdxl/image@purplesmartai/pony-diffusion-v6-xl"]["prompt"],
-            json!("score_9, <edit:ranger> holding <sword>")
+            json!("score_9, <edit:hero> holding <sword>")
         );
         assert_eq!(
             after["flux.3-klein/image"]["prompt"],
-            json!("A cinematic portrait of <ranger> in rain")
+            json!("A cinematic portrait of <hero> in rain")
         );
     }
 }

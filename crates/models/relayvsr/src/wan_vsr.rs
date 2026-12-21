@@ -42,7 +42,7 @@ const WAN_KEYFRAME_NS_BASE: u16 = 0x8000;
 
 /// CUDA VMM physical allocation granularity (`2 MiB`) used when estimating persistent ring KV cost.
 const WAN_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
-/// Threshold above which `varena::PersistentPool` allocates dedicated 2 MiB-aligned VMM ranges.
+/// Threshold above which the persistent GPU memory pool allocates dedicated 2 MiB-aligned VMM ranges.
 const WAN_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
 
 /// Storage residency mode for [`WanKeyframeCache`]'s `context`-slot unrotated KV ring.
@@ -69,7 +69,7 @@ fn align_wan_persistent_tensor_bytes(logical_bytes: u64) -> u64 {
 }
 
 /// Estimated persistent GPU VRAM bytes for ONE `WanVSR` ring slot (`num_layers × 2` `(K, V)`
-/// tensors, accounting for `varena`'s 2 MiB VMM alignment on `> 1 MiB` persistent allocations).
+/// tensors, accounting for the GPU pool's 2 MiB VMM alignment on `> 1 MiB` persistent allocations).
 pub fn wan_keyframe_kv_slot_bytes(
     cfg: &WanVsrConfig,
     batch: usize,

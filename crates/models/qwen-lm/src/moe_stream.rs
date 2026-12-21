@@ -6,7 +6,7 @@
 //!   `per_layer_token_embd.*` table kept in pageable host RAM while staging only `batch_m * num_heads`
 //!   active rows into fixed-VA GPU memory before each 1-segment graph replay), and
 //!   [`MemoryRegime::StreamedExperts`] (tight 6–8 GiB VRAM cap where backbone weights stay
-//!   GPU-resident and routed MoE experts stream on-demand through a bounded `varena` LRU pool).
+//!   GPU-resident and routed MoE experts stream on-demand through a bounded GPU LRU slot pool).
 //! - [`HostPleTable`]: Zero-VRAM host-resident PLE table supporting `F32`, `F16`, `BF16`,
 //!   `FP8 E4M3` (+ optional scalar `scale`), and GGML block-quantized rows (`Q4_0`/`Q4_1`/`Q5_0`/
 //!   `Q5_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`) with exact transfer accounting (`HostPleStats`).
@@ -14,8 +14,8 @@
 //!   execution per MoE layer:
 //!   1. **Segment A (GPU):** attention/GDN + router top-k logits -> explicit host readback of
 //!      active expert IDs (explicit graph-segment boundary — NEVER hidden!).
-//!   2. **Materialization (Host -> Bounded `varena` LRU Slot Pool):** pin hits, stream misses into
-//!      pre-allocated persistent `varena` slots strictly bounded `<= expert_slot_budget_bytes`.
+//!   2. **Materialization (Host -> Bounded GPU LRU Slot Pool):** pin hits, stream misses into
+//!      pre-allocated persistent GPU LRU slots strictly bounded `<= expert_slot_budget_bytes`.
 //!   3. **Segment B (GPU):** routed expert projections + weighted combine + shared expert + residual.
 //!
 //! Per `cr-421` second-pass review, [`MemoryRegime::StreamedExperts`] automatically sets
@@ -60,7 +60,7 @@ pub enum MemoryRegime {
     HostPle,
     /// Tight VRAM cap (e.g. 6–8 GiB): backbone (embeddings, norms, attn/GDN, routers, shared
     /// experts, `lm_head`) resides in GPU VRAM while routed MoE expert slabs live in host memory
-    /// and stream on-demand into a bounded `varena` LRU slot pool with an explicit split-at-routing
+    /// and stream on-demand into a bounded GPU LRU slot pool with an explicit split-at-routing
     /// graph boundary (`graph_segments > 1`). MTP is automatically disabled.
     StreamedExperts,
 }
@@ -533,7 +533,7 @@ pub struct StreamedExpertPlan {
 }
 
 impl StreamedExpertPlan {
-    /// Compute the exact [`MemoryRegime`] and bounded `varena` expert slot budget from measured
+    /// Compute the exact [`MemoryRegime`] and bounded GPU LRU expert slot budget from measured
     /// checkpoint sizes and an optional VRAM budget (`vram_budget_bytes`).
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
@@ -756,7 +756,7 @@ impl StreamedExpertPlan {
 }
 
 // ============================================================================
-// 3. Host-Staged Routed Expert Slabs & Bounded `varena` LRU Slot Pool
+// 3. Host-Staged Routed Expert Slabs & Bounded GPU LRU Slot Pool
 // ============================================================================
 
 /// Storage layout of one host-staged routed expert slab `(gate, up, down)`.
@@ -935,9 +935,9 @@ struct DeviceExpertSlot {
     allocated_bytes: usize,
 }
 
-/// Bounded-LRU `varena`-backed streamed MoE expert runtime (`cr-417`, `cr-421`).
+/// Bounded-LRU GPU-slot-pool-backed streamed MoE expert runtime (`cr-417`, `cr-421`).
 ///
-/// Pre-allocates `<= plan.max_cached_expert_slots` persistent `varena` expert slots strictly
+/// Pre-allocates `<= plan.max_cached_expert_slots` persistent GPU expert slots strictly
 /// within `plan.expert_slot_budget_bytes`, executing each MoE layer via explicit split-at-routing:
 /// Segment A (router + explicit host ID readback) -> bounded LRU materialization -> Segment B
 /// (routed expert SwiGLU + weighted combine + shared expert).
@@ -952,7 +952,7 @@ pub struct StreamedExpertRuntime {
 }
 
 impl StreamedExpertRuntime {
-    /// Allocate the bounded `varena` persistent expert slot pool for `plan` and `store`.
+    /// Allocate the bounded persistent GPU expert slot pool for `plan` and `store`.
     ///
     /// Strictly enforces `pool_bytes <= plan.expert_slot_budget_bytes` before returning.
     pub fn new(
@@ -1067,7 +1067,7 @@ impl StreamedExpertRuntime {
         self.stats.graph_segments = 0;
     }
 
-    /// Materialize all unique `active_experts` for `layer_idx` into the bounded `varena` LRU slot
+    /// Materialize all unique `active_experts` for `layer_idx` into the bounded GPU LRU slot
     /// pool, returning a map `expert_id -> slot_idx`.
     ///
     /// Uses 2-pass pinning so no active expert required by `layer_idx` is ever evicted while
@@ -1143,7 +1143,7 @@ impl StreamedExpertRuntime {
         let live_pool_bytes: usize = self.slots.iter().map(|s| s.allocated_bytes).sum();
         debug_assert!(
             live_pool_bytes <= self.plan.expert_slot_budget_bytes,
-            "bounded varena expert pool violated budget"
+            "bounded GPU LRU expert slot pool violated budget"
         );
         self.stats.peak_slot_pool_bytes = self.stats.peak_slot_pool_bytes.max(live_pool_bytes);
         Ok(resolved)
@@ -1173,7 +1173,7 @@ impl StreamedExpertRuntime {
 
     /// Execute ONE MoE layer via explicit split-at-routing:
     /// 1. **Segment A:** router top-k logits + explicit host readback of active expert IDs.
-    /// 2. **Materialization:** bounded `varena` LRU hit/miss streaming from `HostExpertStore`.
+    /// 2. **Materialization:** bounded GPU LRU slot pool hit/miss streaming from `HostExpertStore`.
     /// 3. **Segment B:** routed expert SwiGLU projections from materialized slots + weighted combine
     ///    + optional gated shared expert.
     ///

@@ -23,6 +23,30 @@ permissions:
   contents: read
 
 jobs:
+  source-branch:
+    name: Source branch
+    # Owner decision (2026-12-20): "What should have happened is that each RC was merged into master,
+    # and a release was cut off of that, not from its own separate branches. We've got to fix this up."
+    # Only rc/* and hotfix/* branches may open PRs directly into master (OPEN.md).
+    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify PR into master comes from rc/* or hotfix/*
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          case "$HEAD_REF" in
+            rc/*|hotfix/*)
+              echo "Allowed source branch '$HEAD_REF' -> master"
+              ;;
+            *)
+              echo "::error::PRs targeting master must come from rc/* or hotfix/* (got '$HEAD_REF'). Target the open RC branch named in OPEN.md instead."
+              exit 1
+              ;;
+          esac
+
   check:
     name: Web build, route contracts, invariants & Rust workspace (default + cuda)
     runs-on: ubuntu-24.04
@@ -118,9 +142,9 @@ jobs:
 
   unit-tests:
     name: Deterministic Rust invariant unit & integration tests (D5 — ${{ matrix.shard }})
-    # Owner decision (2026-12-19): feature -> rc/* PR CI stays fast build + lint (~2-3 min);
-    # keep unit tests intact and runnable on workflow_dispatch / master without bottlenecking RC PRs.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    # Fast build + lint only on feature -> rc/* PRs; deterministic D5 suites stay in ci.yaml and
+    # run on pushes to rc/* and master, RC/hotfix -> master PRs, merge_group, and workflow_dispatch.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -128,19 +152,28 @@ jobs:
       matrix:
         include:
           - shard: core
-            description: core D5, CLI, TensorFS, SDK & WASM
+            description: core D5, CLI, TensorFS, SDK, vault & WASM
             lib_only_label: ""
             lib_only_packages: ""
             packages: >-
-              -p varena -p strassen-kernels -p cozytensors -p cozy-plugin-spec -p executor-api
-              -p api -p platform -p engine -p tensorfs -p cozy-model-catalog -p cozy-journeys
-              -p cli -p tensorfs-tools -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
+              -p varena -p strassen-kernels -p strassen-kernels-codegen -p cozytensors
+              -p cozy-plugin-spec -p executor-api -p api -p platform -p engine -p tensorfs
+              -p cozy-model-catalog -p cozy-journeys -p cli -p tensorfs-tools
+              -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
+              -p needs -p project-vault -p project-mount -p cozy-package
+          - shard: strassen-calcifer
+            description: Strassen core/model/media/components, Calcifer, cozy-llm & cozy-eval
+            lib_only_label: ""
+            lib_only_packages: ""
+            packages: >-
+              -p strassen -p strassen-components -p strassen-media -p strassen-model
+              -p calcifer -p cozy-llm -p cozy-eval
           - shard: runtime-image
             description: image & utility model crates
             lib_only_label: cozy-runtime
             lib_only_packages: "-p cozy-runtime"
             packages: >-
-              -p birefnet -p upscale-dat2 -p face-swap -p sdxl -p flux-2
+              -p birefnet -p upscale-dat2 -p face-detailer -p face-swap -p sdxl -p flux-2
               -p flux-3-klein -p krea-2 -p ideogram-4-6 -p moss-image -p fibo-2
           - shard: video-image
             description: video & heavy image model crates
@@ -165,6 +198,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib --tests ${{ matrix.packages }}
+      - name: Run strassen-kernels CUDA C-ABI loader & tamper unit tests (cc only, no nvcc)
+        if: matrix.shard == 'core'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p strassen-kernels --features cuda --lib
       - name: Run qwen-lm lib, integration & qwen_bench unit tests
         if: matrix.shard == 'video-image'
         run: |

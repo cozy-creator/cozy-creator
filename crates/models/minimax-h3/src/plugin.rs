@@ -1848,7 +1848,7 @@ mod tests {
         let mib = 1u64 << 20;
         let cap_6g = 6 * gib;
         // Realistic live-GPU usable VMM ceiling under a 6 GiB cap after ~800 MiB–1.0 GiB of
-        // CUDA context + cuBLAS/cuDNN/sidecar baseline + 192 MiB varena safety slack.
+        // CUDA context + cuBLAS/cuDNN/sidecar baseline + 192 MiB GPU memory pool safety slack.
         let realistic_usable_5g = 5 * gib;
 
         let model = MinimaxH3Model::fl2va();
@@ -1912,7 +1912,7 @@ mod tests {
         );
 
         // 3-stage `DryRunTape` -> `DevicePrepPlan` admission must succeed even against the
-        // realistic 5.0 GiB usable ceiling (accounting for ~1.0 GiB CUDA/cuDNN/varena baseline).
+        // realistic 5.0 GiB usable ceiling (accounting for ~1.0 GiB CUDA/cuDNN/allocator baseline).
         let sched = H3DualSchedule::pdd8_turbo().unwrap();
         let segs = build_ref_segments_from_geometry(&geom);
         let tape = build_h3_dry_run_tape(
