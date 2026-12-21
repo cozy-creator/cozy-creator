@@ -1814,7 +1814,8 @@ fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBu
     Ok(canonical)
 }
 
-fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
+fn new_database(dir: &FsPath, id: &str, name: &str, mut written: written::Written) -> Result<(), Error> {
+    written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
     db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;

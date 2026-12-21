@@ -999,6 +999,7 @@ impl Doc {
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
         let mut fields = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        super::migrate::request_vocab::omit_inherited_aliases(asset, &mut fields);
         fields.values_mut().for_each(end_trimmed);
         fields.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         if !asset.enhanced.is_empty() {

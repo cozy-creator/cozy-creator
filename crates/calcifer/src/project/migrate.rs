@@ -14,7 +14,7 @@ use super::{
     written::{Boxed, Written},
 };
 
-mod request_vocab;
+pub(super) mod request_vocab;
 
 pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
 
