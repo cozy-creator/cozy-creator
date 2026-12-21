@@ -975,17 +975,19 @@ impl WorkerSpawner for PoolWorkerSpawner {
         let writer = executor.writer_arc();
         let exact = executor.clone_exact().ok();
         let pid = Some(executor.birth.pid);
+        let birth = Some(executor.birth.clone());
         let root_path = executor.root_path().to_path_buf();
         let hello = executor.hello.clone();
-        Ok(Some(SpawnedWorker {
+        Ok(Some(SpawnedWorker::new(
             hello,
             read_stream,
             writer,
             pid,
+            birth,
             root_path,
-            executor: Some(executor),
+            Some(executor),
             exact,
-        }))
+        )))
     }
 
     fn on_worker_hello(&self, _gpu: &PhysicalGpuId, hello: &executor_api::Hello) {
@@ -1519,6 +1521,15 @@ fn gpu_request_queued(engine: &Engine, root: Option<&RootKey>) -> bool {
 
 impl Pool {
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
+        Self::new_with_spawner(root, config, store, None)
+    }
+
+    fn new_with_spawner(
+        root: &Path,
+        config: GpuConfig,
+        store: Arc<Store>,
+        spawner_override: Option<Arc<dyn WorkerSpawner>>,
+    ) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
@@ -1672,8 +1683,10 @@ impl Pool {
             memo: memo.clone(),
             launcher: Arc::clone(&launcher),
         });
-        let spawner = Arc::new(PoolWorkerSpawner {
-            ctx: Arc::clone(&spawner_ctx),
+        let spawner: Arc<dyn WorkerSpawner> = spawner_override.unwrap_or_else(|| {
+            Arc::new(PoolWorkerSpawner {
+                ctx: Arc::clone(&spawner_ctx),
+            })
         });
         let wal_path = (!config.zero_trace).then(|| root.join(crate::scheduler::SCHEDULER_WAL_FILE));
         let scheduler = NodeScheduler::boot_with_leases(
@@ -2209,8 +2222,8 @@ impl Pool {
             .collect()
     }
 
-    /// Why each GPU (by envelope index) is out of service, and whether it has been long enough
-    /// (a stuck process, or [`platform::contain::STALL`] of a foreign one) for runs waiting on it to fail.
+    /// Pool-local out-of-service faults (`broken`, hardware Xids, kernel-stuck processes, foreign
+    /// memory holders) used by [`Self::refresh_out`].
     fn out_of_service(&self) -> BTreeMap<usize, (String, bool)> {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let mut out = BTreeMap::new();
@@ -2241,6 +2254,17 @@ impl Pool {
         out
     }
 
+    /// All out-of-service faults including `NodeScheduler` worker spawn failures (`P1-7`).
+    fn effective_out_of_service(&self) -> BTreeMap<usize, (String, bool)> {
+        let mut out = self.out_of_service();
+        for occ in self.scheduler.gpu_occupancy() {
+            if let (d, Some(reason)) = (occ.ordinal as usize, occ.spawn_fault_reason) {
+                if d < self.devices.len() { out.entry(d).or_insert((reason, true)); }
+            }
+        }
+        out
+    }
+
     /// Push out-of-service / recovered transitions into `NodeScheduler` and wake dispatch.
     fn refresh_out(&self) {
         let out = self.out_of_service();
@@ -2258,7 +2282,7 @@ impl Pool {
 
     /// Why each GPU out of service is, by UUID (`machine show`).
     pub(crate) fn out_reasons(&self) -> BTreeMap<String, String> {
-        self.out_of_service().into_iter()
+        self.effective_out_of_service().into_iter()
             .filter_map(|(d, (why, _))| Some((self.inventory(&self.devices[d].entry)?.device_uuid.clone(), why)))
             .collect()
     }
@@ -2428,7 +2452,7 @@ impl Pool {
 
     /// Number of healthy in-service GPUs available for Option B scheduling.
     pub(crate) fn serving_width(&self) -> usize {
-        let out = self.out_of_service();
+        let out = self.effective_out_of_service();
         (0..self.devices.len()).filter(|d| !out.contains_key(d)).count()
     }
 
@@ -2441,13 +2465,13 @@ impl Pool {
             wanted,
             self.serving_width(),
             self.devices.len(),
-            !self.out_of_service().is_empty(),
+            !self.effective_out_of_service().is_empty(),
         )
     }
 
     /// Why `width` GPUs can't be served now due to settled out-of-service faults.
     pub(crate) fn unservable(&self, lane: Option<std::ops::Range<usize>>, width: usize) -> Option<String> {
-        let out = self.out_of_service();
+        let out = self.effective_out_of_service();
         let settled: Vec<usize> = out.iter().filter(|(_, (_, settled))| *settled).map(|(d, _)| *d).collect();
         if settled.is_empty() {
             return None;
@@ -4172,6 +4196,15 @@ impl Pool {
         }
     }
 
+    /// Check whether `width` GPUs are servable; retry transient spawn failures once after backoff (`P1-7`).
+    fn unservable_after_demand_recovery(&self, width: usize) -> Option<String> {
+        let why = self.unservable(None, width)?;
+        if self.scheduler.gpu_occupancy().iter().any(|o| o.spawn_retryable) && self.scheduler.try_respawn_failed_workers() {
+            return self.unservable(None, width);
+        }
+        Some(why)
+    }
+
     /// Submit a ready GPU run (`plan.degree > 0`) to `Engine::NodeScheduler`. Returns
     /// `Ok(Some(job_id))` when queued in `NodeScheduler`, or `Ok(None)` if immediately refused
     /// (`gpu_lost` / `insufficient_gpus`).
@@ -4186,7 +4219,7 @@ impl Pool {
     ) -> io::Result<Option<JobId>> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         if record.invocation.parent.is_empty() && record.invocation.gpus > 0 {
-            if let Some(why) = self.unservable(None, record.invocation.gpus as usize) {
+            if let Some(why) = self.unservable_after_demand_recovery(record.invocation.gpus as usize) {
                 engine.fail_unstarted(&record.id, "gpu_lost", why)?;
                 return Ok(None);
             }
@@ -4196,7 +4229,7 @@ impl Pool {
             }
         }
         let min_width = spec.allowed_widths.iter().copied().min().unwrap_or(1) as usize;
-        if let Some(why) = self.unservable(None, min_width) {
+        if let Some(why) = self.unservable_after_demand_recovery(min_width) {
             engine.fail_unstarted(&record.id, "gpu_lost", why)?;
             return Ok(None);
         }
@@ -4205,6 +4238,7 @@ impl Pool {
         let run_key = RunKey::new(scope.clone(), &run_id);
         let root_key = RootKey::new(scope.clone(), record.root_seq());
         let job_id = spec.id;
+        let retry_spec = spec.clone();
         let pool = Arc::clone(self);
         let engine_cb = Arc::clone(engine);
         let calls_cb = calls.clone();
@@ -4230,8 +4264,15 @@ impl Pool {
                                 true => plan.at(width)?,
                                 false => plan,
                             };
-                            let result =
-                                pool_run.execute_gpu_grant(&engine, &id, held, plan, g, calls_run.as_ref());
+                            let result = pool_run.execute_gpu_grant(
+                                &engine,
+                                &id,
+                                held,
+                                plan,
+                                retry_spec,
+                                g,
+                                calls_run.as_ref(),
+                            );
                             let result = result.and_then(|post| {
                                 post.map_or(Ok(()), |post| post.finish(&engine, &id))
                             });
@@ -4260,7 +4301,8 @@ impl Pool {
                             .get(&run_id)
                             .is_ok_and(|rec| !rec.state.terminal() && rec.cancel_actor.is_none())
                         {
-                            let _ = engine_cb.fail_unstarted(&run_id, "scheduler_failed", reason);
+                            let code = if reason.contains("no live GPU") { "gpu_lost" } else { "scheduler_failed" };
+                            let _ = engine_cb.fail_unstarted(&run_id, code, reason);
                         }
                         if let Some(calls) = &calls_cb {
                             calls.ended(&run_id);
@@ -4305,6 +4347,7 @@ impl Pool {
         id: &str,
         held: HeldGeneration,
         plan: Plan,
+        spec: JobSpec,
         grant: GangGrant,
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
@@ -4314,7 +4357,7 @@ impl Pool {
             native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         let run_key = engine.run_key(id);
         let result = if !is_llm && !uses_custom_gpu && grant.has_permanent_workers() {
-            self.execute_permanent_gang(engine, id, held, plan, grant, calls)
+            self.execute_permanent_gang(engine, id, held, plan, spec, grant, calls)
         } else {
             self.execute_standalone_worker(engine, id, held, plan, Some(grant), calls)
         };
@@ -4329,16 +4372,53 @@ impl Pool {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_permanent_gang(
-        self: &Arc<Self>,
-        engine: &Arc<Engine>,
-        id: &str,
-        held: HeldGeneration,
-        plan: Plan,
-        grant: GangGrant,
-        calls: Option<&Arc<crate::calls::Calls>>,
+        self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: HeldGeneration, plan: Plan,
+        spec: JobSpec, mut grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>,
+    ) -> io::Result<Option<Postprocess>> {
+        let active_job_id = Arc::new(std::sync::atomic::AtomicU64::new(grant.job_id.0));
+        for attempt in 0..=1u8 {
+            match self.execute_permanent_gang_once(engine, id, &held, &plan, grant, calls, &active_job_id, attempt) {
+                Ok(out) => return Ok(out),
+                Err(err) => {
+                    let Some(w) = err.get_ref().and_then(|i| i.downcast_ref::<RetryPreInvoke>()).map(|r| r.width) else {
+                        return Err(err);
+                    };
+                    if attempt > 0 || engine.get(id).is_ok_and(|r| r.cancel_actor.is_some() || r.pending_completion.is_some()) {
+                        return Err(err);
+                    }
+                    tracing::warn!(run_id = id, "reused permanent worker dropped before invoke ({err}); resubmitting once onto fresh incarnation");
+                    if !engine.redeliver(id)? { return Ok(None); }
+                    let mut retry_spec = spec.clone();
+                    (retry_spec.id, retry_spec.allowed_widths, retry_spec.enqueued_at) = (self.host_budget.alloc_job_id(), vec![w], crate::scheduler::Tick(0));
+                    active_job_id.store(retry_spec.id.0, Ordering::Release);
+                    let (record, scope) = (engine.get(id)?, engine.current_vault_scope());
+                    let meta = JobMeta { root_key: Some(RootKey::new(scope.clone(), record.root_seq())), run_key: Some(RunKey::new(scope, id)), request_id: id.to_owned() };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
+                    if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) {
+                        self.scheduler.cancel_job(JobId(active_job_id.load(Ordering::Acquire)), "canceled");
+                    }
+                    match rx.recv() {
+                        Ok(Ok(fresh)) => grant = fresh,
+                        Ok(Err(reason)) => return Err(io::Error::other(format!("{err}; retry on respawned worker failed: {reason}"))),
+                        Err(_) => return Err(io::Error::other(format!("{err}; scheduler stopped while waiting for worker respawn"))),
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_permanent_gang_once(
+        self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, plan: &Plan,
+        grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>,
+        active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8,
     ) -> io::Result<Option<Postprocess>> {
         let job_id = grant.job_id;
+        active_job_id.store(job_id.0, Ordering::Release);
         let width = grant.width();
         let start_ord = grant.primary_ordinal() as usize;
         let ordinals = grant.ordered_physical_ranks.clone();
@@ -4352,8 +4432,9 @@ impl Pool {
         let sched = Arc::clone(&self.scheduler);
         let calls_weak = calls.map(Arc::downgrade);
         let req_id_cancel = id.to_owned();
+        let cancel_job_id = Arc::clone(active_job_id);
         let halt = Arc::new(move || {
-            sched.cancel_job(job_id, "canceled");
+            sched.cancel_job(JobId(cancel_job_id.load(Ordering::Acquire)), "canceled");
             if let Some(calls) = calls_weak.as_ref().and_then(Weak::upgrade) {
                 calls.stop_children(&req_id_cancel);
             }
@@ -4380,7 +4461,7 @@ impl Pool {
             .map(|d| d.entry.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let interface_path = self.shared_interface_file(&held)?;
+        let interface_path = self.shared_interface_file(held)?;
         let wasm = held
             .record
             .native_executor
@@ -4390,8 +4471,8 @@ impl Pool {
             devices: "0".into(),
             application: held.record.application.clone(),
             package_interface: interface_path.clone(),
-            call_interfaces: crate::calls::call_interfaces(&held),
-            constructions: constructions(&plan),
+            call_interfaces: crate::calls::call_interfaces(held),
+            constructions: constructions(plan),
             memo: self.memo.as_ref().map(|_| executor_api::MemoSettings {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
@@ -4450,7 +4531,7 @@ impl Pool {
         };
 
         let project_scope = engine.private_storage(id)?.map(|s| s.project_id);
-        let prepare = prepare_request(&record, &plan, project_scope.clone());
+        let prepare = prepare_request(&record, plan, project_scope.clone());
         let spool = engine.staging(id)?;
         let spool_owner = crate::execution::Spool(spool.clone());
         let input_store = engine.store_for(id)?;
@@ -4596,8 +4677,8 @@ impl Pool {
             );
         }
 
-        // Build progress & request callbacks invoked from the worker's reader thread.
-        let caller = calls.map(|c| Arc::new(c.caller(&record, &held, document, &spool)));
+        // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
+        let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
         let seen = Arc::new(Mutex::new(crate::calls::Seen::default()));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
@@ -4692,6 +4773,19 @@ impl Pool {
                 })
             })
         };
+        let on_liveness: crate::scheduler::shell::LivenessFn = {
+            let (engine, id, vs, pr) = (Arc::clone(engine), id.to_owned(), vault_scope.clone(), private.clone());
+            let reported = std::sync::atomic::AtomicBool::new(false);
+            Arc::new(move |report| {
+                crate::sealed_vault::within_optional_scope(vs.clone(), || crate::private_io::within(pr.clone(), || {
+                    engine.set_liveness(&id, Some(report.clone()));
+                    if report.busy_without_progress && !reported.swap(true, Ordering::AcqRel) {
+                        let detail = format!("busy_without_progress: {} (will auto-kill after {}s with no progress)", report.summary(), platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER.as_secs());
+                        if let Err(e) = engine.append_log(&id, "warn", &detail) { tracing::warn!("run {id}: liveness log: {e}"); }
+                    } else if !report.busy_without_progress { reported.store(false, Ordering::Release); }
+                }));
+            })
+        };
 
         let rank_identities = grant.rank_identities();
         let weightless_load = load_lease_digests.is_empty();
@@ -4708,17 +4802,40 @@ impl Pool {
             load_only: false,
             on_progress: Some(on_progress),
             on_request: Some(on_request),
+            on_liveness: Some(on_liveness),
+            liveness_override: None,
         };
         let reply = grant.execute_gang(payload);
+        engine.set_liveness(id, None);
         self.sync_permanent_rank_models(
             &rank_identities,
             &plan.construction,
             &manifests,
             weightless_load && reply.is_ok(),
         );
-        // GPUs are already released by `grant.execute_gang`; detach run ownership before postprocess.
-        engine.returned_managed(id, &birth)?;
-        let reply = reply?;
+        // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
+        let reply = match reply {
+            Ok(frame) => frame,
+            Err(err) => {
+                if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
+                    let (mapped, code, stderr_tail) = map_permanent_worker_error(werr);
+                    if attempt == 0 && werr.is_retryable_pre_invoke_drop() {
+                        return Err(io::Error::other(RetryPreInvoke { detail: mapped.to_string(), width }));
+                    }
+                    let fault = mapped.to_string();
+                    keep_lifecycle_triage(engine, id, werr.pid.unwrap_or(primary_pid), code, &fault, &stderr_tail, &fault);
+                    if rank_identities.first().is_some_and(|(gpu, inc, _)| self.scheduler.is_worker_alive(gpu, *inc)) {
+                        let outcome = if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) { Outcome::Canceled }
+                            else if let Some(r) = refused(&mapped) { Outcome::Failed(Failure::executor("failed", "runtime", &r.code, &r.detail)) }
+                            else { Outcome::Failed(Failure::abandoned(&fault)) };
+                        engine.finish(id, outcome)?;
+                        return Ok(None);
+                    }
+                    return Err(mapped);
+                }
+                return Err(err);
+            }
+        };
         let stderr_tail = || {
             crate::process::tail_from(
                 &primary_root.join("stderr.log"),
@@ -4787,7 +4904,7 @@ impl Pool {
         }
         self.note_decisions(id, primary_pid, &lane_str, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
-        record_measurements(engine, id, &plan, &reply, &used);
+        record_measurements(engine, id, plan, &reply, &used);
         crate::slowed::ran(engine, id, &used, replayed, true);
         if reply.attention_applied {
             let _ = engine.apply_attention(id);
@@ -4816,6 +4933,8 @@ impl Pool {
             .ok_or_else(|| io::Error::other("device outcome absent"))?;
         match outcome.terminal.as_str() {
             "succeeded" => {
+                // Worker succeeded quiescently: detach run ownership only now, right before CPU postprocess.
+                engine.returned_managed(id, &birth)?;
                 let mut post = Postprocess {
                     spool: spool_owner,
                     reply,
@@ -5730,6 +5849,8 @@ impl Pool {
                 load_only: true,
                 on_progress: None,
                 on_request: None,
+                on_liveness: None,
+                liveness_override: None,
             };
             let reply = grant.execute_gang(payload);
             self.sync_permanent_rank_models(
@@ -6522,12 +6643,42 @@ fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io
     // machine shows the process. One whose exit is otherwise unproven holds the outcome until it.
     match record.process {
         Some(birth)
-            if !ended && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
+            if birth.pid != std::process::id()
+                && !ended
+                && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
         {
             engine.defer_completion(id, outcome, vec![birth])
         }
         _ => engine.finish(id, outcome).map(drop),
     }
+}
+
+#[derive(Debug)]
+struct RetryPreInvoke { detail: String, width: u32 }
+impl std::fmt::Display for RetryPreInvoke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.detail) }
+}
+impl std::error::Error for RetryPreInvoke {}
+
+fn map_permanent_worker_error(werr: &crate::scheduler::shell::WorkerCallError) -> (io::Error, &'static str, String) {
+    let stderr_tail = werr.stderr_tail.clone();
+    if let Some(s) = &werr.stalled {
+        let code = if s.report.evidence == Some(platform::liveness::Evidence::BusyWithoutProgress) { "busy_without_progress_timeout" } else { "run_stalled" };
+        return (io::Error::new(io::ErrorKind::TimedOut, device_executor::ExecutorStalled { pid: s.pid, report: s.report.clone() }), code, stderr_tail);
+    }
+    if let Some(code) = &werr.refusal_code {
+        return (io::Error::other(Refused { code: code.clone(), detail: werr.message.clone() }), "executor_refused", stderr_tail);
+    }
+    if let (true, Some(ended)) = (werr.channel_lost, &werr.ended) {
+        let mapped = with_end(io::Error::new(io::ErrorKind::UnexpectedEof, werr.message.clone()), ended, &stderr_tail, None);
+        if refused(&mapped).is_some() { return (mapped, "executor_ended", stderr_tail); }
+        let detail = match stderr_tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+            Some(line) => format!("{mapped} ({})", crate::triage::ends(line, 240)),
+            None => mapped.to_string(),
+        };
+        return (io::Error::other(detail), "executor_ended", stderr_tail);
+    }
+    (io::Error::other(werr.to_string()), "executor_ended", stderr_tail)
 }
 
 /// Persisted per-lane monotonic worker incarnation counters (skipped in `zero_trace` mode).
@@ -8447,6 +8598,143 @@ if __name__ == "__main__":
         let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         let idle_cmds = core.apply(Tick(25), Event::SubmitJob(idle_norm.clone()));
         assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_permanent_worker_load_drop_retry_crash_triage_and_unservable_spawn_fault() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerExitEvidence, WorkerSpawner};
+        use std::{collections::VecDeque, os::unix::process::ExitStatusExt, sync::atomic::AtomicU64};
+
+        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Mutex<BTreeSet<(u64, String)>>, root: PathBuf }
+        impl WorkerSpawner for CrashSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
+            fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                if let Some(msg) = self.fail_spawns.lock().unwrap().pop_front() { return Err(io::Error::other(msg)); }
+                let (engine_stream, mut peer_read) = platform::ipc::pair()?;
+                let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
+                let worker_root = self.root.join(format!("w-{inc}"));
+                fs::create_dir_all(&worker_root)?;
+                let mock_exit = Arc::new(Mutex::new(None::<WorkerExitEvidence>));
+                let (mock_thr, stderr_path) = (Arc::clone(&mock_exit), worker_root.join("stderr.log"));
+                let rules: BTreeSet<String> = self.crash_load.lock().unwrap().iter().filter(|(i, _)| *i == inc).map(|(_, c)| c.clone()).collect();
+                std::thread::spawn(move || {
+                    let mut reader = crate::seam::FrameReader::default();
+                    let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
+                    while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                        let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
+                        match cmd {
+                            executor_api::Command::Start(_) => { let _ = send(&executor_api::Frame { reply: "start".into(), ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Load(l) if rules.contains(&l.construction) => {
+                                let msg = "executor crashed: SIGSEGV in h3_load_weights\n";
+                                let _ = fs::write(&stderr_path, msg);
+                                *mock_thr.lock().unwrap() = Some(WorkerExitEvidence {
+                                    ended: Some(crate::process::Reaped { status: std::process::ExitStatus::from_raw(libc::SIGSEGV), stragglers: 0, oom_killed: false }),
+                                    stderr_tail: msg.trim().to_owned(), exit_unproven: None, reason: "worker SIGSEGV during load".into(),
+                                });
+                                let _ = peer_write.shutdown(std::net::Shutdown::Both);
+                                break;
+                            }
+                            executor_api::Command::Load(_) => { let _ = send(&executor_api::Frame { reply: "load".into(), ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::PrepareRequest(p) => { let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::Invoke(inv) => {
+                                let body = br#"{"outputs":{}}"#;
+                                let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
+                                let _ = send(&executor_api::Frame {
+                                    reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
+                                    ..Default::default()
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let mut sw = SpawnedWorker::new(executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() }, engine_stream, writer, None, None, worker_root, None, None);
+                sw.mock_exit_evidence = Some(mock_exit);
+                Ok(Some(sw))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-p0-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let spawner = Arc::new(CrashSpawner {
+            inc: AtomicU64::new(0),
+            fail_spawns: Mutex::new(VecDeque::from(["ETXTBSY: text file busy".to_owned(), "ETXTBSY: text file busy".to_owned()])),
+            crash_load: Mutex::new(BTreeSet::from([(3, "c-crash-fresh".to_owned()), (4, "c-h3".to_owned())])),
+            root: dir.path().join("workers"),
+        });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner)).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+        let bin = dir.path().join("stub-runtime");
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let gens_dir = dir.path().join("gens");
+        let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
+        crate::published::publish_native_generation(&gens_dir, "33333333333333333333333333333333", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held = catalog.resolve("33333333333333333333333333333333").unwrap();
+        let wait_pred = |mut pred: Box<dyn FnMut() -> bool>| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(4);
+            while Instant::now() < deadline && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            assert!(pred());
+        };
+        let submit = |id: &str, construction: &str| {
+            let rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+                id, digest: &format!("sha256:{id}"),
+                invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() },
+                objects: &[], spec: b"{}",
+            }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let exec_id = rec.id.clone();
+            let mut plan = Plan { id: format!("p-{construction}"), construction: construction.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            let rec = engine.bind_prepared(&exec_id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
+            let spec = pool.build_job_spec(&engine, &rec, &held, &plan);
+            pool.submit_gpu_run(&engine, &rec, catalog.resolve("33333333333333333333333333333333").unwrap(), plan, spec, None).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let r = engine.get(&exec_id).unwrap();
+                if r.state.terminal() { return r; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            engine.get(&exec_id).unwrap()
+        };
+
+        // 1. P1-7: spawn failure surfaces in `Pool::unservable()` and fails submitted run with `gpu_lost` (never hangs!).
+        wait_pred(Box::new(|| pool.unservable(None, 1).as_deref().is_some_and(|w| w.contains("ETXTBSY"))));
+        let refused_run = submit("run-spawn-fail", "c-a");
+        assert_eq!(refused_run.state, State::Failed);
+        let refused_json: serde_json::Value = serde_json::from_str(refused_run.failure.as_deref().expect("failure")).unwrap();
+        assert_eq!(refused_json["code"].as_str(), Some("gpu_lost"));
+        assert!(refused_json["message"].as_str().is_some_and(|m| m.contains("ETXTBSY")));
+
+        // Recover transient fault -> inc 3 registers cleanly (`unservable` becomes None).
+        pool.scheduler().gpu_recovered(PhysicalGpuId::new("GPU-p0-0"));
+        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 3)));
+        assert!(pool.unservable(None, 1).is_none());
+
+        // 2. P1-1 fresh worker crash during Load: captures SIGSEGV + stderr tail -> `executor_crashed` (NEVER `result_custody_failed`!).
+        let r_crash = submit("run-fresh-crash", "c-crash-fresh");
+        assert_eq!(r_crash.state, State::Failed);
+        let f_json: serde_json::Value = serde_json::from_str(r_crash.failure.as_deref().expect("failure")).unwrap();
+        assert_eq!(f_json["code"].as_str(), Some("executor_crashed"), "must NEVER mislabel as result_custody_failed: {f_json}");
+        assert!(f_json["message"].as_str().is_some_and(|m| m.contains("SIGSEGV in h3_load_weights")), "missing stderr frame: {f_json}");
+        let (_, triage_bytes) = engine.triage(&r_crash.id).unwrap().expect("triage bundle");
+        assert!(String::from_utf8_lossy(&triage_bytes).contains("SIGSEGV in h3_load_weights"));
+
+        // 3. P1-1 reused worker Load EOF: inc 4 warms on c-qwen, then c-h3 drops EOF with SIGSEGV -> retries ONCE onto inc 5 and SUCCEEDS!
+        wait_pred(Box::new(|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 4)));
+        assert_eq!(submit("run-warm-4", "c-qwen").state, State::Completed);
+        let r_retry_ok = submit("run-retry-h3", "c-h3");
+        assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
+        assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, 5);
         pool.stop().expect("stop pool");
     }
 
