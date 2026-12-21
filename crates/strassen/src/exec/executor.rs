@@ -1276,10 +1276,59 @@ mod tests {
         out
     }
 
-    /// 1P Criterion #1: `rms_norm -> linear -> WeightH2D` bit-equal against direct eager compute,
+    /// Row-wise RMSNorm in f64 (mean of squares, then reciprocal square root).
+    fn reference_rms_norm(x: &[f32], w: &[f32], dim: usize, eps: f32) -> Vec<f64> {
+        x.chunks(dim)
+            .flat_map(|row| {
+                let mean_sq = row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / dim as f64;
+                let scale = (mean_sq + f64::from(eps)).sqrt().recip();
+                row.iter().zip(w).map(move |(&v, &g)| f64::from(v) * scale * f64::from(g))
+            })
+            .collect()
+    }
+
+    /// `x @ w^T + b` in f64, `w` row-major `[out_f, in_f]`.
+    fn reference_linear(
+        x: &[f64],
+        w: &[f32],
+        bias: Option<&[f32]>,
+        in_f: usize,
+        out_f: usize,
+    ) -> Vec<f64> {
+        x.chunks(in_f)
+            .flat_map(|row| {
+                (0..out_f).map(move |n| {
+                    let w_row = &w[n * in_f..(n + 1) * in_f];
+                    let dot: f64 = row.iter().zip(w_row).map(|(&a, &b)| a * f64::from(b)).sum();
+                    dot + bias.map_or(0.0, |b| f64::from(b[n]))
+                })
+            })
+            .collect()
+    }
+
+    fn assert_close(actual: &[u8], expected: &[f64], dtype: DType, rel: f64) {
+        let got: Vec<f64> = match dtype {
+            DType::F32 => actual
+                .chunks_exact(4)
+                .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                .collect(),
+            DType::Bf16 => actual
+                .chunks_exact(2)
+                .map(|b| f64::from(bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))))
+                .collect(),
+            other => panic!("unsupported reference dtype {other}"),
+        };
+        assert_eq!(got.len(), expected.len());
+        for (i, (g, e)) in got.iter().zip(expected).enumerate() {
+            assert!((g - e).abs() <= rel * e.abs().max(1.0), "element {i}: backend {g} vs reference {e}");
+        }
+    }
+
+    /// 1P Criterion #1: `rms_norm -> linear -> WeightH2D -> linear(staged)` against an independent
+    /// f64 reference,
     /// plus minimal 3-row table missing-row refusal check.
     #[test]
-    fn test_1p_rms_norm_linear_weight_h2d_bit_equal_to_eager() {
+    fn test_1p_rms_norm_linear_weight_h2d_matches_f64_reference() {
         let rows = 3usize;
         let in_f = 4usize;
         let out_f = 5usize;
@@ -1293,7 +1342,7 @@ mod tests {
             .map(|i| ((i as f32) * 0.13) - 1.1)
             .collect();
         let lin_b: Vec<f32> = vec![0.1, -0.2, 0.3, -0.4, 0.5];
-        let staged_w: Vec<f32> = vec![1.0; 8];
+        let staged_w: Vec<f32> = (0..(2 * out_f)).map(|i| 0.3 - (i as f32) * 0.07).collect();
 
         // Build concrete 1P OpGraph: rms_norm -> linear -> WeightH2D.
         let mut gb = GraphBuilder::new();
@@ -1313,8 +1362,9 @@ mod tests {
             Some(b_lin_ref),
             PrecisionReq::strict_f32(),
         );
-        let _h2d_node = gb.weight_h2d("stage_next", w_stage_ref, SlotId(0));
-        gb.mark_output(y);
+        gb.weight_h2d("stage_next", w_stage_ref.clone(), SlotId(0));
+        let z = gb.linear("next0", y, out_f, 2, w_stage_ref, None, PrecisionReq::strict_f32());
+        gb.mark_output(z);
         let graph = gb.finish().expect("valid 1P graph");
 
         // Verify minimal 3-row table works for these 3 ops and refuses any missing op.
@@ -1399,16 +1449,13 @@ mod tests {
         let output = execute_plan(&graph, plan, &mut backend, &inputs).expect("1P run");
         assert_eq!(output.allocations_during_run, 0);
 
-        let eager_norm = eager_rms_norm_f32(&x_vals, &norm_w, rows, in_f, eps);
-        let eager_lin = eager_linear_f32(&eager_norm, &lin_w, Some(&lin_b), rows, in_f, out_f);
-        let eager_bytes = f32_to_bytes(&eager_lin);
+        // Independent f64 oracle, not a copy of the backend loops; the staged weight is consumed.
+        let ref_norm = reference_rms_norm(&x_vals, &norm_w, in_f, eps);
+        let ref_lin = reference_linear(&ref_norm, &lin_w, Some(&lin_b), in_f, out_f);
+        let ref_next = reference_linear(&ref_lin, &staged_w, None, out_f, 2);
+        assert_close(&output.outputs[&z], &ref_next, DType::F32, 1e-5);
 
-        assert_eq!(
-            output.outputs[&y], eager_bytes,
-            "1P rms_norm -> linear -> WeightH2D must be bit-equal to eager reference"
-        );
-
-        // Also test BF16 bit-equality.
+        // BF16 activations and weights: within bf16 rounding of the f64 oracle on quantized inputs.
         let mut gb_bf16 = GraphBuilder::new();
         let x_bf = gb_bf16.input("x", TensorDesc::contiguous(vec![rows, in_f], DType::Bf16));
         let w_n_bf = WeightRef::new("pinned", "n_bf", (in_f * 2) as u64, WeightEncoding::Bf16);
@@ -1428,12 +1475,9 @@ mod tests {
         let q_x: Vec<f32> = x_vals.iter().map(|&v| bf16_bits_to_f32(f32_to_bf16_bits(v))).collect();
         let q_nw: Vec<f32> = norm_w.iter().map(|&v| bf16_bits_to_f32(f32_to_bf16_bits(v))).collect();
         let q_lw: Vec<f32> = lin_w.iter().map(|&v| bf16_bits_to_f32(f32_to_bf16_bits(v))).collect();
-        let ref_norm_bf: Vec<f32> = eager_rms_norm_f32(&q_x, &q_nw, rows, in_f, eps)
-            .into_iter()
-            .map(|v| bf16_bits_to_f32(f32_to_bf16_bits(v)))
-            .collect();
-        let ref_lin_bf = eager_linear_f32(&ref_norm_bf, &q_lw, None, rows, in_f, out_f);
-        assert_eq!(out_bf.outputs[&y_bf], bf16_to_bytes(&ref_lin_bf));
+        let ref_norm_bf = reference_rms_norm(&q_x, &q_nw, in_f, eps);
+        let ref_lin_bf = reference_linear(&ref_norm_bf, &q_lw, None, in_f, out_f);
+        assert_close(&out_bf.outputs[&y_bf], &ref_lin_bf, DType::Bf16, 2e-2);
     }
 
     /// 1P Criterion #2: zero unplanned allocations after Ready + negative control fails red.
@@ -2786,5 +2830,124 @@ mod tests {
             err_m5_leaf,
             CheckError::MissingGraphNode { node_id: NodeId(0) }
         );
+    }
+
+    /// Wraps [`CpuRefBackend`] and records the bytes each request really streams host-to-device.
+    struct StreamedBytes {
+        inner: CpuRefBackend,
+        h2d_bytes: u64,
+    }
+
+    impl ExecBackend for StreamedBytes {
+        fn target(&self) -> ExecTarget {
+            self.inner.target()
+        }
+        fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+            self.inner.prepare(graph, plan)
+        }
+        fn allocations_since_ready(&self) -> u64 {
+            self.inner.allocations_since_ready()
+        }
+        fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+            self.inner.write_input(slice, bytes)
+        }
+        fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+            self.inner.read_output(slice)
+        }
+        fn weight_h2d(&mut self, slot: SlotRef, weights: &[WeightRef], bytes: u64) -> Result<(), ExecError> {
+            self.h2d_bytes += weights.iter().map(|w| w.bytes).sum::<u64>();
+            self.inner.weight_h2d(slot, weights, bytes)
+        }
+        fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.signal_copy_ready(event, slot)
+        }
+        fn wait_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.wait_copy_ready(event, slot)
+        }
+        fn execute_node(
+            &mut self,
+            node: &OpNode,
+            kernel_id: &str,
+            input_descs: &[&TensorDesc],
+            input_slices: &[(ValId, ArenaSlice)],
+            output_descs: &[&TensorDesc],
+            output_slices: &[(ValId, ArenaSlice)],
+            workspace_slice: Option<&ArenaSlice>,
+            weight_slot: Option<SlotRef>,
+        ) -> Result<(), ExecError> {
+            self.inner.execute_node(
+                node,
+                kernel_id,
+                input_descs,
+                input_slices,
+                output_descs,
+                output_slices,
+                workspace_slice,
+                weight_slot,
+            )
+        }
+        fn signal_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.signal_copy_free(event, slot)
+        }
+        fn wait_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.wait_copy_free(event, slot)
+        }
+        fn terminal_join(&mut self, drain_events: &[EventId]) -> Result<(), ExecError> {
+            self.inner.terminal_join(drain_events)
+        }
+        fn drain_and_release_ephemeral(&mut self) {
+            self.inner.drain_and_release_ephemeral();
+        }
+    }
+
+    /// Movement is measured, not computed: two consecutive requests per tier, counting the bytes
+    /// the executor actually hands to `weight_h2d`. FullResident streams nothing on either.
+    #[test]
+    fn test_warm_requests_stream_exactly_the_planned_bytes() {
+        const BLOCKS: usize = 5;
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![2, 4], DType::F32));
+        let mut cur = x;
+        let mut block_weights = Vec::new();
+        for b in 0..BLOCKS {
+            let bid = gb.block_enter(format!("blk_{b}"));
+            let w = WeightRef::new(format!("block_{b}"), format!("blk.{b}.w"), 64, WeightEncoding::F32);
+            let lin = gb.linear(format!("lin_{b}"), cur, 4, 4, w.clone(), None, PrecisionReq::strict_f32());
+            cur = lin;
+            block_weights.push(w);
+            gb.block_exit(bid);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().expect("block graph");
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan");
+        assert_eq!(ladder.plans[0].residency_mode, ResidencyMode::FullResident);
+        assert!(ladder.plans.len() > 1, "expected streaming step-down rungs");
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert(x, f32_to_bytes(&[0.5, -1.0, 0.25, 2.0, -0.75, 1.5, 0.0, -0.125]));
+        for plan in &ladder.plans {
+            let mut backend = StreamedBytes { inner: CpuRefBackend::new(), h2d_bytes: 0 };
+            for (b, w) in block_weights.iter().enumerate() {
+                let vals: Vec<f32> = (0..16).map(|i| ((b * 16 + i) as f32) * 0.01 - 0.3).collect();
+                backend.inner.insert_weight_f32(w.slot.clone(), w.key.clone(), &vals);
+            }
+            let mut per_request = Vec::new();
+            for _ in 0..2 {
+                backend.h2d_bytes = 0;
+                execute_plan(&graph, plan, &mut backend, &inputs).expect("run");
+                per_request.push(backend.h2d_bytes);
+            }
+            let streamed_blocks = (BLOCKS - plan.pinned_prefix_blocks.min(BLOCKS)) as u64;
+            let expected = if plan.residency_mode == ResidencyMode::FullResident { 0 } else { streamed_blocks * 64 };
+            assert_eq!(per_request, [expected, expected], "{:?}", plan.residency_mode);
+            assert_eq!(per_request[1], plan.bytes_moved_per_step, "{:?}", plan.residency_mode);
+        }
     }
 }
