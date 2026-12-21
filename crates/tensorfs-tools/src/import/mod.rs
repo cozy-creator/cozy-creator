@@ -1346,6 +1346,38 @@ mod tests {
     }
 
     #[test]
+    fn peft_import_preserves_per_module_names_and_unnamed_factors() {
+        let mut sink = Collected::default();
+        peft_import(&[
+            "q.lora_A.red.weight", "q.lora_B.red.weight",
+            "k.lora_A.blue.weight", "k.lora_B.blue.weight",
+            "v.lora_A.default.weight", "v.lora_B.weight",
+        ], &mut sink).unwrap();
+        sink.keys.sort();
+        assert_eq!(sink.keys, [
+            "k.lora_A.weight", "k.lora_B.weight", "q.lora_A.weight",
+            "q.lora_B.weight", "v.lora_A.weight", "v.lora_B.weight",
+        ]);
+        assert!(sink.committed);
+    }
+
+    #[test]
+    fn peft_import_checks_named_dora_magnitudes_and_still_refuses_duplicate_roles() {
+        let mut sink = Collected::default();
+        let err = peft_import(&[
+            "x.lora_A.red.weight", "x.lora_B.red.weight", "x.lora_magnitude_vector.blue.weight",
+        ], &mut sink).unwrap_err();
+        assert_eq!(err.code, Code::ADAPTER_TARGET_UNSUPPORTED);
+        assert!(!sink.committed);
+
+        let err = peft_import(&[
+            "x.lora_A.red.weight", "x.lora_A.blue.weight", "x.lora_B.red.weight",
+        ], &mut sink).unwrap_err();
+        assert_eq!(err.code, Code::DUPLICATE_KEY);
+        assert!(!sink.committed);
+    }
+
+    #[test]
     fn model_selection_refuses_twelve_independent_loras_and_imports_only_one() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..12 { weights(&dir.path().join(format!("adapter-{i}.safetensors")), &["layer.lora_A.weight", "layer.lora_B.weight"], i); }
