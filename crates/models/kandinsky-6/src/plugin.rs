@@ -1754,7 +1754,7 @@ impl Kandinsky6Plugin {
             let Kandinsky6SessionInner::Ti2va {
                 ref mut pipeline,
                 ref primary_checkpoint,
-                quant_policy,
+                ref quant_policy,
                 ref mut ulysses_dit,
                 ..
             } = sess.inner
@@ -1763,6 +1763,7 @@ impl Kandinsky6Plugin {
                     "expected Kandinsky 6.0 TI2VA session".into(),
                 ));
             };
+            let quant_policy = quant_policy.clone();
             pipeline.set_hw_budget(hw_budget);
             pipeline.set_cancel_token(Arc::clone(&cancel_flag));
 
