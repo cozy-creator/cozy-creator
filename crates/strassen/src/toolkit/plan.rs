@@ -15,8 +15,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1775,6 +1778,13 @@ impl DevicePrepPlan {
         self.per_rank_total_bytes.iter().copied().max().unwrap_or(0)
     }
 
+    /// True when this plan's structural key (`op_sequence_fingerprint`) has been quarantined by
+    /// [`StepVerifier`] drift and must be re-derived rather than reused from a cache.
+    #[inline]
+    pub fn is_quarantined(&self) -> bool {
+        is_plan_key_quarantined(self.op_sequence_fingerprint)
+    }
+
     /// Produce an offline quote explicitly surfacing any unresolved unknowns.
     pub fn offline_quote(&self) -> OfflineQuote {
         OfflineQuote {
@@ -1872,14 +1882,16 @@ impl FusionRule {
 
 /// Enforcement policy for live [`StepVerifier`] checks (`cr-415` N2 / B4).
 ///
-/// Exceeding any planned memory reservation (`TotalBytes`, `ScratchBytes`, or `PersistentBytes`)
-/// ALWAYS fails and stops the run in EVERY mode, including [`Self::ObserveOnly`].
+/// Exceeding the reserved total ([`VerificationLimitKind::TotalBytes`]) ALWAYS fails and stops
+/// the run in EVERY mode, including [`Self::ObserveOnly`].
 ///
-/// In [`Self::ObserveOnly`] (the production default), ONLY op-marker drift that stays within
-/// the reserved memory budget is telemetry-only: it logs structured telemetry, increments
-/// [`step_verifier_mismatch_count`], and records the mismatch on [`StepVerificationReport`]
+/// In [`Self::ObserveOnly`] (the production default), sub-budget drift
+/// ([`VerificationLimitKind::ScratchBytes`] / [`VerificationLimitKind::PersistentBytes`]) and
+/// op-marker drift that stay within `planned_total_bytes` are telemetry-only: they log structured
+/// warnings, increment mismatch counters, quarantine the plan key so future plans re-derive
+/// instead of reusing the drifted entry, and record the drift on [`StepVerificationReport`]
 /// without aborting the render. Qualification runs, unit tests, `cozy-eval`, and GPU journeys
-/// use [`Self::Strict`], which also fails on op-marker drift.
+/// use [`Self::Strict`] (`--verify-plan`), where all memory breaches and op-marker drift fail.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepVerificationMode {
@@ -1888,8 +1900,129 @@ pub enum StepVerificationMode {
     Strict,
 }
 
+impl StepVerificationMode {
+    /// Canonical snake_case identifier recorded in run receipts (`"observe_only"` or `"strict"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self { Self::ObserveOnly => "observe_only", Self::Strict => "strict" }
+    }
+}
+
+/// Snapshot of live [`StepVerifier`] counters accumulated in a per-request scope (`cr-415` B4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepVerificationCounts {
+    pub checked_steps: u64, pub mismatches: u64, pub quarantined_plan_keys: u64,
+}
+
+#[derive(Default)]
+struct ScopedStepVerificationCounters {
+    checked_steps: AtomicU64, mismatches: AtomicU64, quarantined_plan_keys: AtomicU64,
+}
+
+impl ScopedStepVerificationCounters {
+    #[inline]
+    fn snapshot(&self) -> StepVerificationCounts {
+        StepVerificationCounts {
+            checked_steps: self.checked_steps.load(Ordering::Relaxed),
+            mismatches: self.mismatches.load(Ordering::Relaxed),
+            quarantined_plan_keys: self.quarantined_plan_keys.load(Ordering::Relaxed),
+        }
+    }
+}
+
 static STEP_VERIFIER_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static STEP_VERIFIER_CHECKED_STEPS: AtomicU64 = AtomicU64::new(0);
+static STEP_VERIFIER_QUARANTINED_KEYS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ACTIVE_VERIFICATION_SCOPE: RefCell<Option<Arc<ScopedStepVerificationCounters>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn bump_step_verification_counter(
+    field: fn(&ScopedStepVerificationCounters) -> &AtomicU64, global: &AtomicU64, delta: u64,
+) -> u64 {
+    let total = global.fetch_add(delta, Ordering::Relaxed) + delta;
+    ACTIVE_VERIFICATION_SCOPE.with(|cell| {
+        if let Some(ref scope) = *cell.borrow() { field(scope).fetch_add(delta, Ordering::Relaxed); }
+    });
+    total
+}
+
+/// Shareable handle to a per-request [`StepVerifier`] counter set (`cr-415` B4).
+#[derive(Clone, Default)]
+pub struct StepVerificationScopeHandle { counters: Arc<ScopedStepVerificationCounters> }
+
+impl StepVerificationScopeHandle {
+    pub fn new() -> Self { Self { counters: Arc::new(ScopedStepVerificationCounters::default()) } }
+    pub fn enter(&self) -> StepVerificationScopeGuard {
+        let active = Arc::clone(&self.counters);
+        let prev = ACTIVE_VERIFICATION_SCOPE.with(|cell| cell.borrow_mut().replace(Arc::clone(&active)));
+        StepVerificationScopeGuard { prev, active, _not_send: PhantomData }
+    }
+    #[inline] pub fn snapshot(&self) -> StepVerificationCounts { self.counters.snapshot() }
+}
+
+/// RAII guard attaching a per-request [`StepVerificationScopeHandle`] to the current thread.
+#[must_use = "dropping StepVerificationScopeGuard immediately detaches the scoped step-verification counters"]
+pub struct StepVerificationScopeGuard {
+    prev: Option<Arc<ScopedStepVerificationCounters>>,
+    active: Arc<ScopedStepVerificationCounters>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl StepVerificationScopeGuard {
+    pub fn handle(&self) -> StepVerificationScopeHandle { StepVerificationScopeHandle { counters: Arc::clone(&self.active) } }
+    #[inline] pub fn snapshot(&self) -> StepVerificationCounts { self.active.snapshot() }
+}
+
+impl Drop for StepVerificationScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_VERIFICATION_SCOPE.with(|cell| { *cell.borrow_mut() = prev; });
+    }
+}
+
+/// Create a fresh per-request [`StepVerifier`] counter scope and attach it to the current thread.
+pub fn enter_step_verification_scope() -> StepVerificationScopeGuard { StepVerificationScopeHandle::new().enter() }
+
+/// Return a cloneable handle to the current thread's active step-verification scope, if any.
+pub fn current_step_verification_scope() -> Option<StepVerificationScopeHandle> {
+    ACTIVE_VERIFICATION_SCOPE.with(|cell| cell.borrow().as_ref().map(|c| StepVerificationScopeHandle { counters: Arc::clone(c) }))
+}
+
+const MAX_QUARANTINED_PLAN_KEYS: usize = 4096;
+#[derive(Default)]
+struct PlanKeyQuarantine { set: HashSet<u64>, order: VecDeque<u64> }
+static QUARANTINED_PLAN_KEYS: LazyLock<Mutex<PlanKeyQuarantine>> = LazyLock::new(|| Mutex::new(PlanKeyQuarantine::default()));
+
+/// Quarantine a drifted or failed [`DevicePrepPlan`] key (`op_sequence_fingerprint`) so future
+/// plan lookups re-derive instead of reusing the drifted entry (`cr-415` B4).
+pub fn quarantine_plan_key(plan_key: u64) -> bool {
+    let newly = {
+        let mut q = QUARANTINED_PLAN_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.set.insert(plan_key) {
+            q.order.push_back(plan_key);
+            while q.order.len() > MAX_QUARANTINED_PLAN_KEYS {
+                if let Some(evicted) = q.order.pop_front() { q.set.remove(&evicted); }
+            }
+            true
+        } else { false }
+    };
+    bump_step_verification_counter(|c| &c.quarantined_plan_keys, &STEP_VERIFIER_QUARANTINED_KEYS, 1);
+    newly
+}
+/// Returns `true` if `plan_key` is quarantined after [`StepVerifier`] drift and must be re-derived.
+pub fn is_plan_key_quarantined(plan_key: u64) -> bool { QUARANTINED_PLAN_KEYS.lock().unwrap_or_else(|e| e.into_inner()).set.contains(&plan_key) }
+/// Remove `plan_key` from the quarantine set (returns `true` if present).
+pub fn clear_quarantined_plan_key(plan_key: u64) -> bool {
+    let mut q = QUARANTINED_PLAN_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = q.set.remove(&plan_key);
+    if removed { q.order.retain(|&k| k != plan_key); }
+    removed
+}
+/// Number of distinct plan keys currently quarantined in this process.
+pub fn quarantined_plan_key_count() -> usize { QUARANTINED_PLAN_KEYS.lock().unwrap_or_else(|e| e.into_inner()).set.len() }
 
 /// Cumulative live [`StepVerifier`] mismatches observed in this process (`cr-415` N2).
 #[inline]
@@ -1903,11 +2036,12 @@ pub fn step_verifier_checked_steps_count() -> u64 {
     STEP_VERIFIER_CHECKED_STEPS.load(Ordering::Relaxed)
 }
 
-/// Increment and return the cumulative live [`StepVerifier`] mismatch counter (used for both
-/// in-step verification drift and non-fatal verifier build failures in [`StepVerificationMode::ObserveOnly`]).
+/// Increment and return the cumulative live [`StepVerifier`] mismatch counter, also crediting
+/// the active per-request scope when attached (used for both in-step verification drift and
+/// non-fatal verifier build failures in [`StepVerificationMode::ObserveOnly`]).
 #[inline]
 pub fn record_step_verifier_mismatch() -> u64 {
-    STEP_VERIFIER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1
+    bump_step_verification_counter(|c| &c.mismatches, &STEP_VERIFIER_MISMATCHES, 1)
 }
 
 /// Which memory limit (if any) was exceeded in a [`VerificationFailure`].
@@ -1973,17 +2107,38 @@ pub struct StepVerificationReport {
     pub schedule_step_index: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mismatch: Option<VerificationFailure>,
+    #[serde(default)]
+    pub plan_key: u64,
+    #[serde(default)]
+    pub plan_key_quarantined: bool,
 }
+
+/// Alias for [`StepVerificationReport`] (outcome of a live [`StepVerifier`] check).
+pub type StepVerificationOutcome = StepVerificationReport;
 
 impl StepVerificationReport {
     /// True when the verified step matched both memory bounds and op structure cleanly.
     #[inline]
     pub fn is_clean(&self) -> bool { self.mismatch.is_none() }
 
-    /// True when [`StepVerificationMode::ObserveOnly`] recorded non-fatal op-marker drift within
-    /// the reserved memory budget.
+    /// True when [`StepVerificationMode::ObserveOnly`] recorded non-fatal sub-budget or op-marker
+    /// drift within the reserved total memory budget.
     #[inline]
     pub fn has_mismatch(&self) -> bool { self.mismatch.is_some() }
+
+    /// True when this step's plan key was quarantined due to observed drift.
+    #[inline]
+    pub fn is_quarantined(&self) -> bool { self.plan_key_quarantined }
+
+    /// Non-fatal sub-budget drift (`ScratchBytes` or `PersistentBytes`) recorded within the
+    /// reserved total budget in [`StepVerificationMode::ObserveOnly`].
+    #[inline]
+    pub fn sub_budget_drift(&self) -> Option<VerificationLimitKind> {
+        match self.mismatch.as_ref().and_then(|m| m.limit_kind) {
+            Some(k @ (VerificationLimitKind::ScratchBytes | VerificationLimitKind::PersistentBytes)) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2017,6 +2172,7 @@ fn hash_op_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
 #[derive(Debug, Clone)]
 pub struct StepVerifier {
     mode: StepVerificationMode,
+    plan_key: u64,
     planned_total_bytes: u64,
     planned_scratch_ceiling_bytes: u64,
     planned_step_persistent_delta_bytes: u64,
@@ -2107,6 +2263,7 @@ impl StepVerifier {
             .saturating_add(planned_step_persistent_delta_bytes);
         Self {
             mode: StepVerificationMode::ObserveOnly,
+            plan_key: plan.op_sequence_fingerprint,
             planned_total_bytes,
             planned_scratch_ceiling_bytes,
             planned_step_persistent_delta_bytes,
@@ -2124,6 +2281,10 @@ impl StepVerifier {
     pub fn with_mode(mut self, mode: StepVerificationMode) -> Self { self.mode = mode; self }
     pub fn set_mode(&mut self, mode: StepVerificationMode) { self.mode = mode; }
     #[inline] pub fn mode(&self) -> StepVerificationMode { self.mode }
+
+    /// Override the structural plan key quarantined on drift (defaults to `plan.op_sequence_fingerprint`).
+    pub fn with_plan_key(mut self, plan_key: u64) -> Self { self.plan_key = plan_key; self }
+    #[inline] pub fn plan_key(&self) -> u64 { self.plan_key }
 
     /// Pin this verifier to the request's actual 0-based schedule step index (`0..N`) so warm
     /// `StepCtx` reuse across requests never confuses lifetime `begin_step` counts with a
@@ -2367,13 +2528,16 @@ impl StepVerifier {
         } else {
             None
         };
-        STEP_VERIFIER_CHECKED_STEPS.fetch_add(1, Ordering::Relaxed);
+        bump_step_verification_counter(|c| &c.checked_steps, &STEP_VERIFIER_CHECKED_STEPS, 1);
         if let Some(fail) = failure {
-            let total_mismatches = STEP_VERIFIER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            let total_mismatches = record_step_verifier_mismatch();
+            quarantine_plan_key(self.plan_key);
             tracing::warn!(
                 target: "strassen::step_verifier",
                 mode = ?self.mode,
                 schedule_step = self.step_index,
+                plan_key = format_args!("{:#018x}", self.plan_key),
+                plan_key_quarantined = true,
                 limit_kind = ?fail.limit_kind,
                 planned_bytes = fail.planned_bytes,
                 observed_bytes = fail.observed_bytes,
@@ -2389,10 +2553,11 @@ impl StepVerifier {
                 total_mismatches,
                 "StepVerifier observed plan drift"
             );
-            // Any memory reservation breach (`TotalBytes`, `ScratchBytes`, or `PersistentBytes`)
-            // stops the run in EVERY mode (`cr-415` B4). Only op-marker drift within the reserved
-            // budget (`limit_kind.is_none()`) is telemetry-only in `ObserveOnly`.
-            if fail.limit_kind.is_some() {
+            // Exceeding the reserved total (`TotalBytes`) ALWAYS stops the run in EVERY mode
+            // (`cr-415` B4). Sub-budget drift (`ScratchBytes` / `PersistentBytes`) and op-marker
+            // drift staying within `planned_total_bytes` are telemetry + plan-key quarantine in
+            // production (`ObserveOnly`), and strictly fatal in `--verify-plan` (`Strict`).
+            if fail.limit_kind == Some(VerificationLimitKind::TotalBytes) {
                 return Err(fail);
             }
             return match self.mode {
@@ -2405,6 +2570,8 @@ impl StepVerifier {
                     mode: self.mode,
                     schedule_step_index: self.step_index,
                     mismatch: Some(fail),
+                    plan_key: self.plan_key,
+                    plan_key_quarantined: true,
                 }),
             };
         }
@@ -2412,6 +2579,7 @@ impl StepVerifier {
             target: "strassen::step_verifier",
             mode = ?self.mode,
             schedule_step = self.step_index,
+            plan_key = format_args!("{:#018x}", self.plan_key),
             planned_bytes = self.planned_total_bytes,
             observed_bytes = observed_total,
             observed_scratch_bytes = observed_scratch,
@@ -2427,6 +2595,8 @@ impl StepVerifier {
             mode: self.mode,
             schedule_step_index: self.step_index,
             mismatch: None,
+            plan_key: self.plan_key,
+            plan_key_quarantined: false,
         })
     }
 }
@@ -2987,6 +3157,7 @@ mod tests {
     fn step_verifier_observe_only_vs_strict_and_step_persistent_delta_enforcement() {
         const MIB: u64 = 1024 * 1024;
         assert_eq!(StepVerificationMode::default(), StepVerificationMode::ObserveOnly);
+        assert_eq!((StepVerificationMode::ObserveOnly.as_str(), StepVerificationMode::Strict.as_str()), ("observe_only", "strict"));
         let mut tape = DryRunTape::new("policy-and-delta");
         tape.record_op(TapeOp::new("rms_norm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
         tape.set_persistent_bytes(16 * MIB); // Pre-step persistent state (packed_hidden, rope, etc.)
@@ -3003,76 +3174,150 @@ mod tests {
         assert_eq!(base_v.planned_step_persistent_delta_bytes(), 0);
         assert_eq!(base_v.planned_bytes(), plan.activation_peak_bytes);
 
-        // (d) Clean step verification increments `step_verifier_checked_steps_count()`.
+        // (d) Clean step verification increments `step_verifier_checked_steps_count()` without quarantine.
+        const KEYS: [u64; 5] = [0x5011_0001, 0x5011_0002, 0x5011_0003, 0x5011_0004, 0x5011_0005];
+        for k in KEYS { clear_quarantined_plan_key(k); }
         let checked_before = step_verifier_checked_steps_count();
-        let mut clean = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        let mut clean = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0).with_plan_key(KEYS[0]);
         clean.record_op("rms_norm", 2 * MIB);
-        assert!(clean.finish_with_observed(plan.activation_peak_bytes, 0).expect("clean step passes").is_clean());
+        let clean_out: StepVerificationOutcome = clean.finish_with_observed(plan.activation_peak_bytes, 0).expect("clean step passes");
+        assert!(clean_out.is_clean() && !clean_out.is_quarantined() && !is_plan_key_quarantined(KEYS[0]));
         assert!(step_verifier_checked_steps_count() > checked_before);
 
-        // (b) Unexpected in-step persistent delta fails BOTH Strict AND ObserveOnly (`PersistentBytes`).
+        // (b) In-step persistent delta inside total budget: Strict returns Err; ObserveOnly returns Ok + quarantine.
         let (before_count, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
-        let mut strict_pers = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
+        let mut strict_pers = StepVerifier::strict(&tape, &plan).with_schedule_step(0).with_plan_key(KEYS[1]);
         strict_pers.record_op("rms_norm", 2 * MIB);
         strict_pers.observe_persistent_alloc(MIB, MIB);
         let err = strict_pers.finish_with_observed(MIB, MIB).unwrap_err();
         assert_eq!(err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
         assert_eq!((err.planned_persistent_bytes, err.observed_persistent_bytes), (0, MIB));
-        assert!(err.to_string().contains("persistent_bytes_exceeded"));
+        assert!(err.to_string().contains("persistent_bytes_exceeded") && is_plan_key_quarantined(KEYS[1]));
         assert!(step_verifier_mismatch_count() > before_count && step_verifier_checked_steps_count() > checked_before);
 
-        let checked_before = step_verifier_checked_steps_count();
-        let mut obs_pers = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        let (before_obs, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
+        let mut obs_pers = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0).with_plan_key(KEYS[2]);
         obs_pers.record_op("rms_norm", 2 * MIB);
         obs_pers.observe_persistent_alloc(MIB, MIB);
-        let err = obs_pers.finish_with_observed(MIB, MIB).expect_err("ObserveOnly must stop on persistent breach");
-        assert_eq!(err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
-        assert!(err.to_string().contains("persistent_bytes_exceeded") && step_verifier_checked_steps_count() > checked_before);
+        let pers_out = obs_pers.finish_with_observed(MIB, MIB).expect("ObserveOnly allows PersistentBytes inside total");
+        assert_eq!((pers_out.sub_budget_drift(), pers_out.is_quarantined(), pers_out.plan_key), (Some(VerificationLimitKind::PersistentBytes), true, KEYS[2]));
+        assert!(is_plan_key_quarantined(KEYS[2]) && step_verifier_mismatch_count() > before_obs && step_verifier_checked_steps_count() > checked_before);
 
-        // (a) Exceeding reserved total memory MUST stop in ObserveOnly (`TotalBytes`, B4).
+        // (a) Exceeding reserved total memory MUST stop in BOTH ObserveOnly and Strict (`TotalBytes`, B4).
         let (before_total, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
-        let mut obs_total = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        let mut obs_total = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0).with_plan_key(KEYS[3]);
         obs_total.record_op("wrong_op", 2 * MIB);
         let err = obs_total.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0)
             .expect_err("ObserveOnly must stop when reserved total memory is exceeded");
         assert_eq!(err.limit_kind, Some(VerificationLimitKind::TotalBytes));
         assert!(err.to_string().contains("total_bytes_exceeded") && err.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
-        assert!(step_verifier_mismatch_count() > before_total && step_verifier_checked_steps_count() > checked_before);
+        assert!(is_plan_key_quarantined(KEYS[3]) && step_verifier_mismatch_count() > before_total && step_verifier_checked_steps_count() > checked_before);
+        let mut strict_total = StepVerifier::strict(&tape, &plan).with_schedule_step(0).with_plan_key(KEYS[3]);
+        strict_total.record_op("rms_norm", 2 * MIB);
+        assert_eq!(strict_total.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0).expect_err("Strict stops on TotalBytes").limit_kind, Some(VerificationLimitKind::TotalBytes));
 
-        // (b) Exceeding scratch ceiling within total budget MUST stop in ObserveOnly (`ScratchBytes`).
+        // (b) ScratchBytes overrun inside total budget: ObserveOnly -> Ok + quarantine; Strict -> Err!
         let mut scratch_tape = DryRunTape::new("policy-scratch-ceiling");
-        scratch_tape.record_op(TapeOp::new("rms_norm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        scratch_tape.record_op(TapeOp::new("p1_1_scratch_subbudget_op", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
         scratch_tape.set_persistent_bytes(4 * MIB);
         let scratch_plan = DevicePrepPlan::prepare(&scratch_tape, &MapWorkspaceResolver::new(), 1);
+        clear_quarantined_plan_key(scratch_plan.op_sequence_fingerprint);
         let checked_before = step_verifier_checked_steps_count();
         let mut obs_scratch = StepVerifier::for_rank(&scratch_tape, &scratch_plan, 0).with_schedule_step(0);
-        obs_scratch.record_op("rms_norm", 2 * MIB);
-        let err = obs_scratch.finish_with_observed(scratch_plan.activation_peak_bytes + MIB, 0)
-            .expect_err("ObserveOnly must stop when scratch ceiling is exceeded");
+        obs_scratch.record_op("p1_1_scratch_subbudget_op", 2 * MIB);
+        let scratch_out = obs_scratch.finish_with_observed(scratch_plan.activation_peak_bytes + MIB, 0)
+            .expect("ObserveOnly allows ScratchBytes inside total");
+        assert_eq!((scratch_out.sub_budget_drift(), scratch_out.is_quarantined(), scratch_plan.is_quarantined()), (Some(VerificationLimitKind::ScratchBytes), true, true));
+        assert!(step_verifier_checked_steps_count() > checked_before);
+        let mut strict_scratch = StepVerifier::strict(&scratch_tape, &scratch_plan).with_schedule_step(0);
+        strict_scratch.record_op("p1_1_scratch_subbudget_op", 2 * MIB);
+        let err = strict_scratch.finish_with_observed(scratch_plan.activation_peak_bytes + MIB, 0).expect_err("Strict fails ScratchBytes");
         assert_eq!(err.limit_kind, Some(VerificationLimitKind::ScratchBytes));
-        assert!(err.to_string().contains("scratch_bytes_exceeded") && step_verifier_checked_steps_count() > checked_before);
+        assert!(err.to_string().contains("scratch_bytes_exceeded"));
 
-        // (c) Op-marker drift WITHIN reserved budget is telemetry-only in ObserveOnly and fails in Strict.
+        // (c) Op-marker drift WITHIN reserved budget is telemetry-only + quarantine in ObserveOnly and fails in Strict.
         let (before_obs, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
-        let mut obs = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        let mut obs = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0).with_plan_key(KEYS[4]);
         obs.record_op("wrong_op", 2 * MIB);
         let report = obs.finish_with_observed(plan.activation_peak_bytes, 0)
             .expect("ObserveOnly must record op-marker drift within reserved memory");
-        assert_eq!((report.mode, report.schedule_step_index), (StepVerificationMode::ObserveOnly, 0));
+        assert_eq!((report.mode, report.schedule_step_index, report.is_quarantined()), (StepVerificationMode::ObserveOnly, 0, true));
         assert!(report.has_mismatch() && !report.is_clean());
         let fail = report.mismatch.as_ref().expect("recorded failure");
         assert_eq!(fail.limit_kind, None);
         assert!(fail.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
-        assert!(step_verifier_mismatch_count() > before_obs && step_verifier_checked_steps_count() > checked_before);
+        assert!(is_plan_key_quarantined(KEYS[4]) && step_verifier_mismatch_count() > before_obs && step_verifier_checked_steps_count() > checked_before);
 
         let checked_before = step_verifier_checked_steps_count();
-        let mut strict = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
+        let mut strict = StepVerifier::strict(&tape, &plan).with_schedule_step(0).with_plan_key(KEYS[4]);
         strict.record_op("wrong_op", 2 * MIB);
         let strict_err = strict.finish_with_observed(plan.activation_peak_bytes, 0)
             .expect_err("Strict must hard-fail op-marker drift within budget");
         assert_eq!(strict_err.limit_kind, None);
         assert!(strict_err.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
         assert!(step_verifier_checked_steps_count() > checked_before);
+        for k in KEYS { clear_quarantined_plan_key(k); }
+        clear_quarantined_plan_key(scratch_plan.op_sequence_fingerprint);
+    }
+
+    #[test]
+    fn step_verification_scope_isolates_concurrent_threads_and_falls_back_unattached() {
+        const MIB: u64 = 1024 * 1024;
+        const THREAD_B_KEY: u64 = 0x5011_0099;
+        clear_quarantined_plan_key(THREAD_B_KEY);
+        let mut tape = DryRunTape::new("scoped-concurrency");
+        tape.record_op(TapeOp::new("p1_1_scoped_op", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        tape.set_persistent_bytes(4 * MIB);
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        fn run_one(t: &DryRunTape, p: &DevicePrepPlan, step: u64, key: Option<u64>, hwm: u64) -> StepVerificationReport {
+            let mut v = StepVerifier::for_rank(t, p, 0).with_schedule_step(step);
+            if let Some(k) = key { v = v.with_plan_key(k); }
+            v.record_op("p1_1_scoped_op", 2 << 20);
+            v.finish_with_observed(hwm, 0).expect("scoped step")
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (t_a, p_a, b_a) = (tape.clone(), plan.clone(), Arc::clone(&barrier));
+        let ha = std::thread::spawn(move || {
+            let scope = enter_step_verification_scope();
+            assert!(current_step_verification_scope().is_some());
+            b_a.wait();
+            for step in 0..3u64 { assert!(run_one(&t_a, &p_a, step, None, p_a.activation_peak_bytes).is_clean()); }
+            b_a.wait();
+            scope.snapshot()
+        });
+        let (t_b, p_b, b_b) = (tape.clone(), plan.clone(), Arc::clone(&barrier));
+        let hb = std::thread::spawn(move || {
+            let scope = enter_step_verification_scope();
+            let helper = scope.handle();
+            b_b.wait();
+            assert!(run_one(&t_b, &p_b, 0, None, p_b.activation_peak_bytes).is_clean());
+            assert!(run_one(&t_b, &p_b, 1, Some(THREAD_B_KEY), p_b.activation_peak_bytes + MIB).is_quarantined());
+            std::thread::spawn(move || { let _g = helper.enter(); let _ = record_step_verifier_mismatch(); }).join().unwrap();
+            b_b.wait();
+            scope.snapshot()
+        });
+        assert_eq!(ha.join().unwrap(), StepVerificationCounts { checked_steps: 3, mismatches: 0, quarantined_plan_keys: 0 });
+        assert_eq!(hb.join().unwrap(), StepVerificationCounts { checked_steps: 2, mismatches: 2, quarantined_plan_keys: 1 });
+        assert!(is_plan_key_quarantined(THREAD_B_KEY));
+
+        // Nested scope restores enclosing scope cleanly on Drop; unattached calls still update globals.
+        {
+            let outer = enter_step_verification_scope();
+            {
+                let inner = enter_step_verification_scope();
+                assert!(run_one(&tape, &plan, 0, None, plan.activation_peak_bytes).is_clean());
+                assert_eq!(inner.snapshot().checked_steps, 1);
+            }
+            assert_eq!(outer.snapshot().checked_steps, 0);
+            assert!(run_one(&tape, &plan, 0, None, plan.activation_peak_bytes).is_clean());
+            assert_eq!(outer.snapshot().checked_steps, 1);
+        }
+        assert!(current_step_verification_scope().is_none());
+        let global_before = step_verifier_checked_steps_count();
+        assert!(run_one(&tape, &plan, 0, None, plan.activation_peak_bytes).is_clean());
+        assert!(step_verifier_checked_steps_count() > global_before);
+        clear_quarantined_plan_key(THREAD_B_KEY);
     }
 
     #[test]

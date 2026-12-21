@@ -143,10 +143,13 @@ pub mod prelude {
     pub use crate::toolkit::plan::CudaWorkspaceResolver;
     pub use crate::toolkit::plan::{
         AdmissionError, AdmissionReservation, DevicePrepPlan, DeviceRankCapacity, DryRunTape,
-        DynamicBound, ObservedOp, OfflineUnknownResolver, StepVerificationMode,
-        StepVerificationReport, StepVerifier, TapeOp, VerificationFailure, WorkspaceResolver,
-        record_step_verifier_mismatch, step_verifier_checked_steps_count,
-        step_verifier_mismatch_count,
+        DynamicBound, ObservedOp, OfflineUnknownResolver, StepVerificationCounts,
+        StepVerificationMode, StepVerificationOutcome, StepVerificationReport,
+        StepVerificationScopeGuard, StepVerificationScopeHandle, StepVerifier, TapeOp,
+        VerificationFailure, WorkspaceResolver, clear_quarantined_plan_key,
+        current_step_verification_scope, enter_step_verification_scope, is_plan_key_quarantined,
+        quarantine_plan_key, quarantined_plan_key_count, record_step_verifier_mismatch,
+        step_verifier_checked_steps_count, step_verifier_mismatch_count,
     };
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
