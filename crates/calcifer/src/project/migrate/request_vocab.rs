@@ -27,9 +27,7 @@ impl Written {
 
     /// A new take must keep its meaning even after undo, history eviction or sync.
     pub(in crate::project) fn stamp_vocab(&mut self) {
-        if !self.current_vocab() {
-            self.head.push((VOCAB.to_owned(), Value::from(1)));
-        }
+        if !self.current_vocab() { self.head.push((VOCAB.to_owned(), Value::from(1))); }
     }
 }
 
@@ -100,14 +98,16 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let (mut names, mut warnings) = (Vec::new(), Vec::new());
     for held in &mut after.boxes {
         let tool = box_tool(held).to_owned();
-        let before = held.fields.clone();
+        let mut needs_stamp = false;
         for word in words(&tool) {
             // A never-rendered box has no lock entry until its first package lookup.
             let kind = makes.get(plain(&tool)).map_or(word.output, String::as_str);
             let inherited = defaults.and_then(|d| d.get(kind)).and_then(Value::as_object);
+            needs_stamp |= held.get(word.old).is_some();
             migrate_box_word(held, &tool, &word, inherited, &mut warnings);
+            needs_stamp |= word.ran && held.get(word.new).is_some();
         }
-        if held.fields != before { names.push(held.name.clone()); }
+        if needs_stamp { names.push(held.name.clone()); }
     }
     Boxes { after, names, warnings }
 }

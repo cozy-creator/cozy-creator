@@ -767,9 +767,10 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
     let first = tmp.path().join("never-run");
     std::fs::create_dir(&first).unwrap();
     legacy_database(&first, Written { head: vec![("defaults".into(), json!({"video":{"guidance_scale":6.0}}))],
-        boxes: vec![vocab_box("new", vec![("tool", json!(k6)), ("prompt", json!("A flute"))])] });
+        boxes: vec![vocab_box("new", vec![("tool", json!(k6)), ("prompt", json!("A flute")), ("guidance", json!(6.0))])] });
     let unseen = Folder::open(&first, &api.machines.home).unwrap();
     migrate::on_open(&unseen).unwrap();
+    assert!(unseen.written().unwrap().current_vocab());
     assert_eq!(unseen.written().unwrap().get("new").unwrap().get("guidance"), Some(&json!(6.0)));
     for (n, defaults, expected) in [
         (1, json!({"guidance_scale": 5.0, "guidance": 9.0, "width": 512, "metadata": "keep"}), Some(json!(5.0))),
