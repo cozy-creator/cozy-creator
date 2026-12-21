@@ -781,6 +781,7 @@ mod tests {
 
     use serde_json::Value;
     use strassen::models::{BlockGroupKind, DitArchitecture};
+    use strassen::tensor::DType;
     use strassen::weights::WeightLoader;
     use strassen::{QuantLane, SmArch};
     use strassen_components::fixture::DeterministicNormalRng;

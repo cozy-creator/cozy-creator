@@ -731,7 +731,7 @@ impl Ideogram46Pipeline {
 
     /// Run Ideogram 4.6's denoising loop with optional cooperative [`StepYieldGate`], cancellation
     /// token, and step-0 velocity parity tap.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn denoise_with_hooks<F, C>(
         &mut self,
         params: &Ideogram46GenerateParams,
