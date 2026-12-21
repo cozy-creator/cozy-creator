@@ -2136,6 +2136,7 @@ function renderArmCard(label, rec) {
 mod tests {
     use super::*;
     use crate::bench::schema::KernelTelemetry;
+    mod qualification;
 
     fn make_test_png(seed: u8) -> Vec<u8> {
         let mut rgb = vec![0u8; 32 * 32 * 3];
