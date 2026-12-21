@@ -198,6 +198,20 @@ impl<M: ImageDiffusionModel> ImagePipeline<M> {
         PreparedInvocation { entrypoint: plan.entrypoint, request: Box::new(prepared), features, geometry: Some(plan.geometry), adjustments: plan.adjustments, text_pre_encode: plan.text_pre_encode, turbo: plan.turbo, variant_override: None, lora_activations: plan.lora_activations, session_key_tags: plan.session_key_tags }
     }
 
+    fn preallocate_cfg_slots(sc: &StepCtx, slots: &mut SlotPool, plan: &ImagePlan, shape: &[usize], dtype: DType) -> Result<()> {
+        match plan.cfg_mode {
+            CfgMode::Standard if plan.guidance_scale > 1.0 => {
+                let _ = slots.allocate_or_reuse(sc, SLOT_CFG_COND, shape, dtype)?;
+            }
+            CfgMode::DualGuidance => {
+                let _ = slots.allocate_or_reuse(sc, SLOT_CFG_COND, shape, dtype)?;
+                let _ = slots.allocate_or_reuse(sc, SLOT_CFG_UNCOND, shape, dtype)?;
+            }
+            CfgMode::None | CfgMode::Embedded | CfgMode::Standard => {}
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_prediction(&self, sc: &mut StepCtx, slots: &mut SlotPool, w: &mut M::Weights, lat: &Tensor, sigma: f64, idx: usize, plan: &ImagePlan, cond: &M::Conditioning, st: &mut M::StepState) -> Result<Tensor> {
         let c_pred = sc.run_step("denoise.cond", &[lat], |s| self.model.forward_step(s, w, lat, sigma, idx, cond, st).map_err(map_model_to_strassen))?;
@@ -284,6 +298,7 @@ impl<M: ImageDiffusionModel> ImagePipeline<M> {
                 let (init_t, mut state) = self.model.init_latents_for_image(ctx.step_ctx_mut(), &prepared, &cond, schedule.sigmas(), img_idx)?;
                 let (mut lat_f32, lat_dtype) = (ctx.step_ctx().to_host_f32(&init_t)?, init_t.dtype());
                 let (mut lat_slot, _) = denoiser.slots_mut().allocate_or_reuse(ctx.step_ctx(), SLOT_LATENT, init_t.shape(), lat_dtype)?;
+                Self::preallocate_cfg_slots(ctx.step_ctx(), denoiser.slots_mut(), &plan, init_t.shape(), lat_dtype)?;
                 nn::copy_into(ctx.step_ctx(), &init_t, &mut lat_slot)?;
                 denoiser.set_progress_window((img_idx as usize) * active_steps, Some(total_steps_all));
                 ctx.set_stage("denoising");
@@ -384,6 +399,7 @@ impl<M: ImageDiffusionModel> ModelPlugin for ImagePipeline<M> {
         let (lat, mut st) = self.model.init_latents(ctx, &req, &cond, schedule.sigmas())?;
         let mut dry_slots = SlotPool::new();
         let (lat_slot, _) = dry_slots.allocate_or_reuse(ctx, SLOT_LATENT, lat.shape(), lat.dtype())?;
+        Self::preallocate_cfg_slots(ctx, &mut dry_slots, &plan, lat.shape(), lat.dtype())?;
         let _ = self.execute_prediction(ctx, &mut dry_slots, &mut mw, &lat_slot, schedule.sigmas().first().copied().unwrap_or(1.0), 0, &plan, &cond, &mut st)?;
         Ok(())
     }
