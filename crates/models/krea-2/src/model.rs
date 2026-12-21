@@ -1,21 +1,32 @@
-//! Krea 2 430-tensor `Krea2Transformer2DModel` (`TextFusion`, 28 GQA gated DiT blocks,
-//! zero-centered RMSNorm, 6-param modulation in `(prescale, preshift, pregate, postscale,
-//! postshift, postgate)` order, 3D interleaved RoPE `(32, 48, 48)` `theta = 1000.0`,
-//! optional `RowBias`, `sigmoid_mul` output gate, SwiGLU FFN, `img_in.modules_to_save`
-//! channel-concat control override, `LoraSet` + `StepGraph` integration) on `strassen::v1`.
+//! Pure Krea 2 430-tensor `Krea2Transformer2DModel` mathematics (`TextFusion`, 28 GQA gated DiT
+//! blocks, zero-centered RMSNorm `(1 + w)`, 6-parameter modulation in `(prescale, preshift,
+//! pregate, postscale, postshift, postgate)` order, 3D interleaved RoPE `(32, 48, 48)`
+//! `theta = 1000.0`, Identity Edit `before` references + `ref_boost`, ai-toolkit `after` isolated
+//! zero-timestep references, and widened `img_in.modules_to_save` channel-concat override)
+//! authored directly on `strassen::author::Net`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::{
-    self, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable,
+use strassen::DType;
+use strassen::author::{
+    AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver, encode_f32_slice,
 };
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
-use strassen::{Error, Result};
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
+use strassen::exec::{
+    AttentionMask, AttentionParams, LiveExecBackend, OpGraph, OpKind, TensorDesc, WeightEncoding,
+};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
+use strassen::{Error, Result};
 
-use crate::config::{Krea2BuiltinAdapter, Krea2Config};
+use crate::config::{Krea2BuiltinAdapter, Krea2Config, krea2_tensor_lane};
+
+// ============================================================================
+// Domain Conditioning Types, 2x2 Latent Patching, 3D RoPE & Timestep Sinusoid
+// ============================================================================
 
 /// Krea 2 conditioning / adapter execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -29,7 +40,7 @@ pub enum Krea2ControlMode {
 }
 
 impl Krea2ControlMode {
-    /// Numeric discriminator included in `StepGraph` `geometry_hash`.
+    /// Numeric discriminator for adapter / plan cache keys.
     #[inline]
     pub const fn mode_id(self) -> usize {
         match self {
@@ -39,7 +50,7 @@ impl Krea2ControlMode {
     }
 }
 
-/// One rectangular query-key additive attention logit bias range (`Krea2RowBias`).
+/// One rectangular query-key additive attention logit bias range.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowBiasRange {
     pub q_start: usize,
@@ -47,72 +58,6 @@ pub struct RowBiasRange {
     pub k_start: usize,
     pub k_end: usize,
     pub bias: f32,
-}
-
-/// Helper constructors for additive attention logit biases passed via [`AttnSpec::with_row_bias`].
-pub struct Krea2RowBias;
-
-impl Krea2RowBias {
-    /// Build a `[seq_q, seq_k]` F32 additive attention bias tensor initialized to `0.0` with
-    /// each [`RowBiasRange`] added onto `[q_start..q_end, k_start..k_end]`.
-    pub fn from_ranges(
-        ctx: &StepCtx,
-        seq_q: usize,
-        seq_k: usize,
-        ranges: &[RowBiasRange],
-    ) -> Result<Tensor> {
-        if seq_q == 0 || seq_k == 0 {
-            return Err(Error::Config(format!(
-                "Krea2RowBias requires non-zero seq_q ({seq_q}) and seq_k ({seq_k})"
-            )));
-        }
-        let mut vals = vec![0.0f32; seq_q * seq_k];
-        for (idx, r) in ranges.iter().enumerate() {
-            if r.q_start > r.q_end || r.q_end > seq_q || r.k_start > r.k_end || r.k_end > seq_k {
-                return Err(Error::Config(format!(
-                    "Krea2RowBias range[{idx}] ({}..{}, {}..{}) out of bounds for [{seq_q}, {seq_k}]",
-                    r.q_start, r.q_end, r.k_start, r.k_end
-                )));
-            }
-            if r.bias.is_nan() {
-                return Err(Error::Config(format!(
-                    "Krea2RowBias range[{idx}] bias must not be NaN"
-                )));
-            }
-            for q in r.q_start..r.q_end {
-                let row = &mut vals[q * seq_k..(q + 1) * seq_k];
-                for cell in &mut row[r.k_start..r.k_end] {
-                    *cell += r.bias;
-                }
-            }
-        }
-        ctx.from_host_f32(&vals, [seq_q, seq_k])
-    }
-
-    /// Build a 1D `[text_valid.len() + image_tokens]` F32 key-padding bias matching Diffusers'
-    /// `encoder_attention_mask`: valid keys receive `0.0`, masked-out text keys receive `-inf`.
-    pub fn from_key_valid_mask(
-        ctx: &StepCtx,
-        text_valid: &[bool],
-        image_tokens: usize,
-    ) -> Result<Tensor> {
-        let total = text_valid
-            .len()
-            .checked_add(image_tokens)
-            .ok_or_else(|| Error::Config("Krea2RowBias key mask length overflow".into()))?;
-        if total == 0 {
-            return Err(Error::Config(
-                "Krea2RowBias::from_key_valid_mask requires total length > 0".into(),
-            ));
-        }
-        let mut vals = vec![0.0f32; total];
-        for (i, &valid) in text_valid.iter().enumerate() {
-            if !valid {
-                vals[i] = f32::NEG_INFINITY;
-            }
-        }
-        ctx.from_host_f32(&vals, [total])
-    }
 }
 
 /// One reference image's RoPE grid geometry, sequence placement, and attention logit boost inside
@@ -184,7 +129,7 @@ impl Krea2RefSpec {
             .ok_or_else(|| Error::Config("Krea2RefSpec grid_h * grid_w overflow".into()))
     }
 
-    /// Deterministic integer tuple for `StepGraph` geometry hashing and cache keys.
+    /// Deterministic integer tuple for plan/RoPE cache keys.
     pub fn cache_key(&self) -> (usize, usize, u32, u32, u32, bool, u32) {
         let canon = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
         (
@@ -199,209 +144,284 @@ impl Krea2RefSpec {
     }
 }
 
-/// One contiguous query-row segment with an optional 1D `[S_k]` additive attention logit bias,
-/// avoiding dense `[S_q, S_k]` allocation on 2 MP+ sequences (exact match with `krea_2/model.py::RowBias`).
-#[derive(Debug, Clone)]
-pub struct Krea2RowBiasSegment {
-    pub q_start: usize,
-    pub q_end: usize,
-    /// Optional 1D `[S_k]` F32 additive logit bias applied to query rows `q_start..q_end`.
-    pub bias_1d: Option<Tensor>,
-}
-
-/// Optional per-forward conditioning inputs for [`Krea2Transformer2DModel`].
-#[derive(Debug, Default)]
-pub struct Krea2ForwardConditioning<'a> {
-    /// Active generation / control mode (included in `StepGraph` `geometry_hash`).
-    pub mode: Krea2ControlMode,
-    /// Optional channel-concat control latents `[B, S_img, ctrl_c]` (e.g. `depth` `64` ch ->
-    /// `128` ch projected through `img_in.modules_to_save [6144, 128]`).
-    pub channel_control: Option<&'a Tensor>,
-    /// Optional sequence-concatenated reference image latents `[B, S_ref, in_channels]`
-    /// (all `before_target` references followed by all `after_target` references).
-    pub ref_latents: Option<&'a Tensor>,
-    /// Patch grid `(grid_h, grid_w)` for each concatenated reference image in `ref_latents`.
-    /// Used directly when `ref_specs` is empty (legacy after-target `(t = i + 1, 0, 0)` behavior).
-    pub ref_grid_shapes: Vec<(usize, usize)>,
-    /// Detailed per-reference placement, RoPE origin, and `ref_boost` metadata matching
-    /// `krea_2/adapters.py` (`before` target for Identity Edit, `after` target for ai-toolkit controls).
-    /// When empty, defaults to `ref_grid_shapes` placed after target with `origin = (0, 0)` and `boost = 1.0`.
-    pub ref_specs: Vec<Krea2RefSpec>,
-    /// When `true` and `after` references are present, `after` query rows receive `-inf` attention
-    /// bias over `[0 .. target_end]` so they attend only among themselves (ai-toolkit `kv_cache`).
+/// Concrete sequence, boost, and control-override geometry for one recorded Krea 2 step graph.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Krea2StepSpec {
+    pub img_tokens: usize,
+    pub text_tokens: usize,
+    pub before_ref_tokens: usize,
+    pub after_ref_tokens: usize,
+    /// When `Some(c)`, target image projection uses `override:img_in.modules_to_save` (`[dim, c]`).
+    pub control_in_channels: Option<usize>,
+    /// Separate channel-concat control input channel width (`0` when absent or pre-concatenated).
+    pub channel_control_channels: usize,
+    /// Boosted key spans `(k_start, k_end, boost_bits)` applied to target query rows.
+    pub target_boosts: Vec<(usize, usize, u32)>,
+    /// When `true` and `after_ref_tokens > 0`, `after` query rows attend strictly among themselves.
     pub isolate_after_refs: bool,
-    /// When `true` and `after` references are present, `after` tokens receive `t = 0.0` adaLN
-    /// modulation while `[text, before, target]` receive the step's noisy `t` modulation.
+    /// When `true` and `after_ref_tokens > 0`, `after` tokens use `t = 0.0` adaLN modulation.
     pub after_refs_zero_timestep: bool,
-    /// Optional additive attention logit bias for DiT self-attention (`AttnSpec::with_row_bias`).
-    ///
-    /// Under CFG with equal positive and negative text lengths (`pos_text_len == neg_text_len`),
-    /// this bias is shared across both branches unless [`Self::neg_row_bias`] is explicitly set.
-    /// When `pos_text_len != neg_text_len`, callers must provide [`Self::neg_row_bias`] explicitly.
-    pub row_bias: Option<&'a Tensor>,
-    /// Optional negative-branch additive attention logit bias for DiT self-attention under CFG.
-    pub neg_row_bias: Option<&'a Tensor>,
-    /// Optional additive attention logit bias for `text_fusion.refiner_blocks`.
-    ///
-    /// Under CFG with `pos_text_len != neg_text_len`, callers must provide
-    /// [`Self::neg_text_row_bias`] explicitly when `text_row_bias` is set.
-    pub text_row_bias: Option<&'a Tensor>,
-    /// Optional negative-branch additive attention logit bias for `text_fusion.refiner_blocks` under CFG.
-    pub neg_text_row_bias: Option<&'a Tensor>,
-    /// Current denoising step index (forwarded into `AttnSpec::with_step`).
-    pub step_idx: usize,
-    /// Total denoising step count (forwarded into `AttnSpec::with_total_steps`).
-    pub total_steps: usize,
 }
 
-impl<'a> Krea2ForwardConditioning<'a> {
-    pub fn base() -> Self {
-        Self::default()
-    }
-
-    pub fn with_mode(mut self, mode: Krea2ControlMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    pub fn with_builtin(mut self, adapter: Krea2BuiltinAdapter) -> Self {
-        self.mode = Krea2ControlMode::Builtin(adapter);
-        self
-    }
-
-    pub fn with_channel_control(mut self, control: &'a Tensor) -> Self {
-        self.channel_control = Some(control);
-        self
-    }
-
-    pub fn with_ref_latents(
-        mut self,
-        ref_latents: &'a Tensor,
-        ref_grid_shapes: Vec<(usize, usize)>,
-    ) -> Self {
-        self.ref_latents = Some(ref_latents);
-        self.ref_grid_shapes = ref_grid_shapes;
-        self
-    }
-
-    pub fn with_ref_specs(mut self, ref_specs: Vec<Krea2RefSpec>) -> Self {
-        self.ref_grid_shapes = ref_specs.iter().map(|s| (s.grid_h, s.grid_w)).collect();
-        self.ref_specs = ref_specs;
-        self
-    }
-
-    pub fn with_isolated_after_refs(mut self, isolated: bool, zero_timestep: bool) -> Self {
-        self.isolate_after_refs = isolated;
-        self.after_refs_zero_timestep = zero_timestep;
-        self
-    }
-
-    /// Resolve effective per-reference specs: explicit `ref_specs` when provided, otherwise
-    /// legacy after-target specs synthesized from `ref_grid_shapes`.
-    pub fn resolved_ref_specs(&self) -> Vec<Krea2RefSpec> {
-        if !self.ref_specs.is_empty() {
-            return self.ref_specs.clone();
+impl Krea2StepSpec {
+    /// Base T2I step geometry (no references, no channel control override).
+    pub fn base(img_tokens: usize, text_tokens: usize) -> Self {
+        Self {
+            img_tokens,
+            text_tokens,
+            before_ref_tokens: 0,
+            after_ref_tokens: 0,
+            control_in_channels: None,
+            channel_control_channels: 0,
+            target_boosts: Vec::new(),
+            isolate_after_refs: false,
+            after_refs_zero_timestep: false,
         }
-        self.ref_grid_shapes
-            .iter()
-            .enumerate()
-            .map(|(i, &(gh, gw))| Krea2RefSpec::after(gh, gw, (i + 1) as f32))
-            .collect()
     }
 
-    pub fn with_row_bias(mut self, row_bias: &'a Tensor) -> Self {
-        self.row_bias = Some(row_bias);
-        self
-    }
-
-    pub fn with_neg_row_bias(mut self, neg_row_bias: &'a Tensor) -> Self {
-        self.neg_row_bias = Some(neg_row_bias);
-        self
-    }
-
-    pub fn with_text_row_bias(mut self, text_row_bias: &'a Tensor) -> Self {
-        self.text_row_bias = Some(text_row_bias);
-        self
-    }
-
-    pub fn with_neg_text_row_bias(mut self, neg_text_row_bias: &'a Tensor) -> Self {
-        self.neg_text_row_bias = Some(neg_text_row_bias);
-        self
-    }
-
-    pub fn with_step(mut self, step_idx: usize, total_steps: usize) -> Self {
-        self.step_idx = step_idx;
-        self.total_steps = total_steps;
-        self
-    }
-}
-
-/// Widened `img_in.modules_to_save` projection (`[dim, control_in_channels]` + `[dim]` bias)
-/// carried by channel-concat control LoRAs such as `depth` (`[6144, 128]`).
-#[derive(Debug, Clone)]
-pub struct Krea2ImgInOverride {
-    pub adapter: Krea2BuiltinAdapter,
-    pub control_in_channels: usize,
-    pub linear: Linear,
-}
-
-impl Krea2ImgInOverride {
-    /// Load `img_in.modules_to_save.{weight,bias}` via [`WeightLoader`] into a pinned module.
-    pub fn load(
-        adapter: Krea2BuiltinAdapter,
-        control_in_channels: usize,
-        dim: usize,
-        loader: &WeightLoader,
-    ) -> Result<PinnedModule<Self>> {
-        if !adapter.supports_img_in_modules_to_save() {
-            return Err(Error::Config(format!(
-                "built-in adapter {:?} does not support img_in.modules_to_save channel-concat override",
-                adapter.as_str()
-            )));
+    /// Derive exact step geometry (including `before`/`after` token counts and boosted key spans)
+    /// from `(img_tokens, text_tokens, ref_specs)`.
+    pub fn from_ref_specs(
+        img_tokens: usize,
+        text_tokens: usize,
+        ref_specs: &[Krea2RefSpec],
+        isolate_after_refs: bool,
+        after_refs_zero_timestep: bool,
+    ) -> Result<Self> {
+        let mut seen_after = false;
+        let mut before_total = 0usize;
+        let mut after_total = 0usize;
+        for (idx, spec) in ref_specs.iter().enumerate() {
+            if !spec.frame.is_finite()
+                || !spec.origin_row.is_finite()
+                || !spec.origin_col.is_finite()
+                || !spec.boost.is_finite()
+                || spec.boost <= 0.0
+            {
+                return Err(Error::Config(format!(
+                    "Krea2RefSpec[{idx}] has non-finite coordinate or non-positive boost: {spec:?}"
+                )));
+            }
+            let n = spec.tokens()?;
+            if spec.before_target {
+                if seen_after {
+                    return Err(Error::Config(
+                        "Krea2RefSpec must place all before_target specs before after_target specs"
+                            .into(),
+                    ));
+                }
+                before_total = before_total
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Config("Krea2 before_ref_tokens overflow".into()))?;
+            } else {
+                seen_after = true;
+                after_total = after_total
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Config("Krea2 after_ref_tokens overflow".into()))?;
+            }
         }
-        if control_in_channels == 0 || dim == 0 {
-            return Err(Error::Config(format!(
-                "Krea2ImgInOverride requires positive control_in_channels ({control_in_channels}) and dim ({dim})"
-            )));
+
+        let mut target_boosts = Vec::new();
+        let mut cursor = text_tokens;
+        for spec in ref_specs.iter().filter(|s| s.before_target) {
+            let n = spec.tokens()?;
+            if (spec.boost - 1.0).abs() > 1e-6 {
+                target_boosts.push((cursor, cursor + n, spec.boost.to_bits()));
+            }
+            cursor += n;
         }
-        let group_name = format!("img_in_override_{}", adapter.as_str());
-        loader.pinned_group(&group_name, |g| {
-            let linear = g
-                .pp("img_in")
-                .linear_bias_no_quant("modules_to_save", control_in_channels, dim)?;
-            Ok(Self {
-                adapter,
-                control_in_channels,
-                linear,
-            })
+        cursor += img_tokens;
+        for spec in ref_specs.iter().filter(|s| !s.before_target) {
+            let n = spec.tokens()?;
+            if (spec.boost - 1.0).abs() > 1e-6 {
+                target_boosts.push((cursor, cursor + n, spec.boost.to_bits()));
+            }
+            cursor += n;
+        }
+
+        Ok(Self {
+            img_tokens,
+            text_tokens,
+            before_ref_tokens: before_total,
+            after_ref_tokens: after_total,
+            control_in_channels: None,
+            channel_control_channels: 0,
+            target_boosts,
+            isolate_after_refs: isolate_after_refs && after_total > 0,
+            after_refs_zero_timestep: after_refs_zero_timestep && after_total > 0,
         })
     }
+
+    #[inline]
+    pub fn total_ref_tokens(&self) -> usize {
+        self.before_ref_tokens + self.after_ref_tokens
+    }
+
+    #[inline]
+    pub fn total_seq_len(&self) -> usize {
+        self.text_tokens + self.before_ref_tokens + self.img_tokens + self.after_ref_tokens
+    }
+
+    #[inline]
+    pub fn target_start(&self) -> usize {
+        self.text_tokens + self.before_ref_tokens
+    }
+
+    #[inline]
+    pub fn target_end(&self) -> usize {
+        self.target_start() + self.img_tokens
+    }
+
+    /// True when every boosted reference has an exact small integer multiplier `2..=8` (e.g.
+    /// Identity Edit `KREA2_EDIT_REF_BOOST = 2.0`), enabling zero-overhead FlashAttention via
+    /// exact KV span duplication instead of dense `[S_q, S_k]` logit materialization.
+    pub fn boosts_are_exact_small_ints(&self) -> bool {
+        self.target_boosts.iter().all(|&(_, _, bits)| {
+            let b = f32::from_bits(bits);
+            let r = b.round();
+            (b - r).abs() < 1e-6 && (2.0..=8.0).contains(&r)
+        })
+    }
+
+    /// True when recording requires an explicit `[1, 1, 1, total_seq]` F32 `target_row_bias` input
+    /// (arbitrary non-integer boost factor).
+    pub fn needs_target_row_bias_input(&self) -> bool {
+        !self.target_boosts.is_empty() && !self.boosts_are_exact_small_ints()
+    }
+
+    /// Build `[total_seq]` F32 additive logit bias (`+ln(boost)` on boosted spans, `0.0` elsewhere).
+    pub fn build_target_row_bias_f32(&self) -> Vec<f32> {
+        let mut vals = vec![0.0_f32; self.total_seq_len()];
+        for &(start, end, bits) in &self.target_boosts {
+            let log_b = f32::from_bits(bits).max(1e-4).ln();
+            for v in &mut vals[start..end] {
+                *v += log_b;
+            }
+        }
+        vals
+    }
+}
+
+/// Pack `[B, C, H_lat, W_lat]` NCHW FP32 VAE latents into Krea 2 DiT patch tokens
+/// `[B, (H_lat / p) * (W_lat / p), C * p * p]` (`p = 2` -> `16` ch to `64` ch).
+pub fn pack_krea2_latents_f32(
+    z_nchw: &[f32],
+    batch: usize,
+    channels: usize,
+    h_lat: usize,
+    w_lat: usize,
+    patch_size: usize,
+) -> Result<Vec<f32>> {
+    if batch == 0 || channels == 0 || patch_size == 0 {
+        return Err(Error::Config(format!(
+            "pack_krea2_latents_f32 requires positive batch ({batch}), channels ({channels}), and patch_size ({patch_size})"
+        )));
+    }
+    if h_lat == 0 || w_lat == 0 || !h_lat.is_multiple_of(patch_size) || !w_lat.is_multiple_of(patch_size) {
+        return Err(Error::Config(format!(
+            "pack_krea2_latents_f32 spatial dims ({h_lat}, {w_lat}) must be non-zero multiples of patch_size {patch_size}"
+        )));
+    }
+    let expected = batch * channels * h_lat * w_lat;
+    if z_nchw.len() != expected {
+        return Err(Error::Config(format!(
+            "pack_krea2_latents_f32 len {} != expected {expected}",
+            z_nchw.len()
+        )));
+    }
+    let rows = h_lat / patch_size;
+    let cols = w_lat / patch_size;
+    let p2 = patch_size * patch_size;
+    let packed_c = channels * p2;
+    let mut out = vec![0.0_f32; expected];
+    for b in 0..batch {
+        for r in 0..rows {
+            for col in 0..cols {
+                let tok = (b * rows + r) * cols + col;
+                let dst_base = tok * packed_c;
+                for c in 0..channels {
+                    for dr in 0..patch_size {
+                        let y = r * patch_size + dr;
+                        for dc in 0..patch_size {
+                            let x = col * patch_size + dc;
+                            let src_idx = ((b * channels + c) * h_lat + y) * w_lat + x;
+                            let dst_idx = dst_base + (c * patch_size + dr) * patch_size + dc;
+                            out[dst_idx] = z_nchw[src_idx];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Unpack Krea 2 DiT patch tokens `[B, grid_h * grid_w, C * p * p]` into NCHW FP32 VAE latents
+/// `[B, C, grid_h * p, grid_w * p]`. Exact inverse of [`pack_krea2_latents_f32`].
+pub fn unpack_krea2_latents_f32(
+    packed: &[f32],
+    batch: usize,
+    grid_h: usize,
+    grid_w: usize,
+    channels: usize,
+    patch_size: usize,
+) -> Result<Vec<f32>> {
+    if batch == 0 || channels == 0 || grid_h == 0 || grid_w == 0 || patch_size == 0 {
+        return Err(Error::Config(format!(
+            "unpack_krea2_latents_f32 requires positive batch ({batch}), channels ({channels}), grid ({grid_h}x{grid_w}), and patch_size ({patch_size})"
+        )));
+    }
+    let p2 = patch_size * patch_size;
+    let packed_c = channels * p2;
+    let h_lat = grid_h * patch_size;
+    let w_lat = grid_w * patch_size;
+    let expected = batch * grid_h * grid_w * packed_c;
+    if packed.len() != expected {
+        return Err(Error::Config(format!(
+            "unpack_krea2_latents_f32 len {} != expected {expected}",
+            packed.len()
+        )));
+    }
+    let mut out = vec![0.0_f32; expected];
+    for b in 0..batch {
+        for r in 0..grid_h {
+            for col in 0..grid_w {
+                let tok = (b * grid_h + r) * grid_w + col;
+                let src_base = tok * packed_c;
+                for c in 0..channels {
+                    for dr in 0..patch_size {
+                        let y = r * patch_size + dr;
+                        for dc in 0..patch_size {
+                            let x = col * patch_size + dc;
+                            let src_idx = src_base + (c * patch_size + dr) * patch_size + dc;
+                            let dst_idx = ((b * channels + c) * h_lat + y) * w_lat + x;
+                            out[dst_idx] = packed[src_idx];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compute exact Krea 2 cos-first sinusoidal timestep embeddings (`[B, embed_dim]` in FP32).
-///
-/// Matches `Krea2TimestepEmbedding.forward`:
-/// `freqs[i] = exp(-ln(10000) * i / (embed_dim / 2))`,
-/// `args = (t * 1000.0) * freqs[i]`, `emb = [cos(args), sin(args)]`.
 pub fn sinusoidal_timestep_emb_f32(timesteps: &[f32], embed_dim: usize) -> Result<Vec<f32>> {
     if timesteps.is_empty() {
         return Err(Error::Config(
             "sinusoidal_timestep_emb_f32 requires at least one timestep".into(),
         ));
     }
-    sinusoidal_timestep_embedding_f32(
-        timesteps,
-        embed_dim,
-        SinusoidalTimestepConfig::scaled_1000_f64(),
-    )
+    sinusoidal_timestep_embedding_f32(timesteps, embed_dim, SinusoidalTimestepConfig::scaled_1000_f64())
+}
+
+/// Compute and encode a single Krea 2 sinusoidal timestep embedding `[1, 1, embed_dim]` into `dtype`.
+pub fn sinusoidal_timestep_bytes(value: f32, embed_dim: usize, dtype: DType) -> Result<Vec<u8>> {
+    let vals = sinusoidal_timestep_emb_f32(&[value], embed_dim)?;
+    encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))
 }
 
 /// Build Krea 2 3D `(t, h, w)` position IDs for `[text | before_refs... | target_image | after_refs...]`.
-///
-/// - Text tokens: `(0, 0, 0)`.
-/// - `before_target` references (Identity Edit `Branch.before`): `(spec.frame, y + origin_row, x + origin_col)`.
-/// - Target image tokens (`grid_h * grid_w`): `(0, y, x)`.
-/// - `after_target` references (ai-toolkit `Branch.after`): `(spec.frame, y + origin_row, x + origin_col)`.
 pub fn krea2_position_ids_with_specs(
     text_seq_len: usize,
     grid_h: usize,
@@ -473,10 +493,6 @@ pub fn krea2_position_ids_with_specs(
 }
 
 /// Build Krea 2 3D `(t, h, w)` position IDs for `[text, target_image, ref_images...]`.
-///
-/// - Text tokens: `(0, 0, 0)`.
-/// - Target image tokens (`grid_h * grid_w`): `(0, y, x)`.
-/// - Reference image `r` (`ref_grid_shapes[r] = (rh, rw)`): `(r + 1, y, x)`.
 pub fn krea2_position_ids(
     text_seq_len: usize,
     grid_h: usize,
@@ -491,1693 +507,868 @@ pub fn krea2_position_ids(
     krea2_position_ids_with_specs(text_seq_len, grid_h, grid_w, &specs)
 }
 
-/// Build Krea 2's 3D interleaved [`RopeTable`] (`axes_dims_rope = [32, 48, 48]`, `theta = 1000.0`)
-/// using explicit [`Krea2RefSpec`] placement and fractional RoPE origins.
-pub fn build_krea2_rope_with_specs(
-    ctx: &StepCtx,
-    config: &Krea2Config,
-    text_seq_len: usize,
-    grid_h: usize,
-    grid_w: usize,
-    ref_specs: &[Krea2RefSpec],
-) -> Result<RopeTable> {
-    config.validate()?;
-    let positions = krea2_position_ids_with_specs(text_seq_len, grid_h, grid_w, ref_specs)?;
-    RopeTable::from_nd_axes(
-        ctx,
-        &positions,
-        &config.axes_dims_rope,
-        config.rope_theta,
-        RopeLayout::Interleaved,
-    )
-}
-
-/// Build Krea 2's 3D interleaved [`RopeTable`] (`axes_dims_rope = [32, 48, 48]`, `theta = 1000.0`).
-pub fn build_krea2_rope(
-    ctx: &StepCtx,
-    config: &Krea2Config,
-    text_seq_len: usize,
-    grid_h: usize,
-    grid_w: usize,
-    ref_grid_shapes: &[(usize, usize)],
-) -> Result<RopeTable> {
-    config.validate()?;
-    let positions = krea2_position_ids(text_seq_len, grid_h, grid_w, ref_grid_shapes)?;
-    RopeTable::from_nd_axes(
-        ctx,
-        &positions,
-        &config.axes_dims_rope,
-        config.rope_theta,
-        RopeLayout::Interleaved,
-    )
-}
-
-/// Krea 2 gated multi-head / grouped-query self-attention with zero-centered QK-RMSNorm
-/// and elementwise `sigmoid(to_gate(x))` output gate.
-#[derive(Debug, Clone)]
-pub struct Krea2Attention {
-    pub to_q: Linear,
-    pub to_k: Linear,
-    pub to_v: Linear,
-    pub to_gate: Linear,
-    pub to_out: Linear,
-    pub norm_q: RMSNorm,
-    pub norm_k: RMSNorm,
-    pub attn: Attention,
-    pub dim: usize,
-    pub num_heads: usize,
-    pub num_kv_heads: usize,
-    pub head_dim: usize,
-}
-
-impl Krea2Attention {
-    fn load(
-        loader: &WeightLoader,
-        dim: usize,
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        eps: f32,
-        quantizable: bool,
-    ) -> Result<Self> {
-        let kv_dim = num_kv_heads * head_dim;
-        let attn = Attention::gqa(num_heads, num_kv_heads, head_dim)?;
-        let load_lin = |l: &WeightLoader, name: &str, inf: usize, outf: usize| {
-            if quantizable {
-                l.linear(name, inf, outf)
-            } else {
-                l.linear_no_quant(name, inf, outf)
+/// Exact FP32 `[seq, head_dim / 2]` `(cos, sin)` tables matching `RopeTable::from_nd_axes` for
+/// Krea 2's 3D interleaved RoPE (`axes_dims = [32, 48, 48]`, `theta = 1000.0`).
+pub fn compute_krea2_rope_tables_f32(
+    positions: &[Vec<f32>],
+    axes_dims: &[usize; 3],
+    theta: f64,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if !theta.is_finite() || theta <= 0.0 {
+        return Err(Error::Config(format!(
+            "3D RoPE theta ({theta}) must be finite and positive"
+        )));
+    }
+    for (ax, &d) in axes_dims.iter().enumerate() {
+        if d == 0 || !d.is_multiple_of(2) {
+            return Err(Error::Config(format!(
+                "3D RoPE axis {ax} dim ({d}) must be even and non-zero"
+            )));
+        }
+    }
+    let half = axes_dims.iter().sum::<usize>() / 2;
+    let freqs: Vec<Vec<f64>> = axes_dims
+        .iter()
+        .map(|&d| {
+            (0..d / 2)
+                .map(|i| 1.0 / theta.powf((2 * i) as f64 / (d as f64)))
+                .collect()
+        })
+        .collect();
+    let mut cos_vals = Vec::with_capacity(positions.len() * half);
+    let mut sin_vals = Vec::with_capacity(positions.len() * half);
+    for (tok, pos) in positions.iter().enumerate() {
+        if pos.len() != 3 {
+            return Err(Error::Config(format!(
+                "3D RoPE token {tok} has {} coords != 3",
+                pos.len()
+            )));
+        }
+        for (ax, &coord) in pos.iter().enumerate() {
+            let p = f64::from(coord);
+            for &freq in &freqs[ax] {
+                let a = p * freq;
+                cos_vals.push(a.cos() as f32);
+                sin_vals.push(a.sin() as f32);
             }
-        };
-        Ok(Self {
-            to_q: load_lin(loader, "to_q", dim, dim)?,
-            to_k: load_lin(loader, "to_k", dim, kv_dim)?,
-            to_v: load_lin(loader, "to_v", dim, kv_dim)?,
-            to_gate: load_lin(loader, "to_gate", dim, dim)?,
-            to_out: load_lin(&loader.pp("to_out"), "0", dim, dim)?,
-            norm_q: loader.rms_norm_zero_center("norm_q", head_dim, eps)?,
-            norm_k: loader.rms_norm_zero_center("norm_k", head_dim, eps)?,
-            attn,
-            dim,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        rope: Option<&RopeTable>,
-        row_bias: Option<&Tensor>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        self.forward_with_segments(ctx, x, rope, row_bias, &[], layer_idx, step_idx, total_steps)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_segments(
-        &self,
-        ctx: &StepCtx,
-        x: &Tensor,
-        rope: Option<&RopeTable>,
-        row_bias: Option<&Tensor>,
-        bias_segments: &[Krea2RowBiasSegment],
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        if d != self.dim {
-            return Err(Error::Config(format!(
-                "Krea2Attention input last dim {d} != configured dim {}",
-                self.dim
-            )));
         }
-        ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let q_lin = self.to_q.forward(s, x)?;
-            let k_lin = self.to_k.forward(s, x)?;
-            let v_lin = self.to_v.forward(s, x)?;
-            let gate = self.to_gate.forward(s, x)?;
-
-            let q_4d = q_lin.view([b, seq, self.num_heads, self.head_dim])?;
-            let k_4d = k_lin.view([b, seq, self.num_kv_heads, self.head_dim])?;
-            let v_4d = v_lin.view([b, seq, self.num_kv_heads, self.head_dim])?;
-
-            // Zero-centered QK-RMSNorm `(1 + w)` applied before RoPE (required for CUDA
-            // fused RoPE compatibility since `RopeTable` forbids fused zero_center norms).
-            let mut q = self.norm_q.forward(s, &q_4d)?;
-            let mut k = self.norm_k.forward(s, &k_4d)?;
-
-            if let Some(r) = rope {
-                r.apply_qk_in_place(s, &mut q, &mut k, None, None)?;
-            }
-
-            let attn_4d = if row_bias.is_none() && !bias_segments.is_empty() {
-                let mut seg_outs: Vec<Tensor> = Vec::with_capacity(bias_segments.len());
-                for seg in bias_segments {
-                    let seg_len = seg.q_end.saturating_sub(seg.q_start);
-                    if seg_len == 0 {
-                        continue;
-                    }
-                    let q_seg = nn::contiguous(s, &q.narrow(1, seg.q_start, seg_len)?)?;
-                    let mut spec = AttnSpec::new()
-                        .with_layer(layer_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps);
-                    if let Some(ref b1d) = seg.bias_1d {
-                        spec = spec.with_row_bias(b1d);
-                    }
-                    seg_outs.push(self.attn.forward(s, &q_seg, &k, &v_4d, spec)?);
-                }
-                if seg_outs.len() == 1 {
-                    seg_outs.pop().expect("len == 1")
-                } else {
-                    let refs: Vec<&Tensor> = seg_outs.iter().collect();
-                    nn::cat(s, &refs, 1)?
-                }
-            } else {
-                let mut spec = AttnSpec::new()
-                    .with_layer(layer_idx)
-                    .with_step(step_idx)
-                    .with_total_steps(total_steps);
-                if let Some(bias) = row_bias {
-                    spec = spec.with_row_bias(bias);
-                }
-
-                // Native cuDNN 9 GQA on CUDA (zero KV expansion) with transparent fallback in Attention.
-                self.attn.forward(s, &q, &k, &v_4d, spec)?
-            };
-
-            let attn_flat = attn_4d.view([b, seq, self.dim])?;
-            let gated = nn::sigmoid_mul(s, &attn_flat, &gate)?;
-            self.to_out.forward_into(s, &gated, out)
-        })
     }
+    Ok((cos_vals, sin_vals))
 }
 
-/// Krea 2 SwiGLU feed-forward network (`down(silu(gate(x)) * up(x))`).
-#[derive(Debug, Clone)]
-pub struct Krea2SwiGLU {
-    pub gate: Linear,
-    pub up: Linear,
-    pub down: Linear,
-    pub dim: usize,
-    pub intermediate: usize,
+/// Compute and encode FP32 `(cos_bytes, sin_bytes)` ready for `LiveExecBackend` graph inputs.
+pub fn encode_krea2_rope_tables_f32(
+    positions: &[Vec<f32>],
+    axes_dims: &[usize; 3],
+    theta: f64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (cos, sin) = compute_krea2_rope_tables_f32(positions, axes_dims, theta)?;
+    Ok((
+        encode_f32_slice(&cos, DType::F32).map_err(|e| Error::Config(e.to_string()))?,
+        encode_f32_slice(&sin, DType::F32).map_err(|e| Error::Config(e.to_string()))?,
+    ))
 }
 
-impl Krea2SwiGLU {
-    fn load(
-        loader: &WeightLoader,
-        dim: usize,
-        intermediate: usize,
-        quantizable: bool,
-    ) -> Result<Self> {
-        let load_lin = |name: &str, inf: usize, outf: usize| {
-            if quantizable {
-                loader.linear(name, inf, outf)
-            } else {
-                loader.linear_no_quant(name, inf, outf)
-            }
-        };
-        Ok(Self {
-            gate: load_lin("gate", dim, intermediate)?,
-            up: load_lin("up", dim, intermediate)?,
-            down: load_lin("down", intermediate, dim)?,
-            dim,
-            intermediate,
-        })
-    }
+// ============================================================================
+// Pure Krea 2 Forward Mathematics on `strassen::author::Net`
+// ============================================================================
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        if d != self.dim {
-            return Err(Error::Config(format!(
-                "Krea2SwiGLU input last dim {d} != configured dim {}",
-                self.dim
-            )));
+/// Replicate `val` along `axis` `count` times via O(log2(count)) `concat`.
+fn repeat_axis<'p>(net: &Net<'p>, val: Value<'p>, axis: usize, count: usize) -> AuthorResult<Value<'p>> {
+    if count <= 1 {
+        return Ok(val);
+    }
+    let (mut parts, mut cur, mut rem) = (Vec::new(), val, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
         }
-        ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let g = self.gate.forward(s, x)?;
-            let u = self.up.forward(s, x)?;
-            self.down.forward_swiglu_split_into(s, &g, &u, out)
-        })
-    }
-}
-
-/// Pre-norm transformer block used inside [`Krea2TextFusion`] (no RoPE, no timestep modulation).
-#[derive(Debug, Clone)]
-pub struct Krea2TextFusionBlock {
-    pub norm1: RMSNorm,
-    pub norm2: RMSNorm,
-    pub attn: Krea2Attention,
-    pub ff: Krea2SwiGLU,
-}
-
-impl Krea2TextFusionBlock {
-    fn load(
-        loader: &WeightLoader,
-        dim: usize,
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        intermediate: usize,
-        eps: f32,
-    ) -> Result<Self> {
-        Ok(Self {
-            norm1: loader.rms_norm_zero_center("norm1", dim, eps)?,
-            norm2: loader.rms_norm_zero_center("norm2", dim, eps)?,
-            attn: Krea2Attention::load(
-                &loader.pp("attn"),
-                dim,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                eps,
-                false,
-            )?,
-            ff: Krea2SwiGLU::load(&loader.pp("ff"), dim, intermediate, false)?,
-        })
-    }
-
-    pub fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        row_bias: Option<&Tensor>,
-        layer_idx: usize,
-    ) -> Result<()> {
-        ctx.scope(|s| {
-            let n1 = self.norm1.forward(s, x)?;
-            let a = self.attn.forward(s, &n1, None, row_bias, layer_idx, 0, 1)?;
-            nn::add_in_place(s, x, &a)?;
-            let n2 = self.norm2.forward(s, x)?;
-            let f = self.ff.forward(s, &n2)?;
-            nn::add_in_place(s, x, &f)
-        })
-    }
-}
-
-/// Krea 2 multi-layer text fusion module (`2` layerwise blocks + `projector [1, 12]` +
-/// `2` refiner blocks = 49 tensors).
-#[derive(Debug, Clone)]
-pub struct Krea2TextFusion {
-    pub layerwise_blocks: Vec<Krea2TextFusionBlock>,
-    pub projector: Linear,
-    pub refiner_blocks: Vec<Krea2TextFusionBlock>,
-    pub num_text_layers: usize,
-    pub text_dim: usize,
-}
-
-impl Krea2TextFusion {
-    fn load(loader: &WeightLoader, cfg: &Krea2Config) -> Result<Self> {
-        let thd = cfg.text_head_dim();
-        let mut layerwise_blocks = Vec::with_capacity(cfg.num_layerwise_text_blocks);
-        for i in 0..cfg.num_layerwise_text_blocks {
-            layerwise_blocks.push(Krea2TextFusionBlock::load(
-                &loader.pp(format!("layerwise_blocks.{i}")),
-                cfg.text_dim,
-                cfg.text_num_heads,
-                cfg.text_num_kv_heads,
-                thd,
-                cfg.text_intermediate,
-                cfg.eps,
-            )?);
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], axis)?;
         }
-        let projector = loader.linear_no_quant("projector", cfg.text_num_layers, 1)?;
-        let mut refiner_blocks = Vec::with_capacity(cfg.num_refiner_text_blocks);
-        for i in 0..cfg.num_refiner_text_blocks {
-            refiner_blocks.push(Krea2TextFusionBlock::load(
-                &loader.pp(format!("refiner_blocks.{i}")),
-                cfg.text_dim,
-                cfg.text_num_heads,
-                cfg.text_num_kv_heads,
-                thd,
-                cfg.text_intermediate,
-                cfg.eps,
-            )?);
-        }
-        Ok(Self {
-            layerwise_blocks,
-            projector,
-            refiner_blocks,
-            num_text_layers: cfg.text_num_layers,
-            text_dim: cfg.text_dim,
-        })
     }
-
-    /// Fuse `[B, S_txt, num_text_layers, text_dim]` tapped Qwen3-VL-4B hidden states into
-    /// `[B, S_txt, text_dim]`.
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        encoder_hidden_states: &Tensor,
-        text_row_bias: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        encoder_hidden_states.validate_live()?;
-        if encoder_hidden_states.ndim() != 4 {
-            return Err(Error::Config(format!(
-                "Krea2TextFusion expects 4D [B, S_txt, num_text_layers, text_dim], got {:?}",
-                encoder_hidden_states.shape()
-            )));
-        }
-        let (b, seq_len, layers, dim) = (
-            encoder_hidden_states.dim(0)?,
-            encoder_hidden_states.dim(1)?,
-            encoder_hidden_states.dim(2)?,
-            encoder_hidden_states.dim(3)?,
-        );
-        if b == 0 || seq_len == 0 {
-            return Err(Error::Config(format!(
-                "Krea2TextFusion requires non-zero batch ({b}) and text_seq_len ({seq_len})"
-            )));
-        }
-        if layers != self.num_text_layers || dim != self.text_dim {
-            return Err(Error::Config(format!(
-                "Krea2TextFusion shape mismatch: got [B={b}, S={seq_len}, L={layers}, D={dim}], expected L={}, D={}",
-                self.num_text_layers, self.text_dim
-            )));
-        }
-
-        ctx.scoped_out([b, seq_len, dim], encoder_hidden_states.dtype(), |s, out| {
-            // 1. Layerwise attention across the tapped-layer axis for each token independently.
-            let x_c = nn::contiguous(s, encoder_hidden_states)?;
-            let mut lw = s.alloc([b * seq_len, layers, dim], x_c.dtype())?;
-            nn::copy_into(s, &x_c.view([b * seq_len, layers, dim])?, &mut lw)?;
-            for (idx, blk) in self.layerwise_blocks.iter().enumerate() {
-                blk.forward_in_place(s, &mut lw, None, idx)?;
-            }
-
-            // 2. Collapse tapped-layer axis via `projector` (`[1, num_text_layers]` -> squeeze).
-            let lw_4d = lw.view([b, seq_len, layers, dim])?;
-            let lw_perm = nn::contiguous(s, &lw_4d.permute(&[0, 1, 3, 2])?)?;
-            let proj = self.projector.forward(s, &lw_perm)?;
-            let mut refined = s.alloc([b, seq_len, dim], proj.dtype())?;
-            nn::copy_into(s, &proj.squeeze(-1)?, &mut refined)?;
-
-            // 3. Sequence-level refiner blocks across `S_txt`.
-            for (idx, blk) in self.refiner_blocks.iter().enumerate() {
-                blk.forward_in_place(s, &mut refined, text_row_bias, idx)?;
-            }
-
-            nn::copy_into(s, &refined, out)
-        })
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, axis)
     }
 }
 
-/// Projects fused text features `[B, S_txt, text_dim]` into DiT width `[B, S_txt, dim]` (`txt_in`).
-#[derive(Debug, Clone)]
-pub struct Krea2TextProjection {
-    pub norm: RMSNorm,
-    pub linear_1: Linear,
-    pub linear_2: Linear,
-    pub text_dim: usize,
-    pub dim: usize,
+/// Multiply any tensor `x` of shape `[..., D]` by a 1D/row vector `vec` (`[D]` or `[1, D]`)
+/// along its last dimension using one `mul_spatial_gate` kernel (zero broadcast copies!).
+fn mul_last_dim<'p>(net: &Net<'p>, x: Value<'p>, vec: Value<'p>) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let dim = *shape.last().expect("rank >= 1");
+    let rows: usize = shape[..shape.len() - 1].iter().product();
+    let x4 = net.reshape(x, [1, rows, 1, dim])?;
+    let v4 = net.reshape(vec, [1, 1, 1, dim])?;
+    let out = net.mul_spatial_gate(x4, v4)?;
+    net.reshape(out, shape)
 }
 
-impl Krea2TextProjection {
-    fn load(loader: &WeightLoader, text_dim: usize, dim: usize, eps: f32) -> Result<Self> {
-        Ok(Self {
-            norm: loader.rms_norm_zero_center("norm", text_dim, eps)?,
-            linear_1: loader.linear_bias_no_quant("linear_1", text_dim, dim)?,
-            linear_2: loader.linear_bias_no_quant("linear_2", dim, dim)?,
-            text_dim,
-            dim,
-        })
+/// Add a `[1, D]` vector to every row of `x` (`[..., D]`) via O(log2(rows)) broadcast.
+fn add_last_dim<'p>(net: &Net<'p>, x: Value<'p>, vec: Value<'p>) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let dim = *shape.last().expect("rank >= 1");
+    let rows: usize = shape[..shape.len() - 1].iter().product();
+    let v_row = net.reshape(vec, [1, dim])?;
+    let v_rep = net.reshape(repeat_axis(net, v_row, 0, rows)?, shape)?;
+    net.add(x, v_rep)
+}
+
+/// Zero-centered RMSNorm: `out = (1 + weight) * rms_norm_unweighted(x, eps)`.
+fn zero_centered_rms_norm<'p>(
+    net: &Net<'p>,
+    name: &str,
+    x: Value<'p>,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let desc = net.desc(x)?;
+    let dim = *desc.shape.last().expect("rank >= 1");
+    let normed = net.rms_norm(name, x, eps)?;
+    let w = net.weight_tensor(&format!("{name}.weight"), &[dim], desc.dtype)?;
+    let scaled = mul_last_dim(net, normed, w)?;
+    net.add(normed, scaled)
+}
+
+/// Zero-centered RMSNorm + AdaLN modulation: `((1 + w) * rms_norm(x, eps)) * (1 + scale) + shift`.
+fn zero_centered_rmsnorm_adaln<'p>(
+    net: &Net<'p>,
+    name: &str,
+    x: Value<'p>,
+    shift: Value<'p>,
+    scale: Value<'p>,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let normed = zero_centered_rms_norm(net, name, x, eps)?;
+    let scaled = net.add(normed, mul_last_dim(net, normed, scale)?)?;
+    add_last_dim(net, scaled, shift)
+}
+
+/// Expand GQA K/V `[B, S, kv_heads, hd]` -> `[B, S, heads, hd]` when `kv_heads != heads` so both
+/// CPU and CUDA FlashAttention/cuDNN execute identical grouped-query attention.
+fn expand_gqa_kv<'p>(
+    net: &Net<'p>,
+    kv: Value<'p>,
+    heads: usize,
+    kv_heads: usize,
+) -> AuthorResult<Value<'p>> {
+    if heads == kv_heads {
+        return Ok(kv);
     }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        if d != self.text_dim {
-            return Err(Error::Config(format!(
-                "Krea2TextProjection input last dim {d} != text_dim {}",
-                self.text_dim
-            )));
-        }
-        ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let n = self.norm.forward(s, x)?;
-            let h1 = self.linear_1.forward(s, &n)?;
-            let act = nn::gelu_tanh(s, &h1)?;
-            self.linear_2.forward_into(s, &act, out)
-        })
-    }
+    let shape = net.shape(kv)?;
+    let (b, seq, hd) = (shape[0], shape[1], shape[3]);
+    let repeat = heads / kv_heads;
+    let kv5 = net.reshape(kv, [b, seq, kv_heads, 1, hd])?;
+    let rep = repeat_axis(net, kv5, 3, repeat)?;
+    net.reshape(rep, [b, seq, heads, hd])
 }
 
-/// Sinusoidal flow-time embedding (cos-first, `t * 1000`) + 2-layer GeLU-tanh MLP (`time_embed`).
-#[derive(Debug, Clone)]
-pub struct Krea2TimestepEmbedding {
-    pub linear_1: Linear,
-    pub linear_2: Linear,
-    pub embed_dim: usize,
-    pub dim: usize,
-}
+/// Exact FP32 query-tiled SDPA with additive 1D `[1, 1, 1, S_k]` key logit bias (used only for
+/// arbitrary non-integer `ref_boost` factors; integer boosts like `2.0` use FlashAttention directly).
+fn biased_sdpa_f32<'p>(
+    net: &Net<'p>,
+    q: Value<'p>,
+    k: Value<'p>,
+    v: Value<'p>,
+    bias_1d: Value<'p>,
+    head_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    const Q_TILE: usize = 256;
+    let q_desc = net.desc(q)?;
+    let k_desc = net.desc(k)?;
+    let (b, sq, heads, hd) = (q_desc.shape[0], q_desc.shape[1], q_desc.shape[2], q_desc.shape[3]);
+    let scale = 1.0_f32 / (head_dim as f32).sqrt();
 
-impl Krea2TimestepEmbedding {
-    fn load(loader: &WeightLoader, embed_dim: usize, dim: usize) -> Result<Self> {
-        Ok(Self {
-            linear_1: loader.linear_bias_no_quant("linear_1", embed_dim, dim)?,
-            linear_2: loader.linear_bias_no_quant("linear_2", dim, dim)?,
-            embed_dim,
-            dim,
-        })
-    }
+    let q_f32 = if q_desc.dtype == DType::F32 { q } else { net.cast(q, DType::F32)? };
+    let k_f32 = if k_desc.dtype == DType::F32 { k } else { net.cast(k, DType::F32)? };
+    let v_f32 = if net.dtype(v)? == DType::F32 { v } else { net.cast(v, DType::F32)? };
 
-    /// Compute `[B, 1, dim]` timestep embedding from flow times `timesteps` in `[0, 1]`.
-    pub fn forward(&self, ctx: &StepCtx, timesteps: &[f32], dtype: DType) -> Result<Tensor> {
-        let batch = timesteps.len();
-        let sin_f32 = sinusoidal_timestep_emb_f32(timesteps, self.embed_dim)?;
-        ctx.scoped_out([batch, 1, self.dim], dtype, |s, out| {
-            let emb = match dtype {
-                DType::Bf16 => s.from_host_f32_as_bf16(&sin_f32, [batch, 1, self.embed_dim])?,
-                DType::F32 => s.from_host_f32(&sin_f32, [batch, 1, self.embed_dim])?,
-                other => {
-                    return Err(Error::Config(format!(
-                        "Krea2TimestepEmbedding requires BF16 or F32 activations, got {other}"
-                    )));
-                }
-            };
-            let h1 = self.linear_1.forward(s, &emb)?;
-            let act = nn::gelu_tanh(s, &h1)?;
-            self.linear_2.forward_into(s, &act, out)
-        })
-    }
-}
+    let q_bh = net.permute(q_f32, &[0, 2, 1, 3])?;
+    let k_bh = net.permute(k_f32, &[0, 2, 1, 3])?;
+    let v_bht = net.permute(v_f32, &[0, 2, 3, 1])?;
 
-/// Final adaptive zero-centered RMSNorm and velocity projection (`final_layer`).
-#[derive(Debug, Clone)]
-pub struct Krea2FinalLayer {
-    pub scale_shift_table: WeightTensor,
-    pub norm: RMSNorm,
-    pub linear: Linear,
-    pub dim: usize,
-    pub out_channels: usize,
-}
-
-impl Krea2FinalLayer {
-    fn load(loader: &WeightLoader, dim: usize, out_channels: usize, eps: f32) -> Result<Self> {
-        Ok(Self {
-            scale_shift_table: loader.tensor("scale_shift_table", [2, dim])?,
-            norm: loader.rms_norm_zero_center("norm", dim, eps)?,
-            linear: loader.linear_bias_no_quant("linear", dim, out_channels)?,
-            dim,
-            out_channels,
-        })
-    }
-
-    /// Apply `(1 + scale) * zero_center_rmsnorm(x) + shift` (`scale = row 0`, `shift = row 1`)
-    /// then linear velocity projection `[B, S_img, out_channels]`.
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, temb: &Tensor) -> Result<Tensor> {
-        let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        if d != self.dim {
-            return Err(Error::Config(format!(
-                "Krea2FinalLayer input last dim {d} != configured dim {}",
-                self.dim
-            )));
-        }
-        ctx.scoped_out([b, seq, self.out_channels], x.dtype(), |s, out| {
-            let table_t = self.scale_shift_table.as_tensor();
-            let (scale, shift) = if b == 1 {
-                let temb_1 = nn::contiguous(s, &temb.view([1, self.dim])?)?;
-                let mut m = nn::cat(s, &[&temb_1, &temb_1], 0)?;
-                nn::add_in_place(s, &mut m, table_t)?;
-                (m.narrow(0, 0, 1)?, m.narrow(0, 1, 1)?)
-            } else {
-                let temb_3d = nn::contiguous(s, &temb.view([b, 1, self.dim])?)?;
-                let mut m = nn::cat(s, &[&temb_3d, &temb_3d], 1)?;
-                let t_u = table_t.unsqueeze(0)?;
-                let t_rep = nn::cat(s, &vec![&t_u; b], 0)?;
-                nn::add_in_place(s, &mut m, &t_rep)?;
-                let sc = nn::contiguous(s, &m.narrow(1, 0, 1)?)?.view([b, self.dim])?;
-                let sh = nn::contiguous(s, &m.narrow(1, 1, 1)?)?.view([b, self.dim])?;
-                (sc, sh)
-            };
-            // `RMSNorm::forward_adaln(ctx, x, shift, scale)` computes `(1 + scale) * norm(x) + shift`.
-            let modulated = self.norm.forward_adaln(s, x, &shift, &scale)?;
-            self.linear.forward_into(s, &modulated, out)
-        })
-    }
-}
-
-/// Pinned shared Krea 2 modules (66 tensors total for canonical Krea 2).
-#[derive(Debug, Clone)]
-pub struct Krea2Pinned {
-    pub img_in: Linear,
-    pub time_embed: Krea2TimestepEmbedding,
-    pub time_mod_proj: Linear,
-    pub text_fusion: Krea2TextFusion,
-    pub txt_in: Krea2TextProjection,
-    pub final_layer: Krea2FinalLayer,
-}
-
-/// One single-stream GQA gated DiT block (`transformer_blocks.{i}`, 13 tensors each).
-///
-/// Exact 6-parameter modulation order: `(prescale, preshift, pregate, postscale, postshift, postgate)`.
-#[derive(Debug, Clone)]
-pub struct Krea2TransformerBlock {
-    pub scale_shift_table: WeightTensor,
-    pub norm1: RMSNorm,
-    pub norm2: RMSNorm,
-    pub attn: Krea2Attention,
-    pub ff: Krea2SwiGLU,
-    pub dim: usize,
-}
-
-impl Krea2TransformerBlock {
-    fn load(loader: &WeightLoader, cfg: &Krea2Config) -> Result<Self> {
-        Ok(Self {
-            scale_shift_table: loader.tensor("scale_shift_table", [6, cfg.dim])?,
-            norm1: loader.rms_norm_zero_center("norm1", cfg.dim, cfg.eps)?,
-            norm2: loader.rms_norm_zero_center("norm2", cfg.dim, cfg.eps)?,
-            attn: Krea2Attention::load(
-                &loader.pp("attn"),
-                cfg.dim,
-                cfg.num_heads,
-                cfg.num_kv_heads,
-                cfg.head_dim,
-                cfg.eps,
-                true,
-            )?,
-            ff: Krea2SwiGLU::load(&loader.pp("ff"), cfg.dim, cfg.intermediate, true)?,
-            dim: cfg.dim,
-        })
-    }
-
-    /// Compute the 6 modulation slices `(prescale, preshift, pregate, postscale, postshift, postgate)`
-    /// in exact Krea 2 order (scale BEFORE shift!).
-    fn unpack_modulation(
-        &self,
-        ctx: &StepCtx,
-        temb_mod: &Tensor,
-        batch: usize,
-    ) -> Result<[Tensor; 6]> {
-        let table_t = self.scale_shift_table.as_tensor();
-        if batch == 1 {
-            let mut m = ctx.alloc([6, self.dim], temb_mod.dtype())?;
-            nn::copy_into(ctx, &temb_mod.view([6, self.dim])?, &mut m)?;
-            nn::add_in_place(ctx, &mut m, table_t)?;
-            Ok([
-                m.narrow(0, 0, 1)?, // 0: prescale
-                m.narrow(0, 1, 1)?, // 1: preshift
-                m.narrow(0, 2, 1)?, // 2: pregate
-                m.narrow(0, 3, 1)?, // 3: postscale
-                m.narrow(0, 4, 1)?, // 4: postshift
-                m.narrow(0, 5, 1)?, // 5: postgate
-            ])
+    let mut tiles = Vec::with_capacity(sq.div_ceil(Q_TILE));
+    let mut off = 0usize;
+    while off < sq {
+        let len = (sq - off).min(Q_TILE);
+        let qt = if off == 0 && len == sq {
+            q_bh
         } else {
-            let mut m = ctx.alloc([batch, 6, self.dim], temb_mod.dtype())?;
-            nn::copy_into(ctx, &temb_mod.view([batch, 6, self.dim])?, &mut m)?;
-            let t_u = table_t.unsqueeze(0)?;
-            let t_rep = nn::cat(ctx, &vec![&t_u; batch], 0)?;
-            nn::add_in_place(ctx, &mut m, &t_rep)?;
-            let mut rows = Vec::with_capacity(6);
-            for idx in 0..6 {
-                rows.push(nn::contiguous(ctx, &m.narrow(1, idx, 1)?)?.view([batch, self.dim])?);
-            }
-            let arr: [Tensor; 6] = rows
-                .try_into()
-                .map_err(|_| Error::Config("expected 6 modulation vectors".into()))?;
-            Ok(arr)
-        }
+            net.slice(q_bh, 2, off, len)?
+        };
+        let scores = net.scale(net.bmm_nt(qt, k_bh)?, scale)?;
+        let bias_b = repeat_axis(net, bias_1d, 0, b)?;
+        let bias_bh = repeat_axis(net, bias_b, 1, heads)?;
+        let bias_full = repeat_axis(net, bias_bh, 2, len)?;
+        let biased = net.add(scores, bias_full)?;
+        let probs = net.scale_softmax_rows(biased, None)?;
+        tiles.push(net.bmm_nt(probs, v_bht)?);
+        off += len;
+    }
+    let out_bh = if tiles.len() == 1 {
+        tiles[0]
+    } else {
+        net.concat(&tiles, 2)?
+    };
+    let out_bshd = net.permute(out_bh, &[0, 2, 1, 3])?;
+    let out_typed = if q_desc.dtype == DType::F32 {
+        out_bshd
+    } else {
+        net.cast(out_bshd, q_desc.dtype)?
+    };
+    debug_assert_eq!(net.shape(out_typed)?, vec![b, sq, heads, hd]);
+    Ok(out_typed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn krea2_attention<'p>(
+    attn: &Net<'p>,
+    x: Value<'p>,
+    rope: Option<(Value<'p>, Value<'p>)>,
+    step_spec: Option<&Krea2StepSpec>,
+    target_row_bias: Option<Value<'p>>,
+    dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    rope_theta: f32,
+) -> AuthorResult<Value<'p>> {
+    let shape = attn.shape(x)?;
+    let (b, seq) = (shape[0], shape[1]);
+    let kv_dim = num_kv_heads * head_dim;
+
+    let q_raw = attn.reshape(attn.linear("to_q", x, dim)?, [b, seq, num_heads, head_dim])?;
+    let k_raw = attn.reshape(attn.linear("to_k", x, kv_dim)?, [b, seq, num_kv_heads, head_dim])?;
+    let v_raw = attn.reshape(attn.linear("to_v", x, kv_dim)?, [b, seq, num_kv_heads, head_dim])?;
+    let gate = attn.linear("to_gate", x, dim)?;
+
+    let mut q = zero_centered_rms_norm(attn, "norm_q", q_raw, eps)?;
+    let mut k = zero_centered_rms_norm(attn, "norm_k", k_raw, eps)?;
+    if let Some((cos, sin)) = rope {
+        q = attn.rope(q, cos, sin, true, rope_theta)?;
+        k = attn.rope(k, cos, sin, true, rope_theta)?;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_split_adaln(
-        ctx: &StepCtx,
-        norm: &RMSNorm,
-        hidden: &Tensor,
-        split_idx: usize,
-        shift_main: &Tensor,
-        scale_main: &Tensor,
-        shift_zero: &Tensor,
-        scale_zero: &Tensor,
-    ) -> Result<Tensor> {
-        let seq = hidden.dim(1)?;
-        let main_in = nn::contiguous(ctx, &hidden.narrow(1, 0, split_idx)?)?;
-        let zero_in = nn::contiguous(ctx, &hidden.narrow(1, split_idx, seq - split_idx)?)?;
-        let main_out = norm.forward_adaln(ctx, &main_in, shift_main, scale_main)?;
-        let zero_out = norm.forward_adaln(ctx, &zero_in, shift_zero, scale_zero)?;
-        nn::cat(ctx, &[&main_out, &zero_out], 1)
-    }
+    let k_exp = expand_gqa_kv(attn, k, num_heads, num_kv_heads)?;
+    let v_exp = expand_gqa_kv(attn, v_raw, num_heads, num_kv_heads)?;
+    let dense_params = AttentionParams {
+        heads: num_heads,
+        kv_heads: num_heads,
+        head_dim,
+        mask: AttentionMask::Dense,
+        scale: None,
+    };
 
-    fn apply_split_gate_residual_in_place(
-        ctx: &StepCtx,
-        hidden: &mut Tensor,
-        residual: &Tensor,
-        split_idx: usize,
-        gate_main: &Tensor,
-        gate_zero: &Tensor,
-    ) -> Result<()> {
-        let seq = hidden.dim(1)?;
-        let mut main_h = nn::contiguous(ctx, &hidden.narrow(1, 0, split_idx)?)?;
-        let main_r = nn::contiguous(ctx, &residual.narrow(1, 0, split_idx)?)?;
-        nn::gate_residual_in_place(ctx, &mut main_h, &main_r, Some(gate_main))?;
+    let attended = match step_spec {
+        Some(spec) if !spec.target_boosts.is_empty() || spec.isolate_after_refs => {
+            let target_start = spec.target_start();
+            let target_end = spec.target_end();
+            let total_seq = spec.total_seq_len();
+            let mut segs = Vec::with_capacity(3);
 
-        let mut zero_h = nn::contiguous(ctx, &hidden.narrow(1, split_idx, seq - split_idx)?)?;
-        let zero_r = nn::contiguous(ctx, &residual.narrow(1, split_idx, seq - split_idx)?)?;
-        nn::gate_residual_in_place(ctx, &mut zero_h, &zero_r, Some(gate_zero))?;
-
-        let merged = nn::cat(ctx, &[&main_h, &zero_h], 1)?;
-        nn::copy_into(ctx, &merged, hidden)
-    }
-
-    /// Execute one Krea 2 DiT block in-place on `hidden` (`[B, S_total, D]`), wrapped in a lexical
-    /// scratch scope so `StepGraph` cursor alignment (`cursor_end == cursor_start`) always holds.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        hidden: &mut Tensor,
-        temb_mod: &Tensor,
-        rope: &RopeTable,
-        row_bias: Option<&Tensor>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        self.forward_in_place_ex(
-            ctx,
-            hidden,
-            temb_mod,
-            None,
-            rope,
-            row_bias,
-            &[],
-            layer_idx,
-            step_idx,
-            total_steps,
-        )
-    }
-
-    /// Extended Krea 2 DiT block execution supporting segmented 1D [`Krea2RowBiasSegment`] attention
-    /// bias (`ref_boost` / isolated `after` tokens) and optional split `t = 0.0` adaLN modulation
-    /// for ai-toolkit `after` tokens starting at `split_idx`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_in_place_ex(
-        &self,
-        ctx: &StepCtx,
-        hidden: &mut Tensor,
-        temb_mod: &Tensor,
-        split_zero_mod: Option<(usize, &Tensor)>,
-        rope: &RopeTable,
-        row_bias: Option<&Tensor>,
-        bias_segments: &[Krea2RowBiasSegment],
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        let batch = hidden.dim(0)?;
-        let seq = hidden.dim(1)?;
-        ctx.scope(|s| {
-            let [prescale, preshift, pregate, postscale, postshift, postgate] =
-                self.unpack_modulation(s, temb_mod, batch)?;
-
-            if let Some((split_idx, temb_mod_zero)) = split_zero_mod
-                && split_idx > 0
-                && split_idx < seq
-            {
-                let [
-                    z_prescale,
-                    z_preshift,
-                    z_pregate,
-                    z_postscale,
-                    z_postshift,
-                    z_postgate,
-                ] = self.unpack_modulation(s, temb_mod_zero, batch)?;
-
-                let h1 = Self::apply_split_adaln(
-                    s,
-                    &self.norm1,
-                    hidden,
-                    split_idx,
-                    &preshift,
-                    &prescale,
-                    &z_preshift,
-                    &z_prescale,
-                )?;
-                let attn_out = self.attn.forward_with_segments(
-                    s,
-                    &h1,
-                    Some(rope),
-                    row_bias,
-                    bias_segments,
-                    layer_idx,
-                    step_idx,
-                    total_steps,
-                )?;
-                Self::apply_split_gate_residual_in_place(
-                    s,
-                    hidden,
-                    &attn_out,
-                    split_idx,
-                    &pregate,
-                    &z_pregate,
-                )?;
-
-                let h2 = Self::apply_split_adaln(
-                    s,
-                    &self.norm2,
-                    hidden,
-                    split_idx,
-                    &postshift,
-                    &postscale,
-                    &z_postshift,
-                    &z_postscale,
-                )?;
-                let ff_out = self.ff.forward(s, &h2)?;
-                Self::apply_split_gate_residual_in_place(
-                    s,
-                    hidden,
-                    &ff_out,
-                    split_idx,
-                    &postgate,
-                    &z_postgate,
-                )
+            if spec.target_boosts.is_empty() {
+                // Only `isolate_after_refs` is active: `[0..target_end]` attends to all keys,
+                // `[target_end..total_seq]` attends strictly among itself.
+                let q_main = attn.slice(q, 1, 0, target_end)?;
+                segs.push(attn.attention(q_main, k_exp, v_exp, dense_params.clone())?);
             } else {
-                // Attention sub-block: `h += pregate * attn((1 + prescale) * norm1(h) + preshift)`
-                let h1 = self.norm1.forward_adaln(s, hidden, &preshift, &prescale)?;
-                let attn_out = self.attn.forward_with_segments(
-                    s,
-                    &h1,
-                    Some(rope),
-                    row_bias,
-                    bias_segments,
-                    layer_idx,
-                    step_idx,
-                    total_steps,
-                )?;
-                nn::gate_residual_in_place(s, hidden, &attn_out, Some(&pregate))?;
-
-                // SwiGLU FFN sub-block: `h += postgate * ff((1 + postscale) * norm2(h) + postshift)`
-                let h2 = self.norm2.forward_adaln(s, hidden, &postshift, &postscale)?;
-                let ff_out = self.ff.forward(s, &h2)?;
-                nn::gate_residual_in_place(s, hidden, &ff_out, Some(&postgate))
+                if target_start > 0 {
+                    let q_pre = attn.slice(q, 1, 0, target_start)?;
+                    segs.push(attn.attention(q_pre, k_exp, v_exp, dense_params.clone())?);
+                }
+                let q_tgt = attn.slice(q, 1, target_start, spec.img_tokens)?;
+                let out_tgt = if spec.boosts_are_exact_small_ints() {
+                    // Exact FlashAttention identity: duplicating boosted KV spans `(boost - 1)`
+                    // extra times multiplies their softmax weights by `boost` (`+ln(boost)` logits)!
+                    let mut k_parts = vec![k_exp];
+                    let mut v_parts = vec![v_exp];
+                    for &(ks, ke, bits) in &spec.target_boosts {
+                        let extra = (f32::from_bits(bits).round() as usize).saturating_sub(1);
+                        let ks_slice = attn.slice(k_exp, 1, ks, ke - ks)?;
+                        let vs_slice = attn.slice(v_exp, 1, ks, ke - ks)?;
+                        for _ in 0..extra {
+                            k_parts.push(ks_slice);
+                            v_parts.push(vs_slice);
+                        }
+                    }
+                    let k_boosted = attn.concat(&k_parts, 1)?;
+                    let v_boosted = attn.concat(&v_parts, 1)?;
+                    attn.attention(q_tgt, k_boosted, v_boosted, dense_params.clone())?
+                } else {
+                    let bias_1d = target_row_bias.expect("non-integer boost requires target_row_bias");
+                    biased_sdpa_f32(attn, q_tgt, k_exp, v_exp, bias_1d, head_dim)?
+                };
+                segs.push(out_tgt);
             }
-        })
-    }
-}
 
-/// Upload a 1D F32 slice into the deterministic scratch arena (`StorageRef::Scratch`) so CUDA
-/// `StepGraph` replay always binds the exact same scratch-arena VA across steps (never a transient
-/// `StorageRef::Persistent` device buffer that would be freed at step end).
-fn upload_f32_to_scratch(ctx: &StepCtx, vals: &[f32]) -> Result<Tensor> {
-    let mut buf = ctx.alloc([vals.len()], DType::F32)?;
-    let host = Tensor::from_host_f32(vals, [vals.len()])?;
-    nn::copy_into(ctx, &host, &mut buf)?;
-    Ok(buf)
-}
-
-/// Build memory-efficient segmented 1D `[total_seq]` attention logit biases matching
-/// `krea_2/model.py::RowBias`:
-/// - Target query rows receive `+ln(boost)` over each boosted reference's keys (`ref_boost = 2.0`
-///   for Identity Edit person references).
-/// - Isolated `after` query rows receive `-inf` over `[0 .. target_end]` so they attend only among
-///   themselves (ai-toolkit `kv_cache`).
-/// - Adjacent unbiased query ranges are merged into a single `None` segment; returns empty when no
-///   boost or isolation is active.
-/// - Every `bias_1d` tensor is allocated in `StorageRef::Scratch` (never `StorageRef::Persistent`)
-///   for CUDA `StepGraph` VA stability across steps.
-pub(crate) fn build_branch_bias_segments(
-    ctx: &StepCtx,
-    text_seq_len: usize,
-    img_seq_len: usize,
-    specs: &[Krea2RefSpec],
-    isolate_after_refs: bool,
-) -> Result<Vec<Krea2RowBiasSegment>> {
-    let mut at = text_seq_len;
-    let mut boosts: Vec<(usize, usize, f32)> = Vec::with_capacity(specs.len());
-    for spec in specs.iter().filter(|s| s.before_target) {
-        let n = spec.tokens()?;
-        boosts.push((at, at + n, spec.boost));
-        at += n;
-    }
-    let target_start = at;
-    let target_end = target_start + img_seq_len;
-    at = target_end;
-    let mut has_after = false;
-    for spec in specs.iter().filter(|s| !s.before_target) {
-        has_after = true;
-        let n = spec.tokens()?;
-        boosts.push((at, at + n, spec.boost));
-        at += n;
-    }
-    let total_seq = at;
-
-    let isolated = isolate_after_refs && has_after;
-    let has_boost = boosts.iter().any(|&(_, _, b)| (b - 1.0).abs() > 1e-6);
-    if !isolated && !has_boost {
-        return Ok(Vec::new());
-    }
-
-    let boosted = if has_boost {
-        let mut vals = vec![0.0f32; total_seq];
-        for (start, end, boost) in &boosts {
-            if (boost - 1.0).abs() > 1e-6 {
-                let log_b = boost.max(1e-4).ln();
-                for v in &mut vals[*start..*end] {
-                    *v = log_b;
+            if target_end < total_seq {
+                let after_len = total_seq - target_end;
+                let q_after = attn.slice(q, 1, target_end, after_len)?;
+                if spec.isolate_after_refs {
+                    let k_after = attn.slice(k_exp, 1, target_end, after_len)?;
+                    let v_after = attn.slice(v_exp, 1, target_end, after_len)?;
+                    segs.push(attn.attention(q_after, k_after, v_after, dense_params)?);
+                } else {
+                    segs.push(attn.attention(q_after, k_exp, v_exp, dense_params)?);
                 }
             }
+            if segs.len() == 1 {
+                segs[0]
+            } else {
+                attn.concat(&segs, 1)?
+            }
         }
-        Some(upload_f32_to_scratch(ctx, &vals)?)
-    } else {
-        None
+        _ => attn.attention(q, k_exp, v_exp, dense_params)?,
     };
 
-    let blind = if isolated {
-        let mut vals = vec![0.0f32; total_seq];
-        for v in &mut vals[..target_end] {
-            *v = f32::NEG_INFINITY;
-        }
-        Some(upload_f32_to_scratch(ctx, &vals)?)
+    let attn_flat = attn.reshape(attended, [b, seq, dim])?;
+    let gated = attn.mul(attn_flat, attn.sigmoid(gate)?)?;
+    attn.sub("to_out").linear("0", gated, dim)
+}
+
+fn krea2_swiglu<'p>(ff: &Net<'p>, x: Value<'p>, dim: usize, intermediate: usize) -> AuthorResult<Value<'p>> {
+    let g = ff.linear("gate", x, intermediate)?;
+    let u = ff.linear("up", x, intermediate)?;
+    let act = ff.silu_mul(g, u)?;
+    ff.linear("down", act, dim)
+}
+
+fn krea2_text_fusion_block<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    cfg: &Krea2Config,
+) -> AuthorResult<Value<'p>> {
+    let n1 = zero_centered_rms_norm(blk, "norm1", x, cfg.eps)?;
+    let a = krea2_attention(
+        &blk.sub("attn"),
+        n1,
+        None,
+        None,
+        None,
+        cfg.text_dim,
+        cfg.text_num_heads,
+        cfg.text_num_kv_heads,
+        cfg.text_head_dim(),
+        cfg.eps,
+        cfg.rope_theta as f32,
+    )?;
+    let h = blk.add(x, a)?;
+    let n2 = zero_centered_rms_norm(blk, "norm2", h, cfg.eps)?;
+    let f = krea2_swiglu(&blk.sub("ff"), n2, cfg.text_dim, cfg.text_intermediate)?;
+    blk.add(h, f)
+}
+
+/// Step-invariant Krea 2 `text_fusion` + `txt_in` forward:
+/// `[1, S_txt, text_num_layers, text_dim] -> [1, S_txt, dim]`.
+pub fn krea2_text_fusion_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Krea2Config,
+    encoder_hidden_states: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(encoder_hidden_states)?;
+    let (b, seq_len, layers, tdim) = (shape[0], shape[1], shape[2], shape[3]);
+    let tf = net.sub("text_fusion");
+
+    // 1. Per-token layerwise fusion across the tapped Qwen3-VL layer axis.
+    let mut lw = tf.reshape(encoder_hidden_states, [b * seq_len, layers, tdim])?;
+    for i in 0..cfg.num_layerwise_text_blocks {
+        lw = krea2_text_fusion_block(&tf.sub(format!("layerwise_blocks.{i}")), lw, cfg)?;
+    }
+
+    // 2. Collapse tapped-layer axis via zero-bias `projector [1, text_num_layers]`.
+    let lw_4d = tf.reshape(lw, [b, seq_len, layers, tdim])?;
+    let lw_perm = tf.permute(lw_4d, &[0, 1, 3, 2])?;
+    let proj = tf.linear("projector", lw_perm, 1)?;
+    let mut refined = tf.reshape(proj, [b, seq_len, tdim])?;
+
+    // 3. Sequence-level refiner blocks across `S_txt`.
+    for i in 0..cfg.num_refiner_text_blocks {
+        refined = krea2_text_fusion_block(&tf.sub(format!("refiner_blocks.{i}")), refined, cfg)?;
+    }
+
+    // 4. `txt_in` projection (`zero_centered_rms_norm -> linear_1 -> gelu_tanh -> linear_2`).
+    let txt_in = net.sub("txt_in");
+    let n = zero_centered_rms_norm(&txt_in, "norm", refined, cfg.eps)?;
+    let h1 = txt_in.linear_bias("linear_1", n, cfg.dim)?;
+    let act = txt_in.gelu(h1)?;
+    txt_in.linear_bias("linear_2", act, cfg.dim)
+}
+
+struct BlockMod6<'p> {
+    prescale: Value<'p>,
+    preshift: Value<'p>,
+    pregate: Value<'p>,
+    postscale: Value<'p>,
+    postshift: Value<'p>,
+    postgate: Value<'p>,
+}
+
+fn unpack_block_mod6<'p>(
+    blk: &Net<'p>,
+    temb_mod: Value<'p>,
+    table: Value<'p>,
+) -> AuthorResult<BlockMod6<'p>> {
+    let m = blk.add(temb_mod, table)?;
+    Ok(BlockMod6 {
+        prescale: blk.slice(m, 0, 0, 1)?,
+        preshift: blk.slice(m, 0, 1, 1)?,
+        pregate: blk.slice(m, 0, 2, 1)?,
+        postscale: blk.slice(m, 0, 3, 1)?,
+        postshift: blk.slice(m, 0, 4, 1)?,
+        postgate: blk.slice(m, 0, 5, 1)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_zero_adaln<'p>(
+    blk: &Net<'p>,
+    norm_name: &str,
+    hidden: Value<'p>,
+    split_idx: usize,
+    shift_main: Value<'p>,
+    scale_main: Value<'p>,
+    shift_zero: Value<'p>,
+    scale_zero: Value<'p>,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let seq = blk.shape(hidden)?[1];
+    let normed = zero_centered_rms_norm(blk, norm_name, hidden, eps)?;
+    let main_n = blk.slice(normed, 1, 0, split_idx)?;
+    let zero_n = blk.slice(normed, 1, split_idx, seq - split_idx)?;
+    let main_m = add_last_dim(blk, blk.add(main_n, mul_last_dim(blk, main_n, scale_main)?)?, shift_main)?;
+    let zero_m = add_last_dim(blk, blk.add(zero_n, mul_last_dim(blk, zero_n, scale_zero)?)?, shift_zero)?;
+    blk.concat(&[main_m, zero_m], 1)
+}
+
+fn split_zero_gate_add<'p>(
+    blk: &Net<'p>,
+    hidden: Value<'p>,
+    residual: Value<'p>,
+    split_idx: usize,
+    gate_main: Value<'p>,
+    gate_zero: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let seq = blk.shape(hidden)?[1];
+    let main_h = blk.slice(hidden, 1, 0, split_idx)?;
+    let zero_h = blk.slice(hidden, 1, split_idx, seq - split_idx)?;
+    let main_r = blk.slice(residual, 1, 0, split_idx)?;
+    let zero_r = blk.slice(residual, 1, split_idx, seq - split_idx)?;
+    let main_out = blk.add(main_h, mul_last_dim(blk, main_r, gate_main)?)?;
+    let zero_out = blk.add(zero_h, mul_last_dim(blk, zero_r, gate_zero)?)?;
+    blk.concat(&[main_out, zero_out], 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn krea2_dit_block<'p>(
+    blk: &Net<'p>,
+    hidden: Value<'p>,
+    temb_mod: Value<'p>,
+    temb_mod_zero: Option<Value<'p>>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    spec: &Krea2StepSpec,
+    target_row_bias: Option<Value<'p>>,
+    cfg: &Krea2Config,
+) -> AuthorResult<Value<'p>> {
+    let dtype = blk.dtype(hidden)?;
+    let table = blk.weight_tensor("scale_shift_table", &[6, cfg.dim], dtype)?;
+    let m = unpack_block_mod6(blk, temb_mod, table)?;
+    let split_idx = spec.target_end();
+    let total_seq = spec.total_seq_len();
+
+    if let Some(t0_mod) = temb_mod_zero
+        && split_idx > 0
+        && split_idx < total_seq
+    {
+        let zm = unpack_block_mod6(blk, t0_mod, table)?;
+        let h1 = split_zero_adaln(
+            blk, "norm1", hidden, split_idx, m.preshift, m.prescale, zm.preshift, zm.prescale, cfg.eps,
+        )?;
+        let attn_out = krea2_attention(
+            &blk.sub("attn"), h1, Some((cos, sin)), Some(spec), target_row_bias,
+            cfg.dim, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.eps, cfg.rope_theta as f32,
+        )?;
+        let mid = split_zero_gate_add(blk, hidden, attn_out, split_idx, m.pregate, zm.pregate)?;
+        let h2 = split_zero_adaln(
+            blk, "norm2", mid, split_idx, m.postshift, m.postscale, zm.postshift, zm.postscale, cfg.eps,
+        )?;
+        let ff_out = krea2_swiglu(&blk.sub("ff"), h2, cfg.dim, cfg.intermediate)?;
+        split_zero_gate_add(blk, mid, ff_out, split_idx, m.postgate, zm.postgate)
     } else {
-        None
+        let h1 = zero_centered_rmsnorm_adaln(blk, "norm1", hidden, m.preshift, m.prescale, cfg.eps)?;
+        let attn_out = krea2_attention(
+            &blk.sub("attn"), h1, Some((cos, sin)), Some(spec), target_row_bias,
+            cfg.dim, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.eps, cfg.rope_theta as f32,
+        )?;
+        let mid = blk.add(hidden, mul_last_dim(blk, attn_out, m.pregate)?)?;
+        let h2 = zero_centered_rmsnorm_adaln(blk, "norm2", mid, m.postshift, m.postscale, cfg.eps)?;
+        let ff_out = krea2_swiglu(&blk.sub("ff"), h2, cfg.dim, cfg.intermediate)?;
+        blk.add(mid, mul_last_dim(blk, ff_out, m.postgate)?)
+    }
+}
+
+fn embed_krea2_timestep<'p>(
+    net: &Net<'p>,
+    t_sin: Value<'p>,
+    dim: usize,
+) -> AuthorResult<(Value<'p>, Value<'p>)> {
+    let te = net.sub("time_embed");
+    let h1 = te.linear_bias("linear_1", t_sin, dim)?;
+    let temb = te.linear_bias("linear_2", te.gelu(h1)?, dim)?;
+    let temb_mod_3d = net.linear_bias("time_mod_proj", net.gelu(temb)?, 6 * dim)?;
+    let temb_mod = net.reshape(temb_mod_3d, [6, dim])?;
+    Ok((temb, temb_mod))
+}
+
+/// Per-step Krea 2 DiT forward pass using pre-fused text `[1, S_txt, dim]` and precomputed 3D RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn krea2_step_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Krea2Config,
+    spec: &Krea2StepSpec,
+    latent: Value<'p>,
+    fused_text: Value<'p>,
+    t_sin: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    t_zero_sin: Option<Value<'p>>,
+    channel_control: Option<Value<'p>>,
+    ref_latents: Option<Value<'p>>,
+    target_row_bias: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let d = cfg.dim;
+    let dtype = net.dtype(latent)?;
+
+    // 1. Timestep embedding & 6-param modulation.
+    let (temb, temb_mod) = embed_krea2_timestep(net, t_sin, d)?;
+    let temb_mod_zero = match t_zero_sin {
+        Some(t0) => Some(embed_krea2_timestep(net, t0, d)?.1),
+        None => None,
     };
 
-    let raw = [
-        (0usize, target_start, None),
-        (target_start, target_end, boosted),
-        (target_end, total_seq, blind),
+    // 2. Target image projection (`img_in` or widened `override:img_in.modules_to_save`).
+    let img_proj = if spec.control_in_channels.is_some() {
+        let img_in_val = match channel_control {
+            Some(ctrl) => net.concat(&[latent, ctrl], 2)?,
+            None => latent,
+        };
+        net.slot("override")?
+            .sub("img_in")
+            .linear_bias("modules_to_save", img_in_val, d)?
+    } else {
+        net.linear_bias("img_in", latent, d)?
+    };
+
+    // 3. Optional reference latents projected with base `img_in`, split into `before` / `after`.
+    let (before_proj, after_proj) = match ref_latents {
+        Some(rl) => {
+            let rp = net.linear_bias("img_in", rl, d)?;
+            match (spec.before_ref_tokens > 0, spec.after_ref_tokens > 0) {
+                (true, false) => (Some(rp), None),
+                (false, true) => (None, Some(rp)),
+                (true, true) => (
+                    Some(net.slice(rp, 1, 0, spec.before_ref_tokens)?),
+                    Some(net.slice(rp, 1, spec.before_ref_tokens, spec.after_ref_tokens)?),
+                ),
+                (false, false) => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
+    // 4. Single-stream sequence `[text | before_refs? | target | after_refs?]`.
+    let mut parts = Vec::with_capacity(4);
+    parts.push(fused_text);
+    if let Some(bp) = before_proj {
+        parts.push(bp);
+    }
+    parts.push(img_proj);
+    if let Some(ap) = after_proj {
+        parts.push(ap);
+    }
+    let mut hidden = net.concat(&parts, 1)?;
+
+    // 5. 28 streamed GQA gated DiT blocks (`transformer_blocks.0..27`).
+    for idx in 0..cfg.num_layers {
+        hidden = net.block(idx, "transformer_blocks", |blk| {
+            krea2_dit_block(blk, hidden, temb_mod, temb_mod_zero, cos, sin, spec, target_row_bias, cfg)
+        })?;
+    }
+
+    // 6. Final layer on target image tokens (`scale = row 0`, `shift = row 1`).
+    let img_hidden = net.slice(hidden, 1, spec.target_start(), spec.img_tokens)?;
+    let fl = net.sub("final_layer");
+    let fl_table = fl.weight_tensor("scale_shift_table", &[2, d], dtype)?;
+    let temb_row = fl.reshape(temb, [1, d])?;
+    let fl_mod = fl.add(fl.concat(&[temb_row, temb_row], 0)?, fl_table)?;
+    let fl_scale = fl.slice(fl_mod, 0, 0, 1)?;
+    let fl_shift = fl.slice(fl_mod, 0, 1, 1)?;
+    let modulated = zero_centered_rmsnorm_adaln(&fl, "norm", img_hidden, fl_shift, fl_scale, cfg.eps)?;
+    fl.linear_bias("linear", modulated, cfg.out_channels)
+}
+
+/// Complete single-recording Krea 2 forward (`text_fusion` + `txt_in` + `krea2_step_forward`),
+/// used for single-source 430-tensor manifest derivation and end-to-end parity verification.
+#[allow(clippy::too_many_arguments)]
+pub fn krea2_full_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Krea2Config,
+    spec: &Krea2StepSpec,
+    latent: Value<'p>,
+    encoder_hidden_states: Value<'p>,
+    t_sin: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    t_zero_sin: Option<Value<'p>>,
+    channel_control: Option<Value<'p>>,
+    ref_latents: Option<Value<'p>>,
+    target_row_bias: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let fused_text = krea2_text_fusion_forward(net, cfg, encoder_hidden_states)?;
+    krea2_step_forward(
+        net, cfg, spec, latent, fused_text, t_sin, cos, sin, t_zero_sin, channel_control,
+        ref_latents, target_row_bias,
+    )
+}
+
+// ============================================================================
+// Graph Recorders, Single-Source 430-Tensor Manifest Derivation & Synthetics
+// ============================================================================
+
+/// Record [`krea2_text_fusion_forward`] into an immutable [`OpGraph`].
+pub fn record_krea2_text_fusion_graph(
+    cfg: &Krea2Config,
+    text_tokens: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [(
+        "encoder_hidden_states",
+        TensorDesc::contiguous(vec![1, text_tokens, cfg.text_num_layers, cfg.text_dim], dtype),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        krea2_text_fusion_forward(net, cfg, ins[0])
+    })
+}
+
+/// Record [`krea2_step_forward`] into an immutable [`OpGraph`].
+pub fn record_krea2_step_graph(
+    cfg: &Krea2Config,
+    spec: &Krea2StepSpec,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let lat_c = if spec.channel_control_channels > 0 {
+        cfg.in_channels
+    } else {
+        spec.control_in_channels.unwrap_or(cfg.in_channels)
+    };
+    let (total_seq, half_hd) = (spec.total_seq_len(), cfg.head_dim / 2);
+    let mut descs = vec![
+        ("latent", TensorDesc::contiguous(vec![1, spec.img_tokens, lat_c], dtype)),
+        ("fused_text", TensorDesc::contiguous(vec![1, spec.text_tokens, cfg.dim], dtype)),
+        ("t_sin", TensorDesc::contiguous(vec![1, 1, cfg.timestep_embed_dim], dtype)),
+        ("cos", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
     ];
-    let mut merged: Vec<Krea2RowBiasSegment> = Vec::with_capacity(3);
-    for (q_start, q_end, bias_1d) in raw {
-        if q_end <= q_start {
-            continue;
-        }
-        if bias_1d.is_none()
-            && let Some(prev) = merged.last_mut()
-            && prev.bias_1d.is_none()
-        {
-            prev.q_end = q_end;
-            continue;
-        }
-        merged.push(Krea2RowBiasSegment {
-            q_start,
-            q_end,
-            bias_1d,
-        });
+    if spec.after_refs_zero_timestep {
+        descs.push(("t_zero_sin", TensorDesc::contiguous(vec![1, 1, cfg.timestep_embed_dim], dtype)));
     }
-    Ok(merged)
-}
-
-/// Complete 430-tensor `Krea2Transformer2DModel` (`1` pinned shared group + `28` streamed blocks
-/// + optional `img_in.modules_to_save` control override).
-pub struct Krea2Transformer2DModel {
-    pub config: Krea2Config,
-    pub pinned: PinnedModule<Krea2Pinned>,
-    pub blocks: StreamedBlocks<Krea2TransformerBlock>,
-    pub img_in_override: Option<PinnedModule<Krea2ImgInOverride>>,
-    /// Dominant weight quantization lane observed at load time (used for attention policy).
-    pub dominant_lane: strassen::QuantLane,
-}
-
-impl Krea2Transformer2DModel {
-    /// Load (or dry-run manifest) all 430 canonical Krea 2 transformer tensors via [`WeightLoader`].
-    pub fn load(config: &Krea2Config, loader: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let d = config.dim;
-        let eps = config.eps;
-
-        let pinned = loader.pinned_group("pinned_shared", |g| {
-            Ok(Krea2Pinned {
-                img_in: g.linear_bias_no_quant("img_in", config.in_channels, d)?,
-                time_embed: Krea2TimestepEmbedding::load(
-                    &g.pp("time_embed"),
-                    config.timestep_embed_dim,
-                    d,
-                )?,
-                time_mod_proj: g.linear_bias_no_quant("time_mod_proj", d, 6 * d)?,
-                text_fusion: Krea2TextFusion::load(&g.pp("text_fusion"), config)?,
-                txt_in: Krea2TextProjection::load(&g.pp("txt_in"), config.text_dim, d, eps)?,
-                final_layer: Krea2FinalLayer::load(
-                    &g.pp("final_layer"),
-                    d,
-                    config.out_channels,
-                    eps,
-                )?,
-            })
-        })?;
-
-        let blocks = loader.streamed_blocks(
-            config.num_layers,
-            |i| format!("transformer_blocks.{i}"),
-            |i, g| Krea2TransformerBlock::load(&g.pp(format!("transformer_blocks.{i}")), config),
-        )?;
-
-        Ok(Self {
-            config: config.clone(),
-            pinned,
-            blocks,
-            img_in_override: None,
-            dominant_lane: loader.dominant_lane(),
-        })
+    if spec.channel_control_channels > 0 {
+        descs.push((
+            "channel_control",
+            TensorDesc::contiguous(vec![1, spec.img_tokens, spec.channel_control_channels], dtype),
+        ));
+    }
+    let total_refs = spec.total_ref_tokens();
+    if total_refs > 0 {
+        descs.push(("ref_latents", TensorDesc::contiguous(vec![1, total_refs, cfg.in_channels], dtype)));
+    }
+    if spec.needs_target_row_bias_input() {
+        descs.push(("target_row_bias", TensorDesc::contiguous(vec![1, 1, 1, total_seq], DType::F32)));
     }
 
-    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
-    pub fn suspend_vmm_plans(&mut self) {
-        self.blocks.deactivate_plan();
-    }
-
-    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
-    pub fn resume_vmm_plans(
-        &mut self,
-        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
-        allow_plan_activate: bool,
-    ) -> Result<()> {
-        self.blocks.resume_plan(loras, allow_plan_activate)
-    }
-
-    /// Attach a widened `img_in.modules_to_save` control override (e.g. `depth` `[6144, 128]`).
-    pub fn with_img_in_override(
-        mut self,
-        override_mod: PinnedModule<Krea2ImgInOverride>,
-    ) -> Result<Self> {
-        self.set_img_in_override(Some(override_mod))?;
-        Ok(self)
-    }
-
-    /// Replace or clear the active `img_in.modules_to_save` control override.
-    pub fn set_img_in_override(
-        &mut self,
-        override_mod: Option<PinnedModule<Krea2ImgInOverride>>,
-    ) -> Result<()> {
-        if let Some(ref ov) = override_mod
-            && ov.linear.out_features != self.config.dim
-        {
-            return Err(Error::Config(format!(
-                "img_in.modules_to_save out_features ({}) != model dim ({})",
-                ov.linear.out_features, self.config.dim
-            )));
-        }
-        self.img_in_override = override_mod;
-        Ok(())
-    }
-
-    /// Run step-invariant `text_fusion` followed by `txt_in` on tapped Qwen3-VL-4B states
-    /// `[B, S_txt, text_num_layers, text_dim] -> [B, S_txt, dim]`.
-    pub fn fuse_text(
-        &self,
-        ctx: &StepCtx,
-        encoder_hidden_states: &Tensor,
-        text_row_bias: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        self.pinned.with_pinned(ctx, |p| {
-            let (b, seq_len) = (encoder_hidden_states.dim(0)?, encoder_hidden_states.dim(1)?);
-            ctx.scoped_out([b, seq_len, self.config.dim], encoder_hidden_states.dtype(), |s, out| {
-                let fused = p.text_fusion.forward(s, encoder_hidden_states, text_row_bias)?;
-                let projected = p.txt_in.forward(s, &fused)?;
-                nn::copy_into(s, &projected, out)
-            })
-        })
-    }
-
-    /// Compute the full `StepGraph` geometry hash covering scratch arena identity, batch,
-    /// positive/negative sequence lengths, channel mode, built-in adapter mode,
-    /// `img_in.modules_to_save`, `row_bias` / `neg_row_bias` shapes, and active `LoraSet`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compute_geometry_hash(
-        &self,
-        ctx: &StepCtx,
-        batch: usize,
-        text_seq_len: usize,
-        neg_text_seq_len: usize,
-        img_seq_len: usize,
-        ref_seq_len: usize,
-        eff_in_channels: usize,
-        cond: &Krea2ForwardConditioning<'_>,
-        effective_neg_row_bias: Option<&Tensor>,
-    ) -> u64 {
-        let ov_channels = self
-            .img_in_override
-            .as_ref()
-            .map_or(0, |ov| ov.control_in_channels);
-        let ov_adapter = self
-            .img_in_override
-            .as_ref()
-            .map_or(0, |ov| ov.adapter.mode_id());
-        let attn_fp = {
-            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-            let repr = format!("{:?}", ctx.attn_policy());
-            let mut h = FNV_OFFSET;
-            for &b in repr.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(FNV_PRIME);
-            }
-            h
-        };
-        let lora_fp = ctx.loras().fingerprint();
-        let arena_id = ctx.scratch().arena_id();
-        let resolved_specs = cond.resolved_ref_specs();
-        let mut dims = Vec::with_capacity(40 + resolved_specs.len() * 7);
-        dims.extend_from_slice(&[
-            (arena_id & 0xffff_ffff) as usize,
-            (arena_id >> 32) as usize,
-            batch,
-            text_seq_len,
-            neg_text_seq_len,
-            img_seq_len,
-            ref_seq_len,
-            self.config.dim,
-            eff_in_channels,
-            cond.mode.mode_id(),
-            usize::from(cond.channel_control.is_some()),
-            usize::from(cond.isolate_after_refs),
-            usize::from(cond.after_refs_zero_timestep),
-            ov_channels,
-            ov_adapter,
-            ctx.loras().len(),
-            (lora_fp & 0xffff_ffff) as usize,
-            (lora_fp >> 32) as usize,
-            (attn_fp & 0xffff_ffff) as usize,
-            (attn_fp >> 32) as usize,
-            resolved_specs.len(),
-        ]);
-        for spec in &resolved_specs {
-            let (gh, gw, fb, orb, ocb, before, bb) = spec.cache_key();
-            dims.extend_from_slice(&[
-                gh,
-                gw,
-                fb as usize,
-                orb as usize,
-                ocb as usize,
-                usize::from(before),
-                bb as usize,
-            ]);
-        }
-        match cond.row_bias {
-            Some(rb) => {
-                let fp = rb.storage_va_fingerprint();
-                dims.push(1);
-                dims.push((fp & 0xffff_ffff) as usize);
-                dims.push((fp >> 32) as usize);
-                dims.push(rb.ndim());
-                dims.extend_from_slice(rb.shape());
-            }
-            None => dims.push(0),
-        }
-        match effective_neg_row_bias {
-            Some(nrb) => {
-                let fp = nrb.storage_va_fingerprint();
-                dims.push(1);
-                dims.push((fp & 0xffff_ffff) as usize);
-                dims.push((fp >> 32) as usize);
-                dims.push(nrb.ndim());
-                dims.extend_from_slice(nrb.shape());
-            }
-            None => dims.push(0),
-        }
-        geometry_hash(&dims)
-    }
-
-    /// Execute one DiT forward pass using pre-fused text embeddings `[B, S_txt, dim]` and a
-    /// precomputed 3D [`RopeTable`]. Returns predicted velocity `[B, S_img, out_channels]`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_fused_text(
-        &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
-        fused_text: &Tensor,
-        timesteps: &[f32],
-        rope: &RopeTable,
-        cond: &Krea2ForwardConditioning<'_>,
-        graph: Option<&mut StepGraph>,
-    ) -> Result<Tensor> {
-        latents.validate_live()?;
-        if latents.ndim() != 3 {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel expects 3D latents, got {:?}",
-                latents.shape()
-            )));
-        }
-        let mut out = ctx.alloc(
-            [latents.dim(0)?, latents.dim(1)?, self.config.out_channels],
-            latents.dtype(),
-        )?;
-        self.forward_with_fused_text_into(
-            ctx, latents, fused_text, timesteps, rope, cond, graph, &mut out,
-        )?;
-        Ok(out)
-    }
-
-    /// Execute one single-branch DiT forward pass directly into caller-provided `out`
-    /// (`[B, S_img, out_channels]`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_fused_text_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
-        fused_text: &Tensor,
-        timesteps: &[f32],
-        rope: &RopeTable,
-        cond: &Krea2ForwardConditioning<'_>,
-        graph: Option<&mut StepGraph>,
-        out: &mut Tensor,
-    ) -> Result<()> {
-        self.forward_cfg_with_fused_text_into(
-            ctx,
-            latents,
-            fused_text,
-            None,
-            timesteps,
-            rope,
-            None,
-            cond,
-            graph,
-            out,
-            None,
+    Net::record(&descs, resolver, |net, ins| {
+        let mut cursor = 5usize;
+        let t_zero = spec.after_refs_zero_timestep.then(|| { let v = ins[cursor]; cursor += 1; v });
+        let ch_ctrl = (spec.channel_control_channels > 0).then(|| { let v = ins[cursor]; cursor += 1; v });
+        let ref_lat = (total_refs > 0).then(|| { let v = ins[cursor]; cursor += 1; v });
+        let row_bias = spec.needs_target_row_bias_input().then(|| ins[cursor]);
+        krea2_step_forward(
+            net, cfg, spec, ins[0], ins[1], ins[2], ins[3], ins[4], t_zero, ch_ctrl, ref_lat, row_bias,
         )
+    })
+}
+
+/// Record [`krea2_full_forward`] into an immutable [`OpGraph`].
+pub fn record_krea2_full_graph(
+    cfg: &Krea2Config,
+    spec: &Krea2StepSpec,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let lat_c = if spec.channel_control_channels > 0 {
+        cfg.in_channels
+    } else {
+        spec.control_in_channels.unwrap_or(cfg.in_channels)
+    };
+    let (total_seq, half_hd) = (spec.total_seq_len(), cfg.head_dim / 2);
+    let mut descs = vec![
+        ("latent", TensorDesc::contiguous(vec![1, spec.img_tokens, lat_c], dtype)),
+        (
+            "encoder_hidden_states",
+            TensorDesc::contiguous(vec![1, spec.text_tokens, cfg.text_num_layers, cfg.text_dim], dtype),
+        ),
+        ("t_sin", TensorDesc::contiguous(vec![1, 1, cfg.timestep_embed_dim], dtype)),
+        ("cos", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+    ];
+    if spec.after_refs_zero_timestep {
+        descs.push(("t_zero_sin", TensorDesc::contiguous(vec![1, 1, cfg.timestep_embed_dim], dtype)));
+    }
+    if spec.channel_control_channels > 0 {
+        descs.push((
+            "channel_control",
+            TensorDesc::contiguous(vec![1, spec.img_tokens, spec.channel_control_channels], dtype),
+        ));
+    }
+    let total_refs = spec.total_ref_tokens();
+    if total_refs > 0 {
+        descs.push(("ref_latents", TensorDesc::contiguous(vec![1, total_refs, cfg.in_channels], dtype)));
+    }
+    if spec.needs_target_row_bias_input() {
+        descs.push(("target_row_bias", TensorDesc::contiguous(vec![1, 1, 1, total_seq], DType::F32)));
     }
 
-    /// Execute positive (and optional negative CFG) branches through every streamed DiT block
-    /// inside a **single** `blocks.for_each_with_geometry` pass and a **single** [`StepGraph`].
-    ///
-    /// Running both CFG branches per block inside one `StepGraph` pass avoids CUDA Graph slot
-    /// collisions on `Engine::graph_slot_for(block_id, phase_id, seg_idx)` and streams each
-    /// transformer block once per step instead of twice under CFG.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_cfg_with_fused_text_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
-        fused_pos: &Tensor,
-        fused_neg: Option<&Tensor>,
-        timesteps: &[f32],
-        rope_pos: &RopeTable,
-        rope_neg: Option<&RopeTable>,
-        cond: &Krea2ForwardConditioning<'_>,
-        graph: Option<&mut StepGraph>,
-        v_cond_out: &mut Tensor,
-        v_uncond_out: Option<&mut Tensor>,
-    ) -> Result<()> {
-        latents.validate_live()?;
-        fused_pos.validate_live()?;
-        v_cond_out.validate_live()?;
-        if latents.ndim() != 3 || fused_pos.ndim() != 3 {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel expects 3D latents and fused_text, got latents={:?}, fused_text={:?}",
-                latents.shape(),
-                fused_pos.shape()
-            )));
+    Net::record(&descs, resolver, |net, ins| {
+        let mut cursor = 5usize;
+        let t_zero = spec.after_refs_zero_timestep.then(|| { let v = ins[cursor]; cursor += 1; v });
+        let ch_ctrl = (spec.channel_control_channels > 0).then(|| { let v = ins[cursor]; cursor += 1; v });
+        let ref_lat = (total_refs > 0).then(|| { let v = ins[cursor]; cursor += 1; v });
+        let row_bias = spec.needs_target_row_bias_input().then(|| ins[cursor]);
+        krea2_full_forward(
+            net, cfg, spec, ins[0], ins[1], ins[2], ins[3], ins[4], t_zero, ch_ctrl, ref_lat, row_bias,
+        )
+    })
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
+    }
+}
+
+/// Derive exact `(ExpectedTensor, BlockGroupSpec)` (430 tensors: 66 pinned + 28 × 13 streamed)
+/// directly from ONE recording of [`krea2_full_forward`].
+pub fn derive_manifest_from_author_forward(
+    cfg: &Krea2Config,
+) -> Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
+    cfg.validate()?;
+    let spec = Krea2StepSpec::base(1, 1);
+    let graph = record_krea2_full_graph(cfg, &spec, DType::Bf16, &ManifestProbeResolver)
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+    let mut record = |key: &str, shape: Vec<u64>| {
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+            shapes.insert(key.to_owned(), shape);
         }
-        let (b, img_seq_len, lat_c) = (latents.dim(0)?, latents.dim(1)?, latents.dim(2)?);
-        let (tb, text_seq_len, td) = (fused_pos.dim(0)?, fused_pos.dim(1)?, fused_pos.dim(2)?);
-        if b == 0 || img_seq_len == 0 || text_seq_len == 0 {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel requires positive batch ({b}), img_seq_len ({img_seq_len}), and text_seq_len ({text_seq_len})"
-            )));
+    };
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Linear { in_features, out_features, weight, bias } => {
+                record(&weight.key, vec![*out_features as u64, *in_features as u64]);
+                if let Some(b) = bias {
+                    record(&b.key, vec![*out_features as u64]);
+                }
+            }
+            OpKind::WeightConst { weight } => {
+                let desc = graph.value_desc(node.outputs[0]).expect("WeightConst output desc");
+                let shape: Vec<u64> = desc.shape.iter().map(|&d| d as u64).collect();
+                record(&weight.key, shape);
+            }
+            _ => {}
         }
-        if tb != b || td != self.config.dim {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel fused_text shape {:?} incompatible with batch={b}, dim={}",
-                fused_pos.shape(),
-                self.config.dim
-            )));
-        }
-        if timesteps.len() != b {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel timesteps len {} != batch {b}",
-                timesteps.len()
-            )));
-        }
-        if latents.dtype() != fused_pos.dtype() {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel dtype mismatch: latents={}, fused_text={}",
-                latents.dtype(),
-                fused_pos.dtype()
-            )));
-        }
-        let expected_out = [b, img_seq_len, self.config.out_channels];
-        if v_cond_out.shape() != expected_out || v_cond_out.dtype() != latents.dtype() {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel out buffer {:?} ({}) != expected {expected_out:?} ({})",
-                v_cond_out.shape(),
-                v_cond_out.dtype(),
-                latents.dtype()
-            )));
-        }
+    }
 
-        let (neg_text_seq_len, effective_neg_rope, effective_neg_row_bias) = match fused_neg {
-            Some(neg) => {
-                neg.validate_live()?;
-                if neg.ndim() != 3 {
-                    return Err(Error::Config(format!(
-                        "Krea2Transformer2DModel expects 3D fused_neg, got {:?}",
-                        neg.shape()
-                    )));
-                }
-                let (nb, nseq, nd) = (neg.dim(0)?, neg.dim(1)?, neg.dim(2)?);
-                if nb != b || nseq == 0 || nd != self.config.dim || neg.dtype() != latents.dtype() {
-                    return Err(Error::Config(format!(
-                        "Krea2Transformer2DModel fused_neg shape {:?} ({}) incompatible with [B={b}, >0, D={}] ({})",
-                        neg.shape(),
-                        neg.dtype(),
-                        self.config.dim,
-                        latents.dtype()
-                    )));
-                }
-                let Some(ref u_out) = v_uncond_out else {
-                    return Err(Error::Config(
-                        "Krea2Transformer2DModel CFG negative branch requires v_uncond_out buffer"
-                            .into(),
-                    ));
-                };
-                u_out.validate_live()?;
-                if u_out.shape() != expected_out || u_out.dtype() != latents.dtype() {
-                    return Err(Error::Config(format!(
-                        "Krea2Transformer2DModel v_uncond_out {:?} ({}) != expected {expected_out:?} ({})",
-                        u_out.shape(),
-                        u_out.dtype(),
-                        latents.dtype()
-                    )));
-                }
-                let eff_neg_bias = match (cond.neg_row_bias, cond.row_bias) {
-                    (Some(nbias), _) => {
-                        nbias.validate_live()?;
-                        Some(nbias)
-                    }
-                    (None, Some(pbias)) if nseq == text_seq_len => Some(pbias),
-                    (None, Some(_)) => {
-                        return Err(Error::Config(format!(
-                            "Krea2 CFG with row_bias and mismatched text lengths (pos={text_seq_len}, neg={nseq}) requires explicit cond.neg_row_bias"
-                        )));
-                    }
-                    (None, None) => None,
-                };
-                (nseq, Some(rope_neg.unwrap_or(rope_pos)), eff_neg_bias)
-            }
-            None => (0, None, None),
-        };
-
-        // Resolve image input projection (`img_in` vs widened `img_in.modules_to_save`).
-        let (use_override, eff_in_channels) = match cond.channel_control {
-            Some(ctrl) => {
-                ctrl.validate_live()?;
-                if ctrl.ndim() != 3
-                    || ctrl.dim(0)? != b
-                    || ctrl.dim(1)? != img_seq_len
-                    || ctrl.dtype() != latents.dtype()
-                {
-                    return Err(Error::Config(format!(
-                        "Krea2 channel_control shape {:?} ({}) incompatible with latents {:?} ({})",
-                        ctrl.shape(),
-                        ctrl.dtype(),
-                        latents.shape(),
-                        latents.dtype()
-                    )));
-                }
-                if lat_c != self.config.in_channels {
-                    return Err(Error::Config(format!(
-                        "Krea2 latents channels {lat_c} != config.in_channels {}",
-                        self.config.in_channels
-                    )));
-                }
-                let ctrl_c = ctrl.dim(2)?;
-                let total_c = lat_c
-                    .checked_add(ctrl_c)
-                    .ok_or_else(|| Error::Config("channel_control channel sum overflow".into()))?;
-                let ov = self.img_in_override.as_ref().ok_or_else(|| {
-                    Error::Config(format!(
-                        "channel_control ({ctrl_c} ch) requires an attached img_in.modules_to_save override ([{}, {total_c}])",
-                        self.config.dim
-                    ))
-                })?;
-                if ov.control_in_channels != total_c {
-                    return Err(Error::Config(format!(
-                        "img_in.modules_to_save expects {} input channels, got latents ({lat_c}) + control ({ctrl_c}) = {total_c}",
-                        ov.control_in_channels
-                    )));
-                }
-                (true, total_c)
-            }
-            None => {
-                if lat_c == self.config.in_channels {
-                    (false, lat_c)
-                } else if let Some(ref ov) = self.img_in_override
-                    && lat_c == ov.control_in_channels
-                {
-                    (true, lat_c)
-                } else {
-                    return Err(Error::Config(format!(
-                        "Krea2 latents channels {lat_c} != config.in_channels {} (and does not match any attached img_in.modules_to_save override)",
-                        self.config.in_channels
-                    )));
-                }
-            }
-        };
-
-        // Validate optional sequence-concatenated reference latents and matching `ref_specs` /
-        // `ref_grid_shapes`. All `before_target` references MUST precede `after_target` references
-        // so `ref_latents` splits cleanly into `[0..before_seq_len]` and `[before_seq_len..rlen]`.
-        let specs = cond.resolved_ref_specs();
-        let (ref_seq_len, before_seq_len, after_seq_len) = if let Some(ref_lat) = cond.ref_latents {
-            ref_lat.validate_live()?;
-            if ref_lat.ndim() != 3
-                || ref_lat.dim(0)? != b
-                || ref_lat.dim(2)? != self.config.in_channels
-                || ref_lat.dtype() != latents.dtype()
-            {
-                return Err(Error::Config(format!(
-                    "Krea2 ref_latents shape {:?} ({}) incompatible with [B={b}, *, C={}] ({})",
-                    ref_lat.shape(),
-                    ref_lat.dtype(),
-                    self.config.in_channels,
-                    latents.dtype()
-                )));
-            }
-            let rlen = ref_lat.dim(1)?;
-            if rlen == 0 {
-                return Err(Error::Config(
-                    "Krea2 ref_latents sequence length must be > 0 when ref_latents is Some".into(),
-                ));
-            }
-            if specs.is_empty() {
-                return Err(Error::Config(
-                    "Krea2 ref_latents requires non-empty cond.ref_specs or cond.ref_grid_shapes summing to ref_seq_len".into(),
-                ));
-            }
-            let mut seen_after = false;
-            let mut before_total = 0usize;
-            let mut after_total = 0usize;
-            for (idx, spec) in specs.iter().enumerate() {
-                if !spec.frame.is_finite()
-                    || !spec.origin_row.is_finite()
-                    || !spec.origin_col.is_finite()
-                    || !spec.boost.is_finite()
-                    || spec.boost <= 0.0
-                {
-                    return Err(Error::Config(format!(
-                        "Krea2 ref_specs[{idx}] has non-finite coordinate or non-positive boost: {spec:?}"
-                    )));
-                }
-                let n = spec.tokens()?;
-                if spec.before_target {
-                    if seen_after {
-                        return Err(Error::Config(
-                            "Krea2 ref_specs must place all before_target specs before after_target specs"
-                                .into(),
-                        ));
-                    }
-                    before_total = before_total.checked_add(n).ok_or_else(|| {
-                        Error::Config("Krea2 before ref_specs sum overflow".into())
-                    })?;
-                } else {
-                    seen_after = true;
-                    after_total = after_total.checked_add(n).ok_or_else(|| {
-                        Error::Config("Krea2 after ref_specs sum overflow".into())
-                    })?;
-                }
-            }
-            let grid_total = before_total
-                .checked_add(after_total)
-                .ok_or_else(|| Error::Config("Krea2 ref_specs sum overflow".into()))?;
-            if grid_total != rlen {
-                return Err(Error::Config(format!(
-                    "Krea2 ref_specs total tokens ({grid_total}) != ref_latents seq_len ({rlen})"
-                )));
-            }
-            (rlen, before_total, after_total)
-        } else {
-            if !specs.is_empty() {
-                return Err(Error::Config(
-                    "Krea2 cond.ref_specs/ref_grid_shapes must be empty when cond.ref_latents is None"
-                        .into(),
-                ));
-            }
-            (0, 0, 0)
-        };
-
-        let total_pos_seq = text_seq_len + img_seq_len + ref_seq_len;
-        if rope_pos.seq_len() < total_pos_seq {
-            return Err(Error::Config(format!(
-                "Krea2 RopeTable seq_len {} < combined sequence length {total_pos_seq} (text={text_seq_len}, img={img_seq_len}, ref={ref_seq_len})",
-                rope_pos.seq_len()
-            )));
-        }
-        if let Some(r_neg) = effective_neg_rope {
-            let total_neg_seq = neg_text_seq_len + img_seq_len + ref_seq_len;
-            if r_neg.seq_len() < total_neg_seq {
-                return Err(Error::Config(format!(
-                    "Krea2 negative RopeTable seq_len {} < combined sequence length {total_neg_seq} (neg_text={neg_text_seq_len}, img={img_seq_len}, ref={ref_seq_len})",
-                    r_neg.seq_len()
-                )));
-            }
-        }
-
-        let base_geom_hash = self.compute_geometry_hash(
-            ctx,
-            b,
-            text_seq_len,
-            neg_text_seq_len,
-            img_seq_len,
-            ref_seq_len,
-            eff_in_channels,
-            cond,
-            effective_neg_row_bias,
-        );
-        // Mix persistent RoPE table VAs into the StepGraph geometry hash so a warm StepGraph can
-        // never replay freed RoPE pointers across invocations.
-        let rp_cos = rope_pos.cos().storage_va_fingerprint();
-        let rp_sin = rope_pos.sin().storage_va_fingerprint();
-        let (rn_cos, rn_sin) = effective_neg_rope.map_or((0u64, 0u64), |r| {
-            (
-                r.cos().storage_va_fingerprint(),
-                r.sin().storage_va_fingerprint(),
-            )
-        });
-        let geom_hash = geometry_hash(&[
-            (base_geom_hash & 0xffff_ffff) as usize,
-            (base_geom_hash >> 32) as usize,
-            (rp_cos & 0xffff_ffff) as usize,
-            (rp_cos >> 32) as usize,
-            (rp_sin & 0xffff_ffff) as usize,
-            (rp_sin >> 32) as usize,
-            (rn_cos & 0xffff_ffff) as usize,
-            (rn_cos >> 32) as usize,
-            (rn_sin & 0xffff_ffff) as usize,
-            (rn_sin >> 32) as usize,
-        ]);
-        let dtype = latents.dtype();
-
-        ctx.scope_mut(|s| {
-            // 1. Timestep embedding & shared 6-param modulation vector (shared across CFG branches).
-            let need_zero_mod = after_seq_len > 0 && cond.after_refs_zero_timestep;
-            let (temb, temb_mod, temb_mod_zero) = self.pinned.with_pinned(s, |p| {
-                let temb = p.time_embed.forward(s, timesteps, dtype)?;
-                let temb_act = nn::gelu_tanh(s, &temb)?;
-                let temb_mod = p.time_mod_proj.forward(s, &temb_act)?;
-                let temb_mod_zero = if need_zero_mod {
-                    let zero_ts = vec![0.0f32; b];
-                    let t0 = p.time_embed.forward(s, &zero_ts, dtype)?;
-                    let t0_act = nn::gelu_tanh(s, &t0)?;
-                    Some(p.time_mod_proj.forward(s, &t0_act)?)
-                } else {
-                    None
-                };
-                Ok((temb, temb_mod, temb_mod_zero))
-            })?;
-
-            // 2. Project image latents once (shared across CFG branches).
-            let img_proj = if use_override {
-                let ov = self
-                    .img_in_override
-                    .as_ref()
-                    .expect("validated img_in_override");
-                match cond.channel_control {
-                    Some(ctrl) => {
-                        let concat = nn::cat(s, &[latents, ctrl], -1)?;
-                        ov.with_pinned(s, |m| m.linear.forward(s, &concat))?
-                    }
-                    None => ov.with_pinned(s, |m| m.linear.forward(s, latents))?,
-                }
-            } else {
-                self.pinned.with_pinned(s, |p| p.img_in.forward(s, latents))?
-            };
-
-            let (before_proj, after_proj) = if let Some(ref_lat) = cond.ref_latents {
-                let ref_proj = self
-                    .pinned
-                    .with_pinned(s, |p| p.img_in.forward(s, ref_lat))?;
-                match (before_seq_len > 0, after_seq_len > 0) {
-                    (true, false) => (Some(ref_proj), None),
-                    (false, true) => (None, Some(ref_proj)),
-                    (true, true) => (
-                        Some(nn::contiguous(s, &ref_proj.narrow(1, 0, before_seq_len)?)?),
-                        Some(nn::contiguous(
-                            s,
-                            &ref_proj.narrow(1, before_seq_len, after_seq_len)?,
-                        )?),
-                    ),
-                    (false, false) => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            // 3. Build single-stream `[text, before_refs?, target, after_refs?]` sequence(s).
-            let mut pos_parts: Vec<&Tensor> = Vec::with_capacity(4);
-            pos_parts.push(fused_pos);
-            if let Some(ref bp) = before_proj {
-                pos_parts.push(bp);
-            }
-            pos_parts.push(&img_proj);
-            if let Some(ref ap) = after_proj {
-                pos_parts.push(ap);
-            }
-            let mut hidden_pos = nn::cat(s, &pos_parts, 1)?;
-
-            let mut hidden_neg = match fused_neg {
-                Some(f_neg) => {
-                    let mut neg_parts: Vec<&Tensor> = Vec::with_capacity(4);
-                    neg_parts.push(f_neg);
-                    if let Some(ref bp) = before_proj {
-                        neg_parts.push(bp);
-                    }
-                    neg_parts.push(&img_proj);
-                    if let Some(ref ap) = after_proj {
-                        neg_parts.push(ap);
-                    }
-                    Some(nn::cat(s, &neg_parts, 1)?)
-                }
-                None => None,
-            };
-
-            // Build segmented 1D row biases (`ref_boost` / isolated `after` tokens) when no
-            // caller-supplied explicit `row_bias` overrides them.
-            let pos_bias_segments = if cond.row_bias.is_none() {
-                build_branch_bias_segments(
-                    s,
-                    text_seq_len,
-                    img_seq_len,
-                    &specs,
-                    cond.isolate_after_refs,
-                )?
-            } else {
-                Vec::new()
-            };
-            let neg_bias_segments = if fused_neg.is_some() && effective_neg_row_bias.is_none() {
-                build_branch_bias_segments(
-                    s,
-                    neg_text_seq_len,
-                    img_seq_len,
-                    &specs,
-                    cond.isolate_after_refs,
-                )?
-            } else {
-                Vec::new()
-            };
-
-            let pos_target_start = text_seq_len + before_seq_len;
-            let neg_target_start = neg_text_seq_len + before_seq_len;
-            let pos_split_zero = temb_mod_zero
-                .as_ref()
-                .map(|z| (pos_target_start + img_seq_len, z));
-            let neg_split_zero = temb_mod_zero
-                .as_ref()
-                .map(|z| (neg_target_start + img_seq_len, z));
-
-            // 4. Stream through all 28 GQA gated DiT blocks ONCE per step (both CFG branches in turn).
-            let step_idx = cond.step_idx;
-            let total_steps = cond.total_steps.max(1);
-            let pos_row_bias = cond.row_bias;
-            self.blocks
-                .for_each_with_geometry(s, geom_hash, graph, |c, idx, blk| {
-                    blk.forward_in_place_ex(
-                        c,
-                        &mut hidden_pos,
-                        &temb_mod,
-                        pos_split_zero,
-                        rope_pos,
-                        pos_row_bias,
-                        &pos_bias_segments,
-                        idx,
-                        step_idx,
-                        total_steps,
-                    )?;
-                    if let (Some(hn), Some(r_neg)) = (hidden_neg.as_mut(), effective_neg_rope) {
-                        blk.forward_in_place_ex(
-                            c,
-                            hn,
-                            &temb_mod,
-                            neg_split_zero,
-                            r_neg,
-                            effective_neg_row_bias,
-                            &neg_bias_segments,
-                            idx,
-                            step_idx,
-                            total_steps,
-                        )?;
-                    }
-                    Ok(())
-                })?;
-
-            // 5. Slice target image tokens (`[text, before_refs, TARGET, after_refs]`) and run
-            //    `final_layer` for positive (and optional negative) branch.
-            let img_hidden_pos =
-                nn::contiguous(s, &hidden_pos.narrow(1, pos_target_start, img_seq_len)?)?;
-            let vel_pos = self
-                .pinned
-                .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_pos, &temb))?;
-            nn::copy_into(s, &vel_pos, v_cond_out)?;
-
-            if let (Some(hn), Some(u_out)) = (hidden_neg.as_ref(), v_uncond_out) {
-                let img_hidden_neg =
-                    nn::contiguous(s, &hn.narrow(1, neg_target_start, img_seq_len)?)?;
-                let vel_neg = self
-                    .pinned
-                    .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_neg, &temb))?;
-                nn::copy_into(s, &vel_neg, u_out)?;
-            }
-            Ok(())
+    let expected_tensors = keys
+        .into_iter()
+        .map(|key| ExpectedTensor {
+            shape: shapes.remove(&key).expect("shape recorded"),
+            quantizable: krea2_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            optional: false,
+            key,
         })
-    }
+        .collect();
 
-    /// End-to-end transformer forward pass from raw tapped Qwen3-VL-4B hidden states
-    /// `[B, S_txt, text_num_layers, text_dim]` and packed image latents `[B, grid_h * grid_w, C]`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward(
-        &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
-        encoder_hidden_states: &Tensor,
-        timesteps: &[f32],
-        grid_h: usize,
-        grid_w: usize,
-        cond: &Krea2ForwardConditioning<'_>,
-        graph: Option<&mut StepGraph>,
-    ) -> Result<Tensor> {
-        let img_seq_len = latents.dim(1)?;
-        let expected_img = grid_h
-            .checked_mul(grid_w)
-            .ok_or_else(|| Error::Config("grid_h * grid_w overflow".into()))?;
-        if img_seq_len != expected_img {
-            return Err(Error::Config(format!(
-                "Krea2Transformer2DModel latents seq_len {img_seq_len} != grid_h ({grid_h}) * grid_w ({grid_w}) = {expected_img}"
-            )));
-        }
-        let text_seq_len = encoder_hidden_states.dim(1)?;
-        let b = latents.dim(0)?;
-        let out_c = self.config.out_channels;
-        let dtype = latents.dtype();
-        let mut out = ctx.alloc([b, img_seq_len, out_c], dtype)?;
-        let specs = cond.resolved_ref_specs();
-        ctx.scope_mut(|s| {
-            let fused = self.fuse_text(s, encoder_hidden_states, cond.text_row_bias)?;
-            let rope = build_krea2_rope_with_specs(
-                s,
-                &self.config,
-                text_seq_len,
-                grid_h,
-                grid_w,
-                &specs,
-            )?;
-            let vel =
-                self.forward_with_fused_text(s, latents, &fused, timesteps, &rope, cond, graph)?;
-            nn::copy_into(s, &vel, &mut out)
-        })?;
-        Ok(out)
+    let mut block_groups = Vec::with_capacity(1 + graph.blocks.len());
+    block_groups.push(BlockGroupSpec {
+        name: "pinned_shared".to_owned(),
+        kind: BlockGroupKind::PinnedShared,
+        tensor_keys: graph.pinned_weights.iter().map(|w| w.key.clone()).collect(),
+        stage_only: false,
+    });
+    for blk in &graph.blocks {
+        block_groups.push(BlockGroupSpec {
+            name: blk.name.strip_prefix("model:").unwrap_or(&blk.name).to_owned(),
+            kind: BlockGroupKind::StreamedBlock,
+            tensor_keys: blk.weights.iter().map(|w| w.key.clone()).collect(),
+            stage_only: false,
+        });
     }
+    Ok((expected_tensors, block_groups))
+}
+
+/// Deterministic synthetic weight values for one declared tensor index/key.
+pub(crate) fn synthetic_tensor_values(key: &str, t_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    let is_zero_center_norm = key.contains(".norm") && key.ends_with(".weight");
+    (0..numel)
+        .map(|i| {
+            let h = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((t_idx as u64 + 1).wrapping_mul(1442695040888963407))
+                .wrapping_add((i as u64).wrapping_mul(2654435761));
+            let centered = (((h >> 16) % 199) as f32 - 99.0) * 0.0025;
+            if is_zero_center_norm {
+                centered * 0.4
+            } else {
+                centered
+            }
+        })
+        .collect()
+}
+
+/// Populate deterministic synthetic weights for [`krea2_full_forward`] into `resolver` + `backend`.
+pub fn populate_synthetic_krea2_weights(
+    cfg: &Krea2Config,
+    seed: u64,
+    dtype: DType,
+    backend: &mut LiveExecBackend,
+) -> Result<MemoryWeightResolver> {
+    let (tensors, _) = derive_manifest_from_author_forward(cfg)?;
+    let encoding = match dtype {
+        DType::F32 => WeightEncoding::F32,
+        DType::Fp16 => WeightEncoding::F16,
+        DType::Bf16 => WeightEncoding::Bf16,
+        other => return Err(Error::Config(format!("unsupported synthetic dtype {other}"))),
+    };
+    let mut resolver = MemoryWeightResolver::new();
+    for (t_idx, exp) in tensors.iter().enumerate() {
+        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        let vals = synthetic_tensor_values(&exp.key, t_idx, shape.iter().product(), seed);
+        resolver
+            .insert_shaped("model", &exp.key, shape, encoding)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let bytes = encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        backend.insert_weight_bytes("model", &exp.key, bytes);
+    }
+    Ok(resolver)
 }

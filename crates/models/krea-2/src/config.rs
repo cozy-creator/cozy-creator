@@ -1,16 +1,20 @@
-//! Krea 2 architecture configuration, checkpoint inspection, manifest bijection helper,
-//! built-in LoRA / control adapter descriptors, and [`DitArchitecture`] implementation.
+//! Krea 2 architecture configuration, checkpoint inspection, single-source manifest derivation
+//! via `strassen::author`, built-in LoRA / control adapter descriptors, `Krea2ShiftSchedule`,
+//! Krea CFG combine, and [`DitArchitecture`] implementation.
 
-use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
+use strassen_components::vae::qwen_image::{
+    QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QwenImage21Vae, QwenImage21VaeConfig,
+};
 use tensorfs::format::Component;
 
-use crate::model::Krea2Transformer2DModel;
+use crate::model::derive_manifest_from_author_forward;
 
 /// Canonical tensor count of `Krea2Transformer2DModel` (`crates/tensorfs-tools/families/krea-2.json`).
 pub const KREA2_EXPECTED_TRANSFORMER_TENSORS: usize = 430;
@@ -84,6 +88,35 @@ pub const KREA2_MAX_SIDE: u32 = 4096;
 /// Maximum allowed Krea CFG guidance scale (`packages/krea-2`).
 pub const KREA2_MAX_GUIDANCE: f32 = 20.0;
 
+/// Krea 2 default dynamic-shift base image sequence length (`256` tokens).
+pub const KREA2_BASE_IMAGE_SEQ_LEN: usize = 256;
+/// Krea 2 default dynamic-shift max image sequence length (`6400` tokens).
+pub const KREA2_MAX_IMAGE_SEQ_LEN: usize = 6400;
+/// Krea 2 default dynamic-shift base shift (`0.5`).
+pub const KREA2_BASE_SHIFT: f64 = 0.5;
+/// Krea 2 default dynamic-shift max shift (`1.15`).
+pub const KREA2_MAX_SHIFT: f64 = 1.15;
+/// Krea 2 Turbo (distilled TDM) fixed exponential shift `mu` (`1.15`).
+pub const KREA2_DISTILLED_MU: f64 = 1.15;
+
+/// Shared 194-tensor RGB 8× `AutoencoderKLQwenImage` VAE type.
+pub type Krea2Vae = QwenImage21Vae;
+
+/// Canonical 194-tensor lone-frame RGB `AutoencoderKLQwenImage` VAE configuration for Krea 2.
+pub fn krea2_vae_config() -> QwenImage21VaeConfig {
+    QwenImage21VaeConfig::qwen_image_rgb()
+}
+
+/// Krea 2 classifier-free guidance velocity combine (`packages/krea-2/krea_2/model.py::Krea2.denoise`):
+/// `v_cond + guidance * (v_cond - v_uncond)` (identity `v_cond` when `guidance == 0.0`).
+pub fn krea_cfg_combine(v_cond: &[f32], v_uncond: &[f32], guidance: f32, out: &mut [f32]) {
+    assert_eq!(v_cond.len(), v_uncond.len());
+    assert_eq!(v_cond.len(), out.len());
+    for i in 0..out.len() {
+        out[i] = v_cond[i] + guidance * (v_cond[i] - v_uncond[i]);
+    }
+}
+
 /// Krea 2 checkpoint regime (Raw vs Turbo distilled vs Custom).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -100,7 +133,7 @@ pub enum Krea2Variant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Krea2BuiltinAdapter {
-    /// Image editing LoRA (sequence-concatenated reference latents with `t >= 1` RoPE + optional `RowBias`).
+    /// Image editing LoRA (sequence-concatenated reference latents with `t >= 1` RoPE + `ref_boost`).
     Edit,
     /// Depth control LoRA (channel-concat control latent via `img_in.modules_to_save [6144, 128]`).
     Depth,
@@ -134,7 +167,7 @@ impl Krea2BuiltinAdapter {
         }
     }
 
-    /// Stable numeric discriminator included in `StepGraph` `geometry_hash`.
+    /// Stable numeric discriminator for adapter identity and cache keys.
     #[inline]
     pub const fn mode_id(self) -> usize {
         match self {
@@ -164,7 +197,7 @@ impl Krea2BuiltinAdapter {
     }
 }
 
-/// Complete architectural configuration for [`Krea2Transformer2DModel`].
+/// Complete architectural configuration for `Krea2Transformer2DModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Krea2Config {
     pub variant: Krea2Variant,
@@ -638,7 +671,8 @@ pub fn verify_manifest_bijection(
     Ok(())
 }
 
-/// Krea 2 DiT topology descriptor implementing [`DitArchitecture`] (`ModelFamily::Krea2`).
+/// Krea 2 DiT topology descriptor implementing [`DitArchitecture`] whose manifest & block groups
+/// derive directly from ONE recording of [`crate::model::krea2_full_forward`].
 #[derive(Debug, Clone)]
 pub struct Krea2Model {
     pub config: Krea2Config,
@@ -668,14 +702,6 @@ impl Krea2Model {
         })
     }
 
-    /// Single-source-of-truth weight manifest derived directly from `Krea2Transformer2DModel::load`.
-    pub fn manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        Krea2Transformer2DModel::load(&self.config, &loader)
-            .expect("validated Krea2Config manifest");
-        loader.finish_manifest()
-    }
-
     /// Estimate aligned byte footprint of one streamed `Krea2TransformerBlock` under `lane`.
     pub fn estimated_block_bytes(&self, lane: QuantLane) -> u64 {
         let num: u64 = match lane {
@@ -683,13 +709,13 @@ impl Krea2Model {
             QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
             QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
         };
-        let manifest = self.manifest();
-        manifest
-            .weights
+        let (expected, _) =
+            derive_manifest_from_author_forward(&self.config).expect("validated Krea2Config");
+        expected
             .iter()
-            .filter(|w| w.group == "transformer_blocks.0")
+            .filter(|w| w.key.starts_with("transformer_blocks.0."))
             .map(|w| {
-                let elems = w.shape.numel().unwrap_or(0) as u64;
+                let elems: u64 = w.shape.iter().product();
                 let bytes = if w.quantizable {
                     elems.saturating_mul(num).div_ceil(100)
                 } else {
@@ -702,7 +728,21 @@ impl Krea2Model {
 
     /// Total aligned BF16 byte size of the pinned shared group.
     pub fn pinned_bf16_bytes(&self) -> u64 {
-        self.manifest().pinned_bytes()
+        let (expected, groups) =
+            derive_manifest_from_author_forward(&self.config).expect("validated Krea2Config");
+        let pinned_keys: std::collections::BTreeSet<&str> = groups
+            .first()
+            .map(|g| g.tensor_keys.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        expected
+            .iter()
+            .filter(|w| pinned_keys.contains(w.key.as_str()))
+            .map(|w| {
+                let elems: u64 = w.shape.iter().product();
+                let bytes = elems.saturating_mul(2);
+                (bytes + 255) & !255
+            })
+            .sum()
     }
 }
 
@@ -727,24 +767,17 @@ impl DitArchitecture for Krea2Model {
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest().to_expected_tensors()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("validated Krea2Config")
+            .0
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.manifest().to_block_group_specs()
+        derive_manifest_from_author_forward(&self.config)
+            .expect("validated Krea2Config")
+            .1
     }
 }
-
-/// Krea 2 default dynamic-shift base image sequence length (`256` tokens).
-pub const KREA2_BASE_IMAGE_SEQ_LEN: usize = 256;
-/// Krea 2 default dynamic-shift max image sequence length (`6400` tokens).
-pub const KREA2_MAX_IMAGE_SEQ_LEN: usize = 6400;
-/// Krea 2 default dynamic-shift base shift (`0.5`).
-pub const KREA2_BASE_SHIFT: f64 = 0.5;
-/// Krea 2 default dynamic-shift max shift (`1.15`).
-pub const KREA2_MAX_SHIFT: f64 = 1.15;
-/// Krea 2 Turbo (distilled TDM) fixed exponential shift `mu` (`1.15`).
-pub const KREA2_DISTILLED_MU: f64 = 1.15;
 
 /// Exact Krea 2 / Diffusers linear resolution shift `calculate_shift`.
 pub fn krea2_calculate_shift(
@@ -842,5 +875,99 @@ impl Krea2ShiftSchedule {
         }
         out.push(0.0);
         out
+    }
+}
+
+/// Generation regime and sampling parameters for Krea 2.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Krea2GenerateParams {
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    /// Krea CFG scale (`pred = v_cond + guidance * (v_cond - v_uncond)`). `0.0` disables negative branch.
+    pub guidance: f32,
+    /// `false` for Raw (resolution-shifted `mu`), `true` for Turbo (`mu = 1.15`).
+    pub distilled: bool,
+}
+
+impl Krea2GenerateParams {
+    /// Krea 2 Raw defaults (`generate`: 52 steps, guidance 3.5, resolution-shifted schedule).
+    pub fn raw(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            steps: KREA2_RAW_DEFAULT_STEPS,
+            guidance: KREA2_RAW_DEFAULT_GUIDANCE,
+            distilled: false,
+        }
+    }
+
+    /// Krea 2 Turbo defaults (`generate_turbo`: 8 steps, guidance 0.0, fixed `mu = 1.15`).
+    pub fn turbo(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            steps: KREA2_TURBO_DEFAULT_STEPS,
+            guidance: KREA2_TURBO_DEFAULT_GUIDANCE,
+            distilled: true,
+        }
+    }
+
+    pub fn with_steps(mut self, steps: usize) -> Self {
+        self.steps = steps;
+        self
+    }
+
+    pub fn with_guidance(mut self, guidance: f32) -> Self {
+        self.guidance = guidance;
+        self
+    }
+
+    /// Validate canvas geometry, step count, and Krea CFG guidance scale.
+    pub fn validate(&self, pixel_stride: u32) -> Result<()> {
+        if pixel_stride == 0 {
+            return Err(Error::Config("pixel_stride must be > 0".into()));
+        }
+        if self.width == 0
+            || self.height == 0
+            || !self.width.is_multiple_of(pixel_stride)
+            || !self.height.is_multiple_of(pixel_stride)
+        {
+            return Err(Error::Config(format!(
+                "Krea 2 canvas ({}x{}) must be non-zero multiples of {pixel_stride}",
+                self.width, self.height
+            )));
+        }
+        if self.steps == 0 {
+            return Err(Error::Config("Krea 2 steps must be >= 1".into()));
+        }
+        if !self.guidance.is_finite() || !(0.0..=KREA2_MAX_GUIDANCE).contains(&self.guidance) {
+            return Err(Error::Config(format!(
+                "Krea 2 guidance ({}) must be finite and in [0.0, {KREA2_MAX_GUIDANCE}]",
+                self.guidance
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute `(grid_h, grid_w)` in DiT patch tokens for `pixel_stride`.
+    #[inline]
+    pub fn patch_grid(&self, pixel_stride: u32) -> (usize, usize) {
+        (
+            (self.height / pixel_stride) as usize,
+            (self.width / pixel_stride) as usize,
+        )
+    }
+
+    /// Build the exact [`Krea2ShiftSchedule`] sigma schedule (`steps + 1` entries from `1.0` to `0.0`).
+    pub fn schedule(&self, pixel_stride: u32) -> Result<Vec<f64>> {
+        self.validate(pixel_stride)?;
+        let (gh, gw) = self.patch_grid(pixel_stride);
+        let sched = if self.distilled {
+            Krea2ShiftSchedule::turbo()
+        } else {
+            Krea2ShiftSchedule::raw(gh * gw)
+        };
+        Ok(sched.sigmas(self.steps))
     }
 }

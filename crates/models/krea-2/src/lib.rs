@@ -1,21 +1,10 @@
-//! Krea 2 (Raw & Turbo) 12.8B single-stream DiT (`Krea2Transformer2DModel`), `TextFusion`,
-//! 5 built-in LoRA / control modes (`edit`, `depth` with `img_in.modules_to_save [6144, 128]`,
-//! `pose`, `lineart`, `inpaint`), Krea CFG, `Krea2ShiftSchedule`, and shared 194-tensor
-//! `AutoencoderKLQwenImage` VAE built cleanly on `strassen::v1`.
-//!
-//! Architecture (bijective 430/430 with `crates/tensorfs-tools/families/krea-2.json`):
-//! - **Pinned shared group (66 tensors):** `img_in` (`64 -> 6144`), `time_embed`
-//!   (`256 -> 6144 -> 6144`), `time_mod_proj` (`6144 -> 36864`), `text_fusion` (2 layerwise blocks +
-//!   `projector [1, 12]` + 2 refiner blocks = 49 tensors), `txt_in` (`norm + linear_1 + linear_2`),
-//!   and `final_layer` (`scale_shift_table [2, 6144] + norm + linear [64, 6144]`).
-//! - **28 streamed GQA gated DiT blocks (364 tensors = 28 × 13):**
-//!   - Zero-centered RMSNorm `(1 + w)` (`eps = 1e-5`) on `norm1`, `norm2`, `attn.norm_q`, `attn.norm_k`.
-//!   - 6-parameter modulation in exact `(prescale, preshift, pregate, postscale, postshift, postgate)` order.
-//!   - GQA 48Q / 12KV (`head_dim = 128`) + 3D interleaved RoPE `(32, 48, 48)` (`theta = 1000.0`) +
-//!     optional `RowBias` + elementwise `sigmoid(to_gate(h1))` output gate + SwiGLU FFN (`16384`).
-//! - **Shared 194-tensor RGB 8× VAE (`AutoencoderKLQwenImage`):** Reused directly from
-//!   `qwen-image-2` (`QwenImage21VaeConfig::qwen_image_rgb()`) with Krea 2's 2×2 latent patch
-//!   packing/unpacking (`16` VAE channels <-> `64` DiT channels, `16 px` token stride).
+//! Krea 2 (Raw & Turbo) 12.8B single-stream DiT (`Krea2Transformer2DModel`, 430 tensors:
+//! 66 pinned shared including `TextFusion` + 28 GQA gated DiT blocks, zero-centered RMSNorm,
+//! 6-param modulation in `(prescale, preshift, pregate, postscale, postshift, postgate)` order,
+//! 3D interleaved RoPE `(32, 48, 48)` `theta = 1000.0`, 5 built-in LoRA/control modes + depth
+//! `img_in.modules_to_save [6144, 128]`, Krea CFG, `Krea2ShiftSchedule`, and shared 194-tensor
+//! `AutoencoderKLQwenImage` VAE) authored directly on `strassen::author` +
+//! `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -25,7 +14,6 @@
 
 pub mod config;
 pub mod model;
-pub mod pipeline;
 pub mod plugin;
 
 #[cfg(test)]
@@ -40,20 +28,17 @@ pub use config::{
     KREA2_ROPE_AXES_DIMS, KREA2_ROPE_THETA, KREA2_SUFFIX_TOKENS, KREA2_TEXT_LAYER_OUT_INDICES,
     KREA2_TEXT_MAX_LAYER, KREA2_TEXT_SELECT_LAYERS, KREA2_TURBO_DEFAULT_GUIDANCE,
     KREA2_TURBO_DEFAULT_STEPS, KREA2_VAE_SCALE_FACTOR, Krea2BuiltinAdapter, Krea2Config,
-    Krea2Model, Krea2ShiftSchedule, Krea2Variant, krea2_calculate_shift, krea2_schedule,
-    krea2_tensor_lane, looks_like_krea2_component, verify_manifest_bijection,
+    Krea2GenerateParams, Krea2Model, Krea2ShiftSchedule, Krea2Vae, Krea2Variant, krea_cfg_combine,
+    krea2_calculate_shift, krea2_schedule, krea2_tensor_lane, krea2_vae_config,
+    looks_like_krea2_component, verify_manifest_bijection,
 };
 pub use model::{
-    Krea2Attention, Krea2ControlMode, Krea2FinalLayer, Krea2ForwardConditioning, Krea2ImgInOverride,
-    Krea2Pinned, Krea2RefSpec, Krea2RowBias, Krea2RowBiasSegment, Krea2SwiGLU, Krea2TextFusion,
-    Krea2TextFusionBlock, Krea2TextProjection, Krea2TimestepEmbedding, Krea2Transformer2DModel,
-    Krea2TransformerBlock, RowBiasRange, build_krea2_rope, build_krea2_rope_with_specs,
-    krea2_position_ids, krea2_position_ids_with_specs, sinusoidal_timestep_emb_f32,
-};
-pub use pipeline::{
-    Krea2DenoiseOutput, Krea2GenerateOutput, Krea2GenerateParams, Krea2Pipeline, Krea2Vae,
-    krea_cfg_combine, krea_cfg_combine_tensor, krea2_vae_config, pack_krea2_latents,
-    unpack_krea2_latents,
+    Krea2ControlMode, Krea2RefSpec, Krea2StepSpec, RowBiasRange, compute_krea2_rope_tables_f32,
+    derive_manifest_from_author_forward, encode_krea2_rope_tables_f32, krea2_full_forward,
+    krea2_position_ids, krea2_position_ids_with_specs, krea2_step_forward,
+    krea2_text_fusion_forward, pack_krea2_latents_f32, populate_synthetic_krea2_weights,
+    record_krea2_full_graph, record_krea2_step_graph, record_krea2_text_fusion_graph,
+    sinusoidal_timestep_bytes, sinusoidal_timestep_emb_f32, unpack_krea2_latents_f32,
 };
 pub use plugin::{
     KREA2_DEFAULT_IMG2IMG_DENOISE, KREA2_EDIT_MAX_MEGAPIXELS, KREA2_EDIT_MAX_PICTURES,

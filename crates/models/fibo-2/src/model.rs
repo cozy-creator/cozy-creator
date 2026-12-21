@@ -1,36 +1,92 @@
-//! `BriaFibo2Transformer2DModel` (`strassen::v1::nn`, `#![forbid(unsafe_code)]`).
+//! Pure model-math implementation of Bria Fibo 2.0 (`BriaFibo2Transformer2DModel`) authored
+//! exclusively on `strassen::author::Net`.
 //!
-//! Architecture (783 canonical tensors):
-//! - **Pinned shared group (48 tensors):** `x_embedder`, `t_embedder` (cos-first sinusoidal
+//! Architecture (783 canonical tensors = 48 pinned + 2×15 `noise_refiner` + 39×15 normal
+//! `layers` + 5×24 sparse cross-injection `layers.{6,14,22,30,38}`):
+//! - **Pinned (`pinned_shared`, 48 tensors):** `x_embedder`, `t_embedder` (cos-first sinusoidal
 //!   `256 -> 1024 -> 256`), 2-layer `perceiver` (`BriaFibo2PerceiverResampler`, precomputable
 //!   once per prompt), and `final_layer` (non-affine `LayerNorm(1e-6)` + SiLU AdaLN + linear).
 //! - **2 streamed `noise_refiner.{0..1}` blocks (30 tensors):** Operate on `[image, context]`
-//!   before gist concatenation with per-token noisy/clean AdaLN.
+//!   before gist concatenation with per-token noisy/clean AdaLN (NO leading SiLU!).
 //! - **44 streamed `layers.{0..43}` blocks (705 tensors):** Single-stream `[gist, image, context]`
-//!   with contiguous-slice per-token AdaLN (no leading SiLU), pre+post RMSNorm, `GateMode::Tanh`
-//!   residuals, 3D Interleaved RoPE (`theta=256.0`, `axes_dims=[32, 48, 48]`), and 5 sparse
-//!   gated cross-attention injection blocks at `{6, 14, 22, 30, 38}` (`tanh(cross_attn_gate)`).
+//!   with contiguous-slice per-token AdaLN (no leading SiLU), pre+post RMSNorm, `tanh(gate)`
+//!   residuals, 3D Interleaved RoPE (`theta=256.0`, `axes_dims=[32, 48, 48]` with NTK-by-parts
+//!   Pass-2 hires scaling), and 5 sparse gated cross-attention injection blocks (`tanh(cross_attn_gate)`).
+//!
+//! ZERO platform plumbing: no `StepCtx`, no `StepGraph`, no VRAM math, no `#[cfg(feature = "cuda")]`.
 
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::{
-    self, Attention, AttnSpec, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use strassen::author::{
+    AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver, encode_f32_slice,
 };
-use strassen::tensor::{DType, StorageRef, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
-use strassen::{Error, Result};
-use strassen_components::hires::ntk_by_parts_scaled_omega;
-use strassen_components::rope::persist_tensor;
 use strassen::diffusion::{
     SinusoidalTimestepConfig, TrigPrecision, sinusoidal_timestep_embedding_f32,
 };
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, OpGraph, OpKind, TensorDesc, WeightEncoding,
+};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
+use strassen::{DType, Error, Result};
+use strassen_components::hires::ntk_by_parts_scaled_omega;
 
-use crate::config::{FIBO2_ADALN_EMBED_DIM, FIBO2_FINAL_NORM_EPS, Fibo2Config};
+use crate::config::{FIBO2_ADALN_EMBED_DIM, FIBO2_FINAL_NORM_EPS, Fibo2Config, fibo2_tensor_lane};
+
+/// NTK-by-parts low-frequency ramp lower bound (`alpha`) for Fibo 2.0 2D spatial RoPE scaling.
+pub const FIBO2_ROPE_NTK_ALPHA: f64 = 1.0;
+
+/// NTK-by-parts high-frequency ramp upper bound (`beta`) for Fibo 2.0 2D spatial RoPE scaling.
+pub const FIBO2_ROPE_NTK_BETA: f64 = 4.0;
+
+/// Additive logit bias applied to padded tail tokens in bucketed cross-injection attention
+/// (`exp(-1e9) == 0.0` in exact IEEE 754 FP32/BF16 with zero NaN risk).
+pub const FIBO2_TEXT_PAD_LOGIT_BIAS: f32 = -1.0e9_f32;
+
+/// Query tile size for exact-masked FP32 cross-injection attention (keeps per-tile score buffer
+/// bounded even at 4 MP hires `16384+` tokens).
+const FIBO2_CROSS_ATTN_Q_TILE: usize = 256;
+
+/// Contiguous clean/noisy token span layout along the sequence dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenModLayout {
+    /// Every token receives `adaln_noisy` (`noise_refiner` without context images).
+    GlobalNoisy,
+    /// Single-stream contiguous spans: `[0..prefix_clean)` clean,
+    /// `[prefix_clean..prefix_clean + noisy_len)` noisy, `[prefix_clean + noisy_len..)` clean.
+    SplitSlices {
+        prefix_clean: usize,
+        noisy_len: usize,
+        suffix_clean: usize,
+    },
+}
+
+/// Static shape specification for one recorded Fibo 2.0 denoising step graph.
+///
+/// When `do_cfg == true`, both conditional and unconditional branches execute inside the SAME
+/// streamed `layers.{i}` blocks (while `x_embedder` and `noise_refiner.{0..1}` execute ONCE on
+/// `[image, context]`), cutting block streaming and modulation traffic in half under CFG.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Fibo2StepSpec {
+    pub img_tokens: usize,
+    pub ctx_tokens: usize,
+    pub cond_gist_tokens: usize,
+    pub cond_inj_text_len: usize,
+    pub cond_has_inj_bias: bool,
+    pub do_cfg: bool,
+    pub neg_gist_tokens: usize,
+    pub neg_inj_text_len: usize,
+    pub neg_has_inj_bias: bool,
+}
+
+// ============================================================================
+// Pure-Rust Gist Count, 3D Interleaved RoPE (with NTK-by-Parts Scaling),
+// Patchify / Unpatchify, and Timestep Sinusoidal Encoding
+// ============================================================================
 
 /// Dynamic gist token count from text sequence length (`transformer_bria_fibo2.py::compute_gist_count`).
-///
-/// Maps `text_len` linearly across `[min_text_len, max_text_len] -> [min_gist, max_gist]`,
-/// rounding up to a multiple of `gist_step` and clamping to `[min_gist, max_gist]`.
 pub fn compute_gist_count(
     text_len: usize,
     min_gist: usize,
@@ -49,9 +105,6 @@ pub fn compute_gist_count(
 
 /// Build 3D RoPE `(plane, row, col)` coordinates for `[image, context_0, context_1, ...]`
 /// (used by `noise_refiner`).
-///
-/// Target image sits on plane `max_num_gist_tokens + 1` (`513`); context image `k` sits on
-/// plane `max_num_gist_tokens + 2 + k` (`514 + k`).
 pub fn fibo2_image_rope_positions(
     max_num_gist_tokens: usize,
     img_rows: usize,
@@ -79,9 +132,6 @@ pub fn fibo2_image_rope_positions(
 
 /// Build 3D RoPE `(plane, row, col)` coordinates for `[gist, image, context_0, ...]`
 /// (used by the 44 main blocks).
-///
-/// Gist tokens occupy `(1..=num_gist, 0, 0)`, target image `(max_num_gist + 1, row, col)`,
-/// and context image `k` `(max_num_gist + 2 + k, row, col)`.
 pub fn fibo2_joint_rope_positions(
     num_gist_tokens: usize,
     max_num_gist_tokens: usize,
@@ -98,25 +148,18 @@ pub fn fibo2_joint_rope_positions(
     positions
 }
 
-/// NTK-by-parts low-frequency ramp lower bound (`alpha`) for Fibo 2.0 2D spatial RoPE scaling.
-pub const FIBO2_ROPE_NTK_ALPHA: f64 = 1.0;
-
-/// NTK-by-parts high-frequency ramp upper bound (`beta`) for Fibo 2.0 2D spatial RoPE scaling.
-pub const FIBO2_ROPE_NTK_BETA: f64 = 4.0;
-
-fn build_fibo2_rope_table_scaled(
-    ctx: &StepCtx,
+fn compute_fibo2_rope_tables_f32(
     cfg: &Fibo2Config,
     num_gist_tokens: usize,
     img_rows: usize,
     img_cols: usize,
     context_grids: &[(usize, usize)],
     base_grid: Option<(usize, usize)>,
-) -> Result<RopeTable> {
+) -> Result<(Vec<f32>, Vec<f32>)> {
     for (ax, &d) in cfg.axes_dims.iter().enumerate() {
         if d == 0 || !d.is_multiple_of(2) {
             return Err(Error::Config(format!(
-                "build_fibo2_rope_scaled axis {ax} dim {d} must be even and positive"
+                "compute_fibo2_rope_tables_f32 axis {ax} dim {d} must be even and positive"
             )));
         }
     }
@@ -141,13 +184,11 @@ fn build_fibo2_rope_table_scaled(
     let rotary_dim: usize = cfg.axes_dims.iter().sum();
     let half = rotary_dim / 2;
 
-    // Axis 0 (`t` / plane): 100% unscaled native frequencies.
     let d_t = cfg.axes_dims[0];
     let freq_t: Vec<f64> = (0..d_t / 2)
         .map(|i| 1.0 / cfg.rope_theta.powf((2 * i) as f64 / (d_t as f64)))
         .collect();
 
-    // Axis 1 (`h` / row): NTK-by-parts scaled angular frequencies when `s_h > 1.0`.
     let d_h = cfg.axes_dims[1];
     let freq_h: Vec<f64> = (0..d_h / 2)
         .map(|i| {
@@ -162,7 +203,6 @@ fn build_fibo2_rope_table_scaled(
         })
         .collect();
 
-    // Axis 2 (`w` / col): NTK-by-parts scaled angular frequencies when `s_w > 1.0`.
     let d_w = cfg.axes_dims[2];
     let freq_w: Vec<f64> = (0..d_w / 2)
         .map(|i| {
@@ -200,23 +240,15 @@ fn build_fibo2_rope_table_scaled(
         }
     };
 
-    // 1. Gist tokens (joint RoPE only): `(1..=num_gist, 0, 0)`.
     for g in 0..num_gist_tokens {
         push_token((g + 1) as f64, 0.0, 0.0);
     }
-
-    // 2. Target image tokens: `(max_num_gist + 1, row, col)`.
     let img_plane = (cfg.max_num_gist_tokens + 1) as f64;
     for r in 0..img_rows {
         for c in 0..img_cols {
             push_token(img_plane, r as f64, c as f64);
         }
     }
-
-    // 3. Context image tokens: `(max_num_gist + 2 + k, row * s_h, col * s_w)`.
-    //    In Pass-2 hires edit mode, context latents stay at 1 MP `(base_rows, base_cols)` while
-    //    their spatial coordinates scale by `(s_h, s_w)` so low-frequency global alignment matches
-    //    the 2–4 MP target 1:1 while keeping total sequence length <= ~20.5K tokens.
     for (k, &(rows, cols)) in context_grids.iter().enumerate() {
         let plane = (cfg.max_num_gist_tokens + 2 + k) as f64;
         for r in 0..rows {
@@ -227,42 +259,32 @@ fn build_fibo2_rope_table_scaled(
         }
     }
 
-    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
-    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
-    RopeTable::from_cos_sin(cos, sin, rotary_dim, RopeLayout::Interleaved)
+    Ok((cos_vals, sin_vals))
 }
 
-/// Build a 3D Interleaved [`RopeTable`] for `noise_refiner` (`[image, context...]`) with optional
-/// NTK-by-parts spatial frequency scaling (`alpha = 1.0, beta = 4.0`) relative to `base_grid`.
-///
-/// Plane axis `t` (`axes_dims[0] = 32`) remains 100% unscaled; spatial axes `h` and `w`
-/// (`axes_dims[1] = 48`, `axes_dims[2] = 48`) smoothly interpolate low frequencies while
-/// preserving high-frequency local bands. When `base_grid` is `None` or unit-scale, produces a
-/// bit-for-bit match with [`build_fibo2_image_rope`].
-pub fn build_fibo2_image_rope_scaled(
-    ctx: &StepCtx,
+/// Compute `(cos, sin)` `[seq_len, head_dim/2]` F32 3D Interleaved RoPE tables for `noise_refiner`
+/// (`[image, context...]`) with optional NTK-by-parts spatial frequency scaling relative to `base_grid`.
+pub fn compute_fibo2_image_rope_tables_f32(
     cfg: &Fibo2Config,
     img_rows: usize,
     img_cols: usize,
     context_grids: &[(usize, usize)],
     base_grid: Option<(usize, usize)>,
-) -> Result<RopeTable> {
-    build_fibo2_rope_table_scaled(ctx, cfg, 0, img_rows, img_cols, context_grids, base_grid)
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    compute_fibo2_rope_tables_f32(cfg, 0, img_rows, img_cols, context_grids, base_grid)
 }
 
-/// Build a 3D Interleaved [`RopeTable`] for main blocks (`[gist, image, context...]`) with
-/// optional NTK-by-parts spatial frequency scaling relative to `base_grid`.
-pub fn build_fibo2_joint_rope_scaled(
-    ctx: &StepCtx,
+/// Compute `(cos, sin)` `[seq_len, head_dim/2]` F32 3D Interleaved RoPE tables for main blocks
+/// (`[gist, image, context...]`) with optional NTK-by-parts spatial frequency scaling relative to `base_grid`.
+pub fn compute_fibo2_joint_rope_tables_f32(
     cfg: &Fibo2Config,
     num_gist_tokens: usize,
     img_rows: usize,
     img_cols: usize,
     context_grids: &[(usize, usize)],
     base_grid: Option<(usize, usize)>,
-) -> Result<RopeTable> {
-    build_fibo2_rope_table_scaled(
-        ctx,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    compute_fibo2_rope_tables_f32(
         cfg,
         num_gist_tokens,
         img_rows,
@@ -272,2018 +294,1257 @@ pub fn build_fibo2_joint_rope_scaled(
     )
 }
 
-/// Build a 3D Interleaved [`RopeTable`] for `noise_refiner` (`[image, context...]`).
-pub fn build_fibo2_image_rope(
-    ctx: &StepCtx,
-    cfg: &Fibo2Config,
-    img_rows: usize,
-    img_cols: usize,
-    context_grids: &[(usize, usize)],
-) -> Result<RopeTable> {
-    build_fibo2_image_rope_scaled(ctx, cfg, img_rows, img_cols, context_grids, None)
+/// Encode `(cos, sin)` F32 RoPE tables as tightly-packed little-endian F32 bytes.
+pub fn encode_fibo2_rope_tables_f32(cos: &[f32], sin: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    let enc = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    (enc(cos), enc(sin))
 }
 
-/// Build a 3D Interleaved [`RopeTable`] for main blocks (`[gist, image, context...]`).
-pub fn build_fibo2_joint_rope(
-    ctx: &StepCtx,
-    cfg: &Fibo2Config,
-    num_gist_tokens: usize,
-    img_rows: usize,
-    img_cols: usize,
-    context_grids: &[(usize, usize)],
-) -> Result<RopeTable> {
-    build_fibo2_joint_rope_scaled(
-        ctx,
-        cfg,
-        num_gist_tokens,
-        img_rows,
-        img_cols,
-        context_grids,
-        None,
-    )
-}
-
-/// Patchify `[B, C, H, W]` into `[B, (H/p)*(W/p), C*p*p]` with features in `(c, dy, dx)` order.
-pub fn patchify_nchw(ctx: &StepCtx, latents: &Tensor, patch_size: usize) -> Result<Tensor> {
-    latents.validate_live()?;
-    if latents.ndim() != 4 {
+/// Pure-Rust patchify `[B, C, H, W]` -> `[B, (H/p)*(W/p), C*p*p]` with `(c, dy, dx)` patch order.
+pub fn patchify_nchw_f32(
+    latents: &[f32],
+    batch: usize,
+    channels: usize,
+    h: usize,
+    w: usize,
+    patch_size: usize,
+) -> Result<Vec<f32>> {
+    if patch_size == 0 || !h.is_multiple_of(patch_size) || !w.is_multiple_of(patch_size) {
         return Err(Error::Config(format!(
-            "patchify_nchw expects 4D [B, C, H, W], got {:?}",
-            latents.shape()
+            "patchify_nchw_f32 spatial ({h}x{w}) must be divisible by positive patch_size {patch_size}"
         )));
     }
-    let (b, c, h, w) = (
-        latents.dim(0)?,
-        latents.dim(1)?,
-        latents.dim(2)?,
-        latents.dim(3)?,
-    );
-    if !h.is_multiple_of(patch_size) || !w.is_multiple_of(patch_size) {
+    let expected = batch * channels * h * w;
+    if latents.len() != expected {
         return Err(Error::Config(format!(
-            "patchify_nchw spatial ({h}x{w}) must be divisible by patch_size {patch_size}"
+            "patchify_nchw_f32 len {} != expected {expected}",
+            latents.len()
         )));
     }
     let ht = h / patch_size;
     let wt = w / patch_size;
-    let x = nn::contiguous(ctx, latents)?;
-    let x6 = x.view([b, c, ht, patch_size, wt, patch_size])?;
-    let xp = nn::contiguous(ctx, &x6.permute(&[0, 2, 4, 1, 3, 5])?)?;
-    xp.view([b, ht * wt, c * patch_size * patch_size])
+    let p = patch_size;
+    let patch_c = channels * p * p;
+    let mut out = vec![0.0_f32; expected];
+    for b in 0..batch {
+        for r in 0..ht {
+            for col in 0..wt {
+                let tok_base = (b * ht * wt + r * wt + col) * patch_c;
+                for c in 0..channels {
+                    for dy in 0..p {
+                        for dx in 0..p {
+                            let src = ((b * channels + c) * h + (r * p + dy)) * w + (col * p + dx);
+                            let dst = tok_base + (c * p + dy) * p + dx;
+                            out[dst] = latents[src];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// Unpatchify `[B, ht*wt, C*p*p]` (in `(c, dy, dx)` order) back to `[B, C, ht*p, wt*p]`.
-pub fn unpatchify_to_nchw(
-    ctx: &StepCtx,
-    tokens: &Tensor,
+/// Pure-Rust unpatchify `[B, ht*wt, C*p*p]` (`(c, dy, dx)` patch order) -> `[B, C, ht*p, wt*p]`.
+pub fn unpatchify_to_nchw_f32(
+    tokens: &[f32],
+    batch: usize,
     channels: usize,
     ht: usize,
     wt: usize,
     patch_size: usize,
-) -> Result<Tensor> {
-    tokens.validate_live()?;
-    if tokens.ndim() != 3 {
+) -> Result<Vec<f32>> {
+    if patch_size == 0 {
+        return Err(Error::Config(
+            "unpatchify_to_nchw_f32 patch_size must be positive".into(),
+        ));
+    }
+    let h = ht * patch_size;
+    let w = wt * patch_size;
+    let p = patch_size;
+    let patch_c = channels * p * p;
+    let expected = batch * ht * wt * patch_c;
+    if tokens.len() != expected {
         return Err(Error::Config(format!(
-            "unpatchify_to_nchw expects 3D [B, S, D], got {:?}",
-            tokens.shape()
+            "unpatchify_to_nchw_f32 len {} != expected {expected}",
+            tokens.len()
         )));
     }
-    let b = tokens.dim(0)?;
-    let x = nn::contiguous(ctx, tokens)?;
-    let x6 = x.view([b, ht, wt, channels, patch_size, patch_size])?;
-    let xp = nn::contiguous(ctx, &x6.permute(&[0, 3, 1, 4, 2, 5])?)?;
-    xp.view([b, channels, ht * patch_size, wt * patch_size])
-}
-
-/// Sinusoidal timestep embedder (`t_embedder`: `256 -> 1024 -> 256` with SiLU).
-#[derive(Debug, Clone)]
-pub struct Fibo2TimestepEmbedder {
-    pub freq_dim: usize,
-    pub mlp_0: Linear,
-    pub mlp_2: Linear,
-}
-
-impl Fibo2TimestepEmbedder {
-    fn load(loader: &WeightLoader, mid_dim: usize, out_dim: usize) -> Result<Self> {
-        let freq_dim = FIBO2_ADALN_EMBED_DIM;
-        let mlp = loader.pp("mlp");
-        Ok(Self {
-            freq_dim,
-            mlp_0: mlp.linear_bias_no_quant("0", freq_dim, mid_dim)?,
-            mlp_2: mlp.linear_bias_no_quant("2", mid_dim, out_dim)?,
-        })
-    }
-
-    /// Embed batch timesteps `t_scaled` (already multiplied by `t_scale`, e.g. `t * 1000.0` or `0.0`).
-    pub fn forward(&self, ctx: &StepCtx, t_scaled: &[f32], dtype: DType) -> Result<Tensor> {
-        let cfg = SinusoidalTimestepConfig {
-            scale: 1.0,
-            max_period: 10_000.0,
-            quantize_input_bf16: false,
-            trig_precision: TrigPrecision::F32,
-            allow_odd_dim: true,
-        };
-        let emb_f32 = sinusoidal_timestep_embedding_f32(t_scaled, self.freq_dim, cfg)?;
-        let t_freq = match dtype {
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&emb_f32, [t_scaled.len(), self.freq_dim])?,
-            DType::F32 => ctx.from_host_f32(&emb_f32, [t_scaled.len(), self.freq_dim])?,
-            other => {
-                let tmp = ctx.from_host_f32(&emb_f32, [t_scaled.len(), self.freq_dim])?;
-                nn::to_dtype(ctx, &tmp, other)?
+    let mut out = vec![0.0_f32; expected];
+    for b in 0..batch {
+        for r in 0..ht {
+            for col in 0..wt {
+                let tok_base = (b * ht * wt + r * wt + col) * patch_c;
+                for c in 0..channels {
+                    for dy in 0..p {
+                        for dx in 0..p {
+                            let src = tok_base + (c * p + dy) * p + dx;
+                            let dst = ((b * channels + c) * h + (r * p + dy)) * w + (col * p + dx);
+                            out[dst] = tokens[src];
+                        }
+                    }
+                }
             }
-        };
-        let h = self.mlp_0.forward(ctx, &t_freq)?;
-        let h = nn::silu(ctx, &h)?;
-        self.mlp_2.forward(ctx, &h)
+        }
+    }
+    Ok(out)
+}
+
+/// Encode Fibo 2.0's `[2, 256]` cos-first sinusoidal timestep input (`row 0 = t_noisy * t_scale`,
+/// `row 1 = 0.0` clean) in `dtype` bytes.
+pub fn fibo2_timestep_sinusoidal_pair_bytes(
+    t_noisy: f32,
+    t_scale: f64,
+    dtype: DType,
+) -> Result<Vec<u8>> {
+    if !t_noisy.is_finite() || !t_scale.is_finite() {
+        return Err(Error::Config(format!(
+            "fibo2_timestep_sinusoidal_pair_bytes: non-finite t_noisy={t_noisy} or t_scale={t_scale}"
+        )));
+    }
+    let cfg = SinusoidalTimestepConfig {
+        scale: 1.0,
+        max_period: 10_000.0,
+        quantize_input_bf16: false,
+        trig_precision: TrigPrecision::F32,
+        allow_odd_dim: true,
+    };
+    let emb = sinusoidal_timestep_embedding_f32(
+        &[t_noisy * (t_scale as f32), 0.0_f32],
+        FIBO2_ADALN_EMBED_DIM,
+        cfg,
+    )?;
+    encode_f32_slice(&emb, dtype).map_err(|e| Error::Config(e.to_string()))
+}
+
+// ============================================================================
+// Pure `strassen::author::Net` Helpers
+// ============================================================================
+
+/// Broadcast-multiply `x` (`[1, seq, d]`) by `vec` (`[1, d]` or `[d]`) in one kernel using
+/// `Net::mul_spatial_gate` (`[1, seq, 1, d] * [1, 1, 1, d]`).
+fn mul_last_dim<'p>(net: &Net<'p>, x: Value<'p>, vec: Value<'p>) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let seq = shape[1];
+    let d = shape[2];
+    let x4 = net.reshape(x, [1, seq, 1, d])?;
+    let v4 = net.reshape(vec, [1, 1, 1, d])?;
+    let y4 = net.mul_spatial_gate(x4, v4)?;
+    net.reshape(y4, [1, seq, d])
+}
+
+/// Broadcast-multiply `x` (`[1, seq, d]`) by scalar `g` (`[1]`) in one kernel using
+/// `Net::mul_spatial_gate` (`[1, seq * d, 1, 1] * [1, 1, 1, 1]`).
+fn mul_scalar<'p>(net: &Net<'p>, x: Value<'p>, scalar: Value<'p>) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let seq = shape[1];
+    let d = shape[2];
+    let x4 = net.reshape(x, [1, seq * d, 1, 1])?;
+    let g4 = net.reshape(scalar, [1, 1, 1, 1])?;
+    let y4 = net.mul_spatial_gate(x4, g4)?;
+    net.reshape(y4, [1, seq, d])
+}
+
+/// Compute `1.0 + x` for small `[1, D]` vectors with zero extra graph inputs:
+/// `one = two_sigmoid(scale(x, 0.0))` (`2 * sigmoid(0) == 1.0` exact in F32 & BF16),
+/// `out = add(x, one)`.
+fn add_one_op<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
+    let zero = net.scale(x, 0.0)?;
+    let one = net.two_sigmoid(zero)?;
+    net.add(x, one)
+}
+
+/// Exact FP32 `tanh(g) = 2 * sigmoid(2 * g) - 1`, cast back to `g`'s dtype if non-F32.
+fn tanh_op<'p>(net: &Net<'p>, g: Value<'p>) -> AuthorResult<Value<'p>> {
+    let orig_dtype = net.dtype(g)?;
+    let g_f32 = if orig_dtype == DType::F32 {
+        g
+    } else {
+        net.cast(g, DType::F32)?
+    };
+    let zero = net.scale(g_f32, 0.0)?;
+    let one = net.two_sigmoid(zero)?;
+    let two_g = net.scale(g_f32, 2.0)?;
+    let ts = net.two_sigmoid(two_g)?;
+    let th_f32 = net.subtract(ts, one)?;
+    if orig_dtype == DType::F32 {
+        Ok(th_f32)
+    } else {
+        net.cast(th_f32, orig_dtype)
     }
 }
 
-/// SwiGLU feed-forward block (`w2(silu(w1(x)) * w3(x))`, no bias).
-///
-/// Keeps `w1` (`gate`) and `w3` (`up`) as separate `[hidden_dim, dim]` (`N = 9536`) linears
-/// sharing quantized activations automatically via `QuantActCache` so `int8.convrot`
-/// avoids wide-`N` (`N = 19072`) L2-swizzle degradation and oversized packed `[up | gate]` scratch
-/// when `w2` (`K = 9536`, non-multiple of 256) executes in BF16, while still fusing
-/// `LinearPrologue::SwiGluSplit` directly into `w2` on quantized lanes.
-#[derive(Debug, Clone)]
-pub struct Fibo2FeedForward {
-    pub w1: Linear,
-    pub w2: Linear,
-    pub w3: Linear,
+/// Repeat `x` `reps` times along `axis` in `O(log reps)` concat steps.
+fn repeat_axis<'p>(net: &Net<'p>, x: Value<'p>, axis: usize, reps: usize) -> AuthorResult<Value<'p>> {
+    debug_assert!(reps >= 1);
+    if reps == 1 {
+        return Ok(x);
+    }
+    let mut acc: Option<Value<'p>> = None;
+    let mut pow = x;
+    let mut rem = reps;
+    while rem > 0 {
+        if rem & 1 == 1 {
+            acc = Some(match acc {
+                None => pow,
+                Some(cur) => net.concat(&[cur, pow], axis)?,
+            });
+        }
+        rem >>= 1;
+        if rem > 0 {
+            pow = net.concat(&[pow, pow], axis)?;
+        }
+    }
+    Ok(acc.expect("reps >= 1"))
 }
 
-impl Fibo2FeedForward {
-    fn load(loader: &WeightLoader, dim: usize, hidden_dim: usize) -> Result<Self> {
-        Ok(Self {
-            w1: loader.linear("w1", dim, hidden_dim)?,
-            w2: loader.linear("w2", hidden_dim, dim)?,
-            w3: loader.linear("w3", dim, hidden_dim)?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let x1 = self.w1.forward(ctx, x)?;
-        let x3 = self.w3.forward(ctx, x)?;
-        self.w2.forward_swiglu_split(ctx, &x1, &x3)
-    }
+/// SwiGLU feed-forward `w2(silu(w1(x)) * w3(x))` (no bias).
+fn fibo2_ffn_forward<'p>(
+    ff: &Net<'p>,
+    x: Value<'p>,
+    dim: usize,
+    hidden_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let w1 = ff.linear("w1", x, hidden_dim)?;
+    let w3 = ff.linear("w3", x, hidden_dim)?;
+    let gated = ff.silu_mul(w1, w3)?;
+    ff.linear("w2", gated, dim)
 }
 
-/// Multi-head self-attention or cross-attention with per-head Q/K RMSNorm and optional 3D RoPE.
-///
-/// Keeps `to_q`, `to_k`, and `to_v` as separate `[inner, *]` (`N = 3584`) linears sharing
-/// quantized activations automatically via `QuantActCache` so:
-/// - `cozy_int8::mma_sync::gemm` stays in Banded L2-swizzle (`m * k > n * 5675`) instead of
-///   flipping to Identity (`0`) at `N = 10752`, and
-/// - Q, K, and V are 100% contiguous (`stride = 3584`, not 3× strided `10752`) for cuDNN 9
-///   FlashAttention and fused QK-RMSNorm + 3D RoPE.
-#[derive(Debug, Clone)]
-pub struct Fibo2Attention {
-    pub heads: usize,
-    pub head_dim: usize,
-    pub to_q: Linear,
-    pub to_k: Linear,
-    pub to_v: Linear,
-    pub to_out: Linear,
-    pub norm_q: RMSNorm,
-    pub norm_k: RMSNorm,
-}
+/// Exact query-tiled FP32 cross-attention with additive key bias `[1, 1, 1, sk]` (`F32`).
+fn tiled_biased_cross_attention_f32<'p>(
+    net: &Net<'p>,
+    q: Value<'p>,
+    k: Value<'p>,
+    v: Value<'p>,
+    bias_1_1_1_sk: Value<'p>,
+    heads: usize,
+    head_dim: usize,
+) -> AuthorResult<Value<'p>> {
+    let out_dtype = net.dtype(q)?;
+    let sq = net.shape(q)?[1];
+    let sk = net.shape(k)?[1];
 
-impl Fibo2Attention {
-    fn load(
-        loader: &WeightLoader,
-        query_dim: usize,
-        heads: usize,
-        head_dim: usize,
-        kv_dim: usize,
-        eps: f32,
-    ) -> Result<Self> {
-        let inner = heads * head_dim;
-        Ok(Self {
-            heads,
-            head_dim,
-            to_q: loader.linear("to_q", query_dim, inner)?,
-            to_k: loader.linear("to_k", kv_dim, inner)?,
-            to_v: loader.linear("to_v", kv_dim, inner)?,
-            to_out: loader.pp("to_out").linear("0", inner, query_dim)?,
-            norm_q: loader.rms_norm("norm_q", head_dim, eps)?,
-            norm_k: loader.rms_norm("norm_k", head_dim, eps)?,
-        })
-    }
+    let q_f32 = if out_dtype == DType::F32 {
+        q
+    } else {
+        net.cast(q, DType::F32)?
+    };
+    let k_f32 = if out_dtype == DType::F32 {
+        k
+    } else {
+        net.cast(k, DType::F32)?
+    };
+    let v_f32 = if out_dtype == DType::F32 {
+        v
+    } else {
+        net.cast(v, DType::F32)?
+    };
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        hidden: &Tensor,
-        encoder_hidden: Option<&Tensor>,
-        rope: Option<&RopeTable>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        self.forward_with_bias(
-            ctx,
-            hidden,
-            encoder_hidden,
-            rope,
-            None,
-            layer_idx,
-            step_idx,
-            total_steps,
-        )
-    }
+    let q_h = net.permute(net.reshape(q_f32, [sq, heads, head_dim])?, &[1, 0, 2])?;
+    let k_h = net.permute(net.reshape(k_f32, [sk, heads, head_dim])?, &[1, 0, 2])?;
+    let v_h = net.permute(net.reshape(v_f32, [sk, heads, head_dim])?, &[1, 0, 2])?;
+    let v_ht = net.permute(v_h, &[0, 2, 1])?;
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_bias(
-        &self,
-        ctx: &StepCtx,
-        hidden: &Tensor,
-        encoder_hidden: Option<&Tensor>,
-        rope: Option<&RopeTable>,
-        row_bias: Option<&Tensor>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        let (b, sq, _d) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
-        let kv_src = encoder_hidden.unwrap_or(hidden);
-        let sk = kv_src.dim(1)?;
+    let inv_sqrt_d = 1.0_f32 / (head_dim as f32).sqrt();
+    let bias_h = repeat_axis(net, net.reshape(bias_1_1_1_sk, [1, 1, sk])?, 0, heads)?;
 
-        let (mut q, mut k, v) = (
-            self.to_q
-                .forward(ctx, hidden)?
-                .view([b, sq, self.heads, self.head_dim])?,
-            self.to_k
-                .forward(ctx, kv_src)?
-                .view([b, sk, self.heads, self.head_dim])?,
-            self.to_v
-                .forward(ctx, kv_src)?
-                .view([b, sk, self.heads, self.head_dim])?,
-        );
-
-        if let Some(table) = rope {
-            table.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
+    let mut tiles = Vec::new();
+    let mut q0 = 0usize;
+    let mut cached_full_bias: Option<Value<'p>> = None;
+    while q0 < sq {
+        let t = (sq - q0).min(FIBO2_CROSS_ATTN_Q_TILE);
+        let q_tile = if q0 == 0 && t == sq {
+            q_h
         } else {
-            q = self.norm_q.forward(ctx, &q)?;
-            k = self.norm_k.forward(ctx, &k)?;
-        }
-
-        let mut spec = AttnSpec::new()
-            .with_layer(layer_idx)
-            .with_step(step_idx)
-            .with_total_steps(total_steps);
-        if let Some(bias) = row_bias {
-            spec = spec.with_row_bias(bias);
-        }
-        let attn_out = Attention::new(self.heads, self.head_dim)
-            .forward(ctx, &q, &k, &v, spec)?
-            .view([b, sq, self.heads * self.head_dim])?;
-        self.to_out.forward(ctx, &attn_out)
-    }
-}
-
-/// One layer of `BriaFibo2PerceiverResampler` (cross-attn to text bundle 0 + self-attn + SwiGLU).
-#[derive(Debug, Clone)]
-pub struct Fibo2PerceiverLayer {
-    pub cross_attn_norm: RMSNorm,
-    pub cross_attention: Fibo2Attention,
-    pub self_attn_norm: RMSNorm,
-    pub self_attention: Fibo2Attention,
-    pub ffn_norm: RMSNorm,
-    pub ffn: Fibo2FeedForward,
-}
-
-impl Fibo2PerceiverLayer {
-    fn load(loader: &WeightLoader, cfg: &Fibo2Config) -> Result<Self> {
-        let d = cfg.dim;
-        let hd = cfg.head_dim();
-        Ok(Self {
-            cross_attn_norm: loader.rms_norm("cross_attn_norm", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load(
-                &loader.pp("cross_attention"),
-                d,
-                cfg.n_heads,
-                hd,
-                cfg.cap_feat_dim,
-                cfg.norm_eps,
-            )?,
-            self_attn_norm: loader.rms_norm("self_attn_norm", d, cfg.norm_eps)?,
-            self_attention: Fibo2Attention::load(
-                &loader.pp("self_attention"),
-                d,
-                cfg.n_heads,
-                hd,
-                d,
-                cfg.norm_eps,
-            )?,
-            ffn_norm: loader.rms_norm("ffn_norm", d, cfg.norm_eps)?,
-            ffn: Fibo2FeedForward::load(&loader.pp("ffn"), d, cfg.ffn_hidden_dim)?,
-        })
-    }
-
-    pub fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        latents: &mut Tensor,
-        encoder_bundle_0: &Tensor,
-        layer_idx: usize,
-    ) -> Result<()> {
-        ctx.scope(|s| {
-            let norm_c = self.cross_attn_norm.forward(s, latents)?;
-            let ca = self.cross_attention.forward(
-                s,
-                &norm_c,
-                Some(encoder_bundle_0),
-                None,
-                layer_idx,
-                0,
-                1,
-            )?;
-            // Fused cross-attn residual + self_attn_norm (`cr-370`) in a single HBM pass.
-            let norm_s = self.self_attn_norm.forward_residual_adaln(
-                s,
-                latents,
-                &ca,
-                None,
-                GateMode::Linear,
-                None,
-                None,
-            )?;
-            let sa = self
-                .self_attention
-                .forward(s, &norm_s, None, None, layer_idx, 0, 1)?;
-            // Fused self-attn residual + ffn_norm (`cr-370`) in a single HBM pass.
-            let norm_f = self.ffn_norm.forward_residual_adaln(
-                s,
-                latents,
-                &sa,
-                None,
-                GateMode::Linear,
-                None,
-                None,
-            )?;
-            let ff = self.ffn.forward(s, &norm_f)?;
-            nn::add_in_place(s, latents, &ff)
-        })
-    }
-}
-
-/// 2-layer `BriaFibo2PerceiverResampler` compressing text bundle 0 `[B, S_txt, 7680]` into
-/// `[B, num_gist_tokens, dim]` gist tokens (timestep-independent: precomputable once per prompt).
-#[derive(Debug, Clone)]
-pub struct Fibo2PerceiverResampler {
-    pub latent_queries: WeightTensor,
-    pub layers: Vec<Fibo2PerceiverLayer>,
-    pub norm_out: RMSNorm,
-}
-
-impl Fibo2PerceiverResampler {
-    fn load(loader: &WeightLoader, cfg: &Fibo2Config) -> Result<Self> {
-        let latent_queries =
-            loader.tensor("latent_queries", [cfg.max_num_gist_tokens, cfg.dim])?;
-        let mut layers = Vec::with_capacity(cfg.perceiver_num_layers);
-        for i in 0..cfg.perceiver_num_layers {
-            layers.push(Fibo2PerceiverLayer::load(
-                &loader.pp(format!("layers.{i}")),
-                cfg,
-            )?);
-        }
-        let norm_out = loader.rms_norm("norm_out", cfg.dim, cfg.norm_eps)?;
-        Ok(Self {
-            latent_queries,
-            layers,
-            norm_out,
-        })
-    }
-
-    /// Run Perceiver Resampler on `encoder_bundle_0` (`[B, S_txt, cap_feat_dim]`) producing
-    /// `[B, num_gist_tokens, dim]`.
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        encoder_bundle_0: &Tensor,
-        num_gist_tokens: usize,
-    ) -> Result<Tensor> {
-        let b = encoder_bundle_0.dim(0)?;
-        let dim = self.norm_out.dim;
-        let max_q = self.latent_queries.as_tensor().dim(0)?;
-        if num_gist_tokens == 0 || num_gist_tokens > max_q {
-            return Err(Error::Config(format!(
-                "Fibo2PerceiverResampler: num_gist_tokens ({num_gist_tokens}) out of 1..={max_q}"
-            )));
-        }
-
-        let q_slice = self.latent_queries.as_tensor().slice(0, 0..num_gist_tokens)?;
-        let q_cast = if q_slice.dtype() == encoder_bundle_0.dtype() {
-            q_slice
-        } else {
-            nn::to_dtype(ctx, &q_slice, encoder_bundle_0.dtype())?
+            net.slice(q_h, 1, q0, t)?
         };
-        let mut latents = ctx.alloc([b, num_gist_tokens, dim], encoder_bundle_0.dtype())?;
-        for batch_idx in 0..b {
-            let mut dst = latents.narrow(0, batch_idx, 1)?.view([num_gist_tokens, dim])?;
-            nn::copy_into(ctx, &q_cast, &mut dst)?;
-        }
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            layer.forward_in_place(ctx, &mut latents, encoder_bundle_0, i)?;
-        }
-        self.norm_out.forward(ctx, &latents)
-    }
-}
-
-/// Optional gated text cross-attention injection present on layers `{6, 14, 22, 30, 38}`.
-#[derive(Debug, Clone)]
-pub struct Fibo2CrossInjection {
-    pub cross_attn_norm1: RMSNorm,
-    pub cross_attention: Fibo2Attention,
-    pub cross_attn_norm2: RMSNorm,
-    pub cross_attn_gate: WeightTensor,
-}
-
-impl Fibo2CrossInjection {
-    fn load(loader: &WeightLoader, cfg: &Fibo2Config) -> Result<Self> {
-        let d = cfg.dim;
-        let hd = cfg.head_dim();
-        Ok(Self {
-            cross_attn_norm1: loader.rms_norm("cross_attn_norm1", d, cfg.norm_eps)?,
-            cross_attention: Fibo2Attention::load(
-                &loader.pp("cross_attention"),
-                d,
-                cfg.n_heads,
-                hd,
-                cfg.cap_feat_dim,
-                cfg.norm_eps,
-            )?,
-            cross_attn_norm2: loader.rms_norm("cross_attn_norm2", d, cfg.norm_eps)?,
-            cross_attn_gate: loader.tensor("cross_attn_gate", [1])?,
-        })
-    }
-}
-
-/// Contiguous clean/noisy token span layout along the sequence dimension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenModLayout {
-    /// Every token receives `adaln_noisy` (e.g. `noise_refiner` without context images).
-    GlobalNoisy,
-    /// Single-stream contiguous spans: `[0..prefix_clean)` clean,
-    /// `[prefix_clean..prefix_clean + noisy_len)` noisy, `[prefix_clean + noisy_len..)` clean.
-    SplitSlices {
-        prefix_clean: usize,
-        noisy_len: usize,
-        suffix_clean: usize,
-    },
-}
-
-/// Apply `RMSNorm(x) * (1 + scale)` over contiguous noisy/clean token spans.
-fn rms_norm_modulated_slices(
-    ctx: &StepCtx,
-    norm: &RMSNorm,
-    x: &Tensor,
-    zero_shift: &Tensor,
-    layout: TokenModLayout,
-    scale_noisy: &Tensor,
-    scale_clean: Option<&Tensor>,
-) -> Result<Tensor> {
-    let b = x.dim(0)?;
-    let seq = x.dim(1)?;
-    let d = x.dim(2)?;
-    match layout {
-        TokenModLayout::GlobalNoisy => {
-            if b == 1 {
-                norm.forward_adaln(ctx, x, zero_shift, scale_noisy)
+        let scores = net.bmm_nt(q_tile, k_h)?;
+        let scores = net.scale(scores, inv_sqrt_d)?;
+        let bias_tile = if t == FIBO2_CROSS_ATTN_Q_TILE {
+            if let Some(b) = cached_full_bias {
+                b
             } else {
-                let out = ctx.alloc([b, seq, d], x.dtype())?;
-                for bi in 0..b {
-                    let xb = x.narrow(0, bi, 1)?;
-                    let sb = scale_noisy.narrow(0, bi, 1)?;
-                    let mut ob = out.narrow(0, bi, 1)?;
-                    norm.forward_adaln_into(ctx, &xb, zero_shift, &sb, &mut ob)?;
-                }
-                Ok(out)
+                let b = repeat_axis(net, bias_h, 1, t)?;
+                cached_full_bias = Some(b);
+                b
             }
-        }
-        TokenModLayout::SplitSlices {
-            prefix_clean,
-            noisy_len,
-            suffix_clean,
-        } => {
-            let scale_c = scale_clean.ok_or_else(|| {
-                Error::Config("SplitSlices modulation requires scale_clean".into())
-            })?;
-            debug_assert_eq!(prefix_clean + noisy_len + suffix_clean, seq);
-            let out = ctx.alloc([b, seq, d], x.dtype())?;
-            for bi in 0..b {
-                let xb = x.narrow(0, bi, 1)?.view([seq, d])?;
-                let ob = out.narrow(0, bi, 1)?.view([seq, d])?;
-                let sn = scale_noisy.narrow(0, bi, 1)?;
-                let sc = scale_c.narrow(0, bi, 1)?;
-                let mut off = 0usize;
-                if prefix_clean > 0 {
-                    let seg = xb.slice(0, off..off + prefix_clean)?;
-                    let mut dst = ob.slice(0, off..off + prefix_clean)?;
-                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sc, &mut dst)?;
-                    off += prefix_clean;
-                }
-                if noisy_len > 0 {
-                    let seg = xb.slice(0, off..off + noisy_len)?;
-                    let mut dst = ob.slice(0, off..off + noisy_len)?;
-                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sn, &mut dst)?;
-                    off += noisy_len;
-                }
-                if suffix_clean > 0 {
-                    let seg = xb.slice(0, off..off + suffix_clean)?;
-                    let mut dst = ob.slice(0, off..off + suffix_clean)?;
-                    norm.forward_adaln_into(ctx, &seg, zero_shift, &sc, &mut dst)?;
-                }
-            }
-            Ok(out)
-        }
+        } else {
+            repeat_axis(net, bias_h, 1, t)?
+        };
+        let scores = net.add(scores, bias_tile)?;
+        let scores4 = net.reshape(scores, [1, heads, t, sk])?;
+        let probs4 = net.scale_softmax_rows(scores4, None)?;
+        let probs = net.reshape(probs4, [heads, t, sk])?;
+        tiles.push(net.bmm_nt(probs, v_ht)?);
+        q0 += t;
+    }
+
+    let attn_h = if tiles.len() == 1 {
+        tiles[0]
+    } else {
+        net.concat(&tiles, 1)?
+    };
+    let attn_shd = net.permute(attn_h, &[1, 0, 2])?;
+    let attn_flat = net.reshape(attn_shd, [1, sq, heads * head_dim])?;
+    if out_dtype == DType::F32 {
+        Ok(attn_flat)
+    } else {
+        net.cast(attn_flat, out_dtype)
     }
 }
 
-/// Apply `x += tanh(gate) * y` in-place over contiguous noisy/clean token spans.
-fn gate_residual_tanh_slices(
-    ctx: &StepCtx,
-    x: &mut Tensor,
-    y: &Tensor,
-    layout: TokenModLayout,
-    gate_noisy: &Tensor,
-    gate_clean: Option<&Tensor>,
-) -> Result<()> {
-    let b = x.dim(0)?;
-    let seq = x.dim(1)?;
-    let d = x.dim(2)?;
-    match layout {
-        TokenModLayout::GlobalNoisy => {
-            if b == 1 {
-                nn::gate_residual_in_place_with_mode(ctx, x, y, Some(gate_noisy), GateMode::Tanh)
-            } else {
-                for bi in 0..b {
-                    let mut xb = x.narrow(0, bi, 1)?;
-                    let yb = y.narrow(0, bi, 1)?;
-                    let gb = gate_noisy.narrow(0, bi, 1)?;
-                    nn::gate_residual_in_place_with_mode(
-                        ctx,
-                        &mut xb,
-                        &yb,
-                        Some(&gb),
-                        GateMode::Tanh,
-                    )?;
-                }
-                Ok(())
-            }
-        }
-        TokenModLayout::SplitSlices {
-            prefix_clean,
-            noisy_len,
-            suffix_clean,
-        } => {
-            let gate_c = gate_clean.ok_or_else(|| {
-                Error::Config("SplitSlices gated residual requires gate_clean".into())
-            })?;
-            for bi in 0..b {
-                let xb = x.narrow(0, bi, 1)?.view([seq, d])?;
-                let yb = y.narrow(0, bi, 1)?.view([seq, d])?;
-                let gn = gate_noisy.narrow(0, bi, 1)?;
-                let gc = gate_c.narrow(0, bi, 1)?;
-                let mut off = 0usize;
-                if prefix_clean > 0 {
-                    let mut xs = xb.slice(0, off..off + prefix_clean)?;
-                    let ys = yb.slice(0, off..off + prefix_clean)?;
-                    nn::gate_residual_in_place_with_mode(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gc),
-                        GateMode::Tanh,
-                    )?;
-                    off += prefix_clean;
-                }
-                if noisy_len > 0 {
-                    let mut xs = xb.slice(0, off..off + noisy_len)?;
-                    let ys = yb.slice(0, off..off + noisy_len)?;
-                    nn::gate_residual_in_place_with_mode(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gn),
-                        GateMode::Tanh,
-                    )?;
-                    off += noisy_len;
-                }
-                if suffix_clean > 0 {
-                    let mut xs = xb.slice(0, off..off + suffix_clean)?;
-                    let ys = yb.slice(0, off..off + suffix_clean)?;
-                    nn::gate_residual_in_place_with_mode(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gc),
-                        GateMode::Tanh,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Apply fused `x += tanh(gate) * y` in-place + `RMSNorm(x) * (1 + scale?)` (`cr-370`,
-/// `GateMode::Tanh`) over contiguous noisy/clean token spans directly into caller-provided
-/// contiguous `out`, eliminating both the intermediate `x` read/write round-trip and any extra
-/// D2D copy between attention post-norm residual and the next sub-block's pre-norm.
+/// Multi-head self-attention or cross-attention with per-head Q/K RMSNorm, optional 3D
+/// Interleaved RoPE, and optional exact additive key logit bias (`[1, 1, 1, sk]` F32).
 #[allow(clippy::too_many_arguments)]
-fn gate_residual_tanh_norm_slices_into(
-    ctx: &StepCtx,
-    x: &mut Tensor,
-    y: &Tensor,
-    norm: &RMSNorm,
+fn fibo2_attention_forward<'p>(
+    attn: &Net<'p>,
+    hidden: Value<'p>,
+    encoder_hidden: Option<Value<'p>>,
+    rope: Option<(Value<'p>, Value<'p>)>,
+    row_bias: Option<Value<'p>>,
+    query_dim: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+) -> AuthorResult<Value<'p>> {
+    let inner = heads * head_dim;
+    let sq = attn.shape(hidden)?[1];
+    let kv_src = encoder_hidden.unwrap_or(hidden);
+    let sk = attn.shape(kv_src)?[1];
+
+    let q_proj = attn.linear("to_q", hidden, inner)?;
+    let k_proj = attn.linear("to_k", kv_src, inner)?;
+    let v_proj = attn.linear("to_v", kv_src, inner)?;
+
+    let q4 = attn.reshape(q_proj, [1, sq, heads, head_dim])?;
+    let k4 = attn.reshape(k_proj, [1, sk, heads, head_dim])?;
+    let v4 = attn.reshape(v_proj, [1, sk, heads, head_dim])?;
+
+    let (q_ready, k_ready) = if let Some((cos, sin)) = rope {
+        attn.qk_norm_rope(q4, k4, cos, sin, eps)?
+    } else {
+        let qn = attn.rms_norm_weighted("norm_q", q4, eps)?;
+        let kn = attn.rms_norm_weighted("norm_k", k4, eps)?;
+        (qn, kn)
+    };
+
+    let attn_flat = if let Some(bias) = row_bias {
+        tiled_biased_cross_attention_f32(attn, q_ready, k_ready, v4, bias, heads, head_dim)?
+    } else {
+        let a = attn.attention(
+            q_ready,
+            k_ready,
+            v4,
+            AttentionParams {
+                heads,
+                kv_heads: heads,
+                head_dim,
+                scale: None,
+                mask: AttentionMask::Dense,
+            },
+        )?;
+        attn.reshape(a, [1, sq, inner])?
+    };
+
+    attn.sub("to_out").linear("0", attn_flat, query_dim)
+}
+
+/// Apply `RMSNorm(x, weight, eps) * (1 + scale)` over contiguous noisy/clean token spans.
+fn rms_norm_modulated_slices<'p>(
+    blk: &Net<'p>,
+    norm_name: &str,
+    x: Value<'p>,
+    eps: f32,
     layout: TokenModLayout,
-    gate_noisy: &Tensor,
-    gate_clean: Option<&Tensor>,
-    scale_noisy: Option<&Tensor>,
-    scale_clean: Option<&Tensor>,
-    out: &mut Tensor,
-) -> Result<()> {
-    let b = x.dim(0)?;
-    let seq = x.dim(1)?;
-    let d = x.dim(2)?;
+    one_plus_scale_noisy: Value<'p>,
+    one_plus_scale_clean: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let normed = blk.rms_norm_weighted(norm_name, x, eps)?;
     match layout {
-        TokenModLayout::GlobalNoisy => {
-            if b == 1 {
-                norm.forward_residual_adaln_into(
-                    ctx,
-                    x,
-                    y,
-                    Some(gate_noisy),
-                    GateMode::Tanh,
-                    None,
-                    scale_noisy,
-                    out,
-                )
-            } else {
-                for bi in 0..b {
-                    let mut xb = x.narrow(0, bi, 1)?;
-                    let yb = y.narrow(0, bi, 1)?;
-                    let gb = gate_noisy.narrow(0, bi, 1)?;
-                    let sb = match scale_noisy {
-                        Some(s) => Some(s.narrow(0, bi, 1)?),
-                        None => None,
-                    };
-                    let mut ob = out.narrow(0, bi, 1)?;
-                    norm.forward_residual_adaln_into(
-                        ctx,
-                        &mut xb,
-                        &yb,
-                        Some(&gb),
-                        GateMode::Tanh,
-                        None,
-                        sb.as_ref(),
-                        &mut ob,
-                    )?;
-                }
-                Ok(())
-            }
-        }
+        TokenModLayout::GlobalNoisy => mul_last_dim(blk, normed, one_plus_scale_noisy),
         TokenModLayout::SplitSlices {
             prefix_clean,
             noisy_len,
             suffix_clean,
         } => {
-            let gate_c = gate_clean.ok_or_else(|| {
-                Error::Config("SplitSlices gated residual+norm requires gate_clean".into())
-            })?;
-            if scale_noisy.is_some() && scale_clean.is_none() {
-                return Err(Error::Config(
-                    "SplitSlices gated residual+norm modulation requires scale_clean".into(),
-                ));
+            let scale_c = one_plus_scale_clean.expect("SplitSlices requires clean scale");
+            let mut parts = Vec::with_capacity(3);
+            let mut off = 0usize;
+            if prefix_clean > 0 {
+                let seg = blk.slice(normed, 1, off, prefix_clean)?;
+                parts.push(mul_last_dim(blk, seg, scale_c)?);
+                off += prefix_clean;
             }
-            debug_assert_eq!(prefix_clean + noisy_len + suffix_clean, seq);
-            for bi in 0..b {
-                let xb = x.narrow(0, bi, 1)?.view([seq, d])?;
-                let yb = y.narrow(0, bi, 1)?.view([seq, d])?;
-                let ob = out.narrow(0, bi, 1)?.view([seq, d])?;
-                let gn = gate_noisy.narrow(0, bi, 1)?;
-                let gc = gate_c.narrow(0, bi, 1)?;
-                let sn = match scale_noisy {
-                    Some(s) => Some(s.narrow(0, bi, 1)?),
-                    None => None,
-                };
-                let sc = match scale_clean {
-                    Some(s) => Some(s.narrow(0, bi, 1)?),
-                    None => None,
-                };
-                let mut off = 0usize;
-                if prefix_clean > 0 {
-                    let mut xs = xb.slice(0, off..off + prefix_clean)?;
-                    let ys = yb.slice(0, off..off + prefix_clean)?;
-                    let mut dst = ob.slice(0, off..off + prefix_clean)?;
-                    norm.forward_residual_adaln_into(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gc),
-                        GateMode::Tanh,
-                        None,
-                        sc.as_ref(),
-                        &mut dst,
-                    )?;
-                    off += prefix_clean;
-                }
-                if noisy_len > 0 {
-                    let mut xs = xb.slice(0, off..off + noisy_len)?;
-                    let ys = yb.slice(0, off..off + noisy_len)?;
-                    let mut dst = ob.slice(0, off..off + noisy_len)?;
-                    norm.forward_residual_adaln_into(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gn),
-                        GateMode::Tanh,
-                        None,
-                        sn.as_ref(),
-                        &mut dst,
-                    )?;
-                    off += noisy_len;
-                }
-                if suffix_clean > 0 {
-                    let mut xs = xb.slice(0, off..off + suffix_clean)?;
-                    let ys = yb.slice(0, off..off + suffix_clean)?;
-                    let mut dst = ob.slice(0, off..off + suffix_clean)?;
-                    norm.forward_residual_adaln_into(
-                        ctx,
-                        &mut xs,
-                        &ys,
-                        Some(&gc),
-                        GateMode::Tanh,
-                        None,
-                        sc.as_ref(),
-                        &mut dst,
-                    )?;
-                }
+            if noisy_len > 0 {
+                let seg = blk.slice(normed, 1, off, noisy_len)?;
+                parts.push(mul_last_dim(blk, seg, one_plus_scale_noisy)?);
+                off += noisy_len;
             }
-            Ok(())
+            if suffix_clean > 0 {
+                let seg = blk.slice(normed, 1, off, suffix_clean)?;
+                parts.push(mul_last_dim(blk, seg, scale_c)?);
+            }
+            if parts.len() == 1 {
+                Ok(parts[0])
+            } else {
+                blk.concat(&parts, 1)
+            }
         }
     }
 }
 
-/// Split a `[B, 4*D]` modulation tensor into four contiguous `[B, D]` chunks.
-///
-/// When `B == 1` and `mod_t` is contiguous, each `narrow(1, i * D, D)` view is already
-/// contiguous (`strides = [4*D, 1]` with leading `dim == 1`), skipping all 4 D2D copies.
-fn split_4_mod(ctx: &StepCtx, mod_t: &Tensor) -> Result<[Tensor; 4]> {
-    if mod_t.ndim() == 2 && mod_t.dim(0)? == 1 && mod_t.is_contiguous() {
-        let d4 = mod_t.dim(1)?;
-        if !d4.is_multiple_of(4) {
-            return Err(Error::Config(format!(
-                "expected 4*D AdaLN modulation width, got {d4}"
-            )));
+/// Apply `x + tanh_gate * y` over contiguous noisy/clean token spans (`tanh_gate` precomputed).
+fn gate_residual_slices<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    y: Value<'p>,
+    layout: TokenModLayout,
+    tanh_gate_noisy: Value<'p>,
+    tanh_gate_clean: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let scaled_y = match layout {
+        TokenModLayout::GlobalNoisy => mul_last_dim(blk, y, tanh_gate_noisy)?,
+        TokenModLayout::SplitSlices {
+            prefix_clean,
+            noisy_len,
+            suffix_clean,
+        } => {
+            let gate_c = tanh_gate_clean.expect("SplitSlices requires clean gate");
+            let mut parts = Vec::with_capacity(3);
+            let mut off = 0usize;
+            if prefix_clean > 0 {
+                let seg = blk.slice(y, 1, off, prefix_clean)?;
+                parts.push(mul_last_dim(blk, seg, gate_c)?);
+                off += prefix_clean;
+            }
+            if noisy_len > 0 {
+                let seg = blk.slice(y, 1, off, noisy_len)?;
+                parts.push(mul_last_dim(blk, seg, tanh_gate_noisy)?);
+                off += noisy_len;
+            }
+            if suffix_clean > 0 {
+                let seg = blk.slice(y, 1, off, suffix_clean)?;
+                parts.push(mul_last_dim(blk, seg, gate_c)?);
+            }
+            if parts.len() == 1 {
+                parts[0]
+            } else {
+                blk.concat(&parts, 1)?
+            }
         }
-        let d = d4 / 4;
-        return Ok([
-            mod_t.narrow(1, 0, d)?,
-            mod_t.narrow(1, d, d)?,
-            mod_t.narrow(1, 2 * d, d)?,
-            mod_t.narrow(1, 3 * d, d)?,
-        ]);
-    }
-    let chunks = mod_t.chunk(4, -1)?;
-    if chunks.len() != 4 {
-        return Err(Error::Config(format!(
-            "expected 4 AdaLN chunks, got {}",
-            chunks.len()
-        )));
-    }
-    Ok([
-        nn::contiguous(ctx, &chunks[0])?,
-        nn::contiguous(ctx, &chunks[1])?,
-        nn::contiguous(ctx, &chunks[2])?,
-        nn::contiguous(ctx, &chunks[3])?,
-    ])
+    };
+    blk.add(x, scaled_y)
 }
 
-/// One `BriaFibo2TransformerBlock` (used by `noise_refiner.{0..1}` and `layers.{0..43}`).
-#[derive(Debug, Clone)]
-pub struct Fibo2TransformerBlock {
-    pub ada_ln_modulation: Linear,
-    pub attention_norm1: RMSNorm,
-    pub attention: Fibo2Attention,
-    pub attention_norm2: RMSNorm,
-    pub cross_injection: Option<Fibo2CrossInjection>,
-    pub ffn_norm1: RMSNorm,
-    pub feed_forward: Fibo2FeedForward,
-    pub ffn_norm2: RMSNorm,
+/// Precomputed per-block AdaLN modulation vectors (`1 + scale_msa`, `tanh(gate_msa)`,
+/// `1 + scale_mlp`, `tanh(gate_mlp)`).
+#[derive(Clone, Copy)]
+struct BlockModParts<'p> {
+    one_plus_scale_msa: Value<'p>,
+    tanh_gate_msa: Value<'p>,
+    one_plus_scale_mlp: Value<'p>,
+    tanh_gate_mlp: Value<'p>,
 }
 
-impl Fibo2TransformerBlock {
-    fn load(loader: &WeightLoader, cfg: &Fibo2Config, has_injection: bool) -> Result<Self> {
-        let d = cfg.dim;
-        let hd = cfg.head_dim();
-        let ada_ln_modulation =
-            loader
-                .pp("adaLN_modulation")
-                .linear_bias_no_quant("0", cfg.adaln_embed_dim, 4 * d)?;
-        let attention_norm1 = loader.rms_norm("attention_norm1", d, cfg.norm_eps)?;
-        let attention =
-            Fibo2Attention::load(&loader.pp("attention"), d, cfg.n_heads, hd, d, cfg.norm_eps)?;
-        let attention_norm2 = loader.rms_norm("attention_norm2", d, cfg.norm_eps)?;
-        let cross_injection = if has_injection {
-            Some(Fibo2CrossInjection::load(loader, cfg)?)
+fn unpack_block_mod_row<'p>(
+    blk: &Net<'p>,
+    mod_row_1_4d: Value<'p>,
+    dim: usize,
+) -> AuthorResult<BlockModParts<'p>> {
+    let scale_msa = blk.slice(mod_row_1_4d, 1, 0, dim)?;
+    let gate_msa = blk.slice(mod_row_1_4d, 1, dim, dim)?;
+    let scale_mlp = blk.slice(mod_row_1_4d, 1, 2 * dim, dim)?;
+    let gate_mlp = blk.slice(mod_row_1_4d, 1, 3 * dim, dim)?;
+    Ok(BlockModParts {
+        one_plus_scale_msa: add_one_op(blk, scale_msa)?,
+        tanh_gate_msa: tanh_op(blk, gate_msa)?,
+        one_plus_scale_mlp: add_one_op(blk, scale_mlp)?,
+        tanh_gate_mlp: tanh_op(blk, gate_mlp)?,
+    })
+}
+
+fn compute_block_modulations<'p>(
+    blk: &Net<'p>,
+    cfg: &Fibo2Config,
+    adaln_pair: Value<'p>,
+    adaln_noisy: Value<'p>,
+    needs_clean: bool,
+) -> AuthorResult<(BlockModParts<'p>, Option<BlockModParts<'p>>)> {
+    let ada = blk.sub("adaLN_modulation");
+    if needs_clean {
+        let mod_both = ada.linear_bias("0", adaln_pair, 4 * cfg.dim)?;
+        let mod_n = blk.slice(mod_both, 0, 0, 1)?;
+        let mod_c = blk.slice(mod_both, 0, 1, 1)?;
+        Ok((
+            unpack_block_mod_row(blk, mod_n, cfg.dim)?,
+            Some(unpack_block_mod_row(blk, mod_c, cfg.dim)?),
+        ))
+    } else {
+        let mod_n = ada.linear_bias("0", adaln_noisy, 4 * cfg.dim)?;
+        Ok((unpack_block_mod_row(blk, mod_n, cfg.dim)?, None))
+    }
+}
+
+/// Apply one `BriaFibo2TransformerBlock` body given precomputed modulations.
+#[allow(clippy::too_many_arguments)]
+fn fibo2_block_body<'p>(
+    blk: &Net<'p>,
+    cfg: &Fibo2Config,
+    x: Value<'p>,
+    rope: (Value<'p>, Value<'p>),
+    layout: TokenModLayout,
+    noisy_mod: BlockModParts<'p>,
+    clean_mod: Option<BlockModParts<'p>>,
+    injection: Option<(Value<'p>, Option<Value<'p>>, Value<'p>)>,
+) -> AuthorResult<Value<'p>> {
+    let d = cfg.dim;
+    let hd = cfg.head_dim();
+    let eps = cfg.norm_eps;
+
+    // 1. Self-attention + post-norm + tanh-gated residual.
+    let attn_in = rms_norm_modulated_slices(
+        blk,
+        "attention_norm1",
+        x,
+        eps,
+        layout,
+        noisy_mod.one_plus_scale_msa,
+        clean_mod.map(|m| m.one_plus_scale_msa),
+    )?;
+    let attn_out = fibo2_attention_forward(
+        &blk.sub("attention"),
+        attn_in,
+        None,
+        Some(rope),
+        None,
+        d,
+        cfg.n_heads,
+        hd,
+        eps,
+    )?;
+    let attn_post = blk.rms_norm_weighted("attention_norm2", attn_out, eps)?;
+    let mut h = gate_residual_slices(
+        blk,
+        x,
+        attn_post,
+        layout,
+        noisy_mod.tanh_gate_msa,
+        clean_mod.map(|m| m.tanh_gate_msa),
+    )?;
+
+    // 2. Optional sparse gated text cross-attention injection (`layers.{6, 14, 22, 30, 38}`).
+    if let Some((text_bundle, text_bias, tanh_gate)) = injection {
+        let cn1 = blk.rms_norm_weighted("cross_attn_norm1", h, eps)?;
+        let ca = fibo2_attention_forward(
+            &blk.sub("cross_attention"),
+            cn1,
+            Some(text_bundle),
+            None,
+            text_bias,
+            d,
+            cfg.n_heads,
+            hd,
+            eps,
+        )?;
+        let cn2 = blk.rms_norm_weighted("cross_attn_norm2", ca, eps)?;
+        let gated_cn2 = mul_scalar(blk, cn2, tanh_gate)?;
+        h = blk.add(h, gated_cn2)?;
+    }
+
+    // 3. SwiGLU FFN + post-norm + tanh-gated residual.
+    let ffn_in = rms_norm_modulated_slices(
+        blk,
+        "ffn_norm1",
+        h,
+        eps,
+        layout,
+        noisy_mod.one_plus_scale_mlp,
+        clean_mod.map(|m| m.one_plus_scale_mlp),
+    )?;
+    let ffn_out = fibo2_ffn_forward(&blk.sub("feed_forward"), ffn_in, d, cfg.ffn_hidden_dim)?;
+    let ffn_post = blk.rms_norm_weighted("ffn_norm2", ffn_out, eps)?;
+    gate_residual_slices(
+        blk,
+        h,
+        ffn_post,
+        layout,
+        noisy_mod.tanh_gate_mlp,
+        clean_mod.map(|m| m.tanh_gate_mlp),
+    )
+}
+
+// ============================================================================
+// Author Forward Functions & Graph Recorders
+// ============================================================================
+
+/// Author `BriaFibo2PerceiverResampler` forward: compresses `bundle_0` (`[1, S_txt, cap_feat_dim]`)
+/// into `[1, num_gist_tokens, dim]` gist tokens (timestep-independent; precomputable once/prompt).
+pub fn fibo2_perceiver_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Fibo2Config,
+    bundle_0: Value<'p>,
+    num_gist_tokens: usize,
+    dtype: DType,
+) -> AuthorResult<Value<'p>> {
+    let d = cfg.dim;
+    let hd = cfg.head_dim();
+    let eps = cfg.norm_eps;
+    let perc = net.sub("perceiver");
+
+    let latent_queries = perc.weight_tensor("latent_queries", &[cfg.max_num_gist_tokens, d], dtype)?;
+    let q_slice = if num_gist_tokens < cfg.max_num_gist_tokens {
+        perc.slice(latent_queries, 0, 0, num_gist_tokens)?
+    } else {
+        latent_queries
+    };
+    let mut latents = perc.reshape(q_slice, [1, num_gist_tokens, d])?;
+
+    let layers = perc.sub("layers");
+    for i in 0..cfg.perceiver_num_layers {
+        let lp = layers.sub(i.to_string());
+        let norm_c = lp.rms_norm_weighted("cross_attn_norm", latents, eps)?;
+        let ca = fibo2_attention_forward(
+            &lp.sub("cross_attention"),
+            norm_c,
+            Some(bundle_0),
+            None,
+            None,
+            d,
+            cfg.n_heads,
+            hd,
+            eps,
+        )?;
+        latents = lp.add(latents, ca)?;
+
+        let norm_s = lp.rms_norm_weighted("self_attn_norm", latents, eps)?;
+        let sa = fibo2_attention_forward(
+            &lp.sub("self_attention"),
+            norm_s,
+            None,
+            None,
+            None,
+            d,
+            cfg.n_heads,
+            hd,
+            eps,
+        )?;
+        latents = lp.add(latents, sa)?;
+
+        let norm_f = lp.rms_norm_weighted("ffn_norm", latents, eps)?;
+        let ff = fibo2_ffn_forward(&lp.sub("ffn"), norm_f, d, cfg.ffn_hidden_dim)?;
+        latents = lp.add(latents, ff)?;
+    }
+
+    perc.rms_norm_weighted("norm_out", latents, eps)
+}
+
+type NegBranchInputs<'p, 'b> = (Value<'p>, (Value<'p>, Value<'p>), &'b [Value<'p>], Option<Value<'p>>);
+
+/// Core Fibo 2.0 denoising forward (`x_embedder`, `t_embedder`, `noise_refiner.{0..1}`,
+/// `layers.{0..43}`, `final_layer`) shared by both [`record_fibo2_step_graph`] and
+/// [`record_fibo2_full_graph`].
+#[allow(clippy::too_many_arguments)]
+fn fibo2_step_core<'p>(
+    net: &Net<'p>,
+    cfg: &Fibo2Config,
+    image_tokens: Value<'p>,
+    ctx_tokens: Option<Value<'p>>,
+    t_sin_pair: Value<'p>,
+    img_rope: (Value<'p>, Value<'p>),
+    cond_gist: Value<'p>,
+    cond_joint_rope: (Value<'p>, Value<'p>),
+    cond_inj_bundles: &[Value<'p>],
+    cond_inj_bias: Option<Value<'p>>,
+    neg_branch: Option<NegBranchInputs<'p, '_>>,
+    dtype: DType,
+) -> AuthorResult<(Value<'p>, Option<Value<'p>>)> {
+    let img_len = net.shape(image_tokens)?[1];
+    let ctx_len = match ctx_tokens {
+        Some(t) => net.shape(t)?[1],
+        None => 0,
+    };
+    let cond_gist_len = net.shape(cond_gist)?[1];
+
+    // 1. Batched timestep embedding `[2, 256] -> [2, adaln_embed_dim]` (`row 0 = noisy, row 1 = clean`).
+    let t_mlp = net.sub("t_embedder").sub("mlp");
+    let t_h = t_mlp.linear_bias("0", t_sin_pair, cfg.timestep_mid_dim)?;
+    let t_h = t_mlp.silu(t_h)?;
+    let adaln_pair = t_mlp.linear_bias("2", t_h, cfg.adaln_embed_dim)?;
+    let adaln_noisy = net.slice(adaln_pair, 0, 0, 1)?;
+
+    // 2. Patch embedder `x_embedder` on `[image, context...]` (shared across CFG).
+    let packed = match ctx_tokens {
+        Some(ct) => net.concat(&[image_tokens, ct], 1)?,
+        None => image_tokens,
+    };
+    let mut img_stream = net.linear_bias("x_embedder", packed, cfg.dim)?;
+
+    // 3. Streamed `noise_refiner.{0..n_refiner_layers}` on `[image (noisy), context (clean)]`
+    //    (text-independent: executes ONCE even when CFG is active!).
+    let refiner_layout = if ctx_len == 0 {
+        TokenModLayout::GlobalNoisy
+    } else {
+        TokenModLayout::SplitSlices {
+            prefix_clean: 0,
+            noisy_len: img_len,
+            suffix_clean: ctx_len,
+        }
+    };
+    let refiner_needs_clean = matches!(refiner_layout, TokenModLayout::SplitSlices { .. });
+    for i in 0..cfg.n_refiner_layers {
+        img_stream = net.block(i, "noise_refiner", |b| {
+            let (noisy_mod, clean_mod) =
+                compute_block_modulations(b, cfg, adaln_pair, adaln_noisy, refiner_needs_clean)?;
+            fibo2_block_body(
+                b,
+                cfg,
+                img_stream,
+                img_rope,
+                refiner_layout,
+                noisy_mod,
+                clean_mod,
+                None,
+            )
+        })?;
+    }
+
+    // 4. Single-stream `[gist (clean), image (noisy), context (clean)]` for cond (and optional uncond).
+    let mut hidden_cond = net.concat(&[cond_gist, img_stream], 1)?;
+    let cond_layout = TokenModLayout::SplitSlices {
+        prefix_clean: cond_gist_len,
+        noisy_len: img_len,
+        suffix_clean: ctx_len,
+    };
+    let (mut hidden_uncond, neg_layout, neg_gist_len) = match neg_branch {
+        Some((neg_gist, _, _, _)) => {
+            let ngl = net.shape(neg_gist)?[1];
+            (
+                Some(net.concat(&[neg_gist, img_stream], 1)?),
+                Some(TokenModLayout::SplitSlices {
+                    prefix_clean: ngl,
+                    noisy_len: img_len,
+                    suffix_clean: ctx_len,
+                }),
+                ngl,
+            )
+        }
+        None => (None, None, 0),
+    };
+
+    // 5. Streamed main `layers.{0..n_layers}` (single block pass for both CFG streams!).
+    for i in 0..cfg.n_layers {
+        let inj_idx = cfg.injection_bundle_index(i).map(|idx1| idx1 - 1);
+        let (next_cond, next_uncond) = net.block(i, "layers", |b| {
+            let (noisy_mod, clean_mod) =
+                compute_block_modulations(b, cfg, adaln_pair, adaln_noisy, true)?;
+            let tanh_gate = match inj_idx {
+                Some(_) => {
+                    let g_raw = b.weight_tensor("cross_attn_gate", &[1], dtype)?;
+                    Some(tanh_op(b, g_raw)?)
+                }
+                None => None,
+            };
+            let cond_inj =
+                inj_idx.map(|k| (cond_inj_bundles[k], cond_inj_bias, tanh_gate.expect("gate")));
+            let hc = fibo2_block_body(
+                b,
+                cfg,
+                hidden_cond,
+                cond_joint_rope,
+                cond_layout,
+                noisy_mod,
+                clean_mod,
+                cond_inj,
+            )?;
+            let hu = if let (Some(h_u), Some((_, neg_rope, neg_bundles, neg_bias)), Some(nl)) =
+                (hidden_uncond, neg_branch, neg_layout)
+            {
+                let neg_inj =
+                    inj_idx.map(|k| (neg_bundles[k], neg_bias, tanh_gate.expect("gate")));
+                Some(fibo2_block_body(
+                    b,
+                    cfg,
+                    h_u,
+                    neg_rope,
+                    nl,
+                    noisy_mod,
+                    clean_mod,
+                    neg_inj,
+                )?)
+            } else {
+                None
+            };
+            Ok((hc, hu))
+        })?;
+        hidden_cond = next_cond;
+        hidden_uncond = next_uncond;
+    }
+
+    // 6. Final layer (`LayerNorm(no_affine, 1e-6) * (1 + adaLN_modulation.1(silu(c))) -> linear`).
+    let fl = net.sub("final_layer");
+    let c_silu = fl.silu(adaln_noisy)?;
+    let final_scale = fl.sub("adaLN_modulation").linear_bias("1", c_silu, cfg.dim)?;
+    let one_plus_final = add_one_op(&fl, final_scale)?;
+
+    let project_final = |h_seq: Value<'p>, gist_len: usize| -> AuthorResult<Value<'p>> {
+        let img_only = fl.slice(h_seq, 1, gist_len, img_len)?;
+        let normed = fl.layer_norm("norm_final", img_only, FIBO2_FINAL_NORM_EPS, false)?;
+        let modulated = mul_last_dim(&fl, normed, one_plus_final)?;
+        fl.linear_bias("linear", modulated, cfg.patch_channels())
+    };
+
+    let vel_cond = project_final(hidden_cond, cond_gist_len)?;
+    let vel_uncond = match hidden_uncond {
+        Some(hu) => Some(project_final(hu, neg_gist_len)?),
+        None => None,
+    };
+
+    Ok((vel_cond, vel_uncond))
+}
+
+/// Record the step-invariant `BriaFibo2PerceiverResampler` [`OpGraph`] (`bundle_0 -> gist`).
+pub fn record_fibo2_perceiver_graph(
+    cfg: &Fibo2Config,
+    text_len: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let num_gist = compute_gist_count(
+        text_len,
+        cfg.min_num_gist_tokens,
+        cfg.max_num_gist_tokens,
+        cfg.gist_step,
+        cfg.gist_min_text_len,
+        cfg.gist_max_text_len,
+    );
+    let descs = [(
+        "bundle_0",
+        TensorDesc::contiguous(vec![1, text_len, cfg.cap_feat_dim], dtype),
+    )];
+    Net::record(&descs, resolver, |net, ins| {
+        fibo2_perceiver_forward(net, cfg, ins[0], num_gist, dtype)
+    })
+}
+
+/// Record a single-step (or fused single-pass CFG) Fibo 2.0 denoising [`OpGraph`] consuming
+/// precomputed Perceiver gist tokens.
+pub fn record_fibo2_step_graph(
+    cfg: &Fibo2Config,
+    spec: &Fibo2StepSpec,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let half = cfg.head_dim() / 2;
+    let img_seq = spec.img_tokens + spec.ctx_tokens;
+    let cond_joint_seq = spec.cond_gist_tokens + img_seq;
+    let n_inj = cfg.injection_layer_ids.len();
+
+    let mut owned_names: Vec<String> = Vec::with_capacity(12 + 2 * n_inj);
+    let mut descs_owned: Vec<TensorDesc> = Vec::with_capacity(12 + 2 * n_inj);
+    let mut push_in = |name: String, desc: TensorDesc| {
+        owned_names.push(name);
+        descs_owned.push(desc);
+    };
+
+    push_in(
+        "image_tokens".into(),
+        TensorDesc::contiguous(vec![1, spec.img_tokens, cfg.patch_channels()], dtype),
+    );
+    push_in(
+        "t_sin_pair".into(),
+        TensorDesc::contiguous(vec![2, FIBO2_ADALN_EMBED_DIM], dtype),
+    );
+    push_in("img_cos".into(), TensorDesc::contiguous(vec![img_seq, half], DType::F32));
+    push_in("img_sin".into(), TensorDesc::contiguous(vec![img_seq, half], DType::F32));
+    push_in(
+        "cond_gist".into(),
+        TensorDesc::contiguous(vec![1, spec.cond_gist_tokens, cfg.dim], dtype),
+    );
+    push_in(
+        "cond_joint_cos".into(),
+        TensorDesc::contiguous(vec![cond_joint_seq, half], DType::F32),
+    );
+    push_in(
+        "cond_joint_sin".into(),
+        TensorDesc::contiguous(vec![cond_joint_seq, half], DType::F32),
+    );
+    for k in 0..n_inj {
+        push_in(
+            format!("cond_bundle_{k}"),
+            TensorDesc::contiguous(vec![1, spec.cond_inj_text_len, cfg.cap_feat_dim], dtype),
+        );
+    }
+    if spec.ctx_tokens > 0 {
+        push_in(
+            "ctx_tokens".into(),
+            TensorDesc::contiguous(vec![1, spec.ctx_tokens, cfg.patch_channels()], dtype),
+        );
+    }
+    if spec.cond_has_inj_bias {
+        push_in(
+            "cond_inj_bias".into(),
+            TensorDesc::contiguous(vec![1, 1, 1, spec.cond_inj_text_len], DType::F32),
+        );
+    }
+    if spec.do_cfg {
+        let neg_joint_seq = spec.neg_gist_tokens + img_seq;
+        push_in(
+            "neg_gist".into(),
+            TensorDesc::contiguous(vec![1, spec.neg_gist_tokens, cfg.dim], dtype),
+        );
+        push_in(
+            "neg_joint_cos".into(),
+            TensorDesc::contiguous(vec![neg_joint_seq, half], DType::F32),
+        );
+        push_in(
+            "neg_joint_sin".into(),
+            TensorDesc::contiguous(vec![neg_joint_seq, half], DType::F32),
+        );
+        for k in 0..n_inj {
+            push_in(
+                format!("neg_bundle_{k}"),
+                TensorDesc::contiguous(vec![1, spec.neg_inj_text_len, cfg.cap_feat_dim], dtype),
+            );
+        }
+        if spec.neg_has_inj_bias {
+            push_in(
+                "neg_inj_bias".into(),
+                TensorDesc::contiguous(vec![1, 1, 1, spec.neg_inj_text_len], DType::F32),
+            );
+        }
+    }
+
+    let descs: Vec<(&str, TensorDesc)> = owned_names
+        .iter()
+        .map(String::as_str)
+        .zip(descs_owned)
+        .collect();
+
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let mut cur = 7usize;
+        let cond_inj_bundles = &ins[cur..cur + n_inj];
+        cur += n_inj;
+        let ctx_tokens = (spec.ctx_tokens > 0).then(|| {
+            let v = ins[cur];
+            cur += 1;
+            v
+        });
+        let cond_inj_bias = spec.cond_has_inj_bias.then(|| {
+            let v = ins[cur];
+            cur += 1;
+            v
+        });
+        let neg_branch = if spec.do_cfg {
+            let neg_gist = ins[cur];
+            let neg_cos = ins[cur + 1];
+            let neg_sin = ins[cur + 2];
+            cur += 3;
+            let neg_bundles = &ins[cur..cur + n_inj];
+            cur += n_inj;
+            let neg_bias = spec.neg_has_inj_bias.then(|| ins[cur]);
+            Some((neg_gist, (neg_cos, neg_sin), neg_bundles, neg_bias))
         } else {
             None
         };
-        let ffn_norm1 = loader.rms_norm("ffn_norm1", d, cfg.norm_eps)?;
-        let feed_forward =
-            Fibo2FeedForward::load(&loader.pp("feed_forward"), d, cfg.ffn_hidden_dim)?;
-        let ffn_norm2 = loader.rms_norm("ffn_norm2", d, cfg.norm_eps)?;
 
-        Ok(Self {
-            ada_ln_modulation,
-            attention_norm1,
-            attention,
-            attention_norm2,
-            cross_injection,
-            ffn_norm1,
-            feed_forward,
-            ffn_norm2,
+        let (vc, vu) = fibo2_step_core(
+            net,
+            cfg,
+            ins[0],
+            ctx_tokens,
+            ins[1],
+            (ins[2], ins[3]),
+            ins[4],
+            (ins[5], ins[6]),
+            cond_inj_bundles,
+            cond_inj_bias,
+            neg_branch,
+            dtype,
+        )?;
+        Ok(match vu {
+            Some(u) => vec![vc, u],
+            None => vec![vc],
         })
+    })
+}
+
+/// Record the complete single-graph Fibo 2.0 forward (Perceiver + `noise_refiner` + `layers` +
+/// `final_layer`), used for single-source-of-truth 783/783 manifest derivation and bit-identity
+/// verification against the split Perceiver + Step graphs.
+#[allow(clippy::too_many_arguments)]
+pub fn record_fibo2_full_graph(
+    cfg: &Fibo2Config,
+    img_tokens: usize,
+    ctx_tokens: usize,
+    text_len: usize,
+    inj_text_len: usize,
+    has_inj_bias: bool,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let half = cfg.head_dim() / 2;
+    let num_gist = compute_gist_count(
+        text_len,
+        cfg.min_num_gist_tokens,
+        cfg.max_num_gist_tokens,
+        cfg.gist_step,
+        cfg.gist_min_text_len,
+        cfg.gist_max_text_len,
+    );
+    let img_seq = img_tokens + ctx_tokens;
+    let joint_seq = num_gist + img_seq;
+    let n_inj = cfg.injection_layer_ids.len();
+
+    let mut owned_names: Vec<String> = Vec::with_capacity(9 + n_inj);
+    let mut descs_owned: Vec<TensorDesc> = Vec::with_capacity(9 + n_inj);
+    let mut push_in = |name: String, desc: TensorDesc| {
+        owned_names.push(name);
+        descs_owned.push(desc);
+    };
+
+    push_in(
+        "image_tokens".into(),
+        TensorDesc::contiguous(vec![1, img_tokens, cfg.patch_channels()], dtype),
+    );
+    push_in(
+        "t_sin_pair".into(),
+        TensorDesc::contiguous(vec![2, FIBO2_ADALN_EMBED_DIM], dtype),
+    );
+    push_in("img_cos".into(), TensorDesc::contiguous(vec![img_seq, half], DType::F32));
+    push_in("img_sin".into(), TensorDesc::contiguous(vec![img_seq, half], DType::F32));
+    push_in(
+        "joint_cos".into(),
+        TensorDesc::contiguous(vec![joint_seq, half], DType::F32),
+    );
+    push_in(
+        "joint_sin".into(),
+        TensorDesc::contiguous(vec![joint_seq, half], DType::F32),
+    );
+    push_in(
+        "bundle_0".into(),
+        TensorDesc::contiguous(vec![1, text_len, cfg.cap_feat_dim], dtype),
+    );
+    for k in 0..n_inj {
+        push_in(
+            format!("bundle_{}", k + 1),
+            TensorDesc::contiguous(vec![1, inj_text_len, cfg.cap_feat_dim], dtype),
+        );
+    }
+    if ctx_tokens > 0 {
+        push_in(
+            "ctx_tokens".into(),
+            TensorDesc::contiguous(vec![1, ctx_tokens, cfg.patch_channels()], dtype),
+        );
+    }
+    if has_inj_bias {
+        push_in(
+            "inj_bias".into(),
+            TensorDesc::contiguous(vec![1, 1, 1, inj_text_len], DType::F32),
+        );
     }
 
-    fn compute_modulations(
-        &self,
-        ctx: &StepCtx,
-        adaln_noisy: &Tensor,
-        adaln_clean: Option<&Tensor>,
-        adaln_noisy_clean: Option<&Tensor>,
-        needs_clean: bool,
-    ) -> Result<([Tensor; 4], Option<[Tensor; 4]>)> {
-        if needs_clean {
-            if let Some(packed) = adaln_noisy_clean {
-                let b = adaln_noisy.dim(0)?;
-                let mod_both = self.ada_ln_modulation.forward(ctx, packed)?;
-                let mod_n = mod_both.narrow(0, 0, b)?;
-                let mod_c = mod_both.narrow(0, b, b)?;
-                return Ok((split_4_mod(ctx, &mod_n)?, Some(split_4_mod(ctx, &mod_c)?)));
-            }
-            if let Some(c) = adaln_clean {
-                let b = adaln_noisy.dim(0)?;
-                let packed = nn::cat(ctx, &[adaln_noisy, c], 0)?;
-                let mod_both = self.ada_ln_modulation.forward(ctx, &packed)?;
-                let mod_n = mod_both.narrow(0, 0, b)?;
-                let mod_c = mod_both.narrow(0, b, b)?;
-                return Ok((split_4_mod(ctx, &mod_n)?, Some(split_4_mod(ctx, &mod_c)?)));
-            }
-        }
-        let mod_n = self.ada_ln_modulation.forward(ctx, adaln_noisy)?;
-        Ok((split_4_mod(ctx, &mod_n)?, None))
+    let descs: Vec<(&str, TensorDesc)> = owned_names
+        .iter()
+        .map(String::as_str)
+        .zip(descs_owned)
+        .collect();
+
+    Net::record(&descs, resolver, |net, ins| {
+        let mut cur = 7usize;
+        let inj_bundles = &ins[cur..cur + n_inj];
+        cur += n_inj;
+        let ctx_in = (ctx_tokens > 0).then(|| {
+            let v = ins[cur];
+            cur += 1;
+            v
+        });
+        let inj_bias = has_inj_bias.then(|| ins[cur]);
+        let gist = fibo2_perceiver_forward(net, cfg, ins[6], num_gist, dtype)?;
+        let (vel, _) = fibo2_step_core(
+            net,
+            cfg,
+            ins[0],
+            ctx_in,
+            ins[1],
+            (ins[2], ins[3]),
+            gist,
+            (ins[4], ins[5]),
+            inj_bundles,
+            inj_bias,
+            None,
+            dtype,
+        )?;
+        Ok(vel)
+    })
+}
+
+// ============================================================================
+// Single-Source-of-Truth 783-Tensor Manifest Derivation & Synthetic Weights
+// ============================================================================
+
+struct ManifestProbeResolver;
+
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn forward_in_place_with_mod(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        rope: &RopeTable,
-        zero_shift: &Tensor,
-        layout: TokenModLayout,
-        noisy_parts: &[Tensor; 4],
-        clean_parts: Option<&[Tensor; 4]>,
-        text_bundle: Option<&Tensor>,
-        text_bias: Option<&Tensor>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        let [scale_msa_n, gate_msa_n, scale_mlp_n, gate_mlp_n] = noisy_parts;
-        let shape = x.shape().to_vec();
-        let dtype = x.dtype();
-
-        // 1. Self-attention sub-block in its own scoped_out so Q/K/V/SDPA intermediates are
-        //    reclaimed immediately after `attention_norm2` before cross-injection / FFN begins,
-        //    then fuse `tanh(gate_msa)` residual + next sub-block pre-norm (`cr-370`, `GateMode::Tanh`).
-        if let Some(ref inj) = self.cross_injection {
-            ctx.scope(|s| {
-                let bundle = text_bundle.ok_or_else(|| {
-                    Error::Config(format!(
-                        "injection block layer {layer_idx} requires text bundle tensor"
-                    ))
-                })?;
-                let cn1 = s.scoped_out(shape.as_slice(), dtype, |a_s, cn1_out| {
-                    let attn_post = a_s.scoped_out(shape.as_slice(), dtype, |in_s, post_out| {
-                        let attn_in = rms_norm_modulated_slices(
-                            in_s,
-                            &self.attention_norm1,
-                            x,
-                            zero_shift,
-                            layout,
-                            scale_msa_n,
-                            clean_parts.map(|p| &p[0]),
-                        )?;
-                        let attn_out = self.attention.forward(
-                            in_s,
-                            &attn_in,
-                            None,
-                            Some(rope),
-                            layer_idx,
-                            step_idx,
-                            total_steps,
-                        )?;
-                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
-                    })?;
-                    gate_residual_tanh_norm_slices_into(
-                        a_s,
-                        x,
-                        &attn_post,
-                        &inj.cross_attn_norm1,
-                        layout,
-                        gate_msa_n,
-                        clean_parts.map(|p| &p[1]),
-                        None,
-                        None,
-                        cn1_out,
-                    )
-                })?;
-                let ca = inj.cross_attention.forward_with_bias(
-                    s,
-                    &cn1,
-                    Some(bundle),
-                    None,
-                    text_bias,
-                    layer_idx,
-                    step_idx,
-                    total_steps,
-                )?;
-                let cn2 = inj.cross_attn_norm2.forward(s, &ca)?;
-                let gate_raw = inj.cross_attn_gate.as_tensor();
-                let gate_cast = if gate_raw.dtype() == x.dtype() {
-                    gate_raw.clone()
-                } else {
-                    nn::to_dtype(s, gate_raw, x.dtype())?
-                };
-                let numel = x.numel();
-                let mut x_flat = x.view([numel, 1])?;
-                let y_flat = cn2.view([numel, 1])?;
-                nn::gate_residual_in_place_with_mode(
-                    s,
-                    &mut x_flat,
-                    &y_flat,
-                    Some(&gate_cast),
-                    GateMode::Tanh,
-                )
-            })?;
-
-            // SwiGLU FFN sub-block in its own scratch scope.
-            ctx.scope(|s| {
-                let ffn_in = rms_norm_modulated_slices(
-                    s,
-                    &self.ffn_norm1,
-                    x,
-                    zero_shift,
-                    layout,
-                    scale_mlp_n,
-                    clean_parts.map(|p| &p[2]),
-                )?;
-                let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
-                let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
-                gate_residual_tanh_slices(
-                    s,
-                    x,
-                    &ffn_post,
-                    layout,
-                    gate_mlp_n,
-                    clean_parts.map(|p| &p[3]),
-                )
-            })
-        } else {
-            // 41/46 blocks (noise_refiner.{0..1} + 39 non-injection main blocks):
-            // Fuse `x += tanh(gate_msa) * attention_norm2(attn_out)` with `ffn_norm1(x) * (1 + scale_mlp)`
-            // in one single HBM pass (`cr-370`, `GateMode::Tanh`)!
-            ctx.scope(|s| {
-                let ffn_in = s.scoped_out(shape.as_slice(), dtype, |a_s, ffn_in_out| {
-                    let attn_post = a_s.scoped_out(shape.as_slice(), dtype, |in_s, post_out| {
-                        let attn_in = rms_norm_modulated_slices(
-                            in_s,
-                            &self.attention_norm1,
-                            x,
-                            zero_shift,
-                            layout,
-                            scale_msa_n,
-                            clean_parts.map(|p| &p[0]),
-                        )?;
-                        let attn_out = self.attention.forward(
-                            in_s,
-                            &attn_in,
-                            None,
-                            Some(rope),
-                            layer_idx,
-                            step_idx,
-                            total_steps,
-                        )?;
-                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
-                    })?;
-                    gate_residual_tanh_norm_slices_into(
-                        a_s,
-                        x,
-                        &attn_post,
-                        &self.ffn_norm1,
-                        layout,
-                        gate_msa_n,
-                        clean_parts.map(|p| &p[1]),
-                        Some(scale_mlp_n),
-                        clean_parts.map(|p| &p[2]),
-                        ffn_in_out,
-                    )
-                })?;
-                let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
-                let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
-                gate_residual_tanh_slices(
-                    s,
-                    x,
-                    &ffn_post,
-                    layout,
-                    gate_mlp_n,
-                    clean_parts.map(|p| &p[3]),
-                )
-            })
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        rope: &RopeTable,
-        zero_shift: &Tensor,
-        layout: TokenModLayout,
-        adaln_noisy: &Tensor,
-        adaln_clean: Option<&Tensor>,
-        text_bundle: Option<&Tensor>,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        ctx.scope(|s| {
-            // Note: NO leading SiLU before `adaLN_modulation.0`!
-            let needs_clean = matches!(layout, TokenModLayout::SplitSlices { .. });
-            let (noisy_parts, clean_parts) =
-                self.compute_modulations(s, adaln_noisy, adaln_clean, None, needs_clean)?;
-            self.forward_in_place_with_mod(
-                s,
-                x,
-                rope,
-                zero_shift,
-                layout,
-                &noisy_parts,
-                clean_parts.as_ref(),
-                text_bundle,
-                None,
-                layer_idx,
-                step_idx,
-                total_steps,
-            )
-        })
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
     }
 }
 
-/// Final projection (`LayerNorm(no_affine, 1e-6) * (1 + adaLN_modulation.1(silu(c))) -> linear`).
-#[derive(Debug, Clone)]
-pub struct Fibo2FinalLayer {
-    pub norm_final: LayerNorm,
-    pub ada_ln_linear: Linear,
-    pub linear: Linear,
-}
+/// Derive both `ExpectedTensor`s (783/783 canonical) and `BlockGroupSpec`s (`pinned_shared` +
+/// `noise_refiner.{0..1}` + `layers.{0..43}`) directly from recording the full Fibo 2.0 author
+/// forward graph — single source of truth with zero duplicated manifest tables.
+pub fn derive_manifest_from_author_forward(
+    cfg: &Fibo2Config,
+) -> Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
+    cfg.validate()?;
+    let graph = record_fibo2_full_graph(cfg, 1, 0, 1, 1, false, DType::Bf16, &ManifestProbeResolver)
+        .map_err(|e| Error::Config(format!("Fibo2 author manifest recording failed: {e}")))?;
 
-impl Fibo2FinalLayer {
-    fn load(loader: &WeightLoader, cfg: &Fibo2Config) -> Result<Self> {
-        Ok(Self {
-            norm_final: LayerNorm::no_affine(cfg.dim, FIBO2_FINAL_NORM_EPS),
-            ada_ln_linear: loader.pp("adaLN_modulation").linear_bias_no_quant(
-                "1",
-                cfg.adaln_embed_dim,
-                cfg.dim,
-            )?,
-            linear: loader.linear_bias_no_quant("linear", cfg.dim, cfg.patch_channels())?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x_image: &Tensor, adaln_noisy: &Tensor) -> Result<Tensor> {
-        let c_silu = nn::silu(ctx, adaln_noisy)?;
-        let scale = self.ada_ln_linear.forward(ctx, &c_silu)?;
-        let b = x_image.dim(0)?;
-        let normed = if b == 1 {
-            self.norm_final
-                .forward_adaln_opt(ctx, x_image, None, &scale)?
-        } else {
-            let seq = x_image.dim(1)?;
-            let d = x_image.dim(2)?;
-            let out = ctx.alloc([b, seq, d], x_image.dtype())?;
-            for bi in 0..b {
-                let xb = x_image.narrow(0, bi, 1)?;
-                let sb = scale.narrow(0, bi, 1)?;
-                let mut ob = out.narrow(0, bi, 1)?;
-                self.norm_final
-                    .forward_adaln_opt_into(ctx, &xb, None, &sb, &mut ob)?;
-            }
-            out
-        };
-        self.linear.forward(ctx, &normed)
-    }
-}
-
-/// Pinned shared modules (`48` tensors: `x_embedder`, `t_embedder`, `perceiver`, `final_layer`).
-pub struct Fibo2Pinned {
-    pub x_embedder: Linear,
-    pub t_embedder: Fibo2TimestepEmbedder,
-    pub perceiver: Fibo2PerceiverResampler,
-    pub final_layer: Fibo2FinalLayer,
-}
-
-/// Additive logit bias applied to padded tail tokens in bucketed cross-injection attention
-/// (`exp(-1e9) == 0.0` in exact IEEE 754 FP32/BF16 with zero NaN risk in cuDNN Flash SDPA).
-pub const FIBO2_TEXT_PAD_LOGIT_BIAS: f32 = -1.0e9_f32;
-
-/// Precomputed prompt conditioning (persistent gist tokens + injection bundles `[1..=5]`) so the
-/// 2-layer Perceiver Resampler runs ONCE per prompt instead of once per denoising step.
-pub struct Fibo2PrecomputedText {
-    /// Persistent gist tokens `[B, num_gist_tokens, dim]`.
-    pub gist: Tensor,
-    /// Number of gist tokens computed via [`compute_gist_count`] from the unpadded prompt length.
-    pub num_gist_tokens: usize,
-    /// Persistent text bundles for sparse injection layers (`[B, S_bucket, cap_feat_dim]` each,
-    /// ordered to match `config.injection_layer_ids`).
-    pub injection_bundles: Vec<Tensor>,
-    /// Optional additive attention logit mask `[1, 1, 1, S_bucket]` (`F32`, `0.0` for valid prompt
-    /// tokens `0..actual_text_len` and [`FIBO2_TEXT_PAD_LOGIT_BIAS`] for padded tail tokens).
-    /// Present whenever exact-masked text-token bucketing is active so bucketed cross-injection
-    /// produces exact parity with unpadded execution.
-    pub injection_bias: Option<Tensor>,
-}
-
-/// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
-fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let p = ctx.attn_policy();
-    let mut h = OFFSET_BASIS;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
+    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+    let mut record = |key: &str, shape: Vec<u64>| {
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+            shapes.insert(key.to_owned(), shape);
         }
     };
-    mix(p.profile.as_str().as_bytes());
-    mix(p.backend.as_str().as_bytes());
-    mix(p.dense_step_backend.as_str().as_bytes());
-    mix(p.exact_backend.as_str().as_bytes());
-    mix(&(p.dense_first_steps as u64).to_le_bytes());
-    mix(&(p.dense_last_steps as u64).to_le_bytes());
-    mix(&(p.dense_layers.len() as u64).to_le_bytes());
-    for &l in &p.dense_layers {
-        mix(&(l as u64).to_le_bytes());
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            } => {
+                record(&weight.key, vec![*out_features as u64, *in_features as u64]);
+                if let Some(b) = bias {
+                    record(&b.key, vec![*out_features as u64]);
+                }
+            }
+            OpKind::RmsNorm {
+                weight: Some(w), ..
+            } => {
+                let desc = graph.value_desc(node.inputs[0]).expect("RmsNorm input desc");
+                let dim = *desc.shape.last().expect("RmsNorm non-empty shape") as u64;
+                record(&w.key, vec![dim]);
+            }
+            OpKind::QkNormRope {
+                head_dim,
+                q_weight,
+                k_weight,
+                ..
+            } => {
+                record(&q_weight.key, vec![*head_dim as u64]);
+                record(&k_weight.key, vec![*head_dim as u64]);
+            }
+            OpKind::WeightConst { weight } => {
+                let desc = graph
+                    .value_desc(node.outputs[0])
+                    .expect("WeightConst output desc");
+                let shape: Vec<u64> = desc.shape.iter().map(|&d| d as u64).collect();
+                record(&weight.key, shape);
+            }
+            _ => {}
+        }
     }
-    mix(&(p.outlier_layers.len() as u64).to_le_bytes());
-    for &l in &p.outlier_layers {
-        mix(&(l as u64).to_le_bytes());
+
+    let expected_tensors = keys
+        .into_iter()
+        .map(|key| ExpectedTensor {
+            shape: shapes.remove(&key).expect("shape recorded"),
+            quantizable: fibo2_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            optional: false,
+            key,
+        })
+        .collect();
+
+    let mut groups = Vec::with_capacity(1 + graph.blocks.len());
+    groups.push(BlockGroupSpec {
+        name: "pinned_shared".to_owned(),
+        kind: BlockGroupKind::PinnedShared,
+        tensor_keys: graph.pinned_weights.iter().map(|w| w.key.clone()).collect(),
+        stage_only: false,
+    });
+    for blk in &graph.blocks {
+        groups.push(BlockGroupSpec {
+            name: blk.name.strip_prefix("model:").unwrap_or(&blk.name).to_owned(),
+            kind: BlockGroupKind::StreamedBlock,
+            tensor_keys: blk.weights.iter().map(|w| w.key.clone()).collect(),
+            stage_only: false,
+        });
     }
-    mix(&(p.protected_prefix as u64).to_le_bytes());
-    mix(&p.tau.to_bits().to_le_bytes());
-    mix(&[u8::from(p.explicit_backend)]);
-    mix(&(p.sol_block_size as u64).to_le_bytes());
-    mix(&(p.min_seq_len as u64).to_le_bytes());
-    h as usize
+    Ok((expected_tensors, groups))
 }
 
-/// Complete 783-tensor `BriaFibo2Transformer2DModel`.
-pub struct BriaFibo2Transformer2DModel {
-    pub config: Fibo2Config,
-    pub pinned: PinnedModule<Fibo2Pinned>,
-    pub noise_refiner: StreamedBlocks<Fibo2TransformerBlock>,
-    pub layers: StreamedBlocks<Fibo2TransformerBlock>,
-    /// Dominant weight quantization lane observed at load time (used for attention policy).
-    pub dominant_lane: strassen::QuantLane,
+/// Deterministic synthetic weight values for offline testing (norms around `1.0`, `cross_attn_gate`
+/// small non-zero so sparse cross-injection is actively exercised, projections small bounded).
+pub fn synthetic_tensor_values(key: &str, tensor_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    let is_norm_weight = (key.contains("norm") && key.ends_with(".weight"))
+        || key.ends_with(".norm_q.weight")
+        || key.ends_with(".norm_k.weight");
+    let is_cross_gate = key.ends_with(".cross_attn_gate");
+    let mut state = seed
+        .wrapping_add((tensor_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(0xbf58_476d_1ce4_e5b9);
+    let mut out = Vec::with_capacity(numel);
+    for _ in 0..numel {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        let v = if is_norm_weight {
+            1.0 + u * 0.05
+        } else if is_cross_gate {
+            0.25 + u * 0.1
+        } else if key.ends_with(".bias") {
+            u * 0.02
+        } else {
+            u * 0.08
+        };
+        out.push(v);
+    }
+    out
 }
 
-impl BriaFibo2Transformer2DModel {
-    /// Load (or dry-run manifest) all 783 canonical Fibo 2.0 transformer tensors via [`WeightLoader`].
-    pub fn load(config: &Fibo2Config, loader: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let pinned = loader.pinned_group("pinned_shared", |g| {
-            Ok(Fibo2Pinned {
-                x_embedder: g.linear_bias_no_quant(
-                    "x_embedder",
-                    config.patch_channels(),
-                    config.dim,
-                )?,
-                t_embedder: Fibo2TimestepEmbedder::load(
-                    &g.pp("t_embedder"),
-                    config.timestep_mid_dim,
-                    config.adaln_embed_dim,
-                )?,
-                perceiver: Fibo2PerceiverResampler::load(&g.pp("perceiver"), config)?,
-                final_layer: Fibo2FinalLayer::load(&g.pp("final_layer"), config)?,
-            })
-        })?;
-
-        let noise_refiner = loader
-            .streamed_blocks(
-                config.n_refiner_layers,
-                |i| format!("noise_refiner.{i}"),
-                |i, g| Fibo2TransformerBlock::load(&g.pp(format!("noise_refiner.{i}")), config, false),
-            )?
-            .with_phase_id(0);
-
-        let layers = loader
-            .streamed_blocks(
-                config.n_layers,
-                |i| format!("layers.{i}"),
-                |i, g| {
-                    let has_inj = config.injection_bundle_index(i).is_some();
-                    Fibo2TransformerBlock::load(&g.pp(format!("layers.{i}")), config, has_inj)
-                },
-            )?
-            .with_block_id_offset(config.n_refiner_layers)
-            .with_phase_id(1);
-
-        Ok(Self {
-            config: config.clone(),
-            pinned,
-            noise_refiner,
-            layers,
-            dominant_lane: loader.dominant_lane(),
-        })
-    }
-
-    /// Suspend VMM streaming plans on both `noise_refiner` and main `layers` before yielding at a
-    /// `StepYieldGate` boundary.
-    pub fn suspend_vmm_plans(&mut self) {
-        self.noise_refiner.deactivate_plan();
-        self.layers.deactivate_plan();
-    }
-
-    /// Resume VMM streaming plans on both `noise_refiner` and main `layers` after returning from a
-    /// `StepYieldGate` pause.
-    pub fn resume_vmm_plans(
-        &mut self,
-        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
-        allow_plan_activate: bool,
-    ) -> Result<()> {
-        self.noise_refiner.resume_plan(loras, allow_plan_activate)?;
-        self.layers.resume_plan(loras, allow_plan_activate)
-    }
-
-    /// Compute the dynamic Perceiver gist token count for a text sequence of `text_len` tokens.
-    pub fn compute_gist_for_len(&self, text_len: usize) -> usize {
-        compute_gist_count(
-            text_len,
-            self.config.min_num_gist_tokens,
-            self.config.max_num_gist_tokens,
-            self.config.gist_step,
-            self.config.gist_min_text_len,
-            self.config.gist_max_text_len,
-        )
-    }
-
-    /// Run `perceiver` once on `perceiver_bundle` (`[B, S_txt, cap_feat_dim]`) and return a newly
-    /// persisted gist tensor plus `num_gist` (rewinding scratch immediately).
-    pub fn precompute_gist(
-        &self,
-        ctx: &StepCtx,
-        perceiver_bundle: &Tensor,
-    ) -> Result<(Tensor, usize)> {
-        let text_len = perceiver_bundle.dim(1)?;
-        let num_gist = self.compute_gist_for_len(text_len);
-        let gist = ctx.scope(|s| {
-            let gist_scratch = self
-                .pinned
-                .with_pinned(s, |p| p.perceiver.forward(s, perceiver_bundle, num_gist))?;
-            persist_tensor(s, &gist_scratch)
-        })?;
-        Ok((gist, num_gist))
-    }
-
-    /// Run `perceiver` once on `perceiver_bundle` (`[B, S_txt, cap_feat_dim]`) and copy the
-    /// resulting gist tokens directly into caller-owned persistent `dst_gist` (rewinding scratch).
-    pub fn precompute_gist_into(
-        &self,
-        ctx: &StepCtx,
-        perceiver_bundle: &Tensor,
-        dst_gist: &mut Tensor,
-    ) -> Result<usize> {
-        let text_len = perceiver_bundle.dim(1)?;
-        let num_gist = self.compute_gist_for_len(text_len);
-        ctx.scope(|s| {
-            let gist_scratch = self
-                .pinned
-                .with_pinned(s, |p| p.perceiver.forward(s, perceiver_bundle, num_gist))?;
-            nn::copy_into(s, &gist_scratch, dst_gist)
-        })?;
-        Ok(num_gist)
-    }
-
-    /// Run `perceiver` once on `encoder_bundles` (`[B, 6, S_txt, cap_feat_dim]` or slice of 6
-    /// `[B, S_txt, cap_feat_dim]` tensors) and persist gist + injection bundles across steps.
-    ///
-    /// Injection bundles that are ALREADY contiguous persistent tensors (such as host uploads from
-    /// `StepCtx::from_host_bf16`) are retained zero-copy via `Tensor::clone()`; scratch or
-    /// non-contiguous inputs are copied into persistent buffers so scratch callers remain safe.
-    pub fn precompute_text(
-        &self,
-        ctx: &StepCtx,
-        bundles: &[Tensor],
-    ) -> Result<Fibo2PrecomputedText> {
-        self.precompute_text_with_bucket(ctx, bundles, None)
-    }
-
-    /// Run `perceiver` once on unpadded `bundles[0]` (`[B, actual_text_len, cap_feat_dim]`) using
-    /// the exact unpadded `actual_text_len` for [`compute_gist_count`], and persist injection
-    /// bundles `[1..=5]` optionally zero-padded to `injection_bucket_len` with an exact additive
-    /// attention logit mask (`[1, 1, 1, bucket_len]` F32, `0.0` on valid prefix and
-    /// [`FIBO2_TEXT_PAD_LOGIT_BIAS`] on padded tail) so cross-injection produces exact unpadded
-    /// outputs while sharing captured CUDA Graphs across prompt lengths in the same bucket.
-    pub fn precompute_text_with_bucket(
-        &self,
-        ctx: &StepCtx,
-        bundles: &[Tensor],
-        injection_bucket_len: Option<usize>,
-    ) -> Result<Fibo2PrecomputedText> {
-        let expected_bundles = self.config.num_text_bundles();
-        if bundles.len() != expected_bundles {
+/// Populate `backend` with deterministic synthetic weights matching `cfg` and return the
+/// corresponding [`MemoryWeightResolver`].
+pub fn populate_synthetic_fibo2_weights(
+    cfg: &Fibo2Config,
+    seed: u64,
+    dtype: DType,
+    backend: &mut CudaExecBackend,
+) -> Result<MemoryWeightResolver> {
+    let (tensors, _) = derive_manifest_from_author_forward(cfg)?;
+    let enc = match dtype {
+        DType::F32 => WeightEncoding::F32,
+        DType::Bf16 => WeightEncoding::Bf16,
+        DType::Fp16 => WeightEncoding::F16,
+        other => {
             return Err(Error::Config(format!(
-                "Fibo2 precompute_text expected {expected_bundles} bundles, got {}",
-                bundles.len()
+                "populate_synthetic_fibo2_weights unsupported dtype {other}"
             )));
         }
-        let actual_text_len = bundles[0].dim(1)?;
-        if let Some(bucket_len) = injection_bucket_len
-            && bucket_len < actual_text_len
-        {
-            return Err(Error::Config(format!(
-                "Fibo2 injection_bucket_len ({bucket_len}) < actual text_len ({actual_text_len})"
-            )));
-        }
-        let (gist, num_gist) = self.precompute_gist(ctx, &bundles[0])?;
-
-        let mut injection_bundles = Vec::with_capacity(self.config.injection_layer_ids.len());
-        for b in &bundles[1..] {
-            b.validate_live()?;
-            if let Some(bucket_len) = injection_bucket_len {
-                let b_len = b.dim(1)?;
-                if b_len == bucket_len {
-                    if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
-                        injection_bundles.push(b.clone());
-                    } else {
-                        injection_bundles.push(persist_tensor(ctx, b)?);
-                    }
-                } else if b_len < bucket_len {
-                    let batch = b.dim(0)?;
-                    let cap_dim = b.dim(2)?;
-                    let pad_len = bucket_len - b_len;
-                    let pad = match b.dtype() {
-                        DType::Bf16 => ctx.from_host_bf16(
-                            &vec![0u8; batch * pad_len * cap_dim * 2],
-                            [batch, pad_len, cap_dim],
-                        )?,
-                        DType::F32 => ctx.from_host_f32(
-                            &vec![0.0_f32; batch * pad_len * cap_dim],
-                            [batch, pad_len, cap_dim],
-                        )?,
-                        other => {
-                            let z = ctx.from_host_f32(
-                                &vec![0.0_f32; batch * pad_len * cap_dim],
-                                [batch, pad_len, cap_dim],
-                            )?;
-                            nn::to_dtype(ctx, &z, other)?
-                        }
-                    };
-                    let padded = nn::cat(ctx, &[b, &pad], 1)?;
-                    injection_bundles.push(persist_tensor(ctx, &padded)?);
-                } else {
-                    return Err(Error::Config(format!(
-                        "Fibo2 injection bundle seq_len ({b_len}) exceeds bucket_len ({bucket_len})"
-                    )));
-                }
-            } else if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
-                injection_bundles.push(b.clone());
-            } else {
-                injection_bundles.push(persist_tensor(ctx, b)?);
-            }
-        }
-        let injection_bias = match injection_bucket_len {
-            Some(bucket_len) => {
-                let mut bias_vals = vec![0.0_f32; bucket_len];
-                for v in &mut bias_vals[actual_text_len..bucket_len] {
-                    *v = FIBO2_TEXT_PAD_LOGIT_BIAS;
-                }
-                let bias_tmp = ctx.from_host_f32(&bias_vals, [1, 1, 1, bucket_len])?;
-                Some(persist_tensor(ctx, &bias_tmp)?)
-            }
-            None => None,
-        };
-        Ok(Fibo2PrecomputedText {
-            gist,
-            num_gist_tokens: num_gist,
-            injection_bundles,
-            injection_bias,
-        })
+    };
+    let mut resolver = MemoryWeightResolver::new();
+    for (idx, exp) in tensors.iter().enumerate() {
+        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        let numel: usize = shape.iter().product();
+        let vals = synthetic_tensor_values(&exp.key, idx, numel, seed);
+        resolver
+            .insert_shaped("model", &exp.key, shape, enc)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let bytes = encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        backend.insert_weight_bytes("model", &exp.key, bytes);
     }
-
-    /// Compute the full `StepGraph` geometry hash covering scratch arena identity, batch,
-    /// image/context token counts, conditional/unconditional gist & text bundle lengths,
-    /// CFG mode, hidden dim, and active `LoraSet`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compute_geometry_hash(
-        &self,
-        ctx: &StepCtx,
-        batch: usize,
-        num_image_tokens: usize,
-        num_context_tokens: usize,
-        cond_gist_tokens: usize,
-        cond_text_len: usize,
-        neg_gist_tokens: usize,
-        neg_text_len: usize,
-        do_cfg: bool,
-    ) -> u64 {
-        self.compute_geometry_hash_ex(
-            ctx,
-            batch,
-            num_image_tokens,
-            num_context_tokens,
-            cond_gist_tokens,
-            cond_text_len,
-            false,
-            neg_gist_tokens,
-            neg_text_len,
-            false,
-            do_cfg,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compute_geometry_hash_ex(
-        &self,
-        ctx: &StepCtx,
-        batch: usize,
-        num_image_tokens: usize,
-        num_context_tokens: usize,
-        cond_gist_tokens: usize,
-        cond_text_len: usize,
-        cond_has_bias: bool,
-        neg_gist_tokens: usize,
-        neg_text_len: usize,
-        neg_has_bias: bool,
-        do_cfg: bool,
-    ) -> u64 {
-        let arena_id = ctx.scratch().arena_id();
-        geometry_hash(&[
-            (arena_id & 0xffff_ffff) as usize,
-            (arena_id >> 32) as usize,
-            batch,
-            num_image_tokens,
-            num_context_tokens,
-            cond_gist_tokens,
-            cond_text_len,
-            usize::from(cond_has_bias),
-            neg_gist_tokens,
-            neg_text_len,
-            usize::from(neg_has_bias),
-            usize::from(do_cfg),
-            self.config.dim,
-            ctx.loras().len(),
-            ctx.loras().fingerprint() as usize,
-            attn_policy_fingerprint(ctx),
-        ])
-    }
-
-    /// Precompute persistent AdaLN timestep embeddings for an entire denoising schedule in one
-    /// batched `t_embedder` pass (avoiding per-step `from_host_f32_as_bf16` H2D sync stalls and
-    /// repeated `t_clean = 0.0` projections).
-    ///
-    /// Returns `(adaln_noisy_all, adaln_clean)` with shapes
-    /// `[timesteps.len(), adaln_embed_dim]` and `[1, adaln_embed_dim]`.
-    pub fn precompute_adaln_schedule(
-        &mut self,
-        ctx: &mut StepCtx,
-        timesteps: &[f32],
-        dtype: DType,
-    ) -> Result<(Tensor, Tensor)> {
-        if timesteps.is_empty() {
-            return Err(Error::Config(
-                "precompute_adaln_schedule requires non-empty timesteps".into(),
-            ));
-        }
-        let t_scale = self.config.t_scale as f32;
-        let mut t_all = Vec::with_capacity(timesteps.len() + 1);
-        for &t in timesteps {
-            t_all.push(t * t_scale);
-        }
-        t_all.push(0.0_f32);
-        let n = timesteps.len();
-        ctx.scope_mut(|s| {
-            let all = self
-                .pinned
-                .with_pinned(s, |p| p.t_embedder.forward(s, &t_all, dtype))?;
-            let adaln_dim = all.dim(1)?;
-            let noisy_view = all.narrow(0, 0, n)?;
-            let clean_view = all.narrow(0, n, 1)?;
-            let mut noisy_dst = s.alloc_persistent([n, adaln_dim], dtype)?;
-            let mut clean_dst = s.alloc_persistent([1, adaln_dim], dtype)?;
-            nn::copy_into(s, &noisy_view, &mut noisy_dst)?;
-            nn::copy_into(s, &clean_view, &mut clean_dst)?;
-            Ok((noisy_dst, clean_dst))
-        })
-    }
-
-    /// Execute conditional (and optional unconditional CFG) token-space forward passes inside
-    /// a **single** block-streaming pass with a **single** [`StepGraph`], writing velocities
-    /// directly into caller-provided `v_cond_out` (and optional `v_uncond_out`).
-    ///
-    /// - `noise_refiner.{0..1}` runs ONCE per step because it operates strictly on
-    ///   `[image, context...]` (text-independent!).
-    /// - `layers.{0..43}` runs both conditional and optional unconditional streams per streamed
-    ///   block inside one `StepGraph` pass (`phase_id = 0` for `noise_refiner`, `phase_id = 1` +
-    ///   `block_id_offset = n_refiner_layers` for `layers`), avoiding dual-`StepGraph` slot
-    ///   collisions and streaming every block once per step under CFG.
-    /// - `PinnedModule::with_pinned` is called strictly outside `for_each_with_geometry` capture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_tokens_cfg_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        image_tokens: &Tensor,
-        context_tokens: &[&Tensor],
-        timesteps: &[f32],
-        cond_text: &Fibo2PrecomputedText,
-        neg_text: Option<&Fibo2PrecomputedText>,
-        image_rope: &RopeTable,
-        cond_joint_rope: &RopeTable,
-        neg_joint_rope: Option<&RopeTable>,
-        zero_shift: &Tensor,
-        step_idx: usize,
-        total_steps: usize,
-        graph: Option<&mut StepGraph>,
-        v_cond_out: &mut Tensor,
-        v_uncond_out: Option<&mut Tensor>,
-    ) -> Result<()> {
-        let b = image_tokens.dim(0)?;
-        let dtype = image_tokens.dtype();
-        if timesteps.len() != b {
-            return Err(Error::Config(format!(
-                "timesteps length ({}) != batch size ({b})",
-                timesteps.len()
-            )));
-        }
-        let t_scale = self.config.t_scale as f32;
-        let mut t_all = Vec::with_capacity(2 * b);
-        for &t in timesteps {
-            t_all.push(t * t_scale);
-        }
-        t_all.resize(2 * b, 0.0_f32);
-        ctx.scope_mut(|s| {
-            let adaln_noisy_clean = self
-                .pinned
-                .with_pinned(s, |p| p.t_embedder.forward(s, &t_all, dtype))?;
-            self.forward_tokens_cfg_with_adaln_into(
-                s,
-                image_tokens,
-                context_tokens,
-                &adaln_noisy_clean,
-                cond_text,
-                neg_text,
-                image_rope,
-                cond_joint_rope,
-                neg_joint_rope,
-                zero_shift,
-                step_idx,
-                total_steps,
-                graph,
-                v_cond_out,
-                v_uncond_out,
-            )
-        })
-    }
-
-    /// Variant of [`Self::forward_tokens_cfg_into`] accepting a precomputed fixed-VA stacked
-    /// `[adaln_noisy; adaln_clean]` tensor (`[2 * B, adaln_embed_dim]`) so warm denoising loops
-    /// avoid per-step host-to-device timestep uploads and `nn::cat` launches.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_tokens_cfg_with_adaln_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        image_tokens: &Tensor,
-        context_tokens: &[&Tensor],
-        adaln_noisy_clean: &Tensor,
-        cond_text: &Fibo2PrecomputedText,
-        neg_text: Option<&Fibo2PrecomputedText>,
-        image_rope: &RopeTable,
-        cond_joint_rope: &RopeTable,
-        neg_joint_rope: Option<&RopeTable>,
-        zero_shift: &Tensor,
-        step_idx: usize,
-        total_steps: usize,
-        mut graph: Option<&mut StepGraph>,
-        v_cond_out: &mut Tensor,
-        v_uncond_out: Option<&mut Tensor>,
-    ) -> Result<()> {
-        let b = image_tokens.dim(0)?;
-        let num_image_tokens = image_tokens.dim(1)?;
-        let dtype = image_tokens.dtype();
-        let expected_adaln = [2 * b, self.config.adaln_embed_dim];
-        if adaln_noisy_clean.shape() != expected_adaln || adaln_noisy_clean.dtype() != dtype {
-            return Err(Error::Config(format!(
-                "Fibo2 adaln_noisy_clean shape {:?} ({}) != expected {expected_adaln:?} ({dtype})",
-                adaln_noisy_clean.shape(),
-                adaln_noisy_clean.dtype()
-            )));
-        }
-        if cond_text.injection_bundles.len() != self.config.injection_layer_ids.len() {
-            return Err(Error::Config(format!(
-                "injection_bundles len ({}) != injection_layer_ids len ({})",
-                cond_text.injection_bundles.len(),
-                self.config.injection_layer_ids.len()
-            )));
-        }
-        let expected_out = [b, num_image_tokens, self.config.patch_channels()];
-        if v_cond_out.shape() != expected_out || v_cond_out.dtype() != dtype {
-            return Err(Error::Config(format!(
-                "Fibo2 v_cond_out shape {:?} ({}) != expected {expected_out:?} ({dtype})",
-                v_cond_out.shape(),
-                v_cond_out.dtype()
-            )));
-        }
-        if let Some(nt) = neg_text {
-            if nt.injection_bundles.len() != self.config.injection_layer_ids.len() {
-                return Err(Error::Config(format!(
-                    "neg injection_bundles len ({}) != injection_layer_ids len ({})",
-                    nt.injection_bundles.len(),
-                    self.config.injection_layer_ids.len()
-                )));
-            }
-            if neg_joint_rope.is_none() {
-                return Err(Error::Config(
-                    "Fibo2 CFG forward requires neg_joint_rope when neg_text is Some".into(),
-                ));
-            }
-            let Some(ref u_out) = v_uncond_out else {
-                return Err(Error::Config(
-                    "Fibo2 CFG forward requires v_uncond_out when neg_text is Some".into(),
-                ));
-            };
-            if u_out.shape() != expected_out || u_out.dtype() != dtype {
-                return Err(Error::Config(format!(
-                    "Fibo2 v_uncond_out shape {:?} ({}) != expected {expected_out:?} ({dtype})",
-                    u_out.shape(),
-                    u_out.dtype()
-                )));
-            }
-        }
-
-        let num_context_tokens: usize = context_tokens
-            .iter()
-            .try_fold(0usize, |acc, t| Ok::<usize, Error>(acc + t.dim(1)?))?;
-        let cond_text_len = cond_text
-            .injection_bundles
-            .first()
-            .map_or(Ok(0), |t| t.dim(1))?;
-        if let Some(ref bias) = cond_text.injection_bias {
-            let bias_k = bias.dim(-1)?;
-            if bias_k != cond_text_len {
-                return Err(Error::Config(format!(
-                    "Fibo2 cond injection_bias key length ({bias_k}) != cond_text_len ({cond_text_len})"
-                )));
-            }
-        }
-        let (neg_gist_tokens, neg_text_len) = match neg_text {
-            Some(nt) => {
-                let n_len = nt
-                    .injection_bundles
-                    .first()
-                    .map_or(Ok(0), |t| t.dim(1))?;
-                if let Some(ref bias) = nt.injection_bias {
-                    let bias_k = bias.dim(-1)?;
-                    if bias_k != n_len {
-                        return Err(Error::Config(format!(
-                            "Fibo2 neg injection_bias key length ({bias_k}) != neg_text_len ({n_len})"
-                        )));
-                    }
-                }
-                (nt.num_gist_tokens, n_len)
-            }
-            None => (0, 0),
-        };
-        let base_geom_hash = self.compute_geometry_hash_ex(
-            ctx,
-            b,
-            num_image_tokens,
-            num_context_tokens,
-            cond_text.num_gist_tokens,
-            cond_text_len,
-            cond_text.injection_bias.is_some(),
-            neg_gist_tokens,
-            neg_text_len,
-            neg_text.is_some_and(|nt| nt.injection_bias.is_some()),
-            neg_text.is_some(),
-        );
-        // Mix persistent RoPE, AdaLN, zero_shift, and text-injection tensor VA fingerprints so
-        // warm StepGraphs can never replay freed GPU pointers across invocations.
-        let mut va_dims = vec![
-            (base_geom_hash & 0xffff_ffff) as usize,
-            (base_geom_hash >> 32) as usize,
-        ];
-        let push_va = |dst: &mut Vec<usize>, t: &Tensor| {
-            let fp = t.storage_va_fingerprint();
-            dst.push((fp & 0xffff_ffff) as usize);
-            dst.push((fp >> 32) as usize);
-        };
-        push_va(&mut va_dims, image_rope.cos());
-        push_va(&mut va_dims, image_rope.sin());
-        push_va(&mut va_dims, cond_joint_rope.cos());
-        push_va(&mut va_dims, cond_joint_rope.sin());
-        if let Some(nr) = neg_joint_rope {
-            push_va(&mut va_dims, nr.cos());
-            push_va(&mut va_dims, nr.sin());
-        }
-        push_va(&mut va_dims, adaln_noisy_clean);
-        push_va(&mut va_dims, zero_shift);
-        push_va(&mut va_dims, &cond_text.gist);
-        if let Some(b0) = cond_text.injection_bundles.first() {
-            push_va(&mut va_dims, b0);
-        }
-        if let Some(ref b_bias) = cond_text.injection_bias {
-            push_va(&mut va_dims, b_bias);
-        }
-        if let Some(nt) = neg_text {
-            push_va(&mut va_dims, &nt.gist);
-            if let Some(b0) = nt.injection_bundles.first() {
-                push_va(&mut va_dims, b0);
-            }
-            if let Some(ref nb_bias) = nt.injection_bias {
-                push_va(&mut va_dims, nb_bias);
-            }
-        }
-        let geom_hash = geometry_hash(&va_dims);
-
-        let adaln_noisy = adaln_noisy_clean.narrow(0, 0, b)?;
-        let adaln_clean = adaln_noisy_clean.narrow(0, b, b)?;
-
-        ctx.scope_mut(|s| {
-            // 1. x_embedder on `[image, context...]` (shared across CFG!).
-            let mut img_stream = self.pinned.with_pinned(s, |p| {
-                let packed = if context_tokens.is_empty() {
-                    image_tokens.clone()
-                } else {
-                    let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + context_tokens.len());
-                    parts.push(image_tokens);
-                    parts.extend_from_slice(context_tokens);
-                    nn::cat(s, &parts, 1)?
-                };
-                p.x_embedder.forward(s, &packed)
-            })?;
-
-            // 2. Noise refiner on `[image (noisy), context (clean)]` (runs ONCE even under CFG!).
-            let refiner_layout = if num_context_tokens == 0 {
-                TokenModLayout::GlobalNoisy
-            } else {
-                TokenModLayout::SplitSlices {
-                    prefix_clean: 0,
-                    noisy_len: num_image_tokens,
-                    suffix_clean: num_context_tokens,
-                }
-            };
-            let refiner_needs_clean = matches!(refiner_layout, TokenModLayout::SplitSlices { .. });
-            self.noise_refiner.for_each_with_geometry(
-                s,
-                geom_hash,
-                graph.as_deref_mut(),
-                |c, idx, blk| {
-                    c.scope(|bs| {
-                        let (noisy_parts, clean_parts) = blk.compute_modulations(
-                            bs,
-                            &adaln_noisy,
-                            Some(&adaln_clean),
-                            Some(adaln_noisy_clean),
-                            refiner_needs_clean,
-                        )?;
-                        blk.forward_in_place_with_mod(
-                            bs,
-                            &mut img_stream,
-                            image_rope,
-                            zero_shift,
-                            refiner_layout,
-                            &noisy_parts,
-                            clean_parts.as_ref(),
-                            None,
-                            None,
-                            idx,
-                            step_idx,
-                            total_steps,
-                        )
-                    })
-                },
-            )?;
-
-            // 3. Single stream(s) `[gist (clean), image (noisy), context (clean)]`
-            let mut hidden_cond = nn::cat(s, &[&cond_text.gist, &img_stream], 1)?;
-            let cond_layout = TokenModLayout::SplitSlices {
-                prefix_clean: cond_text.num_gist_tokens,
-                noisy_len: num_image_tokens,
-                suffix_clean: num_context_tokens,
-            };
-            let mut hidden_uncond = match neg_text {
-                Some(nt) => Some(nn::cat(s, &[&nt.gist, &img_stream], 1)?),
-                None => None,
-            };
-            let neg_layout = neg_text.map(|nt| TokenModLayout::SplitSlices {
-                prefix_clean: nt.num_gist_tokens,
-                noisy_len: num_image_tokens,
-                suffix_clean: num_context_tokens,
-            });
-
-            // 4. 44 main blocks (with sparse injection at `{6, 14, 22, 30, 38}`).
-            let cfg = &self.config;
-            self.layers
-                .for_each_with_geometry(s, geom_hash, graph, |c, layer_id, blk| {
-                    c.scope(|bs| {
-                        let (noisy_parts, clean_parts) = blk.compute_modulations(
-                            bs,
-                            &adaln_noisy,
-                            Some(&adaln_clean),
-                            Some(adaln_noisy_clean),
-                            true,
-                        )?;
-                        let cond_bundle = cfg
-                            .injection_bundle_index(layer_id)
-                            .map(|bundle_1based| &cond_text.injection_bundles[bundle_1based - 1]);
-                        let cond_bias = cond_bundle
-                            .and(cond_text.injection_bias.as_ref());
-                        blk.forward_in_place_with_mod(
-                            bs,
-                            &mut hidden_cond,
-                            cond_joint_rope,
-                            zero_shift,
-                            cond_layout,
-                            &noisy_parts,
-                            clean_parts.as_ref(),
-                            cond_bundle,
-                            cond_bias,
-                            cfg.n_refiner_layers + layer_id,
-                            step_idx,
-                            total_steps,
-                        )?;
-                        if let (Some(hu), Some(nt), Some(nr), Some(nl)) = (
-                            hidden_uncond.as_mut(),
-                            neg_text,
-                            neg_joint_rope,
-                            neg_layout,
-                        ) {
-                            let neg_bundle = cfg
-                                .injection_bundle_index(layer_id)
-                                .map(|bundle_1based| &nt.injection_bundles[bundle_1based - 1]);
-                            let neg_bias = neg_bundle.and(nt.injection_bias.as_ref());
-                            blk.forward_in_place_with_mod(
-                                bs,
-                                hu,
-                                nr,
-                                zero_shift,
-                                nl,
-                                &noisy_parts,
-                                clean_parts.as_ref(),
-                                neg_bundle,
-                                neg_bias,
-                                cfg.n_refiner_layers + layer_id,
-                                step_idx,
-                                total_steps,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                })?;
-
-            // 5. Final layer on target image tokens only (`gist_len .. gist_len + num_image_tokens`)
-            let img_cond = nn::contiguous(
-                s,
-                &hidden_cond.narrow(1, cond_text.num_gist_tokens, num_image_tokens)?,
-            )?;
-            let vel_cond = self
-                .pinned
-                .with_pinned(s, |p| p.final_layer.forward(s, &img_cond, &adaln_noisy))?;
-            nn::copy_into(s, &vel_cond, v_cond_out)?;
-
-            if let (Some(hu), Some(nt), Some(u_out)) =
-                (hidden_uncond.as_ref(), neg_text, v_uncond_out)
-            {
-                let img_uncond = nn::contiguous(
-                    s,
-                    &hu.narrow(1, nt.num_gist_tokens, num_image_tokens)?,
-                )?;
-                let vel_uncond = self
-                    .pinned
-                    .with_pinned(s, |p| p.final_layer.forward(s, &img_uncond, &adaln_noisy))?;
-                nn::copy_into(s, &vel_uncond, u_out)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Token-space forward pass with precomputed gist tokens and precomputed 3D RoPE tables.
-    ///
-    /// - `image_tokens`: `[B, img_rows * img_cols, patch_channels]` (BF16 or F32)
-    /// - `context_tokens`: slice of `[B, ref_rows * ref_cols, patch_channels]` (same dtype)
-    /// - `timesteps`: noise level in `[0.0, 1.0]` (length `B`)
-    /// - Returns predicted velocity tokens `[B, img_rows * img_cols, patch_channels]`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_tokens(
-        &mut self,
-        ctx: &mut StepCtx,
-        image_tokens: &Tensor,
-        context_tokens: &[&Tensor],
-        timesteps: &[f32],
-        text: &Fibo2PrecomputedText,
-        image_rope: &RopeTable,
-        joint_rope: &RopeTable,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        let b = image_tokens.dim(0)?;
-        let num_image_tokens = image_tokens.dim(1)?;
-        let dtype = image_tokens.dtype();
-        let mut out = ctx.alloc([b, num_image_tokens, self.config.patch_channels()], dtype)?;
-        ctx.scope_mut(|s| {
-            let zero_shift = match dtype {
-                DType::Bf16 => s.from_host_f32_as_bf16(&vec![0.0_f32; self.config.dim], [1, self.config.dim])?,
-                DType::F32 => s.from_host_f32(&vec![0.0_f32; self.config.dim], [1, self.config.dim])?,
-                other => {
-                    let z = s.from_host_f32(&vec![0.0_f32; self.config.dim], [1, self.config.dim])?;
-                    nn::to_dtype(s, &z, other)?
-                }
-            };
-            self.forward_tokens_cfg_into(
-                s,
-                image_tokens,
-                context_tokens,
-                timesteps,
-                text,
-                None,
-                image_rope,
-                joint_rope,
-                None,
-                &zero_shift,
-                step_idx,
-                total_steps,
-                None,
-                &mut out,
-                None,
-            )
-        })?;
-        Ok(out)
-    }
-
-    /// 4D NCHW forward pass matching Diffusers `BriaFibo2Transformer2DModel.forward`:
-    /// takes `[B, 32, H_lat, W_lat]` + optional `context_latents` (`[B, 32, H_k, W_k]`) and
-    /// `encoder_bundles` (`6` tensors of `[B, S_txt, cap_feat_dim]`), returning `[B, 32, H_lat, W_lat]`.
-    pub fn forward_nchw(
-        &mut self,
-        ctx: &mut StepCtx,
-        hidden_states: &Tensor,
-        timesteps: &[f32],
-        encoder_bundles: &[Tensor],
-        context_latents: &[&Tensor],
-    ) -> Result<Tensor> {
-        let p = self.config.patch_size;
-        let h_lat = hidden_states.dim(2)?;
-        let w_lat = hidden_states.dim(3)?;
-        let img_rows = h_lat / p;
-        let img_cols = w_lat / p;
-
-        let img_tok = patchify_nchw(ctx, hidden_states, p)?;
-        let mut ctx_toks = Vec::with_capacity(context_latents.len());
-        let mut ctx_grids = Vec::with_capacity(context_latents.len());
-        for &clat in context_latents {
-            ctx_grids.push((clat.dim(2)? / p, clat.dim(3)? / p));
-            ctx_toks.push(patchify_nchw(ctx, clat, p)?);
-        }
-        let ctx_refs: Vec<&Tensor> = ctx_toks.iter().collect();
-        let precomp = self.precompute_text(ctx, encoder_bundles)?;
-        let img_rope = build_fibo2_image_rope(ctx, &self.config, img_rows, img_cols, &ctx_grids)?;
-        let joint_rope = build_fibo2_joint_rope(
-            ctx,
-            &self.config,
-            precomp.num_gist_tokens,
-            img_rows,
-            img_cols,
-            &ctx_grids,
-        )?;
-
-        let vel_tok = self.forward_tokens(
-            ctx,
-            &img_tok,
-            &ctx_refs,
-            timesteps,
-            &precomp,
-            &img_rope,
-            &joint_rope,
-            0,
-            1,
-        )?;
-        unpatchify_to_nchw(ctx, &vel_tok, self.config.in_channels, img_rows, img_cols, p)
-    }
+    Ok(resolver)
 }
