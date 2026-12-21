@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, Condvar, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -35,8 +35,22 @@ use tensorfs::{
 
 use crate::api::{Api, Refusal};
 
+struct StandaloneDropSignal(Arc<(Mutex<bool>, Condvar)>);
+impl Drop for StandaloneDropSignal {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.1.notify_all();
+    }
+}
+struct StandaloneWriter {
+    /// Declared before `_signal` so `StoreWriter` drops before waking waiting `store()` callers.
+    writer: engine::in_process::SharedStoreWriter,
+    _signal: StandaloneDropSignal,
+}
+type StandaloneSlot = (PathBuf, Weak<StandaloneWriter>, Arc<(Mutex<bool>, Condvar)>);
+
 static SHARED_WRITER: LazyLock<Mutex<Option<engine::in_process::SharedStoreWriter>>> = LazyLock::new(Mutex::default);
-static STANDALONE_WRITER: LazyLock<Mutex<Option<(PathBuf, Weak<Mutex<StoreWriter>>)>>> = LazyLock::new(Mutex::default);
+static STANDALONE_WRITER: LazyLock<Mutex<Option<StandaloneSlot>>> = LazyLock::new(Mutex::default);
 
 pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
     *SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
@@ -62,12 +76,18 @@ pub(crate) struct StoreHandle {
     /// `SharedStoreWriter` strong ref releases `<store>/owner.lock`.
     handle: WriterHandle,
     writer: engine::in_process::SharedStoreWriter,
+    _standalone: Option<Arc<StandaloneWriter>>,
 }
 
 impl StoreHandle {
     fn from_shared(writer: engine::in_process::SharedStoreWriter) -> Self {
         let handle = writer.lock().unwrap_or_else(|e| e.into_inner()).handle();
-        Self { handle, writer }
+        Self { handle, writer, _standalone: None }
+    }
+    fn from_standalone(standalone: Arc<StandaloneWriter>) -> Self {
+        let mut h = Self::from_shared(Arc::clone(&standalone.writer));
+        h._standalone = Some(standalone);
+        h
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -80,28 +100,14 @@ impl StoreHandle {
 }
 
 fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
-    open_active_writer_inner(path, false)
-}
-
-fn open_active_writer_inner(path: PathBuf, wait_for_drop: bool) -> Result<StoreHandle, Error> {
     let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", why);
-    let mut attempts = 0u32;
-    let mut writer = loop {
-        match StoreWriter::open_exclusive(&path) {
-            Ok(writer) => break writer,
-            Err(tensorfs::store::Error::StoreBusy { .. }) if wait_for_drop && attempts < 25 => {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            Err(e) => return Err(unusable(e.to_string())),
-        }
-    };
+    let mut writer = StoreWriter::open_exclusive(&path).map_err(|e| unusable(e.to_string()))?;
     writer
         .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
         .map_err(|e| unusable(e.to_string()))?;
     let _ = platform::durable::set_mode(writer.root(), 0o700);
     let handle = writer.handle();
-    Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)) })
+    Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)), _standalone: None })
 }
 
 #[derive(serde::Deserialize)]
@@ -185,18 +191,16 @@ pub(crate) fn store() -> Result<StoreHandle, Error> {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
     let mut slot = STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let mut had_cached_same_root = false;
-    if let Some((cached_root, weak)) = slot.as_ref()
-        && *cached_root == root
-    {
-        if let Some(writer) = weak.upgrade() {
-            return Ok(StoreHandle::from_shared(writer));
-        }
-        had_cached_same_root = true;
+    if let Some((cached_root, weak, closed)) = slot.as_ref() && *cached_root == root {
+        if let Some(standalone) = weak.upgrade() { return Ok(StoreHandle::from_standalone(standalone)); }
+        let mut done = closed.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done { done = closed.1.wait(done).unwrap_or_else(|e| e.into_inner()); }
     }
-    let handle = open_active_writer_inner(root.clone(), had_cached_same_root)?;
-    *slot = Some((root, Arc::downgrade(&handle.writer)));
-    Ok(handle)
+    let handle = open_active_writer(root.clone())?;
+    let closed = Arc::new((Mutex::new(false), Condvar::new()));
+    let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
+    *slot = Some((root, Arc::downgrade(&standalone), closed));
+    Ok(StoreHandle { _standalone: Some(standalone), ..handle })
 }
 
 fn object(digest: &Digest, length: u64) -> ObjectRef {
@@ -734,6 +738,8 @@ mod writer_ownership_tests {
         let found = held_in(handle.store(), &held_digest).expect("held_in must locate stored file");
         assert_eq!(std::fs::read(&found).unwrap(), payload);
 
+        drop(handle);
+        drop(writer);
         host.shutdown();
     }
 

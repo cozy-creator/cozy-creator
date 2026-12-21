@@ -259,11 +259,18 @@ impl GangGrant {
     }
 
     /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` across all `W` permanent gang workers.
-    pub(crate) fn execute_gang(mut self, payload: GangInvokePayload) -> io::Result<Frame> {
+    pub(crate) fn execute_gang(self, payload: GangInvokePayload) -> io::Result<Frame> {
+        self.execute_gang_with_stderr_end(payload).map(|(frame, _)| frame)
+    }
+
+    /// Fan out across all `W` permanent workers, also returning rank 0's `stderr.log` end byte
+    /// offset recorded strictly before `JobFinished` returns the worker to the scheduler.
+    pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<(Frame, u64)> {
         self.finished = true;
-        let (ranks, (tx, rx)) = (std::mem::take(&mut self.ranks), mpsc::channel());
-        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.yield_flag), tx, self.inbox.clone(), Arc::clone(&self.leases));
-        rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))
+        let (ranks, (tx, rx), stderr_end) = (std::mem::take(&mut self.ranks), mpsc::channel(), AtomicU64::new(0));
+        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.yield_flag), tx, self.inbox.clone(), Arc::clone(&self.leases), Some(&stderr_end));
+        let frame = rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))?;
+        Ok((frame, stderr_end.load(Ordering::Acquire)))
     }
 
     /// Release an exclusive-lease grant cleanly with explicit `(ok, detail)`.
@@ -2399,7 +2406,7 @@ impl Reactor {
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
-                        execute_gang_job(job_id, ranks, *payload, yield_flag, reply, inbox, leases)
+                        execute_gang_job(job_id, ranks, *payload, yield_flag, reply, inbox, leases, None)
                     })
                 {
                     self.job_threads.push(handle);
@@ -2444,6 +2451,7 @@ fn execute_gang_job(
     reply_tx: mpsc::Sender<io::Result<Frame>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&AtomicU64>,
 ) {
     let aborted = AtomicBool::new(false);
     let results: Vec<(u32, io::Result<Frame>)> = std::thread::scope(|scope| {
@@ -2457,7 +2465,7 @@ fn execute_gang_job(
                 let inbox_ref = &inbox;
                 let leases_ref = &leases;
                 scope.spawn(move || {
-                    let res = run_single_rank(r, payload_ref, yield_ref, inbox_ref, leases_ref);
+                    let res = run_single_rank(r, payload_ref, yield_ref, inbox_ref, leases_ref, stderr_end_out);
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -2591,10 +2599,15 @@ fn read_worker_stderr_tail(root_path: &PathBuf, from: u64) -> String {
     crate::process::tail_from(&root_path.join("stderr.log"), from, crate::triage::MAX_STDERR)
 }
 
-fn advance_worker_stderr_from(r: &DispatchedRank) {
+fn record_rank0_stderr_end(r: &DispatchedRank, stderr_end_out: Option<&AtomicU64>, advance: bool) {
     if r.root_path.as_os_str().is_empty() { return; }
     let len = std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len());
-    r.client.stderr_from.store(len, Ordering::Release);
+    if advance { r.client.stderr_from.store(len, Ordering::Release); }
+    if r.rank == 0 { if let Some(slot) = stderr_end_out { slot.store(len, Ordering::Release); } }
+}
+
+fn advance_worker_stderr_from(r: &DispatchedRank) {
+    record_rank0_stderr_end(r, None, true);
 }
 
 fn build_worker_call_error(
@@ -2644,6 +2657,7 @@ fn run_single_rank(
     yield_flag: &AtomicBool,
     inbox: &mpsc::Sender<InboxMsg>,
     leases: &Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&AtomicU64>,
 ) -> io::Result<Frame> {
     let owner = WorkerLeaseOwner::Permanent {
         gpu: r.client.gpu.clone(),
@@ -2737,7 +2751,7 @@ fn run_single_rank(
                 traceback: String::new(),
             });
         }
-        advance_worker_stderr_from(r);
+        record_rank0_stderr_end(r, stderr_end_out, true);
         return Ok(last_reply);
     }
     let prep = r
@@ -2745,15 +2759,15 @@ fn run_single_rank(
         .rpc_observed(&WireCommand::PrepareRequest(payload.prepare.clone()), None, &liveness, inbox)
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?;
     if !prep.ok {
-        if crate::gpu_service::is_reply_cuda_poisoned(&prep) {
+        let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
+        if poisoned {
             let _ = inbox.send(InboxMsg::KillWorker {
                 gpu: r.client.gpu.clone(),
                 incarnation: r.client.incarnation,
                 reason: "CUDA context poisoned on prepare_request".into(),
             });
-        } else {
-            advance_worker_stderr_from(r);
         }
+        record_rank0_stderr_end(r, stderr_end_out, !poisoned);
         return Ok(prep);
     }
     let extra_digests = leases.uncovered_digests(&owner, &payload.construction, &payload.invoke_extra_digests);
@@ -2783,10 +2797,10 @@ fn run_single_rank(
     drop(invoke_extra_guard);
     let reply = reply
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Invoke, reused_worker, err, inbox))?;
-    if !reply.quiescent
+    let poisoned = !reply.quiescent
         || !reply.poisoned.is_empty()
-        || crate::gpu_service::is_reply_cuda_poisoned(&reply)
-    {
+        || crate::gpu_service::is_reply_cuda_poisoned(&reply);
+    if poisoned {
         let _ = inbox.send(InboxMsg::KillWorker {
             gpu: r.client.gpu.clone(),
             incarnation: r.client.incarnation,
@@ -2796,9 +2810,8 @@ fn run_single_rank(
                 "worker unsettled or CUDA-poisoned after invoke".into()
             },
         });
-    } else {
-        advance_worker_stderr_from(r);
     }
+    record_rank0_stderr_end(r, stderr_end_out, !poisoned);
     Ok(reply)
 }
 

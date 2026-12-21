@@ -3,10 +3,14 @@ use super::*;
 #[test]
 fn public_codes_preserve_current_identity_and_lookup() {
     let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "project::code_tests::public_code_fixture", "--nocapture"])
         .env("COZY_PROJECT_CODE_ROOT", root.path())
-        .env("TENSORFS_HOME", root.path().join("tensorfs"))
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("LOCALAPPDATA", &home_dir)
         .output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
@@ -98,10 +102,14 @@ async fn public_code_fixture() {
 #[test]
 fn project_runs_refuses_old_schema_while_healthy_project_lists() {
     let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "project::code_tests::project_runs_old_schema_fixture", "--nocapture"])
         .env("COZY_PROJECT_RUNS_ROOT", root.path())
-        .env("TENSORFS_HOME", root.path().join("tensorfs"))
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("LOCALAPPDATA", &home_dir)
         .output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }

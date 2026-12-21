@@ -562,6 +562,10 @@ struct UpdateState {
     /// Guarded by the same mutex as `status` so checking readiness in `request()` and flipping
     /// readiness + draining `queued` in `commit_and_ready()` are strictly atomic (no lost wakeup).
     ready: bool,
+    /// Set when boot `commit_pending()` fails without settling the activation as `"succeeded"`:
+    /// readiness still opens so queued and subsequent updates fail with this diagnostic instead
+    /// of staying `"queued"` forever and holding Calcifer runs indefinitely.
+    commit_blocked: Option<String>,
 }
 
 pub(crate) struct Updates {
@@ -636,7 +640,7 @@ impl Updates {
         }
         Ok(Arc::new(Self {
             paths,
-            state: Mutex::new(UpdateState { status, ready: false }),
+            state: Mutex::new(UpdateState { status, ready: false, commit_blocked: None }),
             queued: Mutex::new(queued),
             ended: Mutex::new(ended),
             engine,
@@ -886,9 +890,18 @@ impl Updates {
         let result = self.commit();
         on_committed();
         let mut state = self.state.lock().unwrap();
+        state.ready = true;
         if result.is_ok() || state.status.as_ref().is_some_and(|s| s.state == "succeeded") {
-            state.ready = true;
+            state.commit_blocked = None;
             self.next_locked(&mut state, exit);
+        } else if let Err(error) = &result {
+            let blocked = format!("update_commit_blocked: {error}");
+            state.commit_blocked = Some(blocked.clone());
+            self.fail_queued_locked(&blocked);
+        }
+        drop(state);
+        if result.is_err() {
+            crate::activity::status_changed();
         }
         result
     }
@@ -1137,6 +1150,9 @@ impl Updates {
         if let Some(ended) = self.ended.lock().unwrap().iter().rev().find(|s| s.operation == request.operation) {
             return Ok(ended.clone());
         }
+        if let Some(blocked) = state.commit_blocked.clone() {
+            return Err((409, blocked));
+        }
         // Another update runs, or waits to, or the service has not settled boot readiness yet:
         // this one waits behind them and starts once `commit_and_ready` or the active update ends.
         if !state.ready
@@ -1206,6 +1222,19 @@ impl Updates {
                     crate::activity::status_changed();
                 }
             }
+        }
+    }
+
+    /// Fails queued updates cleanly when boot commit fails so they settle instead of wedging runs.
+    fn fail_queued_locked(&self, reason: &str) {
+        let mut queued = self.queued.lock().unwrap();
+        if queued.is_empty() { return; }
+        let drained: Vec<Queued> = queued.drain(..).collect();
+        if let Err(error) = self.record("queued.json", &*queued) { tracing::warn!("queued updates: {error}"); }
+        drop(queued);
+        for Queued { mut status, .. } in drained {
+            if !status.terminal() { status.error = reason.to_owned(); status.enter("failed"); }
+            self.end(Some(status));
         }
     }
 
@@ -3087,5 +3116,37 @@ mod tests {
             let _ = submitter.join().unwrap();
             assert_eq!(wait_terminal(&updates, &op).state, "succeeded");
         }
+    }
+
+    #[test]
+    fn failed_boot_commit_unwedges_queue_and_reports_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+        let mut boot_status = Status { operation: "op-boot-blocked".into(), ..Default::default() };
+        boot_status.enter("preparing");
+        let pending = Pending {
+            status: boot_status.clone(), sdk_before: None, binary: None, dev: false,
+            manual_engine: false, manual_strassen: false, strassen: None,
+        };
+        write_json(&paths.update("status.json"), &boot_status).unwrap();
+        write_json(&paths.update("pending.json"), &pending).unwrap();
+        write_json(&paths.update("queued.json"), &[queued_entry("op-persisted-queued", "queued")]).unwrap();
+
+        let updates = open_test_updates(dir.path(), paths.clone());
+        assert_eq!(updates.request(noop_cozy_request("op-during-boot"), |_| panic!("exit")).unwrap().state, "queued");
+        let mut callback_ran = false;
+        let err = updates.commit_and_ready(|| callback_ran = true, |_| panic!("exit")).expect_err("invalid pending must fail");
+        assert!(callback_ran && err.to_string().contains("cannot commit"));
+        assert!(updates.update("op-boot-blocked").unwrap().error.starts_with("update_commit_blocked:"));
+        for op in ["op-persisted-queued", "op-during-boot"] {
+            let st = updates.update(op).unwrap();
+            assert_eq!(st.state, "failed");
+            assert!(st.error.starts_with("update_commit_blocked:"));
+        }
+        assert!(read_json::<Vec<Queued>>(&paths.update("queued.json")).unwrap_or_default().is_empty());
+        let (code, msg) = updates.request(noop_cozy_request("op-after-blocked"), |_| panic!("exit")).expect_err("refused");
+        assert!(code == 409 && msg.starts_with("update_commit_blocked:"));
     }
 }

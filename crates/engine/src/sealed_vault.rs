@@ -822,11 +822,18 @@ impl UnlockedScope {
 
     /// Streams a run result artifact directly through `ChunkedEncryptingWriter` to
     /// `<scope_dir>/results/<hmac(run_id, index)>` (`0o400`) in one pass with 64 KiB bounded RAM.
-    pub(crate) fn seal_result_stream(
+    /// When `durable` is true (non-`zero_trace` mode), fsyncs `results_dir` after the atomic rename.
+    pub(crate) fn seal_result_stream(&self, run_id: &str, index: usize, src: impl Read, durable: bool) -> io::Result<(String, u64, String)> {
+        self.seal_result_stream_with_sync(run_id, index, src, durable, |d| { platform::durable::sync_dir(d)?; Ok(()) })
+    }
+
+    fn seal_result_stream_with_sync(
         &self,
         run_id: &str,
         index: usize,
         mut src: impl Read,
+        durable: bool,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<(String, u64, String)> {
         let key = self.subkey(SUB_RESULTS)?;
         create_private_dir(&self.results_dir)?;
@@ -881,6 +888,9 @@ impl UnlockedScope {
         let filename = self.result_filename(run_id, index);
         let final_path = self.results_dir.join(&filename);
         fs::rename(&tmp, &final_path)?;
+        if durable {
+            sync_dir(&self.results_dir)?;
+        }
         Ok((digest, plaintext_len, format!("results/{filename}")))
     }
 
@@ -2036,7 +2046,7 @@ mod tests {
             let scope = mgr.unlocked_scope(&scope_id).unwrap();
             scope.seal_object(&input_obj, input_canary).unwrap();
             let (_, len, rel) = scope
-                .seal_result_stream("exec-1", 0, Cursor::new(result_canary))
+                .seal_result_stream("exec-1", 0, Cursor::new(result_canary), true)
                 .unwrap();
             assert_eq!(len, result_canary.len() as u64);
             result_rel = rel;
@@ -2198,5 +2208,31 @@ mod tests {
             mgr.unlocked_scope(&scope_2).unwrap().open_object(&p2_obj).unwrap(),
             p2_canary
         );
+    }
+
+    #[test]
+    fn seal_result_stream_syncs_results_dir_after_rename_only_when_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SealedVaultManager::open(&dir.path().join("engine"), false).unwrap();
+        let (scope_id, key) = worker_project_root_from_raw(&[0x2Au8; 32], "proj-sync", 1).unwrap().derive_scope(&[0x5Bu8; 32]).unwrap();
+        mgr.unlock_scope(&scope_id, *key.as_bytes(), "actor-a").unwrap();
+        let scope = mgr.unlocked_scope(&scope_id).unwrap();
+
+        let (mut synced_dirs, expected_name) = (Vec::new(), scope.result_filename("run-durable", 0));
+        let (_, len, rel) = scope.seal_result_stream_with_sync("run-durable", 0, Cursor::new(b"durable-bytes"), true, |d| {
+            assert!(d.join(&expected_name).is_file(), "sync_dir must run after rename");
+            synced_dirs.push(d.to_path_buf());
+            platform::durable::sync_dir(d)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!((len, rel, synced_dirs), (13, format!("results/{expected_name}"), vec![scope.results_dir.clone()]));
+
+        let mut zt_syncs = 0usize;
+        let (_, zlen, zrel) = scope.seal_result_stream_with_sync("run-ephemeral", 1, Cursor::new(b"zt-bytes"), false, |_| {
+            zt_syncs += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!((zlen, zt_syncs), (8, 0));
+        assert!(scope.result_path(&zrel).is_file());
     }
 }

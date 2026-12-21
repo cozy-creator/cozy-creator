@@ -4000,7 +4000,7 @@ impl Journal {
             }
             record.state = State::Running;
             record.running_revision = record.revision.max(record.revision_ceiling) + 1;
-            record.started_at_ms = timestamp().max(0) as u64;
+            record.started_at_ms = (timestamp().max(0) as u64).max(record.accepted_at_ms);
             record.executor = executor;
             Ok(true)
         })

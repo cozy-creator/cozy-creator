@@ -1080,10 +1080,8 @@ impl InProcessHost {
         }
         // Drop `store_writer` and live Engine/Identity/Runs (and every Arc<Store> / OwnerLock)
         // before releasing `agent.lock` and `engine/owner.lock` so a reboot immediately after
-        // shutdown never hits `STORE_BUSY` on lingering handles. Wait until both `Runs` and
-        // `SharedStoreWriter` clones have drained and `<store>/owner.lock` is actually unlocked
-        // before releasing the machine root locks.
-        let weak_runs = live.as_ref().map(|live| Arc::downgrade(&live.runs));
+        // shutdown never hits `STORE_BUSY` on lingering handles. Wait via kernel blocking lock on
+        // `<store>/owner.lock` (no elapsed-time polling) until all holders release it.
         let store_owner_lock = live
             .as_ref()
             .map(|live| live.identity.store.join(tensorfs::store::OWNER_LOCK));
@@ -1093,31 +1091,18 @@ impl InProcessHost {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
             .and_then(|locks| locks.store_writer.take());
-        let weak_writer = store_writer.as_ref().map(Arc::downgrade);
         drop(store_writer);
         drop(live);
-        for _ in 0..250 {
-            let runs_drained = weak_runs.as_ref().is_none_or(|w| w.strong_count() == 0);
-            let writer_drained = weak_writer.as_ref().is_none_or(|w| w.strong_count() == 0);
-            let lock_released = !runs_drained
-                || !writer_drained
-                || store_owner_lock.as_ref().is_none_or(|path| {
-                    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-                        Ok(file) => match platform::lock::try_claim(&file) {
-                            Ok(true) => {
-                                let _ = file.unlock();
-                                true
-                            }
-                            Ok(false) => false,
-                            Err(_) => true,
-                        },
-                        Err(_) => true,
+        let on_current_thread_runtime = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+        if !on_current_thread_runtime {
+            if let Some(path) = store_owner_lock {
+                if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                    if platform::lock::share(&file).is_ok() {
+                        let _ = file.unlock();
                     }
-                });
-            if runs_drained && writer_drained && lock_released {
-                break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
         let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
         *done = true;
@@ -3616,6 +3601,8 @@ mod tests {
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"]["code"], "capability_invalid");
 
+        drop(app_a);
+        drop(app_b);
         host_a.shutdown();
         host_b.shutdown();
     }
