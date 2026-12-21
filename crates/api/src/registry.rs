@@ -10,6 +10,7 @@ use crate::{
     calcifer::tool::{self, Tool},
     interface::Interface,
     names::ROOT,
+    target::Published,
 };
 
 /// The format tag of `cozy __cozy_runtime --describe` output.
@@ -183,6 +184,17 @@ impl Registry {
         self.packages.iter().flat_map(Entry::tools).collect()
     }
 
+    /// A tool by id (`flux-2/image`, `_/flux-2/image`), or a single-function package by name.
+    pub fn tool_of(&self, tool_id: &str) -> Option<Tool> {
+        let parsed = Published::parse(crate::calcifer::node::plain(tool_id.trim())).ok()?;
+        let tools = self.find(&parsed.package)?.tools();
+        match parsed.function.as_deref() {
+            Some(function) => tools.into_iter().find(|tool| tool.function == function),
+            None if tools.len() == 1 => tools.into_iter().next(),
+            None => None,
+        }
+    }
+
     /// By canonical name, short name, versioned ref or alias.
     pub fn find(&self, name: &str) -> Option<&Entry> {
         let needle = normalize(name);
@@ -277,6 +289,21 @@ mod tests {
             assert_eq!(entry.title(), builtin.title());
             assert_eq!(entry.summary(), builtin.summary);
             assert_eq!(entry.runtime(), builtin.runtime.as_str());
+        }
+    }
+
+    #[test]
+    fn tool_of_resolves_every_tool_as_builtins_does() {
+        let registry = builtins();
+        let mut ids: Vec<String> = crate::builtins::tools()
+            .into_iter()
+            .map(|tool| tool.id)
+            .collect();
+        ids.extend(ids.clone().into_iter().map(|id| format!("_/{id}")));
+        ids.extend(crate::builtins::all().iter().map(|b| b.shown()));
+        ids.extend(["seedvr/upscale", "", "flux-2/nonexistent"].map(str::to_owned));
+        for id in &ids {
+            assert_eq!(registry.tool_of(id), crate::builtins::tool_of(id), "{id}");
         }
     }
 

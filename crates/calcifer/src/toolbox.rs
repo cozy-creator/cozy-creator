@@ -41,6 +41,7 @@ use api::{
     error::{Error, Kind},
     interface::Interface,
     names::shown,
+    registry::Registry,
     target::Published,
 };
 use serde::Deserialize;
@@ -440,6 +441,7 @@ pub(crate) async fn browse(
     let older = (found.search.total - asked.offset as i64 - found.packages.len() as i64).max(0);
     let root = api.machines.hubs.home().root();
     let installed_wasm = Arc::new(api.packages.installed_package_names());
+    let registry = api.registry.known(&api.calcifer).await;
     let rows = found
         .packages
         .into_iter()
@@ -448,6 +450,7 @@ pub(crate) async fn browse(
         let hub = hub.clone();
         let api = api.clone();
         let installed_wasm = Arc::clone(&installed_wasm);
+        let registry = Arc::clone(&registry);
         async move {
             let card = cards::card(
                 || api.machines.hubs.reader(&hub),
@@ -463,7 +466,7 @@ pub(crate) async fn browse(
                     .into_iter()
                     .map(|tool| tool.id)
                     .collect();
-            let is_builtin = builtins::is_builtin(&package);
+            let is_builtin = registry.find(&package).is_some();
             let is_installed = is_builtin
                 || crate::packages_store::validate_package_name(&package)
                     .is_ok_and(|canonical| installed_wasm.contains(&canonical));
@@ -632,7 +635,7 @@ async fn resolve_install_input(
 
     // Hub install path: fetch release card from TensorHub and require a `.wasm` artifact.
     let canonical_pkg = crate::packages_store::validate_package_name(&asked.package)?;
-    if builtins::is_builtin(&canonical_pkg) {
+    if api.registry.current(&api.calcifer).await?.find(&canonical_pkg).is_some() {
         return Err(Error::conflict(
             "builtin_package_cannot_overwrite",
             format!(
@@ -921,21 +924,22 @@ pub(crate) fn declared_here_for_kind(tool: &str, kind: Option<&str>) -> Option<T
 
 /// Only declarations already available to Calcifer. A miss never describes a Hub target
 /// or stages a checkout. Keep this first part of `tool_of` available to offline project reads.
-pub(crate) fn installed_tool(api: &Api, tool: &str) -> Option<Tool> {
-    installed_tool_for_kind(api, tool, None)
+pub(crate) fn installed_tool(api: &Api, registry: &Registry, tool: &str) -> Option<Tool> {
+    installed_tool_for_kind(api, registry, tool, None)
 }
 
 /// Offline declaration lookup specializing `cozy/auto` to `kind` (`"image"`, `"video"`, or `"audio"`).
-pub(crate) fn installed_tool_for_kind(api: &Api, tool: &str, kind: Option<&str>) -> Option<Tool> {
+pub(crate) fn installed_tool_for_kind(api: &Api, registry: &Registry, tool: &str, kind: Option<&str>) -> Option<Tool> {
     declared_here_for_kind(tool, kind)
         .or_else(|| api.packages.tool_of(tool))
-        .or_else(|| builtins::tool_of(tool))
+        .or_else(|| registry.tool_of(tool))
 }
 
 /// `tool` as `GET /v1/tools` lists it, resolved from `cozy/edit`, installed `.wasm` packages,
 /// embedded built-in Strassen/LLM packages, or local code / Hub target description.
 pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<Tool, Error> {
-    if let Some(installed) = installed_tool(api, tool) {
+    let registry = api.registry.known(&api.calcifer).await;
+    if let Some(installed) = installed_tool(api, &registry, tool) {
         return Ok(installed);
     }
     let hub = api.machines.hubs.default_origin();
@@ -995,9 +999,10 @@ pub(crate) async fn validate_models(
     {
         Some((interface, parsed.function))
     } else if let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
-        && let Some(builtin) = builtins::find(&parsed.package)
+        && let Some(builtin) = api.registry.known(&api.calcifer).await.find(&parsed.package)
+        && let Ok(interface) = Interface::parse(&builtin.interface)
     {
-        Some((builtin.interface(), parsed.function))
+        Some((interface, parsed.function))
     } else if let Ok(found) =
         runs::target::describe(api, &hub, target, None, Some(dir), &runs::default_on(api)).await
     {
@@ -1047,7 +1052,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
     if let Some(wasm) = api.packages.tool_of(tool) {
         return Ok((wasm.makes, wasm.name));
     }
-    if let Some(builtin) = builtins::tool_of(tool) {
+    if let Some(builtin) = api.registry.known(&api.calcifer).await.tool_of(tool) {
         return Ok((builtin.makes, builtin.name));
     }
     let hub = api.machines.hubs.default_origin();

@@ -78,7 +78,8 @@ pub(in crate::project) async fn read(
                 "Choose a tool with a prompt field on this node first.",
             ))
         })?;
-    let schema = toolbox::installed_tool_for_kind(&api, tool, Some(&asset.kind));
+    let registry = api.registry.known(&api.calcifer).await;
+    let schema = toolbox::installed_tool_for_kind(&api, &registry, tool, Some(&asset.kind));
     let inputs = RewriteProject::new(&api, &project.folder, &doc, &snapshot.lock);
     let result = context(
         &inputs,

@@ -34,6 +34,18 @@ impl LocalPackages {
         }
     }
 
+    /// For lookups: the registry last read, reading it once if none was. With nothing known, a
+    /// lookup finds no built-in and goes on to its other sources (installed `.wasm`, the Hub).
+    pub(crate) async fn known(&self, calcifer: &Calcifer) -> Arc<Registry> {
+        if let Some(held) = self.held() {
+            return held;
+        }
+        self.current(calcifer).await.unwrap_or_else(|why| {
+            tracing::warn!("built-in packages unknown: {why}");
+            Arc::default()
+        })
+    }
+
     /// The registry last read, for code that can't wait on the machine.
     pub(crate) fn held(&self) -> Option<Arc<Registry>> {
         self.held.read().unwrap_or_else(|e| e.into_inner()).clone()
