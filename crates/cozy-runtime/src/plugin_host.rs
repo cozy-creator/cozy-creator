@@ -434,59 +434,109 @@ impl ResolvedCheckpoint {
     }
 }
 
+/// A single list of ordinary transformer constructors. A selected built-in binds by its
+/// existing catalog ID. Bare checkpoint inspection and legacy bindings have no package, so
+/// only that path consults foreign class names or structural detectors.
+enum TransformerSource<'a> {
+    Package(&'a ModelSpec),
+    Inspect(&'a Component),
+}
+
+type TransformerLoader = fn(&Component) -> Result<Box<dyn DitArchitecture>>;
+
+fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader> {
+    use cozy_model_catalog::models;
+    macro_rules! candidate {
+        ($package:ident, $detect:path, $model:ty) => {
+            if match source {
+                TransformerSource::Package(spec) => spec.id == models::$package::SPEC.id,
+                TransformerSource::Inspect(comp) => $detect(comp),
+            } {
+                return Some(|comp| {
+                    let model = <$model>::from_component(comp)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    Ok(Box::new(model))
+                });
+            }
+        };
+    }
+    candidate!(flux_2, flux_2::looks_like_flux2_component, flux_2::Flux2Model);
+    candidate!(flux_3_klein, flux_3_klein::looks_like_flux3_klein_component, flux_3_klein::Flux3KleinModel);
+    candidate!(hunyuan_image_3, hunyuan_image_3::looks_like_hunyuan_image_3_component, hunyuan_image_3::HunyuanImage3Model);
+    candidate!(krea_2, krea_2::looks_like_krea2_component, krea_2::Krea2Model);
+    candidate!(anima, anima::looks_like_anima_component, anima::AnimaModel);
+    candidate!(moss_image, moss_image::looks_like_moss_image_component, moss_image::MossImageModel);
+    candidate!(fibo_2, fibo_2::looks_like_fibo2_component, fibo_2::Fibo2Model);
+    candidate!(ideogram_4_6, ideogram_4_6::looks_like_ideogram46_component, ideogram_4_6::Ideogram46Model);
+    candidate!(hidream_o1, hidream_o1::looks_like_hidream_o1_component, hidream_o1::HiDreamO1Model);
+    candidate!(hy_nomas, hy_nomas::looks_like_hy_nomas_component, hy_nomas::HyNomasModel);
+    None
+}
+
+/// Use the same binding at prewarm and load. The component list is essential: a LoRA,
+/// a control net or an encoder may contain tensors under a transformer prefix too.
+pub(crate) struct DeclaredTransformer {
+    pub(crate) index: usize,
+    spec: &'static ModelSpec,
+    load: TransformerLoader,
+    component: &'static str,
+}
+
+impl DeclaredTransformer {
+    pub(crate) fn primary(bindings: &[&executor_api::Binding], fallback_app: &str) -> Option<Self> {
+        bindings.iter().enumerate().find_map(|(index, binding)| {
+            let app = if binding.application.is_empty() { fallback_app } else { &binding.application };
+            let spec = cozy_model_catalog::find_spec_by_application(app)?;
+            let load = transformer_loader(TransformerSource::Package(spec))?;
+            let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
+            let entry = spec.entrypoint(function)?;
+            let slot = entry.slots.unwrap_or(spec.slots).iter().find(|s| s.name == name)?;
+            if slot.kind != cozy_plugin_spec::SlotKind::Checkpoint || slot.weights {
+                return None;
+            }
+            // The package declares the primary role. An explicit component subset is a
+            // constraint on that role, never a reason to fall back to inspecting other code.
+            let component = if slot.components.contains(&"transformer")
+                || (slot.components.is_empty() && slot.component_use.iter()
+                    .any(|(_, names)| names.contains(&"transformer")))
+            {
+                "transformer"
+            } else if slot.components == ["model"] {
+                "model"
+            } else {
+                return None;
+            };
+            Some(Self { index, spec, load, component })
+        })
+    }
+
+    pub(crate) fn resolve(&self, header: &Header, components: &[String]) -> Result<ResolvedCheckpoint> {
+        if !components.is_empty() && !components.iter().any(|c| c == self.component) {
+            return Err(Error::Weights(format!(
+                "{} requires component {} but the binding selected {:?}", self.spec.id, self.component, components
+            )));
+        }
+        let component = header.component(self.component).ok_or_else(|| {
+            Error::Weights(format!("{} requires component {}", self.spec.id, self.component))
+        })?;
+        let model = (self.load)(component)?;
+        if model.family() != self.spec.family || model.component_name() != component.name {
+            return Err(Error::Config(format!(
+                "package {} requires {} {}, resolved {} {}",
+                self.spec.id, self.spec.family, self.component, model.family(), model.component_name()
+            )));
+        }
+        // CheckpointResolver validates the complete weight contract before any GPU work.
+        Ok(ResolvedCheckpoint::from_dit(model))
+    }
+}
+
 fn try_resolve_dit_component(
     comp: &Component,
     header: &Header,
 ) -> Result<Option<Box<dyn DitArchitecture>>> {
-    if flux_2::looks_like_flux2_component(comp) {
-        let model =
-            flux_2::Flux2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if flux_3_klein::looks_like_flux3_klein_component(comp) {
-        let model = flux_3_klein::Flux3KleinModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if hunyuan_image_3::looks_like_hunyuan_image_3_component(comp) {
-        let model = hunyuan_image_3::HunyuanImage3Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if krea_2::looks_like_krea2_component(comp) {
-        let model =
-            krea_2::Krea2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if anima::looks_like_anima_component(comp) {
-        let model =
-            anima::AnimaModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if moss_image::looks_like_moss_image_component(comp) {
-        let model = moss_image::MossImageModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if fibo_2::looks_like_fibo2_component(comp) {
-        let model =
-            fibo_2::Fibo2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if ideogram_4_6::looks_like_ideogram46_component(comp) {
-        let model = ideogram_4_6::Ideogram46Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if hidream_o1::looks_like_hidream_o1_component(comp) {
-        let model = hidream_o1::HiDreamO1Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if hy_nomas::looks_like_hy_nomas_component(comp) {
-        let model = hy_nomas::HyNomasModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
+    if let Some(load) = transformer_loader(TransformerSource::Inspect(comp)) {
+        return load(comp).map(Some);
     }
     if minimax_h3::looks_like_minimax_h3_component(comp) {
         let has_ph3_connector = header
@@ -4439,6 +4489,43 @@ mod tests {
             assert_eq!(resolved.family(), expected_family);
             assert_eq!(resolved.component_name(), model.component_name());
             assert!(resolved.as_dit().is_some());
+
+            // Resolve actual built-in calls without consulting a foreign class or a tensor
+            // fingerprint. A relabeled source should keep its requested implementation.
+            if matches!(expected_family, "flux3-klein" | "flux2" | "krea2" | "moss-image" | "fibo-2" | "ideogram-4-6"
+                | "anima" | "hunyuan-image-3" | "hidream-o1") {
+                let spec = cozy_model_catalog::ALL_SPECS.iter()
+                    .find(|spec| spec.family == expected_family).unwrap();
+                let call = spec.entrypoints.iter().find(|ep| {
+                    ep.slots.unwrap_or(spec.slots).iter().any(|s| s.name == "model"
+                        && s.kind == cozy_plugin_spec::SlotKind::Checkpoint
+                        && !s.weights)
+                }).expect("primary model slot");
+                let binding = executor_api::Binding {
+                    application: spec.application.into(),
+                    model_binding_path: format!("{}.models.model", call.name),
+                    components: vec![model.component_name().into()],
+                    ..Default::default()
+                };
+                let mut companion = binding.clone();
+                companion.model_binding_path = format!("{}.models.turbo_lora", call.name);
+                assert!(DeclaredTransformer::primary(&[&companion], "").is_none());
+                let direct = DeclaredTransformer::primary(&[&companion, &binding], "").unwrap();
+                assert_eq!(direct.index, 1);
+                let mut components = header.components().to_vec();
+                let first = &mut components[0];
+                first.class = if expected_family == "moss-image" {
+                    ClassRef::new("diffusers", "0.36.0", "Krea2Transformer2DModel")
+                } else {
+                    ClassRef::default()
+                };
+                let plain = Header::new(header.chunks.clone(), None, components, Metadata::new()).unwrap();
+                assert!(direct.resolve(&plain, &["vae".into()]).is_err());
+                let native = direct.resolve(&plain, &binding.components).unwrap();
+                assert_eq!(native.family(), expected_family);
+                assert_eq!(native.variant_name(), resolved.variant_name());
+                CheckpointResolver::resolve(&plain, native.as_dit().unwrap()).unwrap();
+            }
         }
 
         // `p-h3-image` vs `minimax-h3` disambiguation.
