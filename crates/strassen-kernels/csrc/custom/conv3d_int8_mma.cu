@@ -48,33 +48,6 @@ extern "C" int conv3d_int8_mma_impl(const int8_t *x, const float *xs, const int8
   return half ? conv_config<__half>(prm, config, stream) : conv_config<__nv_bfloat16>(prm, config, stream);
 }
 
-extern "C" int group_norm_stats_int8_workspace_bytes(int n, int64_t voxels, int c, int groups, int sms,
-                                                     size_t *out_bytes) {
-  if (out_bytes == nullptr || n < 0 || voxels < 0 || c <= 0 || (c % 8) != 0 || groups <= 0 ||
-      (c % groups) != 0 || ((c / groups) % 8) != 0) {
-    return static_cast<int>(cudaErrorInvalidValue);
-  }
-  if (n == 0 || voxels == 0) {
-    *out_bytes = 0;
-    return static_cast<int>(cudaSuccess);
-  }
-  if (c / 8 > 256) {
-    *out_bytes = 0;
-    return static_cast<int>(cudaErrorNotSupported);
-  }
-  *out_bytes = conv8::gn_stats_workspace_bytes(n, voxels, c, groups, sms);
-  return static_cast<int>(cudaSuccess);
-}
-
-extern "C" int group_norm_stats_int8(const void *x, double *acc, void *workspace, size_t workspace_bytes,
-                                     int n, int64_t voxels, int c, int groups, bool half, int sms,
-                                     cudaStream_t stream) {
-  return half ? conv8::launch_gn_stats<__half>(static_cast<const __half *>(x), acc, workspace, workspace_bytes,
-                                               n, voxels, c, groups, sms, stream)
-              : conv8::launch_gn_stats<__nv_bfloat16>(static_cast<const __nv_bfloat16 *>(x), acc, workspace,
-                                                      workspace_bytes, n, voxels, c, groups, sms, stream);
-}
-
 extern "C" int group_norm_silu_quantize_int8_impl(const void *x, const float *a, const float *b, int8_t *q, float *qs, int64_t voxels,
                                 int64_t per_n, bool silu, bool half, int sms, cudaStream_t stream) {
   return half ? conv8::launch_norm_quant<__half>(static_cast<const __half *>(x), a, b, q, qs, voxels, per_n, silu,

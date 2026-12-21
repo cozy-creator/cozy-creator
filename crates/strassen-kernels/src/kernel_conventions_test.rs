@@ -1,5 +1,6 @@
-//! Static kernel convention guards for `05 P0.38` (deterministic two-pass `conv3d_int8_mma`
-//! GroupNorm reduction) and `05 P0.39` (module-load `cudaFuncSetAttribute` / occupancy setup).
+//! Static kernel convention guards for `05 P0.38` (zero float/double `atomicAdd` and removal of
+//! dead uncalled `group_norm_stats_int8` in `conv3d_int8_mma`) and `05 P0.39` (module-load
+//! `cudaFuncSetAttribute` / occupancy setup).
 
 use std::path::{Path, PathBuf};
 
@@ -71,7 +72,7 @@ fn collect_csrc_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn p038_conv3d_int8_mma_uses_deterministic_two_pass_gn_stats_without_atomic_add() {
+fn p038_conv3d_int8_mma_forbids_atomic_add_and_dead_gn_stats() {
     let csrc = csrc_root();
     let cuh_code = strip_cpp_comments(
         &std::fs::read_to_string(csrc.join("custom/conv3d_int8_mma.cuh")).unwrap(),
@@ -82,12 +83,19 @@ fn p038_conv3d_int8_mma_uses_deterministic_two_pass_gn_stats_without_atomic_add(
 
     assert!(!cuh_code.contains("atomicAdd"), "conv3d_int8_mma.cuh must not use atomicAdd (05 P0.38)");
     assert!(!cu_code.contains("atomicAdd"), "conv3d_int8_mma.cu must not use atomicAdd (05 P0.38)");
-    for sym in [
+    // Production GroupNorm uses `comfy-kitchen` `group_norm_silu_pad3d` / `group_norm_stats_3d`
+    // and `custom/norm.cu` `group_norm_{bf16,f16}`; dead unexported `group_norm_stats_int8` code
+    // has no ABI slot in `kernels.toml` and must not linger in `conv3d_int8_mma.{cu,cuh}`.
+    for dead_sym in [
+        "group_norm_stats_int8",
+        "group_norm_stats_int8_workspace_bytes",
         "group_norm_stats_pass1_kernel",
         "group_norm_stats_pass2_kernel",
         "gn_stats_workspace_bytes",
+        "launch_gn_stats",
     ] {
-        assert!(cuh_code.contains(sym), "conv3d_int8_mma.cuh missing `{sym}`");
+        assert!(!cuh_code.contains(dead_sym), "conv3d_int8_mma.cuh must not define dead `{dead_sym}`");
+        assert!(!cu_code.contains(dead_sym), "conv3d_int8_mma.cu must not define dead `{dead_sym}`");
     }
 
     // Only integer atomics are allowed in Cozy custom/adapted kernels (02 §2b rule 5).
@@ -153,6 +161,18 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
     assert_eq!(attrs_code.matches("cudaFuncSetAttribute").count(), 1);
     assert!(attrs_code.contains("cudaStreamIsCapturing"));
     assert!(attrs_code.contains("init_registered_kernel_attrs_for_current_context"));
+    assert!(
+        attrs_code.contains("if (!all_ok)"),
+        "kernel_attrs.cuh must not mark device configured after per-entry failures"
+    );
+    assert!(
+        attrs_code.contains("if (cap_err != cudaSuccess)"),
+        "kernel_attrs.cuh must refuse attribute mutation when capture-state probing fails"
+    );
+    assert!(
+        attrs_code.contains("cuCtxGetId"),
+        "kernel_attrs.cuh must track CUDA context identity across context recreation"
+    );
 
     let spec = strassen_kernels_codegen::load_spec_from_path(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels.toml"),
