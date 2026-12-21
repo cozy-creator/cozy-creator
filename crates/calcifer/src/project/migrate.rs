@@ -1,0 +1,313 @@
+//! One-shot, undoable project-open migration for legacy retired prompt fields:
+//! - Renames `instructions` -> `prompt` (preserving exact text & references/mentions).
+//! - Composes legacy MiniMax-H3 `summary`/`beats`/`soundscape`/`music` into canonical single-field
+//!   `prompt` + clamped `duration_s` (`5..=15`, emitting a clear overflow warning when > 15s).
+//! - Removes retired keys so migrated boxes render cleanly and subsequent PATCHes never fail
+//!   `option_retired`, while keeping loud refusals for all new writes.
+use api::error::Error;
+use serde_json::{Value, json};
+
+use super::{
+    folder::Folder,
+    format::{self, PROMPT, canonical, end_trimmed},
+    history,
+    written::{Boxed, Written},
+};
+
+pub(super) const MIGRATION_META_KEY: &str = "prompt_migration_v1";
+pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
+
+const INSTRUCTIONS: &str = "instructions";
+const LEGACY_H3_FIELDS: [&str; 4] = ["summary", "beats", "soundscape", "music"];
+const H3_MIN_DURATION_S: i64 = 5;
+const H3_MAX_DURATION_S: i64 = 15;
+const H3_DEFAULT_BEAT_DURATION_S: f64 = 15.0;
+const H3_SECTION_HEADERS: [&str; 7] = [
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+    "integrated_multimodal_description",
+];
+
+pub(super) struct MigrationOutcome {
+    pub after: Written,
+    pub migrated_names: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Runs the one-shot, undoable legacy prompt migration when opening `folder`.
+/// Zero-op (no write lock, no commit, no history entry) if clean or already migrated/undone.
+pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
+    if !folder.reading_boxes(has_legacy_fields)? || folder.meta(MIGRATION_META_KEY)?.is_some() {
+        return Ok(vec![]);
+    }
+    let committed = folder.act(|| {
+        if folder.meta(MIGRATION_META_KEY)?.is_some()
+            || history::has_edit_tag(folder, MIGRATION_EDIT_TAG)
+        {
+            return Ok(None);
+        }
+        let before = folder.written()?;
+        let mut outcome = migrate_written(&before);
+        if outcome.migrated_names.is_empty() {
+            return Ok(None);
+        }
+        outcome.after.in_stored_order();
+        let names: Vec<&str> = outcome.migrated_names.iter().map(String::as_str).collect();
+        let words = format!("Migrated legacy prompt fields on {}", history::listing(&names));
+        let entries = history::prepare_system_entry(
+            folder,
+            words,
+            MIGRATION_EDIT_TAG,
+            &before,
+            &outcome.after,
+        )?;
+        folder.replace_written(outcome.after)?;
+        folder.set_meta_in_act(MIGRATION_META_KEY, Some("1"))?;
+        Ok(Some((entries, outcome.warnings)))
+    })?;
+    let Some((entries, warnings)) = committed else {
+        return Ok(vec![]);
+    };
+    history::committed(folder, entries);
+    Ok(warnings)
+}
+
+pub(super) fn has_legacy_fields(written: &Written) -> bool {
+    written.boxes.iter().any(|b| {
+        let tool = box_tool(b);
+        (LEGACY_H3_FIELDS.iter().any(|f| b.get(f).is_some()) && is_migratable_for_h3(tool))
+            || (b.get(INSTRUCTIONS).is_some() && is_migratable_for_instructions(tool))
+    })
+}
+
+fn is_builtin_tool(tool: &str) -> bool {
+    let plain = api::calcifer::node::plain(tool.trim());
+    if plain.is_empty() {
+        return false;
+    }
+    let pkg = api::target::Published::parse(plain).map_or_else(|_| plain.to_owned(), |p| p.package);
+    api::builtins::find(&pkg).is_some()
+}
+
+fn is_migratable_for_h3(tool: &str) -> bool {
+    let t = tool.trim();
+    t.is_empty() || api::calcifer::tool::is_auto(t) || is_builtin_tool(t)
+}
+
+fn is_migratable_for_instructions(tool: &str) -> bool {
+    let t = tool.trim();
+    is_migratable_for_h3(t)
+        || (!format::made_here(t) && !api::target::written_as_path(t) && !t.ends_with(".py"))
+}
+
+fn box_tool(boxed: &Boxed) -> &str {
+    boxed.get("tool").and_then(Value::as_str).unwrap_or("").trim()
+}
+
+fn value_has_content(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(obj)) => {
+            obj.get("text").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                || obj.get("references").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn extract_prompt_part(value: &Value, refs: &mut Vec<Value>) -> String {
+    match value {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Object(obj) => {
+            if let Some(items) = obj.get("references").and_then(Value::as_array) {
+                for item in items {
+                    let key = canonical(item);
+                    if !refs.iter().any(|existing| canonical(existing) == key) {
+                        refs.push(item.clone());
+                    }
+                }
+            }
+            obj.get("text").and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn format_timestamp_ms(ms: u64) -> String {
+    format!("{:02}:{:02}.{:03}", ms / 60_000, (ms % 60_000) / 1_000, ms % 1_000)
+}
+
+fn format_seconds(dur: f64) -> String {
+    if (dur - dur.round()).abs() < 1e-6 {
+        format!("{}", dur.round() as i64)
+    } else {
+        format!("{dur:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn starts_with_h3_section_header(text: &str) -> bool {
+    let Some(first) = text.lines().find(|line| !line.trim().is_empty()) else { return false };
+    let trimmed = first.trim();
+    let token = if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        &rest[..close]
+    } else if let Some(colon) = trimmed.find(':') {
+        &trimmed[..colon]
+    } else {
+        return false;
+    };
+    let norm = token.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    H3_SECTION_HEADERS.contains(&norm.as_str())
+}
+
+fn leading_shot_tag_end(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    if b.len() < 7 || b[0] != b'[' || !b[1..5].eq_ignore_ascii_case(b"shot") {
+        return None;
+    }
+    let mut j = 5;
+    while j < b.len() && matches!(b[j], b' ' | b'\t') { j += 1; }
+    let d0 = j;
+    while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+    (j > d0 && j < b.len() && b[j] == b']').then_some(j + 1)
+}
+
+fn format_beat_line(shot_num: usize, start_ms: u64, desc: &str) -> String {
+    let ts = format_timestamp_ms(start_ms);
+    if let Some(end) = leading_shot_tag_end(desc) {
+        let rest = desc[end..].trim_start();
+        if rest.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("at ")) {
+            desc.to_owned()
+        } else if rest.is_empty() {
+            format!("{} At {ts}", &desc[..end])
+        } else {
+            format!("{} At {ts}, {rest}", &desc[..end])
+        }
+    } else {
+        format!("[Shot {shot_num}] At {ts}, {desc}")
+    }
+}
+
+pub(super) fn migrate_written(before: &Written) -> MigrationOutcome {
+    let mut after = before.clone();
+    let (mut migrated_names, mut warnings) = (Vec::new(), Vec::new());
+    for boxed in &mut after.boxes {
+        let tool = box_tool(boxed).to_owned();
+        if LEGACY_H3_FIELDS.iter().any(|f| boxed.get(f).is_some()) && is_migratable_for_h3(&tool) {
+            migrate_h3_box(boxed, &mut warnings);
+            migrated_names.push(boxed.name.clone());
+        } else if boxed.get(INSTRUCTIONS).is_some() && is_migratable_for_instructions(&tool) {
+            let instr = boxed.get(INSTRUCTIONS).cloned();
+            if !value_has_content(boxed.get(PROMPT))
+                && let Some(mut val) = instr.filter(|v| value_has_content(Some(v)))
+            {
+                end_trimmed(&mut val);
+                boxed.set(PROMPT, val);
+            }
+            boxed.set(INSTRUCTIONS, Value::Null);
+            migrated_names.push(boxed.name.clone());
+        }
+    }
+    MigrationOutcome { after, migrated_names, warnings }
+}
+
+fn migrate_h3_box(boxed: &mut Boxed, warnings: &mut Vec<String>) {
+    let mut refs = Vec::new();
+    let part = |k: &str, refs: &mut Vec<Value>| {
+        boxed.get(k).map(|v| extract_prompt_part(v, refs)).unwrap_or_default()
+    };
+    let summary_txt = part("summary", &mut refs);
+    let instr_txt = part(INSTRUCTIONS, &mut refs);
+    let soundscape_txt = part("soundscape", &mut refs);
+    let music_txt = part("music", &mut refs);
+
+    let (mut beat_lines, mut total_dur_s, mut cumulative_ms, mut has_beats) =
+        (Vec::new(), 0.0_f64, 0.0_f64, false);
+    if let Some(beats) = boxed.get("beats").and_then(Value::as_array)
+        && !beats.is_empty()
+    {
+        has_beats = true;
+        for beat in beats {
+            let Some(bmap) = beat.as_object() else { continue };
+            let dur_s = match bmap.get("duration") {
+                Some(v) if !v.is_null() => {
+                    v.as_f64().filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(H3_DEFAULT_BEAT_DURATION_S)
+                }
+                _ => H3_DEFAULT_BEAT_DURATION_S,
+            };
+            if let Some(desc_val) = bmap.get("description") {
+                let desc = extract_prompt_part(desc_val, &mut refs);
+                if !desc.is_empty() {
+                    beat_lines.push(format_beat_line(
+                        beat_lines.len() + 1,
+                        cumulative_ms.round() as u64,
+                        &desc,
+                    ));
+                }
+            }
+            cumulative_ms += dur_s * 1000.0;
+            total_dur_s += dur_s;
+        }
+    }
+
+    let lead = if !summary_txt.is_empty() { summary_txt } else { instr_txt };
+    let has_other = !beat_lines.is_empty() || !soundscape_txt.is_empty() || !music_txt.is_empty();
+    let mut sections = Vec::new();
+    if !lead.is_empty() {
+        sections.push(if !has_other || starts_with_h3_section_header(&lead) {
+            lead
+        } else {
+            format!("summary:\n{lead}")
+        });
+    }
+    if !beat_lines.is_empty() {
+        sections.push(format!("detailed_description:\n{}", beat_lines.join("\n")));
+    }
+    if !soundscape_txt.is_empty() {
+        sections.push(format!("overall_soundscape:\n{soundscape_txt}"));
+    }
+    if !music_txt.is_empty() {
+        sections.push(format!("non_diegetic_music:\n{music_txt}"));
+    }
+
+    let composed = sections.join("\n\n");
+    if !value_has_content(boxed.get(PROMPT)) && (!composed.is_empty() || !refs.is_empty()) {
+        let mut prompt_val = if refs.is_empty() {
+            Value::String(composed)
+        } else {
+            json!({ "text": composed, "references": refs })
+        };
+        end_trimmed(&mut prompt_val);
+        boxed.set(PROMPT, prompt_val);
+    }
+
+    if has_beats && boxed.get("duration_s").is_none_or(Value::is_null) {
+        let clamped = (total_dur_s.round() as i64).clamp(H3_MIN_DURATION_S, H3_MAX_DURATION_S);
+        boxed.set("duration_s", json!(clamped));
+        if total_dur_s > H3_MAX_DURATION_S as f64 {
+            let overflow = total_dur_s - H3_MAX_DURATION_S as f64;
+            warnings.push(format!(
+                "{}: migrated beats totaled {}s ({}s overflow past MiniMax-H3's {H3_MAX_DURATION_S}s single-pass cap), so duration_s was clamped to {H3_MAX_DURATION_S}s.",
+                boxed.name,
+                format_seconds(total_dur_s),
+                format_seconds(overflow),
+            ));
+        } else if total_dur_s > 0.0 && total_dur_s < H3_MIN_DURATION_S as f64 {
+            warnings.push(format!(
+                "{}: migrated beats totaled {}s (below MiniMax-H3's {H3_MIN_DURATION_S}s minimum), so duration_s was clamped to {H3_MIN_DURATION_S}s.",
+                boxed.name,
+                format_seconds(total_dur_s),
+            ));
+        }
+    }
+
+    for retired in LEGACY_H3_FIELDS {
+        boxed.set(retired, Value::Null);
+    }
+    boxed.set(INSTRUCTIONS, Value::Null);
+}
