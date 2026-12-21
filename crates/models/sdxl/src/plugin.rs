@@ -3139,8 +3139,8 @@ impl SdxlPlugin {
             meta.prompt = req.prompt;
             meta.width = eff_w;
             meta.height = eff_h;
-            meta.steps = eff_steps;
-            meta.guidance_scale = eff_guidance;
+            meta.echo_input("steps", eff_steps);
+            meta.echo_input("guidance", eff_guidance);
             meta.seed = req.seed;
             meta.format = req.output_format;
             meta.references = bound_refs;

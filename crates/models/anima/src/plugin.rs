@@ -738,8 +738,8 @@ impl AnimaPlugin {
         meta_mut.prompt = req.prompt_text;
         meta_mut.width = out_w;
         meta_mut.height = out_h;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = ImageFormat::Webp;
         meta_mut.peak_vram_bytes = peak_vram_bytes;

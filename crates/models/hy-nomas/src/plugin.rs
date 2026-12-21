@@ -802,12 +802,12 @@ impl HyNomasPlugin {
         extra_doc_fields.insert("global_frame_start".into(), json!(res.global_frame_start));
         extra_doc_fields.insert("global_frame_end".into(), json!(res.global_frame_end));
         extra_doc_fields.insert("decoder".into(), json!(res.decoder_kind.as_str()));
+        extra_doc_fields.insert("steps".into(), json!(req.steps));
 
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = req.prompt.clone();
         meta_mut.width = res.width;
         meta_mut.height = res.height;
-        meta_mut.steps = req.steps;
         meta_mut.seed = req.seed;
         meta_mut.peak_vram_bytes = peak_vram_bytes;
         meta_mut.adjustments = req.adjustments;

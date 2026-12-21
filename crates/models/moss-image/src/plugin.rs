@@ -1527,8 +1527,8 @@ impl MossImagePlugin {
         meta_mut.prompt = compiled_prompt;
         meta_mut.width = final_out_dims.0;
         meta_mut.height = final_out_dims.1;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;

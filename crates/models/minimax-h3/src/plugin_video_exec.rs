@@ -4159,7 +4159,6 @@ pub fn emit_minimax_h3_output(
     meta.prompt = out.effective_prompt.clone();
     meta.width = out.width;
     meta.height = out.height;
-    meta.steps = out.steps;
     meta.seed = out.seed;
     meta.peak_vram_bytes = meta.peak_vram_bytes.max(out.peak_vram_bytes);
     meta.model_override = Some(active_variant_name);

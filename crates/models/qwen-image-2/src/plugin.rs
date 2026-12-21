@@ -1600,8 +1600,7 @@ impl QwenImage2Plugin {
         meta_mut.prompt = effective_prompt;
         meta_mut.width = eff_w;
         meta_mut.height = eff_h;
-        meta_mut.steps = actual_steps;
-        meta_mut.guidance_scale = 1.0;
+        meta_mut.echo_input("steps", actual_steps);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;

@@ -2764,10 +2764,9 @@ fn convert_plugin_output(
                 prompt,
                 width,
                 height,
-                steps: meta.steps,
-                guidance_scale: meta.guidance_scale,
                 seed: meta.seed,
                 references,
+                extra_doc_fields: meta.extra_doc_fields,
                 peak_vram_bytes,
             })
         }
@@ -2903,10 +2902,9 @@ fn convert_plugin_output(
                 prompt: meta.prompt,
                 width: out_w,
                 height: out_h,
-                steps: meta.steps,
-                guidance_scale: meta.guidance_scale,
                 seed: meta.seed,
                 references,
+                extra_doc_fields: meta.extra_doc_fields,
                 peak_vram_bytes,
             })
         }

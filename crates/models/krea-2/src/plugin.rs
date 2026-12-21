@@ -2415,8 +2415,8 @@ impl Krea2Plugin {
         meta_mut.prompt = req.prompt_text;
         meta_mut.width = eff_w;
         meta_mut.height = eff_h;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = encoded_cond.bound_refs;

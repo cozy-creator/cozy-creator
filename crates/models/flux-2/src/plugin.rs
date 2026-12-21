@@ -1358,8 +1358,8 @@ impl Flux2Plugin {
         meta_mut.prompt = effective_prompt;
         meta_mut.width = final_out_dims.0;
         meta_mut.height = final_out_dims.1;
-        meta_mut.steps = eff_steps;
-        meta_mut.guidance_scale = eff_guidance;
+        meta_mut.echo_input("steps", eff_steps);
+        meta_mut.echo_input("guidance", eff_guidance);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;

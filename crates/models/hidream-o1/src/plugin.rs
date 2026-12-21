@@ -617,8 +617,8 @@ impl HiDreamO1Plugin {
         meta_mut.prompt = req.prompt_text;
         meta_mut.width = out.width;
         meta_mut.height = out.height;
-        meta_mut.steps = req.planned_steps;
-        meta_mut.guidance_scale = req.planned_guidance;
+        meta_mut.echo_input("steps", req.planned_steps);
+        meta_mut.echo_input("guidance", req.planned_guidance);
         meta_mut.seed = req.seed;
         meta_mut.format = ImageFormat::Webp;
         meta_mut.references = bound_refs;

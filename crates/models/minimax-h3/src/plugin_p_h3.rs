@@ -1273,8 +1273,6 @@ impl PH3ImagePlugin {
             meta.prompt = encoded_prompt;
             meta.width = out_w;
             meta.height = out_h;
-            meta.steps = req.planned_steps();
-            meta.guidance_scale = 1.0;
             meta.seed = req.seed;
             meta.format = req.output_format;
             meta.references = bound_refs;

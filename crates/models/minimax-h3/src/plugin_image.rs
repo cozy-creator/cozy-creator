@@ -996,8 +996,6 @@ impl MinimaxH3ImagePlugin {
             meta.prompt = req.prompt;
             meta.width = out_w;
             meta.height = out_h;
-            meta.steps = H3_IMAGE_STEPS;
-            meta.guidance_scale = 1.0;
             meta.seed = req.seed;
             meta.format = req.output_format;
             meta.references = bound_refs;
