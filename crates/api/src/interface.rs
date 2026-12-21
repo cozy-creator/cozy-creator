@@ -108,10 +108,22 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
                 return None;
             }
         }
-        for slot in &function.models {
+        for (slot, raw) in function.models.iter().zip(models(declared)) {
             let expected = native.models.iter().find(|m| m.param == slot.param)?;
             if slot.class != expected.class || slot.weights != expected.weights || (slot.on_demand && !expected.on_demand) {
                 return None;
+            }
+            // An explicit empty projection fetches the whole checkpoint. With no projection,
+            // Engine uses component_use. Only require the native slot's denoiser components.
+            if !expected.weights && !expected.on_demand && let Some(required) = expected.component_use.get("denoise") {
+                let selected = if raw.get("components").is_some() {
+                    slot.components.clone()
+                } else {
+                    slot.fetched_components()
+                };
+                if !selected.is_empty() && required.iter().any(|key| expected.components.contains(key) && !selected.contains(key)) {
+                    return None;
+                }
             }
         }
     }

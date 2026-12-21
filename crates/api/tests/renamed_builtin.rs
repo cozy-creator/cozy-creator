@@ -130,3 +130,28 @@ fn alternate_manifest_cannot_expose_an_internal_callable() {
     doc["functions"] = json!([internal]);
     assert_eq!(application(&doc), None);
 }
+
+#[test]
+fn renamed_package_cannot_drop_the_native_transformer() {
+    for original in ["_/flux.3-klein", "_/flux-2"] {
+        let mut doc = renamed(original, "acme/renamed");
+        let slot = &mut doc["functions"][0]["models"][0];
+        assert_eq!(slot["slot"], "model");
+        slot["components"] = json!(["vae"]);
+        assert_eq!(application(&doc), None, "{original}");
+
+        doc["functions"][0]["models"][0]["components"] = json!(["transformer"]);
+        assert!(application(&doc).is_some());
+
+        // Fetching the whole checkpoint is valid, as is a compatible superset.
+        doc["functions"][0]["models"][0]["components"] = json!([]);
+        assert!(application(&doc).is_some());
+        doc["functions"][0]["models"][0]["components"] = json!(["vae", "transformer", "text_encoder"]);
+        assert!(application(&doc).is_some());
+
+        let slot = doc["functions"][0]["models"][0].as_object_mut().unwrap();
+        slot.remove("components");
+        slot.insert("component_use".into(), json!({"decode":["vae"]}));
+        assert_eq!(application(&doc), None, "{original}");
+    }
+}
