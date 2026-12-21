@@ -12,6 +12,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
 use cozy_model_catalog::models::qwen_image_2::{
@@ -19,16 +20,18 @@ use cozy_model_catalog::models::qwen_image_2::{
     ImageInputFields, SPEC as QWEN_IMAGE_2_SPEC, UpscaleInput, UpscaleInputFields,
 };
 use cozy_plugin_spec::{
-    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
+    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
     PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, parse_lora_key};
+use strassen::adapter::{InferenceProfile, LoraSet, parse_lora_key};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
 use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+#[cfg(test)]
 use strassen::model::RunCallbacks;
+use strassen_model::denoise::BatchProgress;
 use strassen::noise::Noise;
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DenoiseGeometry, Error};
@@ -47,7 +50,7 @@ use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
 use strassen_model::media::decode_staged_image_rgba;
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, ModelError,
-    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, RunProgressSink,
+    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     SlotPool, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, WarmSessionKeySpec,
     WeightSlots,
 };
@@ -673,7 +676,6 @@ struct NormalizedQwenImage2Request {
     explicit_dimensions: bool,
     steps: usize,
     seed: u64,
-    num_images: u32,
     turbo: bool,
     upscale: bool,
     upscale_source_prepended: bool,
@@ -862,7 +864,6 @@ fn normalize_qwen2(
         explicit_dimensions,
         steps,
         seed,
-        num_images: 1,
         turbo: eff_turbo,
         upscale,
         upscale_source_prepended,
@@ -1094,22 +1095,6 @@ fn run_qwen2_vae_with_oom_retry<T>(
         op(ctx.session_as_mut::<QwenImage2Session>()?, strips.as_ref())
             .map_err(|e| map_qwen2_vae_err(stage, e))
     })
-}
-
-/// Live [`RunCallbacks`] bridging Qwen-Image 2.1's per-step progress and cooperative cancel.
-struct ProgressCallbacks<'a> {
-    cancel: Arc<AtomicBool>,
-    sink: &'a mut dyn RunProgressSink,
-}
-
-impl RunCallbacks for ProgressCallbacks<'_> {
-    fn on_progress(&mut self, step: usize, total: usize, sigma: f64) {
-        self.sink.on_progress(step, total, Some(sigma));
-    }
-
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
 }
 
 // ============================================================================
@@ -1389,36 +1374,11 @@ impl QwenImage2Plugin {
         //    `return_image_pad_mask = true`).
         let effective_prompt = req.effective_prompt();
         let expected_ctx_dim = cfg.context_in_dim as usize;
-        let text_out = ctx
-            .text_encoder()
-            .encode(&qwen_image_2_text_encode_request(
-                &effective_prompt,
-                ref_rgb_for_llm,
-                0,
-                Some(expected_ctx_dim),
-            ))?;
-        if text_out.shape.len() != 2
-            || text_out.shape[0] == 0
-            || text_out.shape[1] != expected_ctx_dim
-        {
-            return Err(ModelError::TextEncoder(format!(
-                "Qwen-Image 2.1 Qwen3-VL hidden states shape {:?} != expected [S>0, {expected_ctx_dim}]",
-                text_out.shape
-            )));
-        }
-        let text_seq_len = text_out.shape[0];
-        let text_bf16 = text_out.to_bf16_bytes();
-        let image_pad_mask = text_out.image_pad_mask.clone();
-        let attn_mask_bool = normalize_qwen2_attention_mask(text_out.attention_mask.as_deref());
-        if ctx.tap_enabled() {
-            let tf32 = text_out.to_f32_vec();
-            ctx.tap_f32(
-                "text.hidden",
-                None,
-                vec![text_seq_len, expected_ctx_dim],
-                &tf32,
-            );
-        }
+        let text = ctx.text_conditioning(
+            &qwen_image_2_text_encode_request(&effective_prompt, ref_rgb_for_llm, 0, Some(expected_ctx_dim)),
+            expected_ctx_dim,
+        )?;
+        let attn_mask_bool = normalize_qwen2_attention_mask(text.attention_mask.as_deref());
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -1426,16 +1386,7 @@ impl QwenImage2Plugin {
 
         let engine = Arc::clone(ctx.engine());
         let quant_policy = ctx.quant_policy().clone();
-        let dit_lane = quant_policy.resolve_lane("", dit_dominant_lane, engine.arch());
-        let mut attn_policy = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            engine.arch(),
-            dit_lane,
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-        }
+        let attn_policy = ctx.image_attention(dit_dominant_lane)?;
 
         // 3. Encode optional reference images via `QwenImage21Vae` with VRAM guard + exact halo
         //    row-strip OOM fallback.
@@ -1470,131 +1421,127 @@ impl QwenImage2Plugin {
         let actual_steps = sigmas.len().saturating_sub(1).max(1);
         engine.set_planned_denoise_steps(Some(actual_steps));
 
-        let num_images = req.num_images.max(1);
-        let cancel_arc = Arc::clone(ctx.cancellation());
-        let yield_gate_arc = ctx.yield_gate().cloned();
+        let cancel = Arc::clone(ctx.cancellation());
+        let yield_gate = ctx.yield_gate().cloned();
         let tap_enabled = ctx.tap_enabled();
-        let mut artifacts = Vec::with_capacity(num_images as usize);
-        let mut peak_vram_bytes = 0u64;
-
-        for img_idx in 0..num_images {
-            if ctx.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-            let noise_f32 = Self::sample_noise_f32(img_seed, img_tokens * in_c);
-            let latents_bf16: Vec<u8> = noise_f32
-                .iter()
-                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-                .collect();
-
-            let opts = Qwen2DenoiseOptions {
-                reference_latents_bf16: ref_latents_bf16.as_deref(),
-                reference_grids: &ref_grids,
-                image_pad_mask: image_pad_mask.as_deref(),
-                encoder_hidden_states_mask: attn_mask_bool.as_deref(),
-                ..Qwen2DenoiseOptions::default()
-            };
-
-            let mut v0_captured: Option<(Vec<f32>, usize, usize)> = None;
-            let mut lat_captured: Option<(Vec<f32>, usize, usize)> = None;
-            let mut tap_v0_fn = |v: Vec<f32>, tokens: usize, ch: usize| {
-                v0_captured = Some((v, tokens, ch));
-            };
-            let mut tap_lat_fn = |lat: Vec<f32>, tokens: usize, ch: usize| {
-                lat_captured = Some((lat, tokens, ch));
-            };
-            ctx.set_stage("denoising");
-            let (denoised_latents, _step_ms, telemetry, _kv_spec) = {
-                let mut hooks = Qwen2DenoiseHooks {
-                    yield_gate: yield_gate_arc.as_ref(),
-                    cancel_flag: Some(cancel_arc.as_ref()),
-                    on_step0_velocity: tap_enabled
-                        .then_some(&mut tap_v0_fn as &mut dyn FnMut(Vec<f32>, usize, usize)),
-                    on_final_latents: tap_enabled
-                        .then_some(&mut tap_lat_fn as &mut dyn FnMut(Vec<f32>, usize, usize)),
-                };
-                let (_, sess_opt, sink) = ctx.run_parts_mut();
-                let sess = sess_opt
-                    .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                    .expect("QwenImage2Session attached");
-                let mut cbs = ProgressCallbacks {
-                    cancel: Arc::clone(&cancel_arc),
-                    sink,
-                };
-                sess.pipeline.denoise_with_options_and_hooks(
-                    &latents_bf16,
-                    &text_bf16,
-                    eff_w,
-                    eff_h,
-                    text_seq_len,
-                    &sigmas,
-                    quant_policy.clone(),
-                    attn_policy.clone(),
-                    &opts,
-                    &mut hooks,
-                    &mut cbs,
-                )?
-            };
-            if ctx.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            peak_vram_bytes = peak_vram_bytes.max(telemetry.scratch_high_water_bytes as u64);
-            if let Some((used, _)) = engine.mem_info() {
-                peak_vram_bytes = peak_vram_bytes.max(used);
-            }
-            if let Some((v0, tokens, ch)) = v0_captured {
-                ctx.tap_f32("v.step0", Some(0), vec![tokens, ch], &v0);
-            }
-            if let Some((lf, tokens, ch)) = lat_captured {
-                ctx.tap_f32("latent.final", None, vec![tokens, ch], &lf);
-            }
-
-            // 4. Decode latents via `QwenImage21Vae` with VRAM guard + halo row-strip OOM fallback.
-            ctx.set_stage("decoding");
-            let needed_decode_bytes =
-                QwenImage21Vae::estimate_untiled_decode_vram_bytes(eff_w, eff_h);
-            let (decoded, _raw_f32) = run_qwen2_vae_with_oom_retry(
-                ctx,
-                &engine,
-                "decode",
-                needed_decode_bytes,
-                |sess, strip| sess.pipeline.decode_latents(&denoised_latents, eff_w, eff_h, strip),
-            )?;
-
-            let out_w = decoded.width;
-            let out_h = decoded.height;
-            let mut rgba = decoded.into_rgba8();
-            let keep_src = if req.has_edit_target && !req.upscale {
-                raw_edit_source.as_ref()
-            } else {
-                None
-            };
-            if let Some(mask) = outpaint_mask.as_deref()
-                && let Some(src) = keep_src
-            {
-                let cfg_keep = KeepUnchangedConfig::default();
-                let (preserved, _kept) = preserve_unchanged_rgba8_masked(
-                    src,
-                    Some(mask),
-                    rgba,
-                    out_w as usize,
-                    out_h as usize,
-                    &cfg_keep,
-                )
-                .map_err(|e| {
-                    ModelError::Execution(format!("qwen-image-2 edit pixel preservation failed: {e}"))
-                })?;
-                rgba = preserved;
-            }
-
-            let artifact = emit_rgba8_image_with_taps(
-                ctx, &rgba, out_w, out_h, req.output_format,
-                Some(img_seed), Some(effective_prompt.clone()), false, ImageTaps::Every,
-            )?;
-            ctx.progress((img_idx as usize) + 1, num_images as usize);
-            artifacts.push(artifact);
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
         }
+        let img_seed = req.seed;
+        let latents_bf16: Vec<u8> = Self::sample_noise_f32(img_seed, img_tokens * in_c)
+            .into_iter()
+            .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+
+        let opts = Qwen2DenoiseOptions {
+            reference_latents_bf16: ref_latents_bf16.as_deref(),
+            reference_grids: &ref_grids,
+            image_pad_mask: text.image_pad_mask.as_deref(),
+            encoder_hidden_states_mask: attn_mask_bool.as_deref(),
+            ..Qwen2DenoiseOptions::default()
+        };
+
+        let mut v0_captured: Option<(Vec<f32>, usize, usize)> = None;
+        let mut lat_captured: Option<(Vec<f32>, usize, usize)> = None;
+        let mut tap_v0_fn = |v: Vec<f32>, tokens: usize, ch: usize| {
+            v0_captured = Some((v, tokens, ch));
+        };
+        let mut tap_lat_fn = |lat: Vec<f32>, tokens: usize, ch: usize| {
+            lat_captured = Some((lat, tokens, ch));
+        };
+        ctx.set_stage("denoising");
+        let (denoised_latents, _step_ms, telemetry, _kv_spec) = {
+            let mut hooks = Qwen2DenoiseHooks {
+                yield_gate: yield_gate.as_ref(),
+                cancel_flag: Some(cancel.as_ref()),
+                on_step0_velocity: tap_enabled
+                    .then_some(&mut tap_v0_fn as &mut dyn FnMut(Vec<f32>, usize, usize)),
+                on_final_latents: tap_enabled
+                    .then_some(&mut tap_lat_fn as &mut dyn FnMut(Vec<f32>, usize, usize)),
+            };
+            let (_, sess_opt, sink) = ctx.run_parts_mut();
+            let sess = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
+                .ok_or_else(|| ModelError::Execution("missing Qwen Image session".into()))?;
+            let mut cbs = BatchProgress {
+                cancel: Arc::clone(&cancel),
+                yield_gate: yield_gate.clone(),
+                sink,
+                step_offset: 0,
+                total_steps: actual_steps,
+            };
+            sess.pipeline.denoise_with_options_and_hooks(
+                &latents_bf16,
+                &text.bf16,
+                eff_w,
+                eff_h,
+                text.rows,
+                &sigmas,
+                quant_policy,
+                attn_policy,
+                &opts,
+                &mut hooks,
+                &mut cbs,
+            )?
+        };
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        drop((text, ref_latents_bf16, latents_bf16));
+        let mut peak_vram_bytes = telemetry.scratch_high_water_bytes as u64;
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
+        }
+        if let Some((v0, tokens, ch)) = v0_captured {
+            ctx.tap_f32("v.step0", Some(0), vec![tokens, ch], &v0);
+        }
+        if let Some((lf, tokens, ch)) = lat_captured {
+            ctx.tap_f32("latent.final", None, vec![tokens, ch], &lf);
+        }
+
+        // 4. Decode latents via `QwenImage21Vae` with VRAM guard + halo row-strip OOM fallback.
+        ctx.set_stage("decoding");
+        let needed_decode_bytes =
+            QwenImage21Vae::estimate_untiled_decode_vram_bytes(eff_w, eff_h);
+        let (decoded, _) = run_qwen2_vae_with_oom_retry(
+            ctx,
+            &engine,
+            "decode",
+            needed_decode_bytes,
+            |sess, strip| sess.pipeline.decode_latents(&denoised_latents, eff_w, eff_h, strip),
+        )?;
+
+        let out_w = decoded.width;
+        let out_h = decoded.height;
+        let mut rgba = decoded.into_rgba8();
+        let keep_src = if req.has_edit_target && !req.upscale {
+            raw_edit_source.as_ref()
+        } else {
+            None
+        };
+        if let Some(mask) = outpaint_mask.as_deref()
+            && let Some(src) = keep_src
+        {
+            let cfg_keep = KeepUnchangedConfig::default();
+            let (preserved, _kept) = preserve_unchanged_rgba8_masked(
+                src,
+                Some(mask),
+                rgba,
+                out_w as usize,
+                out_h as usize,
+                &cfg_keep,
+            )
+            .map_err(|e| {
+                ModelError::Execution(format!("qwen-image-2 edit pixel preservation failed: {e}"))
+            })?;
+            rgba = preserved;
+        }
+
+        let artifact = emit_rgba8_image_with_taps(
+            ctx, &rgba, out_w, out_h, req.output_format,
+            Some(img_seed), Some(effective_prompt.clone()), false, ImageTaps::Every,
+        )?;
+        ctx.progress(1, 1);
 
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = effective_prompt;
@@ -1607,13 +1554,7 @@ impl QwenImage2Plugin {
         meta_mut.peak_vram_bytes = peak_vram_bytes;
         meta_mut.adjustments = req.adjustments;
 
-        if artifacts.len() == 1 {
-            Ok(ModelOutput::Image(artifacts.remove(0)))
-        } else {
-            Ok(ModelOutput::Multi {
-                artifacts: artifacts.into_iter().map(OutputArtifact::Image).collect(),
-            })
-        }
+        Ok(ModelOutput::Image(artifact))
     }
 }
 
@@ -1832,7 +1773,7 @@ impl ModelPlugin for QwenImage2Plugin {
         features.insert("height".into(), Value::from(req.height));
         features.insert("steps".into(), Value::from(req.steps));
         features.insert("seed".into(), Value::from(req.seed));
-        features.insert("num_images".into(), Value::from(req.num_images));
+        features.insert("num_images".into(), Value::from(1u32));
         features.insert("turbo".into(), Value::from(req.turbo));
         features.insert("block_count".into(), Value::from(meta.block_count));
         if let Some(ref ar) = req.aspect_ratio {
@@ -2008,7 +1949,7 @@ mod plugin_tests {
         assert_eq!(k_base.vae_tag.as_deref(), Some(vae_ck.id().sha256.as_str()));
 
         let mut sink = RecordingProgressSink::default();
-        let mut cbs = ProgressCallbacks { cancel: Arc::new(AtomicBool::new(false)), sink: &mut sink };
+        let mut cbs = BatchProgress { cancel: Arc::new(AtomicBool::new(false)), sink: &mut sink, yield_gate: None, step_offset: 0, total_steps: 4 };
         cbs.on_progress(1, 4, 0.95);
         cbs.on_progress(2, 4, 0.70);
         assert_eq!(sink.progress_events, vec![(1, 4, Some(0.95)), (2, 4, Some(0.70))]);

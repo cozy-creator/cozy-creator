@@ -709,6 +709,20 @@ impl<'a> RunCtx<'a> {
         self.attention_backend
     }
 
+    /// Select the image transformer backend for the effective lane. A requested
+    /// override must be supported by the executing device.
+    pub fn image_attention(&self, dominant: strassen::QuantLane) -> Result<strassen::adapter::AttentionPolicy> {
+        use strassen::adapter::{AttentionPolicy, ModelWorkload};
+
+        let arch = self.engine().arch();
+        let lane = self.quant_policy().resolve_lane("", dominant, arch);
+        let policy = AttentionPolicy::from_table_for_lane(ModelWorkload::ImageDit, self.profile(), arch, lane);
+        match self.attention_backend() {
+            Some(backend) => Ok(policy.with_validated_backend(backend, arch)?),
+            None => Ok(policy),
+        }
+    }
+
     /// Active quantization lane policy.
     #[inline]
     pub fn quant_policy(&self) -> &QuantPolicy {

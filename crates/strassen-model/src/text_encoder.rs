@@ -337,8 +337,7 @@ impl TextEncodeOutput {
         }
     }
 
-    /// Return little-endian BF16 bytes for direct GPU upload (zero-copy when `hidden_states_bf16`
-    /// is populated; lossless round-to-nearest-even conversion when `hidden_states` is FP32).
+    /// Copy native BF16 bytes, or convert FP32 hidden states with round-to-nearest-even.
     pub fn to_bf16_bytes(&self) -> Vec<u8> {
         if let Some(ref bf16) = self.hidden_states_bf16 {
             return bf16.clone();
@@ -449,6 +448,56 @@ impl ChatTemplate<'_> {
     }
 }
 
+fn hidden_byte_count(rows: usize, dim: usize) -> Result<usize> {
+    rows.checked_mul(dim)
+        .and_then(|n| n.checked_mul(2))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| ModelError::TextEncoder("invalid hidden state size".into()))
+}
+
+impl TextEncodeOutput {
+    fn take_hidden_bytes(&mut self, rows: usize, dim: usize) -> Result<Vec<u8>> {
+        let expected = hidden_byte_count(rows, dim)?;
+        let bytes = self.hidden_states_bf16.take().unwrap_or_else(|| self.to_bf16_bytes());
+        if bytes.len() != expected {
+            return Err(ModelError::TextEncoder(format!(
+                "expected {expected} bytes of hidden states, got {}", bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+/// A strict, unpadded matrix with the encoder's original masks. The optional
+/// diagnostic tap is captured before native storage moves into the result.
+pub struct TextConditioning {
+    pub rows: usize,
+    pub bf16: Vec<u8>,
+    pub attention_mask: Option<Vec<u8>>,
+    pub image_pad_mask: Option<Vec<bool>>,
+}
+
+impl crate::RunCtx<'_> {
+    pub fn text_conditioning(&mut self, req: &TextEncodeRequest, dim: usize) -> Result<TextConditioning> {
+        let mut output = self.text_encoder().encode(req)?;
+        let rows = match output.shape.as_slice() {
+            [rows, width] if *rows > 0 && *width == dim => *rows,
+            shape => return Err(ModelError::TextEncoder(format!(
+                "expected hidden states [S>0, {dim}], got {shape:?}"
+            ))),
+        };
+        if self.tap_enabled() {
+            self.tap_f32("text.hidden", None, vec![rows, dim], &output.to_f32_vec());
+        }
+        Ok(TextConditioning {
+            rows,
+            bf16: output.take_hidden_bytes(rows, dim)?,
+            attention_mask: output.attention_mask,
+            image_pad_mask: output.image_pad_mask,
+        })
+    }
+}
+
 /// Validate the encoder contract before copying. Optional row fitting truncates
 /// or zero-pads *after* encoding. Models using masks retain the full service API.
 pub fn encode_text_bf16(
@@ -467,25 +516,10 @@ pub fn encode_text_bf16(
             )));
         }
     };
-    let bytes_for = |rows: usize| {
-        rows.checked_mul(expected_dim)
-            .and_then(|n| n.checked_mul(2))
-            .filter(|&n| n > 0)
-            .ok_or_else(|| ModelError::TextEncoder("invalid hidden state size".into()))
-    };
-    let expected = bytes_for(raw_rows)?;
-    let mut bytes = output
-        .hidden_states_bf16
-        .take()
-        .unwrap_or_else(|| output.to_bf16_bytes());
-    if bytes.len() != expected {
-        return Err(ModelError::TextEncoder(format!(
-            "expected {expected} bytes of hidden states, got {}",
-            bytes.len()
-        )));
-    }
+    let mut bytes = output.take_hidden_bytes(raw_rows, expected_dim)?;
+    let expected = bytes.len();
     let rows = fit_rows.unwrap_or(raw_rows);
-    let wanted = bytes_for(rows)?;
+    let wanted = hidden_byte_count(rows, expected_dim)?;
     bytes
         .try_reserve(wanted.saturating_sub(expected))
         .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
@@ -496,6 +530,18 @@ pub fn encode_text_bf16(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_hidden_bytes_move_once_and_validate_the_declared_shape() {
+        let bytes = vec![0u8, 0x3f, 0x80, 0x3f];
+        let ptr = bytes.as_ptr();
+        let mut native = TextEncodeOutput::from_bf16(bytes, 2, 1);
+        let moved = native.take_hidden_bytes(2, 1).unwrap();
+        assert_eq!(moved.as_ptr(), ptr);
+        assert_eq!(moved, TextEncodeOutput::from_f32(vec![0.5, 1.0], 2, 1).take_hidden_bytes(2, 1).unwrap());
+        assert!(TextEncodeOutput::from_bf16(vec![0; 3], 2, 1).take_hidden_bytes(2, 1).is_err());
+        assert!(hidden_byte_count(usize::MAX, 2).is_err());
+    }
 
     #[test]
     fn fit_after_encoding_truncates_and_zero_pads() {
