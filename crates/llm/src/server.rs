@@ -1145,20 +1145,32 @@ struct PinnedFills {
 }
 
 /// Copy every GPU-resident tensor of `plan` into `buf`, staging each read in pageable memory
-/// (`#4682`: never `pread` into `cuMemHostAlloc` pages). `None` if any read fails.
+/// (`#4682`: never `pread` into `cuMemHostAlloc` pages), and CPU-resident PLE / Engram tables into
+/// pageable buffers up to `pageable_budget`. `None` if a pinned tensor's read fails.
 fn fill_pinned_weights(
     ck: &Checkpoint,
     plan: &GgufMetadataPlan,
     lora: Option<&LoraOverlay>,
     buf: PinnedHostBuf,
+    pageable_budget: usize,
 ) -> Option<PinnedModelWeights> {
-    let mut builder = PinnedModelWeightsBuilder::new(plan, buf)?;
+    let mut builder =
+        PinnedModelWeightsBuilder::new(plan, buf)?.with_pageable_budget(pageable_budget);
     let mut staging: Vec<u8> = Vec::new();
     for t in &plan.tensors {
+        let nbytes = usize::try_from(t.nbytes).ok()?;
         if crate::engine::is_ple_embedding_tensor(&t.llama_name) {
+            let read = builder
+                .pageable_slot_mut(&t.llama_name, nbytes)
+                .is_some_and(|(_, dst)| {
+                    plan.read_tensor_bytes_with_lora(ck, lora, &t.llama_name, dst)
+                        .is_ok()
+                });
+            if read {
+                builder.mark_pageable_written(&t.llama_name);
+            }
             continue;
         }
-        let nbytes = usize::try_from(t.nbytes).ok()?;
         if staging.len() < nbytes {
             staging.try_reserve_exact(nbytes - staging.len()).ok()?;
             staging.resize(nbytes, 0);
@@ -1512,6 +1524,17 @@ impl ExecutorServer {
         if !fills.in_flight.insert(fp.clone()) {
             return;
         }
+        let ple_bytes = crate::engine::ple_cpu_resident_bytes(&c.plan);
+        let pageable_budget = if ple_bytes > 0
+            && host_admission_allows_pageable_ple(
+                self.pinned_host_cache.current_host_admission(),
+                needed,
+                ple_bytes,
+            ) {
+            usize::try_from(ple_bytes).unwrap_or(0)
+        } else {
+            0
+        };
         let (ck, plan, lora) = (c.checkpoint.clone(), c.plan.clone(), c.lora_overlay.clone());
         let alloc = self.pinned_host_cache.fill_allocator();
         let device = self.engine_config.main_gpu;
@@ -1520,8 +1543,9 @@ impl ExecutorServer {
         let spawned = std::thread::Builder::new()
             .name("cozy-llama-pinned-fill".into())
             .spawn(move || {
-                let weights = alloc(needed, device)
-                    .and_then(|buf| fill_pinned_weights(&ck, &plan, lora.as_deref(), buf));
+                let weights = alloc(needed, device).and_then(|buf| {
+                    fill_pinned_weights(&ck, &plan, lora.as_deref(), buf, pageable_budget)
+                });
                 let mut fills = shared.lock().unwrap_or_else(|e| e.into_inner());
                 fills.in_flight.remove(&thread_fp);
                 if let Some(weights) = weights {
