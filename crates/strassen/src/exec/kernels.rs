@@ -733,6 +733,7 @@ mod tests {
 
     #[derive(Default)]
     struct Entry {
+        fn_type: String,
         sm: Vec<String>,
         domain: Vec<String>,
         head_dims: Vec<i32>,
@@ -763,6 +764,7 @@ mod tests {
             {
                 match line.split_once(" = ").map(|(k, _)| k) {
                     Some("name") => name = toml_list(line).pop(),
+                    Some("fn_type") => e.fn_type = toml_list(line).pop().unwrap(),
                     Some("sm") => e.sm = toml_list(line),
                     Some("domain") => e.domain = toml_list(line),
                     Some("head_dims") => {
@@ -799,7 +801,7 @@ mod tests {
                     for &t in ExecTarget::ALL.iter().filter(|&&t| row.sm_mask.contains(t)) {
                         assert!(e.sm.iter().any(|s| s == t.as_str()), "'{id}' claims {t}");
                     }
-                    let floats: Vec<DType> = [
+                    let mut floats: Vec<DType> = [
                         ("bf16", DType::Bf16),
                         ("f16", DType::Fp16),
                         ("f32", DType::F32),
@@ -808,6 +810,21 @@ mod tests {
                     .filter(|(tag, _)| e.domain.iter().any(|d| d == *tag))
                     .map(|(_, dt)| dt)
                     .collect();
+                    // These entrypoints read BF16 tensors, then quantize Q/K
+                    // internally. Check both the input ABI and the math domain.
+                    let int8_attention = match e.fn_type.as_str() {
+                        "FnStrassenAttnInt8DenseBf16" => Some(Sparsity::Dense),
+                        "FnStrassenAttnSolBf16" => Some(Sparsity::BlockSparse),
+                        _ => None,
+                    };
+                    if let Some(sparsity) = int8_attention {
+                        assert_eq!(row.op_tag, OpTag::Attention, "{id}");
+                        assert_eq!(row.activation, DTypeMask::BF16, "{id}");
+                        assert_eq!(row.effects.operand_quant, OperandQuant::Int8, "{id}");
+                        assert_eq!(row.effects.sparsity, sparsity, "{id}");
+                        assert_eq!(e.domain, ["int8"], "{id}");
+                        floats.push(DType::Bf16);
+                    }
                     for dt in dtypes.into_iter().filter(|&dt| row.activation.contains(dt)) {
                         // An empty domain is dtype-generic (`cast`, `copy_strided`).
                         assert!(
