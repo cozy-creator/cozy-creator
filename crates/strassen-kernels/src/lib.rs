@@ -23,7 +23,7 @@ pub mod telemetry;
 #[cfg(feature = "cuda")]
 pub use abi::{SidecarProbeInfo, probe_sidecar_abi, probe_sidecar_abi_version};
 pub use abi::{
-    LoadedSidecarIdentity, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
+    LoadedSidecarIdentity, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH, SidecarIdentitySource,
     expected_arch_from_sidecar_filename, loaded_sidecar_identity, probe_sidecar_identity,
 };
 pub use catalog::{

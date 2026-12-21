@@ -16,13 +16,43 @@ use libloading::Library;
 
 use crate::{Error, Result};
 
-/// Runtime identity observed from an actually verified/loaded kernel sidecar file (`cl-1446`).
+/// Provenance of a [`LoadedSidecarIdentity`] observation (`cl-1446`, `#5159`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarIdentitySource {
+    /// Actually `dlopen`'d, digest-verified, ABI/schema/target/slot-validated live handle loaded
+    /// into this process via [`KernelSidecarBundle::load_for_arch`].
+    LoadedHandle,
+    /// On-disk byte digest inspection only (no live `dlopen` handle and no verified ABI schema).
+    DiskProbe,
+}
+
+/// Runtime identity observed from a kernel sidecar file (`cl-1446`).
+///
+/// [`loaded_sidecar_identity`] ONLY ever returns [`SidecarIdentitySource::LoadedHandle`] entries
+/// with verified `schema_hash: Some(_)` and `built_sm: Some(_)`, recorded strictly AFTER digest
+/// verification, `dlopen`, `validate_sidecar_abi_version`, `validate_sidecar_schema_hash`,
+/// `validate_sidecar_built_target`, and `validate_required_slots` ALL succeed.
+///
+/// [`probe_sidecar_identity`] performs on-disk SHA-256 hashing only and ALWAYS returns
+/// [`SidecarIdentitySource::DiskProbe`] with `schema_hash: None` and `built_sm: None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSidecarIdentity {
     pub path: PathBuf,
     pub sha256: String,
     pub schema_hash: Option<u64>,
     pub built_sm: Option<crate::SmArch>,
+    pub source: SidecarIdentitySource,
+}
+
+impl LoadedSidecarIdentity {
+    /// Returns `true` strictly when this identity comes from an actually loaded, ABI-verified
+    /// in-process handle (never from a disk-only digest probe).
+    #[inline]
+    pub fn is_loaded_handle(&self) -> bool {
+        self.source == SidecarIdentitySource::LoadedHandle
+            && self.schema_hash.is_some()
+            && self.built_sm.is_some()
+    }
 }
 
 static LOADED_SIDECAR_IDENTITY: RwLock<Option<LoadedSidecarIdentity>> = RwLock::new(None);
@@ -333,35 +363,24 @@ pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
     probe_sidecar_abi(path, None).map(|info| info.abi_version)
 }
 
-/// Inspect an on-disk kernel sidecar file and return its actual SHA-256 (always hashed from disk)
-/// plus `schema_hash`/`built_sm` ONLY when `--features cuda` is enabled and pre-`dlopen` digest
-/// verification passes. Never fabricates [`SIDECAR_SCHEMA_HASH`] or `dlopen`s unverified libraries.
+/// Inspect an on-disk kernel sidecar file and return its actual SHA-256 digest labeled explicitly
+/// as [`SidecarIdentitySource::DiskProbe`] with `schema_hash: None` and `built_sm: None`.
+///
+/// Never `dlopen`s the library, never populates [`loaded_sidecar_identity`], and never claims a
+/// verified loaded ABI schema (use [`KernelSidecarBundle::load_for_arch`] to load a handle for
+/// dispatch, or [`probe_sidecar_abi`] for explicit `--check-sidecar-abi` probing).
 pub fn probe_sidecar_identity(
     path: &Path,
-    expected_arch: Option<crate::SmArch>,
+    _expected_arch: Option<crate::SmArch>,
 ) -> Result<LoadedSidecarIdentity> {
-    let (file, sha256) = open_and_hash_sidecar(path)?;
-    #[cfg(feature = "cuda")]
-    {
-        let eff = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
-        let ok = check_sidecar_digest_value(
-            &sha256, path, eff,
-            crate::pins::strict_kernel_pins_enabled(),
-            crate::pins::allow_unpinned_kernels_active(),
-            crate::pins::expected_sha256_for_arch,
-        ).is_ok();
-        if ok
-            && let Ok(lib) = dlopen_open_sidecar(file, path)
-            && let Ok((table, built_sm)) = load_raw_kernel_table(&lib, path, eff)
-        {
-            return Ok(LoadedSidecarIdentity {
-                path: path.to_path_buf(), sha256, schema_hash: Some(table.schema_hash), built_sm: Some(built_sm),
-            });
-        }
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (file, expected_arch);
-    Ok(LoadedSidecarIdentity { path: path.to_path_buf(), sha256, schema_hash: None, built_sm: None })
+    let (_file, sha256) = open_and_hash_sidecar(path)?;
+    Ok(LoadedSidecarIdentity {
+        path: path.to_path_buf(),
+        sha256,
+        schema_hash: None,
+        built_sm: None,
+        source: SidecarIdentitySource::DiskProbe,
+    })
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -464,6 +483,7 @@ impl KernelSidecarBundle {
             sha256: actual_sha.clone(),
             schema_hash: Some(table.schema_hash),
             built_sm: Some(built_sm),
+            source: SidecarIdentitySource::LoadedHandle,
         });
         Ok(Self {
             _lib: lib,
@@ -909,6 +929,54 @@ mod tests {
     use super::*;
     use std::mem::size_of;
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    static LOADED_IDENTITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn compile_mock_sidecar_so(
+        dir: &Path,
+        stem: &str,
+        filename: &str,
+        built_sm: u32,
+        schema_hash: u64,
+        populate_slots: bool,
+    ) -> PathBuf {
+        let src = dir.join(format!("{stem}.c"));
+        let out = dir.join(filename);
+        let slot_count = KERNEL_TABLE_SLOT_COUNT;
+        let struct_size = size_of::<RawKernelTable>();
+        let fill = if populate_slots {
+            format!(
+                "for (unsigned i = 0; i < {slot_count}u; ++i) kTable.slots[i] = (void*)&dummy_fn;"
+            )
+        } else {
+            String::new()
+        };
+        let code = format!(
+            "#include <stdint.h>\n\
+static int dummy_fn(void) {{ return 0; }}\n\
+typedef struct {{ uint32_t abi_version; uint32_t struct_size; uint64_t schema_hash; uint32_t built_sm; uint32_t built_os; void* slots[{slot_count}]; }} FakeKernelTable;\n\
+static FakeKernelTable kTable;\n\
+__attribute__((constructor)) static void init_table(void) {{\n\
+    kTable.abi_version = {abi}u; kTable.struct_size = {struct_size}u;\n\
+    kTable.schema_hash = 0x{schema_hash:016x}ULL; kTable.built_sm = {built_sm}u; kTable.built_os = {os_code}u;\n\
+    {fill}\n\
+}}\n\
+const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
+            abi = SIDECAR_ABI_VERSION,
+            os_code = SIDECAR_TARGET_OS_LINUX,
+        );
+        std::fs::write(&src, code).expect("write mock sidecar C source");
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .expect("invoke C compiler for mock sidecar test");
+        assert!(status.success(), "cc failed compiling mock sidecar {stem}");
+        out
+    }
+
     #[test]
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
@@ -1028,51 +1096,19 @@ mod tests {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[test]
     fn dlopen_rejects_wrong_built_sm_even_when_renamed_to_matching_filename() {
+        let _guard = LOADED_IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("create tempdir");
         let build_fake_sidecar = |built_sm: u32, filename: &str| -> std::path::PathBuf {
-            let src = dir.path().join(format!("fake_sm{built_sm}.c"));
-            let out = dir.path().join(filename);
-            let slot_count = KERNEL_TABLE_SLOT_COUNT;
-            let struct_size = size_of::<RawKernelTable>();
-            let code = format!(
-                r#"
-#include <stdint.h>
-static int dummy_fn(void) {{ return 0; }}
-typedef struct {{
-    uint32_t abi_version;
-    uint32_t struct_size;
-    uint64_t schema_hash;
-    uint32_t built_sm;
-    uint32_t built_os;
-    void* slots[{slot_count}];
-}} FakeKernelTable;
-
-static FakeKernelTable kTable;
-__attribute__((constructor)) static void init_table(void) {{
-    kTable.abi_version = {abi}u;
-    kTable.struct_size = {struct_size}u;
-    kTable.schema_hash = 0x{hash:016x}ULL;
-    kTable.built_sm = {built_sm}u;
-    kTable.built_os = {os_code}u;
-    for (unsigned i = 0; i < {slot_count}u; ++i) {{
-        kTable.slots[i] = (void*)&dummy_fn;
-    }}
-}}
-const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
-"#,
-                abi = SIDECAR_ABI_VERSION,
-                hash = SIDECAR_SCHEMA_HASH,
-                os_code = SIDECAR_TARGET_OS_LINUX,
-            );
-            std::fs::write(&src, code).expect("write fake sidecar C source");
-            let status = std::process::Command::new("cc")
-                .args(["-shared", "-fPIC", "-o"])
-                .arg(&out)
-                .arg(&src)
-                .status()
-                .expect("invoke C compiler for fake sidecar dlopen test");
-            assert!(status.success(), "cc failed compiling fake sidecar");
-            out
+            compile_mock_sidecar_so(
+                dir.path(),
+                &format!("fake_sm{built_sm}"),
+                filename,
+                built_sm,
+                SIDECAR_SCHEMA_HASH,
+                true,
+            )
         };
 
         // 1. An sm86 sidecar renamed to `libstrassen_kernels_sm89.so` MUST fail loudly on
@@ -1107,8 +1143,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(bundle.sha256(), genuine_sha);
         assert_eq!(bundle.schema_hash(), SIDECAR_SCHEMA_HASH);
         let recorded = loaded_sidecar_identity().expect("loaded_sidecar_identity must be recorded");
+        assert!(recorded.is_loaded_handle());
+        assert_eq!(recorded.source, SidecarIdentitySource::LoadedHandle);
         assert_eq!(recorded.sha256, genuine_sha);
         assert_eq!(recorded.schema_hash, Some(SIDECAR_SCHEMA_HASH));
+        assert_eq!(recorded.built_sm, Some(crate::SmArch::Sm89));
         drop(bundle);
 
         let wrong_gpu_err =
@@ -1249,18 +1288,80 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         std::fs::write(&blob, b"authentic-kernel-v1").expect("write v1");
         let sha_v1 = crate::pins::sha256_file(&blob).expect("hash v1");
         let id_v1 = probe_sidecar_identity(&blob, Some(crate::SmArch::Sm120)).expect("probe v1");
-        assert_eq!((id_v1.sha256.as_str(), id_v1.schema_hash), (sha_v1.as_str(), None));
+        assert_eq!((id_v1.sha256.as_str(), id_v1.schema_hash, id_v1.built_sm), (sha_v1.as_str(), None, None));
+        assert_eq!(id_v1.source, SidecarIdentitySource::DiskProbe);
+        assert!(!id_v1.is_loaded_handle());
 
         std::fs::write(&blob, b"tampered-or-stale-kernel-v2").expect("write v2");
         let sha_v2 = crate::pins::sha256_file(&blob).expect("hash v2");
         assert_ne!(sha_v1, sha_v2);
         let id_v2 = probe_sidecar_identity(&blob, Some(crate::SmArch::Sm120)).expect("probe v2");
-        assert_eq!((id_v2.sha256.as_str(), id_v2.schema_hash), (sha_v2.as_str(), None));
+        assert_eq!((id_v2.sha256.as_str(), id_v2.schema_hash, id_v2.built_sm), (sha_v2.as_str(), None, None));
+        assert_eq!(id_v2.source, SidecarIdentitySource::DiskProbe);
+        assert!(!id_v2.is_loaded_handle());
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn load_failure_leaves_loaded_sidecar_identity_unpopulated_without_fake_schema() {
+        let _guard = LOADED_IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *LOADED_SIDECAR_IDENTITY
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        // 1. Bad schema hash, missing required slots, and corrupt ELF all fail load AND leave
+        //    `loaded_sidecar_identity()` strictly `None` (never recording a disk digest or fake schema).
+        let bad_schema = compile_mock_sidecar_so(dir.path(), "bad_schema", "bad_schema_sm89.so", 89, SIDECAR_SCHEMA_HASH ^ 1, true);
+        assert!(KernelSidecarBundle::load_for_arch(&bad_schema, Some(crate::SmArch::Sm89)).is_err());
+        assert_eq!(loaded_sidecar_identity(), None);
+
+        let missing_slots = compile_mock_sidecar_so(dir.path(), "missing_slots", "missing_slots_sm89.so", 89, SIDECAR_SCHEMA_HASH, false);
+        assert!(KernelSidecarBundle::load_for_arch(&missing_slots, Some(crate::SmArch::Sm89)).is_err());
+        assert_eq!(loaded_sidecar_identity(), None);
+
+        let corrupt = dir.path().join("libstrassen_kernels_sm89.so");
+        std::fs::write(&corrupt, b"not-an-elf-sidecar").expect("write corrupt sidecar");
+        assert!(KernelSidecarBundle::load_for_arch(&corrupt, Some(crate::SmArch::Sm89)).is_err());
+        assert_eq!(loaded_sidecar_identity(), None);
+
+        // 2. Disk-only `probe_sidecar_identity` reports `DiskProbe` with `schema_hash == None`
+        //    and NEVER populates `loaded_sidecar_identity()`.
+        let probed = probe_sidecar_identity(&bad_schema, Some(crate::SmArch::Sm89)).expect("disk probe");
+        assert_eq!((probed.source, probed.schema_hash, probed.built_sm), (SidecarIdentitySource::DiskProbe, None, None));
+        assert!(!probed.is_loaded_handle());
+        assert_eq!(loaded_sidecar_identity(), None);
+
+        // 3. Valid sidecar populates `LoadedHandle` with verified schema & SM; a subsequent failed
+        //    load NEVER overwrites it with the failed file's digest.
+        let valid = compile_mock_sidecar_so(dir.path(), "valid_sm89", "valid_sm89.so", 89, SIDECAR_SCHEMA_HASH, true);
+        let valid_sha = crate::pins::sha256_file(&valid).expect("hash valid");
+        let _bundle = KernelSidecarBundle::load_for_arch(&valid, Some(crate::SmArch::Sm89))
+            .expect("valid sidecar must load");
+        let loaded = loaded_sidecar_identity().expect("loaded identity must be recorded");
+        assert!(loaded.is_loaded_handle());
+        assert_eq!(
+            (loaded.source, loaded.sha256.as_str(), loaded.schema_hash, loaded.built_sm),
+            (SidecarIdentitySource::LoadedHandle, valid_sha.as_str(), Some(SIDECAR_SCHEMA_HASH), Some(crate::SmArch::Sm89))
+        );
+
+        assert!(KernelSidecarBundle::load_for_arch(&bad_schema, Some(crate::SmArch::Sm89)).is_err());
+        assert_eq!(
+            loaded_sidecar_identity().as_ref().map(|id| id.sha256.as_str()),
+            Some(valid_sha.as_str()),
+            "failed load must not overwrite existing verified loaded_sidecar_identity"
+        );
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[test]
     fn dlopen_refuses_tampered_sidecar_before_constructor_executes() {
+        let _guard = LOADED_IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("create tempdir");
         let canary = dir.path().join("constructor_ran.canary");
         let src = dir.path().join("canary_sm89.c");

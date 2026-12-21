@@ -5707,6 +5707,9 @@ impl Drop for CublasLt {
 /// CUDA error code returned by `cudnn_fe.cpp` when a plan is supported but requires the
 /// caller to supply a larger caller-owned `varena` workspace or NCHW/NCDHW transpose scratch buffer.
 const CUDA_ERROR_MEMORY_ALLOCATION: CuResult = 2;
+/// CUDA error code returned by `cudnn_fe.cpp` when a shape/config is deterministically unsupported
+/// by cuDNN (the ONLY status eligible for an explicitly qualified fallback).
+const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 
 /// Stream-fenced per-call `varena::PersistentPool` scratch buffer used when an eager cuDNN
 /// SDPA / Conv2d / Conv3d call needs more workspace or layout-transpose scratch than the
@@ -5920,9 +5923,12 @@ fn query_cudnn_conv3d_ws_bytes(
     (ws_bytes >= 0).then_some((ws_bytes as usize, ndhwc_scratch_bytes))
 }
 
+#[derive(Debug)]
 enum CudnnLaunchResult {
     Status(CuResult),
-    InsufficientWorkspace,
+    /// Workspace or layout-transpose scratch exceeded the caller-owned slice and either
+    /// stream capture forbade allocation (`None`) or `varena` scratch allocation failed (`Some`).
+    InsufficientWorkspace(Option<Error>),
 }
 
 fn launch_cudnn_with_ws(
@@ -5943,12 +5949,13 @@ fn launch_cudnn_with_ws(
     if ws_needed <= init_bytes {
         return CudnnLaunchResult::Status(rc);
     }
-    let Ok(Some(transient_ws)) =
-        TransientCudnnScratch::alloc_if_eager(stream.raw() as u64, ws_needed)
-    else {
-        return CudnnLaunchResult::InsufficientWorkspace;
-    };
-    CudnnLaunchResult::Status(launch(transient_ws.ptr as *mut c_void, transient_ws.bytes))
+    match TransientCudnnScratch::alloc_if_eager(stream.raw() as u64, ws_needed) {
+        Ok(Some(transient_ws)) => {
+            CudnnLaunchResult::Status(launch(transient_ws.ptr as *mut c_void, transient_ws.bytes))
+        }
+        Ok(None) => CudnnLaunchResult::InsufficientWorkspace(None),
+        Err(err) => CudnnLaunchResult::InsufficientWorkspace(Some(err)),
+    }
 }
 
 fn launch_cudnn_with_scratch_and_ws(
@@ -5977,7 +5984,8 @@ fn launch_cudnn_with_scratch_and_ws(
     let transient_scratch = if need_scratch {
         match TransientCudnnScratch::alloc_if_eager(stream_u64, scratch_needed) {
             Ok(Some(buf)) => Some(buf),
-            _ => return CudnnLaunchResult::InsufficientWorkspace,
+            Ok(None) => return CudnnLaunchResult::InsufficientWorkspace(None),
+            Err(err) => return CudnnLaunchResult::InsufficientWorkspace(Some(err)),
         }
     } else {
         None
@@ -5985,7 +5993,8 @@ fn launch_cudnn_with_scratch_and_ws(
     let transient_ws = if need_ws {
         match TransientCudnnScratch::alloc_if_eager(stream_u64, ws_needed) {
             Ok(Some(buf)) => Some(buf),
-            _ => return CudnnLaunchResult::InsufficientWorkspace,
+            Ok(None) => return CudnnLaunchResult::InsufficientWorkspace(None),
+            Err(err) => return CudnnLaunchResult::InsufficientWorkspace(Some(err)),
         }
     } else {
         None
@@ -5999,13 +6008,35 @@ fn launch_cudnn_with_scratch_and_ws(
     CudnnLaunchResult::Status(launch(s_ptr, s_bytes, w_ptr, w_bytes))
 }
 
-fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()> {
+/// Classify a cuDNN launch/prepare outcome for callers with an explicitly qualified fallback
+/// (`#5156`):
+/// - `Status(0)` -> `Ok(true)` (cuDNN executed).
+/// - `Status(801)` (`cudaErrorNotSupported`) -> `Ok(false)` (deterministic unsupported shape/config;
+///   qualified fallback allowed).
+/// - `InsufficientWorkspace`, `Status(2)` (`cudaErrorMemoryAllocation`), `Status(1)`
+///   (`cudaErrorInvalidValue`), or ANY fatal/device CUDA error (`700`, `719`, ...) -> `Err(...)`
+///   immediately so callers NEVER downcast FP32 bias, expand GQA K/V under memory pressure, or
+///   mask a fatal CUDA fault.
+fn classify_cudnn_try_outcome(op: &'static str, outcome: CudnnLaunchResult) -> Result<bool> {
     match outcome {
-        CudnnLaunchResult::Status(801) => Err(Error::Unsupported(format!("{op} declined shape"))),
-        CudnnLaunchResult::InsufficientWorkspace => Err(Error::Unsupported(format!(
+        CudnnLaunchResult::Status(0) => Ok(true),
+        CudnnLaunchResult::Status(CUDA_ERROR_NOT_SUPPORTED) => Ok(false),
+        CudnnLaunchResult::InsufficientWorkspace(Some(err)) => Err(err),
+        CudnnLaunchResult::InsufficientWorkspace(None) => Err(Error::OutOfMemory(format!(
             "{op} workspace/scratch exceeds caller buffer (graph capture or VRAM limit)"
         ))),
-        CudnnLaunchResult::Status(rc) => check_cu(op, rc),
+        CudnnLaunchResult::Status(rc) => {
+            check_cu(op, rc)?;
+            unreachable!("check_cu returns Err for nonzero rc")
+        }
+    }
+}
+
+fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()> {
+    if classify_cudnn_try_outcome(op, outcome)? {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!("{op} declined shape")))
     }
 }
 
@@ -6651,19 +6682,15 @@ impl StrassenKernelOps {
                     )
                 },
             );
-            if matches!(outcome, CudnnLaunchResult::Status(0)) {
+            if classify_cudnn_try_outcome("cudnn_sdpa_bf16", outcome)? {
                 crate::v1::telemetry::inc_attn_cudnn9();
                 return Ok(());
             }
-            let rc = match outcome {
-                CudnnLaunchResult::Status(rc) => rc,
-                CudnnLaunchResult::InsufficientWorkspace => CUDA_ERROR_MEMORY_ALLOCATION,
-            };
             crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
             static WARN_CUDNN_SDPA_FALLBACK: Once = Once::new();
             WARN_CUDNN_SDPA_FALLBACK.call_once(|| {
                 tracing::warn!(
-                    rc,
+                    rc = CUDA_ERROR_NOT_SUPPORTED,
                     batch,
                     heads,
                     seq_q,
@@ -6778,7 +6805,7 @@ impl StrassenKernelOps {
                     )
                 },
             );
-            if matches!(outcome, CudnnLaunchResult::Status(0)) {
+            if classify_cudnn_try_outcome("cudnn_sdpa_f16", outcome)? {
                 crate::v1::telemetry::inc_attn_cudnn9();
                 return Ok(());
             }
@@ -14109,7 +14136,7 @@ impl StrassenConvVaeOps {
                     )
                 },
             );
-            if matches!(outcome, CudnnLaunchResult::Status(0)) {
+            if classify_cudnn_try_outcome("cudnn_conv2d_f16_ex", outcome)? {
                 if let Some(b) = bias {
                     self.add_nchw_bias_f16(out, b, batch, c_out, h_out * w_out, stream)?;
                 }
@@ -14362,7 +14389,7 @@ impl StrassenConvVaeOps {
                     )
                 },
             );
-            if matches!(outcome, CudnnLaunchResult::Status(0)) {
+            if classify_cudnn_try_outcome("cudnn_conv2d_bf16_ex", outcome)? {
                 if let Some(b) = bias {
                     self.add_nchw_bias_bf16(out, b, batch, c_out, h_out * w_out, stream)?;
                 }
@@ -15037,7 +15064,7 @@ impl StrassenConvVaeOps {
                         )
                     },
                 );
-                if matches!(outcome, CudnnLaunchResult::Status(0)) {
+                if classify_cudnn_try_outcome("cudnn_sdpa_bf16", outcome)? {
                     return Ok(());
                 }
             }
@@ -15130,7 +15157,7 @@ impl StrassenConvVaeOps {
                         )
                     },
                 );
-                if matches!(outcome, CudnnLaunchResult::Status(0)) {
+                if classify_cudnn_try_outcome("cudnn_sdpa_f16", outcome)? {
                     return Ok(());
                 }
             }
@@ -16634,12 +16661,12 @@ fn plan_conv2d_im2col_fallback(
 // ============================================================================
 //
 // Single cuDNN loader, single per-device `cudnnHandle_t`, and single bounded
-// execution-plan LRU cache live in `crates/strassen/csrc/strassen_cudnn.cu`
-// (`strassen_cudnn_sdpa_{bf16,f16}_ex`). Rust performs alignment validation and
-// distinguishes genuinely unsupported shapes (`cudaErrorNotSupported` /
-// `cudaErrorInvalidValue` -> `Ok(false)`) from transient workspace/execution
-// failures (`cudaErrorMemoryAllocation` / `cudaErrorUnknown` -> `Err(...)`)
-// without maintaining a second divergent status cache (ST-3).
+// execution-plan LRU cache live in `crates/strassen-kernels/csrc/shims/cudnn_fe.cpp`
+// (`cudnn_sdpa_{bf16,f16}_ex`). Rust performs alignment validation and returns
+// `Ok(false)` ONLY on deterministic `cudaErrorNotSupported` (`801`) or missing
+// sidecar symbol, while propagating workspace OOM, `cudaErrorInvalidValue`, and
+// fatal device faults immediately as `Err(...)` without maintaining a second
+// divergent status cache (ST-3, `#5156`).
 
 /// Optional additive attention logit bias descriptor for cuDNN 9 Composite Flash SDPA
 /// (`[bb, hb, qb, sk]` contiguous tensor in `F32` or `BF16`, broadcast across `[B, H_q, S_q, S_k]`).
@@ -17029,9 +17056,6 @@ impl StrassenKernelOps {
             None => (std::ptr::null(), 0, 0, 0, 0, 0),
         };
 
-        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
-        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
-
         // Plan & query the exact workspace bytes for this complete SDPA descriptor (GQA,
         // explicit batch/seq strides, causal, bias shape & dtype) before launching.
         let desc = StrassenCudnnSdpaDesc {
@@ -17066,27 +17090,32 @@ impl StrassenKernelOps {
         // SAFETY: `desc` and `needed_ws` are valid stack values for the duration of the call;
         // `cudnn.sdpa_prepare_desc` performs zero GPU allocations and returns exact workspace bytes.
         let prep_rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut needed_ws) };
-        match prep_rc {
-            0 => {}
-            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => return Ok(false),
-            _ => {
-                check_cu("cudnn_sdpa_prepare_desc", prep_rc)?;
-                unreachable!("check_cu returns Err for nonzero rc")
-            }
+        if !classify_cudnn_try_outcome(
+            "cudnn_sdpa_prepare_desc",
+            CudnnLaunchResult::Status(prep_rc),
+        )? {
+            return Ok(false);
         }
 
+        let op_name = if is_f16 {
+            "strassen_cudnn_sdpa_f16_ex"
+        } else {
+            "strassen_cudnn_sdpa_bf16_ex"
+        };
         // Use caller's workspace when large enough; otherwise allocate an exact lane-scoped
-        // `varena::GpuMemoryManager` persistent scratch buffer (never relying on an assumed 32 MiB cuBLAS buffer).
+        // `varena::GpuMemoryManager` persistent scratch buffer. Never downgrade scratch OOM or
+        // capture workspace insufficiency to `Ok(false)` (`#5156`).
         let stream_u64 = stream.raw() as u64;
         let (ws_ptr, ws_bytes, temp_ws_guard): (*mut c_void, usize, Option<TransientCudnnScratch>) =
             if needed_ws <= workspace.bytes() {
                 (workspace.ptr() as *mut c_void, workspace.bytes(), None)
             } else if capturing {
-                return Ok(false);
+                return Err(Error::OutOfMemory(format!(
+                    "{op_name} requires {needed_ws} B workspace > caller workspace {} B during CUDA graph capture",
+                    workspace.bytes()
+                )));
             } else {
-                let Ok(guard) = TransientCudnnScratch::alloc(device, needed_ws, stream_u64) else {
-                    return Ok(false);
-                };
+                let guard = TransientCudnnScratch::alloc(device, needed_ws, stream_u64)?;
                 let ptr = guard.ptr as *mut c_void;
                 let bytes = guard.bytes;
                 (ptr, bytes, Some(guard))
@@ -17128,22 +17157,11 @@ impl StrassenKernelOps {
             )
         };
         drop(temp_ws_guard);
-        match rc {
-            0 => {
-                crate::v1::telemetry::inc_attn_cudnn9_gqa();
-                Ok(true)
-            }
-            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => Ok(false),
-            _ => {
-                let op_name = if is_f16 {
-                    "strassen_cudnn_sdpa_f16_ex"
-                } else {
-                    "strassen_cudnn_sdpa_bf16_ex"
-                };
-                check_cu(op_name, rc)?;
-                unreachable!("check_cu returns Err for nonzero rc")
-            }
+        let executed = classify_cudnn_try_outcome(op_name, CudnnLaunchResult::Status(rc))?;
+        if executed {
+            crate::v1::telemetry::inc_attn_cudnn9_gqa();
         }
+        Ok(executed)
     }
 
     // ========================================================================
@@ -18436,6 +18454,27 @@ mod perf_fuse_ffi_tests {
         assert!(!validate_cudnn_gqa_alignment(
             0x1000, 0x2000, 0x3000, 0x4000, 6144, 6144, 1536, 1532, 1536, 1536, 6144, 6144
         ));
+    }
+
+    #[test]
+    fn cudnn_sdpa_status_classification_only_falls_back_on_not_supported() {
+        assert!(classify_cudnn_try_outcome("cudnn_sdpa_bf16", CudnnLaunchResult::Status(0)).unwrap());
+        assert!(!classify_cudnn_try_outcome("cudnn_sdpa_bf16", CudnnLaunchResult::Status(CUDA_ERROR_NOT_SUPPORTED)).unwrap());
+        assert!(matches!(check_cudnn_launch("cudnn_sdpa_causal_bf16", CudnnLaunchResult::Status(CUDA_ERROR_NOT_SUPPORTED)), Err(Error::Unsupported(_))));
+
+        // OOM (`cudaErrorMemoryAllocation == 2`) and `InsufficientWorkspace` MUST propagate `Err`
+        // and NEVER convert into `Ok(false)` or `Error::Unsupported`.
+        assert!(classify_cudnn_try_outcome("strassen_cudnn_sdpa_bf16_ex", CudnnLaunchResult::Status(CUDA_ERROR_MEMORY_ALLOCATION)).unwrap_err().is_oom());
+        assert!(classify_cudnn_try_outcome("strassen_cudnn_sdpa_bf16_ex", CudnnLaunchResult::InsufficientWorkspace(None)).unwrap_err().is_oom());
+        assert!(!matches!(check_cudnn_launch("cudnn_sdpa_causal_bf16", CudnnLaunchResult::InsufficientWorkspace(None)), Err(Error::Unsupported(_))));
+        assert!(classify_cudnn_try_outcome("strassen_cudnn_sdpa_bf16_ex", CudnnLaunchResult::InsufficientWorkspace(Some(Error::DeviceFault("injected".into())))).unwrap_err().is_device_fault());
+
+        // Invalid value (1) and fatal device faults (700, 719) MUST propagate `Err(...)`.
+        for (rc, sym) in [(1, "CUDA_ERROR_INVALID_VALUE"), (700, "CUDA_ERROR_ILLEGAL_ADDRESS"), (719, "CUDA_ERROR_LAUNCH_FAILED")] {
+            let err = classify_cudnn_try_outcome("strassen_cudnn_sdpa_bf16_ex", CudnnLaunchResult::Status(rc))
+                .expect_err("non-801 CUDA error must return Err, never Ok(false)");
+            assert!(err.to_string().contains(sym), "expected {sym} for CUresult {rc}, got: {err}");
+        }
     }
 }
 

@@ -203,6 +203,35 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p strassen-kernels --features cuda --lib
+      - name: Run strassen CUDA cuDNN launch-status classification unit tests (no nvcc/GPU)
+        if: matrix.shard == 'strassen-calcifer'
+        run: |
+          set -euo pipefail
+          t="internal::cuda_ffi::perf_fuse_ffi_tests::cudnn_sdpa_status_classification_only_falls_back_on_not_supported"
+          out=$(cargo test --locked -p strassen --features cuda --lib -- --exact "$t")
+          printf '%s\n' "$out"
+          grep -Fq "test ${t} ... ok" <<< "$out" || {
+            echo "::error::expected CUDA-gated strassen unit test did not execute: ${t}"
+            exit 1
+          }
+      - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
+        if: matrix.shard == 'runtime-image'
+        run: |
+          set -euo pipefail
+          tests=(
+            "server::tests::hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced"
+            "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
+            "server::tests::llm_donor_reclaim_clears_varena_external_charge_for_retry_allocation"
+            "gpu_residency::tests::cuda_manager_partial_offload_varena_charge_local_headroom_and_reclaim_error_propagation"
+          )
+          out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
+          printf '%s\n' "$out"
+          for t in "${tests[@]}"; do
+            grep -Fq "test ${t} ... ok" <<< "$out" || {
+              echo "::error::expected CUDA-gated cozy-runtime unit test did not execute: ${t}"
+              exit 1
+            }
+          done
       - name: Run qwen-lm lib, integration & qwen_bench unit tests
         if: matrix.shard == 'video-image'
         run: |
