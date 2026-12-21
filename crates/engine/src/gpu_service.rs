@@ -4582,11 +4582,12 @@ impl Pool {
             .filter(|ms| ms.is_finite() && *ms > 0.0)
             .map(|ms| ms as u64);
         let function = format!("{}#{}", record.invocation.package, record.invocation.entrypoint);
-        let empty_size = api::machine::JobSize::default();
-        let workload_tokens = api::estimate::estimate_workload_tokens(
-            &function,
-            record.size.as_ref().unwrap_or(&empty_size),
-        );
+        let effective_size = record
+            .size
+            .clone()
+            .filter(|s| !s.values.is_empty())
+            .unwrap_or_else(|| api::machine::JobSize::of(&record.invocation.input));
+        let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
         let per_rank_vram_bytes =
             self.plan_per_rank_vram_bytes(plan, native, Some(&record.invocation.input));
         let concurrent_vram_bytes =
@@ -5320,23 +5321,26 @@ impl Pool {
         let (reply, primary_stderr_end) = match reply {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
+                let mapped_werr = if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
                     let (mapped, code, stderr_tail) = map_permanent_worker_error(werr);
                     if attempt == 0 && werr.is_retryable_pre_invoke_drop() {
                         return Err(io::Error::other(RetryPreInvoke { detail: mapped.to_string(), width }));
                     }
                     let fault = mapped.to_string();
                     keep_lifecycle_triage(engine, id, werr.pid.unwrap_or(primary_pid), code, &fault, &stderr_tail, &fault);
-                    if rank_identities.first().is_some_and(|(gpu, inc, _)| self.scheduler.is_worker_alive(gpu, *inc)) {
-                        let outcome = if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) { Outcome::Canceled }
-                            else if let Some(r) = refused(&mapped) { Outcome::Failed(Failure::executor("failed", "runtime", &r.code, &r.detail)) }
-                            else { Outcome::Failed(Failure::abandoned(&fault)) };
-                        engine.finish(id, outcome)?;
-                        return Ok(None);
-                    }
-                    return Err(mapped);
+                    Some((mapped, fault))
+                } else {
+                    None
+                };
+                let (mapped, fault) = mapped_werr.unwrap_or_else(|| { let fault = err.to_string(); (err, fault) });
+                if rank_identities.first().is_some_and(|(gpu, inc, _)| self.scheduler.is_worker_alive(gpu, *inc)) {
+                    let outcome = if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) { Outcome::Canceled }
+                        else if let Some(r) = refused(&mapped) { Outcome::Failed(Failure::executor("failed", "runtime", &r.code, &r.detail)) }
+                        else { Outcome::Failed(Failure::abandoned(&fault)) };
+                    engine.finish(id, outcome)?;
+                    return Ok(None);
                 }
-                return Err(err);
+                return Err(mapped);
             }
         };
         let stderr_tail = || {
@@ -7221,7 +7225,7 @@ fn unsettled(reply: &Frame) -> Refused {
 
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
 /// when a cancel was journaled. Nothing returns to the queue to fail again.
-fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
+fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
     let record = engine.get(id)?;
     if record.state.terminal() {
         return Ok(());
@@ -7296,6 +7300,7 @@ fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io
         Some(birth)
             if birth.pid != std::process::id()
                 && !ended
+                && !pool.scheduler.is_live_worker_birth(&birth)
                 && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
         {
             engine.defer_completion(id, outcome, vec![birth])
@@ -9936,13 +9941,15 @@ if __name__ == "__main__":
         scopes: Arc<Mutex<Vec<Option<executor_api::ScopeId>>>>,
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         nvml_free: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
+        births: Arc<Mutex<BTreeMap<PhysicalGpuId, Birth>>>,
     }
     #[cfg(unix)]
     impl crate::scheduler::shell::WorkerSpawner for MockObsSpawner {
         fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
         fn spawn_worker(&self, gpu: &PhysicalGpuId, ord: u32, inc: u64, _: bool) -> io::Result<Option<crate::scheduler::shell::SpawnedWorker>> {
             const GIB: u64 = 1 << 30;
-            let (pid, (engine_stream, mut peer_read)) = (42_000u32 + inc as u32, platform::ipc::pair()?);
+            let birth = self.births.lock().unwrap().get(gpu).cloned();
+            let (pid, (engine_stream, mut peer_read)) = (birth.as_ref().map_or(42_000u32 + inc as u32, |b| b.pid), platform::ipc::pair()?);
             let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
             let worker_root = self.root.join(format!("w-{inc}"));
             fs::create_dir_all(&worker_root)?;
@@ -9986,7 +9993,7 @@ if __name__ == "__main__":
                     }
                 }
             });
-            Ok(Some(crate::scheduler::shell::SpawnedWorker::new(executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() }, engine_stream, writer, Some(pid), None, worker_root, None, None)))
+            Ok(Some(crate::scheduler::shell::SpawnedWorker::new(executor_api::Hello { option_b_worker: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() }, engine_stream, writer, Some(pid), birth, worker_root, None, None)))
         }
     }
 
@@ -10006,7 +10013,7 @@ if __name__ == "__main__":
             crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
             crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
         ];
-        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))) });
+        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))), births: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         pool.set_store_writer(Arc::clone(&writer));
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
@@ -10086,7 +10093,7 @@ if __name__ == "__main__":
         let store = crate::storage::open(&dir.path().join("store")).expect("store");
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-a21-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
-        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default() });
+        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).expect("engine");
         let vault = engine.sealed_vault().expect("sealed vault");
@@ -10158,6 +10165,71 @@ if __name__ == "__main__":
             plan_device_busy_requeue(&occ_1gpu_idle, &overlays_2gpu, &[g0.clone()], JobId(1), 20 * GIB, &totals),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cr422_live_worker_settle_and_ltx25_pcie_auto_width() {
+        struct ChildKillGuard(std::process::Child);
+        impl Drop for ChildKillGuard { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let engine = Engine::open(&dir.path().join("exec"), store.clone()).expect("engine");
+        let child = ChildKillGuard(std::process::Command::new("sh").args(["-c", "sleep 30"]).spawn().expect("spawn sleep"));
+        let live_birth = Birth::of(child.0.id()).expect("child birth");
+        assert!(live_birth.pid != std::process::id() && !live_birth.ended().unwrap());
+        let (g0, g1) = (PhysicalGpuId::new("GPU-cr422-0"), PhysicalGpuId::new("GPU-cr422-1"));
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
+        cfg.inventory = vec![
+            crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
+            crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
+        ];
+        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), live_birth.clone())]))) });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
+        pool.host_budget.set_budget_bytes(128 * GIB);
+        let dl = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < dl && !pool.scheduler().is_live_worker_birth(&live_birth) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert!(pool.scheduler().is_live_worker_birth(&live_birth) && !pool.scheduler().is_live_worker_birth(&Birth::own().unwrap()));
+
+        // 1. Live Option B permanent worker birth settles immediately instead of deferring forever.
+        let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id: "r-live-settle", digest: "sha256:r-live-settle", invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 2, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let ((done_tx, done_rx), pool_s, b_reg) = (std::sync::mpsc::channel(), Arc::clone(&pool), live_birth.clone());
+        assert!(engine.dispatch_managed(&rec.id, 2, move |eng, id| {
+            eng.register_managed(&id, b_reg, Arc::new(|| Ok(())))?;
+            assert!(eng.authorize_managed(&id, None)?);
+            let _ = eng.cancel(&id, "u")?;
+            settle(&pool_s, &eng, &id, &io::Error::other("follower rank 1 failed: canceled cleanly"))?;
+            let _ = done_tx.send(());
+            Ok(())
+        }).unwrap());
+        done_rx.recv_timeout(std::time::Duration::from_secs(4)).expect("settle completed");
+        let settled = engine.get(&rec.id).unwrap();
+        assert!(settled.state.terminal() && settled.state == State::Canceled && settled.pending_completion.is_none() && !live_birth.ended().unwrap());
+
+        // 2. `record.size == None` falls back to `JobSize::of(&input)` so ltx-2.5 10s 720p picks width 2 on PcieFast.
+        let bin = dir.path().join("stub-runtime");
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (gens, iface) = (dir.path().join("gens"), serde_json::json!({"format": "cozy.package.interface/1", "application": "ltx25:app", "entrypoints": [{"name": "generate", "models": []}]}));
+        crate::published::publish_native_generation(&gens, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "_/ltx-2.5", "0.30.0", &iface, "sha256:ltx25", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
+        let canonical = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
+        pool.strassen_capabilities.lock().unwrap().insert((canonical.clone(), true), CachedStrassenCapabilities { stamp: binary_file_stamp(&canonical), option_b_worker: true, parallel_capabilities: Vec::new(), sidecar_schema_hash: None, sidecar_sha256: None, probe_failed: false });
+        let held = crate::catalog::Catalog::new(&gens).unwrap().resolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let ltx_rec = engine.accept_runs("u", vec![crate::journal::Accepting { id: "r-ltx25-auto", digest: "sha256:r-ltx25-auto", invocation: crate::journal::Invocation { package: "_/ltx-2.5".into(), entrypoint: "generate".into(), gpus: 0, widths: vec![1, 2], input: serde_json::json!({"duration_s": 10.0, "resolution": "720p"}), ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        assert!(ltx_rec.size.is_none());
+        let mut ltx_plan = Plan { id: "p-ltx25".into(), construction: "c-ltx25".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 2 };
+        ltx_plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+        let ltx_spec = pool.build_job_spec(&engine, &ltx_rec, &held, &ltx_plan);
+        assert_eq!(ltx_spec.workload_tokens, 29_506);
+        assert!(ltx_spec.allowed_widths == vec![1, 2] && !ltx_spec.explicit_width);
+        let mut core = crate::scheduler::Core::new();
+        let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });
+        for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
+        let cmds = core.apply(Tick(2), crate::scheduler::types::Event::SubmitJob(ltx_spec));
+        assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
+        pool.stop().expect("stop pool");
+        drop(child);
     }
 
 }
