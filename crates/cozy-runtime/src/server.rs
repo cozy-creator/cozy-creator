@@ -20703,7 +20703,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "poisoned worker must skip pinned host slab free"
         );
         assert!(slot.is_present() && host_budget.used_bytes() == 4 * MIB);
-        // Clean up after verifying poisoned no-op.
-        assert_eq!(slot.evict_pinned(), 4 * MIB);
+        // Non-poisoned release frees the slot cleanly (and cleans up the global registry).
+        assert_eq!(
+            reclaim_pinned_host_slabs_for_release(&["poison-sha".into()], &[], false),
+            4 * MIB
+        );
+        assert!(!slot.is_present() && host_budget.used_bytes() == 0);
     }
 }
