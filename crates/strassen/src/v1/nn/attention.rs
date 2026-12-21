@@ -25,6 +25,55 @@ use crate::ops::{SdpaBackend, select_sdpa_backend};
 use crate::metal_ffi::{MetalBufSlice, MetalDType, SdpaParams, to_u32};
 use crate::v1::adapter::AttentionBackend;
 
+/// Resolved Sol block-sparse launch parameters for `(mode, prefix_clamped)`.
+///
+/// When `mode == MODE_SOL_INT8` and the loaded sidecar exports `#5260`'s `ck_sol_int8_attn`
+/// (`has_ck_sol_int8_attn == true`), protected prefix query rows `[0..prefix_clamped)` are
+/// computed densely inside the single `ck_block_sparse_attention_int8_mma` pass
+/// (`q_start_row = 0`, `sink_q_tokens = prefix_clamped`, `sink_k_tokens = prefix_clamped`),
+/// eliminating the separate 188-TFLOP BF16 cuDNN SDPA prefix launch.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SolPrefixLaunchPlan {
+    q_start_row: i32,
+    sink_q_tokens: i32,
+    sink_k_tokens: i32,
+    needs_exact_prefix_pass: bool,
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+const fn plan_sol_prefix_launch(
+    mode: i32,
+    prefix_clamped: usize,
+    has_ck_sol_int8_attn: bool,
+) -> SolPrefixLaunchPlan {
+    let p = prefix_clamped as i32;
+    if prefix_clamped == 0 {
+        return SolPrefixLaunchPlan {
+            q_start_row: 0,
+            sink_q_tokens: 0,
+            sink_k_tokens: 0,
+            needs_exact_prefix_pass: false,
+        };
+    }
+    if mode == crate::kernels::abi::StrassenAttnDesc::MODE_SOL_INT8 && has_ck_sol_int8_attn {
+        SolPrefixLaunchPlan {
+            q_start_row: 0,
+            sink_q_tokens: p,
+            sink_k_tokens: p,
+            needs_exact_prefix_pass: false,
+        }
+    } else {
+        SolPrefixLaunchPlan {
+            q_start_row: p,
+            sink_q_tokens: 0,
+            sink_k_tokens: p,
+            needs_exact_prefix_pass: true,
+        }
+    }
+}
+
 /// Canonical CUDA SDPA kernel selected by [`select_cuda_sdpa_kernel`].
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1302,7 +1351,12 @@ impl Attention {
             enum UlyssesLocalPlan {
                 AttnFwd { mode: i32, ws_bytes: usize },
                 LegacyInt8Dense { ws_bytes: usize },
-                SolAttnFwd { mode: i32, ws_bytes: usize, prefix_clamped: usize },
+                SolAttnFwd {
+                    mode: i32,
+                    ws_bytes: usize,
+                    prefix_clamped: usize,
+                    prefix_plan: SolPrefixLaunchPlan,
+                },
                 LegacySolInt8 { ws_bytes: usize, prefix_clamped: usize },
                 Dense,
             }
@@ -1510,10 +1564,16 @@ impl Attention {
                                     d as i32,
                                     mode,
                                 )?;
+                                let prefix_plan = plan_sol_prefix_launch(
+                                    mode,
+                                    prefix_clamped,
+                                    cuda.ops().sidecar().has_ck_sol_int8_attn(),
+                                );
                                 local_plan = UlyssesLocalPlan::SolAttnFwd {
                                     mode,
                                     ws_bytes,
                                     prefix_clamped,
+                                    prefix_plan,
                                 };
                             } else if mode == StrassenAttnDesc::MODE_SOL_INT8
                                 && cuda.ops().has_sol_attn()
@@ -1583,7 +1643,13 @@ impl Attention {
                     None => SdpaKernelChoice::FlashAttentionBf16,
                 };
                 let pref_kernel = match local_plan {
-                    UlyssesLocalPlan::SolAttnFwd { prefix_clamped, .. } | UlyssesLocalPlan::LegacySolInt8 { prefix_clamped, .. } if prefix_clamped > 0 =>
+                    UlyssesLocalPlan::SolAttnFwd {
+                        prefix_clamped,
+                        prefix_plan,
+                        ..
+                    } if prefix_clamped > 0 && prefix_plan.needs_exact_prefix_pass =>
+                        Some(ctx.resolve_cuda_sdpa_kernel(&SdpaKernelDesc { sq: prefix_clamped as i32, backend: policy.exact_backend, strides: sdpa_packed_strides(prefix_clamped as i32, global_seq_kv as i32, max_h_local as i32, max_h_local as i32, d as i32), ..ulysses_desc }, &sdpa_caps)?.kernel),
+                    UlyssesLocalPlan::LegacySolInt8 { prefix_clamped, .. } if prefix_clamped > 0 =>
                         Some(ctx.resolve_cuda_sdpa_kernel(&SdpaKernelDesc { sq: prefix_clamped as i32, backend: policy.exact_backend, strides: sdpa_packed_strides(prefix_clamped as i32, global_seq_kv as i32, max_h_local as i32, max_h_local as i32, d as i32), ..ulysses_desc }, &sdpa_caps)?.kernel),
                     _ => None,
                 };
@@ -1764,6 +1830,7 @@ impl Attention {
                             UlyssesLocalPlan::SolAttnFwd {
                                 mode,
                                 prefix_clamped,
+                                prefix_plan,
                                 ..
                             } => {
                                 let (w_va, w_bytes) = ws_va.expect("preallocated sol ws");
@@ -1783,9 +1850,9 @@ impl Attention {
                                     global_seq_kv as i32,
                                     d as i32,
                                     mode,
-                                    prefix_clamped as i32,
-                                    0,
-                                    prefix_clamped as i32,
+                                    prefix_plan.q_start_row,
+                                    prefix_plan.sink_q_tokens,
+                                    prefix_plan.sink_k_tokens,
                                     stride,
                                     stride,
                                     stride,
@@ -1794,7 +1861,7 @@ impl Attention {
                                     policy.tau,
                                     stream,
                                 )?;
-                                if prefix_clamped > 0 {
+                                if prefix_plan.needs_exact_prefix_pass && prefix_clamped > 0 {
                                     if pref_kernel == Some(SdpaKernelChoice::FlashAttentionFp16Acc) {
                                         cuda.ops().flash_sdpa_bf16_fp16acc(
                                             q_va,
@@ -2599,7 +2666,13 @@ impl Attention {
                             {
                                 let prefix_clamped = eff_prefix.min(s_q);
                                 let mut launched_sol = false;
+                                let mut needs_exact_prefix_pass = prefix_clamped > 0;
                                 if cuda.ops().has_attn_fwd() {
+                                    let prefix_plan = plan_sol_prefix_launch(
+                                        mode,
+                                        prefix_clamped,
+                                        cuda.ops().sidecar().has_ck_sol_int8_attn(),
+                                    );
                                     let ws_bytes = cuda.ops().attn_workspace_bytes(
                                         b as i32,
                                         h_q as i32,
@@ -2626,9 +2699,9 @@ impl Attention {
                                             s_k as i32,
                                             d as i32,
                                             mode,
-                                            prefix_clamped as i32,
-                                            0,
-                                            prefix_clamped as i32,
+                                            prefix_plan.q_start_row,
+                                            prefix_plan.sink_q_tokens,
+                                            prefix_plan.sink_k_tokens,
                                             q_stride,
                                             k_stride,
                                             v_stride,
@@ -2638,6 +2711,7 @@ impl Attention {
                                             cuda.compute_stream(),
                                         )
                                     })?;
+                                    needs_exact_prefix_pass = prefix_plan.needs_exact_prefix_pass;
                                     launched_sol = true;
                                 } else if mode == StrassenAttnDesc::MODE_SOL_INT8
                                     && cuda.ops().has_sol_attn()
@@ -2693,9 +2767,10 @@ impl Attention {
                                 }
 
                                 if launched_sol {
-                                    // Compute protected prefix query rows [0..prefix_clamped) ONCE
-                                    // with exact 16-bit lossless dense attention.
-                                    if prefix_clamped > 0 {
+                                    // Compute protected prefix query rows [0..prefix_clamped) with
+                                    // exact 16-bit lossless dense attention ONLY when the Sol pass
+                                    // did not fuse `sink_q_tokens` in-kernel.
+                                    if needs_exact_prefix_pass && prefix_clamped > 0 {
                                         crate::v1::telemetry::inc_attn_prefix_exact();
                                         let pref_desc = SdpaKernelDesc {
                                             sq: prefix_clamped as i32,
@@ -4683,5 +4758,64 @@ mod gqa_tests {
         assert_eq!(graph_max_abs_diff, 0.0, "expected bit-exact graph replay (got {graph_max_abs_diff})");
         assert_eq!(replay_bytes, eager_bytes, "graph replay BF16 bytes must match eager bit-for-bit");
         graph.clear_and_destroy(ctx.engine());
+    }
+
+    #[test]
+    fn sol_prefix_launch_plan_fuses_sink_q_tokens_when_ck_sol_int8_attn_is_present() {
+        use crate::kernels::abi::StrassenAttnDesc;
+
+        // With #5260 `ck_sol_int8_attn` available on `MODE_SOL_INT8`, protected prefix query rows
+        // `[0..1334)` are fused directly into the single Sol INT8 kernel pass (`q_start_row = 0`,
+        // `sink_q_tokens = 1334`, `sink_k_tokens = 1334`, zero separate BF16 cuDNN prefix pass).
+        let fused = plan_sol_prefix_launch(StrassenAttnDesc::MODE_SOL_INT8, 1334, true);
+        assert_eq!(
+            fused,
+            SolPrefixLaunchPlan {
+                q_start_row: 0,
+                sink_q_tokens: 1334,
+                sink_k_tokens: 1334,
+                needs_exact_prefix_pass: false,
+            }
+        );
+
+        // Older sidecars lacking `has_ck_sol_int8_attn` fall back cleanly to split prefix launch.
+        let fallback = plan_sol_prefix_launch(StrassenAttnDesc::MODE_SOL_INT8, 1334, false);
+        assert_eq!(
+            fallback,
+            SolPrefixLaunchPlan {
+                q_start_row: 1334,
+                sink_q_tokens: 0,
+                sink_k_tokens: 1334,
+                needs_exact_prefix_pass: true,
+            }
+        );
+
+        // Non-INT8 Sol modes (WGMMA / FP8) keep their split exact prefix pass.
+        for mode in [
+            StrassenAttnDesc::MODE_SOL_WGMMA,
+            StrassenAttnDesc::MODE_SOL_FP8,
+        ] {
+            let split = plan_sol_prefix_launch(mode, 1334, true);
+            assert_eq!(
+                split,
+                SolPrefixLaunchPlan {
+                    q_start_row: 1334,
+                    sink_q_tokens: 0,
+                    sink_k_tokens: 1334,
+                    needs_exact_prefix_pass: true,
+                }
+            );
+        }
+
+        // Zero protected prefix never triggers an extra prefix pass.
+        assert_eq!(
+            plan_sol_prefix_launch(StrassenAttnDesc::MODE_SOL_INT8, 0, true),
+            SolPrefixLaunchPlan {
+                q_start_row: 0,
+                sink_q_tokens: 0,
+                sink_k_tokens: 0,
+                needs_exact_prefix_pass: false,
+            }
+        );
     }
 }

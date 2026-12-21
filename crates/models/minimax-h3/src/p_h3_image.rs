@@ -1491,8 +1491,9 @@ pub fn finalize_ph3_image_latents(
 ///   [`H3DecoderMode::PH3Image3d`] mode (36L, `patch_size_t = 1`, fixed `FRAME_POSITION = -6/7`).
 #[derive(Debug)]
 pub struct PH3ImageVaeBridge {
+    pub decoder_config: H3ViTDecoderConfig,
     pub encoder: Option<H3VaeEncoder>,
-    pub decoder: H3ViTDecoder,
+    pub decoder: Option<H3ViTDecoder>,
 }
 
 impl PH3ImageVaeBridge {
@@ -1503,20 +1504,33 @@ impl PH3ImageVaeBridge {
         Ok(bridge)
     }
 
+    /// Construct a fully lazy bridge from validated `H3DecoderMode::PH3Image3d` metadata without
+    /// eagerly loading either the `4.83 GiB` [`H3ViTDecoder`] or [`H3VaeEncoder`] weights.
+    ///
+    /// Call [`Self::set_encoder`] on demand when reference/upscale encoding runs and
+    /// [`Self::set_decoder`] on demand right before final image decoding (matching `minimax-h3`
+    /// `#5098`).
+    pub fn lazy(decoder_config: H3ViTDecoderConfig) -> Result<Self> {
+        if decoder_config.mode != H3DecoderMode::PH3Image3d {
+            return Err(MinimaxH3Error::Config(format!(
+                "PH3ImageVaeBridge requires H3DecoderMode::PH3Image3d (got {:?})",
+                decoder_config.mode
+            )));
+        }
+        Ok(Self {
+            decoder_config,
+            encoder: None,
+            decoder: None,
+        })
+    }
+
     /// Wrap a loaded [`H3ViTDecoder`] without eagerly loading [`H3VaeEncoder`] (for pure T2I
     /// where no reference/upscale image needs encoding). Call [`Self::set_encoder`] lazily if a
     /// subsequent request supplies reference or upscale images.
     pub fn decoder_only(decoder: H3ViTDecoder) -> Result<Self> {
-        if decoder.config.mode != H3DecoderMode::PH3Image3d {
-            return Err(MinimaxH3Error::Config(format!(
-                "PH3ImageVaeBridge requires H3DecoderMode::PH3Image3d (got {:?})",
-                decoder.config.mode
-            )));
-        }
-        Ok(Self {
-            encoder: None,
-            decoder,
-        })
+        let mut bridge = Self::lazy(decoder.config.clone())?;
+        bridge.decoder = Some(decoder);
+        Ok(bridge)
     }
 
     /// Attach a lazily loaded [`H3VaeEncoder`] for reference/upscale picture encoding.
@@ -1529,12 +1543,30 @@ impl PH3ImageVaeBridge {
         self.encoder.is_some()
     }
 
-    /// Spatial compression factor (`16` canonically; falls back to `decoder.config.patch_size_s`
-    /// when initialized decoder-only for pure T2I).
+    /// Attach a lazily loaded [`H3ViTDecoder`] (`H3DecoderMode::PH3Image3d`) for final image decode.
+    pub fn set_decoder(&mut self, decoder: H3ViTDecoder) -> Result<()> {
+        if decoder.config.mode != H3DecoderMode::PH3Image3d {
+            return Err(MinimaxH3Error::Config(format!(
+                "PH3ImageVaeBridge requires H3DecoderMode::PH3Image3d (got {:?})",
+                decoder.config.mode
+            )));
+        }
+        self.decoder_config = decoder.config.clone();
+        self.decoder = Some(decoder);
+        Ok(())
+    }
+
+    /// Returns `true` when [`H3ViTDecoder`] weights are already loaded on this bridge.
+    pub fn has_decoder(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    /// Spatial compression factor (`16` canonically; falls back to `decoder_config.patch_size_s`
+    /// before encoder weights are lazily loaded).
     pub fn spatial_compression_ratio(&self) -> usize {
         self.encoder
             .as_ref()
-            .map_or(self.decoder.config.patch_size_s, |e| {
+            .map_or(self.decoder_config.patch_size_s, |e| {
                 e.config.spatial_compression_ratio()
             })
     }
@@ -1578,7 +1610,9 @@ impl PH3ImageVaeBridge {
 
     /// Release any cached [`H3ViTDecoder`] `StepGraph` and fixed-VA buffer state cleanly.
     pub fn clear_graph_state(&mut self) {
-        self.decoder.clear_graph_state();
+        if let Some(ref mut dec) = self.decoder {
+            dec.clear_graph_state();
+        }
     }
 
     /// Decode normalized `[1, 24, 1, H_lat, W_lat]` image latents through shared
@@ -1594,29 +1628,31 @@ impl PH3ImageVaeBridge {
         z_normalized_5d: &Tensor,
         use_tiling: bool,
     ) -> Result<Rgb8FrameChunk> {
-        let res = (|| -> Result<Rgb8FrameChunk> {
-            if z_normalized_5d.ndim() != 5 || z_normalized_5d.dim(2)? != 1 {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "PH3ImageVaeBridge::decode_image_rgb8 expects 5D [1, 24, 1, H, W], got {:?}",
-                    z_normalized_5d.shape()
-                )));
-            }
-            let stats = self.decoder.config.latent_stats()?;
-            let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
-            let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
-            let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
-            let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
-            let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
-            let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
-            Ok(Rgb8FrameChunk {
-                num_frames: 1,
-                height: h,
-                width: w,
-                data,
-            })
-        })();
-        self.clear_graph_state();
-        res
+        if z_normalized_5d.ndim() != 5 || z_normalized_5d.dim(2)? != 1 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "PH3ImageVaeBridge::decode_image_rgb8 expects 5D [1, 24, 1, H, W], got {:?}",
+                z_normalized_5d.shape()
+            )));
+        }
+        let decoder = self.decoder.as_mut().ok_or_else(|| {
+            MinimaxH3Error::Config(
+                "PH3ImageVaeBridge::decode_image_rgb8 requires a loaded H3ViTDecoder (call set_decoder lazily before decoding)"
+                    .into(),
+            )
+        })?;
+        let stats = decoder.config.latent_stats()?;
+        let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
+        let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, decoder.weight_dtype())?;
+        let decoded = decoder.decode_clip(ctx, &z_cast, use_tiling)?;
+        let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
+        let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
+        let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
+        Ok(Rgb8FrameChunk {
+            num_frames: 1,
+            height: h,
+            width: w,
+            data,
+        })
     }
 }
 

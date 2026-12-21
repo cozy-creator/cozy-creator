@@ -1688,6 +1688,19 @@ pub(crate) enum EngineBackend {
     Metal(Box<MetalEngineInner>),
 }
 
+/// Summary of an [`Engine::pin_loop_prefix_for_groups`] residency partition over an ordered
+/// sequence of VMM-backed block groups (e.g. MiniMax-H3's 50 DiT blocks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopPrefixPinResult {
+    pub total_regions: usize,
+    pub pinned_count: usize,
+    pub streamed_count: usize,
+    pub prefix_pinned_bytes: usize,
+    pub tail_streamed_bytes: usize,
+    pub reserved_stream_window_bytes: usize,
+    pub full_resident: bool,
+}
+
 /// RAII guard returned by [`Engine::denoise_plan_guard`] that deactivates all active
 /// `varena::plan::Plan`s registered on that [`Engine`] on drop (covering normal completion,
 /// early cancellation, and error returns).
@@ -3114,18 +3127,20 @@ impl Engine {
     }
 
     /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
-    /// `conv_out_buf`, `lora_cache`) while keeping `weight_regions` (and their pre-packed
-    /// `CheckpointRegionSource` host-RAM buffers) intact for fast PCIe reload on `Map(Level::Gpu)`.
+    /// `conv_out_buf`) while keeping `weight_regions` (including active `varena` `LoopPrefix`
+    /// pins and `LoopPlan`s), `lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, and
+    /// captured `CUgraphExec` block graphs intact for fast warm reuse (`2eb14e403`).
     ///
-    /// When every active scratch & conv buffer is backed by a stable-VA [`VmmScratchSlab`] (and
-    /// `lora_cache` is empty), physical VRAM pages are unmapped via `cuMemUnmap` + `cuMemRelease`
-    /// while preserving exact virtual address reservations — so captured `CUgraphExec` block graphs
-    /// survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with **zero graph recapture**!
+    /// When every active scratch & conv buffer is backed by a stable-VA [`VmmScratchSlab`],
+    /// physical VRAM pages are unmapped via `cuMemUnmap` + `cuMemRelease` while preserving exact
+    /// virtual address reservations — so captured `CUgraphExec` block graphs survive
+    /// `release_ephemera_on` / `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with **zero graph
+    /// recapture** even when runtime LoRA / conv weight caches are populated!
     ///
     /// Always bumps `scratch_slab_epoch` so live [`crate::v1::ctx::StepCtx`] instances remap
     /// physical pages back into the identical VAs before executing any kernel or `cuGraphLaunch`.
-    /// When any non-VMM (`cuMemAlloc`) buffer or `lora_cache` entry is freed, safely destroys
-    /// captured graphs and bumps `graph_scratch_generation` so `StepGraph` recaptures cleanly.
+    /// Only destroys captured graphs and bumps `graph_scratch_generation` when a genuine non-VMM
+    /// (`cuMemAlloc`) scratch/conv fallback buffer is freed or a VMM unmap fails.
     pub fn release_ephemeral_buffers(&self) {
         self.release_ephemeral_buffers_inner(false);
     }
@@ -3165,11 +3180,17 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
-                // Push this engine's retained CUDA primary context before syncing streams,
-                // unmapping VMM chunks, or dropping raw `DeviceBuf` / `lora_cache` entries —
-                // callers (e.g. RPC/demote threads) may have no active CUDA context bound.
+                // Push this engine's retained CUDA primary context before syncing streams or
+                // unmapping idle VMM scratch chunks — callers (e.g. RPC/demote threads) may have
+                // no active CUDA context bound.
+                //
+                // Owner decision (2026-12-21, tracker `2eb14e403`): model cache, persistent
+                // `varena` `LoopPrefix` residency, small weight-derived caches (`lora_cache`,
+                // `conv_ohwi_cache`, `bicubic_weights_cache`), and captured `CUgraphExec`s with
+                // stable VMM addresses are engine-owned and MUST NOT be wiped by ephemeral
+                // scratch release (they are torn down explicitly by `clear_weight_regions` /
+                // `reclaim_own_vmm_weights` / `DenoisePlanGuard`).
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
-                cuda.deactivate_vmm_plans();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 let _ = cuda.varena_upload.sync_copy_stream();
@@ -3182,18 +3203,7 @@ impl Engine {
 
                 let mut any_non_vmm_freed = false;
 
-                // 1. Runtime LoRA & copy-on-write baked quantized caches use raw `DeviceBuf`;
-                //    clearing non-empty entries invalidates any captured graph that may have
-                //    baked those pointers.
-                {
-                    let mut lora = cuda.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if !lora.is_empty() {
-                        lora.clear();
-                        any_non_vmm_freed = true;
-                    }
-                }
-
-                // 2. Unmap physical pages from VMM-backed scratch slabs STRICTLY OFF-LOCK while
+                // 1. Unmap physical pages from VMM-backed scratch slabs STRICTLY OFF-LOCK while
                 //    keeping their exact VA reservations intact; drop any raw `DeviceBuf` fallback slabs.
                 let slab_snapshot: Vec<(u64, Arc<CudaScratchSlab>)> = {
                     let slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3224,7 +3234,7 @@ impl Engine {
                     }
                 }
 
-                // 3. Unmap physical pages from VMM-backed conv2d scratch buffers STRICTLY OFF-LOCK
+                // 2. Unmap physical pages from VMM-backed conv2d scratch buffers STRICTLY OFF-LOCK
                 //    while keeping their exact VA reservations intact; drop any raw `DeviceBuf` fallback.
                 let mut unmapped_conv_vmm = false;
                 let im2col_snap = cuda
@@ -3298,30 +3308,11 @@ impl Engine {
                 if unmapped_conv_vmm {
                     cuda.conv_slabs_unmapped.store(true, Ordering::Release);
                 }
-                {
-                    let mut ohwi = cuda
-                        .conv_ohwi_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !ohwi.is_empty() {
-                        ohwi.clear();
-                        any_non_vmm_freed = true;
-                    }
-                }
-                {
-                    let mut bicubic = cuda
-                        .bicubic_weights_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !bicubic.is_empty() {
-                        bicubic.clear();
-                        any_non_vmm_freed = true;
-                    }
-                }
 
-                // 4. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
+                // 3. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
                 //    non-stable-VA working buffers were actually freed. When all scratch slabs &
-                //    conv buffers are stable-VA `VmmScratchSlab`, every baked VA stays identical!
+                //    conv buffers are stable-VA `VmmScratchSlab`, every baked VA (including
+                //    preserved `lora_cache` / conv weight caches and VMM weights) stays identical!
                 if any_non_vmm_freed {
                     if let Ok(mut rt) = cuda.runtime.lock() {
                         rt.destroy_block_graphs();
@@ -3768,6 +3759,87 @@ impl Engine {
             return out;
         }
         Vec::new()
+    }
+
+    /// Partition an ordered sequence of VMM weight groups (`group_names`, e.g. MiniMax-H3's 50
+    /// DiT blocks `transformer_blocks.0..49`) into a permanently resident
+    /// `varena::PinClass::LoopPrefix` prefix (`0..K`) and ring-streamed `PinClass::StreamTail`
+    /// tail (`K..N`) against `usable_capacity_bytes() - reserve_activation_bytes - pinned_shared_bytes`
+    /// (reserving `stream_slots` concurrent streaming window slots when the sequence exceeds budget).
+    ///
+    /// Returns `None` on CPU / Metal or when none of `group_names` resolve to live VMM regions.
+    pub fn pin_loop_prefix_for_groups(
+        &self,
+        #[allow(unused_variables)] group_names: &[&str],
+        #[allow(unused_variables)] reserve_activation_bytes: usize,
+        #[allow(unused_variables)] stream_slots: usize,
+    ) -> Option<LoopPrefixPinResult> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let group_set: std::collections::HashSet<&str> = group_names.iter().copied().collect();
+            let overlay_ids: HashMap<String, u64> = {
+                let overlays = cuda
+                    .baked_block_overlays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                overlays
+                    .iter()
+                    .filter(|(k, _)| group_set.contains(k.as_str()))
+                    .map(|(k, ov)| (k.clone(), ov.region.id()))
+                    .collect()
+            };
+            let mut region_ids = Vec::with_capacity(group_names.len());
+            let mut pinned_shared_bytes = 0usize;
+            {
+                let base_map = cuda
+                    .weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (name, bound) in base_map.iter() {
+                    if !group_set.contains(name.as_str())
+                        && bound.layout.kind == BlockGroupKind::PinnedShared
+                    {
+                        let bytes = bound
+                            .varena_region()
+                            .map_or(bound.layout.aligned_bytes as usize, |r| r.rounded_bytes());
+                        pinned_shared_bytes = pinned_shared_bytes.saturating_add(bytes);
+                    }
+                }
+                for &name in group_names {
+                    let id_opt = overlay_ids.get(name).copied().or_else(|| {
+                        base_map
+                            .get(name)
+                            .and_then(|b| b.varena_region().map(|r| r.id()))
+                    });
+                    if let Some(id) = id_opt {
+                        region_ids.push(id);
+                    }
+                }
+            }
+            if region_ids.is_empty() {
+                return None;
+            }
+            let budget = cuda
+                .varena_device
+                .usable_capacity_bytes()
+                .saturating_sub(reserve_activation_bytes)
+                .saturating_sub(pinned_shared_bytes);
+            let summary = cuda.varena_device.pin_loop_prefix_with_stream_slots(
+                &region_ids,
+                budget,
+                stream_slots.max(1),
+            );
+            return Some(LoopPrefixPinResult {
+                total_regions: summary.total_regions,
+                pinned_count: summary.pinned_count,
+                streamed_count: summary.streamed_count,
+                prefix_pinned_bytes: summary.prefix_pinned_bytes,
+                tail_streamed_bytes: summary.tail_streamed_bytes,
+                reserved_stream_window_bytes: summary.reserved_stream_window_bytes,
+                full_resident: summary.full_resident,
+            });
+        }
+        None
     }
 
     /// Return this `Engine`'s `varena::OwnerHandle::id()` on CUDA (`None` on CPU / Metal) so
@@ -8932,5 +9004,60 @@ mod tests {
         assert!(matches!(sim.broadcast_host_bytes(&engine, Some(b"hello"), 0), Err(Error::Unsupported(_))));
         let sim_f = ProcessGroup::simulated_cpu(2, 1).unwrap();
         assert!(matches!(sim_f.broadcast_host_bytes(&engine, None, 0), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn release_ephemeral_buffers_preserves_lora_cache_captured_graphs_and_loop_prefix() {
+        // 1. Structural contract on the CUDA implementation of `release_ephemeral_buffers_inner`:
+        //    must NEVER wipe `lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, or call
+        //    `cuda.deactivate_vmm_plans()` (which previously forced `any_non_vmm_freed = true`,
+        //    destroying all 100 captured DiT `CUgraphExec`s and deactivating `LoopPrefix` plans).
+        let src = include_str!("engine.rs");
+        let start = src
+            .find("fn release_ephemeral_buffers_inner(")
+            .expect("release_ephemeral_buffers_inner must exist");
+        let end = src[start..]
+            .find("pub fn clear_weight_regions(")
+            .map(|off| start + off)
+            .expect("clear_weight_regions must follow release_ephemeral_buffers_inner");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("cuda.deactivate_vmm_plans()"),
+            "release_ephemeral_buffers_inner must NOT call cuda.deactivate_vmm_plans()"
+        );
+        assert!(
+            !body.contains("cuda.lora_cache"),
+            "release_ephemeral_buffers_inner must NOT clear cuda.lora_cache"
+        );
+        assert!(
+            !body.contains("cuda.conv_ohwi_cache"),
+            "release_ephemeral_buffers_inner must NOT clear cuda.conv_ohwi_cache"
+        );
+        assert!(
+            !body.contains("cuda.bicubic_weights_cache"),
+            "release_ephemeral_buffers_inner must NOT clear cuda.bicubic_weights_cache"
+        );
+
+        // 2. Runtime invariant: on a stable-VA VMM scratch engine, `release_ephemeral_buffers()`
+        //    and `release_ephemeral_buffers_reporting()` unmap idle scratch pages while preserving
+        //    `graph_scratch_generation == 0` and leaving `pin_loop_prefix_for_groups` callable
+        //    cleanly on non-CUDA builds.
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 16 * 1024 * 1024;
+        let eng = Engine::cpu_with_stable_va_scratch(SmArch::Sm120, GRAN, RESERVE);
+        let ctx = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+        let arena_id = ctx.scratch().arena_id();
+        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+        assert_eq!(eng.graph_scratch_generation(), 0);
+        let freed = eng.release_ephemeral_buffers_reporting();
+        assert_eq!(freed, (GRAN + 64 * 1024) as u64);
+        assert_eq!(eng.ephemeral_vram_bytes(), 0);
+        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
+        assert_eq!(
+            eng.graph_scratch_generation(),
+            0,
+            "stable-VA ephemeral release must preserve captured graph generation"
+        );
+        assert!(eng.pin_loop_prefix_for_groups(&["transformer_blocks.0"], 0, 1).is_none());
     }
 }

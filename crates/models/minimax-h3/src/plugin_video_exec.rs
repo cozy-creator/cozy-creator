@@ -1915,6 +1915,15 @@ fn run_h3_video_decode_attempt<S>(
         other => Error::Kernel(format!("H3ViTDecoder streaming decode failed: {other}")),
     };
     let is_cuda = engine.is_cuda();
+    // On VMM-backed CUDA engines (`use_vmm_streaming() == true`), growing the borrowed scratch
+    // slab maps additional physical pages at the exact same base VA with zero DiT `StepGraph`
+    // invalidation — so do NOT artificially clamp `tile_batch_size` to a small borrowed slab
+    // (especially multi-GPU Rank-0's sharded DiT slab when DiT scratch is idle during VAE decode).
+    // Only preserve slab capacity on non-VMM single-GPU raw slabs where growth moves the base VA.
+    let preserve_slab = !engine.use_vmm_streaming()
+        && pipeline
+            .as_deref()
+            .is_some_and(|p| p.cached_ctx_world_size() <= 1);
     if let Some(pipe) = pipeline
         && let Some(res) = pipe.with_cached_ctx_mut(|dec_ctx| {
             dec_ctx.replace_attn_policy(attn_policy.clone());
@@ -1927,7 +1936,7 @@ fn run_h3_video_decode_attempt<S>(
                 dec_ctx,
                 &z_tensor,
                 plan,
-                true,
+                preserve_slab,
                 |chunk| on_frames(state, writer, chunk),
             )
             .map_err(map_err)
@@ -3458,6 +3467,11 @@ pub fn execute_minimax_h3_on_session(
     // audio decode.
     drop(device_ctx);
     let low_vram_budget = engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES;
+    if low_vram_budget
+        && let Some(ref mut vdec) = session.video_decoder
+    {
+        vdec.clear_graph_state();
+    }
     if let Some(ref mut actx) = session.audio_ctx {
         if low_vram_budget
             && engine.is_cuda()
@@ -3914,6 +3928,11 @@ pub fn execute_minimax_h3_on_session(
             Ok(())
         },
     )?;
+    if low_vram_budget
+        && let Some(ref mut vdec) = session.video_decoder
+    {
+        vdec.clear_graph_state();
+    }
 
     if let Some((th, tw, frame_f32)) = decode_state.1 {
         ctx.tap(

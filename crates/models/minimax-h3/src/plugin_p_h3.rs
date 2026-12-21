@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use cozy_model_catalog::models::p_h3_image::{
     SPEC as PH3_IMAGE_SPEC, UpscaleInput,
@@ -548,7 +549,8 @@ pub fn build_ph3_image_graph_key(
 // ============================================================================
 
 /// Resident warm [`ModelSession`] for `p-h3-image` (`TextConnector` + `MinimaxH3Pipeline` +
-/// `PH3ImageVaeBridge` + lazy `H3VaeEncoder`).
+/// lazy `PH3ImageVaeBridge` loading `H3VaeEncoder` on ref/upscale encode and
+/// `H3ViTDecoder(PH3Image3d)` on post-denoise decode).
 pub struct PH3ImageSession {
     pub connector: TextConnector,
     pub pipeline: MinimaxH3Pipeline,
@@ -620,15 +622,9 @@ impl PH3ImagePlugin {
             ));
         }
 
-        // Resolve VAE checkpoint upfront for lazy `H3VaeEncoder` when references/upscale present.
-        let vae_for_lazy_enc = if !req.references.is_empty() || req.upscale {
-            resolve_p_h3_image_components_from_weights(ctx.weights())
-                .ok()
-                .map(|(_, _, vck, vname)| (vck, vname))
-        } else {
-            None
-        };
-
+        // Keep BOTH `H3VaeEncoder` and `H3ViTDecoder(PH3Image3d)` strictly lazy until their
+        // respective execution stages (Step 3 reference encoding and Step 7 final decoding) so
+        // cold session load & prompt encoding never stall on 4.83 GiB of unused VAE weights.
         let (dit_cfg, dit_lane, ratio, engine, expected_conn_in_dim) = {
             let sess = ctx
                 .session_mut()
@@ -642,27 +638,6 @@ impl PH3ImagePlugin {
                     "p-h3-image TextConnector out_channels ({}) != H3 DiT text_dim ({})",
                     sess.connector.config.out_channels, dit_cfg.text_dim
                 )));
-            }
-            if (!req.references.is_empty() || req.upscale) && !sess.vae_bridge.has_encoder() {
-                let (vae_ck, vae_comp_name) = vae_for_lazy_enc.ok_or_else(|| {
-                    ModelError::Weights(
-                        "p-h3-image reference/upscale request requires `vae` weights in Load.models"
-                            .into(),
-                    )
-                })?;
-                let enc_loader = live_weight_loader(
-                    Arc::clone(sess.pipeline.engine()),
-                    vae_ck,
-                    vae_comp_name,
-                    QuantPolicy::force_bf16(),
-                )?;
-                let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
-                    .map_err(|e| {
-                        ModelError::Execution(format!(
-                            "p-h3-image VAE encoder init for reference/upscale request (component `{vae_comp_name}`): {e}"
-                        ))
-                    })?;
-                sess.vae_bridge.set_encoder(encoder);
             }
             (
                 dit_cfg,
@@ -851,7 +826,7 @@ impl PH3ImagePlugin {
             projected_prompt_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
 
-        // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`).
+        // 3. Encode reference pictures via lazily loaded `H3VaeEncoder` (`ENCODE_SEED = 42`).
         if !ref_vae_resized.is_empty() {
             ctx.set_stage("encoding reference images");
         }
@@ -859,10 +834,39 @@ impl PH3ImagePlugin {
             Vec::with_capacity(ref_vae_resized.len());
         let mut ref_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
         if !ref_vae_resized.is_empty() {
+            let vae_for_lazy_enc = resolve_p_h3_image_components_from_weights(ctx.weights())
+                .ok()
+                .map(|(_, _, vck, vname)| (vck, vname));
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<PH3ImageSession>())
                 .expect("PH3ImageSession verified above");
+            if !sess.vae_bridge.has_encoder() {
+                let (vae_ck, vae_comp_name) = vae_for_lazy_enc.ok_or_else(|| {
+                    ModelError::Weights(
+                        "p-h3-image reference/upscale request requires `vae` weights in Load.models"
+                            .into(),
+                    )
+                })?;
+                let t0 = Instant::now();
+                let enc_loader = live_weight_loader(
+                    Arc::clone(sess.pipeline.engine()),
+                    vae_ck,
+                    vae_comp_name,
+                    QuantPolicy::force_bf16(),
+                )?;
+                let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
+                    .map_err(|e| {
+                        ModelError::Execution(format!(
+                            "p-h3-image VAE encoder init for reference/upscale request (component `{vae_comp_name}`): {e}"
+                        ))
+                    })?;
+                sess.vae_bridge.set_encoder(encoder);
+                tracing::info!(
+                    load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                    "p-h3-image lazily loaded H3VaeEncoder for reference/upscale request"
+                );
+            }
             for (vw, vh, vae_rgb) in &ref_vae_resized {
                 let (lh, lw, vals) = vae_ctx.scope(|s| {
                     let lat_t = sess
@@ -1036,10 +1040,13 @@ impl PH3ImagePlugin {
                 );
             }
 
-            // 7. Dynamic MP-scaled staged VAE headroom relief + canonical 256×256 tiled
-            //    `H3ViTDecoder(PH3Image3d)` decode + 1× aggressive-relief retry on OOM.
+            // 7. Dynamic MP-scaled staged VAE headroom relief + lazy `H3ViTDecoder(PH3Image3d)`
+            //    load + canonical 256×256 tiled decode + 1× aggressive-relief retry on OOM.
             ctx.set_stage_phase("decoding", "peak_decode");
             let vae_headroom = ph3_vae_decode_headroom_bytes(target_width, target_height);
+            let vae_for_lazy_dec = resolve_p_h3_image_components_from_weights(ctx.weights())
+                .ok()
+                .map(|(_, _, vck, vname)| (vck, vname));
             let chunk = {
                 let sess = ctx
                     .session_mut()
@@ -1073,6 +1080,33 @@ impl PH3ImagePlugin {
                                 let _ = eng_s3.reclaim_own_vmm_weights();
                             }
                         },
+                    );
+                }
+                if !sess.vae_bridge.has_decoder() {
+                    let (vae_ck, vae_comp_name) = vae_for_lazy_dec.ok_or_else(|| {
+                        ModelError::Weights(
+                            "p-h3-image final decode requires `vae` weights in Load.models".into(),
+                        )
+                    })?;
+                    let t0 = Instant::now();
+                    let dec_cfg = sess.vae_bridge.decoder_config.clone();
+                    let vae_loader = live_weight_loader(
+                        Arc::clone(&engine),
+                        vae_ck,
+                        vae_comp_name,
+                        QuantPolicy::force_bf16(),
+                    )?;
+                    let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).map_err(|e| {
+                        ModelError::Execution(format!(
+                            "p-h3-image VAE PH3Image3d decoder init: {e}"
+                        ))
+                    })?;
+                    sess.vae_bridge
+                        .set_decoder(decoder)
+                        .map_err(|e| ModelError::Execution(e.to_string()))?;
+                    tracing::info!(
+                        load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                        "p-h3-image lazily loaded H3ViTDecoder(PH3Image3d) post-denoise"
                     );
                 }
 
@@ -1295,16 +1329,10 @@ impl ModelPlugin for PH3ImagePlugin {
             pipeline.set_adaln_tables(Some(tables));
         }
 
-        let vae_loader = live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(&vae_ck),
-            vae_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).map_err(|e| {
-            ModelError::Execution(format!("p-h3-image VAE PH3Image3d decoder init: {e}"))
-        })?;
-        let vae_bridge = PH3ImageVaeBridge::decoder_only(decoder)
+        // Keep BOTH `H3ViTDecoder(PH3Image3d)` (`4.83 GiB`) and `H3VaeEncoder` strictly lazy
+        // during session load (matching `minimax-h3` `#5098`), validating only header metadata up
+        // front so cold session init never stalls before prompt encoding or DiT denoising.
+        let vae_bridge = PH3ImageVaeBridge::lazy(dec_cfg)
             .map_err(|e| ModelError::Execution(e.to_string()))?;
 
         Ok(Box::new(PH3ImageSession::new(
@@ -1930,5 +1958,40 @@ mod tests {
             vec![(5, 8), (6, 8)],
             "P-H3-Image must stream step progress live during denoise_ref2va (not buffered)"
         );
+    }
+
+    #[test]
+    fn ph3_image_lazy_vae_bridge_and_32px_reference_token_geometry() {
+        // 1. `PH3ImageVaeBridge::lazy` validates PH3Image3d config without loading any encoder or
+        //    decoder weights (eliminating the 4.83 GiB cold-load stall before prompt encoding).
+        let dec_cfg = H3ViTDecoderConfig::ph3_image_3d();
+        let bridge = PH3ImageVaeBridge::lazy(dec_cfg).unwrap();
+        assert!(!bridge.has_encoder());
+        assert!(!bridge.has_decoder());
+        assert_eq!(bridge.spatial_compression_ratio(), 16);
+
+        // Wrong decoder mode is refused loudly even in lazy mode.
+        assert!(PH3ImageVaeBridge::lazy(H3ViTDecoderConfig::video_3d()).is_err());
+
+        // 2. `prepare()` computes reference tokens using 32x32 DiT patch stride (4,096 for 4 MP,
+        //    NOT 4x-inflated 16,384).
+        let plugin = PH3ImagePlugin::new();
+        let prep = plugin
+            .prepare(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "Edit <Picture 1>. warmer light",
+                        "references": [
+                            {"key": "pic1", "type": "image", "file": "in0", "role": "edit"}
+                        ]
+                    },
+                    "megapixels": 4.0
+                }),
+                &PrepareMeta::default(),
+            )
+            .unwrap();
+        let geom = prep.geometry.expect("DenoiseGeometry must be populated");
+        assert_eq!(geom.reference_tokens, 4096);
     }
 }

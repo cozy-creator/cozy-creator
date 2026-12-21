@@ -1437,27 +1437,38 @@ pub fn minimax_h3_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLan
 /// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under
 /// `policy`.
 ///
-/// Owner decision (2026-12-17): Follow official upstream exact-layer protection
-/// (`packages/p-h3-image/p_h3_image/model.py`, `packages/minimax-h3-image/minimax_h3_image/model.py`):
-/// - Keep all `norm_k` outlier-key blocks (`has_outlier_keys == true`) exact 16-bit.
-/// - Keep **BOTH Block 0 AND Block 1** (`block_index <= 1`) exact 16-bit whenever the active
-///   dense attention backend is quantized (including `Int8Mma`), because Block 1 has activation
-///   key outliers invisible to `norm_k.weight`.
+/// Owner decision (2026-12-21): Align H3 **video** exact-layer selection with upstream NVIDIA Sol
+/// (`packages/minimax-h3/minimax_h3/official.py:165-170`, mirrored in
+/// `strassen::adapter::AttentionTable`):
+/// - For H3 video Sol policies (`policy.backend.is_sparse() || !policy.dense_layers.is_empty()`):
+///   - `dense_layers = [0, 1]` run **dense Kitchen INT8 (`Int8Mma`)** on all steps (never sparse,
+///     NOT forced BF16 cuDNN; `0.015` rel L2 on RTX 5090), escalating Block 1 to exact 16-bit ONLY
+///     when the active dense attention backend quantizes coarser than INT8 (e.g. FP8) or when
+///     `policy.outlier_layers` explicitly lists `block_index`.
+///   - Blocks `2..49` (including `45, 48, 49`) run dense Kitchen INT8 on dense warmup steps and
+///     Sol sparse INT8 on sparse steps without forced BF16 cuDNN overrides unless explicitly listed
+///     in `policy.outlier_layers`.
+/// - For `ImageDit` workloads (`minimax-h3-image` / `p-h3-image`, where `!policy.backend.is_sparse()`
+///   and `policy.dense_layers.is_empty()`): keep `norm_k` outlier-key blocks (`has_outlier_keys`)
+///   and Blocks `0..=1` exact 16-bit whenever the active dense attention backend is quantized.
 #[inline]
 pub fn h3_block_is_exact_layer(
     block_index: usize,
     has_outlier_keys: bool,
     policy: &strassen::adapter::AttentionPolicy,
 ) -> bool {
-    if has_outlier_keys {
+    if policy.outlier_layers.contains(&block_index) {
         return true;
     }
-    let active_dense_is_quantized = if policy.backend.is_sparse() {
-        policy.dense_step_backend.is_quantized()
-    } else {
-        policy.backend.is_quantized()
-    };
-    block_index <= 1 && active_dense_is_quantized
+    if policy.backend.is_sparse() || !policy.dense_layers.is_empty() {
+        let active_dense = if policy.backend.is_sparse() {
+            policy.dense_step_backend
+        } else {
+            policy.backend
+        };
+        return block_index == 1 && active_dense.is_coarser_than_int8();
+    }
+    has_outlier_keys || (block_index <= 1 && policy.backend.is_quantized())
 }
 
 // ============================================================================
@@ -2329,14 +2340,13 @@ mod tests {
     }
 
     #[test]
-    fn h3_block_is_exact_layer_protects_blocks_0_and_1_under_int8_and_coarser_quantized_attention()
-    {
+    fn h3_block_is_exact_layer_matches_nvidia_sol_for_video_and_protects_image_dits() {
         use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
         use strassen::SmArch;
 
-        // Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Mma must keep
-        // BOTH Block 0 AND Block 1 exact 16-bit, while allowing Block 2+ (without outlier keys)
-        // to run Int8Mma, and always protecting outlier-key blocks (e.g. 45/48/49).
+        // 1. Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Mma keeps
+        //    BOTH Block 0 AND Block 1 exact 16-bit, allows Block 2+ (without outlier keys) to run
+        //    Int8Mma, and protects outlier-key blocks (e.g. 45/48/49).
         let int8_img = AttentionPolicy::from_table_for_lane(
             ModelWorkload::ImageDit,
             InferenceProfile::Quality,
@@ -2344,24 +2354,103 @@ mod tests {
             QuantLane::Int8ConvRot,
         );
         assert_eq!(int8_img.backend, AttentionBackend::Int8Mma);
+        assert!(int8_img.dense_layers.is_empty());
         assert!(h3_block_is_exact_layer(0, false, &int8_img));
         assert!(h3_block_is_exact_layer(1, false, &int8_img));
         assert!(!h3_block_is_exact_layer(2, false, &int8_img));
         assert!(h3_block_is_exact_layer(45, true, &int8_img));
 
-        // Consumer H3 Fast BlockSparseInt8Mma + Int8Mma dense warmup: BOTH Block 0 and Block 1 stay exact.
-        let sol_int8 = AttentionPolicy::from_table(
-            ModelWorkload::H3Turbo,
-            InferenceProfile::Fast,
-            SmArch::Sm120,
-        );
-        assert!(h3_block_is_exact_layer(0, false, &sol_int8));
-        assert!(h3_block_is_exact_layer(1, false, &sol_int8));
-        assert!(!h3_block_is_exact_layer(2, false, &sol_int8));
+        // 2. H3 Video NVIDIA Sol (`official.py:165-170`) on consumer RTX 5090 / 4090
+        //    (`BlockSparseInt8Mma` + `Int8Mma` dense):
+        //    - Blocks 0 & 1 run dense Kitchen INT8 (`dense_layers = [0, 1]`), NOT BF16 cuDNN.
+        //    - Blocks 2..49 (including 45/48/49 with `has_outlier_keys = true`) run dense INT8
+        //      on dense warmup steps and Sol sparse INT8 on sparse steps (NOT forced BF16 cuDNN).
+        for (workload, arch, dense_step, sparse_step, total_steps) in [
+            (ModelWorkload::H3Turbo, SmArch::Sm120, 2usize, 5usize, 8usize),
+            (ModelWorkload::H3Regular, SmArch::Sm89, 2usize, 12usize, 40usize),
+            (ModelWorkload::H3Regenerate, SmArch::Sm120, 0usize, 2usize, 8usize),
+        ] {
+            let sol_int8 = AttentionPolicy::from_table(workload, InferenceProfile::Fast, arch);
+            assert_eq!(sol_int8.backend, AttentionBackend::BlockSparseInt8Mma);
+            assert_eq!(sol_int8.dense_step_backend, AttentionBackend::Int8Mma);
+            assert_eq!(sol_int8.dense_layers, vec![0, 1]);
+            assert!(sol_int8.outlier_layers.is_empty());
+            for blk in [0usize, 1, 2, 44, 45, 48, 49] {
+                let has_outliers = matches!(blk, 45 | 48 | 49);
+                assert!(
+                    !h3_block_is_exact_layer(blk, has_outliers, &sol_int8),
+                    "{workload:?} on {arch:?} block {blk} must follow NVIDIA Sol INT8 (not BF16 cuDNN)"
+                );
+            }
+            // Verify effective_backend_with_dense routes blocks 0/1 to dense Int8Mma on ALL steps
+            // and blocks 45/48/49 to dense Int8Mma on dense warmup steps / Sol sparse INT8 on
+            // sparse steps.
+            assert_eq!(
+                sol_int8
+                    .effective_backend_with_dense(
+                        arch,
+                        0,
+                        sparse_step,
+                        total_steps,
+                        109_190,
+                        1334,
+                        false,
+                        true,
+                    )
+                    .unwrap(),
+                AttentionBackend::Int8Mma
+            );
+            assert_eq!(
+                sol_int8
+                    .effective_backend_with_dense(
+                        arch,
+                        1,
+                        sparse_step,
+                        total_steps,
+                        109_190,
+                        1334,
+                        false,
+                        true,
+                    )
+                    .unwrap(),
+                AttentionBackend::Int8Mma
+            );
+            assert_eq!(
+                sol_int8
+                    .effective_backend_with_dense(
+                        arch,
+                        45,
+                        dense_step,
+                        total_steps,
+                        109_190,
+                        1334,
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                AttentionBackend::Int8Mma
+            );
+            assert_eq!(
+                sol_int8
+                    .effective_backend_with_dense(
+                        arch,
+                        45,
+                        sparse_step,
+                        total_steps,
+                        109_190,
+                        1334,
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                AttentionBackend::BlockSparseInt8Mma
+            );
+        }
 
-        // Datacenter Blackwell default H3 Fast (`cr-387`: BlockSparseFp8Tcgen05 + Cudnn dense) already runs
-        // exact 16-bit BF16 on dense steps / blocks 0 & 1; an explicit Fp8Tcgen05 warmup still
-        // protects BOTH Block 0 and Block 1 as exact.
+        // 3. Datacenter Blackwell default H3 Fast (`BlockSparseFp8Tcgen05` + `Cudnn` dense):
+        //    dense steps and blocks 0/1 already route to `Cudnn` via `dense_step_backend`;
+        //    explicit `Fp8Tcgen05` dense warmup escalates ONLY Block 1 to exact 16-bit
+        //    (matching `adapter.rs` `EXACT_OUTLIERS_BLOCK1` for `is_coarser_than_int8()`).
         let sol_fp8_default = AttentionPolicy::from_table(
             ModelWorkload::H3Turbo,
             InferenceProfile::Fast,
@@ -2369,14 +2458,25 @@ mod tests {
         );
         assert!(!h3_block_is_exact_layer(0, false, &sol_fp8_default));
         assert!(!h3_block_is_exact_layer(1, false, &sol_fp8_default));
-        assert!(h3_block_is_exact_layer(45, true, &sol_fp8_default));
+        assert!(!h3_block_is_exact_layer(45, true, &sol_fp8_default));
         let sol_fp8_explicit_dense =
             sol_fp8_default.with_dense_step_backend(AttentionBackend::Fp8Tcgen05);
-        assert!(h3_block_is_exact_layer(0, false, &sol_fp8_explicit_dense));
+        assert!(!h3_block_is_exact_layer(0, false, &sol_fp8_explicit_dense));
         assert!(h3_block_is_exact_layer(1, false, &sol_fp8_explicit_dense));
         assert!(!h3_block_is_exact_layer(2, false, &sol_fp8_explicit_dense));
+        assert!(!h3_block_is_exact_layer(45, true, &sol_fp8_explicit_dense));
 
-        // Exact 16-bit Auto backend: non-outlier blocks don't need override; outlier blocks stay exact.
+        // 4. Explicit `policy.outlier_layers` overrides are ALWAYS honored.
+        let mut custom_outliers = AttentionPolicy::from_table(
+            ModelWorkload::H3Turbo,
+            InferenceProfile::Fast,
+            SmArch::Sm120,
+        );
+        custom_outliers.outlier_layers = vec![48];
+        assert!(h3_block_is_exact_layer(48, false, &custom_outliers));
+        assert!(!h3_block_is_exact_layer(49, true, &custom_outliers));
+
+        // 5. Exact 16-bit Auto ImageDiT: non-outlier blocks don't need override; outlier blocks stay exact.
         let exact = AttentionPolicy::from_table(
             ModelWorkload::ImageDit,
             InferenceProfile::Exact,

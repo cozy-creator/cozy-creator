@@ -661,12 +661,22 @@ impl H3ViTDecoderBlock {
         let head_dim = self.attn.head_dim;
 
         // 1. Pre-norm attention with BF16 affine RMSNorm (FP32 internal RMS accumulation) +
-        //    affine-less QK-RMSNorm + partial RoPE.
+        //    shared `QuantActCache` QKV projections (`n1` + cached INT8 activation reclaimed
+        //    immediately after `to_q`/`to_k`/`to_v` finish, saving ~300 MiB peak scratch at 28
+        //    tiles and guaranteeing 1 `rotate_quantize` + 2 cache hits per block) + affine-less
+        //    QK-RMSNorm + partial RoPE.
         let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
-            let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, h, act_dtype)?;
-            let q_lin = self.to_q.forward(s, &n1)?;
-            let k_lin = self.to_k.forward(s, &n1)?;
-            let v_lin = self.to_v.forward(s, &n1)?;
+            let (mut q_lin, mut k_lin, mut v_lin) = (
+                s.alloc([batch, seq_len, dim], act_dtype)?,
+                s.alloc([batch, seq_len, dim], act_dtype)?,
+                s.alloc([batch, seq_len, dim], act_dtype)?,
+            );
+            s.scope(|qkv_s| {
+                let n1 = rms_norm_fp32_preserve_dtype(qkv_s, &self.norm1, h, act_dtype)?;
+                self.to_q.forward_into(qkv_s, &n1, &mut q_lin)?;
+                self.to_k.forward_into(qkv_s, &n1, &mut k_lin)?;
+                self.to_v.forward_into(qkv_s, &n1, &mut v_lin)
+            })?;
 
             let q_4d = q_lin.view([batch, seq_len, heads, head_dim])?;
             let k_4d = k_lin.view([batch, seq_len, heads, head_dim])?;
@@ -893,9 +903,13 @@ struct H3ChunkIoTimings {
 }
 
 /// Fixed-VA persistent buffers and captured [`StepGraph`] cached across equal-geometry temporal
-/// windows inside [`H3ViTDecoder`].
+/// windows AND across consecutive warm decode requests inside [`H3ViTDecoder`].
+///
+/// Field declaration order is safety-critical: `graph` MUST drop before `hidden_buf`,
+/// `suffix_tiled`, and `rope` so `cuGraphExecDestroy` always runs before freeing baked device VAs.
 #[derive(Debug)]
 struct H3VaeDecoderGraphState {
+    graph: StepGraph,
     engine: Weak<Engine>,
     arena_id: u64,
     cursor_start: usize,
@@ -916,10 +930,10 @@ struct H3VaeDecoderGraphState {
     suffix_tiled: Tensor,
     /// Single fixed-VA persistent temporal overlap buffer reused across streaming windows via
     /// `copy_into` (eliminating per-window `persist_tensor` `cuMemAlloc`/`cuMemFree` spikes).
+    /// Cleared on streaming exit while preserving `graph`, `hidden_buf`, `suffix_tiled`, and `rope`.
     overlap_buf: Option<Tensor>,
     overlap_alloc_count: usize,
     rope: RopeTable,
-    graph: StepGraph,
 }
 
 impl Drop for H3VaeDecoderGraphState {
@@ -983,25 +997,31 @@ fn h3_vae_decoder_geometry_hash(
     ])
 }
 
-/// RAII cleanup ensuring [`H3ViTDecoder`] graph state and large persistent buffers are released
-/// cleanly when clip/image/streaming decode entrypoints return (`Ok` or `Err`).
-struct DecoderGraphCleanup<'a> {
+/// RAII cleanup releasing ONLY the transient per-video temporal `overlap_buf` (and recording
+/// `last_overlap_alloc_count`) when a streaming decode returns (`Ok` or `Err`), while persisting
+/// the 36 captured [`StepGraph`]s and their fixed-VA `hidden_buf`/`suffix_tiled`/`rope` across
+/// warm decode requests (call [`H3ViTDecoder::clear_graph_state`] explicitly on OOM retry,
+/// `release_scratch()`, or low-VRAM teardown).
+struct DecoderStreamingOverlapCleanup<'a> {
     decoder: &'a mut H3ViTDecoder,
 }
 
-impl Drop for DecoderGraphCleanup<'_> {
+impl Drop for DecoderStreamingOverlapCleanup<'_> {
     fn drop(&mut self) {
-        self.decoder.clear_graph_state();
+        self.decoder.clear_transient_overlap();
     }
 }
 
 /// Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`post_quant_conv` + `decoder.*`).
+///
+/// Field declaration order is safety-critical: `graph_state` drops BEFORE `pinned` and `blocks`
+/// so captured `CUgraphExec` handles always destroy before their weight regions release.
 #[derive(Debug)]
 pub struct H3ViTDecoder {
+    graph_state: Option<H3VaeDecoderGraphState>,
     pub config: H3ViTDecoderConfig,
     pub pinned: PinnedModule<H3ViTDecoderPinned>,
     pub blocks: StreamedBlocks<H3ViTDecoderBlock>,
-    graph_state: Option<H3VaeDecoderGraphState>,
     preserve_slab_capacity: bool,
     window_tile_timings: H3TileDecodeTimings,
     last_overlap_alloc_count: usize,
@@ -1028,6 +1048,30 @@ impl H3ViTDecoder {
         if let Some(st) = self.graph_state.take() {
             self.last_overlap_alloc_count = st.overlap_alloc_count;
             drop(st);
+        }
+    }
+
+    /// Release ONLY transient per-video temporal `overlap_buf` while preserving captured
+    /// `StepGraph`s and fixed-VA buffers (`hidden_buf`, `suffix_tiled`, `rope`) for warm reuse.
+    fn clear_transient_overlap(&mut self) {
+        if let Some(ref mut st) = self.graph_state {
+            self.last_overlap_alloc_count = st.overlap_alloc_count;
+            if st.overlap_buf.is_some() {
+                if let Some(eng) = st.engine.upgrade()
+                    && eng.is_cuda()
+                {
+                    let _ = eng.sync_compute();
+                }
+                st.overlap_buf = None;
+            }
+        }
+    }
+
+    fn reset_streaming_overlap_counters(&mut self) {
+        self.last_overlap_alloc_count = 0;
+        if let Some(ref mut st) = self.graph_state {
+            st.overlap_buf = None;
+            st.overlap_alloc_count = 0;
         }
     }
 
@@ -1537,15 +1581,15 @@ impl H3ViTDecoder {
     }
 
     /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) according
-    /// to an explicit [`H3SpatialDecodePlan`], releasing any cached `StepGraph` state on exit.
+    /// to an explicit [`H3SpatialDecodePlan`], retaining fixed-VA `StepGraph` state across warm
+    /// calls of identical geometry.
     pub fn decode_clip_with_plan(
         &mut self,
         ctx: &mut StepCtx,
         z: &Tensor,
         plan: H3SpatialDecodePlan,
     ) -> Result<Tensor> {
-        let guard = DecoderGraphCleanup { decoder: self };
-        guard.decoder.decode_clip_with_plan_inner(ctx, z, plan)
+        self.decode_clip_with_plan_inner(ctx, z, plan)
     }
 
     fn decode_clip_with_plan_inner(
@@ -1673,7 +1717,8 @@ impl H3ViTDecoder {
                 z.shape()
             )));
         }
-        let guard = DecoderGraphCleanup { decoder: self };
+        self.reset_streaming_overlap_counters();
+        let guard = DecoderStreamingOverlapCleanup { decoder: self };
         let num_latents = z.dim(2)?;
         let plan = TemporalDecodePlan::with_params(
             num_latents,
@@ -2001,17 +2046,16 @@ impl H3ViTDecoder {
         z_normalized: &Tensor,
         use_tiling: bool,
     ) -> Result<Rgb8FrameChunk> {
-        let guard = DecoderGraphCleanup { decoder: self };
         if z_normalized.dim(0)? != 1 {
             return Err(MinimaxH3Error::Geometry(format!(
                 "decode_image_rgb8 expects batch == 1 (got {})",
                 z_normalized.dim(0)?
             )));
         }
-        let stats = guard.decoder.config.latent_stats()?;
+        let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        let z_cast = to_dtype(ctx, &z_denorm, guard.decoder.weight_dtype())?;
-        let decoded = guard.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
+        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+        let decoded = self.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
         let rgb8 = download_ncthw_chunk_to_rgb8(ctx, &decoded, 1, h, w)?;
         Ok(Rgb8FrameChunk {
@@ -2322,7 +2366,19 @@ mod tests {
         );
         assert!((cfg.tile_batch_size..28).contains(&batch_2_5g));
 
-        // Without slab preservation, 16 GiB free VRAM batches all 28 tiles.
+        // Without slab preservation (VMM stable-VA growth / multi-GPU Rank 0 where Rank 0 holds
+        // a small 1.8 GiB sharded DiT slab alongside 16 GiB free VRAM), batches all 28 tiles in
+        // a single launch instead of clamping to 4-tile sub-batches!
+        let batch_rank0_unclamped = resolve_h3_vae_tile_batch_size_with_slab(
+            &cfg,
+            seq_len,
+            tiles,
+            16 * GIB,
+            1800 * 1024 * 1024,
+            false,
+        );
+        assert_eq!(batch_rank0_unclamped, 28);
+
         let batch_free = resolve_h3_vae_tile_batch_size_with_slab(
             &cfg,
             seq_len,
@@ -2332,6 +2388,124 @@ mod tests {
             false,
         );
         assert_eq!(batch_free, 28);
+    }
+
+    #[test]
+    fn h3_vit_decoder_qkv_shares_quant_act_cache_and_persists_graph_state_across_warm_runs() {
+        let cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Video3d,
+            latent_channels: 4,
+            out_channels: 3,
+            num_layers: 2,
+            num_attention_heads: 4,
+            attention_head_dim: 64,
+            ffn_mult: 2,
+            num_register_tokens: 2,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.75,
+            norm_eps: 1e-5,
+            patch_size_t: 2,
+            patch_size_s: 2,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+        let engine = Engine::cpu(SmArch::Sm120);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Int8ConvRot, 77);
+        let mut dec = H3ViTDecoder::load(cfg.clone(), &loader).unwrap();
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024)
+            .unwrap()
+            .with_quant_policy(QuantPolicy::auto());
+
+        // 1. Verify `to_q`/`to_k`/`to_v` inside `H3ViTDecoderBlock::forward_in_place` hit
+        //    `QuantActCache` (1 miss + 2 hits for QKV on the shared `n1` input, plus 1 miss each
+        //    for `to_out`, `ff_proj`, `ff_down` -> exactly 2 cache hits per block!).
+        ctx.begin_step();
+        let rope = dec.build_rope_table(&ctx, 3, 2, 2).unwrap();
+        let seq_len = 3 * 2 * 2 + cfg.num_suffix_tokens();
+        let dim = cfg.dim();
+        let mut h = ctx
+            .from_host_f32_as_bf16(&vec![0.25f32; seq_len * dim], [1, seq_len, dim])
+            .unwrap();
+        let before = ctx.quant_act_cache().stats();
+        dec.blocks
+            .get(0)
+            .unwrap()
+            .forward_in_place(&ctx, &mut h, &rope, cfg.num_suffix_tokens(), 0)
+            .unwrap();
+        let after = ctx.quant_act_cache().stats();
+        assert_eq!(
+            after.hits - before.hits,
+            2,
+            "to_q/to_k/to_v must share one quantized activation via QuantActCache (2 hits)"
+        );
+        assert!(
+            ctx.quant_act_cache().is_empty(),
+            "qkv_s scope exit must release cached quantized activation"
+        );
+
+        // 2. Verify streaming video decode persists `graph_state` (fixed-VA buffers + StepGraph)
+        //    across consecutive warm runs while clearing transient `overlap_buf` on exit.
+        let t_lat = 7usize;
+        let vals: Vec<f32> = (0..(4 * t_lat * 4))
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        ctx.begin_step();
+        let z1 = ctx.from_host_f32_as_bf16(&vals, [1, 4, t_lat, 2, 2]).unwrap();
+        let mut out1 = Vec::new();
+        let f1 = dec
+            .decode_video_streaming_rgb8_with_plan_options(
+                &mut ctx,
+                &z1,
+                H3SpatialDecodePlan::Untiled,
+                false,
+                |chunk| {
+                    out1.extend_from_slice(&chunk.data);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let hash1 = dec
+            .cached_graph_geometry_hash()
+            .expect("graph_state must persist across warm runs after streaming decode");
+        assert!(
+            dec.overlap_buf_ref().is_none(),
+            "transient overlap_buf must be released on streaming exit"
+        );
+
+        // Run #2 on the exact same StepCtx (same arena_id, cursor reset via begin_step) reuses
+        // the exact same `graph_state` and geometry hash with bit-identical output!
+        ctx.begin_step();
+        let z2 = ctx.from_host_f32_as_bf16(&vals, [1, 4, t_lat, 2, 2]).unwrap();
+        let mut out2 = Vec::new();
+        let f2 = dec
+            .decode_video_streaming_rgb8_with_plan_options(
+                &mut ctx,
+                &z2,
+                H3SpatialDecodePlan::Untiled,
+                false,
+                |chunk| {
+                    out2.extend_from_slice(&chunk.data);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(f1, f2);
+        assert_eq!(out1, out2);
+        assert_eq!(
+            dec.cached_graph_geometry_hash(),
+            Some(hash1),
+            "warm Run #2 must reuse persisted H3ViTDecoder graph_state without rebuilding"
+        );
+        assert!(dec.overlap_buf_ref().is_none());
+
+        // Explicit `clear_graph_state()` tears down persisted state cleanly (OOM / release_scratch).
+        dec.clear_graph_state();
+        assert!(dec.cached_graph_geometry_hash().is_none());
     }
 
     #[test]
