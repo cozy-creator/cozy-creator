@@ -189,6 +189,9 @@ pub struct VideoQualityMetrics {
     pub mean_temporal_ssim: f64,
     /// Standard deviation of signed frame-to-frame luminance deltas (`L[i+1] - L[i]`).
     pub temporal_flicker: f64,
+    /// Mean RGB excursion across measured adjacent triples, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjacent_rgb_reversal: Option<f64>,
     /// Mean 32-bin RGB histogram cosine similarity of frames `1..N` vs frame `0` in `[0.0, 1.0]`.
     pub subject_consistency: f64,
     /// Optional mean FaceID cosine similarity across keyframes `1..N` vs frame `0` (or vs input
@@ -276,6 +279,7 @@ pub struct VideoFaceIdReport {
 #[derive(Debug, Clone)]
 pub struct ExtractedVideoData {
     pub probe: VideoProbeInfo,
+    pub adjacent_rgb_reversal: Option<f64>,
     pub keyframes: Vec<RgbImage>,
     pub audio_pcm: Vec<f32>,
     pub audio_sample_rate: u32,
@@ -362,6 +366,7 @@ pub fn compute_video_frame_metrics(
             motion_energy: 0.0,
             mean_temporal_ssim: 1.0,
             temporal_flicker: 0.0,
+            adjacent_rgb_reversal: None,
             subject_consistency: 1.0,
             face_id_consistency: None,
             face_detection_coverage: None,
@@ -413,6 +418,7 @@ pub fn compute_video_frame_metrics(
         motion_energy: round4(motion_energy),
         mean_temporal_ssim: round4(mean_temporal_ssim),
         temporal_flicker: round4(temporal_flicker),
+        adjacent_rgb_reversal: None,
         subject_consistency: round4(subject_consistency),
         face_id_consistency: None,
         face_detection_coverage: None,
@@ -1319,6 +1325,68 @@ pub fn paired_video_psnr(reference: &Path, candidate: &Path, cfg: &VideoEvalConf
 /// Gracefully returns [`VideoExtractionOutcome::ToolUnavailable`] if `ffprobe` or `ffmpeg` is not
 /// installed on `PATH`.
 pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExtractionOutcome> {
+    extract_video_samples(path, cfg, false)
+}
+
+/// Return the selected frame numbers and positions of the original anchor frames.
+/// Extra windows are bounded independently of clip length and share the decoder
+/// with semantic keyframes. Without a frame count, skip this measurement.
+fn sample_indices(total: u64, anchors: usize, adjacent: bool) -> (Vec<u64>, Vec<usize>) {
+    let at = |k: usize| {
+        if anchors < 2 {
+            0
+        } else {
+            ((k as f64 * (total - 1) as f64) / (anchors - 1) as f64).round() as u64
+        }
+    };
+    let mut indices = (0..anchors).map(at).collect::<Vec<_>>();
+    if adjacent && total >= 3 && anchors >= 2 {
+        let windows = anchors.min(8);
+        for k in 0..windows {
+            let center = at(k * (anchors - 1) / (windows - 1)).clamp(1, total - 2);
+            indices.extend([center - 1, center, center + 1]);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    let positions = (0..anchors)
+        .filter_map(|k| indices.binary_search(&at(k)).ok())
+        .collect();
+    (indices, positions)
+}
+
+/// Mean backtracking amplitude per RGB channel in consecutive frame triples.
+/// A single scene step, fade or static frame gives zero. A-B-A contributes the
+/// magnitude of the excursion. Do not interpret this as a motion-compensated
+/// quality penalty: a passing occluder can produce the same signal.
+fn rgb_reversal(frames: &[RgbImage], indices: &[u64]) -> Option<f64> {
+    if frames.len() != indices.len() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut channels = 0usize;
+    for (triplet, times) in frames.windows(3).zip(indices.windows(3)) {
+        if times[2] - times[0] != 2 {
+            continue;
+        }
+        let [a, b, c] = triplet else { unreachable!() };
+        if a.width != b.width || a.width != c.width || a.height != b.height || a.height != c.height {
+            return None;
+        }
+        for ((&x, &y), &z) in a.data.iter().zip(&b.data).zip(&c.data) {
+            let excursion = y.abs_diff(y.clamp(x.min(z), x.max(z)));
+            total += u64::from(excursion);
+        }
+        channels += a.data.len();
+    }
+    (channels > 0).then(|| round4(total as f64 / (255.0 * channels as f64)))
+}
+
+fn extract_video_samples(
+    path: &Path,
+    cfg: &VideoEvalConfig,
+    adjacent: bool,
+) -> Result<VideoExtractionOutcome> {
     let Some(probe) = probe_video_file(path, cfg.ffmpeg_timeout_secs)? else {
         return Ok(VideoExtractionOutcome::ToolUnavailable(
             "ffprobe not found on PATH".to_owned(),
@@ -1338,24 +1406,17 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
     // Sample evenly spaced endpoints across `[0, last_frame]` (or `[0, dur - frame_dt]` when
     // `nb_frames` is unavailable) so frame 0 and the clip ending are always inspected rather than
     // skipped by `fps=N/dur` bin centers.
+    let mut selected = Vec::new();
+    let mut anchors = Vec::new();
     let (vf, use_vfr) = if effective_n > 1
         && let Some(total) = probe.nb_frames
-        && total > effective_n as u64
     {
-        let mut expr_terms = Vec::with_capacity(effective_n);
-        let mut last_idx = None;
-        for k in 0..effective_n {
-            let idx = (((k as f64) * ((total - 1) as f64)) / ((effective_n - 1) as f64))
-                .round() as u64;
-            if last_idx != Some(idx) {
-                expr_terms.push(format!("eq(n,{idx})"));
-                last_idx = Some(idx);
-            }
-        }
-        (
-            format!("select='{}',{scale_expr}", expr_terms.join("+")),
-            true,
-        )
+        (selected, anchors) = sample_indices(total, effective_n, adjacent);
+        let terms = selected
+            .iter()
+            .map(|idx| format!("eq(n,{idx})"))
+            .collect::<Vec<_>>();
+        (format!("select='{}',{scale_expr}", terms.join("+")), true)
     } else if effective_n > 1
         && probe.nb_frames.is_none()
         && let Some(dur) = probe.video_duration_s
@@ -1403,7 +1464,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         OsString::from("-vf"),
         OsString::from(vf),
         OsString::from("-frames:v"),
-        OsString::from(effective_n.to_string()),
+        OsString::from(effective_n.max(selected.len()).to_string()),
         frame_pattern.into_os_string(),
     ]);
 
@@ -1451,6 +1512,20 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         keyframes.push(RgbImage::new(w as usize, h as usize, rgb)?);
     }
 
+    let adjacent_rgb_reversal = if adjacent && !selected.is_empty() {
+        if keyframes.len() != selected.len() {
+            return Err(EvalError::Metric("incomplete adjacent video sample".into()));
+        }
+        let result = rgb_reversal(&keyframes, &selected);
+        let mut index = 0;
+        keyframes.retain(|_| {
+            index += 1;
+            anchors.binary_search(&(index - 1)).is_ok()
+        });
+        result
+    } else {
+        None
+    };
     let sr = cfg.audio_sample_rate.clamp(8_000, 48_000);
     let max_secs = cfg.max_audio_seconds.clamp(1.0, 600.0);
     let audio_channels = probe.audio_channels.unwrap_or(1).clamp(1, 2);
@@ -1516,6 +1591,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
 
     Ok(VideoExtractionOutcome::Extracted(ExtractedVideoData {
         probe,
+        adjacent_rgb_reversal,
         keyframes,
         audio_pcm,
         audio_sample_rate: sr,
@@ -1532,7 +1608,7 @@ pub fn evaluate_video_file(
     path: &Path,
     cfg: &VideoEvalConfig,
 ) -> Result<Option<(VideoQualityMetrics, Vec<RgbImage>)>> {
-    match extract_video_data(path, cfg)? {
+    match extract_video_samples(path, cfg, true)? {
         VideoExtractionOutcome::ToolUnavailable(_) => Ok(None),
         VideoExtractionOutcome::Extracted(data) => {
             let mut metrics = compute_video_frame_metrics(
@@ -1541,6 +1617,7 @@ pub fn evaluate_video_file(
                 Some((data.probe.width, data.probe.height)),
                 cfg,
             )?;
+            metrics.adjacent_rgb_reversal = data.adjacent_rgb_reversal;
             metrics.audio = Some(if data.probe.has_audio {
                 compute_audio_metrics_with_channels(
                     &data.audio_pcm,
@@ -1746,4 +1823,57 @@ fn set_rgb(buf: &mut [u8], width: usize, height: usize, x: usize, y: usize, rgb:
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod adjacent_tests {
+    use super::*;
+
+    fn frame(value: u8) -> RgbImage {
+        RgbImage::new(
+            2,
+            1,
+            vec![value, value, value, 255 - value, 255 - value, 255 - value],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn local_reversals_survive_constant_global_brightness() {
+        let samples = [frame(0), frame(255), frame(0)];
+        assert_eq!(rgb_reversal(&samples, &[0, 1, 2]), Some(1.0));
+        assert_eq!(rgb_reversal(&samples, &[0, 2, 4]), None);
+        assert_eq!(
+            rgb_reversal(&[frame(0), frame(255), frame(255)], &[0, 1, 2]),
+            Some(0.0)
+        );
+        assert_eq!(
+            rgb_reversal(&[frame(0), frame(120), frame(255)], &[0, 1, 2]),
+            Some(0.0)
+        );
+        assert_eq!(
+            rgb_reversal(&[frame(1), frame(1), frame(1)], &[0, 1, 2]),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn adjacent_windows_preserve_keyframes_and_bound_extra_decodes() {
+        for total in [2, 3, 4, 7, 8, 13, 32, 362, 1_000_000] {
+            for n in 1..=(total.min(32) as usize) {
+                let (sparse, _) = sample_indices(total, n, false);
+                let (all, positions) = sample_indices(total, n, true);
+                assert_eq!(positions.iter().map(|&i| all[i]).collect::<Vec<_>>(), sparse);
+                assert!(all.len() <= n + 16);
+                assert_eq!(all[0], 0);
+                assert!(all.windows(2).all(|w| w[1] > w[0]));
+                if n >= 2 {
+                    assert_eq!(all.last(), Some(&(total - 1)));
+                    if total >= 3 {
+                        assert_eq!(&all[..3], &[0, 1, 2]);
+                    }
+                }
+            }
+        }
+    }
 }

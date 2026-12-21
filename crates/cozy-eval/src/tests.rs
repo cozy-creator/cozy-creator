@@ -3053,6 +3053,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 motion_energy,
                 mean_temporal_ssim: temporal_ssim,
                 temporal_flicker,
+                adjacent_rgb_reversal: None,
                 subject_consistency: 0.95,
                 face_id_consistency: Some(face_cons),
                 face_detection_coverage: None,
@@ -4473,6 +4474,7 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
         motion_energy: 0.10,
         mean_temporal_ssim: 0.90,
         temporal_flicker: 0.01,
+        adjacent_rgb_reversal: None,
         subject_consistency: 0.92,
         face_id_consistency: Some(0.88),
         face_detection_coverage: None,
@@ -4515,16 +4517,31 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     assert_eq!(gedit_sum.overall_g_pq, Some(9.0));
     assert_eq!(gedit_sum.overall_g_o, Some(7.5));
 
-    // Verify Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)
+    // Video diagnostics report observed metrics and never infer unrelated dimensions.
     let vb = &protos.vbench2["m1"];
     assert_eq!(vb.items_evaluated, 1);
-    assert_eq!(vb.protocol_note, crate::protocols::VBENCH2_PROXY_PROTOCOL_NOTE);
-    assert!(vb.human_fidelity.unwrap() > 0.8);
-    assert!(vb.controllability.unwrap() > 0.7);
-    assert!(vb.creativity.unwrap() > 0.8);
-    assert!(vb.physics.unwrap() > 0.85);
-    assert!(vb.commonsense.unwrap() > 0.85);
-    assert!(vb.total_score.unwrap() > 0.8);
+    assert_eq!(vb.protocol_note, crate::protocols::VIDEO_DIAGNOSTICS_NOTE);
+    assert_eq!(vb.adherence.as_ref().unwrap().mean, 8.0);
+    assert_eq!(vb.face_consistency.as_ref().unwrap().mean, 0.88);
+    assert_eq!(vb.motion_energy.as_ref().unwrap().mean, 0.10);
+    assert_eq!(vb.frozen_frame_ratio.as_ref().unwrap().mean, 0.0);
+    assert_eq!(vb.brightness_delta_stddev.as_ref().unwrap().mean, 0.01);
+    assert_eq!(vb.adjacent_rgb_reversal, None);
+    assert_eq!(vb.av_duration_delta_s.as_ref().unwrap().mean, 0.05);
+    assert_eq!(vb.silence_ratio.as_ref().unwrap().mean, 0.05);
+    assert_eq!(vb.clipping_ratio.as_ref().unwrap().mean, 0.0);
+    let json = serde_json::to_value(vb).unwrap();
+    for field in [
+        "human_fidelity",
+        "controllability",
+        "creativity",
+        "physics",
+        "commonsense",
+        "total_score",
+        "audio_sync",
+    ] {
+        assert!(json.get(field).is_none(), "invented video score {field}");
+    }
 
     // Verify scorecard.md renders all protocol sections cleanly
     let proto = EvalProtocol::new(
@@ -4554,8 +4571,8 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     assert!(md.contains("## GenEval Structured Constraints"), "missing GenEval section:\n{md}");
     assert!(md.contains("## GEdit-Bench Official Edit Aggregation"), "missing GEdit section:\n{md}");
     assert!(
-        md.contains("## Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)"),
-        "missing Cozy Video Heuristic Proxy Rollup section:\n{md}"
+        md.contains("## Video diagnostics"),
+        "missing video diagnostics section:\n{md}"
     );
 }
 
@@ -5257,6 +5274,7 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
             motion_energy: 0.12,
             mean_temporal_ssim: 0.91,
             temporal_flicker: 0.01,
+            adjacent_rgb_reversal: None,
             frozen_frame_ratio: 0.0,
             blank_frame_ratio: 0.0,
             subject_consistency: 0.90,
@@ -6576,6 +6594,7 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
         motion_energy: 0.0,
         mean_temporal_ssim: 1.0,
         temporal_flicker: 0.0,
+        adjacent_rgb_reversal: None,
         subject_consistency: 1.0,
         face_id_consistency: None,
         face_detection_coverage: None,
@@ -6620,8 +6639,8 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
 
     use crate::metrics::video::compute_audio_metrics_with_channels;
     use crate::protocols::{
-        VBENCH2_PROXY_PROTOCOL_NOTE, aggregate_gedit_protocol, aggregate_vbench2_protocol,
-        grade_ocr_item, parse_ocr_response,
+        VIDEO_DIAGNOSTICS_NOTE, aggregate_gedit_protocol, aggregate_vbench2_protocol, grade_ocr_item,
+        parse_ocr_response,
     };
     use crate::validity::MAX_BLANK_FRAME_RATIO;
 
@@ -6637,16 +6656,20 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
     assert_eq!(gs.categories["background_replace"].g_pq, None);
     assert_eq!(gs.categories["background_replace"].g_o, None);
 
-    // 2. Cozy Video Heuristic Proxy Rollup leaves PQ-only pillars as None when vlm.pq is None
-    //    and stamps explicit non-official provenance note.
+    // 2. Textual adherence alone supplies no visual or temporal evidence.
     let mut vid_sc_only = make_scored_item("m1", EvalTrack::VideoGeneration, "v1", 8.0, 9.0, None, false);
     vid_sc_only.is_human = true;
     vid_sc_only.vlm.as_mut().unwrap().pq = None;
     let vb_map = aggregate_vbench2_protocol(&[vid_sc_only], &["m1".to_owned()]);
     let vb = &vb_map["m1"];
-    assert_eq!(vb.protocol_note, VBENCH2_PROXY_PROTOCOL_NOTE);
-    assert_eq!(vb.human_fidelity, None, "must not fabricate human_fidelity from SC when PQ is None");
-    assert_eq!(vb.physics, None, "must not fabricate physics from SC when PQ is None");
+    assert_eq!(vb.protocol_note, VIDEO_DIAGNOSTICS_NOTE);
+    assert_eq!(vb.adherence.as_ref().unwrap().mean, 8.0);
+    assert_eq!(vb.face_consistency, None);
+    assert_eq!(vb.motion_energy, None);
+    assert_eq!(vb.adjacent_rgb_reversal, None);
+    let fields = serde_json::to_value(vb).unwrap();
+    assert!(fields.get("physics").is_none());
+    assert!(fields.get("human_fidelity").is_none());
 
     // 3. OCR parser fails closed on VLM refusal prose and accepts valid JSON (including empty text).
     assert!(
