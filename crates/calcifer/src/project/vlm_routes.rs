@@ -989,6 +989,7 @@ pub(super) async fn rewrite_prompt(
             )),
         };
     }
+    let registry = api.registry.known(&api.calcifer).await;
     let native_plan = rewrite::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
@@ -1009,7 +1010,7 @@ pub(super) async fn rewrite_prompt(
         &profile,
         max_tokens,
         request.supports_negative,
-        &api.registry.known(&api.calcifer).await,
+        &registry,
     )
     .map_err(Refusal)?;
     // A native enhancer that reads Cozy's labelled draft keeps its labels too; one with its own dialect is checked by its maker's rules.
@@ -1151,7 +1152,7 @@ pub(super) async fn rewrite_prompt(
             started: Some(started),
         },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
-        api.registry.known(&api.calcifer).await,
+        registry,
     ))
 }
 
