@@ -821,3 +821,29 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
     assert!(out_shifted.iter().all(|v| v.is_finite()));
     assert_ne!(out_unshifted, out_shifted);
 }
+
+/// #5306/#5318: every node of the real BiRefNet graph binds to a checked CUDA kernel on
+/// sm_120. Planning and binding need no GPU; bind used to refuse the 16 vision ops here.
+#[test]
+fn birefnet_graph_binds_to_checked_cuda_kernels() {
+    use strassen::exec::{ExecTarget, bind_cuda_plan, compile_plan_ladder_prepared};
+
+    use crate::model::birefnet_alpha_forward;
+
+    let cfg = BiRefNetConfig::tiny_test();
+    let model = BiRefNet::synthetic(Engine::cpu(SmArch::Sm120), cfg.clone(), 7).unwrap();
+    let image = TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw);
+    let graph = Net::record(&[("image", image)], model.resolver(), |net, x| {
+        birefnet_alpha_forward(net, x[0], &cfg, false)
+    })
+    .unwrap();
+    // Workspace sizes come from a GPU query at preparation; any size exercises binding.
+    let ladder =
+        compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &default_budget(), |_, _| {
+            Ok(1 << 20)
+        })
+        .expect("BiRefNet plans on sm_120");
+    for plan in &ladder.plans {
+        bind_cuda_plan(&graph, plan).expect("every BiRefNet node binds to a checked CUDA kernel");
+    }
+}

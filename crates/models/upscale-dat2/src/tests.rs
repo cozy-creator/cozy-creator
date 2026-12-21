@@ -399,3 +399,39 @@ fn hardening_rejects_invalid_tile_params_and_non_divisible_split_size() {
     let max_passes = passes(256, 256, (usize::MAX, usize::MAX), 4).unwrap();
     assert!(max_passes >= 1);
 }
+
+/// #5306/#5318: every node of the real DAT2 graph binds to a checked CUDA kernel on sm_120.
+/// Planning and binding need no GPU; bind used to refuse the 16 vision ops here.
+#[test]
+fn dat2_graph_binds_to_checked_cuda_kernels() {
+    use strassen::Layout;
+    use strassen::author::Net;
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+
+    use crate::model::dat2_forward;
+
+    let cfg = Dat2Config::tiny_test();
+    let model = Dat2Model::synthetic(Engine::cpu(SmArch::Sm120), cfg.clone(), 7).unwrap();
+    // 12x10 pads the 4-wide windows on the right.
+    let image = TensorDesc::new(vec![1, 3, 12, 10], DType::F32, Layout::Nchw);
+    let graph = Net::record(&[("image", image)], model.resolver(), |net, x| {
+        dat2_forward(net, x[0], &cfg, false)
+    })
+    .unwrap();
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1 << 30,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    // Workspace sizes come from a GPU query at preparation; any size exercises binding.
+    let ladder =
+        compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+            .expect("DAT2 plans on sm_120");
+    for plan in &ladder.plans {
+        bind_cuda_plan(&graph, plan).expect("every DAT2 node binds to a checked CUDA kernel");
+    }
+}

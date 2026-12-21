@@ -422,6 +422,7 @@ const fn conv2d(kernel_id: &'static str, activation: DTypeMask, w: EncodingMatch
 const BF16: DTypeMask = DTypeMask::BF16;
 const F16: DTypeMask = DTypeMask::F16;
 const F32: DTypeMask = DTypeMask::F32;
+const BF16_F32: DTypeMask = DTypeMask(DTypeMask::BF16.0 | DTypeMask::F32.0);
 const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
@@ -491,22 +492,25 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
     // F32 conv2d has no cuDNN registry slot; the backend lowers it with a workspace.
     KernelRow { activation: F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "cudnn_conv2d_workspace_bytes" }, ..backend("cuda_backend::conv2d_f32", OpTag::Conv2d, W_F32) },
-    backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::Any),
+    // Vision lowerings: activation and weight domains are what each kernel reads; `cuda_bind`
+    // checks the operand shapes and the encodings these rows cannot express.
+    backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::DenseFloat),
     backend("cuda_backend::permute", OpTag::Permute, NO_W),
     backend("cuda_backend::pixel_shuffle", OpTag::PixelShuffle, NO_W),
     backend("cuda_backend::pad_2d", OpTag::Pad2d, NO_W),
-    backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, EncodingMatch::Any),
+    backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, W_F32),
     backend("cuda_backend::adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, NO_W),
     backend("cuda_backend::interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, NO_W),
-    backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W),
-    backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W),
-    backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W),
-    backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::Any),
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W) },
+    // Strip-tiled im2col + cuBLASLt: its im2col and output strips come from a planned workspace.
+    KernelRow { activation: BF16_F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "deform_conv2d_im2col_bytes" }, ..backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::DenseFloat) },
     backend("cuda_backend::mul_spatial_gate", OpTag::MulSpatialGate, NO_W),
-    backend("cuda_backend::l2_normalize_rows", OpTag::L2NormalizeRows, NO_W),
-    backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W),
-    backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::Any),
-    backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W),
+    KernelRow { activation: F32, ..backend("cuda_backend::l2_normalize_rows", OpTag::L2NormalizeRows, NO_W) },
+    KernelRow { activation: F32, ..backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W) },
+    KernelRow { activation: F32, ..backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::DenseFloat) },
+    KernelRow { activation: F32, ..backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W) },
     cpu("cpu_ref_weight_const", OpTag::WeightConst, EXACT),
     cpu("cpu_ref_permute", OpTag::Permute, EXACT),
     cpu("cpu_ref_pixel_shuffle", OpTag::PixelShuffle, EXACT),
