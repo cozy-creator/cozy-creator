@@ -1194,7 +1194,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         let attn_sol = StrassenAttnSolBundle::from_table(&empty);
         let quant = StrassenQuantOpsBundle::from_table(&empty);
         let bundle = KernelSidecarBundle {
-            _lib: this_lib,
+            _lib: OpenSidecarLib { lib: this_lib, _backing_file: None },
             built_sm: crate::SmArch::Sm120,
             sha256: String::new(),
             schema_hash: empty.schema_hash,
