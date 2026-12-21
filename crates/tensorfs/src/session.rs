@@ -198,6 +198,16 @@ impl Client {
         &self.config
     }
 
+    /// Bind a local publication to the store already owned by this session.
+    /// A directory endpoint without this binding would reopen the same writer
+    /// lock during commit. Preserve the directory origin's non-evicting policy.
+    #[doc(hidden)]
+    pub fn local_publish_endpoint(&self) -> Result<Endpoint> {
+        let mut config = self.config().clone();
+        config.cache_dir = self.store.root().to_path_buf();
+        Endpoint::with_config_and_store("local", &config, Some(self.store.clone().origin()))
+    }
+
     /// One path for a plain folder, local identity, digest, or remote model.
     /// Lazy opens return metadata only; eager opens await this checkpoint's bytes.
     pub async fn open(&self, name_or_path: &str, options: &Open) -> Result<Checkpoint> {
