@@ -63,7 +63,7 @@ use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
     DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
     ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile,
-    query_physical_gpu_uuid,
+    plan_rank_activation_bytes, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -8731,36 +8731,6 @@ fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
     allow(dead_code)
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Non-pinned dynamic/state/workspace/graph/collective working bytes for `rank` derived from a
-/// Stage-2 [`DevicePrepPlan`] without double-counting `profile.pinned_weight_bytes` or streamed
-/// block transfers (`transfer_peak_bytes`).
-fn plan_rank_activation_bytes(
-    plan: &DevicePrepPlan,
-    profile: RegimeWeightProfile,
-    rank: usize,
-) -> u64 {
-    let rank_total = plan
-        .per_rank_total_bytes
-        .get(rank)
-        .copied()
-        .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let shared_base = plan
-        .working_activation_bytes()
-        .saturating_add(plan.transfer_peak_bytes)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes);
-    let rank_collective = rank_total.saturating_sub(shared_base);
-    let non_pinned_persistent = plan
-        .persistent_state_bytes
-        .saturating_sub(strassen::plan::round_up_vmm_page(profile.pinned_weight_bytes));
-    plan.activation_peak_bytes
-        .saturating_add(plan.dynamic_bound_peak_bytes)
-        .saturating_add(non_pinned_persistent)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes)
-        .saturating_add(rank_collective)
-}
 
 /// Compute exact live free VRAM headroom (bytes) required before invoking a construction
 /// purely from its Stage-2 [`DevicePrepPlan`], selected [`varena::ExecutionRegime`], and
