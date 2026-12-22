@@ -7422,10 +7422,11 @@ fn case_13_host_author_session_qwen_int8(
     .map_err(|e| format!("qwen_int8 graph capture failed: {e}"))?;
     let misses_at_ready = host.session().plan_cache_misses();
     let hits_at_ready = host.session().plan_cache_hits();
-    let dev_allocs_at_ready = host.session().stats().total_device_allocations;
+    let arena_bytes_at_ready = host.session().backend().allocated_arena_bytes();
     let captures_after_cap = host.session().stats().cuda_graph_captures;
 
-    // Steady-state CUDA Graph replay on CHANGED input `x_rep` (0 compiles, 0 allocs, replays > 0!).
+    // Steady-state CUDA Graph replay on CHANGED input `x_rep` (0 compiles, 0 post-Ready allocs,
+    // 0 arena reallocs, 0 weight re-uploads, replays > 0!).
     let got_rep = with_request(&mut host, |req| {
         block_on(author_prelude_pkg::run_qwen_block_request(
             req, x_rep_ht, pos_ht, dims,
@@ -7433,11 +7434,8 @@ fn case_13_host_author_session_qwen_int8(
     })
     .map_err(|e| format!("qwen_int8 graph replay failed: {e}"))?;
     let allocs_after_ready = host.session().backend().allocations_since_ready();
-    let dev_allocs_delta = host
-        .session()
-        .stats()
-        .total_device_allocations
-        .saturating_sub(dev_allocs_at_ready);
+    let arena_bytes_after_rep = host.session().backend().allocated_arena_bytes();
+    let pinned_uploaded_on_replay = host.session().stats().pinned_bytes_uploaded_last_run;
     let compiles_after_ready = host
         .session()
         .plan_cache_misses()
@@ -7481,9 +7479,12 @@ fn case_13_host_author_session_qwen_int8(
             "qwen_int8 recompiled after Ready: compiles_after_ready={compiles_after_ready}, replay_hits={plan_hits_replay}"
         ));
     }
-    if allocs_after_ready != 0 || dev_allocs_delta != 0 {
+    if allocs_after_ready != 0
+        || arena_bytes_after_rep != arena_bytes_at_ready
+        || pinned_uploaded_on_replay != 0
+    {
         return Err(format!(
-            "qwen_int8 allocated after Ready: stream_allocs={allocs_after_ready}, dev_allocs_delta={dev_allocs_delta}"
+            "qwen_int8 allocated/re-uploaded after Ready: stream_allocs={allocs_after_ready}, arena={arena_bytes_at_ready}->{arena_bytes_after_rep}, replay_h2d={pinned_uploaded_on_replay}"
         ));
     }
 
@@ -7542,7 +7543,7 @@ fn case_13_host_author_session_qwen_int8(
         captures: st.cuda_graph_captures,
         replays: st.cuda_graph_replays,
         compiles_after_ready,
-        allocations_since_ready: allocs_after_ready.max(dev_allocs_delta),
+        allocations_since_ready: allocs_after_ready,
         open_refusals,
         detail: serde_json::json!({
             "seq": dims.seq,
