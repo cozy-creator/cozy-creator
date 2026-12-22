@@ -31,9 +31,11 @@ pub mod author;
 pub mod exec;
 pub mod toolkit;
 pub use author::{
-    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
-    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
-    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
+    AuthorError, AuthorResult, ComputeHost, ContractBuilder, ContractWeight, DiffusionRunConfig,
+    FitMismatch, FitReport, LocalComputeHost, MemoryWeightResolver, Net, Request, RequestSpec,
+    Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
+    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
+    derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{
     CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,

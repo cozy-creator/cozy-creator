@@ -14,10 +14,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod contract;
 pub mod net;
 pub mod pipeline;
 pub mod tiling;
 
+pub use contract::{
+    ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
+    WeightContract, check_header_fit, check_lora_fit, default_quantizable,
+    derive_weight_contract_from_graphs,
+};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
