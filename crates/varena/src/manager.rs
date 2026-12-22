@@ -2491,6 +2491,45 @@ impl GpuMemoryManager {
         Ok(freed)
     }
 
+    /// Wait directly on pending stream-fenced `PersistentPool` retirements strictly off-lock and
+    /// unmap their completed slabs WITHOUT running Rung 2 weight eviction or Rung 3 scratch /
+    /// warm-cache hooks (preserving sibling models' scratch arenas, cuDNN workspaces, and VAE
+    /// caches).
+    ///
+    /// Never calls `ctx_synchronize()`. Any fence error permanently quarantines the affected slab,
+    /// poisons the manager, and propagates `Err(...)` (`var-045`).
+    pub fn sync_pending_persistent_fences(&self) -> Result<usize> {
+        self.check_not_poisoned()?;
+        if self.is_capturing_for_stream_opt(None) {
+            return Err(Error::CaptureMap { requested_bytes: 0 });
+        }
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena sync_pending_persistent_fences inside ReclaimHook is forbidden",
+            ));
+        }
+        let excluded_streams = self.capturing_stream_set();
+        let (mut freed, poll_err) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (pool_freed, err) = self.poll_persistent_locked(&mut st, &excluded_streams);
+            if pool_freed > 0 {
+                self.account_persistent_sub(pool_freed);
+            }
+            (pool_freed, err)
+        };
+        if let Some(err) = poll_err {
+            self.mark_poisoned(&err);
+            return Err(err);
+        }
+        let synced = self.sync_pending_persistent_off_lock(usize::MAX, &excluded_streams)?;
+        freed = freed.saturating_add(synced);
+        if freed > 0 {
+            self.reclaimed_bytes
+                .fetch_add(freed as u64, Ordering::Relaxed);
+        }
+        Ok(freed)
+    }
+
     /// **ONE cost-ordered 4-rung `reclaim()` ladder** for `target_bytes`:
     /// - **Rung 1 (`Rung1ZeroCost`)**: non-blocking poll of already-completed `PersistentPool`
     ///   slabs & `WeightRegion` fences + `HookPriority::ZeroCost` hooks (`cuDeviceGraphMemTrim`).
@@ -2858,15 +2897,11 @@ impl GpuMemoryManager {
         Ok(freed)
     }
 
-    fn run_rung4_fence_wait_and_retry(
+    fn sync_pending_persistent_off_lock(
         &self,
         target_bytes: usize,
-        protect: ReclaimProtect,
         excluded_streams: &HashSet<u64>,
-        requestor: Option<ReclaimRequestor>,
-    ) -> Result<(usize, usize)> {
-        let mut freed = 0usize;
-        let mut evicted = 0usize;
+    ) -> Result<usize> {
         let mut first_err: Option<Error> = None;
 
         // Step A (under lock): select pending PersistentPool retirements up to `target_bytes`
@@ -2906,7 +2941,6 @@ impl GpuMemoryManager {
         let (pool_freed, finish_err) = wait_guard.reconcile(&synced_ids, &failed_ids);
         if pool_freed > 0 {
             self.account_persistent_sub(pool_freed);
-            freed = freed.saturating_add(pool_freed);
         }
         if let Some(err) = finish_err {
             self.mark_poisoned(&err);
@@ -2918,6 +2952,18 @@ impl GpuMemoryManager {
         if let Some(err) = first_err {
             return Err(err);
         }
+        Ok(pool_freed)
+    }
+
+    fn run_rung4_fence_wait_and_retry(
+        &self,
+        target_bytes: usize,
+        protect: ReclaimProtect,
+        excluded_streams: &HashSet<u64>,
+        requestor: Option<ReclaimRequestor>,
+    ) -> Result<(usize, usize)> {
+        let mut freed = self.sync_pending_persistent_off_lock(target_bytes, excluded_streams)?;
+        let mut evicted = 0usize;
 
         // Step C: if still short, sync ONLY individual pending fences of candidate unpinned
         // WeightRegions (5-tier priority; allows last-resort emergency eviction of same-group

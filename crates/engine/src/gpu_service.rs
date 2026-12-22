@@ -649,6 +649,7 @@ impl Member {
 struct StandaloneWorker {
     env: String,
     generation: String,
+    start: usize,
     degree: u32,
     lease_incarnation: u64,
     started: bool,
@@ -2000,7 +2001,12 @@ impl Pool {
     }
 
     fn refresh_nvml_free_after_standalone_evict(&self, ordinal: usize) {
-        let Some(fresh_free) = self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()) else {
+        let Some(fresh_free) = self
+            .devices
+            .get(ordinal)
+            .and_then(|d| d.memory.as_ref())
+            .and_then(|m| m.fresh_free())
+        else {
             return;
         };
         let Some(occ) = self.scheduler.gpu_occupancy().into_iter().find(|o| {
@@ -2008,19 +2014,9 @@ impl Pool {
         }) else {
             return;
         };
-        let ov = self.scheduler.gpu_status_overlays().remove(&occ.gpu).unwrap_or_default();
-        let resident_models = ov.warm_models.into_iter().map(|construction| executor_api::ResidentModel {
-            construction, gpu: ordinal as u32, tier: executor_api::ResidencyTier::Gpu,
-            needs_load: false,
-        }).collect();
-        self.scheduler.residency_report(occ.gpu.clone(), occ.worker_incarnation, executor_api::GpuResidency {
-            gpu: occ.gpu, local_ordinal: ordinal as u32, worker_incarnation: occ.worker_incarnation,
-            nvml_free_bytes: fresh_free, varena_reclaimable_bytes: ov.varena_reclaimable_bytes,
-            varena_pinned_bytes: ov.varena_pinned_bytes, nccl_comm_bytes: ov.nccl_comm_bytes,
-            host_ram_used_bytes: ov.host_ram_used_bytes, resident_models,
-        });
+        self.scheduler
+            .update_nvml_free(occ.gpu, occ.worker_incarnation, fresh_free);
     }
-
     fn mark_permanent_gpus_active(&self, gpus: &[PhysicalGpuId]) -> PermanentGpuGuard {
         let mut active = self.active_permanent_gpus.lock().unwrap_or_else(|e| e.into_inner());
         for gpu in gpus { *active.entry(gpu.clone()).or_insert(0) += 1; }
@@ -2149,6 +2145,7 @@ impl Pool {
 
     fn terminate_standalone(&self, worker: StandaloneWorker) {
         let birth = worker.executor.birth.clone();
+        let (start, degree) = (worker.start, worker.degree);
         if let Err(error) = worker.executor.terminate() {
             tracing::warn!("ending standalone worker of {}: {error}", worker.env);
         }
@@ -2161,6 +2158,11 @@ impl Pool {
             .unwrap()
             .retain(|_, entry| entry.pid != Some(birth.pid));
         self.tenants.lock().unwrap().remove(&birth.pid);
+        if degree > 0 && !self.stopped.load(Ordering::Acquire) {
+            for ordinal in start..start.saturating_add(degree as usize) {
+                self.refresh_nvml_free_after_standalone_evict(ordinal);
+            }
+        }
         self.ledgers_exited();
         self.idle_changed();
     }
@@ -5402,9 +5404,6 @@ impl Pool {
         match res {
             Ok(mut post) => {
                 self.return_or_end_standalone(worker, !can_keep);
-                if !can_keep && degree > 0 {
-                    self.refresh_nvml_free_after_standalone_evict(start);
-                }
                 if let Some(g) = grant {
                     g.finish(true, "");
                 }
@@ -5421,6 +5420,11 @@ impl Pool {
                     .unwrap()
                     .retain(|_, entry| entry.owner != birth);
                 self.tenants.lock().unwrap().remove(&birth.pid);
+                if degree > 0 && !self.stopped.load(Ordering::Acquire) {
+                    for ordinal in start..start.saturating_add(degree as usize) {
+                        self.refresh_nvml_free_after_standalone_evict(ordinal);
+                    }
+                }
                 if let Some(g) = grant {
                     g.finish(false, error.to_string());
                 }
@@ -5545,6 +5549,7 @@ impl Pool {
         Ok(StandaloneWorker {
             env: plan.executor.clone(),
             generation: plan.generation.clone(),
+            start,
             degree,
             lease_incarnation,
             started: false,
@@ -6431,19 +6436,82 @@ impl Pool {
         }
     }
 
+    /// Refresh live NVML free-VRAM telemetry and wake `NodeScheduler` for every idle GPU after
+    /// `evict_idle()` completes (updating ONLY `nvml_free` and clearing stale reclaimable/warm
+    /// residency on confirmed evictions without overwriting newer worker residency reports).
+    fn refresh_idle_gpus_after_evict(&self, confirmed_gpus: &BTreeMap<PhysicalGpuId, Vec<String>>) {
+        for o in self.scheduler.gpu_occupancy() {
+            if o.out_of_service || o.busy || o.worker_incarnation == 0 {
+                continue;
+            }
+            let ord = o.ordinal as usize;
+            let was_confirmed = confirmed_gpus.contains_key(&o.gpu);
+            let fresh_free = self
+                .devices
+                .get(ord)
+                .and_then(|d| d.memory.as_ref())
+                .and_then(|m| m.fresh_free());
+            if fresh_free.is_some() || was_confirmed {
+                self.scheduler.refresh_idle_nvml_free(
+                    o.gpu,
+                    o.worker_incarnation,
+                    fresh_free,
+                    was_confirmed,
+                );
+            }
+        }
+    }
+
     /// Halts speculative load-ahead, releases idle constructions on permanent GPU workers, and
     /// terminates idle deviceless workers without disturbing active foreground runs.
     pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
         self.halt_all_ahead();
         let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed();
         let mut evicted_executors = confirmed_gpus.len() as u32;
-        for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service && !o.busy && confirmed_gpus.contains(&o.gpu)) {
-            if let Some(pid) = o.worker_pid {
-                if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) { entry.constructions.clear(); }
+        for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service) {
+            let Some(released) = confirmed_gpus.get(&o.gpu) else {
+                continue;
+            };
+            if !o.busy {
+                if let Some(pid) = o.worker_pid {
+                    if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
+                        entry.constructions.clear();
+                    }
+                }
+                self.levels.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
+                self.resident_accounting.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
+            } else {
+                // `Command::Release`'s `ResidencyReport` may have already woken `NodeScheduler`
+                // and dispatched a queued run onto this GPU before `evict_idle_workers_confirmed`
+                // returned; clear only confirmed-released constructions not actively `live`.
+                let live_set: BTreeSet<String> = o
+                    .worker_pid
+                    .and_then(|pid| {
+                        self.models
+                            .lock()
+                            .unwrap()
+                            .get(&pid)
+                            .map(|entry| entry.live.keys().cloned().collect())
+                    })
+                    .unwrap_or_default();
+                let to_remove: Vec<&String> =
+                    released.iter().filter(|c| !live_set.contains(*c)).collect();
+                if let Some(pid) = o.worker_pid {
+                    if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
+                        for c in &to_remove {
+                            entry.constructions.remove(c.as_str());
+                        }
+                    }
+                }
+                self.levels.lock().unwrap().retain(|key, _| {
+                    !(key.start == o.ordinal as usize
+                        && to_remove.iter().any(|c| *c == &key.construction))
+                });
+                self.resident_accounting.lock().unwrap().retain(|key, _| {
+                    !(key.start == o.ordinal as usize
+                        && to_remove.iter().any(|c| *c == &key.construction))
+                });
             }
-            self.levels.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
-            self.resident_accounting.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
-            if o.worker_incarnation > 0 { self.scheduler.update_warm_models(o.gpu, o.worker_incarnation, Vec::new()); }
         }
         let victims: Vec<StandaloneWorker> =
             self.deviceless.lock().unwrap().drain(..).collect();
@@ -6451,6 +6519,7 @@ impl Pool {
             self.terminate_standalone(worker);
             evicted_executors = evicted_executors.saturating_add(1);
         }
+        self.refresh_idle_gpus_after_evict(&confirmed_gpus);
         let active_runs: BTreeSet<RunKey> = self
             .scheduler
             .gpu_occupancy()

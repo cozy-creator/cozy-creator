@@ -44,6 +44,16 @@ impl Gpu {
         free.map(|free| free.saturating_sub(self.absent))
     }
 
+    /// Fresh driver free-memory probe bypassing the 1 s `nvml-sampler` cache for explicit
+    /// post-eviction scheduler refreshes; falls back to cached `free()` if direct open fails.
+    pub(crate) fn fresh_free(&self) -> Option<u64> {
+        platform::gpu::Device::open(&self.uuid)
+            .and_then(|gpu| gpu.free())
+            .ok()
+            .map(|free| free.saturating_sub(self.absent))
+            .or_else(|| self.free())
+    }
+
     /// Driver-attributed process usage. Missing pid accounting is unknown, not zero.
     /// Reads exclusively from the non-blocking background NVML snapshot cache when monitored so
     /// `/v1/status` can never block in the NVIDIA kernel driver (`cl-1435`).
