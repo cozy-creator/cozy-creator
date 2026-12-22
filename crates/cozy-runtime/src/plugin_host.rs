@@ -525,7 +525,7 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
 pub(crate) struct DeclaredTransformer {
     spec: &'static ModelSpec,
     load: TransformerLoader,
-    component: &'static str,
+    components: Vec<&'static str>,
 }
 
 impl DeclaredTransformer {
@@ -561,26 +561,29 @@ impl DeclaredTransformer {
                     required_by = Some((spec.id, entry.name));
                 }
                 let direct = direct_slots.iter().find(|s| s.name == name);
-                let component = if let Some(slot) = direct {
-                    slot.primary_transformer_component()?
+                let components = if let Some(slot) = direct {
+                    vec![slot.primary_transformer_component()?]
                 } else {
                     let mut promoted = promoted_slots.filter(|slot| slot.name == name);
                     let first = promoted.next()?;
-                    let component = first.primary_transformer_component()?;
-                    if !promoted.all(|slot| {
-                        slot.class == first.class
-                            && slot.primary_transformer_component() == Some(component)
-                    }) {
-                        return None;
+                    let mut cands = vec![first.primary_transformer_component()?];
+                    for slot in promoted {
+                        if slot.class != first.class {
+                            return None;
+                        }
+                        let comp = slot.primary_transformer_component()?;
+                        if !cands.contains(&comp) {
+                            cands.push(comp);
+                        }
                     }
-                    component
+                    cands
                 };
                 Some((
                     index,
                     Self {
                         spec,
                         load,
-                        component,
+                        components,
                     },
                 ))
             })
@@ -618,16 +621,35 @@ impl DeclaredTransformer {
         header: &Header,
         components: &[String],
     ) -> Result<ResolvedCheckpoint> {
-        if !components.is_empty() && !components.iter().any(|c| c == self.component) {
+        let selected = self
+            .components
+            .iter()
+            .copied()
+            .find(|&cand| {
+                (components.is_empty() || components.iter().any(|c| c == cand))
+                    && header.component(cand).is_some()
+            });
+        let Some(comp_name) = selected else {
+            let any_selected = components.is_empty()
+                || self
+                    .components
+                    .iter()
+                    .any(|&cand| components.iter().any(|c| c == cand));
+            if !any_selected {
+                return Err(Error::Weights(format!(
+                    "{} requires component one of {:?} but the binding selected {:?}",
+                    self.spec.id, self.components, components
+                )));
+            }
             return Err(Error::Weights(format!(
-                "{} requires component {} but the binding selected {:?}",
-                self.spec.id, self.component, components
+                "{} requires component one of {:?}",
+                self.spec.id, self.components
             )));
-        }
-        let component = header.component(self.component).ok_or_else(|| {
+        };
+        let component = header.component(comp_name).ok_or_else(|| {
             Error::Weights(format!(
                 "{} requires component {}",
-                self.spec.id, self.component
+                self.spec.id, comp_name
             ))
         })?;
         let model = (self.load)(component)?;
@@ -636,7 +658,7 @@ impl DeclaredTransformer {
                 "package {} requires {} {}, resolved {} {}",
                 self.spec.id,
                 self.spec.family,
-                self.component,
+                comp_name,
                 model.family(),
                 model.component_name()
             )));

@@ -714,8 +714,6 @@ impl LazySteppeUpscaler {
 /// `CheckpointWeightStore` (0 bytes GPU VRAM at mount; ZERO `dit_host`/`aux_host` split!).
 pub(crate) struct H3VideoSessionMeta {
     pub model_cfg: MinimaxH3Config,
-    pub trunk_name: String,
-    pub effective_trunk: MinimaxH3Variant,
     pub fallback_variant: String,
     pub outlier_key_blocks: Vec<bool>,
     pub video_enc_cfg: H3VaeEncoderConfig,
@@ -761,7 +759,7 @@ pub(crate) fn mount_h3_video_slots(
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         ModelError::Weights("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
     })?;
-    let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
+    let (trunk_name, _effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
     let (vae_ck, vae_comp_name, audio_vae_ck) =
         resolve_minimax_h3_vaes(&checkpoints, require_audio_vae)?;
     if let Some(ck) = audio_vae_ck {
@@ -868,8 +866,6 @@ pub(crate) fn mount_h3_video_slots(
         H3_VIDEO_META_RESOURCE_KEY.to_owned(),
         Arc::new(H3VideoSessionMeta {
             model_cfg: cfg,
-            trunk_name: trunk_name.to_owned(),
-            effective_trunk,
             fallback_variant,
             outlier_key_blocks,
             video_enc_cfg: H3VaeEncoderConfig::canonical(),

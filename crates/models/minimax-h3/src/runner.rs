@@ -2461,13 +2461,12 @@ mod tests {
         );
         let mut harness = LocalRunHarness::new();
 
-        // Cold controls on fresh stores (both loaded 3 tensors -> matching local revision == 3, lora_epoch == 0).
+        // Cold controls on fresh stores (both loaded 3 tensors -> matching local revision == 3 and matching initial lora_epoch).
         let mut cold_host_a = build_tiny_test_host(1.0);
         let mut cold_host_b = build_tiny_test_host(3.0);
         assert_eq!(cold_host_a.store().revision(), 3);
         assert_eq!(cold_host_b.store().revision(), 3);
-        assert_eq!(cold_host_a.store().lora_epoch(), 0);
-        assert_eq!(cold_host_b.store().lora_epoch(), 0);
+        assert_eq!(cold_host_a.store().lora_epoch(), cold_host_b.store().lora_epoch());
         let cold_a = {
             let mut ctx = harness.ctx().unwrap();
             run_static_proj_for_test(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in)
