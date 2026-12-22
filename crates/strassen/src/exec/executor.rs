@@ -806,8 +806,15 @@ impl OomStepDownRunner {
             .iter()
             .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
             .collect();
-        let (out, receipt) =
-            Self::run_inner(graph, ladder, backend, &bound_inputs, &BTreeMap::new(), false)?;
+        let (out, receipt) = Self::run_inner(
+            graph,
+            ladder,
+            backend,
+            &bound_inputs,
+            &BTreeMap::new(),
+            false,
+            false,
+        )?;
         Ok((
             ExecOutput {
                 outputs: out.host_outputs,
@@ -829,7 +836,7 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        Self::run_inner(graph, ladder, backend, inputs, output_bindings, true)
+        Self::run_inner(graph, ladder, backend, inputs, output_bindings, true, true)
     }
 
     fn run_inner<B: ExecBackend>(
@@ -839,6 +846,7 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
+        keep_pinned_on_non_oom: bool,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
@@ -880,7 +888,11 @@ impl OomStepDownRunner {
                     backend.drain_and_release_ephemeral();
                 }
                 Err(non_oom) => {
-                    backend.drain_ephemeral_keep_pinned();
+                    if keep_pinned_on_non_oom {
+                        backend.drain_ephemeral_keep_pinned();
+                    } else {
+                        backend.drain_and_release_ephemeral();
+                    }
                     return Err(non_oom);
                 }
             }

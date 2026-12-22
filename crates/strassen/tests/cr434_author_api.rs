@@ -126,7 +126,7 @@ mod sample_pkg {
             .await?;
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
         let noise = req.noise(&noise_spec)?;
-        let grid = Grid::flow_match_shifted(input.steps as usize, cfg.shift)?;
+        let grid = Grid::flow_match_shifted(input.steps as usize, f64::from(cfg.shift))?;
         let sampler = Sampler::new(SamplerKind::Euler, grid)?;
         let latent = req.sample(noise, &sampler, &text.hidden, forward).await?;
         let pixels = req
