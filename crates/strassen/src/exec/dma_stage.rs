@@ -89,7 +89,8 @@ fn check_dma_cancel(cancel: Option<&AtomicBool>) -> Result<(), ExecError> {
     Ok(())
 }
 
-trait DmaRingBackend {
+#[doc(hidden)]
+pub trait DmaRingBackend {
     type Dst: ?Sized;
     type Stream: Copy;
     type Slot: AsMut<[u8]>;
@@ -135,7 +136,8 @@ enum SlotState<B: DmaRingBackend> {
     },
 }
 
-struct DmaRingCore<B: DmaRingBackend> {
+#[doc(hidden)]
+pub struct DmaRingCore<B: DmaRingBackend> {
     backend: B,
     budget: Arc<varena::PinnedHostBudget>,
     config: PinnedDmaConfig,
@@ -147,7 +149,8 @@ struct DmaRingCore<B: DmaRingBackend> {
 }
 
 impl<B: DmaRingBackend> DmaRingCore<B> {
-    fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
+    #[doc(hidden)]
+    pub fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
         Self {
             backend,
             budget,
@@ -299,7 +302,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         }
     }
 
-    fn upload_bytes(
+    #[doc(hidden)]
+    pub fn upload_bytes(
         &mut self,
         dst: &B::Dst,
         dst_off: usize,
@@ -387,7 +391,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
     /// Order `compute_stream` behind EVERY currently in-flight transfer (in launch order),
     /// independent of slot indices so a failed later launch never drops an earlier fence
     /// (`cr-444` P0-3).
-    fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
+    #[doc(hidden)]
+    pub fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
         let mut pending: Vec<(u64, &B::Transfer)> = self
             .slots
             .iter()
@@ -405,7 +410,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         Ok(())
     }
 
-    fn drain(&mut self) -> Result<(), ExecError> {
+    #[doc(hidden)]
+    pub fn drain(&mut self) -> Result<(), ExecError> {
         let mut first_err = None;
         let mut idx = 0usize;
         while idx < self.slots.len() {
@@ -427,6 +433,18 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn telemetry(&self) -> DmaUploadTelemetry {
+        self.telemetry
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn active_ring_bytes(&self) -> usize {
+        self.active_ring_bytes
     }
 }
 

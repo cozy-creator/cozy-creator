@@ -45,8 +45,9 @@ pub use author::{
     Request, RequestSpec, Rng, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows, Sampler,
     SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec, Step, StepInfo, TargetInfo, Tiled2dConfig,
     Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta, WeightResolver,
-    WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
-    derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
+    WeightSlot, check_header_fit, check_lora_fit, checked_max_abs_diff_f32,
+    checked_max_abs_diff_tensors, default_quantizable, derive_weight_contract_from_graphs,
+    run_diffusion_loop, run_tiled_2d,
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;

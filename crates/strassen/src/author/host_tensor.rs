@@ -332,3 +332,64 @@ pub fn decode_graph_outputs(graph: &OpGraph, out: &ExecOutput) -> AuthorResult<V
         })
         .collect()
 }
+
+/// Checked elementwise maximum absolute difference between two `f32` slices (`cr-444` Standards #5).
+///
+/// Delegates to [`crate::exec::metric::checked_max_abs_diff_f32`], rejecting mismatched lengths
+/// and any non-finite operand (`NaN`, `+Inf`, `-Inf`) or non-finite difference loudly with a typed
+/// [`AuthorError`] instead of letting `f32::max` ignore `NaN`.
+pub fn checked_max_abs_diff_f32(lhs: &[f32], rhs: &[f32]) -> AuthorResult<f32> {
+    crate::exec::metric::checked_max_abs_diff_f32(lhs, rhs).map_err(|detail| {
+        if detail.starts_with("length mismatch") {
+            bad_shape("checked_max_abs_diff_f32", detail)
+        } else {
+            bad_op("checked_max_abs_diff_f32", detail)
+        }
+    })
+}
+
+/// Checked maximum absolute difference between two [`HostTensor`]s (`cr-444` Standards #5).
+///
+/// Requires identical logical shape, dtype, layout, and byte length, and rejects any non-finite
+/// element (`NaN`, `+Inf`, `-Inf`) loudly with a typed [`AuthorError`].
+pub fn checked_max_abs_diff_tensors(lhs: &HostTensor, rhs: &HostTensor) -> AuthorResult<f32> {
+    if lhs.shape() != rhs.shape() {
+        return Err(bad_shape(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "shape mismatch: lhs={:?} vs rhs={:?}",
+                lhs.shape(),
+                rhs.shape()
+            ),
+        ));
+    }
+    if lhs.dtype() != rhs.dtype() {
+        return Err(bad_op(
+            "checked_max_abs_diff_tensors",
+            format!("dtype mismatch: lhs={} vs rhs={}", lhs.dtype(), rhs.dtype()),
+        ));
+    }
+    if lhs.layout() != rhs.layout() {
+        return Err(bad_op(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "layout mismatch: lhs={:?} vs rhs={:?}",
+                lhs.layout(),
+                rhs.layout()
+            ),
+        ));
+    }
+    if lhs.byte_len() != rhs.byte_len() {
+        return Err(bad_shape(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "byte length mismatch: lhs={} B vs rhs={} B",
+                lhs.byte_len(),
+                rhs.byte_len()
+            ),
+        ));
+    }
+    let a = lhs.to_f32()?;
+    let b = rhs.to_f32()?;
+    checked_max_abs_diff_f32(&a, &b)
+}
