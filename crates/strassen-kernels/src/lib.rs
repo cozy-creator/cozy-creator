@@ -20,12 +20,14 @@ pub mod pins;
 pub mod plan_cache;
 pub mod telemetry;
 
+pub use abi::{
+    LoadedSidecarIdentity, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH, SidecarError,
+    SidecarIdentitySource, SidecarKernelCapability, SidecarManifest,
+    expected_arch_from_sidecar_filename, loaded_sidecar_identity, probe_sidecar_identity,
+    validate_and_load_kernel_table,
+};
 #[cfg(feature = "cuda")]
 pub use abi::{SidecarProbeInfo, probe_sidecar_abi, probe_sidecar_abi_version};
-pub use abi::{
-    LoadedSidecarIdentity, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH, SidecarIdentitySource,
-    expected_arch_from_sidecar_filename, loaded_sidecar_identity, probe_sidecar_identity,
-};
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
     TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,

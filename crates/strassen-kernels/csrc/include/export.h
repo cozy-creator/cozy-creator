@@ -14,4 +14,4 @@
 #define KERNEL_TABLE_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define SIDECAR_ABI_VERSION 3u
+#define SIDECAR_ABI_VERSION 4u

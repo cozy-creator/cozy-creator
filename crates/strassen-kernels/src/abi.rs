@@ -7,7 +7,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -30,8 +30,8 @@ pub enum SidecarIdentitySource {
 ///
 /// [`loaded_sidecar_identity`] ONLY ever returns [`SidecarIdentitySource::LoadedHandle`] entries
 /// with verified `schema_hash: Some(_)` and `built_sm: Some(_)`, recorded strictly AFTER digest
-/// verification, `dlopen`, `validate_sidecar_abi_version`, `validate_sidecar_schema_hash`,
-/// `validate_sidecar_built_target`, and `validate_required_slots` ALL succeed.
+/// verification, `dlopen`, `validate_and_load_kernel_table` (ABI version, struct size, schema
+/// hash, compiled target, required slots, and embedded capability manifest) ALL succeed.
 ///
 /// [`probe_sidecar_identity`] performs on-disk SHA-256 hashing only and ALWAYS returns
 /// [`SidecarIdentitySource::DiskProbe`] with `schema_hash: None` and `built_sm: None`.
@@ -62,7 +62,8 @@ pub fn loaded_sidecar_identity() -> Option<LoadedSidecarIdentity> {
     LOADED_SIDECAR_IDENTITY.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Typed pre-`dlopen` kernel sidecar verification failures (`cl-1446`).
+/// Typed kernel sidecar pre-`dlopen`, `kernel_table()`, and manifest verification failures
+/// (`cl-1446`, `cr-444` §9).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SidecarError {
     #[error(
@@ -91,6 +92,132 @@ pub enum SidecarError {
         path.display()
     )]
     UnknownArch { path: PathBuf },
+    #[error(
+        "sidecar {} is missing required `kernel_table` export (expected v{expected_abi_version}; sidecar_abi_mismatch)",
+        path.display()
+    )]
+    MissingKernelTableExport {
+        path: PathBuf,
+        expected_abi_version: u32,
+    },
+    #[error(
+        "sidecar {} returned null from `kernel_table()` (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    NullKernelTable { path: PathBuf },
+    #[error(
+        "sidecar ABI mismatch for {}: expected v{expected}, got v{actual} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    AbiVersionMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error(
+        "sidecar ABI struct_size mismatch for {}: expected {expected} bytes, got {actual} bytes (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    StructSizeMismatch {
+        path: PathBuf,
+        expected: usize,
+        actual: u32,
+    },
+    #[error(
+        "sidecar ABI schema_hash mismatch for {}: expected 0x{expected:016x}, got 0x{actual:016x} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    SchemaHashMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+    #[error(
+        "sidecar target OS mismatch for {}: expected os_code={expected}, got {actual} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    TargetOsMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error(
+        "sidecar {} reports unsupported compiled SM architecture sm_{built_sm} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    UnsupportedBuiltSm { path: PathBuf, built_sm: u32 },
+    #[error(
+        "sidecar SM architecture mismatch for {}: expected {} (sm_{}), got {} (sm_{}) (sidecar_abi_mismatch)",
+        path.display(),
+        expected.as_str(),
+        expected.sm_code(),
+        actual.as_str(),
+        actual.sm_code()
+    )]
+    SmArchMismatch {
+        path: PathBuf,
+        expected: crate::SmArch,
+        actual: crate::SmArch,
+    },
+    #[error(
+        "sidecar {} ({}) is missing required non-null kernel_table slots: {} (sidecar_abi_mismatch)",
+        path.display(),
+        arch.as_str(),
+        missing.join(", ")
+    )]
+    MissingRequiredSlots {
+        path: PathBuf,
+        arch: crate::SmArch,
+        missing: Vec<&'static str>,
+    },
+    #[error(
+        "sidecar {} kernel_table has null `manifest` pointer (expected StrassenKernelManifest; sidecar_abi_mismatch)",
+        path.display()
+    )]
+    MissingManifest { path: PathBuf },
+    #[error(
+        "sidecar manifest ABI mismatch for {}: expected v{expected}, got v{actual} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    ManifestAbiVersionMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error(
+        "sidecar manifest struct_size mismatch for {}: expected {expected} bytes, got {actual} bytes (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    ManifestStructSizeMismatch {
+        path: PathBuf,
+        expected: usize,
+        actual: u32,
+    },
+    #[error(
+        "sidecar manifest schema_hash mismatch for {}: expected 0x{expected:016x}, got 0x{actual:016x} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    ManifestSchemaHashMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+    #[error(
+        "sidecar manifest target mismatch for {}: table reports (sm_{table_sm}, os={table_os}), manifest reports (sm_{manifest_sm}, os={manifest_os}) (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    ManifestTargetMismatch {
+        path: PathBuf,
+        table_sm: u32,
+        table_os: u32,
+        manifest_sm: u32,
+        manifest_os: u32,
+    },
+    #[error(
+        "sidecar {} has invalid kernel manifest: {detail} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    InvalidManifest { path: PathBuf, detail: String },
 }
 
 impl From<SidecarError> for crate::Error {
@@ -113,11 +240,89 @@ pub type CuFunction = *mut c_void;
 
 include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 
-// Phase 1 zero-break cutover lock (`cr-440`): `strassen_kernels_abi.h` MUST preserve the exact
-// pre-cutover `SIDECAR_SCHEMA_HASH` from retired `kernels.toml` so published `kernel-blobs-*`
-// sidecars remain 100% compatible. Remove or update when Phase 2 intentionally prunes ABI slots.
-const _: () = assert!(SIDECAR_SCHEMA_HASH == 0x62b371fdd186e5fc);
+// Compile-time v4 C-ABI lock (`cr-440`, `cr-444` §9): `RawKernelTable` carries the embedded
+// `StrassenKernelManifest` pointer at offset 24 under the sole `kernel_table` export, producing
+// a non-zero schema hash distinct from the retired pre-manifest v3 hash (`0x62b371fdd186e5fc`).
+const _: () = assert!(SIDECAR_ABI_VERSION == 4);
+const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
+const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
 const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 253);
+
+/// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
+/// [`StrassenKernelManifestEntry`] (`cr-440`, `cr-444` §9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarKernelCapability {
+    pub name: String,
+    pub group: String,
+    pub precision: String,
+    pub supported_sms: Vec<String>,
+    pub domain: Vec<String>,
+    pub head_dims: Vec<i32>,
+    pub flags: u32,
+    pub max_spill_bytes: u32,
+}
+
+impl SidecarKernelCapability {
+    /// Whether this kernel slot is compiled and active in the loaded sidecar binary.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        (self.flags & STRASSEN_MANIFEST_FLAG_ACTIVE) != 0
+    }
+
+    /// Whether this kernel is compile-time optional (guarded by `STRASSEN_ENABLE_*` / `HAVE_*`).
+    #[inline]
+    pub const fn is_optional(&self) -> bool {
+        (self.flags & STRASSEN_MANIFEST_FLAG_OPTIONAL) != 0
+    }
+
+    /// Whether this kernel is a required symbol on its declared `(sm, os)` targets.
+    #[inline]
+    pub const fn is_required_symbol(&self) -> bool {
+        (self.flags & STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL) != 0
+    }
+
+    /// Whether this kernel declares support for `arch`.
+    pub fn supports_sm(&self, arch: crate::SmArch) -> bool {
+        let target = arch.as_str();
+        self.supported_sms.iter().any(|s| s == target)
+    }
+
+    /// Whether this kernel supports `head_dim` (`true` when no `head_dims` restriction is declared).
+    pub fn supports_head_dim(&self, head_dim: i32) -> bool {
+        self.head_dims.is_empty() || self.head_dims.contains(&head_dim)
+    }
+}
+
+/// Safe owned runtime capability manifest parsed from [`RawKernelTable::manifest`]
+/// (`cr-440`, `cr-444` §9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarManifest {
+    pub abi_version: u32,
+    pub schema_hash: u64,
+    pub built_sm: crate::SmArch,
+    pub built_os: u32,
+    pub kernel_count: u32,
+    pub active_kernel_count: u32,
+    pub kernels: Vec<SidecarKernelCapability>,
+}
+
+impl SidecarManifest {
+    /// Look up one declared kernel capability record by canonical C-ABI symbol name.
+    pub fn kernel(&self, name: &str) -> Option<&SidecarKernelCapability> {
+        self.kernels.iter().find(|k| k.name == name)
+    }
+
+    /// Return `true` iff `name` is present in the manifest and compiled active in this sidecar.
+    pub fn is_kernel_active(&self, name: &str) -> bool {
+        self.kernel(name)
+            .is_some_and(SidecarKernelCapability::is_active)
+    }
+
+    /// Iterate over all compiled active kernel entries reported by this sidecar.
+    pub fn active_kernels(&self) -> impl Iterator<Item = &SidecarKernelCapability> {
+        self.kernels.iter().filter(|k| k.is_active())
+    }
+}
 
 /// Single exported symbol per sidecar returning the static [`RawKernelTable`].
 pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
@@ -143,6 +348,7 @@ pub struct KernelSidecarBundle {
     built_sm: crate::SmArch,
     sha256: String,
     schema_hash: u64,
+    manifest: SidecarManifest,
     elementwise: Option<StrassenElementwiseBundle>,
     cudnn: Option<StrassenCudnnBundle>,
     ltx_ops: Option<StrassenLtxOpsBundle>,
@@ -155,104 +361,334 @@ pub struct KernelSidecarBundle {
 }
 
 /// Validate the required `kernel_table` ABI version reported by a loaded sidecar.
-#[cfg(any(feature = "cuda", test))]
-fn validate_sidecar_abi_version(version: Option<u32>, path: &Path) -> Result<u32> {
+fn validate_sidecar_abi_version(
+    version: Option<u32>,
+    path: &Path,
+) -> std::result::Result<u32, SidecarError> {
     match version {
         Some(v) if v == SIDECAR_ABI_VERSION => Ok(v),
-        Some(v) => Err(Error::Kernel(format!(
-            "sidecar ABI mismatch for {}: expected v{SIDECAR_ABI_VERSION}, got v{v}",
-            path.display()
-        ))),
-        None => Err(Error::Kernel(format!(
-            "sidecar {} is missing required `kernel_table` export (expected v{SIDECAR_ABI_VERSION})",
-            path.display()
-        ))),
+        Some(actual) => Err(SidecarError::AbiVersionMismatch {
+            path: path.to_path_buf(),
+            expected: SIDECAR_ABI_VERSION,
+            actual,
+        }),
+        None => Err(SidecarError::MissingKernelTableExport {
+            path: path.to_path_buf(),
+            expected_abi_version: SIDECAR_ABI_VERSION,
+        }),
     }
 }
 
 /// Validate the deterministic 64-bit FNV-1a schema hash reported by a loaded sidecar.
-#[cfg(any(feature = "cuda", test))]
-fn validate_sidecar_schema_hash(schema_hash: u64, path: &Path) -> Result<()> {
+fn validate_sidecar_schema_hash(
+    schema_hash: u64,
+    path: &Path,
+) -> std::result::Result<(), SidecarError> {
     if schema_hash == SIDECAR_SCHEMA_HASH {
         Ok(())
     } else {
-        Err(Error::Kernel(format!(
-            "sidecar ABI schema_hash mismatch for {}: expected 0x{SIDECAR_SCHEMA_HASH:016x}, got 0x{schema_hash:016x}",
-            path.display()
-        )))
+        Err(SidecarError::SchemaHashMismatch {
+            path: path.to_path_buf(),
+            expected: SIDECAR_SCHEMA_HASH,
+            actual: schema_hash,
+        })
     }
 }
 
 /// Validate the compiled `(built_sm, built_os)` header reported by a loaded sidecar.
-#[cfg(any(feature = "cuda", test))]
 fn validate_sidecar_built_target(
     built_sm: u32,
     built_os: u32,
     expected_arch: Option<crate::SmArch>,
     expected_is_windows: bool,
     path: &Path,
-) -> Result<crate::SmArch> {
+) -> std::result::Result<crate::SmArch, SidecarError> {
     let expected_os = if expected_is_windows {
         SIDECAR_TARGET_OS_WINDOWS
     } else {
         SIDECAR_TARGET_OS_LINUX
     };
     if built_os != expected_os {
-        return Err(Error::Kernel(format!(
-            "sidecar target OS mismatch for {}: expected os_code={expected_os}, got {built_os}",
-            path.display()
-        )));
+        return Err(SidecarError::TargetOsMismatch {
+            path: path.to_path_buf(),
+            expected: expected_os,
+            actual: built_os,
+        });
     }
     let Some(actual_arch) = crate::SmArch::from_sm_code(built_sm) else {
-        return Err(Error::Kernel(format!(
-            "sidecar {} reports unsupported compiled SM architecture sm_{built_sm}",
-            path.display()
-        )));
+        return Err(SidecarError::UnsupportedBuiltSm {
+            path: path.to_path_buf(),
+            built_sm,
+        });
     };
     if let Some(expected) = expected_arch
         && actual_arch != expected
     {
-        return Err(Error::Kernel(format!(
-            "sidecar SM architecture mismatch for {}: expected {} (sm_{}), got {} (sm_{built_sm})",
-            path.display(),
-            expected.as_str(),
-            expected.sm_code(),
-            actual_arch.as_str(),
-        )));
+        return Err(SidecarError::SmArchMismatch {
+            path: path.to_path_buf(),
+            expected,
+            actual: actual_arch,
+        });
     }
     Ok(actual_arch)
 }
 
-/// Resolve the single exported `kernel_table()` symbol from `lib`, validate its `abi_version`,
-/// `struct_size`, `schema_hash`, `(built_sm, built_os)`, and required non-null function slots,
-/// and copy the function-pointer table by value.
-#[cfg(feature = "cuda")]
-fn load_raw_kernel_table(
-    lib: &Library,
+fn parse_manifest_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_manifest_head_dims(
+    raw: &str,
+    kernel_name: &str,
+    path: &Path,
+) -> std::result::Result<Vec<i32>, SidecarError> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let dim = tok
+            .parse::<i32>()
+            .map_err(|e| SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!("kernel `{kernel_name}` has invalid head_dim `{tok}`: {e}"),
+            })?;
+        if dim <= 0 {
+            return Err(SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!("kernel `{kernel_name}` has non-positive head_dim `{dim}`"),
+            });
+        }
+        out.push(dim);
+    }
+    Ok(out)
+}
+
+/// Read a required NUL-terminated UTF-8 C string field from a [`StrassenKernelManifestEntry`].
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated C string that stays alive for
+/// the duration of this call.
+unsafe fn read_manifest_c_str(
+    ptr: *const c_char,
+    field: &str,
+    index: u32,
+    path: &Path,
+) -> std::result::Result<String, SidecarError> {
+    if ptr.is_null() {
+        return Err(SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!("manifest entry #{index} has null `{field}` pointer"),
+        });
+    }
+    // SAFETY: Caller guarantees non-null `ptr` points to a valid NUL-terminated C string.
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|e| SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!("manifest entry #{index} `{field}` is not valid UTF-8: {e}"),
+        })?;
+    Ok(s.to_owned())
+}
+
+/// Validate a [`StrassenKernelManifest`] pointer exposed through [`RawKernelTable::manifest`]
+/// and copy its capability records into an owned [`SidecarManifest`].
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to at least the 8-byte `(abi_version, struct_size)` prefix
+/// of a `StrassenKernelManifest`, and when those match, the full manifest struct, its
+/// `kernels[0..kernel_count]` array, and all non-null C string pointers inside each entry must
+/// remain valid for reads for the duration of this call.
+unsafe fn read_and_validate_manifest(
+    ptr: *const StrassenKernelManifest,
+    table: &RawKernelTable,
+    actual_arch: crate::SmArch,
+    built_os: u32,
+    path: &Path,
+) -> std::result::Result<SidecarManifest, SidecarError> {
+    const MAX_MANIFEST_KERNELS: u32 = 16_384;
+
+    if ptr.is_null() {
+        return Err(SidecarError::MissingManifest {
+            path: path.to_path_buf(),
+        });
+    }
+    // SAFETY: Caller guarantees non-null `ptr` is readable for at least `(abi_version, struct_size)`.
+    let (m_abi_version, m_struct_size) = unsafe {
+        (
+            std::ptr::addr_of!((*ptr).abi_version).read(),
+            std::ptr::addr_of!((*ptr).struct_size).read(),
+        )
+    };
+    if m_abi_version != SIDECAR_ABI_VERSION {
+        return Err(SidecarError::ManifestAbiVersionMismatch {
+            path: path.to_path_buf(),
+            expected: SIDECAR_ABI_VERSION,
+            actual: m_abi_version,
+        });
+    }
+    let expected_manifest_size = std::mem::size_of::<StrassenKernelManifest>();
+    if (m_struct_size as usize) != expected_manifest_size {
+        return Err(SidecarError::ManifestStructSizeMismatch {
+            path: path.to_path_buf(),
+            expected: expected_manifest_size,
+            actual: m_struct_size,
+        });
+    }
+    // SAFETY: `abi_version` and `struct_size` match `StrassenKernelManifest`.
+    let raw = unsafe { ptr.read() };
+    if raw.schema_hash != SIDECAR_SCHEMA_HASH {
+        return Err(SidecarError::ManifestSchemaHashMismatch {
+            path: path.to_path_buf(),
+            expected: SIDECAR_SCHEMA_HASH,
+            actual: raw.schema_hash,
+        });
+    }
+    if raw.built_sm != actual_arch.sm_code() || raw.built_os != built_os {
+        return Err(SidecarError::ManifestTargetMismatch {
+            path: path.to_path_buf(),
+            table_sm: actual_arch.sm_code(),
+            table_os: built_os,
+            manifest_sm: raw.built_sm,
+            manifest_os: raw.built_os,
+        });
+    }
+    if raw.kernel_count > MAX_MANIFEST_KERNELS {
+        return Err(SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!(
+                "kernel_count ({}) exceeds maximum supported manifest size ({MAX_MANIFEST_KERNELS})",
+                raw.kernel_count
+            ),
+        });
+    }
+    if raw.active_kernel_count > raw.kernel_count {
+        return Err(SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!(
+                "active_kernel_count ({}) exceeds kernel_count ({})",
+                raw.active_kernel_count, raw.kernel_count
+            ),
+        });
+    }
+    if raw.kernel_count > 0 && raw.kernels.is_null() {
+        return Err(SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!(
+                "kernel_count is {} but `kernels` array pointer is null",
+                raw.kernel_count
+            ),
+        });
+    }
+
+    let mut kernels = Vec::with_capacity(raw.kernel_count as usize);
+    let mut seen_names = std::collections::HashSet::with_capacity(raw.kernel_count as usize);
+    let mut observed_active = 0u32;
+    for idx in 0..raw.kernel_count {
+        // SAFETY: `raw.kernels` is non-null and caller guarantees `raw.kernel_count` contiguous
+        // `StrassenKernelManifestEntry` records are readable.
+        let entry = unsafe { raw.kernels.add(idx as usize).read() };
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let name = unsafe { read_manifest_c_str(entry.name, "name", idx, path) }?;
+        if name.is_empty() {
+            return Err(SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!("manifest entry #{idx} has empty kernel name"),
+            });
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!("duplicate manifest entry for kernel `{name}`"),
+            });
+        }
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let group = unsafe { read_manifest_c_str(entry.group, "group", idx, path) }?;
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let precision = unsafe { read_manifest_c_str(entry.precision, "precision", idx, path) }?;
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let sm_raw = unsafe { read_manifest_c_str(entry.sm, "sm", idx, path) }?;
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let domain_raw = unsafe { read_manifest_c_str(entry.domain, "domain", idx, path) }?;
+        // SAFETY: Caller guarantees non-null string fields are valid NUL-terminated C strings.
+        let head_dims_raw =
+            unsafe { read_manifest_c_str(entry.head_dims, "head_dims", idx, path) }?;
+        let head_dims = parse_manifest_head_dims(&head_dims_raw, &name, path)?;
+
+        let cap = SidecarKernelCapability {
+            name,
+            group,
+            precision,
+            supported_sms: parse_manifest_csv(&sm_raw),
+            domain: parse_manifest_csv(&domain_raw),
+            head_dims,
+            flags: entry.flags,
+            max_spill_bytes: entry.max_spill_bytes,
+        };
+        if cap.is_active() {
+            observed_active += 1;
+        }
+        if let Some(slot_non_null) = table.slot_is_present(&cap.name)
+            && cap.is_active() != slot_non_null
+        {
+            return Err(SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "manifest/slot mismatch for `{}`: manifest active={}, table slot non-null={}",
+                    cap.name,
+                    cap.is_active(),
+                    slot_non_null
+                ),
+            });
+        }
+        kernels.push(cap);
+    }
+
+    if observed_active != raw.active_kernel_count {
+        return Err(SidecarError::InvalidManifest {
+            path: path.to_path_buf(),
+            detail: format!(
+                "active_kernel_count mismatch: header reports {}, entries have {observed_active} active",
+                raw.active_kernel_count
+            ),
+        });
+    }
+
+    Ok(SidecarManifest {
+        abi_version: raw.abi_version,
+        schema_hash: raw.schema_hash,
+        built_sm: actual_arch,
+        built_os: raw.built_os,
+        kernel_count: raw.kernel_count,
+        active_kernel_count: raw.active_kernel_count,
+        kernels,
+    })
+}
+
+/// Validate a raw versioned [`RawKernelTable`] pointer returned by a sidecar's sole
+/// `kernel_table()` export, verify its `abi_version`, `struct_size`, `schema_hash`,
+/// `(built_sm, built_os)`, required non-null function slots, and embedded
+/// [`StrassenKernelManifest`], and return `(RawKernelTable, SmArch, SidecarManifest)` or a
+/// typed [`SidecarError`].
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to at least the 8-byte `(abi_version, struct_size)` prefix
+/// of a `RawKernelTable`, and when those match the compiled ABI, the full `RawKernelTable` and
+/// any non-null `StrassenKernelManifest` / entry C strings referenced by it must remain valid for
+/// reads for the duration of this call.
+pub unsafe fn validate_and_load_kernel_table(
+    ptr: *const RawKernelTable,
     path: &Path,
     expected_arch: Option<crate::SmArch>,
-) -> Result<(RawKernelTable, crate::SmArch)> {
-    // SAFETY: `kernel_table` is the sole public `extern "C"` symbol exported by every
-    // `crates/strassen-kernels/` sidecar (`kernel_table.hpp`), returning a pointer to a static
-    // `KernelTable` struct whose 24-byte header is
-    // `(abi_version: u32, struct_size: u32, schema_hash: u64, built_sm: u32, built_os: u32)`.
-    let ptr = unsafe {
-        let Ok(func) = lib.get::<FnKernelTable>(b"kernel_table\0") else {
-            return Err(Error::Kernel(format!(
-                "sidecar {} is missing required `kernel_table` export (expected v{SIDECAR_ABI_VERSION})",
-                path.display()
-            )));
-        };
-        func()
-    };
+    expected_is_windows: bool,
+) -> std::result::Result<(RawKernelTable, crate::SmArch, SidecarManifest), SidecarError> {
     if ptr.is_null() {
-        return Err(Error::Kernel(format!(
-            "sidecar {} returned null from `kernel_table()`",
-            path.display()
-        )));
+        return Err(SidecarError::NullKernelTable {
+            path: path.to_path_buf(),
+        });
     }
-    // SAFETY: `ptr` is non-null and points to the static `KernelTable` header `(abi_version, struct_size)`
-    // in `lib`; we validate `abi_version` and `struct_size` before reading `schema_hash` or the full table.
+    // SAFETY: Caller guarantees non-null `ptr` is readable for at least `(abi_version, struct_size)`.
     let (abi_version, struct_size) = unsafe {
         (
             std::ptr::addr_of!((*ptr).abi_version).read(),
@@ -262,13 +698,15 @@ fn load_raw_kernel_table(
     validate_sidecar_abi_version(Some(abi_version), path)?;
     let expected_size = std::mem::size_of::<RawKernelTable>();
     if (struct_size as usize) != expected_size {
-        return Err(Error::Kernel(format!(
-            "sidecar ABI struct_size mismatch for {}: expected {expected_size} bytes, got {struct_size} bytes",
-            path.display()
-        )));
+        return Err(SidecarError::StructSizeMismatch {
+            path: path.to_path_buf(),
+            expected: expected_size,
+            actual: struct_size,
+        });
     }
-    // SAFETY: `abi_version == SIDECAR_ABI_VERSION` (v3+) and `struct_size == size_of::<RawKernelTable>()`,
-    // so `schema_hash`, `built_sm`, and `built_os` at offsets 8..24 are valid to read.
+    // SAFETY: `abi_version == SIDECAR_ABI_VERSION` (v4+) and
+    // `struct_size == size_of::<RawKernelTable>()`, so `schema_hash`, `built_sm`, and `built_os`
+    // at offsets 8..24 are valid to read.
     let (schema_hash, built_sm, built_os) = unsafe {
         (
             std::ptr::addr_of!((*ptr).schema_hash).read(),
@@ -277,19 +715,55 @@ fn load_raw_kernel_table(
         )
     };
     validate_sidecar_schema_hash(schema_hash, path)?;
-    let actual_arch =
-        validate_sidecar_built_target(built_sm, built_os, expected_arch, cfg!(windows), path)?;
+    let actual_arch = validate_sidecar_built_target(
+        built_sm,
+        built_os,
+        expected_arch,
+        expected_is_windows,
+        path,
+    )?;
     // SAFETY: `abi_version`, `struct_size`, `schema_hash`, and target `(built_sm, built_os)` all match.
     let table = unsafe { ptr.read() };
-    if let Err(missing) = table.validate_required_slots(Some(actual_arch), cfg!(windows)) {
-        return Err(Error::Kernel(format!(
-            "sidecar {} ({}) is missing required non-null kernel_table slots: {}",
-            path.display(),
-            actual_arch.as_str(),
-            missing.join(", ")
-        )));
+    if let Err(missing) = table.validate_required_slots(Some(actual_arch), expected_is_windows) {
+        return Err(SidecarError::MissingRequiredSlots {
+            path: path.to_path_buf(),
+            arch: actual_arch,
+            missing,
+        });
     }
-    Ok((table, actual_arch))
+    // SAFETY: Caller guarantees `table.manifest` and its referenced manifest entries/strings
+    // remain readable for the duration of this call when non-null.
+    let manifest =
+        unsafe { read_and_validate_manifest(table.manifest, &table, actual_arch, built_os, path) }?;
+    Ok((table, actual_arch, manifest))
+}
+
+/// Resolve the single exported `kernel_table()` symbol from `lib`, validate its `abi_version`,
+/// `struct_size`, `schema_hash`, `(built_sm, built_os)`, required non-null function slots, and
+/// embedded `manifest`, and return the validated table, compiled arch, and runtime capability
+/// manifest.
+#[cfg(feature = "cuda")]
+fn load_raw_kernel_table(
+    lib: &Library,
+    path: &Path,
+    expected_arch: Option<crate::SmArch>,
+) -> std::result::Result<(RawKernelTable, crate::SmArch, SidecarManifest), SidecarError> {
+    // SAFETY: `kernel_table` is the sole public `extern "C"` symbol exported by every
+    // `crates/strassen-kernels/` sidecar (`kernel_table.hpp`), returning a pointer to a static
+    // `KernelTable` struct whose 32-byte header is
+    // `(abi_version: u32, struct_size: u32, schema_hash: u64, built_sm: u32, built_os: u32, manifest: *const StrassenKernelManifest)`.
+    let ptr = unsafe {
+        let Ok(func) = lib.get::<FnKernelTable>(b"kernel_table\0") else {
+            return Err(SidecarError::MissingKernelTableExport {
+                path: path.to_path_buf(),
+                expected_abi_version: SIDECAR_ABI_VERSION,
+            });
+        };
+        func()
+    };
+    // SAFETY: `ptr` came from `kernel_table()` inside live `lib` and points to static data
+    // valid for the lifetime of `lib`.
+    unsafe { validate_and_load_kernel_table(ptr, path, expected_arch, cfg!(windows)) }
 }
 
 /// Parse the expected [`crate::SmArch`] encoded in a canonical Strassen kernel sidecar filename
@@ -319,7 +793,7 @@ pub fn expected_arch_from_sidecar_filename(path: &Path) -> Option<crate::SmArch>
     crate::SmArch::from_sm_code(sm_code)
 }
 
-/// Verified header metadata returned by [`probe_sidecar_abi`].
+/// Verified header and runtime capability metadata returned by [`probe_sidecar_abi`].
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarProbeInfo {
@@ -327,6 +801,7 @@ pub struct SidecarProbeInfo {
     pub schema_hash: u64,
     pub built_sm: crate::SmArch,
     pub sha256: String,
+    pub manifest: SidecarManifest,
 }
 
 #[cfg(feature = "cuda")]
@@ -372,8 +847,15 @@ pub fn probe_sidecar_abi(
     let (file, sha256) = open_and_hash_sidecar(path)?;
     let open_lib = dlopen_open_sidecar(file, path)?;
     let effective_expected = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
-    let (table, built_sm) = load_raw_kernel_table(&open_lib.lib, path, effective_expected)?;
-    Ok(SidecarProbeInfo { abi_version: table.abi_version, schema_hash: table.schema_hash, built_sm, sha256 })
+    let (table, built_sm, manifest) =
+        load_raw_kernel_table(&open_lib.lib, path, effective_expected)?;
+    Ok(SidecarProbeInfo {
+        abi_version: table.abi_version,
+        schema_hash: table.schema_hash,
+        built_sm,
+        sha256,
+        manifest,
+    })
 }
 
 /// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`.
@@ -494,7 +976,7 @@ impl KernelSidecarBundle {
             expected_sha_lookup,
         )?;
         let lib = dlopen_open_sidecar(file, path)?;
-        let (table, built_sm) = load_raw_kernel_table(&lib.lib, path, effective_expected)?;
+        let (table, built_sm, manifest) = load_raw_kernel_table(&lib.lib, path, effective_expected)?;
         *LOADED_SIDECAR_IDENTITY
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(LoadedSidecarIdentity {
@@ -509,6 +991,7 @@ impl KernelSidecarBundle {
             built_sm,
             sha256: actual_sha,
             schema_hash: table.schema_hash,
+            manifest,
             elementwise: StrassenElementwiseBundle::try_from_table(&table),
             cudnn: StrassenCudnnBundle::try_from_table(&table),
             ltx_ops: StrassenLtxOpsBundle::try_from_table(&table),
@@ -537,6 +1020,20 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn schema_hash(&self) -> u64 {
         self.schema_hash
+    }
+
+    /// Self-reporting capability manifest discovered from `kernel_table()->manifest`
+    /// (`cr-440`, `cr-444` §9).
+    #[inline]
+    pub fn manifest(&self) -> &SidecarManifest {
+        &self.manifest
+    }
+
+    /// Return `true` iff the loaded sidecar's runtime capability manifest reports `kernel_name`
+    /// as compiled and active.
+    #[inline]
+    pub fn manifest_has_active_kernel(&self, kernel_name: &str) -> bool {
+        self.manifest.is_kernel_active(kernel_name)
     }
 
     /// Auto-discover and open the OS-appropriate per-SM kernel sidecar library for `arch`.
@@ -979,18 +1476,22 @@ mod tests {
     static LOADED_IDENTITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn compile_mock_sidecar_so(
+    #[allow(clippy::too_many_arguments)]
+    fn compile_mock_sidecar_so_ex(
         dir: &Path,
         stem: &str,
         filename: &str,
+        abi_version: u32,
+        struct_size: usize,
         built_sm: u32,
         schema_hash: u64,
         populate_slots: bool,
+        null_manifest: bool,
+        manifest_schema_hash: u64,
     ) -> PathBuf {
         let src = dir.join(format!("{stem}.c"));
         let out = dir.join(filename);
         let slot_count = KERNEL_TABLE_SLOT_COUNT;
-        let struct_size = size_of::<RawKernelTable>();
         let fill = if populate_slots {
             format!(
                 "for (unsigned i = 0; i < {slot_count}u; ++i) kTable.slots[i] = (void*)&dummy_fn;"
@@ -998,23 +1499,82 @@ mod tests {
         } else {
             String::new()
         };
+        let active_flag = if populate_slots {
+            STRASSEN_MANIFEST_FLAG_ACTIVE
+        } else {
+            0u32
+        };
+        let active_count = if populate_slots { 2u32 } else { 0u32 };
+        let manifest_init = if null_manifest {
+            "NULL"
+        } else {
+            "strassen_kernel_manifest()"
+        };
         let code = format!(
-            "#include <stdint.h>\n\
+            "#include <stddef.h>\n\
+#include <stdint.h>\n\
 static int dummy_fn(void) {{ return 0; }}\n\
-typedef struct {{ uint32_t abi_version; uint32_t struct_size; uint64_t schema_hash; uint32_t built_sm; uint32_t built_os; void* slots[{slot_count}]; }} FakeKernelTable;\n\
+typedef struct {{\n\
+    const char* name;\n\
+    const char* group;\n\
+    const char* precision;\n\
+    const char* sm;\n\
+    const char* domain;\n\
+    const char* head_dims;\n\
+    uint32_t flags;\n\
+    uint32_t max_spill_bytes;\n\
+}} FakeManifestEntry;\n\
+typedef struct {{\n\
+    uint32_t abi_version;\n\
+    uint32_t struct_size;\n\
+    uint64_t schema_hash;\n\
+    uint32_t built_sm;\n\
+    uint32_t built_os;\n\
+    uint32_t kernel_count;\n\
+    uint32_t active_kernel_count;\n\
+    const FakeManifestEntry* kernels;\n\
+}} FakeManifest;\n\
+typedef struct {{\n\
+    uint32_t abi_version;\n\
+    uint32_t struct_size;\n\
+    uint64_t schema_hash;\n\
+    uint32_t built_sm;\n\
+    uint32_t built_os;\n\
+    const FakeManifest* manifest;\n\
+    void* slots[{slot_count}];\n\
+}} FakeKernelTable;\n\
+static const FakeManifestEntry kEntries[] = {{\n\
+    {{ \"rms_norm_bf16\", \"elementwise\", \"ieee\", \"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121\", \"bf16\", \"\", {req_flags}u, 0u }},\n\
+    {{ \"attention_forward\", \"attn_sol\", \"ieee\", \"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121\", \"\", \"64,128,256\", {active_flag}u, 0u }},\n\
+}};\n\
+static const FakeManifest kManifest = {{\n\
+    {abi_version}u,\n\
+    (uint32_t)sizeof(FakeManifest),\n\
+    0x{manifest_schema_hash:016x}ULL,\n\
+    {built_sm}u,\n\
+    {os_code}u,\n\
+    2u,\n\
+    {active_count}u,\n\
+    kEntries,\n\
+}};\n\
+__attribute__((visibility(\"hidden\"))) const FakeManifest* strassen_kernel_manifest(void) {{ return &kManifest; }}\n\
 static FakeKernelTable kTable;\n\
 __attribute__((constructor)) static void init_table(void) {{\n\
-    kTable.abi_version = {abi}u; kTable.struct_size = {struct_size}u;\n\
+    kTable.abi_version = {abi_version}u; kTable.struct_size = {struct_size}u;\n\
     kTable.schema_hash = 0x{schema_hash:016x}ULL; kTable.built_sm = {built_sm}u; kTable.built_os = {os_code}u;\n\
+    kTable.manifest = {manifest_init};\n\
     {fill}\n\
 }}\n\
-const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
-            abi = SIDECAR_ABI_VERSION,
+__attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
+            req_flags = active_flag | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
             os_code = SIDECAR_TARGET_OS_LINUX,
         );
         std::fs::write(&src, code).expect("write mock sidecar C source");
+        let version_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("cmake/sidecar.map");
         let status = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
+            .args(["-shared", "-fPIC"])
+            .arg(format!("-Wl,--version-script={}", version_script.display()))
+            .arg("-o")
             .arg(&out)
             .arg(&src)
             .status()
@@ -1023,15 +1583,39 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         out
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn compile_mock_sidecar_so(
+        dir: &Path,
+        stem: &str,
+        filename: &str,
+        built_sm: u32,
+        schema_hash: u64,
+        populate_slots: bool,
+    ) -> PathBuf {
+        compile_mock_sidecar_so_ex(
+            dir,
+            stem,
+            filename,
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>(),
+            built_sm,
+            schema_hash,
+            populate_slots,
+            false,
+            schema_hash,
+        )
+    }
+
     #[test]
-    fn generated_kernel_table_and_abi_structs_match_v3_layout() {
-        assert_eq!(SIDECAR_ABI_VERSION, 3);
+    fn generated_kernel_table_and_abi_structs_match_v4_layout() {
+        assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
         assert_eq!(KERNEL_TABLE_SLOT_COUNT, 253);
         assert_eq!(
             size_of::<RawKernelTable>(),
-            24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
-            "RawKernelTable size must match C++20 KernelTable (24-byte header + N pointers)"
+            24 + size_of::<*const StrassenKernelManifest>()
+                + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
+            "RawKernelTable size must match C++20 KernelTable (32-byte header with manifest + N pointers)"
         );
         let empty = RawKernelTable::empty();
         assert_eq!(empty.abi_version, SIDECAR_ABI_VERSION);
@@ -1039,9 +1623,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         assert_eq!(empty.schema_hash, SIDECAR_SCHEMA_HASH);
         assert_eq!(empty.built_sm, 0);
         assert_eq!(empty.built_os, 0);
+        assert!(empty.manifest.is_null());
 
         #[cfg(target_pointer_width = "64")]
         {
+            assert_eq!(size_of::<StrassenKernelManifestEntry>(), 56);
+            assert_eq!(size_of::<StrassenKernelManifest>(), 40);
             assert_eq!(size_of::<CozyInt8Prologue>(), 56);
             assert_eq!(size_of::<StrassenLoraBakeDelta>(), 112);
             assert_eq!(size_of::<StrassenAttnDesc>(), 136);
@@ -1154,6 +1741,504 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         );
     }
 
+    #[test]
+    fn validate_and_load_kernel_table_discovers_capabilities_and_rejects_mismatches() {
+        unsafe extern "C" fn mock_slot() {}
+
+        let make_populated_table = |built_sm: u32,
+                                    built_os: u32,
+                                    manifest: *const StrassenKernelManifest|
+         -> RawKernelTable {
+            let mut table = RawKernelTable::empty();
+            table.built_sm = built_sm;
+            table.built_os = built_os;
+            table.manifest = manifest;
+            let header_bytes = 24 + size_of::<*const StrassenKernelManifest>();
+            debug_assert_eq!(
+                std::mem::offset_of!(RawKernelTable, adaln_layer_norm_bf16),
+                header_bytes
+            );
+            let dummy = mock_slot as *const c_void;
+            // SAFETY: `RawKernelTable` is `#[repr(C)]` and every field after `manifest`
+            // (`header_bytes`) is an `Option<unsafe extern "C" fn(...)>` with pointer layout;
+            // these sentinel pointers are strictly inspected for nullness and never invoked.
+            unsafe {
+                let slots = std::ptr::addr_of_mut!(table)
+                    .cast::<u8>()
+                    .add(header_bytes)
+                    .cast::<*const c_void>();
+                for i in 0..KERNEL_TABLE_SLOT_COUNT {
+                    slots.add(i).write(dummy);
+                }
+            }
+            table
+        };
+
+        let path = Path::new("/mock/libstrassen_kernels_sm89.so");
+        let entries = [
+            StrassenKernelManifestEntry {
+                name: c"rms_norm_bf16".as_ptr(),
+                group: c"elementwise".as_ptr(),
+                precision: c"ieee".as_ptr(),
+                sm: c"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121".as_ptr(),
+                domain: c"bf16".as_ptr(),
+                head_dims: c"".as_ptr(),
+                flags: STRASSEN_MANIFEST_FLAG_ACTIVE | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
+                max_spill_bytes: 0,
+            },
+            StrassenKernelManifestEntry {
+                name: c"attention_forward".as_ptr(),
+                group: c"attn_sol".as_ptr(),
+                precision: c"ieee".as_ptr(),
+                sm: c"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121".as_ptr(),
+                domain: c"".as_ptr(),
+                head_dims: c"64,128,256".as_ptr(),
+                flags: STRASSEN_MANIFEST_FLAG_ACTIVE,
+                max_spill_bytes: 0,
+            },
+            StrassenKernelManifestEntry {
+                name: c"gemm_int8_tma".as_ptr(),
+                group: c"quant".as_ptr(),
+                precision: c"cutlass".as_ptr(),
+                sm: c"sm90,sm100".as_ptr(),
+                domain: c"int8".as_ptr(),
+                head_dims: c"".as_ptr(),
+                flags: STRASSEN_MANIFEST_FLAG_OPTIONAL | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
+                max_spill_bytes: 0,
+            },
+        ];
+        let manifest = StrassenKernelManifest {
+            abi_version: SIDECAR_ABI_VERSION,
+            struct_size: size_of::<StrassenKernelManifest>() as u32,
+            schema_hash: SIDECAR_SCHEMA_HASH,
+            built_sm: 89,
+            built_os: SIDECAR_TARGET_OS_LINUX,
+            kernel_count: entries.len() as u32,
+            active_kernel_count: 2,
+            kernels: entries.as_ptr(),
+        };
+
+        // 1. Valid in-memory versioned table with optional `gemm_int8_tma` absent on sm89:
+        let mut valid_table = make_populated_table(89, SIDECAR_TARGET_OS_LINUX, &manifest);
+        valid_table.gemm_int8_tma = None;
+        // SAFETY: `valid_table`, `manifest`, and `entries` live on the stack for this call.
+        let (_loaded_table, arch, discovered) = unsafe {
+            validate_and_load_kernel_table(&valid_table, path, Some(crate::SmArch::Sm89), false)
+        }
+        .expect("valid versioned table must load and discover runtime capabilities");
+        assert_eq!(arch, crate::SmArch::Sm89);
+        assert_eq!(discovered.abi_version, SIDECAR_ABI_VERSION);
+        assert_eq!(discovered.schema_hash, SIDECAR_SCHEMA_HASH);
+        assert_eq!(discovered.built_sm, crate::SmArch::Sm89);
+        assert_eq!(discovered.built_os, SIDECAR_TARGET_OS_LINUX);
+        assert_eq!(discovered.kernel_count, 3);
+        assert_eq!(discovered.active_kernel_count, 2);
+        assert_eq!(discovered.active_kernels().count(), 2);
+        assert!(discovered.is_kernel_active("rms_norm_bf16"));
+        assert!(discovered.is_kernel_active("attention_forward"));
+        assert!(!discovered.is_kernel_active("gemm_int8_tma"));
+        let attn = discovered
+            .kernel("attention_forward")
+            .expect("attention_forward manifest entry");
+        assert_eq!(attn.group, "attn_sol");
+        assert_eq!(attn.precision, "ieee");
+        assert_eq!(attn.head_dims, vec![64, 128, 256]);
+        assert!(attn.supports_sm(crate::SmArch::Sm89));
+        assert!(attn.supports_head_dim(128));
+        assert!(!attn.supports_head_dim(96));
+        let tma = discovered
+            .kernel("gemm_int8_tma")
+            .expect("gemm_int8_tma manifest entry");
+        assert!(tma.is_optional());
+        assert!(!tma.is_active());
+        assert!(tma.supports_sm(crate::SmArch::Sm90));
+        assert!(!tma.supports_sm(crate::SmArch::Sm89));
+
+        // 2. Null table pointer -> typed SidecarError::NullKernelTable
+        // SAFETY: Null pointer is explicitly handled by `validate_and_load_kernel_table`.
+        let err = unsafe {
+            validate_and_load_kernel_table(std::ptr::null(), path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("null kernel_table pointer must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::NullKernelTable {
+                path: path.to_path_buf(),
+            }
+        );
+
+        // 3. Deliberately mismatched table schema_hash -> typed SidecarError::SchemaHashMismatch
+        let mut bad_hash = valid_table;
+        bad_hash.schema_hash ^= 0x1;
+        // SAFETY: `bad_hash` is a valid stack-allocated `RawKernelTable`.
+        let err = unsafe {
+            validate_and_load_kernel_table(&bad_hash, path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("mismatched schema_hash must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::SchemaHashMismatch {
+                path: path.to_path_buf(),
+                expected: SIDECAR_SCHEMA_HASH,
+                actual: SIDECAR_SCHEMA_HASH ^ 0x1,
+            }
+        );
+
+        // 4. Deliberately mismatched table abi_version -> typed SidecarError::AbiVersionMismatch
+        let mut bad_ver = valid_table;
+        bad_ver.abi_version = SIDECAR_ABI_VERSION - 1;
+        // SAFETY: `bad_ver` is a valid stack-allocated `RawKernelTable`.
+        let err = unsafe {
+            validate_and_load_kernel_table(&bad_ver, path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("mismatched abi_version must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::AbiVersionMismatch {
+                path: path.to_path_buf(),
+                expected: SIDECAR_ABI_VERSION,
+                actual: SIDECAR_ABI_VERSION - 1,
+            }
+        );
+
+        // 5. Deliberately mismatched table struct_size -> typed SidecarError::StructSizeMismatch
+        let mut bad_size = valid_table;
+        bad_size.struct_size -= 8;
+        // SAFETY: `bad_size` is a valid stack-allocated `RawKernelTable`.
+        let err = unsafe {
+            validate_and_load_kernel_table(&bad_size, path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("mismatched struct_size must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::StructSizeMismatch {
+                path: path.to_path_buf(),
+                expected: size_of::<RawKernelTable>(),
+                actual: (size_of::<RawKernelTable>() - 8) as u32,
+            }
+        );
+
+        // 6. Null manifest pointer -> typed SidecarError::MissingManifest
+        let mut null_manifest = valid_table;
+        null_manifest.manifest = std::ptr::null();
+        // SAFETY: `null_manifest` is a valid stack-allocated `RawKernelTable`.
+        let err = unsafe {
+            validate_and_load_kernel_table(&null_manifest, path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("null manifest pointer must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::MissingManifest {
+                path: path.to_path_buf(),
+            }
+        );
+
+        // 7. Mismatched manifest schema_hash / abi_version / struct_size / target
+        let mut bad_manifest = manifest;
+        bad_manifest.schema_hash ^= 0xdead;
+        let mut bad_manifest_table = valid_table;
+        bad_manifest_table.manifest = &bad_manifest;
+        // SAFETY: `bad_manifest_table` and `bad_manifest` live on the stack.
+        let err = unsafe {
+            validate_and_load_kernel_table(
+                &bad_manifest_table,
+                path,
+                Some(crate::SmArch::Sm89),
+                false,
+            )
+        }
+        .err()
+        .expect("mismatched manifest schema_hash must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::ManifestSchemaHashMismatch {
+                path: path.to_path_buf(),
+                expected: SIDECAR_SCHEMA_HASH,
+                actual: SIDECAR_SCHEMA_HASH ^ 0xdead,
+            }
+        );
+
+        let mut bad_manifest_ver = manifest;
+        bad_manifest_ver.abi_version = SIDECAR_ABI_VERSION + 1;
+        bad_manifest_table.manifest = &bad_manifest_ver;
+        // SAFETY: `bad_manifest_table` and `bad_manifest_ver` live on the stack.
+        let err = unsafe {
+            validate_and_load_kernel_table(
+                &bad_manifest_table,
+                path,
+                Some(crate::SmArch::Sm89),
+                false,
+            )
+        }
+        .err()
+        .expect("mismatched manifest abi_version must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::ManifestAbiVersionMismatch {
+                path: path.to_path_buf(),
+                expected: SIDECAR_ABI_VERSION,
+                actual: SIDECAR_ABI_VERSION + 1,
+            }
+        );
+
+        let mut bad_manifest_size = manifest;
+        bad_manifest_size.struct_size -= 4;
+        bad_manifest_table.manifest = &bad_manifest_size;
+        // SAFETY: `bad_manifest_table` and `bad_manifest_size` live on the stack.
+        let err = unsafe {
+            validate_and_load_kernel_table(
+                &bad_manifest_table,
+                path,
+                Some(crate::SmArch::Sm89),
+                false,
+            )
+        }
+        .err()
+        .expect("mismatched manifest struct_size must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::ManifestStructSizeMismatch {
+                path: path.to_path_buf(),
+                expected: size_of::<StrassenKernelManifest>(),
+                actual: (size_of::<StrassenKernelManifest>() - 4) as u32,
+            }
+        );
+
+        let mut bad_manifest_sm = manifest;
+        bad_manifest_sm.built_sm = 90;
+        bad_manifest_table.manifest = &bad_manifest_sm;
+        // SAFETY: `bad_manifest_table` and `bad_manifest_sm` live on the stack.
+        let err = unsafe {
+            validate_and_load_kernel_table(
+                &bad_manifest_table,
+                path,
+                Some(crate::SmArch::Sm89),
+                false,
+            )
+        }
+        .err()
+        .expect("mismatched manifest built_sm must be rejected");
+        assert_eq!(
+            err,
+            SidecarError::ManifestTargetMismatch {
+                path: path.to_path_buf(),
+                table_sm: 89,
+                table_os: SIDECAR_TARGET_OS_LINUX,
+                manifest_sm: 90,
+                manifest_os: SIDECAR_TARGET_OS_LINUX,
+            }
+        );
+
+        // 8. Manifest/slot disagreement (`gemm_int8_tma` slot non-null while manifest marks inactive)
+        let slot_disagree = make_populated_table(89, SIDECAR_TARGET_OS_LINUX, &manifest);
+        // SAFETY: `slot_disagree` and `manifest` live on the stack.
+        let err = unsafe {
+            validate_and_load_kernel_table(&slot_disagree, path, Some(crate::SmArch::Sm89), false)
+        }
+        .err()
+        .expect("manifest/slot disagreement must be rejected");
+        assert!(
+            matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_int8_tma")),
+            "expected InvalidManifest mentioning gemm_int8_tma, got: {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn dlopen_discovers_manifest_through_sole_kernel_table_export_and_rejects_mismatches() {
+        let _guard = LOADED_IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        // 1. Valid single-export sidecar linked with `cmake/sidecar.map`:
+        //    `strassen_kernel_manifest` is hidden (NOT exported); capabilities come strictly
+        //    through the sole `kernel_table` export.
+        let valid_so = compile_mock_sidecar_so(
+            dir.path(),
+            "manifest_valid_sm89",
+            "libstrassen_kernels_sm89.so",
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+        );
+        // SAFETY: Opening our freshly compiled test shared object to confirm single export.
+        let raw_lib = unsafe { Library::new(&valid_so) }.expect("dlopen valid mock sidecar");
+        // SAFETY: Verifying `strassen_kernel_manifest` is NOT publicly exported.
+        assert!(
+            unsafe {
+                raw_lib.get::<unsafe extern "C" fn() -> *const StrassenKernelManifest>(
+                    b"strassen_kernel_manifest\0",
+                )
+            }
+            .is_err(),
+            "strassen_kernel_manifest must stay hidden (sole public export is kernel_table)"
+        );
+        drop(raw_lib);
+
+        let probed = probe_sidecar_abi(&valid_so, Some(crate::SmArch::Sm89))
+            .expect("probe_sidecar_abi must discover runtime manifest");
+        assert_eq!(probed.manifest.built_sm, crate::SmArch::Sm89);
+        assert_eq!(probed.manifest.schema_hash, SIDECAR_SCHEMA_HASH);
+        assert_eq!(probed.manifest.kernel_count, 2);
+        assert_eq!(probed.manifest.active_kernel_count, 2);
+        assert!(probed.manifest.is_kernel_active("rms_norm_bf16"));
+        assert!(probed.manifest.is_kernel_active("attention_forward"));
+
+        let bundle = KernelSidecarBundle::load_for_arch(&valid_so, Some(crate::SmArch::Sm89))
+            .expect("KernelSidecarBundle::load_for_arch must succeed");
+        assert_eq!(bundle.manifest(), &probed.manifest);
+        assert!(bundle.manifest_has_active_kernel("rms_norm_bf16"));
+        assert_eq!(
+            bundle
+                .manifest()
+                .kernel("attention_forward")
+                .expect("attention_forward entry")
+                .head_dims,
+            vec![64, 128, 256]
+        );
+        drop(bundle);
+
+        // 2. Mismatched schema_hash, abi_version, struct_size, null manifest, and manifest hash
+        //    all fail closed with exact typed `SidecarError` variants through `load_raw_kernel_table`.
+        let bad_hash_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_bad_hash",
+            "bad_hash.so",
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>(),
+            89,
+            SIDECAR_SCHEMA_HASH ^ 0x55,
+            true,
+            false,
+            SIDECAR_SCHEMA_HASH ^ 0x55,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&bad_hash_so) }.expect("dlopen bad_hash.so");
+        let err = load_raw_kernel_table(&lib, &bad_hash_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("mismatched schema_hash .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::SchemaHashMismatch {
+                path: bad_hash_so,
+                expected: SIDECAR_SCHEMA_HASH,
+                actual: SIDECAR_SCHEMA_HASH ^ 0x55,
+            }
+        );
+        drop(lib);
+
+        let bad_ver_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_bad_ver",
+            "bad_ver.so",
+            SIDECAR_ABI_VERSION - 1,
+            size_of::<RawKernelTable>(),
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+            false,
+            SIDECAR_SCHEMA_HASH,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&bad_ver_so) }.expect("dlopen bad_ver.so");
+        let err = load_raw_kernel_table(&lib, &bad_ver_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("mismatched abi_version .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::AbiVersionMismatch {
+                path: bad_ver_so,
+                expected: SIDECAR_ABI_VERSION,
+                actual: SIDECAR_ABI_VERSION - 1,
+            }
+        );
+        drop(lib);
+
+        let bad_size_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_bad_size",
+            "bad_size.so",
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>() - 8,
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+            false,
+            SIDECAR_SCHEMA_HASH,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&bad_size_so) }.expect("dlopen bad_size.so");
+        let err = load_raw_kernel_table(&lib, &bad_size_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("mismatched struct_size .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::StructSizeMismatch {
+                path: bad_size_so,
+                expected: size_of::<RawKernelTable>(),
+                actual: (size_of::<RawKernelTable>() - 8) as u32,
+            }
+        );
+        drop(lib);
+
+        let null_manifest_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_null",
+            "null_manifest.so",
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>(),
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+            true,
+            SIDECAR_SCHEMA_HASH,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&null_manifest_so) }.expect("dlopen null_manifest.so");
+        let err = load_raw_kernel_table(&lib, &null_manifest_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("null manifest .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::MissingManifest {
+                path: null_manifest_so,
+            }
+        );
+        drop(lib);
+
+        let bad_manifest_hash_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_bad_mhash",
+            "bad_mhash.so",
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>(),
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+            false,
+            SIDECAR_SCHEMA_HASH ^ 0xaa,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&bad_manifest_hash_so) }.expect("dlopen bad_mhash.so");
+        let err = load_raw_kernel_table(&lib, &bad_manifest_hash_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("mismatched manifest schema_hash .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::ManifestSchemaHashMismatch {
+                path: bad_manifest_hash_so,
+                expected: SIDECAR_SCHEMA_HASH,
+                actual: SIDECAR_SCHEMA_HASH ^ 0xaa,
+            }
+        );
+    }
+
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[test]
     fn dlopen_rejects_wrong_built_sm_even_when_renamed_to_matching_filename() {
@@ -1242,10 +2327,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         let attn_sol = StrassenAttnSolBundle::from_table(&empty);
         let quant = StrassenQuantOpsBundle::from_table(&empty);
         let bundle = KernelSidecarBundle {
-            _lib: OpenSidecarLib { lib: this_lib, _backing_file: None },
+            _lib: OpenSidecarLib {
+                lib: this_lib,
+                _backing_file: None,
+            },
             built_sm: crate::SmArch::Sm120,
             sha256: String::new(),
             schema_hash: empty.schema_hash,
+            manifest: SidecarManifest {
+                abi_version: SIDECAR_ABI_VERSION,
+                schema_hash: empty.schema_hash,
+                built_sm: crate::SmArch::Sm120,
+                built_os: SIDECAR_TARGET_OS_LINUX,
+                kernel_count: 0,
+                active_kernel_count: 0,
+                kernels: Vec::new(),
+            },
             elementwise: None,
             cudnn: None,
             ltx_ops: None,
@@ -1436,14 +2533,41 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
 #include <stdio.h>
 static int dummy_fn(void) {{ return 0; }}
 typedef struct {{
+    const char* name;
+    const char* group;
+    const char* precision;
+    const char* sm;
+    const char* domain;
+    const char* head_dims;
+    uint32_t flags;
+    uint32_t max_spill_bytes;
+}} FakeManifestEntry;
+typedef struct {{
     uint32_t abi_version;
     uint32_t struct_size;
     uint64_t schema_hash;
     uint32_t built_sm;
     uint32_t built_os;
+    uint32_t kernel_count;
+    uint32_t active_kernel_count;
+    const FakeManifestEntry* kernels;
+}} FakeManifest;
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t schema_hash;
+    uint32_t built_sm;
+    uint32_t built_os;
+    const FakeManifest* manifest;
     void* slots[{slot_count}];
 }} FakeKernelTable;
 
+static const FakeManifestEntry kEntries[] = {{
+    {{ "rms_norm_bf16", "elementwise", "ieee", "sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121", "bf16", "", {req_flags}u, 0u }},
+}};
+static const FakeManifest kManifest = {{
+    {abi}u, (uint32_t)sizeof(FakeManifest), 0x{hash:016x}ULL, 89u, {os_code}u, 1u, 1u, kEntries
+}};
 static FakeKernelTable kTable;
 __attribute__((constructor)) static void init_table(void) {{
     FILE* f = fopen("{canary_c}", "w");
@@ -1453,6 +2577,7 @@ __attribute__((constructor)) static void init_table(void) {{
     kTable.schema_hash = 0x{hash:016x}ULL;
     kTable.built_sm = 89u;
     kTable.built_os = {os_code}u;
+    kTable.manifest = &kManifest;
     for (unsigned i = 0; i < {slot_count}u; ++i) {{
         kTable.slots[i] = (void*)&dummy_fn;
     }}
@@ -1462,6 +2587,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             abi = SIDECAR_ABI_VERSION,
             hash = SIDECAR_SCHEMA_HASH,
             os_code = SIDECAR_TARGET_OS_LINUX,
+            req_flags = STRASSEN_MANIFEST_FLAG_ACTIVE | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
         );
         std::fs::write(&src, code).expect("write canary sidecar source");
         let status = std::process::Command::new("cc")

@@ -1061,8 +1061,8 @@ pub fn parse_c_header_spec(src: &str) -> Result<KernelSpec, String> {
     }
     let abi_version =
         abi_version.ok_or_else(|| "missing required `STRASSEN_ABI_VERSION(...)`".to_string())?;
-    if abi_version < 3 {
-        return Err(format!("abi_version must be >= 3, got {abi_version}"));
+    if abi_version < 4 {
+        return Err(format!("abi_version must be >= 4, got {abi_version}"));
     }
 
     let spec = KernelSpec {

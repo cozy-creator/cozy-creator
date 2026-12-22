@@ -62,10 +62,10 @@ typedef int CuResult;
 #define STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL (1u << 2)
 
 STRASSEN_SCHEMA_VERSION(1)
-STRASSEN_ABI_VERSION(3)
+STRASSEN_ABI_VERSION(4)
 
 /* ============================================================================
- * Self-reporting sidecar capability manifest (excluded from SIDECAR_SCHEMA_HASH)
+ * Self-reporting sidecar capability manifest (exposed via KernelTable::manifest)
  * ============================================================================ */
 
 #ifdef __cplusplus

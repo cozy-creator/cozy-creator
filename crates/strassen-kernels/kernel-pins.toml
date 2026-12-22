@@ -10,7 +10,7 @@
 # include an exact `schema_hash` matching `SIDECAR_SCHEMA_HASH`.
 
 schema_version = 1
-abi_version = 3
+abi_version = 4
 kernel_input_hash = ""
 
 # Linux x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_x86_64`)

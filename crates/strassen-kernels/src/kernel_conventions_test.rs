@@ -187,8 +187,9 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
                 && cu.contains("#define STRASSEN_KERNEL_ATTRS_IMPL 1")
                 && cu.contains("#include \"kernel_attrs.cuh\"")
                 && cu.contains("init_registered_kernel_attrs_for_current_context();")
-                && cu.contains("strassen_kernel_manifest(void)"),
-            "generated kernel_table.cu ({sm}, {os}) must include strassen_kernels_abi.h, emit manifest, and run module-load kernel attr init"
+                && cu.contains("strassen_kernel_manifest(void)")
+                && cu.contains(".manifest = strassen_kernel_manifest(),"),
+            "generated kernel_table.cu ({sm}, {os}) must include strassen_kernels_abi.h, wire manifest into KernelTable, and run module-load kernel attr init"
         );
     }
 }

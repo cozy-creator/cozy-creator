@@ -17474,11 +17474,13 @@ mod tests {
     fn hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced() {
         use strassen::internal::kernels::abi::{
             KERNEL_TABLE_SLOT_COUNT, RawKernelTable, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
-            SIDECAR_TARGET_OS_LINUX,
+            SIDECAR_TARGET_OS_LINUX, STRASSEN_MANIFEST_FLAG_ACTIVE,
+            STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let so_path = dir.path().join(SmArch::Sm89.sidecar_filename());
         let struct_size = std::mem::size_of::<RawKernelTable>();
+        let req_flags = STRASSEN_MANIFEST_FLAG_ACTIVE | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL;
         let compile_mock = |out: &Path, build_tag: u32, schema_hash: u64| {
             let src = dir.path().join(format!("mock_sm89_{build_tag}.c"));
             let code = format!(
@@ -17486,14 +17488,41 @@ mod tests {
 #include <stdint.h>
 static int dummy_fn(void) {{ return {build_tag}; }}
 typedef struct {{
+    const char* name;
+    const char* group;
+    const char* precision;
+    const char* sm;
+    const char* domain;
+    const char* head_dims;
+    uint32_t flags;
+    uint32_t max_spill_bytes;
+}} FakeManifestEntry;
+typedef struct {{
     uint32_t abi_version;
     uint32_t struct_size;
     uint64_t schema_hash;
     uint32_t built_sm;
     uint32_t built_os;
+    uint32_t kernel_count;
+    uint32_t active_kernel_count;
+    const FakeManifestEntry* kernels;
+}} FakeManifest;
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t schema_hash;
+    uint32_t built_sm;
+    uint32_t built_os;
+    const FakeManifest* manifest;
     void* slots[{KERNEL_TABLE_SLOT_COUNT}];
 }} FakeKernelTable;
 
+static const FakeManifestEntry kEntries[] = {{
+    {{ "rms_norm_bf16", "elementwise", "ieee", "sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121", "bf16", "", {req_flags}u, 0u }},
+}};
+static const FakeManifest kManifest = {{
+    {SIDECAR_ABI_VERSION}u, (uint32_t)sizeof(FakeManifest), 0x{schema_hash:016x}ULL, 89u, {SIDECAR_TARGET_OS_LINUX}u, 1u, 1u, kEntries
+}};
 static FakeKernelTable kTable;
 __attribute__((constructor)) static void init_table(void) {{
     kTable.abi_version = {SIDECAR_ABI_VERSION}u;
@@ -17501,6 +17530,7 @@ __attribute__((constructor)) static void init_table(void) {{
     kTable.schema_hash = 0x{schema_hash:016x}ULL;
     kTable.built_sm = 89u;
     kTable.built_os = {SIDECAR_TARGET_OS_LINUX}u;
+    kTable.manifest = &kManifest;
     for (unsigned i = 0; i < {KERNEL_TABLE_SLOT_COUNT}u; ++i) {{
         kTable.slots[i] = (void*)&dummy_fn;
     }}

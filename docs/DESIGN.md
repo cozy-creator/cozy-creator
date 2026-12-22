@@ -77,7 +77,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 |---|---|---|---|
 | **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Each package declares typed Rust inputs once. The generated catalog exports static `ModelSpec` values without GPU dependencies. |
 | **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`ModelPlugin`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` trait with zero `cozy-runtime` dependency; all 23 diffusion/video/vision models live on `ModelPlugin`; zero `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`. |
-| **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 253 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)`; self-reporting `strassen_kernel_manifest()`; 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
+| **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 253 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)` + embedded `StrassenKernelManifest` via sole `kernel_table` export (ABI v4); 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
 | **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/engine/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; 8-step interactive gang preemption. |
@@ -110,7 +110,7 @@ Every Rust file allowed to write `unsafe` across the entire workspace falls into
 
 | Boundary Group | Files in `unsafe-boundaries.txt` | Purpose & Safety Invariant |
 |---|---|---|
-| **Kernel Sidecar ABI** | `crates/strassen-kernels/src/abi.rs` | Dynamic `libloading` load + 24-byte header verification (`abi_version`, `struct_size`, `SIDECAR_SCHEMA_HASH`, `built_sm`, `built_os`) before dispatching any kernel slot. |
+| **Kernel Sidecar ABI** | `crates/strassen-kernels/src/abi.rs` | Dynamic `libloading` load + 32-byte header verification (`abi_version`, `struct_size`, `SIDECAR_SCHEMA_HASH`, `built_sm`, `built_os`, `manifest: *const StrassenKernelManifest`) before dispatching any kernel slot. |
 | **GPU Driver FFI** | `crates/strassen/src/{cuda,metal,nccl}_ffi.rs` | Thin `libcuda`, Metal Objective-C, and `libnccl.so.2` FFI wrappers; validates tensor handles and bounds before dereferencing any `CUdeviceptr`/`MTLBuffer`. |
 | **VMM & Metal Allocator** | `crates/varena/src/{backend,metal,weights,ledger/table}.rs` (`+ tests.rs`) | Sole owner of CUDA VMM (`cuMemAddressReserve`/`cuMemCreate`/`cuMemMap`), Metal heaps, shared-memory ledger tables, and physical `CUuuid` probing. |
 | **TensorFS `mmap`** | `crates/tensorfs/src/{fetch,store}/mod.rs` | Read-only memory mapping of sealed, lease-protected `.cozytensors` weight files. |
@@ -308,17 +308,18 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 
 [`crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`](../crates/strassen-kernels/csrc/include/strassen_kernels_abi.h) is the single real C/C++20 ABI header for all **253** exported GPU kernel operations (`cr-440`), directly `#include`d by `kernel_table.hpp`, `kernel_table.cu`, and every `.cu`/`.cpp` unit so `nvcc`/`clang`/`msvc` enforce signature parity at compile time. `crates/strassen-kernels/codegen` executes automatically during both CMake (`sk_codegen`) and Cargo (`build.rs`) builds to emit:
 
-- **`kernel_table.hpp` & `kernel_table.cu`:** Packed C++ dispatch struct (`StrassenKernelTable`) with fixed 24-byte validation header:
+- **`kernel_table.hpp` & `kernel_table.cu`:** Packed C++ dispatch struct (`KernelTable`, ABI v4, sole public export `kernel_table`) with fixed 32-byte validation header and internal/hidden `strassen_kernel_manifest()` exposed strictly via `KernelTable::manifest`:
   ```text
   offset 0..4   abi_version : u32   (checked against SIDECAR_ABI_VERSION)
-  offset 4..8   struct_size : u32   (exact sizeof(StrassenKernelTable))
-  offset 8..16  schema_hash : u64   (64-bit deterministic SIDECAR_SCHEMA_HASH over all 241 signatures)
+  offset 4..8   struct_size : u32   (exact sizeof(KernelTable))
+  offset 8..16  schema_hash : u64   (64-bit deterministic SIDECAR_SCHEMA_HASH over all 253 signatures)
   offset 16..20 built_sm    : u32   (embedded compiled target SM, e.g. 89, 90, 100, 120)
   offset 20..24 built_os    : u32   (embedded compiled target OS tag)
-  offset 24..   fn_ptrs[]   : *const c_void (241 typed function slots)
+  offset 24..32 manifest    : *const StrassenKernelManifest (self-reporting capability manifest)
+  offset 32..   fn_ptrs[]   : *const c_void (253 typed function slots)
   ```
 - **`required_symbols.cmake`:** Link-time verification ensuring no compiled sidecar omits a required symbol.
-- **`crates/strassen-kernels/src/abi.rs`:** Generated typed FFI bindings and fail-closed loader validation verifying `abi_version`, `struct_size`, exact 64-bit `SIDECAR_SCHEMA_HASH`, `(built_sm, built_os)` matching the active GPU and OS, and non-null pointers for every required SM symbol.
+- **`crates/strassen-kernels/src/abi.rs`:** Generated typed FFI bindings and fail-closed loader validation verifying `abi_version`, `struct_size`, exact 64-bit `SIDECAR_SCHEMA_HASH`, `(built_sm, built_os)` matching the active GPU and OS, non-null pointers for every required SM symbol, and full `StrassenKernelManifest` header & slot-activity consistency (returning typed `SidecarError` on mismatch).
 
 ### 3.3 Five Precision- & Standard-Isolated CMake/Ninja OBJECT Targets
 
