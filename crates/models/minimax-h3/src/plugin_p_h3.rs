@@ -664,6 +664,7 @@ impl PH3ImagePlugin {
             );
             let denoised_rows: Vec<f32> = ctx.with_session_split(|sess, split_ctx| {
                 let s = sess.as_any_mut().downcast_mut::<PH3ImageSession>().expect("session");
+                let _yield_guard = strassen_model::enter_sampler_yield_scope(split_ctx);
                 s.host.run_request_with(split_ctx, steps_per_img, &denoise_env, |r, env| {
                     Box::pin(async move {
                         let (dcfg, segs, apol, outs, th, ch, tgh, ah, cosh, sinh, adalns, fstep, t_len, c_len, tgt_len, total_tok) = *env;
@@ -708,6 +709,7 @@ impl PH3ImagePlugin {
                                 forward_h3_video_dit_step(ops, dcfg, &spec, v_x, a_x, cd, Some(txt), ad, nm, c, s_t, dtv, dta, None)
                             }).await?;
                             r.progress(rel_idx + 1, adalns.len(), "denoising");
+                            r.maybe_yield(rel_idx, adalns.len())?;
                         }
                         let (final_v, _discarded_audio) = state.finish();
                         r.readback(&final_v).await?.to_f32()

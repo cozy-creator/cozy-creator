@@ -1061,9 +1061,23 @@ impl StrassenNativeTeService {
                         let video_handle = artifacts
                             .register_video(&spec, frame_tensors, None)
                             .map_err(|e| Error::Config(format!("register TE ref video: {e}")))?;
+                        let frame_times = match vid.timestamps_sec.as_ref() {
+                            Some(ts) if ts.len() == vid.frames.len() => ts.clone(),
+                            Some(ts) => {
+                                return Err(Error::Config(format!(
+                                    "TE ref video timestamps_sec len {} != frames {}",
+                                    ts.len(),
+                                    vid.frames.len()
+                                )));
+                            }
+                            None => (0..vid.frames.len())
+                                .map(|i| (i as f64) / fps_f64)
+                                .collect(),
+                        };
                         media_items.push(Media::Video {
                             video: video_handle,
                             fps: vid.sample_fps as f32,
+                            frame_times,
                         });
                     }
                 }

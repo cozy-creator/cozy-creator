@@ -261,6 +261,8 @@ fn allocate_arena_from_byte_lens(
                         let root = if slot == 0 { r0 } else { r1 };
                         let out = node.outputs[slot];
                         if !graph_inputs.contains(&root)
+                            && !graph_outputs.contains(&root)
+                            && !graph_outputs.contains(&node.inputs[slot])
                             && !graph_outputs.contains(&out)
                             && !alias_of.contains_key(&out)
                             && value_byte_lens.get(&out).copied()
@@ -940,6 +942,30 @@ pub fn plan_persistent_tensor_host_ram_tier(
         effective_cap_bytes,
         bytes_to_move_to_host_ram,
         remaining_persistent_vram_budget,
+    }
+}
+
+/// Recommend FFN row-stripe count (`1`, `2`, or `4`) from a resolved [`HardwareBudget`] and
+/// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
+/// VRAM thresholds locally.
+pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
+    let cap = budget.effective_cap_bytes();
+    let ffn_ws_bytes = (rows as u64)
+        .saturating_mul(5)
+        .saturating_mul(ffn_dim as u64);
+    if cap == 0 || ffn_ws_bytes == 0 {
+        return 1;
+    }
+    // Under a tight cap where FFN activation workspace would exceed ~1/5 of effective VRAM
+    // (e.g., 6 GiB caps or long 15s sequences on 24 GiB cards), stripe 4-way; when it exceeds
+    // ~1/7 of effective VRAM (e.g., 15s on 32 GiB cards), stripe 2-way so DiT weights stay
+    // maximally resident without evictions.
+    if ffn_ws_bytes.saturating_mul(5) > cap {
+        4
+    } else if ffn_ws_bytes.saturating_mul(7) > cap {
+        2
+    } else {
+        1
     }
 }
 

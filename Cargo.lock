@@ -2753,6 +2753,7 @@ dependencies = [
  "steppe-h3-video",
  "strassen",
  "strassen-components",
+ "strassen-llm",
  "strassen-media",
  "strassen-model",
  "tempfile",

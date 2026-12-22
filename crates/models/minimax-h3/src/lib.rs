@@ -226,6 +226,8 @@ pub enum MinimaxH3Error {
     InvalidRequest(String),
     #[error("MiniMax-H3 execution error: {0}")]
     Runtime(String),
+    #[error("strassen author error: {0}")]
+    Author(#[from] strassen::author::AuthorError),
     #[error("strassen error: {0}")]
     Strassen(#[from] strassen::Error),
     #[error("tensorfs store error: {0}")]
@@ -2076,8 +2078,61 @@ mod tests {
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
         let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
         let plan = ladder.primary().unwrap();
-        bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + #5260 modulate_linear_int8) binds on Sm120");
+        bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + SwiGluLinear + INT8 GEMM) binds on Sm120");
         assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "block_sparse_attention_int8_mma"));
-        assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cuda_backend::modulate_linear_int8"));
+        assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "gemm_int8_mma"));
+    }
+
+    #[test]
+    fn sigma_schedule_and_pdd8_turbo_plan_selection_invariants() {
+        let turbo = H3DualSchedule::build(H3_TURBO_EVALUATIONS, true).unwrap();
+        assert_eq!(turbo.num_evaluations(), 8);
+        assert_eq!(turbo.sol_dense_steps, H3_SOL_DENSE_STEPS_TURBO);
+        assert_eq!(turbo.video.sigmas.len(), 9);
+        assert_eq!(turbo.audio.sigmas.len(), 9);
+        assert!((turbo.video.sigmas[0] - 1.0).abs() < 1e-6);
+        assert!(turbo.video.sigmas[8].abs() < 1e-6);
+        for i in 0..8 {
+            assert!(turbo.video.sigmas[i] > turbo.video.sigmas[i + 1]);
+            assert!(turbo.audio.sigmas[i] > turbo.audio.sigmas[i + 1]);
+            assert!(turbo.video.sigmas[i] >= turbo.audio.sigmas[i] - 1e-5);
+        }
+
+        let pdd = Pdd8Schedule::canonical().unwrap();
+        assert_eq!(pdd.evaluations(), 8);
+        assert_eq!(pdd.video_timesteps().len(), 8);
+        assert_eq!(pdd.audio_timesteps().len(), 8);
+        // Step 0 starts at sigma=1.0 (t=0.0) and advances monotonically across all 8 PDD-8 blocks.
+        assert!(pdd.video_timesteps().iter().all(|&t| t >= 0.0 && t <= 1.0));
+        assert!(pdd.audio_timesteps().iter().all(|&t| t >= 0.0 && t <= 1.0));
+        assert!(pdd.video_timesteps().windows(2).all(|w| w[0] < w[1]));
+        assert!(pdd.audio_timesteps().windows(2).all(|w| w[0] < w[1]));
+
+        let full = H3DualSchedule::build(30, false).unwrap();
+        assert_eq!(full.num_evaluations(), 30);
+        assert_eq!(full.sol_dense_steps, H3_SOL_DENSE_STEPS_FULL);
+        assert_eq!(full.video.sigmas.len(), 31);
+        assert!((full.video.sigmas[0] - 1.0).abs() < 1e-6);
+        assert!(full.video.sigmas[30].abs() < 1e-6);
+    }
+
+    #[test]
+    fn prompt_wrapping_and_story_header_invariants() {
+        let wrapped = fl2va_text("A golden retriever running on a sunny beach.");
+        assert!(wrapped.contains("integrated_multimodal_description:"));
+        assert!(wrapped.contains("A golden retriever running on a sunny beach."));
+        assert!(wrapped.contains("non_diegetic_music:"));
+
+        let normalized = normalize_prompt_headers(&wrapped);
+        assert!(normalized.contains("detailed_description:"));
+        assert_eq!(
+            normalize_prompt_headers(&normalized),
+            normalized,
+            "normalize_prompt_headers must be idempotent"
+        );
+        assert!(starts_with_section_header(&wrapped));
+
+        let ref_prompt = encoder_prompt(false, "Keep the dog's fur bright.");
+        assert!(ref_prompt.contains("Keep the dog's fur bright."));
     }
 }

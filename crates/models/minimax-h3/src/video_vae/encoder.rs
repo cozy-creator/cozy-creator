@@ -282,28 +282,21 @@ async fn run_encoder_clip_untiled(
     shape: [usize; 5],
     act_dtype: DType,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    let host_in = HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-    let x_dev = req.import(host_in).await.map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+    let host_in = HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)?;
+    let x_dev = req.import(host_in).await?;
     let slot_owned = slot.to_owned();
     let out_dev = req
         .compute(&x_dev, |ops, x| {
             let scoped = ops.slot(&slot_owned)?;
             forward_h3_vae_encoder_clip(&scoped, cfg, x)
         })
-        .await
-        .map_err(|e| MinimaxH3Error::Runtime(format!("H3VaeEncoder clip failed: {e}")))?;
-    let out_host = req
-        .readback(&out_dev)
-        .await
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        .await?;
+    let out_host = req.readback(&out_dev).await?;
     let out_sh: [usize; 5] = out_host
         .shape()
         .try_into()
         .map_err(|_| MinimaxH3Error::Geometry(format!("expected 5D moments, got {:?}", out_host.shape())))?;
-    let vals = out_host
-        .to_f32()
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+    let vals = out_host.to_f32()?;
     Ok((vals, out_sh))
 }
 

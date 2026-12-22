@@ -1264,9 +1264,28 @@ fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
     ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2)
 }
 
-fn reference_video_vision_tokens(w: u32, h: u32, num_frames_24fps: usize) -> usize {
-    let sampled_frames = num_frames_24fps.div_ceil(12).max(1);
-    sampled_frames.div_ceil(2) * reference_image_vision_tokens(w, h)
+fn reference_video_vision_tokens(
+    w: u32,
+    h: u32,
+    num_frames: usize,
+    source_fps: f64,
+) -> usize {
+    let media_info = strassen::author::MediaInfo {
+        kind: strassen::author::MediaKind::Video,
+        width: w,
+        height: h,
+        frames: num_frames as u32,
+        fps: source_fps as f32,
+        sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS as f32),
+        frame_times: Vec::new(),
+        samples: 0,
+        sample_rate: 0,
+        channels: 3,
+    };
+    let pair_count = strassen_llm::qwen3_vl::sample_video_pairs(&media_info, H3_QWEN_VIDEO_SAMPLE_FPS)
+        .map(|pairs| pairs.len())
+        .unwrap_or_else(|_| num_frames.div_ceil(12).max(1).div_ceil(2));
+    pair_count * reference_image_vision_tokens(w, h)
 }
 
 fn resolve_reference_image_short_edge(
@@ -1609,6 +1628,7 @@ fn decode_all_reference_media(
                     vid.width,
                     vid.height,
                     vid.num_frames,
+                    vid.fps,
                 ));
                 slots.push(RawRefSlot::Ready(vid));
             }
@@ -1928,6 +1948,37 @@ fn decode_audio_stereo_on_session(
     Ok((pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec()))
 }
 
+/// Shared single-retry driver for streaming tiled H3 video decode:
+/// - Never retries on cancellation (`ModelError::Cancelled` or `is_cancelled(&env)`).
+/// - On typed VRAM OOM (`is_vram_oom_error`), runs `on_oom_drain_and_relieve`, resets caller state
+///   via `on_reset`, aborts & restarts `Mp4StreamWriter` from frame 0, and retries at most once.
+#[allow(clippy::too_many_arguments)]
+fn retry_streaming_decode_on_typed_oom<E, S, T>(
+    env: &mut E,
+    is_cancelled: impl Fn(&E) -> bool,
+    mp4_cfg: &Mp4StreamWriterConfig,
+    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
+    state: &mut S,
+    mut on_reset: impl FnMut(&mut S),
+    mut on_oom_drain_and_relieve: impl FnMut(&mut E, &Error),
+    mut attempt: impl FnMut(&mut E, bool, &mut Option<Mp4StreamWriter>, &mut S) -> ModelResult<T>,
+) -> ModelResult<T> {
+    match attempt(env, false, mp4_writer_slot, state) {
+        Ok(v) => Ok(v),
+        Err(ModelError::Cancelled) => Err(ModelError::Cancelled),
+        Err(ModelError::Strassen(ref err)) if is_vram_oom_error(err) && !is_cancelled(env) => {
+            on_oom_drain_and_relieve(env, err);
+            on_reset(state);
+            drop(mp4_writer_slot.take());
+            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
+                ModelError::Execution(format!("Mp4StreamWriter::start retry failed: {e}"))
+            })?);
+            attempt(env, true, mp4_writer_slot, state)
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// Stream-decode normalized video latents on `aux_host` with canonical `256×256` tiling,
 /// preserving `dit_host`'s pinned DiT weights whenever VRAM headroom permits (e.g. 32 GB RTX 5090),
 /// and automatically draining + retrying on VRAM OOM (e.g. tight 24 GB / 6 GiB caps).
@@ -1941,7 +1992,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
     mp4_cfg: &Mp4StreamWriterConfig,
     mp4_writer_slot: &mut Option<Mp4StreamWriter>,
     state: &mut S,
-    mut on_reset: impl FnMut(&mut S),
+    on_reset: impl FnMut(&mut S),
     mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()> + Send,
 ) -> ModelResult<usize> {
     let engine = Arc::clone(session.engine());
@@ -2012,9 +2063,8 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
                 )
                 .await
                 .map_err(|e| match e {
-                    crate::MinimaxH3Error::Strassen(err @ Error::OutOfMemory(_)) => {
-                        AuthorError::Strassen(err)
-                    }
+                    crate::MinimaxH3Error::Author(err) => err,
+                    crate::MinimaxH3Error::Strassen(err) => AuthorError::Strassen(err),
                     other => AuthorError::InvalidOp {
                         op: "h3_vit_video_decode".into(),
                         detail: other.to_string(),
@@ -2031,41 +2081,36 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
         res
     };
 
-    match run_attempt(
-        &mut session.aux_host,
-        ctx,
-        free_vram,
+    let mut retry_env = (session, ctx, free_vram);
+    retry_streaming_decode_on_typed_oom(
+        &mut retry_env,
+        |(_, c, _)| c.is_cancelled(),
+        mp4_cfg,
         mp4_writer_slot,
         state,
-        &mut on_frames,
-    ) {
-        Ok(frames) => Ok(frames),
-        Err(ModelError::Strassen(ref err)) if is_vram_oom_error(err) => {
+        on_reset,
+        |(sess, c, free_slot), err| {
             tracing::warn!(
                 error = %err,
                 plan = ?plan,
                 "H3ViTDecoder hit VRAM OOM; draining dit_host + relieving VRAM and retrying canonical tiled decode"
             );
-            session.dit_host.drain_all_for_release();
-            session.aux_host.drain_all_for_release();
-            on_reset(state);
-            drop(mp4_writer_slot.take());
-            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-                ModelError::Execution(format!("Mp4StreamWriter::start retry failed: {e}"))
-            })?);
-            ctx.relieve_vram_for_decode(&engine, min_tiled_bytes, true);
-            let retry_free = query_free();
+            sess.dit_host.drain_all_for_release();
+            sess.aux_host.drain_all_for_release();
+            c.relieve_vram_for_decode(&engine, min_tiled_bytes, true);
+            *free_slot = query_free();
+        },
+        |(sess, c, free_slot), _is_retry, writer_slot, st| {
             run_attempt(
-                &mut session.aux_host,
-                ctx,
-                retry_free,
-                mp4_writer_slot,
-                state,
+                &mut sess.aux_host,
+                c,
+                *free_slot,
+                writer_slot,
+                st,
                 &mut on_frames,
             )
-        }
-        Err(other) => Err(other),
-    }
+        },
+    )
 }
 
 fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
@@ -4847,4 +4892,255 @@ pub fn execute_orbit_on_session(
         Some(plan.caption),
     )?;
     Ok(ModelOutput::Video(emitted))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind};
+    use strassen::exec::ExecError;
+    use strassen::{Engine, SmArch};
+    use strassen_media::mux::{Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available};
+    use strassen_model::{HostAuthorSession, LocalRunHarness, ModelError};
+
+    use super::*;
+
+    #[test]
+    fn reference_video_admission_budget_matches_qwen3_vl_layout_rows() {
+        let mut cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig {
+            in_channels: 3,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            hidden_size: 64,
+            out_hidden_size: 128,
+            depth: 1,
+            num_heads: 2,
+            intermediate_size: 128,
+            num_position_embeddings: 64,
+            layer_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            rope_sections: None,
+            deepstack_visual_indexes: vec![],
+            min_pixels: 32 * 32,
+            max_pixels: 1024 * 1024,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            vision_start_token_id: strassen_llm::qwen3_vl::DEFAULT_VISION_START_ID,
+            vision_end_token_id: strassen_llm::qwen3_vl::DEFAULT_VISION_END_ID,
+            image_pad_token_id: strassen_llm::qwen3_vl::DEFAULT_IMAGE_PAD_ID,
+            video_pad_token_id: strassen_llm::qwen3_vl::DEFAULT_VIDEO_PAD_ID,
+            video_sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS),
+            has_pre_ln: false,
+            has_post_ln: true,
+            use_gelu_erf: true,
+        };
+        cfg.max_pixels = 2048 * 2048;
+
+        for (frames, expected_pairs) in [(24u32, 1usize), (25u32, 2usize), (36u32, 2usize)] {
+            let info = MediaInfo {
+                kind: MediaKind::Video,
+                width: 128,
+                height: 128,
+                frames,
+                fps: 24.0,
+                sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS as f32),
+                frame_times: (0..frames).map(|i| f64::from(i) / 24.0).collect(),
+                samples: 0,
+                sample_rate: 0,
+                channels: 3,
+            };
+            let layout = strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &info).unwrap();
+            let layout_rows: usize = layout
+                .pieces
+                .iter()
+                .filter_map(|p| match p {
+                    strassen::author::MediaPiece::Span { rows, .. } => Some(*rows as usize),
+                    _ => None,
+                })
+                .sum();
+            let admission_rows = reference_video_vision_tokens(128, 128, frames as usize, 24.0);
+            assert_eq!(admission_rows, expected_pairs * 16);
+            assert_eq!(
+                admission_rows, layout_rows,
+                "admission row budget must match Qwen3-VL layout rows for {frames} frames @ 24fps"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_oom_after_partial_output_resets_mp4_writer_and_retries_once_without_duplication() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mp4_path = tmp.path().join("retry_test.mp4");
+        let mut mp4_cfg = Mp4StreamWriterConfig::new(&mp4_path, 64, 64).with_preset("ultrafast");
+        mp4_cfg.fps = 24;
+        mp4_cfg.audio = Some(Mp4AudioConfig {
+            sample_rate: H3_AUDIO_SAMPLING_RATE,
+            channels: 2,
+            bitrate_kbps: 128,
+        });
+        let mut writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut aux_host = HostAuthorSession::open_on_engine(engine, store, None).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let mut emitted_state = 0usize;
+        let mut reset_count = 0usize;
+        let mut drain_count = 0usize;
+        let mut attempts = 0usize;
+        let total_frames = 12usize;
+        let frame_bytes = 64 * 64 * 3;
+
+        let mut test_env = (&mut aux_host, &mut ctx);
+        let frames_out = retry_streaming_decode_on_typed_oom(
+            &mut test_env,
+            |(_, c)| c.is_cancelled(),
+            &mp4_cfg,
+            &mut writer_slot,
+            &mut emitted_state,
+            |st| {
+                *st = 0;
+                reset_count += 1;
+            },
+            |_, _err| {
+                drain_count += 1;
+            },
+            |(host, c), is_retry, w_slot, st| {
+                attempts += 1;
+                let w = w_slot.as_mut().unwrap();
+                // Push 6 partial frames before failing on attempt 1 with a typed tile ExecError::OutOfMemory!
+                let partial = vec![0x42u8; 6 * frame_bytes];
+                w.push_rgb8_chunk(&partial, 6).unwrap();
+                *st += 6;
+                if !is_retry {
+                    // Exercise the exact AuthorError::Exec(ExecError::OutOfMemory) -> MinimaxH3Error::Author
+                    // -> HostAuthorSession::run_request_with -> ModelError::Strassen(Error::OutOfMemory) path!
+                    return host.run_request_with(c, 1, &(), |_r, _| {
+                        Box::pin(async move {
+                            let inner: crate::Result<usize> = Err(crate::MinimaxH3Error::Author(
+                                AuthorError::Exec(ExecError::OutOfMemory {
+                                    location: "h3_vit_tile_window_1".into(),
+                                    requested_bytes: 512 << 20,
+                                    available_bytes: 128 << 20,
+                                }),
+                            ));
+                            inner.map_err(|e| match e {
+                                crate::MinimaxH3Error::Author(err) => err,
+                                crate::MinimaxH3Error::Strassen(err) => AuthorError::Strassen(err),
+                                other => AuthorError::InvalidOp {
+                                    op: "h3_vit_video_decode".into(),
+                                    detail: other.to_string(),
+                                },
+                            })
+                        })
+                    });
+                }
+                let rest = vec![0x84u8; (total_frames - 6) * frame_bytes];
+                w.push_rgb8_chunk(&rest, total_frames - 6).unwrap();
+                *st += total_frames - 6;
+                Ok(*st)
+            },
+        )
+        .expect("single retry after typed tile OOM must succeed");
+
+        assert_eq!(attempts, 2, "must execute initial attempt + 1 retry");
+        assert_eq!(drain_count, 1, "must drain/relieve VRAM once on OOM");
+        assert_eq!(reset_count, 1, "must reset writer state once on OOM");
+        assert_eq!(frames_out, total_frames);
+        assert_eq!(emitted_state, total_frames);
+
+        // Push 0.5s stereo audio ONCE after decode succeeds and finish MP4.
+        let mut writer = writer_slot.take().unwrap();
+        let half_sec = (H3_AUDIO_SAMPLING_RATE / 2) as usize;
+        let left: Vec<f32> = (0..half_sec).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        let right: Vec<f32> = (0..half_sec).map(|i| (i as f32 * 0.07).cos() * 0.25).collect();
+        writer.push_audio_stereo_f32(&left, &right).unwrap();
+        let summary = writer.finish().unwrap();
+        assert_eq!(
+            summary.frames_written, total_frames,
+            "restarted Mp4StreamWriter must emit exactly 12 frames (zero partial-attempt duplication)"
+        );
+        assert_eq!(
+            summary.audio_samples_written, half_sec,
+            "audio must be written exactly once with zero duplication"
+        );
+        let probe = Mp4Reader::probe(&mp4_path).unwrap();
+        assert_eq!(probe.frame_count, Some(total_frames as u64));
+        assert!(probe.has_audio, "output MP4 must contain stereo audio");
+        let dur = probe.duration_secs.expect("probe duration_secs");
+        assert!(
+            (dur - 0.5).abs() < 0.12,
+            "audio/video duration must be ~0.5s with zero duplication, got {:.3}s",
+            dur
+        );
+    }
+
+    #[test]
+    fn tile_cancellation_never_retries_streaming_decode() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mp4_path = tmp.path().join("cancel_test.mp4");
+        let mp4_cfg = Mp4StreamWriterConfig::new(&mp4_path, 64, 64).with_preset("ultrafast");
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut aux_host = HostAuthorSession::open_on_engine(engine, store, None).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        for cancel_err in [
+            AuthorError::Cancelled,
+            AuthorError::Exec(ExecError::Cancelled),
+        ] {
+            let mut writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
+            let mut state = 0usize;
+            let mut attempts = 0usize;
+            let mut resets = 0usize;
+            let mut cancel_env = (&mut aux_host, &mut ctx);
+            let res: ModelResult<usize> = retry_streaming_decode_on_typed_oom(
+                &mut cancel_env,
+                |(_, c)| c.is_cancelled(),
+                &mp4_cfg,
+                &mut writer_slot,
+                &mut state,
+                |_| resets += 1,
+                |_, _| panic!("cancellation must never trigger OOM drain"),
+                |(host, c), _, _, _| {
+                    attempts += 1;
+                    let ce = match &cancel_err {
+                        AuthorError::Cancelled => AuthorError::Cancelled,
+                        _ => AuthorError::Exec(ExecError::Cancelled),
+                    };
+                    host.run_request_with(c, 1, &(), |_r, _| {
+                        Box::pin(async move {
+                            let inner: crate::Result<usize> = Err(crate::MinimaxH3Error::Author(ce));
+                            inner.map_err(|e| match e {
+                                crate::MinimaxH3Error::Author(err) => err,
+                                crate::MinimaxH3Error::Strassen(err) => AuthorError::Strassen(err),
+                                other => AuthorError::InvalidOp {
+                                    op: "h3_vit_video_decode".into(),
+                                    detail: other.to_string(),
+                                },
+                            })
+                        })
+                    })
+                },
+            );
+            assert!(
+                matches!(res, Err(ModelError::Cancelled)),
+                "expected ModelError::Cancelled, got {res:?}"
+            );
+            assert_eq!(attempts, 1, "cancel must NEVER retry");
+            assert_eq!(resets, 0, "cancel must NEVER reset/restart writer");
+        }
+    }
 }

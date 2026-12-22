@@ -1511,6 +1511,43 @@ fn build_local_segments_for_step(
     Ok(segs)
 }
 
+/// Project rank-local static rows (`token_refiner` + `proj_in(cond_v)` + `audio_proj_in(cond_a)`)
+/// on `aux_host` cleanly uncached so distinct checkpoints or adapters can never collide across
+/// sessions.
+pub(crate) fn run_h3_static_row_projection(
+    aux_host: &mut HostAuthorSession,
+    ctx: &mut RunCtx<'_>,
+    cfg: &MinimaxH3Config,
+    static_runs: &[H3StaticRun],
+    text_host: &Option<HostTensor>,
+    cond_v_host: &Option<HostTensor>,
+    cond_a_host: &Option<HostTensor>,
+) -> ModelResult<HostTensor> {
+    let proj_env = (cfg, static_runs, text_host, cond_v_host, cond_a_host);
+    aux_host.run_request_with(ctx, 1, &proj_env, |r, (c, runs, th, cvh, cah)| {
+        Box::pin(async move {
+            let t_dev = match th {
+                Some(x) => Some(r.import(x.clone()).await?),
+                None => None,
+            };
+            let cv_dev = match cvh {
+                Some(x) => Some(r.import(x.clone()).await?),
+                None => None,
+            };
+            let ca_dev = match cah {
+                Some(x) => Some(r.import(x.clone()).await?),
+                None => None,
+            };
+            let out_dev = r
+                .compute(&(t_dev.as_ref(), cv_dev.as_ref(), ca_dev.as_ref()), |ops, (td, cvd, cad)| {
+                    forward_h3_project_static_rows(ops, c, runs, DType::Bf16, td, cvd, cad)
+                })
+                .await?;
+            r.readback(&out_dev).await
+        })
+    })
+}
+
 /// Completed Ref2VA/FL2VA denoising outputs on rank 0 (followers return `None`).
 pub struct H3DenoiseOutput {
     pub target_video_f32: Vec<f32>,
@@ -1638,152 +1675,55 @@ pub fn denoise_h3_ref2va_on_session(
             .map_err(|e| ModelError::Execution(e.to_string()))?;
 
         // 1. Project rank-local static rows (`token_refiner` + `proj_in(cond_v)` + `audio_proj_in(cond_a)`)
-        //    on `aux_host` and drain `aux_host` immediately so `dit_host`'s warm pinned DiT blocks
-        //    are NEVER evicted! For pure-text T2V (`cond_v == 0 && cond_a == 0`), reuse a bounded
-        //    4-entry host cache keyed by `(dit_rev, lora_epoch, text_shape, sha256(hidden_states))`
-        //    so warm repeat prompts skip the ~1.8s `token_refiner` launch cleanly.
+        //    on `aux_host` uncached (never cross-checkpoint cached until authority-scoped `.reusable()`
+        //    keys on actual producing weights, adapters, precision, and input lineage) and release
+        //    `aux_host` before denoising so `dit_host` retains full planner VRAM headroom.
         let static_packed_host: Option<HostTensor> = if !stage.static_runs.is_empty() {
-            let pure_text_key: Option<(u64, u64, usize, usize, Vec<u8>)> =
-                if plan.num_condition_video_rows == 0
-                    && plan.num_condition_audio_rows == 0
-                    && stage.static_runs.len() == 1
-                    && hidden_states_bf16.len() <= 4 * 1024 * 1024
-                    && matches!(stage.static_runs[0], H3StaticRun::Text { offset: 0, len } if len == text_rows)
-                {
-                    Some((
-                        dit_host.store().revision(),
-                        dit_host.store().lora_epoch(),
-                        text_rows,
-                        t_dim,
-                        hidden_states_bf16.to_vec(),
-                    ))
-                } else {
-                    None
-                };
-            type StaticTextKey = (u64, u64, usize, usize, Vec<u8>);
-            static REFINED_TEXT_CACHE: std::sync::OnceLock<
-                std::sync::Mutex<Vec<(StaticTextKey, HostTensor)>>,
-            > = std::sync::OnceLock::new();
-            let cache = REFINED_TEXT_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-            let cached_hit = pure_text_key.as_ref().and_then(|k| {
-                cache
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.iter().find(|(ck, _)| ck == k).map(|(_, v)| v.clone()))
-            });
-            if let Some(hit) = cached_hit {
-                // Still make sure `aux_host` isn't holding `H3ViTDecoder` VRAM before a long 15s
-                // sequence or tight VRAM cap so DiT keeps maximum pinned prefix headroom!
-                let eng_cap = dit_host.engine().vram_budget_bytes();
-                let free_vram = dit_host.engine().mem_info().map_or(0, |(used, total)| {
-                    let ceil = if eng_cap > 0 { total.min(eng_cap) } else { total };
-                    ceil.saturating_sub(used)
-                });
-                if stage.s_r > 60_000 || free_vram < 9 * 1024 * 1024 * 1024 {
-                    aux_host.drain_all_for_release();
-                }
-                Some(hit)
-            } else {
-                let cond_v_host = (plan.num_condition_video_rows > 0)
-                    .then(|| {
-                        HostTensor::from_f32(
-                            plan.condition_video_slice(),
-                            vec![plan.num_condition_video_rows, v_dim],
-                        )
-                    })
-                    .transpose()
-                    .map_err(|e| ModelError::Execution(e.to_string()))?;
-                let cond_a_host = (plan.num_condition_audio_rows > 0)
-                    .then(|| {
-                        HostTensor::from_f32(
-                            plan.condition_audio_slice(),
-                            vec![plan.num_condition_audio_rows, a_dim],
-                        )
-                    })
-                    .transpose()
-                    .map_err(|e| ModelError::Execution(e.to_string()))?;
-                let proj_env = (cfg, &stage.static_runs, &text_host, &cond_v_host, &cond_a_host);
-                let out_h = aux_host.run_request_with(ctx, 1, &proj_env, |r, (c, runs, th, cvh, cah)| {
-                    Box::pin(async move {
-                        let t_dev = match th { Some(x) => Some(r.import(x.clone()).await?), None => None };
-                        let cv_dev = match cvh { Some(x) => Some(r.import(x.clone()).await?), None => None };
-                        let ca_dev = match cah { Some(x) => Some(r.import(x.clone()).await?), None => None };
-                        let out_dev = r
-                            .compute(&(t_dev.as_ref(), cv_dev.as_ref(), ca_dev.as_ref()), |ops, (td, cvd, cad)| {
-                                forward_h3_project_static_rows(ops, c, runs, DType::Bf16, td, cvd, cad)
-                            })
-                            .await?;
-                        r.readback(&out_dev).await
-                    })
-                })?;
-                if let Some(k) = pure_text_key
-                    && let Ok(mut g) = cache.lock()
-                {
-                    if g.len() >= 4 {
-                        g.remove(0);
-                    }
-                    g.push((k, out_h.clone()));
-                }
-                // Preserve warm `aux_host` (H3ViTDecoder / H3AudioVae) on 32+ GiB GPUs for short
-                // sequences (<= 60k tokens); release on long 15s sequences or tight VRAM caps so DiT
-                // gets maximum pinned prefix headroom.
-                let eng_cap = dit_host.engine().vram_budget_bytes();
-                let free_vram = dit_host.engine().mem_info().map_or(0, |(used, total)| {
-                    let ceil = if eng_cap > 0 { total.min(eng_cap) } else { total };
-                    ceil.saturating_sub(used)
-                });
-                if stage.s_r <= 60_000 && free_vram >= 9 * 1024 * 1024 * 1024 {
-                    aux_host.drain_for_yield();
-                } else {
-                    aux_host.drain_all_for_release();
-                }
-                Some(out_h)
-            }
+            let cond_v_host = (plan.num_condition_video_rows > 0)
+                .then(|| {
+                    HostTensor::from_f32(
+                        plan.condition_video_slice(),
+                        vec![plan.num_condition_video_rows, v_dim],
+                    )
+                })
+                .transpose()
+                .map_err(|e| ModelError::Execution(e.to_string()))?;
+            let cond_a_host = (plan.num_condition_audio_rows > 0)
+                .then(|| {
+                    HostTensor::from_f32(
+                        plan.condition_audio_slice(),
+                        vec![plan.num_condition_audio_rows, a_dim],
+                    )
+                })
+                .transpose()
+                .map_err(|e| ModelError::Execution(e.to_string()))?;
+            let out_h = run_h3_static_row_projection(
+                aux_host,
+                ctx,
+                cfg,
+                &stage.static_runs,
+                &text_host,
+                &cond_v_host,
+                &cond_a_host,
+            )?;
+            aux_host.drain_all_for_release();
+            Some(out_h)
         } else {
             None
         };
 
-        // 2. Pack rank-local initial `(video, audio)` state slices and per-step AdaLN tensors.
-        let mut effective_vram = dit_host
-            .engine()
-            .mem_info()
-            .map(|(_, total)| total)
-            .filter(|&b| b > 0)
-            .unwrap_or(u64::MAX);
-        for cand in [
-            ctx.invoke_meta().vram_cap_bytes,
-            ctx.weights()
-                .resource::<u64>(strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY)
-                .map(|v| *v),
-            ctx.weights()
-                .resource::<u64>(strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY)
-                .map(|v| *v),
-            Some(dit_host.engine().vram_budget_bytes()),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|&b| b > 0)
-        {
-            effective_vram = effective_vram.min(cand);
-        }
-        let ff0_ws_bytes = (stage.s_r as u64)
-            .saturating_mul(5)
-            .saturating_mul(cfg.ffn_dim as u64);
-        let ff_stripes = if effective_vram <= 10 * 1024 * 1024 * 1024
-            || (effective_vram <= 26 * 1024 * 1024 * 1024
-                && ff0_ws_bytes > 4 * 1024 * 1024 * 1024)
-        {
-            4
-        } else if ff0_ws_bytes > 4 * 1024 * 1024 * 1024 {
-            2
-        } else {
-            1
-        };
-        let block_norm_weights = if effective_vram > 10 * 1024 * 1024 * 1024 {
-            load_h3_block_norm_weights(dit_host.store(), "model", cfg.num_layers, h)
-        } else {
-            None
-        };
+        // 2. Pack rank-local initial `(video, audio)` state slices and per-step AdaLN tensors,
+        //    consulting the planner's `HardwareBudget` for FFN row striping instead of hard-coding
+        //    local VRAM thresholds.
+        let hw_budget = dit_host.hardware_budget(ctx, num_steps)?;
+        let ff_stripes = strassen::exec::recommend_ffn_row_stripes(
+            &hw_budget,
+            stage.s_r,
+            cfg.ffn_dim as usize,
+        );
+        let effective_vram = hw_budget.effective_cap_bytes();
+        let block_norm_weights =
+            load_h3_block_norm_weights(dit_host.store(), "model", cfg.num_layers, h);
         let fold_norm_weights = block_norm_weights.is_some();
 
         let local_v_init = if stage.target_v_len > 0 {
@@ -1875,6 +1815,7 @@ pub fn denoise_h3_ref2va_on_session(
         );
 
         let t_phase = Instant::now();
+        let _yield_guard = strassen_model::enter_sampler_yield_scope(ctx);
         let (local_v_out, local_a_out) = dit_host.run_request_with(
             ctx,
             phase_steps,
@@ -1983,6 +1924,7 @@ pub fn denoise_h3_ref2va_on_session(
                         if report_steps {
                             r.progress(*s_idx + 1, total_steps, "denoising");
                         }
+                        r.maybe_yield(*s_idx, total_steps)?;
                     }
 
                     let (final_v, final_a) = state.finish();
@@ -2485,4 +2427,189 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
                 && (key.contains(".attn.to_") || key.contains(".ff.net.")))
     })
     .map_err(|e| MinimaxH3Error::Config(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::author::{CheckpointWeightStore, HostTensor};
+    use strassen::{Engine, SmArch};
+    use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+    use super::*;
+
+    fn tiny_refiner_cfg() -> MinimaxH3Config {
+        let mut cfg = MinimaxH3Config::fl2va();
+        cfg.num_layers = 0;
+        cfg.num_refiner_layers = 0;
+        cfg.hidden_size = 8;
+        cfg.text_dim = 8;
+        cfg.num_attention_heads = 1;
+        cfg.attention_head_dim = 8;
+        cfg.ffn_dim = 16;
+        cfg
+    }
+
+    fn build_tiny_aux_host(scale: f32) -> HostAuthorSession {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut w = vec![0.0_f32; 64];
+        for i in 0..8 {
+            w[i * 8 + i] = scale;
+        }
+        store
+            .insert_f32("model", "context_embedder.weight", [8, 8], &w)
+            .unwrap();
+        store
+            .insert_f32("model", "context_embedder.bias", [8], &[0.0; 8])
+            .unwrap();
+        store
+            .insert_f32("model", "token_refiner.final_norm.weight", [8], &[scale; 8])
+            .unwrap();
+        HostAuthorSession::open_on_engine(engine, store, None)
+            .unwrap()
+            .with_default_slot("model")
+    }
+
+    #[test]
+    fn static_text_projection_alternates_distinct_checkpoints_without_cross_session_collision() {
+        let cfg = tiny_refiner_cfg();
+        let runs = vec![H3StaticRun::Text { offset: 0, len: 2 }];
+        let text_in = Some(
+            HostTensor::from_f32_as(
+                &[
+                    1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 0.75, -0.25,
+                    0.5, 1.5, -0.75, 0.25, 1.0, -0.5, 0.125, 0.5,
+                ],
+                vec![2, 8],
+                DType::Bf16,
+            )
+            .unwrap(),
+        );
+        let mut harness = LocalRunHarness::new();
+
+        // Cold controls on fresh stores (both loaded 3 tensors -> matching local revision == 3, lora_epoch == 0).
+        let mut cold_host_a = build_tiny_aux_host(1.0);
+        let mut cold_host_b = build_tiny_aux_host(3.0);
+        assert_eq!(cold_host_a.store().revision(), 3);
+        assert_eq!(cold_host_b.store().revision(), 3);
+        assert_eq!(cold_host_a.store().lora_epoch(), 0);
+        assert_eq!(cold_host_b.store().lora_epoch(), 0);
+        let cold_a = {
+            let mut ctx = harness.ctx().unwrap();
+            run_h3_static_row_projection(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let cold_b = {
+            let mut ctx = harness.ctx().unwrap();
+            run_h3_static_row_projection(&mut cold_host_b, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        assert_ne!(cold_a, cold_b, "distinct checkpoints must produce distinct projections");
+
+        // Alternating warm A -> B -> A with identical text and matching local counters (0, 0)
+        // must match each checkpoint's own cold control.
+        let mut warm_host_a = build_tiny_aux_host(1.0);
+        let mut warm_host_b = build_tiny_aux_host(3.0);
+        assert_eq!(warm_host_a.store().revision(), warm_host_b.store().revision());
+        assert_eq!(warm_host_a.store().lora_epoch(), warm_host_b.store().lora_epoch());
+
+        let warm_a1 = {
+            let mut ctx = harness.ctx().unwrap();
+            run_h3_static_row_projection(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let warm_b = {
+            let mut ctx = harness.ctx().unwrap();
+            run_h3_static_row_projection(&mut warm_host_b, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let warm_a2 = {
+            let mut ctx = harness.ctx().unwrap();
+            run_h3_static_row_projection(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+
+        assert_eq!(warm_a1, cold_a, "warm A (1) must match cold A");
+        assert_eq!(warm_b, cold_b, "warm B must match cold B without colliding with A");
+        assert_eq!(warm_a2, cold_a, "warm A (2) must match cold A without colliding with B");
+    }
+
+    #[test]
+    fn h3_host_session_rolls_back_failed_lora_switch_and_preserves_prior_adapter() {
+        let mut host = build_tiny_aux_host(1.0).with_auto_sync_ctx_loras(true);
+        let lora_a = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "h3_lora_a",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![LoraLayerDelta::new(
+                "context_embedder.weight",
+                8,
+                8,
+                1,
+                1.0,
+                vec![1.0_f32; 8],
+                vec![1.0_f32; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap()],
+        )));
+        let bad_lora_b = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "h3_lora_bad",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![LoraLayerDelta::new(
+                "context_embedder.weight",
+                5,
+                5, // intentional shape mismatch vs [8, 8]
+                1,
+                1.0,
+                vec![1.0_f32; 5],
+                vec![1.0_f32; 5],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap()],
+        )));
+
+        let cfg = tiny_refiner_cfg();
+        let runs = vec![H3StaticRun::Text { offset: 0, len: 1 }];
+        let text_in = Some(
+            HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap(),
+        );
+        let mut harness = LocalRunHarness::new();
+        let out_a1 = {
+            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
+            run_h3_static_row_projection(&mut host, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let bad_res = {
+            let mut ctx = harness.ctx().unwrap().with_loras(bad_lora_b);
+            run_h3_static_row_projection(&mut host, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+        };
+        assert!(bad_res.is_err(), "malformed LoRA must fail loudly");
+        let out_a2 = {
+            let mut ctx = harness.ctx().unwrap().with_loras(lora_a);
+            run_h3_static_row_projection(&mut host, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        assert_eq!(out_a1, out_a2, "failed LoRA switch must not corrupt subsequent LoRA A render");
+    }
 }

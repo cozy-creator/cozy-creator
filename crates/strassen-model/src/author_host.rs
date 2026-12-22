@@ -77,10 +77,21 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 fn map_author_error(err: AuthorError) -> ModelError {
     match err {
-        AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled) => ModelError::Cancelled,
+        AuthorError::Cancelled
+        | AuthorError::Exec(ExecError::Cancelled)
+        | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
         // Child-local cancel MUST NOT be conflated with parent request cancellation (R-A S9).
         AuthorError::ChildCancelled { call_index } => {
             ModelError::Execution(format!("child operation {call_index} cancelled"))
+        }
+        AuthorError::Exec(
+            err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. }),
+        ) => ModelError::Strassen(strassen::Error::OutOfMemory(err.to_string())),
+        AuthorError::ResourceExhausted(msg) => {
+            ModelError::Strassen(strassen::Error::OutOfMemory(msg))
+        }
+        AuthorError::Exec(ExecError::Backend { context, detail }) => {
+            ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
         }
         AuthorError::Strassen(e) => ModelError::from(e),
         other => ModelError::Execution(other.to_string()),
@@ -1345,6 +1356,18 @@ impl HostAuthorSession {
     #[inline]
     pub fn backend_stats(&self) -> strassen::exec::LiveBackendStats {
         self.session.backend().stats().clone()
+    }
+
+    /// Resolve the active planner [`HardwareBudget`] for `ctx` (respecting VRAM caps, engine
+    /// budget, and live device headroom) so model runners consult the planner instead of
+    /// hard-coding VRAM thresholds locally.
+    pub fn hardware_budget(
+        &self,
+        ctx: &RunCtx<'_>,
+        steps_hint: usize,
+    ) -> crate::Result<HardwareBudget> {
+        let vram_cap_bytes = resolve_vram_cap(ctx);
+        build_engine_budget(&self.engine, vram_cap_bytes, steps_hint)
     }
 
     /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving

@@ -686,44 +686,34 @@ async fn run_decoder_tiles_batch_host(
     acc.eff_batch = eff_batch;
     let (cos_f32, sin_f32, half) = build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
     let cos_dev = req
-        .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half]).map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?)
-        .await
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half])?)
+        .await?;
     let sin_dev = req
-        .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half]).map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?)
-        .await
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
+        .await?;
     let zero_cls_dev = req
-        .import(
-            HostTensor::from_f32_as(&vec![0.0f32; cfg.dim()], vec![1, 1, cfg.dim()], act_dtype)
-                .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?,
-        )
-        .await
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        .import(HostTensor::from_f32_as(
+            &vec![0.0f32; cfg.dim()],
+            vec![1, 1, cfg.dim()],
+            act_dtype,
+        )?)
+        .await?;
 
     let slot_owned = slot.to_owned();
     if tiles <= eff_batch {
         let in_dev = req
-            .import(
-                HostTensor::from_f32_as(tiles_f32, tile_shape.to_vec(), act_dtype)
-                    .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?,
-            )
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            .import(HostTensor::from_f32_as(tiles_f32, tile_shape.to_vec(), act_dtype)?)
+            .await?;
         let t_gpu = Instant::now();
         let out_dev = req
             .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
                 forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
             })
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(format!("H3ViTDecoder tiles failed: {e}")))?;
+            .await?;
         acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
         let t_rb = Instant::now();
-        let host = req
-            .readback(&out_dev)
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        let host = req.readback(&out_dev).await?;
         acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
         return Ok(host);
     }
@@ -738,26 +728,18 @@ async fn run_decoder_tiles_batch_host(
         let len = (tiles - start).min(eff_batch);
         let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len)?;
         let in_dev = req
-            .import(
-                HostTensor::from_f32_as(&sub_buf, sub_sh, act_dtype)
-                    .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?,
-            )
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            .import(HostTensor::from_f32_as(&sub_buf, sub_sh, act_dtype)?)
+            .await?;
         let t_gpu = Instant::now();
         let out_dev = req
             .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
                 forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
             })
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(format!("H3ViTDecoder tile chunk failed: {e}")))?;
+            .await?;
         acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
         let t_rb = Instant::now();
-        let host = req
-            .readback(&out_dev)
-            .await
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        let host = req.readback(&out_dev).await?;
         acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
         let hdt = host.dtype();
         let matches_16bit = matches!(hdt, DType::Bf16 | DType::Fp16)
@@ -771,7 +753,7 @@ async fn run_decoder_tiles_batch_host(
             }
         } else {
             all_16bit = false;
-            let f32s = host.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            let f32s = host.to_f32()?;
             chunks.push((f32s, host.shape().to_vec()));
         }
         start += len;
@@ -779,8 +761,7 @@ async fn run_decoder_tiles_batch_host(
     if all_16bit
         && let (Some(sh), Some(dt)) = (raw16_shape, raw16_dtype)
     {
-        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16_concat)
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()));
+        return Ok(HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16_concat)?);
     }
     let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
     let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0)?;
@@ -1106,7 +1087,7 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
             let refs: Vec<(&[f32], &[usize])> =
                 flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
             let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-            let out_h = run_decoder_tiles_batch_host(
+            let out_h = match run_decoder_tiles_batch_host(
                 req,
                 slot,
                 cfg,
@@ -1116,12 +1097,26 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
                 free_vram_bytes,
                 &mut acc,
             )
-            .await?;
+            .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            };
             if tx_in.send(out_h).is_err() {
                 break;
             }
         }
         drop(tx_in);
+        if first_err.is_some() {
+            // Unblock the stitcher thread immediately before joining so a tile OOM/cancel never
+            // stalls on a full `sync_channel` or races with caller reset/retry.
+            drop(rx_out);
+            let _ = worker.join();
+            return Err(first_err.expect("checked Some"));
+        }
         for item in rx_out {
             if first_err.is_some() {
                 continue;

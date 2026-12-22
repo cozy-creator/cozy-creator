@@ -2465,6 +2465,8 @@ impl LiveExecBackend {
         end_op: usize,
         use_counts: &BTreeMap<ValId, usize>,
         graph_outputs: &BTreeSet<ValId>,
+        direct_inputs: &BTreeSet<ValId>,
+        opt: &ScheduleOptPlan,
         node: &OpNode,
         input_descs: &[&TensorDesc],
         input_slices: &[(ValId, ArenaSlice)],
@@ -2475,6 +2477,7 @@ impl LiveExecBackend {
             || self.inject_unplanned_alloc_at_node.is_some()
             || node.outputs.len() != 1
             || output_slices.len() != 1
+            || node.inputs.iter().any(|v| direct_inputs.contains(v))
         {
             return None;
         }
@@ -2643,7 +2646,8 @@ impl LiveExecBackend {
         // outputs never clobber any prologue input buffer.
         let mut matched = 0usize;
         let mut common_kernel: Option<&str> = None;
-        for next_op in &plan.schedule[sched_idx + 1..end_op] {
+        for (rel_idx, next_op) in plan.schedule[sched_idx + 1..end_op].iter().enumerate() {
+            let next_sched_idx = sched_idx + 1 + rel_idx;
             let ScheduleOp::ComputeNode {
                 node_id: next_id,
                 kernel_id: next_kid,
@@ -2658,6 +2662,12 @@ impl LiveExecBackend {
             let next_node = graph.node(*next_id)?;
             if next_node.inputs.first().copied() != Some(out_val) {
                 break;
+            }
+            if opt.skip_ops.contains(&next_sched_idx)
+                || opt.split_linear_in.contains_key(&next_sched_idx)
+                || opt.swiglu_linear_out.contains_key(&next_sched_idx)
+            {
+                return None;
             }
             if next_node.inputs[1..].contains(&out_val) {
                 return None;
@@ -2967,6 +2977,8 @@ impl LiveExecBackend {
                             end_op,
                             &use_counts,
                             &graph_outputs,
+                            &direct_inputs,
+                            &opt,
                             node,
                             &input_descs,
                             &resolved_inputs,
@@ -3804,7 +3816,7 @@ fn analyze_cuda_schedule_range(
             if opt.skip_ops.contains(&idx) { continue; }
             let Some((node_mod, _, _, _, _)) = get_compute(idx) else { continue };
             let OpKind::Modulate { norm_kind: NormKind::LayerNorm | NormKind::RmsNorm, zero_centered: false, weight: None, bias: None, .. } = &node_mod.op else { continue };
-            if node_mod.inputs.len() != 3 { continue; }
+            if node_mod.inputs.len() != 3 || node_mod.inputs.iter().any(|v| direct_inputs.contains(v)) { continue; }
             let (Some(x_d), Some(sh_d), Some(sc_d)) = (
                 graph.value_desc(node_mod.inputs[0]),
                 graph.value_desc(node_mod.inputs[1]),
@@ -3972,10 +3984,21 @@ fn analyze_cuda_schedule_range(
             OpKind::QkNormRope { .. } => {
                 for slot in 0..2 {
                     let (in_val, out_val) = (ins[slot].0, outs[slot].0);
-                    if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) { continue; }
+                    if graph_outputs.contains(&out_val)
+                        || graph_outputs.contains(&in_val)
+                        || direct_inputs.contains(&in_val)
+                    {
+                        continue;
+                    }
                     let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[slot].1);
                     let lu = last_use.get(&out_val).copied().unwrap_or(idx);
                     if lu >= end_op { continue; }
+                    let overlaps_graph_output = graph_outputs.iter().any(|&gv| {
+                        active_slice_of.get(&gv).is_some_and(|gs| {
+                            ranges_overlap(src.offset, src.len, gs.offset, gs.len)
+                        })
+                    });
+                    if overlaps_graph_output { continue; }
                     // Safe to mutate `src` in-place iff no later non-skipped op reads any other
                     // value overlapping `src` and no op in (idx+1..=lu) writes over `src`.
                     let other_reader = ((idx + 1)..plan.schedule.len()).any(|mid| {
@@ -4121,13 +4144,21 @@ fn analyze_cuda_schedule_range(
             let prev_len = valid_seg.len();
             let snapshot = valid_seg.clone();
             valid_seg.retain(|&v| {
-                let my_segs = &seg_cands[&v].segs;
+                let my_cand = &seg_cands[&v];
+                let my_segs = &my_cand.segs;
+                let my_total_rows: usize = my_segs.iter().map(|s| s.2).sum();
+                let my_dim = my_cand.dim;
                 let Some(cs) = consumers.get(&v) else { return false };
                 cs.iter().all(|&op_c| {
                     if opt.skip_ops.contains(&op_c) {
                         return true;
                     }
                     let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else { return false };
+                    let x_matches_seg = graph.value_desc(cn.inputs[0]).is_some_and(|d| {
+                        d.dtype == DType::Bf16
+                            && d.shape.last() == Some(&my_dim)
+                            && d.numel().ok().is_some_and(|n| n / my_dim == my_total_rows)
+                    });
                     if (opt.fused_mod_quant.contains_key(&op_c)
                         || (matches!(
                             cn.op,
@@ -4138,8 +4169,10 @@ fn analyze_cuda_schedule_range(
                                 bias: None,
                                 ..
                             }
-                        ) && graph.value_desc(cn.inputs[0]).is_some_and(|d| d.dtype == DType::Bf16)))
+                        ) && x_matches_seg))
                         && cn.inputs.len() == 3
+                        && x_matches_seg
+                        && !direct_inputs.contains(&cn.inputs[0])
                     {
                         if cn.inputs[1] != v && cn.inputs[2] != v {
                             return false;
@@ -4155,7 +4188,9 @@ fn analyze_cuda_schedule_range(
                     } else if matches!(cn.op, OpKind::GateResidual { mode: GateMode::Linear })
                         && cn.inputs.len() >= 3
                         && cn.inputs[2] == v
-                        && graph.value_desc(cn.inputs[0]).is_some_and(|d| d.dtype == DType::Bf16)
+                        && x_matches_seg
+                        && !direct_inputs.contains(&cn.inputs[0])
+                        && !direct_inputs.contains(&cn.inputs[1])
                     {
                         true
                     } else if matches!(cn.op, OpKind::Concat { axis: 0 })
@@ -4180,12 +4215,20 @@ fn analyze_cuda_schedule_range(
             );
             opt.skip_ops.insert(c.op_idx);
         }
+        // Only skip non-concat `Expand` producers when EVERY consumer is a validated `Concat` in
+        // `valid_seg` (never skip an `Expand` whose consumer is an aliased `Reshape`/`Slice`!).
         for (&v, c) in &seg_cands {
             if !c.is_concat
                 && !graph_outputs.contains(&v)
-                && consumers
-                    .get(&v)
-                    .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|op| opt.skip_ops.contains(op)))
+                && consumers.get(&v).is_some_and(|cs| {
+                    !cs.is_empty()
+                        && cs.iter().all(|&op| {
+                            get_compute(op).is_some_and(|(cn, _, _, c_outs, _)| {
+                                matches!(cn.op, OpKind::Concat { axis: 0 })
+                                    && c_outs.first().is_some_and(|(ov, _)| valid_seg.contains(ov))
+                            })
+                        })
+                })
             {
                 opt.skip_ops.insert(c.op_idx);
             }

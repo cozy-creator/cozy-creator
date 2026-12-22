@@ -743,6 +743,7 @@ impl MinimaxH3ImagePlugin {
                 let s = sess.as_any_mut().downcast_mut::<MinimaxH3ImageSession>().expect("session");
                 let pdd_heads = s.pdd_heads.clone();
                 let env_with_heads = (&denoise_env, &pdd_heads);
+                let _yield_guard = strassen_model::enter_sampler_yield_scope(split_ctx);
                 s.host.run_request_with(split_ctx, H3_IMAGE_STEPS, &env_with_heads, |r, (env, heads)| {
                     Box::pin(async move {
                         let (cfg, segments, attn_policy, outliers, text_h, ref_h, tgt_h, cos_h, sin_h, adalns, t_len, r_len, tgt_len, total_tok) = **env;
@@ -788,6 +789,7 @@ impl MinimaxH3ImagePlugin {
                                 forward_h3_image_dit_step(ops, cfg, &spec, step_idx, t_len, r_len, tgt_len, tgt_x, rf, Some(txt), ad, nm, c, s_t, dt_v, hd)
                             }).await?;
                             r.progress(step_idx + 1, H3_IMAGE_STEPS, "denoising");
+                            r.maybe_yield(step_idx, H3_IMAGE_STEPS)?;
                         }
                         let final_tgt = state.finish();
                         r.readback(&final_tgt).await?.to_f32()
