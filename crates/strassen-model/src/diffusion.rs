@@ -98,7 +98,19 @@ impl SupportedPolicies {
     /// preserving pre-quantized `Int8ConvRot`, `Fp8Rowwise`, `Nvfp4`, `Bf16`, or `Fp16` weights
     /// with zero CPU dequantization (`#5355`, `#5365`, `#5367`).
     pub const fn for_native_checkpoint_lane(workload: ModelWorkload, lane: QuantLane) -> Self {
-        let base = Self { workload, active_lane: lane, ..Self::exact_dense_bf16() };
+        let base = Self {
+            workload,
+            active_lane: lane,
+            allowed_attention_backends: &[
+                AttentionBackend::Auto,
+                AttentionBackend::Cudnn,
+                AttentionBackend::FlashAttention,
+                AttentionBackend::Fp16Accum,
+                AttentionBackend::Int8Mma,
+            ],
+            allows_lossy_profile_attention: true,
+            ..Self::exact_dense_bf16()
+        };
         match lane {
             QuantLane::Bf16 => base,
             QuantLane::Fp16 => Self {

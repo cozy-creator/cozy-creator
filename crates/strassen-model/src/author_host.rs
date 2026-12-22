@@ -571,6 +571,7 @@ impl HostAuthorSession {
         let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
             .map_err(|e| ModelError::Execution(e.to_string()))?;
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_multi_plan_cache(true);
 
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
@@ -644,6 +645,9 @@ impl HostAuthorSession {
             LiveExecBackend::with_config(Arc::clone(&engine), config)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        if engine.is_cuda() {
+            backend.set_retain_multi_plan_cache(true);
+        }
         if let Some(pg) = ctx.process_group() {
             backend.set_process_group(Some(Arc::clone(pg)));
         }
@@ -1021,9 +1025,14 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
-        // Settle request scratch (arena, staging, request handles) unconditionally on success,
-        // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
-        self.session.drain_ephemeral_keep_pinned();
+        // On success, settle request handles while keeping multi-plan pinned weights, high-water
+        // arena, and captured CUDA Graphs warm when they fit in VRAM; on error/cancellation,
+        // release ephemeral arena/staging buffers unconditionally (`cr-444` Standards #2).
+        if res.is_ok() {
+            self.session.settle_request_keep_warm();
+        } else {
+            self.session.drain_ephemeral_keep_pinned();
+        }
         // A8: if this request switched adapters and then failed (e.g. during pre-Ready adapter
         // baking), invalidate `active_adapter_fingerprint` and clear the broken overlay so the
         // next request ALWAYS reconciles cleanly instead of silently running the failed adapter!

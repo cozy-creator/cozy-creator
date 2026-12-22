@@ -123,7 +123,12 @@ fn klein_parallel_block<'g>(
     let seq = blk.shape(x)?[0];
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
     let adaln = Mod { shift: Some(mod3.shift), scale: mod3.scale, rows: mod3.rows };
-    let normed = blk.modulate(x, &adaln, Norm::LAYER, cfg.eps)?;
+    let normed = if matches!(mod3.rows, Rows::PerBatch) {
+        let x3 = blk.reshape(x, [1, seq, d])?;
+        blk.reshape(blk.modulate(x3, &adaln, Norm::LAYER, cfg.eps)?, [seq, d])?
+    } else {
+        blk.modulate(x, &adaln, Norm::LAYER, cfg.eps)?
+    };
 
     let attn = blk.sub("attn");
     // Emit to_q, to_k, to_v, and ff.linear_in back-to-back on `normed` so INT8/FP8 Hadamard
@@ -143,7 +148,19 @@ fn klein_parallel_block<'g>(
     let attended = attn.attention(q, &[(k, v)], &Attn::new(h, h, hd))?;
     let attn_out = attn.sub("to_out").linear("0", attn.reshape(attended, [seq, d])?, d)?;
 
-    blk.gate_residual(x, blk.add(attn_out, ff_out)?, mod3.gate, mod3.rows, GateMode::Linear)
+    let combined = blk.add(attn_out, ff_out)?;
+    if matches!(mod3.rows, Rows::PerBatch) {
+        let out3 = blk.gate_residual(
+            blk.reshape(x, [1, seq, d])?,
+            blk.reshape(combined, [1, seq, d])?,
+            mod3.gate,
+            mod3.rows,
+            GateMode::Linear,
+        )?;
+        blk.reshape(out3, [seq, d])
+    } else {
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
+    }
 }
 
 fn run_mode_blocks<'g>(
@@ -195,13 +212,13 @@ fn run_joint_blocks_and_head<'g>(
     }
 
     // Diffusers `AdaLayerNormContinuous` order is `(scale, shift)`.
-    let target_img = ops.slice(joint, 0, 0, img_tokens)?;
+    let target_img = ops.reshape(ops.slice(joint, 0, 0, img_tokens)?, [1, img_tokens, d])?;
     let final_mod = Mod {
         scale: ops.slice(mod_final, 1, 0, d)?,
         shift: Some(ops.slice(mod_final, 1, d, d)?),
         rows: Rows::PerBatch,
     };
-    let modulated = ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?;
+    let modulated = ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?;
     ops.linear("proj_out", modulated, cfg.out_channels)
 }
 

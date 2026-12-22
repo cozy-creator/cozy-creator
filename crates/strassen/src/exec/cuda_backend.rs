@@ -625,6 +625,7 @@ pub struct LiveExecBackend {
     prepared_ulysses_rank: UlyssesRankConfig,
     config: LiveBackendConfig,
     require_cuda: bool,
+    retain_multi_plan_cache: bool,
     dma_config: PinnedDmaConfig,
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
@@ -687,6 +688,7 @@ impl LiveExecBackend {
             prepared_ulysses_rank: UlyssesRankConfig::single(),
             config,
             require_cuda: false,
+            retain_multi_plan_cache: false,
             dma_config: PinnedDmaConfig::default(),
             stats: LiveBackendStats::default(),
             host_weights: BTreeMap::new(),
@@ -736,6 +738,49 @@ impl LiveExecBackend {
     pub fn set_require_cuda(&mut self, require_cuda: bool) -> Result<(), ExecError> {
         self.require_cuda = require_cuda;
         self.check_cuda_required("set_require_cuda")
+    }
+
+    /// Enable budget-aware multi-plan residency caching: keeps prior plans' pinned weights,
+    /// high-water activation arena, and captured CUDA Graphs resident across multi-stage
+    /// pipelines (e.g. TE -> DiT -> VAE) whenever the combined footprint fits inside the VRAM
+    /// budget with safe headroom, evicting automatically whenever VRAM pressure requires space.
+    pub fn set_retain_multi_plan_cache(&mut self, enable: bool) {
+        self.retain_multi_plan_cache = enable;
+    }
+
+    /// Settle a completed request while keeping multi-plan pinned weights, high-water arena,
+    /// and captured CUDA Graphs warm whenever `retain_multi_plan_cache` is enabled and within
+    /// budget (otherwise falls back to `drain_ephemeral_keep_pinned()`).
+    pub fn settle_request_keep_warm(&mut self) {
+        #[cfg(feature = "cuda")]
+        if self.retain_multi_plan_cache && self.engine.is_cuda() {
+            let cap = self
+                .config
+                .oom_limit_bytes
+                .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
+                .unwrap_or(0);
+            let headroom = (cap / 10).clamp(512 << 20, 2 << 30);
+            let budget = cap.saturating_sub(headroom);
+            let used = self.cuda_state.as_ref().map_or(0u64, |s| {
+                s.pinned
+                    .total_bytes()
+                    .saturating_add(s.arena.as_ref().map_or(0, DeviceBuf::bytes) as u64)
+            });
+            if budget > 0 && used <= budget {
+                let _ = self.engine.sync_compute();
+                let _ = self.engine.sync_copy();
+                if let Some(state) = self.cuda_state.as_mut() {
+                    state.prepared_outputs.clear();
+                    state.direct_device_input_ptrs.clear();
+                    state.scalar_staging_cursor = 0;
+                    state.cached_quant_act = None;
+                }
+                self.cost_tracker.clear_in_flight();
+                self.sync_tensor_store_stats();
+                return;
+            }
+        }
+        self.drain_ephemeral_internal(false);
     }
 
     /// Install or clear the opt-in [`TapSink`] receiving activation bytes from [`OpKind::Tap`]
@@ -5230,9 +5275,39 @@ impl LiveExecBackend {
         }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
 
-        // 1. Hold exactly this plan's reservations (#5331): VRAM kept beyond them is invisible to
-        //    varena and to `peak_total_vram_bytes`, so evict pinned weights the plan does not name.
-        if state.pinned.keys_any(|k| !required_keys.contains(k)) {
+        // Budget-aware multi-plan residency retention (TE + DiT + VAE): when enabled and the
+        // combined footprint (already-pinned + missing + high-water arena + rings + live tensors)
+        // fits comfortably inside the effective VRAM budget, keep prior plans' weights and arena
+        // resident so multi-stage warm runs incur 0 disk reads, 0 H2D uploads, and 0 CUDA Graph
+        // re-captures. Under tight caps (e.g. 6 GiB), falls back seamlessly to strict eviction.
+        let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
+        let ring_total_bytes: u64 = slot_bytes.values().map(|&v| v as u64).sum();
+        let missing_pinned_bytes: u64 = required_pinned
+            .iter()
+            .filter(|(k, _)| !state.pinned.contains_key(k))
+            .map(|(_, w)| w.bytes)
+            .sum();
+        let effective_cap = self
+            .config
+            .oom_limit_bytes
+            .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
+            .unwrap_or(0);
+        let cache_headroom = (effective_cap / 10).clamp(512 << 20, 2 << 30);
+        let cache_budget = effective_cap.saturating_sub(cache_headroom);
+        let projected_with_cache = state
+            .pinned
+            .total_bytes()
+            .saturating_add(missing_pinned_bytes)
+            .saturating_add(cur_arena_bytes.max(required_arena_bytes) as u64)
+            .saturating_add(ring_total_bytes)
+            .saturating_add(self.stats.resident_tensor_bytes);
+        let keep_resident_cache = self.retain_multi_plan_cache
+            && cache_budget > 0
+            && projected_with_cache <= cache_budget;
+
+        // 1. Evict non-required pinned weights when strict single-plan mode is active OR when
+        //    retaining prior plans would exceed the effective VRAM cache budget.
+        if !keep_resident_cache && state.pinned.keys_any(|k| !required_keys.contains(k)) {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);
@@ -5257,9 +5332,15 @@ impl LiveExecBackend {
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }
 
-        // 2. Back exactly the plan's ActivationArena reservation; a new arena retires every
-        //    captured graph and graphlet, since they hold the old arena's addresses (#5311).
-        if state.arena.as_ref().map_or(0, DeviceBuf::bytes) != required_arena_bytes {
+        // 2. Back the plan's ActivationArena reservation: in multi-plan cache mode, keep an
+        //    existing larger arena at its stable VA so captured CUDA Graphs stay live across
+        //    stages; grow only when needed, and shrink only when VRAM pressure requires it.
+        let need_arena_realloc = if keep_resident_cache {
+            cur_arena_bytes < required_arena_bytes
+        } else {
+            cur_arena_bytes != required_arena_bytes
+        };
+        if need_arena_realloc {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_arena_sync", 0, e))?;
             retire_graphs(&self.engine, state, true);
@@ -6353,22 +6434,38 @@ impl LiveExecBackend {
                                 )
                             },
                         ),
-                        "flash_attention_bf16" => run_batches_impl(
-                            padded_multi_batch,
-                            b,
-                            q_p,
-                            k_p,
-                            v_p,
-                            o_p,
-                            q_b_bytes,
-                            kv_b_bytes,
-                            |qp, kp, vp, op, bi| {
-                                cuda.ops().flash_sdpa_bf16(
-                                    qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs,
-                                    scale, stream,
-                                )
-                            },
-                        ),
+                        "flash_attention_bf16" => {
+                            let use_fp16acc = matches!(
+                                self.engine.arch(),
+                                crate::kernels::SmArch::Sm86
+                                    | crate::kernels::SmArch::Sm89
+                                    | crate::kernels::SmArch::Sm120
+                                    | crate::kernels::SmArch::Sm121
+                            ) && cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                            run_batches_impl(
+                                padded_multi_batch,
+                                b,
+                                q_p,
+                                k_p,
+                                v_p,
+                                o_p,
+                                q_b_bytes,
+                                kv_b_bytes,
+                                |qp, kp, vp, op, bi| {
+                                    if use_fp16acc {
+                                        cuda.ops().flash_sdpa_bf16_fp16acc(
+                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
+                                            qs, scale, stream,
+                                        )
+                                    } else {
+                                        cuda.ops().flash_sdpa_bf16(
+                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
+                                            qs, scale, stream,
+                                        )
+                                    }
+                                },
+                            )
+                        }
                         "attention_int8_mma" => {
                             let (wp, wl) = ws_arg.ok_or_else(|| {
                                 Error::Config("attention_int8_mma requires workspace slice".into())
@@ -6430,45 +6527,40 @@ impl LiveExecBackend {
                                     "single_head_sdpa_tiled workspace {ws_len} B < needed {need} B"
                                 )));
                             }
-                            let q_f32 = ws_base;
-                            let k_f32 = q_f32 + q_f32_bytes as u64;
-                            let scores_f32 = k_f32 + k_f32_bytes as u64;
+                            let scores_f32 = ws_base + (q_f32_bytes + k_f32_bytes) as u64;
                             let probs_low = scores_f32 + scores_f32_bytes as u64;
                             for bi in 0..b_sz {
                                 let qb_ptr = q_p + (bi * q_stride_s * hd * eb) as u64;
                                 let kb_ptr = k_p + (bi * k_stride_s * hd * eb) as u64;
                                 let vb_ptr = v_p + (bi * k_stride_s * hd * eb) as u64;
                                 let ob_ptr = o_p + (bi * q_stride_s * hd * eb) as u64;
-                                cuda.ops().cast_dtype(
-                                    kb_ptr,
-                                    k_f32,
-                                    (sk_u * hd) as i64,
-                                    src_code,
-                                    0,
-                                    stream,
-                                )?;
                                 for q0 in (0..sq_u).step_by(bq) {
                                     let tile_q = (sq_u - q0).min(bq);
                                     let qt_ptr = qb_ptr + (q0 * hd * eb) as u64;
                                     let ot_ptr = ob_ptr + (q0 * hd * eb) as u64;
-                                    cuda.ops().cast_dtype(
-                                        qt_ptr,
-                                        q_f32,
-                                        (tile_q * hd) as i64,
-                                        src_code,
-                                        0,
-                                        stream,
-                                    )?;
-                                    cuda.cublas().linear_f32(
-                                        q_f32,
-                                        k_f32,
-                                        scores_f32,
-                                        tile_q,
-                                        sk_u,
-                                        hd,
-                                        cuda.cublas_workspace(),
-                                        stream,
-                                    )?;
+                                    match q_desc.dtype {
+                                        DType::Bf16 => cuda.cublas().linear_bf16_to_f32(
+                                            qt_ptr,
+                                            kb_ptr,
+                                            scores_f32,
+                                            tile_q,
+                                            sk_u,
+                                            hd,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        DType::Fp16 => cuda.cublas().linear_fp16_to_f32(
+                                            qt_ptr,
+                                            kb_ptr,
+                                            scores_f32,
+                                            tile_q,
+                                            sk_u,
+                                            hd,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        _ => unreachable!(),
+                                    }
                                     cuda.ops().scale_f32_inplace(
                                         scores_f32,
                                         scale,

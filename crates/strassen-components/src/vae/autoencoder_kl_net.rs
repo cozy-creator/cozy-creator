@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 use strassen::author::{
     AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Net, Value,
 };
-use strassen::exec::{AttentionMask, AttentionParams, ExecError, PlanError, WeightEncoding};
-use strassen::prelude::{Accum, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window};
+use strassen::exec::{
+    AccumulationMask, AttentionMask, AttentionParams, ExecError, PlanError, PrecisionReq,
+    WeightEncoding,
+};
+use strassen::prelude::{
+    Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
+};
 use strassen_media::tiling::TileGrid2d;
 use tensorfs::format::{Component, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
@@ -1053,7 +1058,22 @@ fn mid_attention_ops<'g>(
     let q = ops.reshape(ops.linear_opt_bias("to_q", flat, c)?, [n, seq, 1, c])?;
     let k = ops.reshape(ops.linear_opt_bias("to_k", flat, c)?, [n, seq, 1, c])?;
     let v = ops.reshape(ops.linear_opt_bias("to_v", flat, c)?, [n, seq, 1, c])?;
-    let attn = ops.attention(q, &[(k, v)], &Attn::new(1, 1, c))?;
+    let sh_prec = PrecisionReq::exact_dense().with_accumulation(
+        AccumulationMask::F32
+            .union(AccumulationMask::BF16)
+            .union(AccumulationMask::F16),
+    );
+    let attn = ops.with_precision(sh_prec).attention(
+        q,
+        &[(k, v)],
+        &Attn {
+            approx: Approx::MayApproximate {
+                protect_layers: false,
+                protect_steps: false,
+            },
+            ..Attn::new(1, 1, c)
+        },
+    )?;
     let proj = ops
         .sub("to_out")
         .linear_opt_bias("0", ops.reshape(attn, [n, seq, c])?, c)?;

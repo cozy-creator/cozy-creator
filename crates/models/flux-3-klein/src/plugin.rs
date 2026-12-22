@@ -279,11 +279,10 @@ fn build_prepared_invocation(req: NormalizedFlux3Request, meta: &PrepareMeta) ->
     let geometry = DenoiseGeometry::image(req.width, req.height)
         .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
         .with_reference_tokens(estimate_reference_tokens(req.width, req.height, req.conditioning_ref_count()));
-    let text_pre_encode = Some(flux3_klein_text_encode_request(&req.effective_prompt(), None));
     let (entrypoint, adjustments, turbo) = (req.entrypoint.clone(), req.adjustments.clone(), req.turbo);
     PreparedInvocation {
         entrypoint, request: Box::new(req), features, geometry: Some(geometry), adjustments,
-        text_pre_encode, turbo, variant_override: None, lora_activations: BTreeMap::new(),
+        text_pre_encode: None, turbo, variant_override: None, lora_activations: BTreeMap::new(),
         session_key_tags: BTreeMap::new(),
     }
 }
@@ -654,6 +653,9 @@ impl Flux3KleinPlugin {
                 tracing::info!(
                     plugin = FLUX3_KLEIN_SPEC.id, quant_lane = ?sess.quant_lane, native_te = sess.native_te_mounted,
                     cuda_graph_captures = stats.cuda_graph_captures, cuda_graph_replays = stats.cuda_graph_replays,
+                    pinned_uploaded_last_b = stats.pinned_bytes_uploaded_last_run,
+                    pinned_evicted_total = stats.pinned_weights_evicted_total,
+                    resident_pinned_b = stats.resident_pinned_bytes,
                     executed_kernels = ?sess.host.executed_kernels(), "FLUX.3 Klein request complete"
                 );
                 Ok((imgs, peak))
@@ -713,12 +715,37 @@ impl ModelPlugin for Flux3KleinPlugin {
         let native_te = weights
             .checkpoint(TE_SLOT)
             .or_else(|| weights.checkpoint_by_leaf(TE_SLOT))
-            .and_then(|te_ckpt| mount_hf_llm_checkpoint_slot(&store, TE_SLOT, te_ckpt))
-            .and_then(|(cfg_bytes, tok)| {
-                let mut te_cfg = Qwen3VlConfig::from_hf_config_json(&cfg_bytes).ok()?;
-                te_cfg.layers = te_cfg.layers.min(FLUX3_TEXT_MAX_LAYER);
-                te_cfg.validate().ok()?;
-                Some((te_cfg, tok))
+            .and_then(|te_ckpt| {
+                let Some((cfg_bytes, tok)) = mount_hf_llm_checkpoint_slot(&store, TE_SLOT, te_ckpt) else {
+                    tracing::warn!(
+                        components = ?te_ckpt.components().iter().map(|c| &c.name).collect::<Vec<_>>(),
+                        "mount_hf_llm_checkpoint_slot returned None for FLUX.3 Klein text_encoder"
+                    );
+                    return None;
+                };
+                match Qwen3VlConfig::from_hf_config_json(&cfg_bytes) {
+                    Ok(mut te_cfg) => {
+                        te_cfg.layers = te_cfg.layers.min(FLUX3_TEXT_MAX_LAYER);
+                        match te_cfg.validate() {
+                            Ok(()) => {
+                                tracing::info!(
+                                    layers = te_cfg.layers,
+                                    hidden_size = te_cfg.hidden_size,
+                                    "FLUX.3 Klein mounted native strassen_llm::qwen3_vl text encoder"
+                                );
+                                Some((te_cfg, tok))
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "FLUX.3 Klein Qwen3VlConfig::validate failed");
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "FLUX.3 Klein Qwen3VlConfig::from_hf_config_json failed");
+                        None
+                    }
+                }
             });
 
         let mut host = HostAuthorSession::open_for_session(engine, weights, store)?;
