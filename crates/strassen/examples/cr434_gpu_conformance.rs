@@ -8598,6 +8598,9 @@ fn case_16_fp8_nvfp4_lora(
             // Subset ("pos" only) applies +1.0 on col 1 on GPU.
             let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc)
                 .with_adapter_subset(Some(vec!["pos".to_owned()]));
+            store_op
+                .prepare_adapters_for_refs(&[pos_ref.clone()])
+                .map_err(|e| e.to_string())?;
             let pos_only_bytes = store_op
                 .load_weight_bytes_for_ref(&pos_ref)
                 .map_err(|e| e.to_string())?;
