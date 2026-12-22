@@ -8891,8 +8891,7 @@ fn case_16_fp8_nvfp4_lora(
             |ops, xs| {
                 let mut h = xs[0];
                 for bi in 0..nblocks {
-                    let b = ops.block(bi as u32, format!("blocks.{bi}"));
-                    h = b.linear("proj", h, sdim)?;
+                    h = ops.block(bi, "blocks", |b| b.linear("proj", h, sdim))?;
                 }
                 Ok(h)
             },
