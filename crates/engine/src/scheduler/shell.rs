@@ -711,6 +711,16 @@ enum InboxMsg {
     RetireIdleWorkers {
         reply: mpsc::Sender<()>,
     },
+    ReleaseParentGpu {
+        run_key: RunKey,
+        grant_token: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    ReacquireParentGpu {
+        run_key: RunKey,
+        grant_token: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     TryRespawnFailed {
         reply: mpsc::Sender<bool>,
     },
@@ -821,6 +831,9 @@ impl NodeScheduler {
             pending_jobs: BTreeMap::new(),
             active_jobs: BTreeMap::new(),
             yield_flags: BTreeMap::new(),
+            suspended_parent_jobs: BTreeMap::new(),
+            parent_release_waiters: BTreeMap::new(),
+            parent_reacquire_waiters: BTreeMap::new(),
             comm_meta: BTreeMap::new(),
             slab_leases: BTreeMap::new(),
             leases: Arc::clone(&leases),
@@ -1125,6 +1138,45 @@ impl NodeScheduler {
         }
     }
 
+    /// Release a single-GPU parent's active scheduler lane while it parks awaiting child run(s),
+    /// transitioning its GPU to `Healthy` so child runs can execute immediately (`cr-434` Item 5).
+    pub(crate) fn release_parent_gpu_for_child_wait(
+        &self,
+        run_key: RunKey,
+        grant_token: String,
+    ) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox
+            .send(InboxMsg::ReleaseParentGpu {
+                run_key,
+                grant_token,
+                reply,
+            })
+            .map_err(|_| "node scheduler stopped".to_owned())?;
+        rx.recv()
+            .map_err(|_| "node scheduler closed before acknowledging GPU release".to_owned())?
+    }
+
+    /// Reacquire a single-GPU parent's scheduler lane after its awaited child run(s) settle.
+    /// Blocks until the parent's GPU returns to `Healthy`, or fails loudly if the GPU faulted,
+    /// its worker restarted, or the parent was canceled (`cr-434` Item 5).
+    pub(crate) fn reacquire_parent_gpu_after_child_wait(
+        &self,
+        run_key: RunKey,
+        grant_token: String,
+    ) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox
+            .send(InboxMsg::ReacquireParentGpu {
+                run_key,
+                grant_token,
+                reply,
+            })
+            .map_err(|_| "node scheduler stopped".to_owned())?;
+        rx.recv()
+            .map_err(|_| "node scheduler closed before acknowledging GPU reacquire".to_owned())?
+    }
+
     pub(crate) fn kill_all_workers_nonblocking(&self) -> usize {
         let (reply, rx) = mpsc::channel();
         if self
@@ -1189,6 +1241,9 @@ struct Reactor {
     pending_jobs: BTreeMap<JobId, PendingJob>,
     active_jobs: BTreeMap<JobId, ActiveJob>,
     yield_flags: BTreeMap<JobId, Arc<AtomicBool>>,
+    suspended_parent_jobs: BTreeMap<RunKey, JobId>,
+    parent_release_waiters: BTreeMap<JobId, mpsc::Sender<Result<(), String>>>,
+    parent_reacquire_waiters: BTreeMap<JobId, mpsc::Sender<Result<(), String>>>,
     comm_meta: BTreeMap<(u64, u64), CommMeta>,
     slab_leases: BTreeMap<String, SharedSlabLease>,
     leases: Arc<WorkerLeaseTable>,
@@ -1507,6 +1562,7 @@ impl Reactor {
                     let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
+                            && !self.core.has_suspended_parent_on_gpu(gpu)
                             && !matches!(self.core.gpu_state(gpu), Some(GpuState::Suspended { .. }));
                         self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
                     }).collect());
@@ -1535,6 +1591,7 @@ impl Reactor {
                         .iter()
                         .filter(|(g, w)| {
                             w.client.is_some()
+                                && !self.core.has_suspended_parent_on_gpu(g)
                                 && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
                         })
                         .map(|(g, w)| (g.clone(), w.incarnation))
@@ -1555,6 +1612,54 @@ impl Reactor {
                     }
                     let _ = reply.send(());
                 }
+                InboxMsg::ReleaseParentGpu {
+                    run_key,
+                    grant_token,
+                    reply,
+                } => {
+                    let job_id = self
+                        .active_jobs
+                        .iter()
+                        .find_map(|(&jid, a)| (a.meta.run_key.as_ref() == Some(&run_key)).then_some(jid));
+                    let Some(job_id) = job_id else {
+                        let _ = reply.send(Err(
+                            "parent run has no active GPU job in NodeScheduler".into(),
+                        ));
+                        continue;
+                    };
+                    self.suspended_parent_jobs.insert(run_key, job_id);
+                    self.parent_release_waiters.insert(job_id, reply);
+                    self.apply_event(CoreEvent::ParentGpuReleased {
+                        job_id,
+                        grant_token,
+                    });
+                }
+                InboxMsg::ReacquireParentGpu {
+                    run_key,
+                    grant_token,
+                    reply,
+                } => {
+                    let job_id = self
+                        .suspended_parent_jobs
+                        .get(&run_key)
+                        .copied()
+                        .or_else(|| {
+                            self.active_jobs.iter().find_map(|(&jid, a)| {
+                                (a.meta.run_key.as_ref() == Some(&run_key)).then_some(jid)
+                            })
+                        });
+                    let Some(job_id) = job_id else {
+                        let _ = reply.send(Err(
+                            "parent run has no suspended GPU grant in NodeScheduler".into(),
+                        ));
+                        continue;
+                    };
+                    self.parent_reacquire_waiters.insert(job_id, reply);
+                    self.apply_event(CoreEvent::ParentGpuReacquireRequested {
+                        job_id,
+                        grant_token,
+                    });
+                }
                 InboxMsg::TryRespawnFailed { reply } => {
                     let started = self.try_respawn_failed_workers(None);
                     let _ = reply.send(started);
@@ -1566,7 +1671,10 @@ impl Reactor {
                 }
                 InboxMsg::EvictIdle { reply } => {
                     let idle_gpus: Vec<PhysicalGpuId> = self.workers.keys()
-                        .filter(|g| matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. })))
+                        .filter(|g| {
+                            !self.core.has_suspended_parent_on_gpu(g)
+                                && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
+                        })
                         .cloned().collect();
                     let mut pending = Vec::new();
                     for g in idle_gpus {
@@ -1659,6 +1767,13 @@ impl Reactor {
                 JobAction::OnDispatch(cb) => cb(Err("node scheduler stopped".into())),
             }
         }
+        for (_, waiter) in std::mem::take(&mut self.parent_release_waiters) {
+            let _ = waiter.send(Err("node scheduler stopped".into()));
+        }
+        for (_, waiter) in std::mem::take(&mut self.parent_reacquire_waiters) {
+            let _ = waiter.send(Err("node scheduler stopped".into()));
+        }
+        self.suspended_parent_jobs.clear();
         let workers = std::mem::take(&mut self.workers);
         for (gpu, w) in workers {
             let inc = w.incarnation;
@@ -1870,8 +1985,22 @@ impl Reactor {
     fn apply_event(&mut self, ev: CoreEvent) {
         let tick = self.now_tick();
         if !self.pending_wal_events.is_empty() && !self.flush_pending_wal_events() {
-            if let CoreEvent::SubmitJob(spec) = ev { self.fail_wal_submission(spec.id, &self.wal_error.clone().unwrap_or_else(|| "pending WAL recovery".into())); }
-            else { self.pending_wal_events.push_back((tick, ev)); }
+            let msg = self.wal_error.clone().unwrap_or_else(|| "pending WAL recovery".into());
+            match ev {
+                CoreEvent::SubmitJob(spec) => self.fail_wal_submission(spec.id, &msg),
+                CoreEvent::ParentGpuReleased { job_id, .. } => {
+                    self.suspended_parent_jobs.retain(|_, j| *j != job_id);
+                    if let Some(w) = self.parent_release_waiters.remove(&job_id) {
+                        let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
+                    }
+                }
+                CoreEvent::ParentGpuReacquireRequested { job_id, .. } => {
+                    if let Some(w) = self.parent_reacquire_waiters.remove(&job_id) {
+                        let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
+                    }
+                }
+                other => self.pending_wal_events.push_back((tick, other)),
+            }
             return;
         }
         let pre = self.preemption_log_preview(&ev);
@@ -1882,10 +2011,23 @@ impl Reactor {
                 let msg = err.to_string();
                 self.wal_error = Some(msg.clone());
                 tracing::error!(error = %msg, "scheduler WAL write failed; failing closed");
-                if let CoreEvent::SubmitJob(spec) = ev { self.fail_wal_submission(spec.id, &msg); }
-                else {
-                    self.pending_wal_events.push_back((tick, ev));
-                    if !self.wal_retry_scheduled { self.wal_retry_scheduled = true; let _ = self.inbox_tx.send(InboxMsg::FlushPendingWal); }
+                match ev {
+                    CoreEvent::SubmitJob(spec) => self.fail_wal_submission(spec.id, &msg),
+                    CoreEvent::ParentGpuReleased { job_id, .. } => {
+                        self.suspended_parent_jobs.retain(|_, j| *j != job_id);
+                        if let Some(w) = self.parent_release_waiters.remove(&job_id) {
+                            let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
+                        }
+                    }
+                    CoreEvent::ParentGpuReacquireRequested { job_id, .. } => {
+                        if let Some(w) = self.parent_reacquire_waiters.remove(&job_id) {
+                            let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
+                        }
+                    }
+                    other => {
+                        self.pending_wal_events.push_back((tick, other));
+                        if !self.wal_retry_scheduled { self.wal_retry_scheduled = true; let _ = self.inbox_tx.send(InboxMsg::FlushPendingWal); }
+                    }
                 }
             }
         }
@@ -2140,9 +2282,45 @@ impl Reactor {
                     let wire = WireCommand::ResumeGang(ResumeGang { stamp, request_id: self.active_request_id(job_id), step_idx });
                     let _ = self.send_worker_wire(&gpu, worker_incarnation, &wire);
                 }
+                CoreCommand::ParentGpuReleaseAck { job_id, ok, detail } => {
+                    if ok {
+                        if let Some(a) = self.active_jobs.get(&job_id) {
+                            a.preempt_paused.store(true, Ordering::Release);
+                        }
+                    } else {
+                        self.suspended_parent_jobs.retain(|_, j| *j != job_id);
+                    }
+                    if let Some(waiter) = self.parent_release_waiters.remove(&job_id) {
+                        let _ = waiter.send(if ok { Ok(()) } else { Err(detail) });
+                    }
+                }
+                CoreCommand::ParentGpuReacquired { job_id, .. } => {
+                    if let Some(a) = self.active_jobs.get(&job_id) {
+                        a.preempt_paused.store(false, Ordering::Release);
+                    }
+                    self.suspended_parent_jobs.retain(|_, j| *j != job_id);
+                    if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
+                        let _ = waiter.send(Ok(()));
+                    }
+                }
+                CoreCommand::ParentGpuReacquireFailed { job_id, reason, .. } => {
+                    if let Some(a) = self.active_jobs.get(&job_id) {
+                        a.preempt_paused.store(false, Ordering::Release);
+                    }
+                    self.suspended_parent_jobs.retain(|_, j| *j != job_id);
+                    if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
+                        let _ = waiter.send(Err(reason));
+                    }
+                }
                 CoreCommand::FailJob { job_id, reason } => {
                     self.active_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
+                    if let Some(waiter) = self.parent_release_waiters.remove(&job_id) {
+                        let _ = waiter.send(Err(reason.clone()));
+                    }
+                    if let Some(waiter) = self.parent_reacquire_waiters.remove(&job_id) {
+                        let _ = waiter.send(Err(reason.clone()));
+                    }
                     if let Some(pending) = self.pending_jobs.remove(&job_id) {
                         match pending.action {
                             JobAction::GangInvoke { reply, .. } => {
@@ -2158,6 +2336,7 @@ impl Reactor {
                 CoreCommand::CompleteJob { job_id } => {
                     self.active_jobs.remove(&job_id);
                     self.yield_flags.remove(&job_id);
+                    self.suspended_parent_jobs.retain(|_, j| *j != job_id);
                 }
             }
         }
@@ -2403,10 +2582,11 @@ impl Reactor {
             };
             host_credit = host_ram_credit_bytes;
             vram_budget = vram_budget_bytes;
-            if let Some(w) = self
-                .workers
-                .get(&gpu)
-                .filter(|w| w.incarnation == worker_incarnation)
+            if !self.core.has_suspended_parent_on_gpu(&gpu)
+                && let Some(w) = self
+                    .workers
+                    .get(&gpu)
+                    .filter(|w| w.incarnation == worker_incarnation)
             {
                 if let Some(client) = w.client.clone() {
                     let nccl_bootstrap = (world_size > 1).then(|| NcclBootstrap {
@@ -3220,45 +3400,69 @@ fn handle_worker_frame(
             return;
         }
         Some(WireEvent::Request) => {
-            let in_flight = InFlightRequestGuard::enter(&client.in_flight_requests);
             client.note_progress();
             let descriptor = if frame.descriptor {
                 platform::handles::recv_fd(stream).ok().map(File::from)
             } else {
                 None
             };
-            let (mut answer, out_fd) = if !frame.malformed.is_empty() {
-                (
-                    device_executor::refused(frame.seq, "malformed_request", frame.malformed.clone()),
-                    None,
-                )
-            } else {
-                let cb = {
-                    let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                    let entry = (!frame.request_id.is_empty())
-                        .then(|| guard.get(&frame.request_id))
-                        .flatten()
-                        .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                    entry.and_then(|c| c.on_request.clone().map(|f| (c.rank, f)))
+            let handle_request = move |client: &WorkerClient, frame: Frame, descriptor: Option<File>| {
+                let in_flight = InFlightRequestGuard::enter(&client.in_flight_requests);
+                let (mut answer, out_fd) = if !frame.malformed.is_empty() {
+                    (
+                        device_executor::refused(frame.seq, "malformed_request", frame.malformed.clone()),
+                        None,
+                    )
+                } else {
+                    let cb = {
+                        let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = (!frame.request_id.is_empty())
+                            .then(|| guard.get(&frame.request_id))
+                            .flatten()
+                            .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
+                        entry.and_then(|c| c.on_request.clone().map(|f| (c.rank, f)))
+                    };
+                    match cb {
+                        Some((rank, f)) => f(rank, &frame, descriptor)
+                            .unwrap_or_else(|e| (device_executor::refused(frame.seq, "request_failed", e.to_string()), None)),
+                        None => (Answer::unavailable(frame.seq), None),
+                    }
                 };
-                match cb {
-                    Some((rank, f)) => f(rank, &frame, descriptor)
-                        .unwrap_or_else(|e| (device_executor::refused(frame.seq, "request_failed", e.to_string()), None)),
-                    None => (Answer::unavailable(frame.seq), None),
+                answer.event = "answer".into();
+                answer.seq = frame.seq;
+                answer.descriptor = out_fd.is_some();
+                if let Ok(bytes) = serde_json::to_vec(&answer) {
+                    let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = seam::write_body(&mut writer, &bytes);
+                    if let Some(fd) = out_fd {
+                        let _ = platform::handles::send_fd(&writer, &fd);
+                    }
                 }
+                drop(in_flight);
+                client.note_progress();
             };
-            answer.event = "answer".into();
-            answer.seq = frame.seq;
-            answer.descriptor = out_fd.is_some();
-            if let Ok(bytes) = serde_json::to_vec(&answer) {
-                let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = seam::write_body(&mut writer, &bytes);
-                if let Some(fd) = out_fd {
-                    let _ = platform::handles::send_fd(&writer, &fd);
+            if matches!(frame.request, Some(executor_api::Request::GpuReacquire(_))) {
+                let seq = frame.seq;
+                let client_bg = client.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("worker-gpu-reacquire".into())
+                    .spawn(move || handle_request(&client_bg, frame, descriptor))
+                {
+                    let mut answer = device_executor::refused(
+                        seq,
+                        "gpu_reacquire_refused",
+                        format!("failed to spawn reacquire handler thread: {err}"),
+                    );
+                    answer.event = "answer".into();
+                    answer.seq = seq;
+                    if let Ok(bytes) = serde_json::to_vec(&answer) {
+                        let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = seam::write_body(&mut writer, &bytes);
+                    }
                 }
+                return;
             }
-            drop(in_flight);
-            client.note_progress();
+            handle_request(client, frame, descriptor);
             return;
         }
         Some(WireEvent::Unknown) => return,
@@ -5393,6 +5597,181 @@ mod tests {
                 .iter()
                 .any(|(g, inc, c, _)| *g == gpu_id(0) && *inc == 2 && c == "flux3-klein"),
             "queued job must execute on fresh incarnation 2: {loads:?}"
+        );
+        sched.stop();
+    }
+
+    #[test]
+    fn single_gpu_parent_release_runs_concurrent_join_children_cancels_cleanly_and_propagates_poison() {
+        let sp = MockSpawner::new();
+        let budget = Arc::new(HostRamBudget::new(64 * GIB));
+        let sched = NodeScheduler::boot(
+            vec![GpuDeviceInfo {
+                gpu: gpu_id(0),
+                ordinal: 0,
+                total_vram_bytes: 24 * GIB,
+            }],
+            PairwiseTopology::SingleGpu,
+            budget,
+            sp.clone(),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched
+                .gpu_occupancy()
+                .first()
+                .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)
+        }));
+
+        // 1. Parent holds GPU-0 -> releases GPU -> two concurrent `join(c1, c2)` children execute
+        //    on GPU-0 (with `has_permanent_workers() == false` so parked worker-0 never deadlocks!)
+        //    -> parent reacquires cleanly while c2 finishes, and WAL replay matches!
+        let parent_key = RunKey::new(None, "run-parent-1");
+        let (ptx, prx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(100),
+                priority: JobPriority::Normal,
+                model_key: "parent-model".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                run_key: Some(parent_key.clone()),
+                request_id: "run-parent-1".into(),
+                ..Default::default()
+            },
+            JobAction::OnDispatch(Box::new(move |r| {
+                let _ = ptx.send(r);
+            })),
+        );
+        let parent_grant = prx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("parent grant")
+            .expect("parent ok");
+        assert!(parent_grant.has_permanent_workers());
+
+        // Release parent's GPU lane for child wait.
+        sched
+            .release_parent_gpu_for_child_wait(parent_key.clone(), "tok-join".into())
+            .expect("parent GPU release must succeed");
+
+        // Submit two concurrent children (modeling `join(c1, c2)`).
+        let (c1_tx, c1_rx) = mpsc::channel();
+        let (c2_tx, c2_rx) = mpsc::channel();
+        for (cid, tx) in [(JobId(101), c1_tx), (JobId(102), c2_tx)] {
+            sched.submit_job(
+                JobSpec {
+                    id: cid,
+                    priority: JobPriority::Child,
+                    model_key: "child-model".into(),
+                    allowed_widths: vec![1],
+                    per_rank_vram_bytes: 6 * GIB,
+                    per_rank_host_ram_bytes: 4 * GIB,
+                    ..JobSpec::default()
+                },
+                JobMeta {
+                    run_key: Some(RunKey::new(None, format!("run-child-{}", cid.0))),
+                    request_id: format!("run-child-{}", cid.0),
+                    ..Default::default()
+                },
+                JobAction::OnDispatch(Box::new(move |r| {
+                    let _ = tx.send(r);
+                })),
+            );
+        }
+
+        // Child 1 dispatches immediately onto GPU-0 as standalone (not parked permanent worker).
+        let g1 = c1_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("child 1 grant")
+            .expect("child 1 ok");
+        assert_eq!(g1.gang_gpus, vec![gpu_id(0)]);
+        assert!(
+            !g1.has_permanent_workers(),
+            "child on suspended parent GPU must not target parked permanent worker"
+        );
+        g1.finish(true, "");
+
+        // Child 2 dispatches next on GPU-0.
+        let g2 = c2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("child 2 grant")
+            .expect("child 2 ok");
+        assert_eq!(g2.gang_gpus, vec![gpu_id(0)]);
+        assert!(!g2.has_permanent_workers());
+
+        // Start parent reacquire in background while child 2 still runs: must block until g2 finishes!
+        let sched_reacq = Arc::clone(&sched);
+        let pk_reacq = parent_key.clone();
+        let reacq_thr = std::thread::spawn(move || {
+            sched_reacq.reacquire_parent_gpu_after_child_wait(pk_reacq, "tok-join".into())
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !reacq_thr.is_finished(),
+            "parent reacquire must wait until child 2 finishes on GPU-0"
+        );
+        g2.finish(true, "");
+        reacq_thr
+            .join()
+            .unwrap()
+            .expect("parent reacquire must succeed once child 2 finishes");
+
+        // 2. Child cancel leaves parent healthy and able to reacquire cleanly.
+        sched
+            .release_parent_gpu_for_child_wait(parent_key.clone(), "tok-cancel".into())
+            .expect("second release succeeds");
+        let (c3_tx, c3_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(103),
+                priority: JobPriority::Child,
+                model_key: "child-cancel".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                run_key: Some(RunKey::new(None, "run-child-103")),
+                request_id: "run-child-103".into(),
+                ..Default::default()
+            },
+            JobAction::OnDispatch(Box::new(move |r| {
+                let _ = c3_tx.send(r);
+            })),
+        );
+        let g3 = c3_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("child 3 grant")
+            .expect("child 3 ok");
+        sched.cancel_job(JobId(103), "user canceled child");
+        g3.finish(false, "canceled");
+        sched
+            .reacquire_parent_gpu_after_child_wait(parent_key.clone(), "tok-cancel".into())
+            .expect("parent must reacquire cleanly after child cancel");
+
+        // 3. Poisoned GPU fault while parent is suspended -> reacquire fails loudly!
+        sched
+            .release_parent_gpu_for_child_wait(parent_key.clone(), "tok-poison".into())
+            .expect("third release succeeds");
+        sched.gpu_fault(gpu_id(0), "xid 79 hardware fault");
+        let err = sched
+            .reacquire_parent_gpu_after_child_wait(parent_key, "tok-poison".into())
+            .expect_err("poisoned GPU fault must fail reacquire loudly");
+        assert!(
+            err.contains("xid 79"),
+            "reacquire error must propagate GPU fault reason, got: {err}"
+        );
+        parent_grant.finish(false, "gpu faulted");
+
+        let replay = sched.replay(None).expect("WAL replay must succeed");
+        assert!(
+            replay.mismatches.is_empty() && replay.hash_matches,
+            "WAL replay must be 100% deterministic: {replay:?}"
         );
         sched.stop();
     }

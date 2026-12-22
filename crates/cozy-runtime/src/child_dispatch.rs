@@ -108,6 +108,8 @@ pub struct IpcGpuReleasePermit {
     request_seq: Arc<AtomicU64>,
     active: Arc<Mutex<ActiveSuspension>>,
     reacquire_error: Arc<Mutex<Option<String>>>,
+    on_before_release: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    on_after_reacquire: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 impl IpcGpuReleasePermit {
@@ -122,7 +124,21 @@ impl IpcGpuReleasePermit {
             request_seq,
             active: Arc::new(Mutex::new(ActiveSuspension::default())),
             reacquire_error: Arc::new(Mutex::new(None)),
+            on_before_release: None,
+            on_after_reacquire: None,
         }
+    }
+
+    /// Attach optional worker-side GPU drain (before sending `gpu_release`) and health-check
+    /// (after `gpu_reacquire` succeeds) hooks (`cr-434` Item 5).
+    pub(crate) fn with_hooks(
+        mut self,
+        on_before_release: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+        on_after_reacquire: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        self.on_before_release = Some(on_before_release);
+        self.on_after_reacquire = Some(on_after_reacquire);
+        self
     }
 
     fn record_reacquire_failure(slot: &Mutex<Option<String>>, reason: String) {
@@ -143,6 +159,13 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
             return Err(err);
         }
         if active.waiters == 0 {
+            if let Some(ref before_release) = self.on_before_release
+                && let Err(reason) = before_release()
+            {
+                return Err(AuthorError::ResourceExhausted(format!(
+                    "gpu_release pre-drain failed: {reason}"
+                )));
+            }
             let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
             let rx = self.demux.register(seq).ok_or_else(|| {
                 AuthorError::ResourceExhausted(
@@ -192,6 +215,7 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         let request_seq = Arc::clone(&self.request_seq);
         let active_arc = Arc::clone(&self.active);
         let reacquire_error = Arc::clone(&self.reacquire_error);
+        let on_after_reacquire = self.on_after_reacquire.clone();
         Ok(PermitReleaseGuard::new(move || {
             let mut g = active_arc.lock().unwrap_or_else(|e| e.into_inner());
             g.waiters = g.waiters.saturating_sub(1);
@@ -225,6 +249,10 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
             match rx.recv() {
                 Ok(ans) => {
                     if let Err(reason) = parse_gpu_reacquire_answer(ans) {
+                        Self::record_reacquire_failure(&reacquire_error, reason);
+                    } else if let Some(ref after_reacquire) = on_after_reacquire
+                        && let Err(reason) = after_reacquire()
+                    {
                         Self::record_reacquire_failure(&reacquire_error, reason);
                     }
                 }
@@ -1077,5 +1105,77 @@ mod tests {
         assert_eq!(decoded2.media_type(), "image/webp");
         assert_eq!(decoded2.content_digest(), digest);
         assert!(decoded2.byte_grant().is_some());
+    }
+
+    #[test]
+    fn ipc_gpu_release_permit_hooks_drain_once_across_join_and_propagate_poison() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-hooked".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "reacquired".into();
+                    a.result = "gpu-grant-hooked".into();
+                    Some(a)
+                }
+                _ => None,
+            }
+        });
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let reacquire_checks = Arc::new(AtomicUsize::new(0));
+        let fail_after = Arc::new(AtomicBool::new(false));
+        let permit = IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        )
+        .with_hooks(
+            {
+                let drain_calls = Arc::clone(&drain_calls);
+                Arc::new(move || {
+                    drain_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })
+            },
+            {
+                let reacquire_checks = Arc::clone(&reacquire_checks);
+                let fail_after = Arc::clone(&fail_after);
+                Arc::new(move || {
+                    reacquire_checks.fetch_add(1, Ordering::AcqRel);
+                    if fail_after.load(Ordering::Acquire) {
+                        Err("CUDA context poisoned during child wait".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        );
+
+        let g1 = permit.suspend_for_child_wait().expect("waiter 1");
+        let g2 = permit.suspend_for_child_wait().expect("waiter 2");
+        assert_eq!(drain_calls.load(Ordering::Acquire), 1);
+        drop(g1);
+        assert_eq!(reacquire_checks.load(Ordering::Acquire), 0);
+        drop(g2);
+        assert_eq!(reacquire_checks.load(Ordering::Acquire), 1);
+        assert!(permit.reacquire_error().is_none());
+
+        // Poison on reacquire hook latches Sticky error and refuses subsequent waits.
+        fail_after.store(true, Ordering::Release);
+        let g3 = permit.suspend_for_child_wait().expect("waiter 3");
+        drop(g3);
+        let poison = permit
+            .reacquire_error()
+            .expect("poisoned reacquire hook must latch error");
+        assert!(matches!(poison, AuthorError::ResourceExhausted(ref m) if m.contains("poisoned")));
+        assert!(permit.suspend_for_child_wait().is_err());
     }
 }

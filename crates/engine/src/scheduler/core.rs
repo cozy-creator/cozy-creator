@@ -78,6 +78,16 @@ impl RunningJob {
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 struct PendingCommInit { key: CommKey, job_id: JobId }
 
+/// Active voluntary GPU-lane suspension held by a 1-GPU parent awaiting child run(s) (`cr-434` Item 5).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) struct SuspendedParent {
+    pub(super) gpu: PhysicalGpuId,
+    pub(super) worker_incarnation: u64,
+    pub(super) grant_token: String,
+    pub(super) saved_phase: StagePhase,
+    pub(super) waiting_reacquire: bool,
+}
+
 mod btreemap_entries {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
@@ -112,6 +122,10 @@ pub struct Core {
     #[serde(default, with = "btreemap_entries")] pub(super) aborting_preemptions: BTreeMap<(JobId, u64), AbortingRound>,
     pub(super) next_pause_epoch: u64,
     pub(super) coresident_by_gpu: BTreeMap<PhysicalGpuId, JobId>,
+    /// Voluntarily suspended single-GPU parents awaiting child runs (`cr-434` Item 5).
+    #[serde(default)] pub(super) parent_suspended: BTreeMap<JobId, SuspendedParent>,
+    /// Sticky poisoned parent suspensions whose GPU faulted or parent canceled before `GpuReacquire`.
+    #[serde(default)] pub(super) poisoned_parent_suspensions: BTreeMap<JobId, (String, String)>,
 }
 
 struct Fnv64(u64);
@@ -130,6 +144,12 @@ impl Core {
     pub fn active_comm_init(&self) -> Option<&CommKey> { self.active_comm_init.as_ref() }
     pub fn queued_len(&self) -> usize { self.queued.len() }
     pub fn running_len(&self) -> usize { self.running.len() }
+    pub fn has_suspended_parent_on_gpu(&self, gpu: &PhysicalGpuId) -> bool {
+        self.parent_suspended.values().any(|sp| sp.gpu == *gpu)
+    }
+    pub fn is_parent_suspended(&self, job_id: JobId) -> bool {
+        self.parent_suspended.contains_key(&job_id)
+    }
     pub fn reserved_host_ram_bytes(&self) -> u64 {
         self.host_ram_by_job.values().copied().fold(0u64, u64::saturating_add)
             .saturating_add(self.shared_slabs.values().map(|(b, _)| *b).fold(0u64, u64::saturating_add))
@@ -149,7 +169,7 @@ impl Core {
         let mut total = 0u64;
         for (jid, run) in &self.running {
             if Some(*jid) == exclude_job { continue; }
-            let yielding = Some(*jid) == yielding_victim;
+            let yielding = Some(*jid) == yielding_victim || self.parent_suspended.contains_key(jid);
             if run.gang_gpus.is_empty() {
                 if !yielding {
                     total = total.saturating_add(self.host_ram_by_job.get(jid).copied().unwrap_or(0));
@@ -295,6 +315,19 @@ impl Core {
                 run.canceling = Some(reason.clone());
                 let gpus = run.gang_gpus.clone();
                 self.clear_aborting_preemptions_for_job(job_id);
+                if let Some(sp) = self.parent_suspended.remove(&job_id) {
+                    let cancel_msg = format!("parent run was canceled: {reason}");
+                    if sp.waiting_reacquire {
+                        cmds.push(Command::ParentGpuReacquireFailed {
+                            job_id,
+                            grant_token: sp.grant_token,
+                            reason: cancel_msg,
+                        });
+                    } else {
+                        self.poisoned_parent_suspensions
+                            .insert(job_id, (sp.grant_token, cancel_msg));
+                    }
+                }
                 for g in gpus { if let Some(r) = self.gpus.get(&g).filter(|r| r.registered) { cmds.push(Command::CancelWorkerJob { job_id, gpu: g, worker_incarnation: r.incarnation, reason: reason.clone() }); } }
             },
             Event::JobProgress { job_id, gpu, phase, step_ms, remaining_ms } => {
@@ -307,6 +340,16 @@ impl Core {
             }
             Event::JobFinished { job_id, ok, detail } => if let Some(run) = self.running.remove(&job_id) {
                 self.clear_aborting_preemptions_for_job(job_id);
+                if let Some(sp) = self.parent_suspended.remove(&job_id) {
+                    if sp.waiting_reacquire {
+                        cmds.push(Command::ParentGpuReacquireFailed {
+                            job_id,
+                            grant_token: sp.grant_token,
+                            reason: "parent finished while awaiting GPU reacquire".into(),
+                        });
+                    }
+                }
+                self.poisoned_parent_suspensions.remove(&job_id);
                 self.release_job_resources(job_id, &run.gang_gpus, run.slab_id.as_deref(), &mut cmds);
                 cmds.push(if ok && run.canceling.is_none() { Command::CompleteJob { job_id } } else { Command::FailJob { job_id, reason: run.canceling.unwrap_or(detail) } });
                 if let Some(co_gpu) = run.coresident_on {
@@ -411,6 +454,8 @@ impl Core {
             Event::AckNotYieldable { stamp, gpu, eta_ms, reason } => self.on_ack_not_yieldable(at, stamp, gpu, eta_ms, reason, &mut cmds),
             Event::LenderRestored { stamp, gpu, ok, registration_valid } => self.on_lender_restored(at, stamp, gpu, ok, registration_valid, &mut cmds),
             Event::GangResumed { stamp, gpu, step_idx } => self.on_gang_resumed(at, stamp, gpu, step_idx, &mut cmds),
+            Event::ParentGpuReleased { job_id, grant_token } => self.on_parent_gpu_released(at, job_id, grant_token, &mut cmds),
+            Event::ParentGpuReacquireRequested { job_id, grant_token } => self.on_parent_gpu_reacquire_requested(at, job_id, grant_token, &mut cmds),
         }
         cmds
     }
@@ -517,6 +562,26 @@ impl Core {
         self.pending_comm_inits = kept;
         self.abort_preemptions_for_dead_gpu(at, dead, &msg, cmds);
         self.coresident_by_gpu.remove(dead);
+        let dead_parents: Vec<JobId> = self
+            .parent_suspended
+            .iter()
+            .filter(|(_, sp)| sp.gpu == *dead)
+            .map(|(jid, _)| *jid)
+            .collect();
+        for jid in dead_parents {
+            if let Some(sp) = self.parent_suspended.remove(&jid) {
+                if sp.waiting_reacquire {
+                    cmds.push(Command::ParentGpuReacquireFailed {
+                        job_id: jid,
+                        grant_token: sp.grant_token,
+                        reason: msg.clone(),
+                    });
+                } else {
+                    self.poisoned_parent_suspensions
+                        .insert(jid, (sp.grant_token, msg.clone()));
+                }
+            }
+        }
         for job_id in self.running.iter().filter(|(_, r)| r.gang_gpus.contains(dead)).map(|(id, _)| *id).collect::<Vec<_>>() {
             let Some(run) = self.running.remove(&job_id) else { continue };
             self.release_job_resources(job_id, &run.gang_gpus, run.slab_id.as_deref(), cmds);
@@ -822,8 +887,201 @@ impl Core {
             break;
         }
     }
+    fn on_parent_gpu_released(&mut self, at: Tick, job_id: JobId, grant_token: String, cmds: &mut Vec<Command>) {
+        let Some(run) = self.running.get(&job_id) else {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: "parent job is not currently running on a GPU".into(),
+            });
+            return;
+        };
+        if run.canceling.is_some() {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: "parent run was canceled".into(),
+            });
+            return;
+        }
+        if run.gang_gpus.len() != 1 {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: format!(
+                    "multi-GPU gang parent (degree={}) cannot release a single rank during child wait",
+                    run.gang_gpus.len()
+                ),
+            });
+            return;
+        }
+        if self.parent_suspended.contains_key(&job_id) {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: "parent GPU grant is already suspended".into(),
+            });
+            return;
+        }
+        if self.preemptions.contains_key(&job_id) {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: "parent GPU is currently preempted by another borrower".into(),
+            });
+            return;
+        }
+        let gpu = run.gang_gpus[0].clone();
+        let Some(r) = self.gpus.get_mut(&gpu) else {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: format!("parent GPU {gpu} not found"),
+            });
+            return;
+        };
+        if !r.is_live() {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: format!("parent GPU {gpu} is out of service"),
+            });
+            return;
+        }
+        let saved_phase = match r.state {
+            GpuState::Busy { job_id: jid, phase, .. } if jid == job_id => phase,
+            _ => {
+                cmds.push(Command::ParentGpuReleaseAck {
+                    job_id,
+                    ok: false,
+                    detail: format!("parent job does not exclusively hold GPU {gpu}"),
+                });
+                return;
+            }
+        };
+        let worker_incarnation = r.incarnation;
+        r.busy_report_received = false;
+        (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Healthy { idle_since: at }, None, None);
+        self.parent_suspended.insert(
+            job_id,
+            SuspendedParent {
+                gpu,
+                worker_incarnation,
+                grant_token,
+                saved_phase,
+                waiting_reacquire: false,
+            },
+        );
+        cmds.push(Command::ParentGpuReleaseAck {
+            job_id,
+            ok: true,
+            detail: String::new(),
+        });
+        self.pump_all(at, cmds);
+    }
+
+    fn on_parent_gpu_reacquire_requested(&mut self, at: Tick, job_id: JobId, grant_token: String, cmds: &mut Vec<Command>) {
+        if let Some((_tok, reason)) = self.poisoned_parent_suspensions.remove(&job_id) {
+            cmds.push(Command::ParentGpuReacquireFailed {
+                job_id,
+                grant_token,
+                reason,
+            });
+            return;
+        }
+        let Some(sp) = self.parent_suspended.get_mut(&job_id) else {
+            cmds.push(Command::ParentGpuReacquireFailed {
+                job_id,
+                grant_token,
+                reason: "parent GPU grant is not currently suspended".into(),
+            });
+            return;
+        };
+        if sp.grant_token != grant_token {
+            cmds.push(Command::ParentGpuReacquireFailed {
+                job_id,
+                grant_token,
+                reason: "grant_token mismatch".into(),
+            });
+            return;
+        }
+        if self.running.get(&job_id).is_none_or(|r| r.canceling.is_some()) {
+            let sp = self.parent_suspended.remove(&job_id).expect("checked");
+            cmds.push(Command::ParentGpuReacquireFailed {
+                job_id,
+                grant_token: sp.grant_token,
+                reason: "parent run was canceled".into(),
+            });
+            return;
+        }
+        let gpu_ok = self
+            .gpus
+            .get(&sp.gpu)
+            .is_some_and(|r| r.is_live() && r.incarnation == sp.worker_incarnation);
+        if !gpu_ok {
+            let sp = self.parent_suspended.remove(&job_id).expect("checked");
+            cmds.push(Command::ParentGpuReacquireFailed {
+                job_id,
+                grant_token: sp.grant_token,
+                reason: format!("parent GPU {} lost or worker restarted while suspended", sp.gpu),
+            });
+            return;
+        }
+        sp.waiting_reacquire = true;
+        self.pump_all(at, cmds);
+    }
+
+    fn pump_parent_reacquires(&mut self, cmds: &mut Vec<Command>) {
+        let ready: Vec<JobId> = self
+            .parent_suspended
+            .iter()
+            .filter_map(|(&jid, sp)| {
+                if !sp.waiting_reacquire {
+                    return None;
+                }
+                let r = self.gpus.get(&sp.gpu)?;
+                let avail = r.is_live()
+                    && r.incarnation == sp.worker_incarnation
+                    && matches!(r.state, GpuState::Healthy { .. })
+                    && !self.aborting_init_gpus.contains_key(&sp.gpu);
+                avail.then_some(jid)
+            })
+            .collect();
+        for jid in ready {
+            let Some(sp) = self.parent_suspended.get(&jid) else { continue };
+            // Re-verify GPU is still Healthy in case an earlier parent in `ready` claimed the same GPU.
+            let still_healthy = self
+                .gpus
+                .get(&sp.gpu)
+                .is_some_and(|r| r.is_live() && r.incarnation == sp.worker_incarnation && matches!(r.state, GpuState::Healthy { .. }));
+            if !still_healthy {
+                continue;
+            }
+            let sp = self.parent_suspended.remove(&jid).expect("checked");
+            if let Some(r) = self.gpus.get_mut(&sp.gpu) {
+                r.busy_report_received = false;
+                (r.state, r.remaining_ms, r.last_step_ms) = (
+                    GpuState::Busy {
+                        job_id: jid,
+                        gang_gpus: vec![sp.gpu.clone()],
+                        phase: sp.saved_phase,
+                    },
+                    None,
+                    None,
+                );
+            }
+            cmds.push(Command::ParentGpuReacquired {
+                job_id: jid,
+                gpu: sp.gpu,
+                worker_incarnation: sp.worker_incarnation,
+                grant_token: sp.grant_token,
+            });
+        }
+    }
+
     pub(super) fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
         loop {
+            self.pump_parent_reacquires(cmds);
             let mut tried = BTreeSet::new();
             while let Some(job_id) = self.next_candidate(at, &tried) {
                 let spec = self.queued[&job_id].spec.clone();
@@ -1592,5 +1850,81 @@ mod tests {
             !big.gpu_status_overlays()[&gpu(0)].tier1_capable,
             "quiescent report while Busy must clear busy_report_received and disable Tier-1 co-residency"
         );
+    }
+
+    #[test]
+    fn parent_gpu_release_admits_children_on_same_gpu_reacquires_and_propagates_fault_poison() {
+        // 1. Single-GPU A -> (B1, B2) -> A: parent releases GPU, two Child jobs execute on the same
+        //    GPU ahead of a queued Normal root job, then parent reacquires BEFORE the Normal job!
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 32);
+        assert_eq!(
+            dispatched(&c.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])))),
+            vec![JobId(1)]
+        );
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(1), .. })));
+
+        // Submit child 1 + unrelated normal job while parent still holds GPU -> both queue.
+        assert!(c.apply(Tick(11), Event::SubmitJob(job(2, JobPriority::Child, "child1", vec![1]))).is_empty());
+        assert!(c.apply(Tick(12), Event::SubmitJob(job(99, JobPriority::Normal, "other", vec![1]))).is_empty());
+
+        // Parent releases GPU -> ack ok=true AND child 1 IMMEDIATELY dispatches onto GPU-0!
+        let rel = c.apply(Tick(13), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "tok-1".into() });
+        assert!(rel.iter().any(|cmd| matches!(cmd, Command::ParentGpuReleaseAck { job_id: JobId(1), ok: true, .. })));
+        assert_eq!(dispatched(&rel), vec![JobId(2)]);
+        assert!(c.has_suspended_parent_on_gpu(&gpu(0)));
+
+        // Double release while already suspended refuses cleanly.
+        let dup = c.apply(Tick(14), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "tok-dup".into() });
+        assert!(dup.iter().any(|cmd| matches!(cmd, Command::ParentGpuReleaseAck { job_id: JobId(1), ok: false, .. })));
+
+        // Submit child 2 (concurrent join(c1, c2)); when child 1 finishes, child 2 runs next!
+        assert!(c.apply(Tick(15), Event::SubmitJob(job(3, JobPriority::Child, "child2", vec![1]))).is_empty());
+        let fin1 = c.apply(Tick(16), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        assert_eq!(dispatched(&fin1), vec![JobId(3)]);
+
+        // Parent requests reacquire while child 2 is still running -> parks without double-booking GPU-0!
+        let req_early = c.apply(Tick(17), Event::ParentGpuReacquireRequested { job_id: JobId(1), grant_token: "tok-1".into() });
+        assert!(req_early.is_empty());
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(3), .. })));
+
+        // Child 2 finishes -> parent IMMEDIATELY reacquires GPU-0 ahead of queued Normal job 99!
+        let fin2 = c.apply(Tick(18), Event::JobFinished { job_id: JobId(3), ok: true, detail: String::new() });
+        assert!(fin2.iter().any(|cmd| matches!(cmd, Command::ParentGpuReacquired { job_id: JobId(1), grant_token, .. } if grant_token == "tok-1")));
+        assert!(dispatched(&fin2).is_empty(), "normal job 99 must not steal GPU from reacquiring parent");
+        assert!(!c.has_suspended_parent_on_gpu(&gpu(0)));
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(1), .. })));
+
+        // Parent finishes -> Normal job 99 now runs cleanly!
+        let fin_p = c.apply(Tick(19), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        assert_eq!(dispatched(&fin_p), vec![JobId(99)]);
+
+        // 2. Multi-GPU gang parent (`degree == 2`) refuses release loudly.
+        let mut gang = boot(2, PairwiseTopology::NvSwitchFull, 48, 64);
+        let mut g2 = job(10, JobPriority::Normal, "gang", vec![2]);
+        g2.preferred_gpus = vec![gpu(0), gpu(1)];
+        let mint = gang.apply(Tick(20), Event::SubmitJob(g2));
+        let (_, _, dr) = finish_comm(&mut gang, 21, &mint);
+        assert_eq!(dispatched(&dr), vec![JobId(10)]);
+        let g_rel = gang.apply(Tick(25), Event::ParentGpuReleased { job_id: JobId(10), grant_token: "tok-g".into() });
+        assert!(g_rel.iter().any(|cmd| matches!(cmd, Command::ParentGpuReleaseAck { job_id: JobId(10), ok: false, detail } if detail.contains("multi-GPU"))));
+
+        // 3. GPU fault while parent is suspended -> reacquire fails loudly (poisoned propagation).
+        let mut fault_c = boot(1, PairwiseTopology::SingleGpu, 24, 32);
+        assert_eq!(dispatched(&fault_c.apply(Tick(30), Event::SubmitJob(job(20, JobPriority::Normal, "p", vec![1])))), vec![JobId(20)]);
+        let _ = fault_c.apply(Tick(31), Event::ParentGpuReleased { job_id: JobId(20), grant_token: "tok-f".into() });
+        let _ = fault_c.apply(Tick(32), Event::GpuFault { gpu: gpu(0), reason: "xid 79 fallen off bus".into() });
+        let fail_reacq = fault_c.apply(Tick(33), Event::ParentGpuReacquireRequested { job_id: JobId(20), grant_token: "tok-f".into() });
+        assert!(fail_reacq.iter().any(|cmd| matches!(cmd, Command::ParentGpuReacquireFailed { job_id: JobId(20), reason, .. } if reason.contains("xid 79"))));
+
+        // 4. Child cancel leaves suspended parent healthy and able to reacquire cleanly.
+        let mut cc = boot(1, PairwiseTopology::SingleGpu, 24, 32);
+        assert_eq!(dispatched(&cc.apply(Tick(40), Event::SubmitJob(job(30, JobPriority::Normal, "p", vec![1])))), vec![JobId(30)]);
+        let _ = cc.apply(Tick(41), Event::ParentGpuReleased { job_id: JobId(30), grant_token: "tok-cc".into() });
+        assert_eq!(dispatched(&cc.apply(Tick(42), Event::SubmitJob(job(31, JobPriority::Child, "ch", vec![1])))), vec![JobId(31)]);
+        let _ = cc.apply(Tick(43), Event::CancelJob { job_id: JobId(31), reason: "child canceled".into() });
+        let _ = cc.apply(Tick(44), Event::JobFinished { job_id: JobId(31), ok: false, detail: "child canceled".into() });
+        let reacq_ok = cc.apply(Tick(45), Event::ParentGpuReacquireRequested { job_id: JobId(30), grant_token: "tok-cc".into() });
+        assert!(reacq_ok.iter().any(|cmd| matches!(cmd, Command::ParentGpuReacquired { job_id: JobId(30), .. })));
+        assert!(matches!(cc.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(30), .. })));
     }
 }

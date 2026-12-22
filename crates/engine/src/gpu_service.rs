@@ -4243,20 +4243,26 @@ impl Pool {
         false
     }
 
-    /// Under Option B `NodeScheduler`, deviceless roots do not hold static between-step GPU lanes.
-    ///
-    /// NOTE (`review-5400-delta` A1): this method does NOT yet release an active GPU parent's
-    /// scheduler lane back to `NodeScheduler::Core` or re-admit it after child completion. Until
-    /// real lane suspension is wired here, [`Self::supports_gpu_parent_suspension`] returns
-    /// `false` so `Engine::calls` refuses `Request::GpuRelease` for `degree >= 1` parents loudly
-    /// instead of deadlocking a single-GPU A->B->A call.
-    pub(crate) fn release(&self, _engine: &Engine, _root: &RootKey) {}
+    /// Release a single-GPU parent's active scheduler lane while it awaits child run(s),
+    /// returning its GPU to `Healthy` in `Engine::NodeScheduler` so child work can execute
+    /// immediately without deadlocking single-GPU machines (`cr-434` Item 5).
+    pub(crate) fn release(&self, run_key: &RunKey, grant_token: &str) -> Result<(), String> {
+        self.scheduler
+            .release_parent_gpu_for_child_wait(run_key.clone(), grant_token.to_owned())
+    }
 
-    /// Whether [`Self::release`] truly suspends an active `degree >= 1` parent's scheduler lane
-    /// and re-acquires it cleanly on resume (`review-5400-delta` A1).
+    /// Reacquire a single-GPU parent's scheduler lane after its awaited child run(s) complete,
+    /// propagating poisoned/lost GPU faults loudly (`cr-434` Item 5).
+    pub(crate) fn reacquire(&self, run_key: &RunKey, grant_token: &str) -> Result<(), String> {
+        self.scheduler
+            .reacquire_parent_gpu_after_child_wait(run_key.clone(), grant_token.to_owned())
+    }
+
+    /// Whether [`Self::release`] truly suspends an active `degree == 1` parent's scheduler lane
+    /// and re-acquires it cleanly on resume (`cr-434` Item 5).
     #[inline]
     pub(crate) fn supports_gpu_parent_suspension(&self) -> bool {
-        false
+        true
     }
 
     /// Background page-cache staging & out-of-band `Command::Prewarm` coordination for the next
@@ -4361,7 +4367,9 @@ impl Pool {
             (committed, credit)
         };
         let independent_borrower_path = uses_custom_gpu;
-        let priority = if record.invocation.background {
+        let priority = if !record.invocation.parent.is_empty() {
+            JobPriority::Child
+        } else if record.invocation.background {
             JobPriority::Background
         } else if record.invocation.priority == api::machine::RequestPriority::Interactive {
             JobPriority::Interactive

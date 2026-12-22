@@ -9892,9 +9892,41 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
     ));
-    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(crate::child_dispatch::IpcGpuReleasePermit::new(
-        shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
-    ));
+    let wait_ws_release = session.worker_state();
+    let wait_sink_release = shared_writer.frame_sink();
+    let wait_ws_reacquire = session.worker_state();
+    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(
+        crate::child_dispatch::IpcGpuReleasePermit::new(
+            shared_writer.frame_sink(),
+            Arc::clone(&demux),
+            Arc::clone(&session.request_seq),
+        )
+        .with_hooks(
+            Arc::new(move || {
+                if wait_ws_release.is_cuda_poisoned() {
+                    return Err("CUDA context poisoned".to_owned());
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    let _ = crate::gpu_residency::reclaim_pending_persistent_vram(0);
+                    ActiveYieldRegistry::emit_residency_to_sink(
+                        &wait_ws_release,
+                        0,
+                        &wait_sink_release,
+                    );
+                }
+                #[cfg(not(feature = "cuda"))]
+                let _ = &wait_sink_release;
+                Ok(())
+            }),
+            Arc::new(move || {
+                if wait_ws_reacquire.is_cuda_poisoned() {
+                    return Err("CUDA context poisoned during child wait".to_owned());
+                }
+                Ok(())
+            }),
+        ),
+    );
     let child_dispatcher: Arc<dyn strassen::author::ChildDispatcher> = Arc::new(crate::child_dispatch::IpcChildDispatcher::new(
         shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
     ).with_wait_permit(wait_permit));
