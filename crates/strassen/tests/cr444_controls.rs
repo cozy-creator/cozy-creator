@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
@@ -25,13 +26,13 @@ use std::thread::Thread;
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, HostTensor,
-    MemoryWeightResolver, OperationId, OperationOutputKind, OperationRegistry, RequestSpec,
-    checked_max_abs_diff_f32, checked_max_abs_diff_tensors,
+    ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, HostTensor, OperationId,
+    OperationOutputKind, OperationRegistry, RequestSpec, checked_max_abs_diff_f32,
+    checked_max_abs_diff_tensors,
 };
 use strassen::exec::{DeviceTensorStore, ExecError, PinnedDmaConfig, TensorDesc, WeightByteSource};
 use strassen::prelude::{
-    DType, Grid, Operation, Ops, Prediction, Sampler, SamplerKind, Step, StepInfo,
+    DType, Grid, Operation, Prediction, PredictionKind, Sampler, SamplerKind, SigmaSpace, StepInfo,
 };
 use strassen::{BakedWeightCache, Engine, HardwareBudget, SmArch};
 
@@ -442,44 +443,41 @@ fn control_sampler_guided_steps_and_one_slope_refusal() {
     let euler3 = Sampler::new(
         SamplerKind::Euler,
         Grid::flow_match_shifted(3, 1.0).unwrap(),
+        PredictionKind::Velocity,
     )
     .unwrap();
     let steps: Vec<StepInfo> = euler3.steps().collect();
     assert_eq!(steps.len(), 3);
     assert_eq!(
-        steps.iter().map(|s| s.index).collect::<Vec<_>>(),
+        steps.iter().map(StepInfo::index).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
 
     // 2. `step_op` accepts Euler and REFUSES Heun, Dpm2m, UniPc, and PiFlow BEFORE recording!
-    let d = TensorDesc::contiguous([1], DType::F32);
-    let sc = TensorDesc::contiguous(Vec::new(), DType::F32);
-    let resolver = MemoryWeightResolver::new();
     let grid3 = Grid::flow_match_shifted(3, 1.0).unwrap();
+    let store = Arc::new(CheckpointWeightStore::new());
 
-    let record_one_slope = |kind: SamplerKind| {
-        let s = Sampler::new(kind, grid3.clone()).unwrap();
+    let run_one_slope = |kind: SamplerKind| {
+        let s = Sampler::new(kind, grid3.clone(), PredictionKind::Velocity).unwrap();
         let step_info = s.steps().nth(1).unwrap();
-        Ops::record(
-            &[
-                ("x", d.clone()),
-                ("v", d.clone()),
-                ("sigma", sc.clone()),
-                ("sigma_next", sc.clone()),
-                ("dt", sc.clone()),
-                ("timestep", sc.clone()),
-            ],
-            &resolver,
-            |ops, vals| {
-                let st = Step::from_values(ops, step_info, vals[2], vals[3], vals[4], vals[5]);
-                s.step_op(ops, &st, vals[0], Prediction::Velocity(vals[1]), &[])
-                    .map(|(nx, _)| nx)
-            },
-        )
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0], [1])?).await?;
+                let v = req.import(HostTensor::from_f32(&[0.5], [1])?).await?;
+                let mut state = req.state(x).await?;
+                req.advance(&mut state, &(step_info, v), |ops, cur_x, (st, pv)| {
+                    s.step_op(ops, &st, cur_x, Prediction::Velocity(pv), &[])
+                        .map(|(nx, _)| nx)
+                })
+                .await
+            })
+        })
     };
 
     assert!(
-        record_one_slope(SamplerKind::Euler).is_ok(),
+        run_one_slope(SamplerKind::Euler).is_ok(),
         "Euler must succeed in one-slope step_op"
     );
     for refused in [
@@ -491,7 +489,7 @@ fn control_sampler_guided_steps_and_one_slope_refusal() {
         },
         SamplerKind::PiFlow { substeps: 2 },
     ] {
-        let err = record_one_slope(refused)
+        let err = run_one_slope(refused)
             .expect_err("multi-stage / multistep sampler must be refused by one-slope step_op");
         assert!(
             matches!(err, AuthorError::InvalidOp { .. }),
@@ -503,104 +501,93 @@ fn control_sampler_guided_steps_and_one_slope_refusal() {
     //    for nonterminal steps AND preserves Heun's terminal Euler exception at sigma_next == 0!
     let heun = Sampler::new(
         SamplerKind::Heun,
-        Grid::sigmas(vec![1.0, 0.5, 0.0]).unwrap(),
+        Grid::sigmas(vec![1.0, 0.5, 0.0], SigmaSpace::Flow).unwrap(),
+        PredictionKind::Velocity,
     )
     .unwrap();
     let nonterminal_step = heun.steps().next().unwrap();
     let terminal_step = heun.steps().nth(1).unwrap();
 
     let mut nonterminal_stages = Vec::new();
-    let g_heun_mid = Ops::record(
-        &[
-            ("x", d.clone()),
-            ("c", d.clone()),
-            ("sigma", sc.clone()),
-            ("sigma_next", sc.clone()),
-            ("dt", sc.clone()),
-            ("timestep", sc.clone()),
-        ],
-        &resolver,
-        |ops, vals| {
-            let st = Step::from_values(ops, nonterminal_step, vals[2], vals[3], vals[4], vals[5]);
-            heun.integrate_op(ops, &st, vals[0], &[], |stage_st, cur_x| {
-                nonterminal_stages.push(stage_st.stage());
-                Ok(Prediction::Velocity(ops.add(cur_x, vals[1])?))
+    let mut terminal_stages = Vec::new();
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0], [1])?).await?;
+                let c = req.import(HostTensor::from_f32(&[0.5], [1])?).await?;
+                let mut state = req.state(x).await?;
+                req.advance(
+                    &mut state,
+                    &(nonterminal_step, c.clone()),
+                    |ops, lat, (st, cv)| {
+                        heun.integrate_op(ops, &st, lat, &[], |stage_st, cur_x| {
+                            nonterminal_stages.push(stage_st.stage());
+                            Ok(Prediction::Velocity(ops.add(cur_x, cv)?))
+                        })
+                        .map(|(nx, _)| nx)
+                    },
+                )
+                .await?;
+                req.advance(&mut state, &(terminal_step, c), |ops, lat, (st, cv)| {
+                    heun.integrate_op(ops, &st, lat, &[], |stage_st, cur_x| {
+                        terminal_stages.push(stage_st.stage());
+                        Ok(Prediction::Velocity(ops.add(cur_x, cv)?))
+                    })
+                    .map(|(nx, _)| nx)
+                })
+                .await?;
+                Ok::<_, AuthorError>(())
             })
-            .map(|(nx, _)| nx)
-        },
-    )
-    .expect("Heun nonterminal integrate_op must record cleanly");
+        })
+        .expect("Heun nonterminal and terminal integrate_op must execute cleanly");
+    }
     assert_eq!(
         nonterminal_stages,
         vec![0, 1],
         "nonterminal Heun step must evaluate both predictor (stage 0) and corrector (stage 1)"
     );
-    assert!(g_heun_mid.nodes.len() >= 4);
-
-    let mut terminal_stages = Vec::new();
-    let _g_heun_term = Ops::record(
-        &[
-            ("x", d.clone()),
-            ("c", d.clone()),
-            ("sigma", sc.clone()),
-            ("sigma_next", sc.clone()),
-            ("dt", sc.clone()),
-            ("timestep", sc.clone()),
-        ],
-        &resolver,
-        |ops, vals| {
-            let st = Step::from_values(ops, terminal_step, vals[2], vals[3], vals[4], vals[5]);
-            heun.integrate_op(ops, &st, vals[0], &[], |stage_st, cur_x| {
-                terminal_stages.push(stage_st.stage());
-                Ok(Prediction::Velocity(ops.add(cur_x, vals[1])?))
-            })
-            .map(|(nx, _)| nx)
-        },
-    )
-    .expect("Heun terminal integrate_op must record cleanly");
     assert_eq!(
         terminal_stages,
         vec![0],
         "terminal Heun step (sigma_next == 0) must preserve terminal Euler single-stage exception"
     );
 
-    // 4. Shifted 28-step schedule with data-bound `Step<'g>` produces 1 `GraphFingerprint`
-    //    and 0 recompiles across all 28 steps!
+    // 4. Shifted 28-step schedule with data-bound `Step<'g>` produces 1 cached plan
+    //    and 0 recompiles across all 28 steps in BOTH `advance` and `sample`!
     let euler28 = Sampler::new(
         SamplerKind::Euler,
         Grid::flow_match_shifted(28, 3.0).unwrap(),
+        PredictionKind::Velocity,
     )
     .unwrap();
-    let mut fingerprints = BTreeSet::new();
-    for step_info in euler28.steps() {
-        let g = Ops::record(
-            &[
-                ("x", d.clone()),
-                ("c", d.clone()),
-                ("sigma", sc.clone()),
-                ("sigma_next", sc.clone()),
-                ("dt", sc.clone()),
-                ("timestep", sc.clone()),
-            ],
-            &resolver,
-            |ops, vals| {
-                let st = Step::from_values(ops, step_info, vals[2], vals[3], vals[4], vals[5]);
-                let vel = ops.add(vals[0], vals[1])?;
-                euler28
-                    .step_op(ops, &st, vals[0], Prediction::Velocity(vel), &[])
-                    .map(|(nx, _)| nx)
-            },
-        )
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x0 = req.import(HostTensor::from_f32(&[2.0], [1])?).await?;
+                let c = req.import(HostTensor::from_f32(&[0.5], [1])?).await?;
+                let mut state = req.state(x0).await?;
+                for step_info in euler28.steps() {
+                    req.advance(&mut state, &(step_info, c.clone()), |ops, lat, (st, cv)| {
+                        let vel = ops.add(lat, cv)?;
+                        euler28
+                            .step_op(ops, &st, lat, Prediction::Velocity(vel), &[])
+                            .map(|(nx, _)| nx)
+                    })
+                    .await?;
+                }
+                Ok::<_, AuthorError>(())
+            })
+        })
         .unwrap();
-        fingerprints.insert(g.fingerprint);
+        assert_eq!(host.session().plan_cache_misses(), 1);
+        assert_eq!(host.session().plan_cache_hits(), 27);
     }
-    assert_eq!(
-        fingerprints.len(),
-        1,
-        "28 shifted steps with data-bound Step must share 1 GraphFingerprint"
-    );
 
-    let mut session = cpu_session(Arc::new(CheckpointWeightStore::new()));
+    let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session);
     with_request(&mut host, |req| {
         block_on(async {

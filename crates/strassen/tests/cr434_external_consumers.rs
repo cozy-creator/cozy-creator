@@ -129,6 +129,7 @@ mod consumer_qwen_image_edit {
         let sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(input.steps as usize, 1.0)?,
+            PredictionKind::Velocity,
         )?;
         let mut state = req.state(noise).await?;
         let mut heads_applied = 0usize;
@@ -255,6 +256,7 @@ mod consumer_klein_base {
         let sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(input.steps as usize, 1.0)?,
+            PredictionKind::Velocity,
         )?;
         let latent = if input.guided {
             let guided = Guided {
@@ -327,7 +329,11 @@ mod consumer_klein_base {
     #[entrypoint(package = "consumer-klein")]
     async fn reject_heun_one_slope(req: &mut Request<'_>, seed: Seed) -> Result<u64> {
         let x0 = req.noise(&NoiseSpec::torch_cpu(seed, vec![1, 4, 4], DType::F32))?;
-        let heun = Sampler::new(SamplerKind::Heun, Grid::flow_match_shifted(3, 1.0)?)?;
+        let heun = Sampler::new(
+            SamplerKind::Heun,
+            Grid::flow_match_shifted(3, 1.0)?,
+            PredictionKind::Velocity,
+        )?;
         let mut state = req.state(x0).await?;
         let step0 = heun.steps().next().ok_or_else(|| AuthorError::InvalidOp {
             op: "reject_heun_one_slope".into(),
@@ -376,10 +382,12 @@ mod consumer_coupled_av {
         let video_sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(input.steps as usize, 3.0)?,
+            PredictionKind::Velocity,
         )?;
         let audio_sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(input.steps as usize, 1.0)?,
+            PredictionKind::Velocity,
         )?;
 
         let mut noise_stream = NoiseStream::new(Rng::SplitMix64BoxMuller, input.seed, 0);
@@ -395,7 +403,7 @@ mod consumer_coupled_av {
             let attempt = req
                 .advance(
                     &mut state,
-                    &(sv, sa, seq_layout.clone()),
+                    &(sv.clone(), sa.clone(), seq_layout.clone()),
                     |ops, (v, a), (sv_st, sa_st, seq)| {
                         let dit = ops.slot("dit")?;
                         let v_sharded = dit.shard_sequence(v, 1, seq)?;

@@ -127,7 +127,7 @@ mod sample_pkg {
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
         let noise = req.noise(&noise_spec)?;
         let grid = Grid::flow_match_shifted(input.steps as usize, f64::from(cfg.shift))?;
-        let sampler = Sampler::new(SamplerKind::Euler, grid)?;
+        let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity)?;
         let latent = req.sample(noise, &sampler, &text.hidden, forward).await?;
         let pixels = req
             .compute(&latent, |ops, z| ops.reshape(z, [1, 3, 1, 1]))
@@ -183,7 +183,11 @@ mod sample_pkg {
         audio: Tensor<'r>,
         cond: Tensor<'r>,
     ) -> Result<(Tensor<'r>, Tensor<'r>)> {
-        let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(3, 1.0)?)?;
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(3, 1.0)?,
+            PredictionKind::Velocity,
+        )?;
         let mut state = req.state((video, audio)).await?;
         for step in sampler.steps() {
             req.advance(&mut state, &(step, cond.clone()), |ops, (v, a), (st, c)| {
@@ -211,8 +215,9 @@ use strassen::exec::ExecError;
 use strassen::prelude::{
     Accum, AudioSpec, Canvas, Children, DType, Grid, Guidance, Guided, HostImage, Image,
     ImageEncode, Index, Interval, Loras, NoiseKey, NoiseSpec, NoiseStream, Operation, PixelSpec,
-    Prediction, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind, TensorDesc,
-    TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation, VideoSpec, Window,
+    Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind,
+    SigmaSpace, TensorDesc, TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation,
+    VideoSpec, Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -571,7 +576,11 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let c = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let u = req.import(HostTensor::from_f32(&[0.0; 4], [1, 4])?).await?;
-            let sampler = Sampler::new(SamplerKind::Heun, Grid::sigmas(vec![1.0, 0.5])?)?;
+            let sampler = Sampler::new(
+                SamplerKind::Heun,
+                Grid::sigmas(vec![1.0, 0.5], SigmaSpace::Flow)?,
+                PredictionKind::Velocity,
+            )?;
             let guided = Guided::new(c, u, Guidance::Cfg { scale: 2.0 });
             let out = req
                 .sample(x0, &sampler, &guided, |ops, x, _st, br| {
@@ -596,7 +605,11 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let pred = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let mut state = req.state(x0).await?;
-            let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(2, 1.0)?)?;
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(2, 1.0)?,
+                PredictionKind::Velocity,
+            )?;
             for step in sampler.steps() {
                 req.advance(&mut state, &(step, pred.clone()), |ops, lat, (st, p)| {
                     let (next, _) = sampler.step_op(ops, &st, lat, Prediction::Velocity(p), &[])?;
@@ -1020,7 +1033,8 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap();
         let out = with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
@@ -1041,7 +1055,8 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Heun, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Heun, grid.clone(), PredictionKind::Velocity).unwrap();
         with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
@@ -1070,7 +1085,12 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     ] {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(kind, Grid::flow_match_shifted(6, 2.5).unwrap()).unwrap();
+        let sampler = Sampler::new(
+            kind,
+            Grid::flow_match_shifted(6, 2.5).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
         let got = with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req
@@ -1119,11 +1139,12 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     let base = Sampler::new(
         SamplerKind::Euler,
         Grid::flow_match_shifted(10, 1.0).unwrap(),
+        PredictionKind::Velocity,
     )
     .unwrap();
     let trunc = base.truncated(Truncation::DiffusersFloor(0.4)).unwrap();
     assert_eq!(trunc.num_steps(), 4);
-    let sched_indices: Vec<usize> = trunc.steps().map(|s| s.schedule_index).collect();
+    let sched_indices: Vec<usize> = trunc.steps().map(|s| s.schedule_index()).collect();
     assert_eq!(sched_indices, vec![6, 7, 8, 9]);
 }
 
@@ -1153,7 +1174,8 @@ fn t3_on_device_cfg_zero_star_and_apg_zero_readback_and_transfer_accounting() {
     ] {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap();
         let got = with_request(&mut host, |req| {
             let x0 = block_on(
                 req.import(HostTensor::from_f32(&[1.0, -0.5, 2.0, 0.25], [1, 4]).unwrap()),
@@ -1205,7 +1227,8 @@ fn t3_on_device_cfg_zero_star_and_apg_zero_readback_and_transfer_accounting() {
             let pc: Vec<f32> = lat.iter().zip(&cv).map(|(&x, &c)| x + c).collect();
             let v = if interval.contains(&step) {
                 let pu: Vec<f32> = lat.iter().zip(&uv).map(|(&x, &u)| x + u).collect();
-                apply_guidance_f32(guidance, &pc, Some(&pu), step.index, Some(&mut apg_st)).unwrap()
+                apply_guidance_f32(guidance, &pc, Some(&pu), step.index(), Some(&mut apg_st))
+                    .unwrap()
             } else {
                 pc
             };
@@ -1689,4 +1712,487 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         "adapter change must invalidate reusable cache (4.0 * (3.0 + 2.0) = 20.0)"
     );
     assert_eq!(session.backend().stats().prepare_count, 3);
+}
+
+fn make_test_vp_alphas_cumprod(num_train_steps: usize) -> Vec<f32> {
+    let b0 = 0.00085_f64.sqrt();
+    let b1 = 0.012_f64.sqrt();
+    let mut prod = 1.0_f64;
+    let mut out = Vec::with_capacity(num_train_steps);
+    for i in 0..num_train_steps {
+        let frac = if num_train_steps <= 1 {
+            0.0
+        } else {
+            (i as f64) / ((num_train_steps - 1) as f64)
+        };
+        let beta = (b0 + frac * (b1 - b0)).powi(2);
+        prod *= 1.0 - beta;
+        out.push(prod as f32);
+    }
+    out
+}
+
+#[test]
+fn a5_advance_loop_vp_timestep_table_noise_guided_and_zero_recompiles() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let alphas = make_test_vp_alphas_cumprod(1000);
+    let vp_grid = Grid::Vp {
+        alphas_cumprod: alphas,
+        timesteps: vec![999, 749, 499, 249],
+    };
+
+    // 1. Bound `StepInfo` in `compute` & `advance` exposes REAL VP `timestep()`, `table()`,
+    //    `noise()`, and `guided_in(&interval)` with zero per-step recompiles!
+    let run_adv = |seed: u64| -> (Vec<f32>, u64, u64) {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::Ddim { eta: 0.5 },
+            vp_grid.clone(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap()
+        .with_table("custom_scale", vec![1.0, 2.0, 3.0, 4.0])
+        .unwrap()
+        .with_noise(NoiseStream::new(Rng::Philox4x32, seed, 0));
+        let interval = Interval::Steps(1..3);
+        let guidance = Guidance::Cfg { scale: 2.0 };
+
+        let out = with_request(&mut host, |req| {
+            block_on(async {
+                // Verify `st.timestep()` binds 999.0 (NOT raw sigma ~14.61!) and `st.table()` works!
+                let one = req.import(HostTensor::from_f32(&[1.0], [1])?).await?;
+                let step0 = sampler.steps().next().unwrap();
+                let ts_t = req
+                    .compute(&(one.clone(), step0.clone()), |ops, (o, st)| {
+                        ops.scale_by(o, st.timestep())
+                    })
+                    .await?;
+                let ts_val = req.readback(&ts_t).await?.to_f32()?[0];
+                assert!(
+                    (ts_val - 999.0).abs() < 1e-4,
+                    "VP Step::timestep() must bind 999.0, got {ts_val}"
+                );
+                let tbl_t = req
+                    .compute(&(one.clone(), step0.clone()), |ops, (o, st)| {
+                        ops.scale_by(o, st.table("custom_scale")?)
+                    })
+                    .await?;
+                assert_eq!(req.readback(&tbl_t).await?.to_f32()?[0], 1.0);
+                assert!(matches!(
+                    req.compute(&(one, step0), |ops, (o, st)| {
+                        ops.scale_by(o, st.table("missing_table")?)
+                    })
+                    .await,
+                    Err(AuthorError::InvalidOp { .. })
+                ));
+
+                let x0 = req
+                    .import(HostTensor::from_f32(&[1.0, -0.5, 0.25, 2.0], [1, 4])?)
+                    .await?;
+                let c = req
+                    .import(HostTensor::from_f32(&[0.1, 0.2, -0.1, 0.3], [1, 4])?)
+                    .await?;
+                let u = req
+                    .import(HostTensor::from_f32(&[-0.1, 0.0, 0.1, -0.2], [1, 4])?)
+                    .await?;
+                let mut state = req.state(x0).await?;
+                for step in sampler.steps() {
+                    let step = step.guided_in(&interval);
+                    req.advance(
+                        &mut state,
+                        &(step, c.clone(), u.clone()),
+                        |ops, x, (st, c_v, u_v)| {
+                            let sc = st.table("custom_scale")?;
+                            let ts = st.timestep();
+                            let ts_term = ops.scale_by(c_v, ts)?;
+                            let pred_c =
+                                ops.add(ops.scale_by(x, sc)?, ops.scale(ts_term, 1e-4)?)?;
+                            let eps = if st.guided() {
+                                let pred_u = ops.add(x, u_v)?;
+                                guidance
+                                    .apply_op(ops, &st, Preds::joint(pred_c, pred_u), None)?
+                                    .0
+                            } else {
+                                pred_c
+                            };
+                            let (next_x, _) =
+                                sampler.step_op(ops, &st, x, Prediction::Epsilon(eps), &[])?;
+                            Ok(next_x)
+                        },
+                    )
+                    .await?;
+                }
+                let final_x = state.finish();
+                req.readback(&final_x).await?.to_f32()
+            })
+        })
+        .unwrap();
+        // 2 compiles for compute checks (timestep + custom_scale) + 2 compiles for
+        // unguided/guided advance branches = 4 misses, 2 cache hits across 4 steps!
+        (
+            out,
+            host.session().plan_cache_misses(),
+            host.session().plan_cache_hits(),
+        )
+    };
+
+    let (run_a, misses_a, hits_a) = run_adv(777);
+    let (run_b, _, _) = run_adv(777);
+    let (run_c, _, _) = run_adv(888);
+    assert_eq!(
+        run_a, run_b,
+        "identical NoiseStream seed must be bit-exact in advance"
+    );
+    assert_ne!(
+        run_a, run_c,
+        "distinct NoiseStream seeds must produce distinct stochastic trajectories"
+    );
+    assert!(
+        misses_a <= 4 && hits_a >= 2,
+        "advance loop with VP timestep + table + noise + guided must reuse plans (misses={misses_a}, hits={hits_a})"
+    );
+
+    // 2. Explicit `advance` loop with `Dpm2m` (non-Euler!) compiles ONLY ONCE across 6 steps!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::Dpm2m,
+            Grid::karras(6, 0.03, 14.6146, 7.0).unwrap(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x0_true = [1.5_f32, -2.0, 0.5, 3.0];
+                let eps_true = [0.4_f32, -0.6, 0.8, -0.2];
+                let s0 = sampler.sigmas()[0];
+                let init: Vec<f32> = x0_true
+                    .iter()
+                    .zip(&eps_true)
+                    .map(|(&a, &e)| a + s0 * e)
+                    .collect();
+                let x_init = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                let eps_t = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let hist = sampler.history(req, &x_init)?;
+                let mut state = req.state((x_init, hist)).await?;
+                for step in sampler.steps() {
+                    req.advance(
+                        &mut state,
+                        &(step, eps_t.clone()),
+                        |ops, (x, h), (st, e)| {
+                            sampler.integrate_op(ops, &st, x, &h, |_, _| Ok(Prediction::Epsilon(e)))
+                        },
+                    )
+                    .await?;
+                }
+                let (final_x, _) = state.finish();
+                req.readback(&final_x).await?.to_f32()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            host.session().plan_cache_misses(),
+            1,
+            "Dpm2m explicit advance loop must compile ONCE across all 6 Karras steps"
+        );
+        assert_eq!(host.session().plan_cache_hits(), 5);
+        for (i, (&a, &b)) in got.iter().zip(&[1.5_f32, -2.0, 0.5, 3.0]).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Dpm2m Karras advance [{i}]: got {a} != expected {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let x0_true = [1.5_f32, -2.0, 0.5, 3.0];
+    let eps_true = [0.4_f32, -0.6, 0.8, -0.2];
+
+    // 1. A6 + A10.1: `req.sample` with SDXL-style Karras (sigma up to 14.6146) + `PredictionKind::Epsilon`
+    //    across Euler, Heun, Dpm2m, and UniPc!
+    let karras = Grid::karras(5, 0.03, 14.6146, 7.0).unwrap();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: false,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, karras.clone(), PredictionKind::Epsilon).unwrap();
+        let s0 = sampler.sigmas()[0];
+        let init: Vec<f32> = x0_true
+            .iter()
+            .zip(&eps_true)
+            .map(|(&a, &e)| a + s0 * e)
+            .collect();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                let e = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &e, |_ops, _cur, _st, ev| Ok(ev))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Karras Epsilon {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 2. A6 + A10.1: `req.sample` with `Grid::Vp` + `PredictionKind::Epsilon` across Euler, Heun,
+    //    Dpm2m, UniPc!
+    let alphas = make_test_vp_alphas_cumprod(1000);
+    let vp_grid = Grid::Vp {
+        alphas_cumprod: alphas.clone(),
+        timesteps: vec![999, 749, 499, 249],
+    };
+    let a0 = f64::from(alphas[999]);
+    let vp_init: Vec<f32> = x0_true
+        .iter()
+        .zip(&eps_true)
+        .map(|(&x0, &e)| (a0.sqrt() * f64::from(x0) + (1.0 - a0).sqrt() * f64::from(e)) as f32)
+        .collect();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, vp_grid.clone(), PredictionKind::Epsilon).unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&vp_init, [1, 4])?).await?;
+                let e = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &e, |_ops, _cur, _st, ev| Ok(ev))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "VP Epsilon {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 3. A6: `req.sample` with `Grid::Vp` + `PredictionKind::V` and Flow + `PredictionKind::Sample`!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let ts_list = [999usize, 749, 499, 249];
+        let v_rows: Vec<f32> = ts_list
+            .iter()
+            .map(|&ti| {
+                let a = f64::from(alphas[ti]);
+                (a.sqrt() * 1.0 - (1.0 - a).sqrt() * 2.0) as f32
+            })
+            .collect();
+        let sampler = Sampler::new(SamplerKind::Dpm2m, vp_grid.clone(), PredictionKind::V)
+            .unwrap()
+            .with_table("gt_v", v_rows)
+            .unwrap();
+        let init_v = [(a0.sqrt() * 2.0 + (1.0 - a0).sqrt() * 1.0) as f32; 4];
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&init_v, [1, 4])?).await?;
+                let ones = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &ones, |ops, _cur, st, o| {
+                        ops.scale_by(o, st.table("gt_v")?)
+                    })
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for &a in &got {
+            assert!(
+                (a - 2.0).abs() < 1e-3,
+                "VP V-prediction Dpm2m got {a} != 2.0"
+            );
+        }
+    }
+
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::PiFlow { substeps: 3 },
+            Grid::sigmas(vec![0.8, 0.4, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Sample,
+        )
+        .unwrap();
+        let flow_init: Vec<f32> = x0_true
+            .iter()
+            .zip(&eps_true)
+            .map(|(&x0, &e)| 0.2 * x0 + 0.8 * e)
+            .collect();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req
+                    .import(HostTensor::from_f32(&flow_init, [1, 4])?)
+                    .await?;
+                let gt = req.import(HostTensor::from_f32(&x0_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &gt, |_ops, _cur, _st, x0v| Ok(x0v))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Flow Sample PiFlow [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 4. A10.6: `req.sample` on `Grid::Times { t, increasing: true }` with Velocity across
+    //    Euler, Heun, Dpm2m, UniPc!
+    let inc_grid = Grid::Times {
+        t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+        increasing: true,
+    };
+    let vel_inc: Vec<f32> = x0_true
+        .iter()
+        .zip(&eps_true)
+        .map(|(&x0, &e)| x0 - e)
+        .collect();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, inc_grid.clone(), PredictionKind::Velocity).unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let v = req.import(HostTensor::from_f32(&vel_inc, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Increasing Grid::Times {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 5. A10.2: `req.sample` MUST refuse `EulerAncestral { eta > 0 }` and `Ddim { eta > 0 }`
+    //    when `.with_noise(...)` was NOT set (never silently fall back to seed 0!).
+    for kind in [
+        SamplerKind::EulerAncestral { eta: 1.0 },
+        SamplerKind::Ddim { eta: 0.5 },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            kind,
+            Grid::flow_match_shifted(4, 1.0).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let err = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let v = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+                req.sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
+                    .await
+            })
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, AuthorError::InvalidOp { .. }),
+            "req.sample({kind:?}) without with_noise must return InvalidOp, got {err:?}"
+        );
+    }
+
+    // 6. A10.5: `req.sample` with `EulerAncestral { eta: 1.0 }` + `NoiseStream` distinguishes
+    //    `SigmaSpace::Flow` vs `SigmaSpace::VarianceExploding` marginals!
+    {
+        let stream = NoiseStream::new(Rng::Philox4x32, 42, 0);
+        let run_anc =
+            |space: SigmaSpace, predicts: PredictionKind, init: [f32; 4], pred: [f32; 4]| {
+                let mut session = cpu_session(Arc::clone(&store));
+                let mut host = SessionRequestHost::new(&mut session);
+                let sampler = Sampler::new(
+                    SamplerKind::EulerAncestral { eta: 1.0 },
+                    Grid::sigmas(vec![0.8, 0.5], space).unwrap(),
+                    predicts,
+                )
+                .unwrap()
+                .with_noise(stream.clone());
+                with_request(&mut host, |req| {
+                    block_on(async {
+                        let x = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                        let p = req.import(HostTensor::from_f32(&pred, [1, 4])?).await?;
+                        let y = req
+                            .sample(x, &sampler, &p, |_ops, _cur, _st, pv| Ok(pv))
+                            .await?;
+                        req.readback(&y).await?.to_f32()
+                    })
+                })
+                .unwrap()
+            };
+        // Ground truth x0 = 4.0, eps = 0.0 -> Flow: x(0.8) = 0.8, v = -4.0; VE: x(0.8) = 4.0, eps = 0.0.
+        // Both draw the EXACT SAME noise tensor `z` (identical NoiseStream, slot 0, schedule_index 0, stage 0)
+        // with identical `sig_up` -> `ve_out[i] - flow_out[i]` MUST equal `4.0 - 2.0 == 2.0`!
+        let flow_out = run_anc(
+            SigmaSpace::Flow,
+            PredictionKind::Velocity,
+            [0.8; 4],
+            [-4.0; 4],
+        );
+        let ve_out = run_anc(
+            SigmaSpace::VarianceExploding,
+            PredictionKind::Epsilon,
+            [4.0; 4],
+            [0.0; 4],
+        );
+        for i in 0..4 {
+            let diff = ve_out[i] - flow_out[i];
+            assert!(
+                (diff - 2.0).abs() < 1e-4,
+                "EulerAncestral VE - Flow marginal mean diff [{i}] must be 2.0 (4.0 - 2.0), got {diff}"
+            );
+        }
+    }
 }

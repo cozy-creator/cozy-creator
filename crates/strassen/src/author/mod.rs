@@ -83,10 +83,10 @@ pub use registry::{
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use sampler::{
-    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, Prediction, Preds, Sampler,
-    SamplerKind, Step, StepInfo, Truncation, UniPcState, apply_guidance_f32,
-    cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr, step_dpm_2m_f32,
-    step_euler_f32, step_heun_f32, step_unipc_f32,
+    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, Prediction, PredictionKind,
+    Preds, Sampler, SamplerKind, SigmaSpace, Step, StepInfo, Truncation, UniPcState,
+    apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
+    step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
 pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
 pub use text::{
