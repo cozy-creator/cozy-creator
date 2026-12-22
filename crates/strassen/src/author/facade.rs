@@ -309,12 +309,30 @@ fn lineage_for_compute_output(key: &ReusableResultKey, output_idx: usize) -> [u8
     h.finish()
 }
 
-fn lineage_for_tile_map(input_digest: [u8; 32], plan: &TilePlan) -> [u8; 32] {
+fn lineage_for_zeros(desc: &TensorDesc) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"strassen.lineage.tile_map/1:");
+    h.update(b"strassen.lineage.zeros/1:");
+    h.update(&(desc.shape.len() as u64).to_le_bytes());
+    for &d in &desc.shape {
+        h.update(&(d as u64).to_le_bytes());
+    }
+    h.update(desc.dtype.as_str().as_bytes());
+    h.update(&[desc.layout as u8]);
+    h.finish()
+}
+
+fn lineage_for_tile_map(
+    input_digest: [u8; 32],
+    plan: &TilePlan,
+    tile_digests: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.tile_map/2:");
     h.update(&input_digest);
+    h.update(&[plan.accum as u8]);
     h.update(&(plan.tiles.len() as u64).to_le_bytes());
     for t in &plan.tiles {
+        h.update(&[t.window as u8]);
         for &v in &t.src.origin {
             h.update(&(v as u64).to_le_bytes());
         }
@@ -328,6 +346,18 @@ fn lineage_for_tile_map(input_digest: [u8; 32], plan: &TilePlan) -> [u8; 32] {
             h.update(&(v as u64).to_le_bytes());
         }
     }
+    h.update(&(tile_digests.len() as u64).to_le_bytes());
+    for d in tile_digests {
+        h.update(d);
+    }
+    h.finish()
+}
+
+fn mix_tile_map_accum(digest: [u8; 32], accum: Accum) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.tile_map_accum/1:");
+    h.update(&digest);
+    h.update(&[accum as u8]);
     h.finish()
 }
 
@@ -423,12 +453,27 @@ impl<'r> State<'r, Tensor<'r>> {
 #[doc(hidden)]
 pub mod __bindings_private {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
 
     use crate::author::net::{InputRecorder, Value};
     use crate::author::sampler::{Preds, ResolvedDynamicInput};
+    use crate::exec::graph::ValId;
 
     pub trait Sealed {}
+
+    /// Recursive container shape token used by [`super::Request::advance`] to reject variant or
+    /// length rearrangements (e.g. `(Some(a), None) -> (None, Some(b))`) BEFORE execution
+    /// (`AUDIT.md` P0-3).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum BindingShape {
+        Leaf,
+        Unit,
+        Option(Option<Box<BindingShape>>),
+        Vec(Vec<BindingShape>),
+        Tuple(Vec<BindingShape>),
+        Guided(Box<BindingShape>, Box<BindingShape>),
+    }
 
     /// Type-level ownership tag so `StateBindings<'r>` is implemented by one blanket impl for
     /// owned bindings only (with zero trivial-bound errors on `#[derive(Bindings)]` structs!).
@@ -494,7 +539,7 @@ pub mod __bindings_private {
         pub(crate) values: Vec<Value<'g>>,
         pub(crate) cursor: usize,
         pub(crate) recorder: Option<InputRecorder<'g>>,
-        pub(crate) dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+        pub(crate) dynamic_sink: Option<Rc<RefCell<BTreeMap<ValId, ResolvedDynamicInput>>>>,
         pub(crate) next_step_ordinal: usize,
     }
 
@@ -503,7 +548,7 @@ pub mod __bindings_private {
         pub(crate) fn new(
             values: &[Value<'g>],
             recorder: Option<InputRecorder<'g>>,
-            dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+            dynamic_sink: Option<Rc<RefCell<BTreeMap<ValId, ResolvedDynamicInput>>>>,
         ) -> Self {
             Self {
                 values: values.to_vec(),
@@ -527,7 +572,9 @@ pub mod __bindings_private {
         }
 
         #[inline]
-        pub(crate) fn dynamic_sink(&self) -> Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>> {
+        pub(crate) fn dynamic_sink(
+            &self,
+        ) -> Option<Rc<RefCell<BTreeMap<ValId, ResolvedDynamicInput>>>> {
             self.dynamic_sink.as_ref().map(Rc::clone)
         }
 
@@ -541,8 +588,8 @@ pub mod __bindings_private {
 }
 
 use __bindings_private::{
-    BindContext, BoundInput, ConditioningKind, GuidedKind, NotOwned, Owned, OwnershipKind,
-    PlainKind, Sealed,
+    BindContext, BindingShape, BoundInput, ConditioningKind, GuidedKind, NotOwned, Owned,
+    OwnershipKind, PlainKind, Sealed,
 };
 
 /// Sealed mapping from request-scoped inputs (`Tensor<'r>`, `f32`, `i64`, `StepInfo`, `Guided<T>`,
@@ -562,6 +609,18 @@ pub trait Bindings<'r>: Sealed {
     #[doc(hidden)]
     fn __guidance_spec(&self) -> Option<(Guidance, Interval)> {
         None
+    }
+    #[doc(hidden)]
+    fn binding_shape(&self) -> BindingShape;
+    #[doc(hidden)]
+    fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape;
+    #[doc(hidden)]
+    fn contains_guided(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn contains_nested_guided(&self) -> bool {
+        self.contains_guided()
     }
     #[doc(hidden)]
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>);
@@ -619,6 +678,12 @@ impl<'r> Bindings<'r> for () {
     fn is_owned_binding() -> bool {
         false
     }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Unit
+    }
+    fn values_shape<'g>(_values: &()) -> BindingShape {
+        BindingShape::Unit
+    }
     fn collect_inputs(&self, _out: &mut Vec<BoundInput<'r>>) {}
     fn bind_values<'g>(&self, _ctx: &mut BindContext<'g>) {}
     fn collect_values<'g>(_values: (), _out: &mut Vec<Value<'g>>) {}
@@ -638,6 +703,12 @@ impl<'r> Bindings<'r> for SeqLayout {
     type Conditioning = PlainKind;
     fn is_owned_binding() -> bool {
         false
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Seq<'g>) -> BindingShape {
+        BindingShape::Leaf
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::ScalarI64(self.total_len() as i64));
@@ -674,6 +745,12 @@ impl<'r> Bindings<'r> for Tensor<'r> {
     type Values<'g> = Value<'g>;
     type Ownership = Owned;
     type Conditioning = PlainKind;
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Value<'g>) -> BindingShape {
+        BindingShape::Leaf
+    }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::Tensor(self.clone()));
     }
@@ -708,6 +785,12 @@ impl<'r> Bindings<'r> for f32 {
     fn is_owned_binding() -> bool {
         false
     }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Value<'g>) -> BindingShape {
+        BindingShape::Leaf
+    }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::ScalarF32(*self));
     }
@@ -737,6 +820,12 @@ impl<'r> Bindings<'r> for i64 {
     fn is_owned_binding() -> bool {
         false
     }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Value<'g>) -> BindingShape {
+        BindingShape::Leaf
+    }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::ScalarI64(*self));
     }
@@ -765,6 +854,12 @@ impl<'r> Bindings<'r> for Tokens {
     type Conditioning = PlainKind;
     fn is_owned_binding() -> bool {
         false
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Value<'g>) -> BindingShape {
+        BindingShape::Leaf
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::TokensI32(
@@ -796,6 +891,12 @@ impl<'r> Bindings<'r> for StepInfo {
     type Conditioning = PlainKind;
     fn is_owned_binding() -> bool {
         false
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Leaf
+    }
+    fn values_shape<'g>(_values: &Step<'g>) -> BindingShape {
+        BindingShape::Leaf
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         out.push(BoundInput::ScalarF32(self.sigma()));
@@ -849,6 +950,18 @@ impl<'r, T: Bindings<'r> + ?Sized> Bindings<'r> for &T {
     fn __guidance_spec(&self) -> Option<(Guidance, Interval)> {
         (**self).__guidance_spec()
     }
+    fn binding_shape(&self) -> BindingShape {
+        (**self).binding_shape()
+    }
+    fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
+        T::values_shape(values)
+    }
+    fn contains_guided(&self) -> bool {
+        (**self).contains_guided()
+    }
+    fn contains_nested_guided(&self) -> bool {
+        (**self).contains_nested_guided()
+    }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         (**self).collect_inputs(out);
     }
@@ -877,6 +990,15 @@ impl<'r, T: Bindings<'r>> Bindings<'r> for Option<T> {
     type Conditioning = PlainKind;
     fn is_owned_binding() -> bool {
         T::is_owned_binding()
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Option(self.as_ref().map(|v| Box::new(v.binding_shape())))
+    }
+    fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
+        BindingShape::Option(values.as_ref().map(|v| Box::new(T::values_shape(v))))
+    }
+    fn contains_guided(&self) -> bool {
+        self.as_ref().is_some_and(T::contains_guided)
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         if let Some(inner) = self {
@@ -910,6 +1032,15 @@ impl<'r, T: Bindings<'r>> Bindings<'r> for Vec<T> {
     type Conditioning = PlainKind;
     fn is_owned_binding() -> bool {
         T::is_owned_binding()
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Vec(self.iter().map(T::binding_shape).collect())
+    }
+    fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
+        BindingShape::Vec(values.iter().map(T::values_shape).collect())
+    }
+    fn contains_guided(&self) -> bool {
+        self.iter().any(T::contains_guided)
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         for item in self {
@@ -945,6 +1076,24 @@ impl<'r, T: Bindings<'r, Conditioning = PlainKind>> Bindings<'r> for Guided<T> {
     }
     fn __guidance_spec(&self) -> Option<(Guidance, Interval)> {
         Some((self.guidance, self.interval.clone()))
+    }
+    fn binding_shape(&self) -> BindingShape {
+        BindingShape::Guided(
+            Box::new(self.cond.binding_shape()),
+            Box::new(self.uncond.binding_shape()),
+        )
+    }
+    fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
+        BindingShape::Guided(
+            Box::new(T::values_shape(&values.cond)),
+            Box::new(T::values_shape(&values.uncond)),
+        )
+    }
+    fn contains_guided(&self) -> bool {
+        true
+    }
+    fn contains_nested_guided(&self) -> bool {
+        self.cond.contains_guided() || self.uncond.contains_guided()
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         self.cond.collect_inputs(out);
@@ -990,6 +1139,15 @@ macro_rules! impl_bindings_tuple {
             type Conditioning = PlainKind;
             fn is_owned_binding() -> bool {
                 $($T::is_owned_binding())&&+
+            }
+            fn binding_shape(&self) -> BindingShape {
+                BindingShape::Tuple(vec![$(self.$idx.binding_shape()),+])
+            }
+            fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
+                BindingShape::Tuple(vec![$($T::values_shape(&values.$idx)),+])
+            }
+            fn contains_guided(&self) -> bool {
+                $(self.$idx.contains_guided())||+
             }
             fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
                 $(self.$idx.collect_inputs(out);)+
@@ -1278,6 +1436,12 @@ pub trait RequestHost {
     fn emit_tap(&mut self, _name: &str, _tensor: &HostTensor) -> AuthorResult<()> {
         Ok(())
     }
+
+    fn use_int8_attention(&self) -> bool {
+        false
+    }
+
+    fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
@@ -1319,6 +1483,7 @@ where
 struct SampleRecordedCase {
     graph: OpGraph,
     facts: StepFactReads,
+    auto_i64_inputs: BTreeMap<ValId, i64>,
     matched_index: Option<usize>,
     matched_guided: Option<bool>,
     matched_terminal: Option<bool>,
@@ -1508,79 +1673,7 @@ impl<'r> Request<'r> {
         &mut self,
         items: &[BoundInput<'r>],
     ) -> AuthorResult<(Vec<u64>, Vec<u64>)> {
-        let mut handles = Vec::with_capacity(items.len());
-        let mut ephemeral = Vec::new();
-        for item in items {
-            match item {
-                BoundInput::Tensor(t) => handles.push(t.handle_id),
-                BoundInput::ScalarF32(v) => {
-                    let scalar_res = self.host.borrow_mut().create_scalar_f32(*v);
-                    match scalar_res {
-                        Ok((hid, _, _)) => {
-                            ephemeral.push(hid);
-                            handles.push(hid);
-                        }
-                        Err(e) => {
-                            let mut h = self.host.borrow_mut();
-                            for eh in ephemeral {
-                                h.release_handle(eh);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                BoundInput::ScalarI64(v) => {
-                    let scalar_res = self.host.borrow_mut().create_scalar_i64(*v);
-                    match scalar_res {
-                        Ok((hid, _, _)) => {
-                            ephemeral.push(hid);
-                            handles.push(hid);
-                        }
-                        Err(e) => {
-                            let mut h = self.host.borrow_mut();
-                            for eh in ephemeral {
-                                h.release_handle(eh);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                BoundInput::TokensI32(ids) => {
-                    let mut bytes = Vec::with_capacity(ids.len() * 4);
-                    for &id in ids {
-                        bytes.extend_from_slice(&id.to_le_bytes());
-                    }
-                    let ht = match HostTensor::from_raw(
-                        TensorDesc::contiguous(vec![ids.len()], DType::I32),
-                        bytes,
-                    ) {
-                        Ok(ht) => ht,
-                        Err(e) => {
-                            let mut h = self.host.borrow_mut();
-                            for eh in ephemeral {
-                                h.release_handle(eh);
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let imp_res = self.host.borrow_mut().import_host_tensor(ht);
-                    match imp_res {
-                        Ok((hid, _, _)) => {
-                            ephemeral.push(hid);
-                            handles.push(hid);
-                        }
-                        Err(e) => {
-                            let mut h = self.host.borrow_mut();
-                            for eh in ephemeral {
-                                h.release_handle(eh);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        }
-        Ok((handles, ephemeral))
+        materialize_bound_handles_raw(&self.host, items)
     }
 
     fn materialize_dynamic_inputs(
@@ -1589,34 +1682,31 @@ impl<'r> Request<'r> {
         handles: &mut Vec<u64>,
         ephemeral: &mut Vec<u64>,
     ) -> AuthorResult<()> {
-        for item in dynamic {
-            let rec = match item {
-                ResolvedDynamicInput::ScalarF32(v) => self.host.borrow_mut().create_scalar_f32(*v),
-                ResolvedDynamicInput::Noise(spec) => self.host.borrow_mut().create_noise(spec),
-            };
-            match rec {
-                Ok((hid, _, _)) => {
-                    ephemeral.push(hid);
-                    handles.push(hid);
-                }
-                Err(e) => {
-                    let mut h = self.host.borrow_mut();
-                    for &eh in ephemeral.iter() {
-                        h.release_handle(eh);
-                    }
-                    ephemeral.clear();
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
+        materialize_dynamic_inputs_raw(&self.host, dynamic, handles, ephemeral)
     }
 
     fn release_ephemeral(&mut self, ephemeral: &[u64]) {
-        let mut h = self.host.borrow_mut();
-        for &hid in ephemeral {
-            h.release_handle(hid);
-        }
+        release_ephemeral_raw(&self.host, ephemeral);
+    }
+
+    /// Whether the host-validated request selected INT8 attention (`S4` / `cr-434`).
+    #[inline]
+    pub fn use_int8_attention(&self) -> bool {
+        self.host.borrow().use_int8_attention()
+    }
+
+    /// Attach structured JSON output metadata to the active request receipt.
+    pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
+        self.host.borrow_mut().set_output_meta(key.as_ref(), value);
+    }
+
+    /// Look up an already-staged input media [`Image`] handle by artifact ID from the host
+    /// artifact store (registered by the host before entering `#[entrypoint]`).
+    pub fn staged_image(&self, id: &str) -> AuthorResult<Image> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_image_handle(id)
     }
 
     pub fn check_cancelled(&self) -> AuthorResult<()> {
@@ -1706,7 +1796,8 @@ impl<'r> Request<'r> {
             .zip(&bound)
             .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
             .collect();
-        let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
+        let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
+        let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
             Ops::record_with_slot(
@@ -1720,12 +1811,21 @@ impl<'r> Request<'r> {
                         Some(Rc::clone(&dynamic_sink)),
                     );
                     let bound_vals = src.bind_values(&mut ctx);
-                    f(ops, bound_vals)
+                    let out = f(ops, bound_vals)?;
+                    *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
+                    Ok(out)
                 },
             )?
         };
+        let resolved_dynamic = collect_ordered_dynamic_inputs(
+            "Request::offer_preview",
+            &graph,
+            descs.len(),
+            &dynamic_sink.borrow(),
+            &auto_i64.borrow(),
+        )?;
         let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-        self.materialize_dynamic_inputs(&dynamic_sink.borrow(), &mut handles, &mut ephemeral)?;
+        self.materialize_dynamic_inputs(&resolved_dynamic, &mut handles, &mut ephemeral)?;
         let outs_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
         self.release_ephemeral(&ephemeral);
         let outs = outs_res?;
@@ -1768,12 +1868,13 @@ impl<'r> Request<'r> {
     /// Allocate a zero-initialized tensor on device (used by [`Sampler::history`] and `tile_map`).
     pub(crate) fn zeros(&mut self, desc: TensorDesc) -> AuthorResult<Tensor<'r>> {
         self.check_cancelled()?;
+        let lin = lineage_for_zeros(&desc);
         let rec = {
             let mut h = self.host.borrow_mut();
             h.reclaim_dropped_handles();
             h.create_zeros(desc)?
         };
-        Ok(self.wrap_tensor(rec, None))
+        Ok(self.wrap_tensor(rec, Some(lin)))
     }
 
     /// Import a validated [`HostTensor`] onto the device (`API-REVISION.md` A7).
@@ -2295,19 +2396,25 @@ impl<'r> Request<'r> {
     }
 
     /// Record synchronously and submit a single-output device computation (`API-REVISION.md` A7/A17).
+    ///
+    /// Cache lookup and storage occur ONLY when the caller explicitly opts in via `.reusable()`
+    /// before awaiting (`AUDIT.md` P1-7).
     pub fn compute<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Tensor<'r>>
     where
         I: Bindings<'r>,
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         let mut lineage_error = None;
-        let mut cache_key: Option<ReusableResultKey> = None;
-        let mut cache_hit = false;
-        let res = (|| {
+        let prepared = (|| -> AuthorResult<(
+            OpGraph,
+            Vec<BoundInput<'r>>,
+            Vec<ResolvedDynamicInput>,
+            Option<Vec<[u8; 32]>>,
+        )> {
             self.check_cancelled()?;
             self.host.borrow_mut().reclaim_dropped_handles();
             let bound = self.collect_bound_inputs("Request::compute", inputs)?;
-            let input_lineage: Option<Vec<[u8; 32]>> = bound
+            let mut input_lineage: Option<Vec<[u8; 32]>> = bound
                 .iter()
                 .map(|b| match b {
                     BoundInput::Tensor(t) => t.lineage_digest(),
@@ -2328,7 +2435,8 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
-            let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
+            let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
+            let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
             let graph = {
                 let h = self.host.borrow();
                 Ops::record_multi_with_context(
@@ -2344,56 +2452,74 @@ impl<'r> Request<'r> {
                             Some(Rc::clone(&dynamic_sink)),
                         );
                         let bound_vals = inputs.bind_values(&mut ctx);
-                        Ok(vec![f(ops, bound_vals)?])
+                        let out = f(ops, bound_vals)?;
+                        *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
+                        Ok(vec![out])
                     },
                 )?
             };
-            let dynamic_inputs = dynamic_sink.borrow();
-            let mut input_lineage = input_lineage;
+            let resolved_dynamic = collect_ordered_dynamic_inputs(
+                "Request::compute",
+                &graph,
+                descs.len(),
+                &dynamic_sink.borrow(),
+                &auto_i64.borrow(),
+            )?;
             if let Some(ref mut digests) = input_lineage {
-                for item in dynamic_inputs.iter() {
-                    match item {
-                        ResolvedDynamicInput::ScalarF32(v) => {
-                            digests.push(lineage_for_scalar_f32(*v));
-                        }
-                        ResolvedDynamicInput::Noise(spec) => {
-                            digests.push(spec.lineage_digest());
-                        }
-                    }
+                for item in &resolved_dynamic {
+                    digests.push(lineage_for_dynamic_input(item));
                 }
             }
-            let outs = if let Some(input_lineage_digests) = input_lineage {
+            Ok((graph, bound, resolved_dynamic, input_lineage))
+        })();
+
+        let (graph, bound, resolved_dynamic, input_lineage) = match prepared {
+            Ok(p) => p,
+            Err(err) => return Pending::ready_with_lineage(Err(err), lineage_error),
+        };
+        let host = Rc::clone(&self.host);
+        let request_id = self.request_id;
+        let request_nonce = self.request_nonce;
+        let drop_queue = Arc::clone(&self.drop_queue);
+        Pending::deferred(lineage_error, move |reusable| {
+            {
+                let h = host.borrow();
+                if h.is_cancelled() {
+                    return Err(AuthorError::Cancelled);
+                }
+                if let Some(err) = h.wait_permit_error() {
+                    return Err(err);
+                }
+            }
+            host.borrow_mut().reclaim_dropped_handles();
+            let cache_key = input_lineage.map(|input_lineage_digests| {
                 let (weight_source_id, weight_revision, adapter_digest) =
-                    self.host.borrow_mut().reusable_weight_context();
-                let key = ReusableResultKey {
+                    host.borrow_mut().reusable_weight_context();
+                ReusableResultKey {
                     graph_fingerprint: graph.fingerprint,
                     input_lineage_digests,
                     weight_source_id,
                     weight_revision,
                     adapter_digest,
-                };
-                let hit = self.host.borrow_mut().lookup_reusable_handles(&key)?;
-                if let Some(hit_outs) = hit {
-                    cache_hit = true;
-                    cache_key = Some(key);
-                    hit_outs
-                } else {
-                    cache_key = Some(key);
-                    let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-                    self.materialize_dynamic_inputs(
-                        &dynamic_inputs,
-                        &mut handles,
-                        &mut ephemeral,
-                    )?;
-                    let run_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
-                    self.release_ephemeral(&ephemeral);
-                    run_res?
                 }
+            });
+            let mut cache_hit = false;
+            let outs = if reusable
+                && let Some(ref key) = cache_key
+                && let Some(hit_outs) = host.borrow_mut().lookup_reusable_handles(key)?
+            {
+                cache_hit = true;
+                hit_outs
             } else {
-                let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-                self.materialize_dynamic_inputs(&dynamic_inputs, &mut handles, &mut ephemeral)?;
-                let run_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
-                self.release_ephemeral(&ephemeral);
+                let (mut handles, mut ephemeral) = materialize_bound_handles_raw(&host, &bound)?;
+                materialize_dynamic_inputs_raw(
+                    &host,
+                    &resolved_dynamic,
+                    &mut handles,
+                    &mut ephemeral,
+                )?;
+                let run_res = host.borrow_mut().run_graph_handles(&graph, &handles);
+                release_ephemeral_raw(&host, &ephemeral);
                 run_res?
             };
             let first = outs
@@ -2404,37 +2530,48 @@ impl<'r> Request<'r> {
                     detail: "recorded computation produced zero outputs".into(),
                 })?;
             let out_lineage = cache_key.as_ref().map(|k| lineage_for_compute_output(k, 0));
-            Ok(self.wrap_tensor(first, out_lineage))
-        })();
-        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, cache_key, cache_hit) {
-            (Ok(t), Some(key), false) => self.host.borrow().reusable_commit_queue().map(|q| {
-                let hid = t.handle_id;
-                Box::new(move || {
-                    if let Ok(mut guard) = q.lock() {
-                        guard.push((key, vec![hid]));
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            }),
-            _ => None,
-        };
-        Pending::ready_with_reusable_hook(res, lineage_error, on_reusable)
+            let t = Self::wrap_tensor_raw(
+                request_id,
+                request_nonce,
+                &drop_queue,
+                first,
+                out_lineage,
+            );
+            if reusable
+                && !cache_hit
+                && let Some(key) = cache_key
+                && let Some(q) = host.borrow().reusable_commit_queue()
+            {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push((key, vec![t.handle_id]));
+                }
+                host.borrow_mut().flush_reusable_commits();
+            }
+            Ok(t)
+        })
     }
 
     /// Record synchronously and submit a multi-output device computation preserving aliases
     /// (`API-REVISION.md` A7/A17).
+    ///
+    /// Cache lookup and storage occur ONLY when the caller explicitly opts in via `.reusable()`
+    /// before awaiting (`AUDIT.md` P1-7).
     pub fn compute_many<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Vec<Tensor<'r>>>
     where
         I: Bindings<'r>,
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
     {
         let mut lineage_error = None;
-        let mut cache_key: Option<ReusableResultKey> = None;
-        let mut cache_hit = false;
-        let res = (|| {
+        let prepared = (|| -> AuthorResult<(
+            OpGraph,
+            Vec<BoundInput<'r>>,
+            Vec<ResolvedDynamicInput>,
+            Option<Vec<[u8; 32]>>,
+        )> {
             self.check_cancelled()?;
             self.host.borrow_mut().reclaim_dropped_handles();
             let bound = self.collect_bound_inputs("Request::compute_many", inputs)?;
-            let input_lineage: Option<Vec<[u8; 32]>> = bound
+            let mut input_lineage: Option<Vec<[u8; 32]>> = bound
                 .iter()
                 .map(|b| match b {
                     BoundInput::Tensor(t) => t.lineage_digest(),
@@ -2455,7 +2592,8 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
-            let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
+            let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
+            let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
             let graph = {
                 let h = self.host.borrow();
                 Ops::record_multi_with_context(
@@ -2471,82 +2609,99 @@ impl<'r> Request<'r> {
                             Some(Rc::clone(&dynamic_sink)),
                         );
                         let bound_vals = inputs.bind_values(&mut ctx);
-                        f(ops, bound_vals)
+                        let outs = f(ops, bound_vals)?;
+                        *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
+                        Ok(outs)
                     },
                 )?
             };
-            let dynamic_inputs = dynamic_sink.borrow();
-            let mut input_lineage = input_lineage;
+            let resolved_dynamic = collect_ordered_dynamic_inputs(
+                "Request::compute_many",
+                &graph,
+                descs.len(),
+                &dynamic_sink.borrow(),
+                &auto_i64.borrow(),
+            )?;
             if let Some(ref mut digests) = input_lineage {
-                for item in dynamic_inputs.iter() {
-                    match item {
-                        ResolvedDynamicInput::ScalarF32(v) => {
-                            digests.push(lineage_for_scalar_f32(*v));
-                        }
-                        ResolvedDynamicInput::Noise(spec) => {
-                            digests.push(spec.lineage_digest());
-                        }
-                    }
+                for item in &resolved_dynamic {
+                    digests.push(lineage_for_dynamic_input(item));
                 }
             }
-            let outs = if let Some(input_lineage_digests) = input_lineage {
+            Ok((graph, bound, resolved_dynamic, input_lineage))
+        })();
+
+        let (graph, bound, resolved_dynamic, input_lineage) = match prepared {
+            Ok(p) => p,
+            Err(err) => return Pending::ready_with_lineage(Err(err), lineage_error),
+        };
+        let host = Rc::clone(&self.host);
+        let request_id = self.request_id;
+        let request_nonce = self.request_nonce;
+        let drop_queue = Arc::clone(&self.drop_queue);
+        Pending::deferred(lineage_error, move |reusable| {
+            {
+                let h = host.borrow();
+                if h.is_cancelled() {
+                    return Err(AuthorError::Cancelled);
+                }
+                if let Some(err) = h.wait_permit_error() {
+                    return Err(err);
+                }
+            }
+            host.borrow_mut().reclaim_dropped_handles();
+            let cache_key = input_lineage.map(|input_lineage_digests| {
                 let (weight_source_id, weight_revision, adapter_digest) =
-                    self.host.borrow_mut().reusable_weight_context();
-                let key = ReusableResultKey {
+                    host.borrow_mut().reusable_weight_context();
+                ReusableResultKey {
                     graph_fingerprint: graph.fingerprint,
                     input_lineage_digests,
                     weight_source_id,
                     weight_revision,
                     adapter_digest,
-                };
-                let hit = self.host.borrow_mut().lookup_reusable_handles(&key)?;
-                if let Some(hit_outs) = hit {
-                    cache_hit = true;
-                    cache_key = Some(key);
-                    hit_outs
-                } else {
-                    cache_key = Some(key);
-                    let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-                    self.materialize_dynamic_inputs(
-                        &dynamic_inputs,
-                        &mut handles,
-                        &mut ephemeral,
-                    )?;
-                    let run_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
-                    self.release_ephemeral(&ephemeral);
-                    run_res?
                 }
+            });
+            let mut cache_hit = false;
+            let outs = if reusable
+                && let Some(ref key) = cache_key
+                && let Some(hit_outs) = host.borrow_mut().lookup_reusable_handles(key)?
+            {
+                cache_hit = true;
+                hit_outs
             } else {
-                let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-                self.materialize_dynamic_inputs(&dynamic_inputs, &mut handles, &mut ephemeral)?;
-                let run_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
-                self.release_ephemeral(&ephemeral);
+                let (mut handles, mut ephemeral) = materialize_bound_handles_raw(&host, &bound)?;
+                materialize_dynamic_inputs_raw(
+                    &host,
+                    &resolved_dynamic,
+                    &mut handles,
+                    &mut ephemeral,
+                )?;
+                let run_res = host.borrow_mut().run_graph_handles(&graph, &handles);
+                release_ephemeral_raw(&host, &ephemeral);
                 run_res?
             };
-            Ok::<Vec<Tensor<'r>>, AuthorError>(
-                outs.into_iter()
-                    .enumerate()
-                    .map(|(idx, rec)| {
-                        let out_lin = cache_key
-                            .as_ref()
-                            .map(|k| lineage_for_compute_output(k, idx));
-                        self.wrap_tensor(rec, out_lin)
-                    })
-                    .collect(),
-            )
-        })();
-        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, cache_key, cache_hit) {
-            (Ok(ts), Some(key), false) => self.host.borrow().reusable_commit_queue().map(|q| {
+            let ts: Vec<Tensor<'r>> = outs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, rec)| {
+                    let out_lin = cache_key
+                        .as_ref()
+                        .map(|k| lineage_for_compute_output(k, idx));
+                    Self::wrap_tensor_raw(request_id, request_nonce, &drop_queue, rec, out_lin)
+                })
+                .collect();
+            if reusable
+                && !cache_hit
+                && let Some(key) = cache_key
+                && let Some(q) = host.borrow().reusable_commit_queue()
+            {
                 let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
-                Box::new(move || {
-                    if let Ok(mut guard) = q.lock() {
-                        guard.push((key, hids));
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            }),
-            _ => None,
-        };
-        Pending::ready_with_reusable_hook(res, lineage_error, on_reusable)
+                if let Ok(mut guard) = q.lock() {
+                    guard.push((key, hids));
+                }
+                host.borrow_mut().flush_reusable_commits();
+            }
+            Ok(ts)
+        })
     }
 
     /// Execute a declared deterministic ND [`TilePlan`] over `x` with declared [`Window`] blending
@@ -2734,8 +2889,9 @@ impl<'r> Request<'r> {
                             ops.cast(norm, out_dtype)
                         }
                     }))?;
-                    final_t.lineage_digest =
-                        x.lineage_digest().map(|d| lineage_for_tile_map(d, plan));
+                    final_t.lineage_digest = final_t
+                        .lineage_digest
+                        .map(|d| mix_tile_map_accum(d, plan.accum));
                     Ok(final_t)
                 }
                 Accum::F64 => {
@@ -2745,6 +2901,8 @@ impl<'r> Request<'r> {
                     let mut out_layout = x.layout();
                     let mut acc: Vec<f64> = Vec::new();
                     let mut weight_sum = vec![0.0_f64; out_vol];
+                    let mut tile_digests: Option<Vec<[u8; 32]>> =
+                        Some(Vec::with_capacity(plan.tiles.len()));
 
                     for (idx, tile) in plan.tiles.iter().enumerate() {
                         self.check_cancelled()?;
@@ -2752,6 +2910,11 @@ impl<'r> Request<'r> {
                             let tin = slice_nd_ops(ops, xv, in_leading_rank, &tile.src)?;
                             f(ops, tin)
                         }))?;
+                        match (tile_out.lineage_digest(), tile_digests.as_mut()) {
+                            (Some(d), Some(vec)) => vec.push(d),
+                            (None, _) => tile_digests = None,
+                            (_, None) => {}
+                        }
                         let tile_out_host = block_on(self.readback(&tile_out))?;
                         let t_shape = tile_out_host.shape();
                         if t_shape.len() < spatial_rank
@@ -2805,7 +2968,10 @@ impl<'r> Request<'r> {
                         HostTensor::from_f32_as(&final_f32, final_shape, out_dtype)?
                             .with_layout(out_layout);
                     let rec = self.host.borrow_mut().import_host_tensor(final_host)?;
-                    let out_lin = x.lineage_digest().map(|d| lineage_for_tile_map(d, plan));
+                    let out_lin = x
+                        .lineage_digest()
+                        .zip(tile_digests)
+                        .map(|(d, tds)| lineage_for_tile_map(d, plan, &tds));
                     Ok(self.wrap_tensor(rec, out_lin))
                 }
             }
@@ -3013,6 +3179,24 @@ impl<'r> Request<'r> {
         let commit_res = self.host.borrow_mut().commit_state_group(&updates, None);
         match commit_res {
             Ok(versions) => {
+                // P0-1 (`AUDIT.md`): clear stale pre-mutation content lineage on every state
+                // tensor after in-place write_slice so `state.finish()` / `state.snapshot()`
+                // can never hit a stale `.reusable()` cache entry from before the mutation!
+                let cleared_tensors: Vec<Tensor<'r>> = state_tensors
+                    .iter()
+                    .map(|t| {
+                        let mut c = t.clone();
+                        c.lineage_digest = None;
+                        c
+                    })
+                    .collect();
+                let mut cursor = 0;
+                if let Ok(cleared_state) = state
+                    .current
+                    .rebuild_from_tensors(&cleared_tensors, &mut cursor)
+                {
+                    state.current = cleared_state;
+                }
                 if let Some(&v) = versions.first() {
                     state.version = v;
                 }
@@ -3093,7 +3277,9 @@ impl<'r> Request<'r> {
             descs.push((names[state_count + i].as_str(), Self::bound_input_desc(b)));
         }
 
-        let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
+        let expected_shape = state.current.binding_shape();
+        let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
+        let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
             Ops::record_multi_with_context(
@@ -3111,12 +3297,22 @@ impl<'r> Request<'r> {
                     let state_vals = state.current.bind_values(&mut ctx);
                     let input_vals = inputs.bind_values(&mut ctx);
                     let (next_state_vals, extra_out) = step(ops, state_vals, input_vals)?;
+                    let actual_shape = S::values_shape(&next_state_vals);
+                    if actual_shape != expected_shape {
+                        return Err(AuthorError::InvalidShape {
+                            op: op_name.into(),
+                            detail: format!(
+                                "next state container shape {actual_shape:?} != committed state shape {expected_shape:?}"
+                            ),
+                        });
+                    }
                     let mut out_vals =
                         Vec::with_capacity(state_count + usize::from(has_extra_output));
                     S::collect_values(next_state_vals, &mut out_vals);
                     if let Some(extra) = extra_out {
                         out_vals.push(extra);
                     }
+                    *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
                     Ok(out_vals)
                 },
             )?
@@ -3151,12 +3347,15 @@ impl<'r> Request<'r> {
             }
         }
 
-        let (mut input_handles, mut ephemeral) = self.materialize_bound_handles(&bound_inputs)?;
-        self.materialize_dynamic_inputs(
+        let resolved_dynamic = collect_ordered_dynamic_inputs(
+            op_name,
+            &graph,
+            descs.len(),
             &dynamic_sink.borrow(),
-            &mut input_handles,
-            &mut ephemeral,
+            &auto_i64.borrow(),
         )?;
+        let (mut input_handles, mut ephemeral) = self.materialize_bound_handles(&bound_inputs)?;
+        self.materialize_dynamic_inputs(&resolved_dynamic, &mut input_handles, &mut ephemeral)?;
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
@@ -3380,6 +3579,12 @@ impl<'r> Request<'r> {
             });
         }
 
+        if cond.contains_nested_guided() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: "Guided<T> conditioning must be top-level and cannot be nested inside tuples, collections, structs, or another Guided".into(),
+            });
+        }
         let guidance_spec = cond.__guidance_spec();
         if let Some((ref g, ref interval)) = guidance_spec {
             g.validate()?;
@@ -3440,9 +3645,11 @@ impl<'r> Request<'r> {
         let mut cur_state_tensors = init_state_tensors;
         let mut state_version: u64 = 0;
 
-        // Cache scalar F32 device handles by IEEE bit pattern across the sampling loop so every
-        // distinct scalar uploads at most ONCE and all are freed cleanly on loop exit.
+        // Cache scalar F32/I64 and pre-uploaded per-step tensor rows across the sampling loop so
+        // every distinct scalar / tensor row uploads at most ONCE and all are freed on loop exit.
         let mut scalar_cache: HashMap<u32, u64> = HashMap::new();
+        let mut i64_cache: HashMap<i64, u64> = HashMap::new();
+        let mut tensor_table_cache: HashMap<(String, usize), u64> = HashMap::new();
 
         let steps: Vec<StepInfo> = sampler.steps().collect();
         // Pre-upload all step scalars ONCE before step 0 so resident steps perform 0 B H2D.
@@ -3476,11 +3683,6 @@ impl<'r> Request<'r> {
             loop_res = (|| -> AuthorResult<()> {
                 for (step_pos, step_info) in steps.iter().enumerate() {
                     self.check_cancelled()?;
-                    self.host.borrow_mut().on_progress(
-                        step_info.index(),
-                        step_info.total(),
-                        "sampling",
-                    );
 
                     let is_guided = guidance_spec
                         .as_ref()
@@ -3531,6 +3733,7 @@ impl<'r> Request<'r> {
                         }
 
                         let mut captured_facts = StepFactReads::default();
+                        let mut captured_auto_i64 = BTreeMap::<ValId, i64>::new();
                         let guidance_for_rec = guidance_spec.as_ref().map(|(g, _)| *g);
                         let graph = {
                             let h = self.host.borrow();
@@ -3606,6 +3809,7 @@ impl<'r> Request<'r> {
                                     }
 
                                     captured_facts = st.facts_snapshot();
+                                    captured_auto_i64 = ops.input_recorder().auto_i64_inputs();
                                     let mut outs = Vec::with_capacity(state_count);
                                     outs.push(next_x);
                                     outs.extend(next_hist);
@@ -3643,20 +3847,39 @@ impl<'r> Request<'r> {
                             });
                         }
 
-                        // Pre-upload any newly discovered dynamic table scalars for remaining
-                        // steps so subsequent steps remain 0 B H2D.
+                        // Pre-upload any newly discovered auto_i64 and dynamic table/tensor rows
+                        // for remaining steps so subsequent steps remain 0 B H2D.
+                        for &val in captured_auto_i64.values() {
+                            let _ = cached_scalar_i64(&self.host, &mut i64_cache, val)?;
+                        }
                         for dyn_in in &captured_facts.dynamic_inputs {
-                            if let DynamicStepInput::Table { name } = dyn_in {
-                                for s in &steps[step_pos..] {
-                                    let val = resolve_sample_table(
-                                        sampler,
-                                        guidance_spec.as_ref().map(|(g, _)| *g),
-                                        name,
-                                        s.index(),
-                                    )?;
-                                    let _ =
-                                        cached_scalar_f32(&self.host, &mut scalar_cache, val)?;
+                            match dyn_in {
+                                DynamicStepInput::Table { name, .. } => {
+                                    for s in &steps[step_pos..] {
+                                        let val = resolve_sample_table(
+                                            sampler,
+                                            guidance_spec.as_ref().map(|(g, _)| *g),
+                                            name,
+                                            s.index(),
+                                        )?;
+                                        let _ =
+                                            cached_scalar_f32(&self.host, &mut scalar_cache, val)?;
+                                    }
                                 }
+                                DynamicStepInput::Tensor { name, .. } => {
+                                    for s in &steps[step_pos..] {
+                                        let key = (name.clone(), s.index());
+                                        if !tensor_table_cache.contains_key(&key) {
+                                            let ht = sampler
+                                                .resolve_tensor_table(name, s.index())?
+                                                .clone();
+                                            let (hid, _, _) =
+                                                self.host.borrow_mut().import_host_tensor(ht)?;
+                                            tensor_table_cache.insert(key, hid);
+                                        }
+                                    }
+                                }
+                                DynamicStepInput::Noise(_) => {}
                             }
                         }
 
@@ -3671,6 +3894,7 @@ impl<'r> Request<'r> {
                         recorded_cases.push(SampleRecordedCase {
                             graph,
                             facts: captured_facts,
+                            auto_i64_inputs: captured_auto_i64,
                             matched_index,
                             matched_guided,
                             matched_terminal,
@@ -3681,6 +3905,7 @@ impl<'r> Request<'r> {
                     };
 
                     let case = &recorded_cases[case_idx];
+                    let base_dynamic = state_count + 4 + cond_handles.len();
                     let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
                     {
                         let h = self.host.borrow();
@@ -3694,10 +3919,34 @@ impl<'r> Request<'r> {
                     in_handles.push(pre_ts_h[step_pos]);
                     in_handles.extend_from_slice(&cond_handles);
 
+                    let dyn_by_val: HashMap<ValId, &DynamicStepInput> = case
+                        .facts
+                        .dynamic_inputs
+                        .iter()
+                        .map(|d| (d.val_id(), d))
+                        .collect();
                     let mut step_noise_handles = Vec::new();
-                    for dyn_in in &case.facts.dynamic_inputs {
+                    for &vid in &case.graph.inputs[base_dynamic..] {
+                        if let Some(&auto_v) = case.auto_i64_inputs.get(&vid) {
+                            in_handles.push(cached_scalar_i64(
+                                &self.host,
+                                &mut i64_cache,
+                                auto_v,
+                            )?);
+                            continue;
+                        }
+                        let Some(&dyn_in) = dyn_by_val.get(&vid) else {
+                            let mut h = self.host.borrow_mut();
+                            for &nh in &step_noise_handles {
+                                h.release_handle(nh);
+                            }
+                            return Err(AuthorError::InvalidOp {
+                                op: "Request::sample".into(),
+                                detail: format!("unmatched dynamic sample graph input {vid:?}"),
+                            });
+                        };
                         match dyn_in {
-                            DynamicStepInput::Table { name } => {
+                            DynamicStepInput::Table { name, .. } => {
                                 let val = resolve_sample_table(
                                     sampler,
                                     guidance_spec.as_ref().map(|(g, _)| *g),
@@ -3709,6 +3958,21 @@ impl<'r> Request<'r> {
                                     &mut scalar_cache,
                                     val,
                                 )?);
+                            }
+                            DynamicStepInput::Tensor { name, .. } => {
+                                let key = (name.clone(), step_info.index());
+                                let hid = if let Some(&existing) = tensor_table_cache.get(&key) {
+                                    existing
+                                } else {
+                                    let ht = sampler
+                                        .resolve_tensor_table(name, step_info.index())?
+                                        .clone();
+                                    let (new_hid, _, _) =
+                                        self.host.borrow_mut().import_host_tensor(ht)?;
+                                    tensor_table_cache.insert(key, new_hid);
+                                    new_hid
+                                };
+                                in_handles.push(hid);
                             }
                             DynamicStepInput::Noise(req) => {
                                 let noise_stream = sampler.noise_stream().ok_or_else(|| {
@@ -3796,19 +4060,36 @@ impl<'r> Request<'r> {
                         apg_seen_guided = true;
                     }
                     self.host.borrow_mut().reclaim_dropped_handles();
+                    // P2-9 (`AUDIT.md` / `HANDOFF.md`): report completed intervals `1..=total`
+                    // AFTER commit, then honor cooperative step yield gate between steps.
+                    self.host.borrow_mut().on_progress(
+                        step_info.index().saturating_add(1),
+                        step_info.total(),
+                        "sampling",
+                    );
+                    let _ = self
+                        .host
+                        .borrow_mut()
+                        .maybe_yield_step(step_pos, total)?;
                 }
                 Ok(())
             })();
         }
 
-        // Retire temporary writer slots, cached scalars, conditioning ephemerals, and history/APG
-        // tensors while keeping the final committed latent alive!
+        // Retire temporary writer slots, cached scalars/tensor rows, conditioning ephemerals,
+        // and history/APG tensors while keeping the final committed latent alive!
         {
             let mut h = self.host.borrow_mut();
             for sid in state_slot_ids {
                 h.drop_state(sid);
             }
             for (_, hid) in scalar_cache {
+                h.release_handle(hid);
+            }
+            for (_, hid) in i64_cache {
+                h.release_handle(hid);
+            }
+            for (_, hid) in tensor_table_cache {
                 h.release_handle(hid);
             }
         }
@@ -3828,7 +4109,6 @@ impl<'r> Request<'r> {
     /// Never accepts closures or request-scoped `Tensor<'r>`.
     pub fn spawn<I, O>(&mut self, op: Operation<I, O>, args: I) -> Child<'r, O>
     where
-        I: Serialize,
         O: DeserializeOwned + 'r,
     {
         let dispatcher_call_index = self
@@ -3846,6 +4126,141 @@ impl<'r> Request<'r> {
     }
 }
 
+fn collect_ordered_dynamic_inputs(
+    op_name: &str,
+    graph: &OpGraph,
+    base_len: usize,
+    dynamic_sink: &BTreeMap<ValId, ResolvedDynamicInput>,
+    auto_i64: &BTreeMap<ValId, i64>,
+) -> AuthorResult<Vec<ResolvedDynamicInput>> {
+    let extra_ids = graph.inputs.get(base_len..).unwrap_or(&[]);
+    let mut out = Vec::with_capacity(extra_ids.len());
+    for &vid in extra_ids {
+        if let Some(item) = dynamic_sink.get(&vid) {
+            out.push(item.clone());
+        } else if let Some(&v) = auto_i64.get(&vid) {
+            out.push(ResolvedDynamicInput::ScalarI64(v));
+        } else {
+            return Err(AuthorError::InvalidOp {
+                op: op_name.into(),
+                detail: format!("unmatched dynamic graph input {vid:?}"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn lineage_for_dynamic_input(item: &ResolvedDynamicInput) -> [u8; 32] {
+    match item {
+        ResolvedDynamicInput::ScalarF32(v) => lineage_for_scalar_f32(*v),
+        ResolvedDynamicInput::ScalarI64(v) => lineage_for_scalar_i64(*v),
+        ResolvedDynamicInput::Tensor(ht) => lineage_for_host_tensor("step_tensor", ht, None),
+        ResolvedDynamicInput::Noise(spec) => spec.lineage_digest(),
+    }
+}
+
+fn materialize_bound_handles_raw<'r>(
+    host: &SharedHost<'r>,
+    items: &[BoundInput<'r>],
+) -> AuthorResult<(Vec<u64>, Vec<u64>)> {
+    let mut handles = Vec::with_capacity(items.len());
+    let mut ephemeral = Vec::new();
+    for item in items {
+        match item {
+            BoundInput::Tensor(t) => handles.push(t.handle_id),
+            BoundInput::ScalarF32(v) => {
+                let scalar_res = host.borrow_mut().create_scalar_f32(*v);
+                match scalar_res {
+                    Ok((hid, _, _)) => {
+                        ephemeral.push(hid);
+                        handles.push(hid);
+                    }
+                    Err(e) => {
+                        release_ephemeral_raw(host, &ephemeral);
+                        return Err(e);
+                    }
+                }
+            }
+            BoundInput::ScalarI64(v) => {
+                let scalar_res = host.borrow_mut().create_scalar_i64(*v);
+                match scalar_res {
+                    Ok((hid, _, _)) => {
+                        ephemeral.push(hid);
+                        handles.push(hid);
+                    }
+                    Err(e) => {
+                        release_ephemeral_raw(host, &ephemeral);
+                        return Err(e);
+                    }
+                }
+            }
+            BoundInput::TokensI32(ids) => {
+                let mut bytes = Vec::with_capacity(ids.len() * 4);
+                for &id in ids {
+                    bytes.extend_from_slice(&id.to_le_bytes());
+                }
+                let ht = match HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![ids.len()], DType::I32),
+                    bytes,
+                ) {
+                    Ok(ht) => ht,
+                    Err(e) => {
+                        release_ephemeral_raw(host, &ephemeral);
+                        return Err(e);
+                    }
+                };
+                let imp_res = host.borrow_mut().import_host_tensor(ht);
+                match imp_res {
+                    Ok((hid, _, _)) => {
+                        ephemeral.push(hid);
+                        handles.push(hid);
+                    }
+                    Err(e) => {
+                        release_ephemeral_raw(host, &ephemeral);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok((handles, ephemeral))
+}
+
+fn materialize_dynamic_inputs_raw<'r>(
+    host: &SharedHost<'r>,
+    dynamic: &[ResolvedDynamicInput],
+    handles: &mut Vec<u64>,
+    ephemeral: &mut Vec<u64>,
+) -> AuthorResult<()> {
+    for item in dynamic {
+        let rec = match item {
+            ResolvedDynamicInput::ScalarF32(v) => host.borrow_mut().create_scalar_f32(*v),
+            ResolvedDynamicInput::ScalarI64(v) => host.borrow_mut().create_scalar_i64(*v),
+            ResolvedDynamicInput::Tensor(ht) => host.borrow_mut().import_host_tensor(ht.clone()),
+            ResolvedDynamicInput::Noise(spec) => host.borrow_mut().create_noise(spec),
+        };
+        match rec {
+            Ok((hid, _, _)) => {
+                ephemeral.push(hid);
+                handles.push(hid);
+            }
+            Err(e) => {
+                release_ephemeral_raw(host, ephemeral);
+                ephemeral.clear();
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn release_ephemeral_raw<'r>(host: &SharedHost<'r>, ephemeral: &[u64]) {
+    let mut h = host.borrow_mut();
+    for &hid in ephemeral {
+        h.release_handle(hid);
+    }
+}
+
 fn cached_scalar_f32(
     host: &SharedHost<'_>,
     cache: &mut HashMap<u32, u64>,
@@ -3857,6 +4272,19 @@ fn cached_scalar_f32(
     }
     let (hid, _, _) = host.borrow_mut().create_scalar_f32(value)?;
     cache.insert(bits, hid);
+    Ok(hid)
+}
+
+fn cached_scalar_i64(
+    host: &SharedHost<'_>,
+    cache: &mut HashMap<i64, u64>,
+    value: i64,
+) -> AuthorResult<u64> {
+    if let Some(&hid) = cache.get(&value) {
+        return Ok(hid);
+    }
+    let (hid, _, _) = host.borrow_mut().create_scalar_i64(value)?;
+    cache.insert(value, hid);
     Ok(hid)
 }
 
@@ -3952,6 +4380,8 @@ pub struct SessionRequestHost<'a> {
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     tap_sink: Option<TapSink>,
+    use_int8_attention: bool,
+    output_meta: BTreeMap<String, serde_json::Value>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -3989,6 +4419,8 @@ impl<'a> SessionRequestHost<'a> {
             progress_cb: None,
             preview_sink: None,
             tap_sink: None,
+            use_int8_attention: false,
+            output_meta: BTreeMap::new(),
         }
     }
 
@@ -4181,6 +4613,23 @@ impl<'a> SessionRequestHost<'a> {
             store.set_video_chunk_bytes(chunk_bytes);
         }
         self
+    }
+
+    /// Configure whether INT8 attention is active for this request (`S4`).
+    pub fn with_use_int8_attention(mut self, enabled: bool) -> Self {
+        self.use_int8_attention = enabled;
+        self
+    }
+
+    /// Inspect structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
+    #[inline]
+    pub fn output_meta(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.output_meta
+    }
+
+    /// Take structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
+    pub fn take_output_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
+        std::mem::take(&mut self.output_meta)
     }
 
     /// Enable opt-in activation tapping for both in-graph [`Ops::tap`] and between-graph
@@ -5386,5 +5835,13 @@ impl RequestHost for SessionRequestHost<'_> {
             sink(name, tensor.desc(), tensor.bytes());
         }
         Ok(())
+    }
+
+    fn use_int8_attention(&self) -> bool {
+        self.use_int8_attention
+    }
+
+    fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
+        self.output_meta.insert(key.to_owned(), value);
     }
 }

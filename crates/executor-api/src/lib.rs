@@ -1501,6 +1501,9 @@ pub struct ChildCall {
     pub call_index: u64,
     pub module: String,
     pub export: String,
+    /// Optional 16-hex-char wire-schema compatibility hash checked at admission before execution.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema_hash: String,
     /// The callee's canonical request document.
     pub payload: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

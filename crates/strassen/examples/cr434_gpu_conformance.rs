@@ -7866,24 +7866,69 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
         ));
     }
 
-    // 14b. Pre-Ready GPU DoRA refusal (honest `ExecError::Unsupported`, NEVER silent ignore!)
-    //      Verify on BOTH:
-    //      1) `int8.convrot` via `store.set_adapters` (and A8 atomic preservation of `valid_digest`!)
-    //      2) BF16 via `store_bf16.set_adapters`
-    //      3) Direct `bake_weight_bytes` with `EngineDenseLoraGpuBaker` on BF16 and `int8.convrot`!
-    let dora_int8_err = match store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set))) {
-        Ok(_) => return Err("GPU DoRA on int8.convrot unexpectedly succeeded instead of refusing".into()),
-        Err(AuthorError::Exec(ExecError::Unsupported { detail, .. })) => detail,
-        Err(other) => {
-            return Err(format!(
-                "GPU DoRA on int8.convrot returned unexpected error (expected ExecError::Unsupported): {other}"
-            ));
-        }
-    };
-    if store.adapter_digest() != valid_digest {
+    // 14b. Real GPU DoRA parity on BOTH `int8.convrot` AND BF16 (`GEMINI-NEXT-9` §3.5):
+    //      Verify GPU DoRA succeeds with ZERO CPU fallback (`cpu_bakes == 0`) and matches CPU
+    //      DoRA reference on both `int8.convrot` (via low-rank Hadamard-256 Gram row_gain +
+    //      `lora_bake_int8_convrot`) and BF16 (via `l2_normalize_rows_f32` + `mul_spatial_gate_nchw`).
+    let dora_int8_digest = store
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set)))
+        .map_err(|e| format!("GPU DoRA on int8.convrot failed: {e}"))?;
+    if dora_int8_digest == valid_digest {
+        return Err("GPU DoRA set_adapters must produce a distinct adapter_digest".into());
+    }
+    let (dora_int8_gpu_bytes, dora_int8_on_gpu) = bake_weight_bytes(
+        &dora_set,
+        "proj",
+        &packed_base,
+        DenseWeightSpec::new(WeightEncoding::Int8, n, k),
+        Some(engine.as_ref()),
+        Some(&EngineDenseLoraGpuBaker),
+    )
+    .map_err(|e| format!("direct GPU DoRA int8.convrot bake failed: {e}"))?;
+    if !dora_int8_on_gpu {
+        return Err("GPU DoRA int8.convrot unexpectedly fell back to CPU".into());
+    }
+    let (dora_int8_cpu_bytes, _) = bake_weight_bytes(
+        &dora_set,
+        "proj",
+        &packed_base,
+        DenseWeightSpec::new(WeightEncoding::Int8, n, k),
+        None,
+        None,
+    )
+    .map_err(|e| format!("CPU DoRA int8.convrot reference bake failed: {e}"))?;
+    let int8_layout = WeightEncoding::Int8
+        .quant_layout(&[n, k])
+        .ok_or("missing Int8 layout")?;
+    let w_off = int8_layout.offset("weight").ok_or("missing weight part")? as usize;
+    let s_off = int8_layout.offset("scale").ok_or("missing scale part")? as usize;
+    let dora_gpu_q: Vec<i8> = dora_int8_gpu_bytes[w_off..w_off + n * k]
+        .iter()
+        .map(|&b| b as i8)
+        .collect();
+    let dora_gpu_s: Vec<f32> = (0..n)
+        .map(|r| {
+            let sl = &dora_int8_gpu_bytes[s_off + r * 4..s_off + (r + 1) * 4];
+            f32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+        })
+        .collect();
+    let dora_cpu_q: Vec<i8> = dora_int8_cpu_bytes[w_off..w_off + n * k]
+        .iter()
+        .map(|&b| b as i8)
+        .collect();
+    let dora_cpu_s: Vec<f32> = (0..n)
+        .map(|r| {
+            let sl = &dora_int8_cpu_bytes[s_off + r * 4..s_off + (r + 1) * 4];
+            f32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+        })
+        .collect();
+    let y_dora_gpu = int8_convrot_linear_f64_oracle(&x_cap_vals, &dora_gpu_q, &dora_gpu_s, m, n, k);
+    let y_dora_cpu = int8_convrot_linear_f64_oracle(&x_cap_vals, &dora_cpu_q, &dora_cpu_s, m, n, k);
+    let d_dora_int8 = checked_diff_f32(&y_dora_gpu, &y_dora_cpu)?;
+    if d_dora_int8.max_abs_diff > 0.08 {
         return Err(format!(
-            "A8 violation: failed DoRA set_adapters mutated adapter_digest ({} != {valid_digest})",
-            store.adapter_digest()
+            "GPU DoRA int8.convrot parity mismatch vs CPU reference: {}",
+            d_dora_int8.max_abs_diff
         ));
     }
 
@@ -7893,89 +7938,63 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     store_bf16
         .insert_bf16("model", "proj.weight", [n, k], &bf16_roundtrip(&w_logical))
         .map_err(|e| e.to_string())?;
-    let dora_bf16_err =
-        match store_bf16.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set))) {
-            Ok(_) => return Err("GPU DoRA on BF16 unexpectedly succeeded instead of refusing".into()),
-            Err(AuthorError::Exec(ExecError::Unsupported { detail, .. })) => detail,
-            Err(other) => {
-                return Err(format!(
-                    "GPU DoRA on BF16 returned unexpected error (expected ExecError::Unsupported): {other}"
-                ));
-            }
-        };
-    if bf16_cache.stats().cpu_bakes != 0 {
-        return Err(format!(
-            "GPU DoRA refusal silently fell back to CPU baking: {:?}",
-            bf16_cache.stats()
-        ));
-    }
-
-    let dora_direct_int8_refused = matches!(
-        bake_weight_bytes(
-            &dora_set,
-            "proj",
-            &packed_base,
-            DenseWeightSpec::new(WeightEncoding::Int8, n, k),
-            Some(engine.as_ref()),
-            Some(&EngineDenseLoraGpuBaker),
-        ),
-        Err(ExecError::Unsupported { .. })
-    );
+    let _ = store_bf16
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set)))
+        .map_err(|e| format!("GPU DoRA on BF16 set_adapters failed: {e}"))?;
     let bf16_bytes = encode_f32_slice(&bf16_roundtrip(&w_logical), DType::Bf16)
         .map_err(|e| e.to_string())?;
-    let dora_direct_bf16_refused = matches!(
-        bake_weight_bytes(
-            &dora_set,
-            "proj",
-            &bf16_bytes,
-            DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
-            Some(engine.as_ref()),
-            Some(&EngineDenseLoraGpuBaker),
-        ),
-        Err(ExecError::Unsupported { .. })
-    );
-    let dora_cache_refused = {
-        let key = BakedWeightKey::new(
-            99_001,
-            1,
-            "model",
-            "proj.weight",
-            1,
-            compute_lora_set_digest(&dora_set),
-            WeightEncoding::Int8,
-            0,
-        );
-        matches!(
-            bf16_cache.get_or_bake(key, || {
-                bake_weight_bytes(
-                    &dora_set,
-                    "proj",
-                    &packed_base,
-                    DenseWeightSpec::new(WeightEncoding::Int8, n, k),
-                    Some(engine.as_ref()),
-                    Some(&EngineDenseLoraGpuBaker),
-                )
-            }),
-            Err(ExecError::Unsupported { .. })
-        )
-    };
-    if !dora_direct_int8_refused || !dora_direct_bf16_refused || !dora_cache_refused {
+    let (dora_bf16_gpu_bytes, dora_bf16_on_gpu) = bake_weight_bytes(
+        &dora_set,
+        "proj",
+        &bf16_bytes,
+        DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
+        Some(engine.as_ref()),
+        Some(&EngineDenseLoraGpuBaker),
+    )
+    .map_err(|e| format!("direct GPU DoRA BF16 bake failed: {e}"))?;
+    if !dora_bf16_on_gpu {
+        return Err("GPU DoRA BF16 unexpectedly fell back to CPU".into());
+    }
+    let (dora_bf16_cpu_bytes, _) = bake_weight_bytes(
+        &dora_set,
+        "proj",
+        &bf16_bytes,
+        DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
+        None,
+        None,
+    )
+    .map_err(|e| format!("CPU DoRA BF16 reference bake failed: {e}"))?;
+    let dora_bf16_gpu_f32 = decode_f32_slice(&dora_bf16_gpu_bytes, DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let dora_bf16_cpu_f32 = decode_f32_slice(&dora_bf16_cpu_bytes, DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let d_dora_bf16 = checked_diff_f32(&dora_bf16_gpu_f32, &dora_bf16_cpu_f32)?;
+    if d_dora_bf16.max_abs_diff > 0.05 {
         return Err(format!(
-            "direct GPU DoRA bake refusal failed: int8={dora_direct_int8_refused} bf16={dora_direct_bf16_refused} cache={dora_cache_refused}"
+            "GPU DoRA BF16 parity mismatch vs CPU reference: {}",
+            d_dora_bf16.max_abs_diff
+        ));
+    }
+    if bf16_cache.stats().cpu_bakes != 0 {
+        return Err(format!(
+            "GPU DoRA BF16 fell back to CPU baking: {:?}",
+            bf16_cache.stats()
         ));
     }
 
     Ok(CaseReceipt {
         name: "int8_convrot_lora_and_dora_refusal",
         status: CaseStatus::Passed,
-        actual_dispatched_lane: "gpu_lora_bake_int8_hadamard_and_dora_refusal".to_owned(),
+        actual_dispatched_lane: "gpu_lora_and_dora_bake_int8_hadamard_and_bf16".to_owned(),
         kernels_used: {
             let mut ks = kernels;
             ks.push("lora_bake_int8_hadamard".to_owned());
+            ks.push("l2_normalize_rows_f32".to_owned());
+            ks.push("mul_spatial_gate_nchw".to_owned());
             ks
         },
         reference:
-            "independent F64 Hadamard-256 ConvRot + (alpha/rank)*strength*B@A oracle + ExecError::Unsupported GPU DoRA refusal"
+            "independent F64 Hadamard-256 ConvRot + (alpha/rank)*strength*B@A oracle + GPU DoRA parity (int8.convrot & BF16)"
                 .to_owned(),
         result: serde_json::json!({
             "gpu_bakes": cache_stats.gpu_bakes,
@@ -7988,10 +8007,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
             "vs_convrot_oracle_rep": diff_json(dq_rep),
             "vs_logical_f64_cap": diff_json(dlog_cap),
             "delta_vs_unadapted_base_max_abs": d_vs_base.max_abs_diff,
-            "gpu_dora_int8_refused_unsupported": true,
-            "gpu_dora_bf16_refused_unsupported": true,
-            "gpu_dora_atomic_state_preserved": true,
-            "gpu_dora_direct_bake_refused": true,
+            "gpu_dora_int8_parity": diff_json(d_dora_int8),
+            "gpu_dora_bf16_parity": diff_json(d_dora_bf16),
             "gpu_dora_zero_cpu_fallback": bf16_cache.stats().cpu_bakes == 0,
         }),
         peak_vram_plan_bytes: peak_plan_vram,
@@ -8004,8 +8021,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
         allocations_since_ready: allocs_after_ready,
         open_refusals: Vec::new(),
         detail: serde_json::json!({
-            "dora_int8_refusal": dora_int8_err,
-            "dora_bf16_refusal": dora_bf16_err,
+            "dora_int8_max_abs_diff": d_dora_int8.max_abs_diff,
+            "dora_bf16_max_abs_diff": d_dora_bf16.max_abs_diff,
         }),
         error: None,
     })

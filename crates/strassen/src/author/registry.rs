@@ -43,7 +43,95 @@ impl DispatchToken {
     }
 }
 
-/// Compile-time deterministic FNV-1a 64-bit schema hash emitted by `#[entrypoint]`.
+/// Deterministic canonical wire-schema compatibility hash (`AUDIT.md` / `HANDOFF.md` #1).
+///
+/// Hashes `(package, name, input_schema, output_kind, media_roles, defaults, ranks)` with
+/// sorted JSON object keys — **NEVER** Rust type spellings. Adding/removing/modifying any
+/// declared wire field, type, required flag, default, media role, output kind, or rank changes
+/// the hash; renaming a Rust struct while preserving wire schema produces the exact same hash.
+#[doc(hidden)]
+pub fn compute_wire_schema_hash(
+    package: &str,
+    name: &str,
+    input_schema: &Value,
+    output_kind: OperationOutputKind,
+    media_roles: &[MediaRoleSpec],
+    defaults: &Map<String, Value>,
+    ranks: &[usize],
+) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h ^= 0xff;
+        h.wrapping_mul(PRIME)
+    }
+
+    fn mix_json(mut h: u64, v: &Value) -> u64 {
+        match v {
+            Value::Null => mix_bytes(h, b"N"),
+            Value::Bool(b) => mix_bytes(h, if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                h = mix_bytes(h, b"#");
+                mix_bytes(h, n.to_string().as_bytes())
+            }
+            Value::String(s) => {
+                h = mix_bytes(h, b"S");
+                mix_bytes(h, s.as_bytes())
+            }
+            Value::Array(items) => {
+                h = mix_bytes(h, b"[");
+                h = mix_bytes(h, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    h = mix_json(h, item);
+                }
+                mix_bytes(h, b"]")
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                h = mix_bytes(h, b"{");
+                h = mix_bytes(h, &(keys.len() as u64).to_le_bytes());
+                for k in keys {
+                    h = mix_bytes(h, k.as_bytes());
+                    h = mix_json(h, &map[k]);
+                }
+                mix_bytes(h, b"}")
+            }
+        }
+    }
+
+    let mut h = OFFSET;
+    h = mix_bytes(h, b"strassen.entrypoint.wire/2");
+    h = mix_bytes(h, package.as_bytes());
+    h = mix_bytes(h, name.as_bytes());
+    h = mix_json(h, input_schema);
+    h = mix_bytes(h, output_kind.as_str().as_bytes());
+    h = mix_bytes(h, &(media_roles.len() as u64).to_le_bytes());
+    for mr in media_roles {
+        h = mix_bytes(h, mr.field.as_bytes());
+        h = mix_bytes(h, mr.kind.as_str().as_bytes());
+        h = mix_bytes(h, &[u8::from(mr.is_list), u8::from(mr.required)]);
+    }
+    let mut def_keys: Vec<&str> = defaults.keys().map(String::as_str).collect();
+    def_keys.sort_unstable();
+    h = mix_bytes(h, &(def_keys.len() as u64).to_le_bytes());
+    for k in def_keys {
+        h = mix_bytes(h, k.as_bytes());
+        h = mix_json(h, &defaults[k]);
+    }
+    h = mix_bytes(h, &(ranks.len() as u64).to_le_bytes());
+    for &r in ranks {
+        h = mix_bytes(h, &(r as u64).to_le_bytes());
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Compile-time deterministic FNV-1a 64-bit schema hash helper.
 #[doc(hidden)]
 pub const fn fnv1a_entrypoint_hash(
     package: &str,
@@ -154,6 +242,8 @@ impl OperationDescriptor {
     pub fn to_package_function_json(&self) -> Value {
         let mut func = Map::new();
         func.insert("name".into(), Value::String(self.name.to_owned()));
+        func.insert("module".into(), Value::String(self.package.to_owned()));
+        func.insert("export".into(), Value::String(self.name.to_owned()));
         if !self.summary.is_empty() {
             func.insert("description".into(), Value::String(self.summary.to_owned()));
         }
@@ -204,7 +294,7 @@ pub type EntrypointNeedsFn = fn(Value) -> AuthorResult<Needs>;
 pub struct OperationRegistration {
     pub package: &'static str,
     pub name: &'static str,
-    pub schema_hash: u64,
+    pub schema_hash_fn: fn() -> u64,
     pub descriptor: fn() -> OperationDescriptor,
     pub invoke: EntrypointInvokeFn,
     pub needs: Option<EntrypointNeedsFn>,
@@ -212,12 +302,19 @@ pub struct OperationRegistration {
     pub enhance: Option<OperationId>,
 }
 
+impl OperationRegistration {
+    #[inline]
+    pub fn schema_hash(&self) -> u64 {
+        (self.schema_hash_fn)()
+    }
+}
+
 impl std::fmt::Debug for OperationRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperationRegistration")
             .field("package", &self.package)
             .field("name", &self.name)
-            .field("schema_hash", &format_args!("{:#018x}", self.schema_hash))
+            .field("schema_hash", &format_args!("{:#018x}", self.schema_hash()))
             .field("ranks", &self.ranks)
             .field("enhance", &self.enhance)
             .field("has_needs", &self.needs.is_some())
@@ -264,10 +361,11 @@ impl OperationRegistry {
             });
         }
         let desc = (reg.descriptor)();
-        if desc.schema_hash != reg.schema_hash {
+        let reg_hash = reg.schema_hash();
+        if desc.schema_hash != reg_hash {
             return Err(AuthorError::SchemaMismatch {
                 op: format!("{}.{}", reg.package, reg.name),
-                expected: reg.schema_hash,
+                expected: reg_hash,
                 actual: desc.schema_hash,
             });
         }
@@ -375,10 +473,11 @@ impl OperationRegistry {
                 op: "OperationRegistry::validate_operation".into(),
                 detail: format!("unregistered operation '{}.{}'", op.module(), op.export()),
             })?;
-        if op.schema_hash() != 0 && reg.schema_hash != op.schema_hash() {
+        let reg_hash = reg.schema_hash();
+        if op.schema_hash() != 0 && reg_hash != op.schema_hash() {
             return Err(AuthorError::SchemaMismatch {
                 op: format!("{}.{}", op.module(), op.export()),
-                expected: reg.schema_hash,
+                expected: reg_hash,
                 actual: op.schema_hash(),
             });
         }
@@ -435,12 +534,12 @@ impl OperationRegistry {
                 });
             }
         };
+        let actual = reg.schema_hash();
         if let Some(expected) = expected_schema_hash
             && expected != 0
-            && reg.schema_hash != expected
+            && actual != expected
         {
             let op_label = format!("{package}.{name}");
-            let actual = reg.schema_hash;
             return Box::pin(async move {
                 Err(AuthorError::SchemaMismatch {
                     op: op_label,
@@ -463,10 +562,12 @@ impl OperationRegistry {
         input: I,
     ) -> Pin<Box<dyn Future<Output = AuthorResult<O>> + 'a>>
     where
-        I: Serialize,
         O: DeserializeOwned + 'a,
     {
-        let payload = match serde_json::to_value(input) {
+        let payload = match op
+            .encode_input(&input)
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+        {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{}.{}: {e}", op.module(), op.export());
@@ -875,5 +976,46 @@ impl<T: DeserializeOwned> FallbackInputDecode<T> for InputDecodeProbe<T> {
     fn decode_input(&self, op: &str, value: Value) -> AuthorResult<T> {
         serde_json::from_value(value)
             .map_err(|e| AuthorError::ChildSerialization(format!("{op}: {e}")))
+    }
+}
+
+/// 3-tier autoref probe encoding typed wire inputs in `#[entrypoint]`-generated `Operation<I, O>`:
+/// 1. `ModelInputs::to_wire_value` (zero caller `serde` / `#[derive(Serialize)]` requirement!),
+/// 2. `()` -> `"null"`,
+/// 3. `serde_json::to_string` for scalars, artifacts, and custom `Serialize` structs.
+#[doc(hidden)]
+pub struct InputEncodeProbe<T>(pub PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+pub trait ModelInputsInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl<T: ModelInputs> ModelInputsInputEncode<T> for &&InputEncodeProbe<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String> {
+        let val = input.to_wire_value().map_err(|e| e.to_string())?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
+    }
+}
+
+#[doc(hidden)]
+pub trait UnitInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl UnitInputEncode<()> for &InputEncodeProbe<()> {
+    fn encode_input(&self, _input: &()) -> Result<String, String> {
+        Ok("null".to_owned())
+    }
+}
+
+#[doc(hidden)]
+pub trait FallbackInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl<T: Serialize> FallbackInputEncode<T> for InputEncodeProbe<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String> {
+        serde_json::to_string(input).map_err(|e| e.to_string())
     }
 }

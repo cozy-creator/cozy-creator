@@ -88,6 +88,7 @@ pub struct Pending<'r, T> {
     reusable: bool,
     lineage_error: Option<String>,
     on_reusable: Option<Box<dyn FnOnce() + Send>>,
+    deferred: Option<Box<dyn FnOnce(bool) -> AuthorResult<T> + 'r>>,
     consumed: bool,
     _brand: Brand<'r>,
 }
@@ -125,6 +126,29 @@ impl<'r, T> Pending<'r, T> {
             reusable: false,
             lineage_error,
             on_reusable,
+            deferred: None,
+            consumed: false,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Wrap a deferred computation whose reuse policy (`reusable: bool`) is known ONLY once the
+    /// caller chooses `.await` vs `.reusable().await` (`AUDIT.md` P1: opt-in before lookup).
+    pub(crate) fn deferred(
+        lineage_error: Option<String>,
+        runner: impl FnOnce(bool) -> AuthorResult<T> + 'r,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PendingStageInner {
+                outcome: None,
+                waker: None,
+                cancelled: false,
+                cancel_hook: None,
+            })),
+            reusable: false,
+            lineage_error,
+            on_reusable: None,
+            deferred: Some(Box::new(runner)),
             consumed: false,
             _brand: PhantomData,
         }
@@ -149,6 +173,7 @@ impl<'r, T> Pending<'r, T> {
                 reusable: false,
                 lineage_error,
                 on_reusable: None,
+                deferred: None,
                 consumed: false,
                 _brand: PhantomData,
             },
@@ -216,6 +241,7 @@ pub struct PendingFuture<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
     reusable: bool,
     lineage_error: Option<String>,
+    deferred: Option<Box<dyn FnOnce(bool) -> AuthorResult<T> + 'r>>,
     completed: bool,
     _brand: Brand<'r>,
 }
@@ -230,6 +256,7 @@ impl<'r, T> IntoFuture for Pending<'r, T> {
             state: Arc::clone(&self.state),
             reusable: self.reusable,
             lineage_error: self.lineage_error.take(),
+            deferred: self.deferred.take(),
             completed: false,
             _brand: PhantomData,
         }
@@ -245,11 +272,23 @@ impl<T> Future for PendingFuture<'_, T> {
             && let Some(reason) = this.lineage_error.take()
         {
             this.completed = true;
+            this.deferred = None;
             cancel_inner(&this.state);
             return Poll::Ready(Err(AuthorError::MissingLineage {
                 op: "Pending::reusable".into(),
                 detail: reason,
             }));
+        }
+        if let Some(runner) = this.deferred.take() {
+            let cancelled = {
+                let g = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.cancelled
+            };
+            this.completed = true;
+            if cancelled {
+                return Poll::Ready(Err(AuthorError::Cancelled));
+            }
+            return Poll::Ready(runner(this.reusable));
         }
         let mut g = this.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(outcome) = g.outcome.take() {

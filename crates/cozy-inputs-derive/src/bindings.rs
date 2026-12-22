@@ -84,6 +84,15 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         fn is_owned_binding() -> bool {
                             false
                         }
+                        fn binding_shape(&self) -> #strassen_path::__bindings_private::BindingShape {
+                            #strassen_path::__bindings_private::BindingShape::Unit
+                        }
+                        fn values_shape<#g_lt>(_values: &()) -> #strassen_path::__bindings_private::BindingShape {
+                            #strassen_path::__bindings_private::BindingShape::Unit
+                        }
+                        fn contains_guided(&self) -> bool {
+                            false
+                        }
                         fn collect_inputs(&self, _out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {}
                         fn bind_values<#g_lt>(&self, _ctx: &mut #strassen_path::__bindings_private::BindContext<#g_lt>) {}
                         fn collect_values<#g_lt>(_values: (), _out: &mut ::std::vec::Vec<#strassen_path::author::net::Value<#g_lt>>) {}
@@ -127,6 +136,28 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
 
                     fn is_owned_binding() -> bool {
                         true #(&& <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::is_owned_binding())*
+                    }
+
+                    fn binding_shape(&self) -> #strassen_path::__bindings_private::BindingShape {
+                        #strassen_path::__bindings_private::BindingShape::Tuple(::std::vec![
+                            #(
+                                <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::binding_shape(&self.#field_idents),
+                            )*
+                        ])
+                    }
+
+                    fn values_shape<#g_lt>(
+                        values: &Self::Values<#g_lt>,
+                    ) -> #strassen_path::__bindings_private::BindingShape {
+                        #strassen_path::__bindings_private::BindingShape::Tuple(::std::vec![
+                            #(
+                                <#g_field_tys as #strassen_path::author::facade::Bindings<#g_lt>>::values_shape(&values.#field_idents),
+                            )*
+                        ])
+                    }
+
+                    fn contains_guided(&self) -> bool {
+                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::contains_guided(&self.#field_idents))*
                     }
 
                     fn collect_inputs(&self, out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {
@@ -182,6 +213,15 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         fn is_owned_binding() -> bool {
                             false
                         }
+                        fn binding_shape(&self) -> #strassen_path::__bindings_private::BindingShape {
+                            #strassen_path::__bindings_private::BindingShape::Unit
+                        }
+                        fn values_shape<#g_lt>(_values: &()) -> #strassen_path::__bindings_private::BindingShape {
+                            #strassen_path::__bindings_private::BindingShape::Unit
+                        }
+                        fn contains_guided(&self) -> bool {
+                            false
+                        }
                         fn collect_inputs(&self, _out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {}
                         fn bind_values<#g_lt>(&self, _ctx: &mut #strassen_path::__bindings_private::BindContext<#g_lt>) {}
                         fn collect_values<#g_lt>(_values: (), _out: &mut ::std::vec::Vec<#strassen_path::author::net::Value<#g_lt>>) {}
@@ -225,6 +265,28 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
 
                     fn is_owned_binding() -> bool {
                         true #(&& <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::is_owned_binding())*
+                    }
+
+                    fn binding_shape(&self) -> #strassen_path::__bindings_private::BindingShape {
+                        #strassen_path::__bindings_private::BindingShape::Tuple(::std::vec![
+                            #(
+                                <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::binding_shape(&self.#field_indices),
+                            )*
+                        ])
+                    }
+
+                    fn values_shape<#g_lt>(
+                        values: &Self::Values<#g_lt>,
+                    ) -> #strassen_path::__bindings_private::BindingShape {
+                        #strassen_path::__bindings_private::BindingShape::Tuple(::std::vec![
+                            #(
+                                <#g_field_tys as #strassen_path::author::facade::Bindings<#g_lt>>::values_shape(&values.#field_indices),
+                            )*
+                        ])
+                    }
+
+                    fn contains_guided(&self) -> bool {
+                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::contains_guided(&self.#field_indices))*
                     }
 
                     fn collect_inputs(&self, out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {

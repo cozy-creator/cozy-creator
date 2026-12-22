@@ -69,10 +69,11 @@ pub mod __private {
     pub use serde_json;
 
     pub use crate::author::registry::{
-        DispatchToken, FallbackInputDecode, FallbackOutputSchema, FallbackPayloadSchema,
-        InputDecodeProbe, KnownOutputSchema, ModelInputsInputDecode, ModelInputsPayloadSchema,
+        DispatchToken, FallbackInputDecode, FallbackInputEncode, FallbackOutputSchema,
+        FallbackPayloadSchema, InputDecodeProbe, InputEncodeProbe, KnownOutputSchema,
+        ModelInputsInputDecode, ModelInputsInputEncode, ModelInputsPayloadSchema,
         OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe, PrimitivePayloadSchema,
-        UnitInputDecode, fnv1a_entrypoint_hash,
+        UnitInputDecode, UnitInputEncode, compute_wire_schema_hash, fnv1a_entrypoint_hash,
     };
 }
 
@@ -97,7 +98,8 @@ pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
-pub use crate::tensor::{DType, Layout, Tensor};
+pub use crate::author::facade::Tensor;
+pub use crate::tensor::{DType, Layout};
 pub use crate::weights::{
     PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
 };

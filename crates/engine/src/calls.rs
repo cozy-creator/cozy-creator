@@ -586,7 +586,21 @@ impl Calls {
             .service
             .upgrade()
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
-        let (application, entrypoint, files) = parent.callable(&call.module, &call.export)?;
+        let (application, entrypoint, files, expected_schema_hash) =
+            parent.callable(&call.module, &call.export)?;
+        if !call.schema_hash.is_empty()
+            && let Some(expected) = expected_schema_hash.as_deref()
+            && !expected.is_empty()
+            && call.schema_hash != expected
+        {
+            return Err((
+                "schema_mismatch",
+                format!(
+                    "{}.{}: caller schema_hash {} does not match callee schema_hash {expected}",
+                    call.module, call.export, call.schema_hash
+                ),
+            ));
+        }
         let callable = (call.module.clone(), call.export.clone());
         if parent.pure && !parent.pure_callables.contains(&callable) {
             let why = format!("it called {}.{}, which isn't memoized", call.module, call.export);
@@ -888,7 +902,8 @@ impl Calls {
     }
 
     fn model_prefetch(&self, parent: &Parent, seq: u64, prefetch: &ModelPrefetch) -> Result<Answer, (&'static str, String)> {
-        let (application, entrypoint, _) = parent.callable(&prefetch.module, &prefetch.export)?;
+        let (application, entrypoint, _, _) =
+            parent.callable(&prefetch.module, &prefetch.export)?;
         // Explicit choices use the ordinary child-call decoder and selection path; a hint
         // cannot turn a model name into byte authority.
         let raw = if prefetch.payload.is_empty() { "{}" } else { &prefetch.payload };
@@ -1077,7 +1092,7 @@ fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::
 /// Every App this environment holds: its own exports, including internal ones, and the
 /// other Apps' public exports. A callee can call its own App or another dependency too.
 /// None names an export owned by different Apps: only that call is refused.
-type Callee = (String, String, Option<String>);
+type Callee = (String, String, Option<String>, Option<String>);
 type Callables = HashMap<(String, String), Option<Callee>>;
 fn invocables(
     generation: &crate::catalog::Generation,
@@ -1127,13 +1142,20 @@ fn invocables(
             }
             let key = (module.to_string(), export.to_string());
             if let Some(existing) = callables.get_mut(&key) {
-                if existing.as_ref().is_some_and(|(app, _, _)| app != owner) {
+                if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
                     *existing = None;
                 }
                 continue;
             }
             let files = api::interface::files_parameter(entry).map(String::from);
-            callables.insert(key, Some((owner.to_string(), name.to_string(), files)));
+            let schema_hash = entry
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .map(String::from);
+            callables.insert(
+                key,
+                Some((owner.to_string(), name.to_string(), files, schema_hash)),
+            );
             rows.push(CallInterface {
                 module: module.into(),
                 export: export.into(),

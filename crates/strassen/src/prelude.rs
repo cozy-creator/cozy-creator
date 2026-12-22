@@ -181,7 +181,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use cozy_inputs_derive::{Bindings, ModelInputs, entrypoint};
+pub use cozy_inputs_derive::{Bindings, StrassenModelInputs as ModelInputs, entrypoint};
 
 pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,

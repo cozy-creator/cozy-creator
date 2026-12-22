@@ -22,7 +22,20 @@ use syn::{DeriveInput, ItemFn, parse_macro_input};
 #[proc_macro_derive(ModelInputs, attributes(cozy))]
 pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match codegen::expand_model_inputs(input) {
+    match codegen::expand_model_inputs(input, false) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Facade alias of `#[derive(ModelInputs)]` re-exported from `strassen::prelude::ModelInputs`.
+///
+/// Defaults its runtime path to `::strassen::__private::cozy_plugin_spec` so external model/workflow
+/// packages depending ONLY on `strassen` compile with zero extra `cozy_plugin_spec` or `serde` deps.
+#[proc_macro_derive(StrassenModelInputs, attributes(cozy))]
+pub fn derive_strassen_model_inputs(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match codegen::expand_model_inputs(input, true) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

@@ -375,6 +375,10 @@ impl<'p> InputRecorder<'p> {
     pub(crate) fn seq_host_meta(&self, seq_id: u32) -> (usize, usize, Vec<(AttnSegKind, usize)>) {
         self.sink.seq_host_meta(seq_id)
     }
+
+    pub(crate) fn auto_i64_inputs(&self) -> BTreeMap<ValId, i64> {
+        self.sink.auto_i64_inputs()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -427,6 +431,7 @@ struct RecordInner {
     partitioned: BTreeMap<ValId, PartitionInfo>,
     taps: Vec<(&'static str, Option<usize>, ValId)>,
     recorded_seqs: Vec<RecordedSeq>,
+    auto_i64_inputs: BTreeMap<ValId, i64>,
     next_anon_op: usize,
 }
 
@@ -440,6 +445,7 @@ impl RecordInner {
             partitioned: BTreeMap::new(),
             taps: Vec::new(),
             recorded_seqs: Vec::new(),
+            auto_i64_inputs: BTreeMap::new(),
             next_anon_op: 0,
         }
     }
@@ -461,6 +467,7 @@ trait RecordSink {
     fn seq_total_len_val(&self, seq_id: u32) -> ValId;
     fn seq_seg_len_val(&self, seq_id: u32, name: &str) -> AuthorResult<ValId>;
     fn seq_host_meta(&self, seq_id: u32) -> (usize, usize, Vec<(AttnSegKind, usize)>);
+    fn auto_i64_inputs(&self) -> BTreeMap<ValId, i64>;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn set_last_node_sequence_parallel(&self, sp: bool);
     fn set_last_node_ulysses_meta(&self, meta: UlyssesAttnMeta);
@@ -553,11 +560,16 @@ impl RecordSink for RecordState<'_> {
         {
             return val;
         }
+        let total_len = inner
+            .recorded_seqs
+            .get(seq_id as usize)
+            .map_or(0, |s| s.total_len);
         let desc = TensorDesc::contiguous(vec![1], DType::I64);
         let id = inner
             .builder
             .input(format!("__seq_{seq_id}_total_len"), desc.clone());
         inner.value_descs.push(desc);
+        inner.auto_i64_inputs.insert(id, total_len as i64);
         if let Some(seq) = inner.recorded_seqs.get_mut(seq_id as usize) {
             seq.total_len_val = Some(id);
         }
@@ -582,11 +594,13 @@ impl RecordSink for RecordState<'_> {
         if let Some(val) = seq.segments[seg_idx].len_val {
             return Ok(val);
         }
+        let seg_len = seq.segments[seg_idx].len;
         let desc = TensorDesc::contiguous(vec![1], DType::I64);
         let id = inner
             .builder
             .input(format!("__seq_{seq_id}_seg_{name}_len"), desc.clone());
         inner.value_descs.push(desc);
+        inner.auto_i64_inputs.insert(id, seg_len as i64);
         inner.recorded_seqs[seq_id as usize].segments[seg_idx].len_val = Some(id);
         Ok(id)
     }
@@ -601,6 +615,10 @@ impl RecordSink for RecordState<'_> {
             ),
             None => (0, 0, Vec::new()),
         }
+    }
+
+    fn auto_i64_inputs(&self) -> BTreeMap<ValId, i64> {
+        self.inner.borrow().auto_i64_inputs.clone()
     }
 
     fn ulysses_rank(&self) -> UlyssesRankConfig {
