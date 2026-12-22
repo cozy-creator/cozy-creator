@@ -1222,9 +1222,42 @@ pub fn mount_h3_dit_on_store(
     ck: Arc<Checkpoint>,
     comp_name: &str,
 ) -> Result<()> {
-    store
-        .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
-        .map_err(|e| Error::Weights(format!("mount H3 DiT {comp_name}: {e}")))?;
+    mount_h3_dit_on_store_filtered(store, slot, ck, comp_name, false)
+}
+
+/// Mount ONLY the lightweight auxiliary/boundary/AdaLN/refiner tensors of a MiniMax-H3 DiT
+/// component onto `aux_host`'s store — omitting all 50 `transformer_blocks.*` attention/FFN
+/// weights (~18.4 GiB) that `aux_host` never executes, eliminating duplicate 18.4 GiB PDD-8 LoRA
+/// baking on cold start while keeping `token_refiner`, `context_embedder`, `time_text_embed`,
+/// `proj_in`/`audio_proj_in`, and `transformer_blocks.*.adaln*`.
+pub fn mount_h3_aux_dit_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: Arc<Checkpoint>,
+    comp_name: &str,
+) -> Result<()> {
+    mount_h3_dit_on_store_filtered(store, slot, ck, comp_name, true)
+}
+
+fn mount_h3_dit_on_store_filtered(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: Arc<Checkpoint>,
+    comp_name: &str,
+    aux_only: bool,
+) -> Result<()> {
+    let is_aux_key = |k: &str| !k.starts_with("transformer_blocks.") || k.contains(".adaln");
+    if aux_only {
+        let mount = strassen::author::CheckpointMount::new(slot, Arc::clone(&ck), comp_name)
+            .with_key_filter(move |k| !k.starts_with("transformer_blocks.") || k.contains(".adaln"));
+        store
+            .mount(mount)
+            .map_err(|e| Error::Weights(format!("mount H3 aux DiT {comp_name}: {e}")))?;
+    } else {
+        store
+            .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
+            .map_err(|e| Error::Weights(format!("mount H3 DiT {comp_name}: {e}")))?;
+    }
 
     let comp = ck
         .component(comp_name)
@@ -1236,6 +1269,9 @@ pub fn mount_h3_dit_on_store(
     let mut batch: Vec<(&tensorfs::format::Tensor, tensorfs::format::Location, Vec<u8>)> =
         Vec::new();
     for meta in &comp.tensors {
+        if aux_only && !is_aux_key(&meta.key) {
+            continue;
+        }
         let tensorfs::format::Body::Data(loc) = meta.body else {
             continue;
         };

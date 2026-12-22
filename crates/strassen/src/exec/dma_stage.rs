@@ -324,10 +324,40 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
-                file.read_exact_at(buf, pos).map_err(|e| ExecError::Backend {
-                    context: "dma_ring_read_exact_at".to_owned(),
-                    detail: format!("read {} B at offset {pos}: {e}", buf.len()),
-                })
+                const PARALLEL_PREAD_MIN_BYTES: usize = 4 * 1024 * 1024;
+                const PARALLEL_PREAD_THREADS: usize = 4;
+                if buf.len() >= PARALLEL_PREAD_MIN_BYTES {
+                    let stripe = buf.len().div_ceil(PARALLEL_PREAD_THREADS).next_multiple_of(4096);
+                    std::thread::scope(|s| -> Result<(), ExecError> {
+                        let mut handles = Vec::with_capacity(PARALLEL_PREAD_THREADS);
+                        let mut rel = 0u64;
+                        for part in buf.chunks_mut(stripe) {
+                            let part_pos = pos + rel;
+                            rel += part.len() as u64;
+                            handles.push(s.spawn(move || {
+                                file.read_exact_at(part, part_pos).map_err(|e| ExecError::Backend {
+                                    context: "dma_ring_read_exact_at".to_owned(),
+                                    detail: format!(
+                                        "read {} B at offset {part_pos}: {e}",
+                                        part.len()
+                                    ),
+                                })
+                            }));
+                        }
+                        for h in handles {
+                            h.join().map_err(|_| ExecError::Backend {
+                                context: "dma_ring_read_exact_at".to_owned(),
+                                detail: "parallel pread worker panicked".to_owned(),
+                            })??;
+                        }
+                        Ok(())
+                    })
+                } else {
+                    file.read_exact_at(buf, pos).map_err(|e| ExecError::Backend {
+                        context: "dma_ring_read_exact_at".to_owned(),
+                        detail: format!("read {} B at offset {pos}: {e}", buf.len()),
+                    })
+                }
             }
             #[cfg(not(unix))]
             {

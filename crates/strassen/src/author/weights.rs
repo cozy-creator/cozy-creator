@@ -8,10 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
-#[cfg(feature = "cuda")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Deserialize;
 use tensorfs::format::{
@@ -911,6 +909,10 @@ pub struct CheckpointWeightStore {
     adapter_digest: AtomicU64,
     lora_epoch: AtomicU64,
     revision: AtomicU64,
+    /// Cached read-only chunk file handles `(checkpoint_sha256, chunk_idx) -> Arc<File>`
+    /// verified once against `chunk.length` so single-span TensorFS tensors stream straight into
+    /// `PinnedDmaRing::upload_file_slice` without per-tensor `File::open` or intermediate `Vec<u8>`.
+    chunk_file_cache: Mutex<BTreeMap<(String, usize), Arc<File>>>,
 }
 
 impl Default for CheckpointWeightStore {
@@ -928,6 +930,7 @@ impl CheckpointWeightStore {
             adapter_digest: AtomicU64::new(stack_digest(&[])),
             lora_epoch: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            chunk_file_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1015,7 +1018,7 @@ impl CheckpointWeightStore {
                 prepared.push((logical, entry.clone(), idx == 0));
             }
         }
-        let (has_adapters, cache) = {
+        let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(mount.slot.clone());
             for (key, entry, overwrite) in prepared {
@@ -1025,10 +1028,14 @@ impl CheckpointWeightStore {
                 }
             }
             self.revision.fetch_add(1, Ordering::AcqRel);
-            (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
+            let affects = st
+                .adapters
+                .iter()
+                .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&mount.slot));
+            (affects, Arc::clone(&st.baked_cache))
         };
-        cache.invalidate_source(self.source_id);
-        if has_adapters {
+        if affects_adapters {
+            cache.invalidate_source(self.source_id);
             self.prebake_all_if_fit()?;
         }
         Ok(self)
@@ -1321,7 +1328,7 @@ impl CheckpointWeightStore {
         let meta = WeightMeta::new(bytes.len() as u64, encoding).with_shape(shape);
         let slot = slot.into();
         let key = key.into();
-        let (has_adapters, cache) = {
+        let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(slot.clone());
             st.overrides.insert(
@@ -1333,10 +1340,14 @@ impl CheckpointWeightStore {
                 },
             );
             self.revision.fetch_add(1, Ordering::AcqRel);
-            (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
+            let affects = st
+                .adapters
+                .iter()
+                .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&slot));
+            (affects, Arc::clone(&st.baked_cache))
         };
-        cache.invalidate_source(self.source_id);
-        if has_adapters {
+        if affects_adapters {
+            cache.invalidate_source(self.source_id);
             self.bake_keys_into_cache(&[(slot, key)], false)?;
         }
         Ok(self)
@@ -2387,15 +2398,6 @@ impl WeightByteSource for CheckpointWeightStore {
         let Some(entry) = st.get(&weight.slot, &weight.key) else {
             return Ok(None);
         };
-        let EntrySource::FileSlice {
-            file,
-            offset,
-            length,
-            ..
-        } = &entry.source
-        else {
-            return Ok(None);
-        };
         if !st.adapters.is_empty()
             && let Some(mk) = weight.key.strip_suffix(".weight")
         {
@@ -2410,7 +2412,62 @@ impl WeightByteSource for CheckpointWeightStore {
                 return Ok(None);
             }
         }
-        Ok(Some((Arc::clone(file), *offset, *length)))
+        match &entry.source {
+            EntrySource::FileSlice {
+                file,
+                offset,
+                length,
+                ..
+            } => Ok(Some((Arc::clone(file), *offset, *length))),
+            EntrySource::RawLocation {
+                checkpoint,
+                location,
+            } => {
+                if location.length == 0 {
+                    return Ok(None);
+                }
+                let spans = checkpoint.header().spans(location);
+                if spans.len() != 1 {
+                    return Ok(None);
+                }
+                let span = spans[0];
+                let Ok(len_usize) = usize::try_from(span.length) else {
+                    return Ok(None);
+                };
+                let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
+                if let Some(f) = self
+                    .chunk_file_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                {
+                    return Ok(Some((Arc::clone(f), span.start, len_usize)));
+                }
+                let path = checkpoint.chunk_path(span.chunk);
+                let expected_chunk_len = checkpoint
+                    .header()
+                    .chunks
+                    .get(span.chunk)
+                    .map(|c| c.length);
+                let Ok(file) = File::open(&path) else {
+                    return Ok(None);
+                };
+                let Ok(meta) = file.metadata() else {
+                    return Ok(None);
+                };
+                if expected_chunk_len.is_some_and(|exp| meta.len() != exp) {
+                    return Ok(None);
+                }
+                let file = Arc::new(file);
+                let mut cache = self
+                    .chunk_file_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.entry(cache_key).or_insert_with(|| Arc::clone(&file));
+                Ok(Some((file, span.start, len_usize)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {

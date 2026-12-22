@@ -59,7 +59,8 @@ use crate::checkpoints::{
     fit_cover_center_crop_rgb8, h3_trunk_need_set, is_vram_oom_error,
     load_base_adaln_tables_from_checkpoint, load_regenerate_2k_overlay_from_checkpoint,
     load_side_file_adaln_tables, load_standalone_peft_lora, minimax_h3_active_variant_name,
-    mount_h3_dit_on_store, mount_h3_vae_on_store, parse_pdd8_adaln_tables_from_safetensors,
+    mount_h3_aux_dit_on_store, mount_h3_dit_on_store, mount_h3_vae_on_store,
+    parse_pdd8_adaln_tables_from_safetensors,
     prefetch_checkpoint_needs, resolve_effective_trunk,
 };
 use crate::continuation::{
@@ -787,12 +788,12 @@ impl MinimaxH3Session {
         mount_h3_dit_on_store(&dit_store, "model", Arc::clone(primary_ck), trunk_name)?;
         let outlier_key_blocks = detect_outlier_key_blocks(&dit_store, "model", cfg.num_layers);
 
-        // Give `aux_host` its OWN independent `CheckpointWeightStore` + `BakedWeightCache` so
-        // lazily mounting `audio_vae` / `vae_decoder` / `vae_encoder` / `latent_upscaler` or
-        // draining `aux_host` NEVER bumps `dit_store.revision()` or invalidates `dit_host`'s
-        // pinned 18.4 GiB INT8 DiT weights, GPU-baked LoRA cache, or captured CUDA Graphs!
+        // Give `aux_host` its OWN independent `CheckpointWeightStore` mounting ONLY lightweight
+        // non-block tensors (token_refiner, context_embedder, proj_in/audio_proj_in, AdaLN) plus
+        // lazy `audio_vae`/`vae_decoder`/`vae_encoder`/`latent_upscaler` slots so `aux_host` NEVER
+        // re-bakes 18.4 GiB of DiT transformer blocks or invalidates `dit_host`'s pinned weights!
         let aux_store = Arc::new(CheckpointWeightStore::new());
-        mount_h3_dit_on_store(&aux_store, "model", Arc::clone(primary_ck), trunk_name)?;
+        mount_h3_aux_dit_on_store(&aux_store, "model", Arc::clone(primary_ck), trunk_name)?;
 
         let vram_cap = weights
             .resource::<Option<u64>>(H3_VRAM_CAP_RESOURCE_KEY)
