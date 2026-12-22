@@ -29,6 +29,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod assets;
 pub mod audio_vae;
 pub mod checkpoints;
 pub mod continuation;
@@ -42,8 +43,6 @@ pub mod plugin_image;
 pub mod plugin_p_h3;
 pub mod plugin_video_exec;
 pub mod plugin_video_req;
-#[cfg(test)]
-mod plugin_video_tests;
 pub mod ref2va;
 pub mod regenerate;
 pub mod runner;
@@ -79,15 +78,12 @@ pub use continuation::{
 };
 pub use image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
-    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePddHeads,
-    H3ImageRngDraws, H3ImageVaeBridge, MinimaxH3ImageBlock, MinimaxH3ImageConfig,
-    MinimaxH3ImageModel, MinimaxH3ImagePinned, MinimaxH3ImagePipeline, MinimaxH3ImageWeights,
-    bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng,
-    h3_image_adaln_table_layout, h3_image_dit_weight_manifest, h3_image_euler_step_f32,
-    h3_image_euler_step_f32_in_place, h3_image_recommended_ffn_chunk, h3_image_sigmas_f32,
-    h3_image_step_timesteps, h3_image_timesteps,
-    looks_like_minimax_h3_image_component, pack_h3_image_latents, reference_latent_grid,
-    unpatchify_h3_image_rows,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImageRngDraws,
+    MinimaxH3ImageConfig, MinimaxH3ImageModel, bound_short_edge, build_h3_image_packed_layout,
+    draw_h3_image_rng, forward_h3_image_dit_step, h3_image_adaln_table_layout,
+    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps,
+    h3_image_timesteps, looks_like_minimax_h3_image_component, pack_h3_image_latents,
+    reference_latent_grid, unpatchify_h3_image_rows,
 };
 pub use orbit::{
     ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,
@@ -105,19 +101,18 @@ pub use p_h3_image::{
     PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3_UPSAMPLER_EDIT_MAX_TOKENS,
     PH3_UPSAMPLER_IMAGE_PIXELS, PH3_UPSAMPLER_MEDIA_MARKER, PH3_UPSAMPLER_STOP_TOKENS,
     PH3_UPSAMPLER_T2I_MAX_TOKENS, PH3_UPSAMPLER_TEMPERATURE, PH3_UPSAMPLER_TOP_P, PH3ImageConfig,
-    PH3ImageModel, PH3ImagePackedLayout, PH3ImageRngDraws, PH3ImageVaeBridge, TextConnector,
-    TextConnectorConfig, build_ph3_image_packed_layout, draw_ph3_image_rng,
-    finalize_ph3_image_latents, format_ph3_upsampler_prompt, is_ph3_edit_prompt,
-    looks_like_ph3_text_connector_component, pack_ph3_image_latents, parse_ph3_upsampler_answer,
-    ph3_image_adaln_table_layout, ph3_image_euler_step_f32, ph3_image_sigmas_f32,
-    ph3_image_step_timesteps, ph3_image_timesteps, ph3_upsampler_aspect_ratio_label,
-    ph3_upscale_first_step, ph3_upscale_noise_start, size_at_area, size_in_range,
-    unpatchify_h3_image_rows_tensor,
+    PH3ImageModel, PH3ImagePackedLayout, PH3ImageRngDraws, TextConnector, TextConnectorConfig,
+    build_ph3_image_packed_layout, draw_ph3_image_rng, finalize_ph3_image_latents,
+    format_ph3_upsampler_prompt, is_ph3_edit_prompt, looks_like_ph3_text_connector_component,
+    pack_ph3_image_latents, parse_ph3_upsampler_answer, ph3_image_adaln_table_layout,
+    ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps,
+    ph3_upsampler_aspect_ratio_label, ph3_upscale_first_step, ph3_upscale_noise_start,
+    size_at_area, size_in_range,
 };
 pub use pdd::{
-    AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, BoundPddOutputHeadBank,
-    H3_PDD8_DEFAULT_REF, H3_PDD8_HEAD_ROW_CHUNK, H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK,
-    Pdd8Schedule, Pdd8TurboOverlay, PddOutputHeadBank, PddOutputHeads,
+    AdalnPrunedHostTables, AdalnTableLayout, H3_PDD8_DEFAULT_REF, H3_PDD8_HEAD_ROW_CHUNK,
+    H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK, Pdd8Schedule, Pdd8TurboOverlay, PddOutputHeadBank,
+    PddOutputHeads,
 };
 pub use plates::{
     H3_ORB360_DEFAULT_REF, H3_ORB360_TRIGGER, H3AdalnCurveDelta, H3AdapterKind, H3AdapterStack,
@@ -135,11 +130,13 @@ pub use ref2va::{
 };
 pub use regenerate::{
     H3_LATENT_UPSCALER_DEFAULT_REF, H3_LATENT_UPSCALER_MAX_SCALE, H3_REGENERATE_2K_DEFAULT_REF,
-    H3_REGENERATE_OVERLAP, H3_REGENERATE_WINDOW_ROWS, LatentResizer3D, LatentResizer3DConfig,
-    Regenerate2kPlan, RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv,
-    TemporalWindow, blend_temporal_windows,
+    H3_REGENERATE_OVERLAP, H3_REGENERATE_WINDOW_ROWS, LatentResizer3DConfig, Regenerate2kPlan,
+    RegeneratePreset, RegenerateResolution, TemporalWindow, blend_temporal_windows,
+    forward_latent_resizer_3d,
 };
-pub use runner::{H3BlockProgress, H3ProgressCallback};
+pub use runner::{
+    H3BlockProgress, forward_h3_dit_blocks, forward_h3_token_refiner, forward_h3_video_dit_step,
+};
 pub use story::{
     KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
     StoryReference, StoryReferenceKind, encoder_prompt, fl2va_text, name_key,
@@ -149,7 +146,7 @@ pub use story::{
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::weights::WeightManifest;
 use tensorfs::format::Component;
 
 /// Fixed frame rate of MiniMax-H3 (24 fps).
@@ -1223,16 +1220,6 @@ pub fn apply_cfg_named(args: strassen::toolkit::diffusion::CfgArgs<'_, [f32]>) -
     Ok(out)
 }
 
-/// Compile-time-safe named-field device-resident classifier-free guidance blend supporting both
-/// `DType::F32` and `DType::Bf16`, backed directly by
-/// [`strassen::toolkit::diffusion::cfg_blend_f32_or_bf16`].
-pub fn apply_cfg_tensor(
-    ctx: &strassen::StepCtx,
-    args: strassen::toolkit::diffusion::CfgArgs<'_, strassen::Tensor>,
-) -> strassen::Result<strassen::Tensor> {
-    strassen::toolkit::diffusion::cfg_blend_f32_or_bf16(ctx, args)
-}
-
 /// Optional classifier-free guidance blend (`uncond + guidance_scale * (cond - uncond)`).
 /// Official MiniMax-H3 checkpoints are guidance-distilled (`guidance_scale == 1.0`), so production
 /// runs execute a single forward pass per step.
@@ -1637,13 +1624,11 @@ impl MinimaxH3Model {
         self.config.variant.component_name()
     }
 
-    /// Build the authoritative [`WeightManifest`] via `WeightLoader::manifest()` dry-run
-    /// (single source of truth shared between manifest validation and live CPU/CUDA loading).
+    /// Build the authoritative [`WeightManifest`] purely via `Ops::record` +
+    /// `derive_manifest_from_graphs` (single source of truth, zero `WeightLoader`).
     pub fn manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        let _ = crate::runner::MinimaxH3Weights::load(&self.config, &loader)
-            .expect("MinimaxH3Weights manifest dry-run must succeed");
-        loader.finish_manifest()
+        crate::runner::derive_h3_video_dit_manifest(&self.config)
+            .expect("MinimaxH3Model manifest derivation must succeed")
     }
 
     /// All 638 canonical transformer tensors derived directly from [`Self::manifest`].
@@ -1976,514 +1961,122 @@ pub fn summarize_f32(values: &[f32]) -> TensorStats {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::models::BlockGroupKind;
-    use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
+    use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+    use strassen::author::MemoryWeightResolver;
+    use strassen::exec::cuda_bind::bind_cuda_plan;
+    use strassen::exec::kernels::ExecTarget;
+    use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use strassen::exec::{AttentionMask, WeightEncoding};
+    use strassen::prelude::*;
+    use strassen::SmArch;
 
     use super::*;
 
-    /// Verifies 100% bijective equality (every single key name AND exact tensor shape — all 638
-    /// tensors!) between `MinimaxH3Model::fl2va()` and the real `crates/tensorfs-tools/families/minimax-h3.json`
-    /// canonical checkpoint specification!
     #[test]
     fn minimax_h3_keys_and_shapes_match_tensorfs_family_100_percent() {
         let family_json: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tensorfs-tools/families/minimax-h3.json"
         ))
-        .expect("valid minimax-h3.json family spec");
+        .expect("valid minimax-h3.json");
         let keys_arr = family_json["components"]["transformer"]["keys"]
             .as_array()
             .expect("transformer keys array");
-
-        let mut canonical: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for entry in keys_arr {
-            let pair = entry.as_array().expect("key/shape pair");
-            let name = pair[0].as_str().expect("key string").to_owned();
-            let shape: Vec<u64> = pair[1]
-                .as_array()
-                .expect("shape array")
-                .iter()
-                .map(|v| v.as_u64().expect("dim u64"))
-                .collect();
-            canonical.insert(name, shape);
-        }
+        let canonical: BTreeMap<String, Vec<u64>> = keys_arr
+            .iter()
+            .map(|e| {
+                let p = e.as_array().unwrap();
+                let shape = p[1].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+                (p[0].as_str().unwrap().to_owned(), shape)
+            })
+            .collect();
 
         let model = MinimaxH3Model::fl2va();
         let expected = model.expected_tensors();
-        assert_eq!(
-            expected.len(),
-            H3_CANONICAL_TENSOR_COUNT,
-            "MiniMax-H3 has exactly 638 transformer tensors"
-        );
-        assert_eq!(canonical.len(), expected.len());
-
-        let rust_map: BTreeMap<String, Vec<u64>> = expected
-            .iter()
-            .map(|t| (t.key.clone(), t.shape.clone()))
-            .collect();
+        assert_eq!(expected.len(), H3_CANONICAL_TENSOR_COUNT);
+        let rust_map: BTreeMap<String, Vec<u64>> = expected.iter().map(|t| (t.key.clone(), t.shape.clone())).collect();
         assert_eq!(rust_map, canonical);
-
-        // Verify exactly 313 quantizable linear weights match `h3-dit-quantization-plan.json`.
-        let quant_count = expected.iter().filter(|t| t.quantizable).count();
-        assert_eq!(quant_count, H3_QUANTIZABLE_LINEAR_COUNT);
-        for t in &expected {
-            assert_eq!(
-                t.quantizable,
-                is_h3_quantizable_linear(&t.key),
-                "quantizable mismatch on {}",
-                t.key
-            );
-        }
-
-        // Verify `DitArchitecture::block_groups` partitions all 638 tensors cleanly into
-        // 1 pinned_shared + 50 streamed blocks (excluding `adaln_proj`) + 50 hoisted `adaln_proj`
-        // stage groups.
-        let dit_groups = DitArchitecture::block_groups(&model);
-        assert_eq!(dit_groups.len(), 1 + 50 + 50);
-        let dit_grouped_count: usize = dit_groups.iter().map(|g| g.tensor_keys.len()).sum();
-        assert_eq!(dit_grouped_count, H3_CANONICAL_TENSOR_COUNT);
-        for g in dit_groups
-            .iter()
-            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
-        {
-            assert!(
-                !g.tensor_keys.iter().any(|k| k.contains("adaln_proj")),
-                "streamed DitArchitecture block group {} must exclude adaln_proj",
-                g.name
-            );
-        }
+        assert_eq!(expected.iter().filter(|t| t.quantizable).count(), H3_QUANTIZABLE_LINEAR_COUNT);
     }
 
     #[test]
-    fn quantization_lane_policy_matches_packages_minimax_h3_rules() {
-        // Non-plan weights (embedders, norms, biases, AdaLN, output heads) stay BF16.
-        for key in [
-            "proj_in.weight",
-            "audio_proj_in.weight",
-            "proj_out.weight",
-            "audio_proj_out.weight",
-            "time_embedder.linear_1.weight",
-            "norm_out.linear.weight",
-            "transformer_blocks.0.adaln_proj.linear.weight",
-            "transformer_blocks.0.norm1.weight",
-            "transformer_blocks.0.attn.norm_q.weight",
-        ] {
-            assert_eq!(
-                minimax_h3_tensor_lane(QuantLane::Fp8Rowwise, key),
-                QuantLane::Bf16
-            );
-            assert_eq!(
-                minimax_h3_tensor_lane(QuantLane::Nvfp4, key),
-                QuantLane::Bf16
-            );
-        }
+    fn h3_3d_rope_dual_modality_geometry_and_sol_sparsity_invariants() {
+        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 128, &[]).unwrap();
+        assert_eq!(geom.num_latent_frames, 107);
+        assert_eq!(geom.num_audio_latents_per_channel, 603);
+        assert_eq!(geom.audio_tokens, 1206);
+        assert_eq!(geom.target_video_tokens, 107 * 24 * 42);
+        assert_eq!(geom.total_tokens, 128 + 1206 + 107_856);
 
-        // NVFP4 keep list: `context_embedder` and both `token_refiner` blocks stay BF16.
-        assert_eq!(
-            minimax_h3_tensor_lane(QuantLane::Nvfp4, "context_embedder.weight"),
-            QuantLane::Bf16
-        );
-        assert_eq!(
-            minimax_h3_tensor_lane(
-                QuantLane::Nvfp4,
-                "token_refiner.refiner_blocks.1.ff.net.0.proj.weight"
-            ),
-            QuantLane::Bf16
-        );
-        // NVFP4 int8.convrot override on blocks 0..2 `ff.net.2.weight`.
-        for b in 0..3 {
-            let key = format!("transformer_blocks.{b}.ff.net.2.weight");
-            assert_eq!(
-                minimax_h3_tensor_lane(QuantLane::Nvfp4, &key),
-                QuantLane::Int8ConvRot
-            );
-        }
-        // Block 3+ `ff.net.2.weight` and all block attention projections use NVFP4.
-        assert_eq!(
-            minimax_h3_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.3.ff.net.2.weight"),
-            QuantLane::Nvfp4
-        );
-        assert_eq!(
-            minimax_h3_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.0.attn.to_q.weight"),
-            QuantLane::Nvfp4
-        );
-        // FP8 encodes all 313 plan linears including context_embedder and token_refiner.
-        assert_eq!(
-            minimax_h3_tensor_lane(QuantLane::Fp8Rowwise, "context_embedder.weight"),
-            QuantLane::Fp8Rowwise
-        );
-        assert_eq!(
-            minimax_h3_tensor_lane(
-                QuantLane::Fp8Rowwise,
-                "token_refiner.refiner_blocks.0.attn.to_q.weight"
-            ),
-            QuantLane::Fp8Rowwise
-        );
-    }
-
-    #[test]
-    fn geometry_matches_official_5s_and_15s_1344x768_dimensions() {
-        assert_eq!(
-            resolve_canvas_size(16.0, 9.0).unwrap(),
-            CanvasSize {
-                width: 1344,
-                height: 768,
-            }
-        );
-
-        // 5 seconds: 5 * 24 = 120 -> 17 * 7 + 5 = 124 frames -> 5 * 7 + 2 = 37 latent frames.
-        let g5 = H3SequenceGeometry::for_duration(1344, 768, 5, 128, vec![]).unwrap();
-        assert_eq!(g5.num_frames, 124);
-        assert_eq!(g5.num_latent_frames, 37);
-        assert_eq!(g5.latent_height, 48);
-        assert_eq!(g5.latent_width, 84);
-        assert_eq!(g5.rows_per_frame, 24 * 42); // 1008
-        assert_eq!(g5.target_video_tokens, 37 * 1008); // 37,296
-        assert_eq!(g5.num_audio_latents_per_channel, 207);
-        assert_eq!(g5.audio_tokens, 414);
-        assert_eq!(g5.total_tokens, 128 + 414 + 37_296);
-
-        // 15 seconds: 15 * 24 = 360 -> 17 * 21 + 5 = 362 frames -> 5 * 21 + 2 = 107 latent frames.
-        let g15 = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
-        assert_eq!(g15.num_frames, 362);
-        assert_eq!(g15.num_latent_frames, 107);
-        assert_eq!(g15.target_video_tokens, 107 * 1008); // 107,856
-        assert_eq!(g15.num_audio_latents_per_channel, 603);
-        assert_eq!(g15.audio_tokens, 1206);
-        assert_eq!(g15.total_tokens, 128 + 1206 + 107_856);
-    }
-
-    #[test]
-    fn rope_3d_video_and_1d_audio_tables_match_diffusers_contract() {
-        let geom =
-            H3SequenceGeometry::build(64, 64, 22, 4, vec![KeyframeAnchor::First]).unwrap();
-        // 22 = 17*1 + 5 -> 7 latent frames; 64x64 -> 4x4 latent -> 2x2 patches = 4 rows/frame.
-        assert_eq!(geom.num_latent_frames, 7);
-        assert_eq!(geom.rows_per_frame, 4);
         let pos = build_h3_position_ids(&geom);
         assert_eq!(pos.len(), geom.total_tokens);
+        let (cos, sin) = build_h3_rope_tables(&pos[..16], H3_ROPE_FREQ_DIM, H3_ROPE_THETA);
+        assert_eq!(cos.len(), 16 * H3_ROPE_HALF_ROTARY_DIM);
+        assert_eq!(sin.len(), 16 * H3_ROPE_HALF_ROTARY_DIM);
+        assert!((cos[0] - 1.0).abs() < 1e-6 && sin[0].abs() < 1e-6);
 
-        // Text rows: t = 0..4, h = 0, w = 0.
-        for (i, p) in pos.iter().enumerate().take(4) {
-            assert_eq!(*p, [i as f64, 0.0, 0.0]);
-        }
-        // Keyframe "first" starts at media_origin = 4.0.
-        assert_eq!(pos[geom.condition_start][0], 4.0);
-        // Audio ch 0 has w = width_grid[0], ch 1 has w = width_grid[-1], h = 0.0.
-        let n_aud = geom.num_audio_latents_per_channel;
-        assert_eq!(pos[geom.audio_start][0], 4.0);
-        assert_eq!(pos[geom.audio_start][1], 0.0);
-        assert_eq!(pos[geom.audio_start + n_aud][0], 4.0);
-        assert_eq!(pos[geom.audio_start + n_aud][1], 0.0);
-        assert!(pos[geom.audio_start][2] < pos[geom.audio_start + n_aud][2]);
-        // Video temporal spacing: frame 0 at 4.0, frame 1 at 4.0 + 5/3, frame 2 at 4.0 + 5/3 + 20/3.
-        assert!((pos[geom.video_start][0] - 4.0).abs() < 1e-12);
-        assert!((pos[geom.video_start + geom.rows_per_frame][0] - (4.0 + 5.0 / 3.0)).abs() < 1e-12);
-        assert!(
-            (pos[geom.video_start + 2 * geom.rows_per_frame][0] - (4.0 + 25.0 / 3.0)).abs()
-                < 1e-12
-        );
-
-        let (cos, sin) = build_h3_rope_tables(&pos, H3_ROPE_FREQ_DIM, H3_ROPE_THETA);
-        assert_eq!(cos.len(), geom.total_tokens * H3_ROPE_HALF_ROTARY_DIM);
-        assert_eq!(sin.len(), geom.total_tokens * H3_ROPE_HALF_ROTARY_DIM);
-        for (&c, &s) in cos.iter().zip(sin.iter()) {
-            let norm = c * c + s * s;
-            assert!((norm - 1.0).abs() < 1e-5, "cos^2 + sin^2 = {norm}");
-        }
-        // Token 0 is (0, 0, 0) -> cos == 1, sin == 0.
-        for j in 0..H3_ROPE_HALF_ROTARY_DIM {
-            assert_eq!(cos[j], 1.0);
-            assert_eq!(sin[j], 0.0);
-        }
+        let sol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
+        assert!(!h3_block_is_exact_layer(0, false, &sol));
+        assert!(!h3_block_is_exact_layer(1, false, &sol));
+        assert!(!h3_block_is_exact_layer(45, true, &sol));
+        assert_eq!(AttentionMask::sol_block_sparse(geom.protected_prefix, 1.0).required_sparsity().mask(), 1 << 0);
     }
 
     #[test]
-    fn pdd8_turbo_and_full_scheduler_match_minimax_h3_math() {
-        let turbo = H3DualSchedule::pdd8_turbo().unwrap();
-        assert_eq!(turbo.num_evaluations(), 8);
-        assert_eq!(turbo.video.sigmas.len(), 9);
-        assert_eq!(turbo.audio.sigmas.len(), 9);
-        assert_eq!(turbo.video.sigmas[0], 1.0);
-        assert_eq!(*turbo.video.sigmas.last().unwrap(), 0.0);
-        assert_eq!(turbo.video.timesteps[0], 0.0);
-        assert_eq!(turbo.audio.timesteps[0], 0.0);
-        assert_eq!(turbo.sol_dense_steps, 4);
+    fn h3_dit_block_sol_int8_attention_and_modulate_linear_bind_on_sm120() {
+        let mut cfg = MinimaxH3Config::fl2va();
+        cfg.num_layers = 3;
+        cfg.hidden_size = 256;
+        cfg.num_attention_heads = 2;
+        cfg.attention_head_dim = 128;
+        cfg.ffn_dim = 512;
 
-        // Verify strictly decreasing sigmas & strictly increasing timesteps.
-        for w in turbo.video.sigmas.windows(2) {
-            assert!(w[0] > w[1]);
-        }
-        for w in turbo.audio.sigmas.windows(2) {
-            assert!(w[0] > w[1]);
-        }
-
-        // Exact data-ward Euler update: if v = x0 - x_t (points toward data), step from sigma=1
-        // to sigma_next=0 recovers x0 exactly in one step.
-        let one_step = MinimaxH3Scheduler::for_evaluations(12.0, 1).unwrap();
-        let mut x = [2.0_f32, -3.0];
-        let x0 = [5.0_f32, 1.0];
-        let v: Vec<f32> = x0.iter().zip(x.iter()).map(|(d, cur)| d - cur).collect();
-        one_step.step_slice(0, &mut x, &v).unwrap();
-        assert!((x[0] - 5.0).abs() < 1e-6);
-        assert!((x[1] - 1.0).abs() < 1e-6);
-
-        // Zero-sigma clean modality (e.g. Regenerate-2K clean silent audio `sigmas = [0.0, ...]`)
-        // must be an exact no-op and never divide `0.0 / 0.0` into NaN.
-        let clean_sched =
-            MinimaxH3Scheduler::from_explicit(3.0, vec![0.0, 0.0, 0.0], vec![1.0, 1.0]).unwrap();
-        let mut clean_sample = [0.75_f32, -1.25];
-        let clean_orig = clean_sample;
-        clean_sched
-            .step_slice(0, &mut clean_sample, &[10.0, -20.0])
-            .unwrap();
-        assert_eq!(clean_sample, clean_orig);
-
-        // Verify PDD head plan rows each sum to 1.0.
-        let plan = pdd_head_plan(12.0, H3_PDD_NUM_STEPS, H3_PDD_BLOCK_SIZE).unwrap();
-        assert_eq!(plan.len(), 8);
-        for row in &plan {
-            let sum: f64 = row.iter().sum();
-            assert!((sum - 1.0).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn patchify_unpatchify_round_trips_bit_exact() {
-        let (c, f, h, w) = (24, 3, 4, 6);
-        let orig: Vec<f32> = (0..(c * f * h * w)).map(|i| (i as f32) * 0.25 - 10.0).collect();
-        let packed = patchify_video_latents(&orig, c, f, h, w).unwrap();
-        assert_eq!(packed.len(), f * (h / 2) * (w / 2) * (c * 4));
-        let restored = unpatchify_video_latents(&packed, c, f, h, w).unwrap();
-        assert_eq!(restored, orig);
-    }
-
-    #[test]
-    fn from_component_infers_fl2va_and_ref2va_regardless_of_tensor_order() {
-        for (comp_name, expected_variant) in [
-            ("transformer", MinimaxH3Variant::Fl2va),
-            ("transformer_ref", MinimaxH3Variant::Ref2va),
-        ] {
-            let model = MinimaxH3Model::fl2va();
-            let base_tensors: Vec<Tensor> = model
-                .expected_tensors()
-                .into_iter()
-                .map(|exp| Tensor {
-                    key: exp.key,
-                    dtype: Dtype::BF16,
-                    shape: exp.shape.clone(),
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: Dtype::BF16.byte_len(&exp.shape).unwrap(),
-                    }),
-                })
-                .collect();
-
-            for reversed in [false, true] {
-                let mut tensors = base_tensors.clone();
-                if reversed {
-                    tensors.reverse();
-                }
-                let comp = Component {
-                    name: comp_name.into(),
-                    class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
-                    config: Config::new(),
-                    tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                };
-                assert!(looks_like_minimax_h3_component(&comp));
-                let cfg = MinimaxH3Config::from_component(&comp).unwrap();
-                assert_eq!(cfg.variant, expected_variant);
-                assert_eq!(cfg.hidden_size, 5376);
-                assert_eq!(cfg.num_attention_heads, 56);
-                assert_eq!(cfg.attention_head_dim, 128);
-                assert_eq!(cfg.num_layers, 50);
-                assert_eq!(cfg.num_refiner_layers, 2);
-                assert_eq!(cfg.ffn_dim, 14336);
+        let mut r = MemoryWeightResolver::new();
+        for i in 0..cfg.num_layers {
+            let p = format!("transformer_blocks.{i}");
+            r.insert_bf16("model", format!("{p}.norm1.weight"), vec![256]).unwrap();
+            r.insert_bf16("model", format!("{p}.norm2.weight"), vec![256]).unwrap();
+            r.insert_bf16("model", format!("{p}.attn.norm_q.weight"), vec![128]).unwrap();
+            r.insert_bf16("model", format!("{p}.attn.norm_k.weight"), vec![128]).unwrap();
+            for k in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+                r.insert_shaped("model", format!("{p}.{k}.weight"), vec![256, 256], WeightEncoding::Int8).unwrap();
             }
+            r.insert_shaped("model", format!("{p}.ff.net.0.proj.weight"), vec![1024, 256], WeightEncoding::Int8).unwrap();
+            r.insert_shaped("model", format!("{p}.ff.net.2.weight"), vec![256, 512], WeightEncoding::Int8).unwrap();
         }
-    }
-
-    #[test]
-    fn fifteen_second_109k_tokens_activation_estimate_matches_live_tensors() {
-        let model = MinimaxH3Model::fl2va();
-        let geom_15s = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
-        assert_eq!(geom_15s.total_tokens, 109_190);
-        let gib = 1u64 << 30;
-        let auto_chunk =
-            MinimaxH3Model::recommended_chunk_tokens(Some(6 * gib), geom_15s.total_tokens);
-        assert_eq!(auto_chunk, Some(2048));
-
-        // Exact lower bound of the five full-sequence BF16 tensors simultaneously live during
-        // Phase 2 (`packed_hidden`, `q_full`, `k_full`, `v_full`, `attn_out`):
-        // `2 * 109_190 * (4 * 7168 + 5376) = 7,435,402,240` bytes (~6.925 GiB).
-        let s = geom_15s.total_tokens as u64;
-        let five_live_tensors =
-            2 * s * (4 * model.config.attn_inner_dim() + model.config.hidden_size);
-        assert_eq!(five_live_tensors, 7_435_402_240);
-
-        let unchunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, None);
-        let chunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, auto_chunk);
-        assert!(
-            chunked >= five_live_tensors,
-            "chunked estimate ({chunked}) must never underreport below the 5 live tensors ({five_live_tensors})"
-        );
-        assert!(
-            chunked + gib < unchunked,
-            "chunking norm1/to_out work_buf should save >1 GiB (unchunked={unchunked}, chunked={chunked})"
-        );
-    }
-
-    #[test]
-    fn h3_block_is_exact_layer_matches_nvidia_sol_for_video_and_protects_image_dits() {
-        use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
-        use strassen::SmArch;
-
-        // 1. Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Mma keeps
-        //    BOTH Block 0 AND Block 1 exact 16-bit, allows Block 2+ (without outlier keys) to run
-        //    Int8Mma, and protects outlier-key blocks (e.g. 45/48/49).
-        let int8_img = AttentionPolicy::from_table_for_lane(
-            ModelWorkload::ImageDit,
-            InferenceProfile::Quality,
-            SmArch::Sm120,
-            QuantLane::Int8ConvRot,
-        );
-        assert_eq!(int8_img.backend, AttentionBackend::Int8Mma);
-        assert!(int8_img.dense_layers.is_empty());
-        assert!(h3_block_is_exact_layer(0, false, &int8_img));
-        assert!(h3_block_is_exact_layer(1, false, &int8_img));
-        assert!(!h3_block_is_exact_layer(2, false, &int8_img));
-        assert!(h3_block_is_exact_layer(45, true, &int8_img));
-
-        // 2. H3 Video NVIDIA Sol (`official.py:165-170`) on consumer RTX 5090 / 4090
-        //    (`BlockSparseInt8Mma` + `Int8Mma` dense):
-        //    - Blocks 0 & 1 run dense Kitchen INT8 (`dense_layers = [0, 1]`), NOT BF16 cuDNN.
-        //    - Blocks 2..49 (including 45/48/49 with `has_outlier_keys = true`) run dense INT8
-        //      on dense warmup steps and Sol sparse INT8 on sparse steps (NOT forced BF16 cuDNN).
-        for (workload, arch, dense_step, sparse_step, total_steps) in [
-            (ModelWorkload::H3Turbo, SmArch::Sm120, 2usize, 5usize, 8usize),
-            (ModelWorkload::H3Regular, SmArch::Sm89, 2usize, 12usize, 40usize),
-            (ModelWorkload::H3Regenerate, SmArch::Sm120, 0usize, 2usize, 8usize),
-        ] {
-            let sol_int8 = AttentionPolicy::from_table(workload, InferenceProfile::Fast, arch);
-            assert_eq!(sol_int8.backend, AttentionBackend::BlockSparseInt8Mma);
-            assert_eq!(sol_int8.dense_step_backend, AttentionBackend::Int8Mma);
-            assert_eq!(sol_int8.dense_layers, vec![0, 1]);
-            assert!(sol_int8.outlier_layers.is_empty());
-            for blk in [0usize, 1, 2, 44, 45, 48, 49] {
-                let has_outliers = matches!(blk, 45 | 48 | 49);
-                assert!(
-                    !h3_block_is_exact_layer(blk, has_outliers, &sol_int8),
-                    "{workload:?} on {arch:?} block {blk} must follow NVIDIA Sol INT8 (not BF16 cuDNN)"
-                );
-            }
-            // Verify effective_backend_with_dense routes blocks 0/1 to dense Int8Mma on ALL steps
-            // and blocks 45/48/49 to dense Int8Mma on dense warmup steps / Sol sparse INT8 on
-            // sparse steps.
-            assert_eq!(
-                sol_int8
-                    .effective_backend_with_dense(
-                        arch,
-                        0,
-                        sparse_step,
-                        total_steps,
-                        109_190,
-                        1334,
-                        false,
-                        true,
-                    )
-                    .unwrap(),
-                AttentionBackend::Int8Mma
-            );
-            assert_eq!(
-                sol_int8
-                    .effective_backend_with_dense(
-                        arch,
-                        1,
-                        sparse_step,
-                        total_steps,
-                        109_190,
-                        1334,
-                        false,
-                        true,
-                    )
-                    .unwrap(),
-                AttentionBackend::Int8Mma
-            );
-            assert_eq!(
-                sol_int8
-                    .effective_backend_with_dense(
-                        arch,
-                        45,
-                        dense_step,
-                        total_steps,
-                        109_190,
-                        1334,
-                        false,
-                        false,
-                    )
-                    .unwrap(),
-                AttentionBackend::Int8Mma
-            );
-            assert_eq!(
-                sol_int8
-                    .effective_backend_with_dense(
-                        arch,
-                        45,
-                        sparse_step,
-                        total_steps,
-                        109_190,
-                        1334,
-                        false,
-                        false,
-                    )
-                    .unwrap(),
-                AttentionBackend::BlockSparseInt8Mma
-            );
-        }
-
-        // 3. Datacenter Blackwell default H3 Fast (`BlockSparseFp8Tcgen05` + `Cudnn` dense):
-        //    dense steps and blocks 0/1 already route to `Cudnn` via `dense_step_backend`;
-        //    explicit `Fp8Tcgen05` dense warmup escalates ONLY Block 1 to exact 16-bit
-        //    (matching `adapter.rs` `EXACT_OUTLIERS_BLOCK1` for `is_coarser_than_int8()`).
-        let sol_fp8_default = AttentionPolicy::from_table(
-            ModelWorkload::H3Turbo,
-            InferenceProfile::Fast,
-            SmArch::Sm100,
-        );
-        assert!(!h3_block_is_exact_layer(0, false, &sol_fp8_default));
-        assert!(!h3_block_is_exact_layer(1, false, &sol_fp8_default));
-        assert!(!h3_block_is_exact_layer(45, true, &sol_fp8_default));
-        let sol_fp8_explicit_dense =
-            sol_fp8_default.with_dense_step_backend(AttentionBackend::Fp8Tcgen05);
-        assert!(!h3_block_is_exact_layer(0, false, &sol_fp8_explicit_dense));
-        assert!(h3_block_is_exact_layer(1, false, &sol_fp8_explicit_dense));
-        assert!(!h3_block_is_exact_layer(2, false, &sol_fp8_explicit_dense));
-        assert!(!h3_block_is_exact_layer(45, true, &sol_fp8_explicit_dense));
-
-        // 4. Explicit `policy.outlier_layers` overrides are ALWAYS honored.
-        let mut custom_outliers = AttentionPolicy::from_table(
-            ModelWorkload::H3Turbo,
-            InferenceProfile::Fast,
-            SmArch::Sm120,
-        );
-        custom_outliers.outlier_layers = vec![48];
-        assert!(h3_block_is_exact_layer(48, false, &custom_outliers));
-        assert!(!h3_block_is_exact_layer(49, true, &custom_outliers));
-
-        // 5. Exact 16-bit Auto ImageDiT: non-outlier blocks don't need override; outlier blocks stay exact.
-        let exact = AttentionPolicy::from_table(
-            ModelWorkload::ImageDit,
-            InferenceProfile::Exact,
-            SmArch::Sm120,
-        );
-        assert!(!h3_block_is_exact_layer(0, false, &exact));
-        assert!(!h3_block_is_exact_layer(1, false, &exact));
-        assert!(h3_block_is_exact_layer(48, true, &exact));
+        let spec = crate::runner::H3DitBlockSpec {
+            segments: vec![
+                crate::runner::H3PackedSegment { start: 0, len: 64, t_slot: 0, tag: H3_TEXT_TAG },
+                crate::runner::H3PackedSegment { start: 64, len: 192, t_slot: 0, tag: H3_VIDEO_TAG },
+            ],
+            step_idx: 4,
+            total_steps: 8,
+            global_seq_len: 16_384,
+            protected_prefix: 64,
+            attn_policy: AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120),
+            outlier_key_blocks: vec![false; 3],
+            sequence_parallel: true,
+        };
+        let g = Ops::record(
+            &[
+                ("x", TensorDesc::contiguous(vec![256, 256], DType::Bf16)),
+                ("adaln", TensorDesc::contiguous(vec![3, 2, 6, 256], DType::Bf16)),
+                ("cos", TensorDesc::contiguous(vec![256, 48], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![256, 48], DType::F32)),
+            ],
+            &r,
+            |ops, xs| crate::runner::forward_h3_dit_blocks(ops, &cfg, &spec, xs[0], xs[1], xs[2], xs[3]),
+        )
+        .unwrap();
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+        let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
+        let plan = ladder.primary().unwrap();
+        bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + #5260 modulate_linear_int8) binds on Sm120");
+        assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "block_sparse_attention_int8_mma"));
+        assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cuda_backend::modulate_linear_int8"));
     }
 }

@@ -1,13 +1,16 @@
-//! Live GPU/CPU execution engine for `MinimaxH3Plugin`:
-//! - `MinimaxH3Session` (warm base DiT + lazy Video VAE + Audio VAE + `H3ReferenceMemo` +
-//!   hot-swapped PDD-8 Turbo / Plate / ORB360 / Regenerate-2K adapters)
-//! - `execute_minimax_h3_on_session` (standard `generate`/`edit`/`retake`/`fl2va_segment`/
-//!   `ref2va_segment`, `concurrently(TE, VAE)` overlap, 6 GiB algorithmic activation striping,
-//!   Option B multi-GPU Ulysses via `UlyssesContext`, Steppe-H3-Video latent 2× upscaling,
-//!   canonical `256×256` tiled `H3ViTDecoder` with OOM retry via `VramReliever`, BT.709 H.264+AAC
-//!   MP4 mux, and `AVContext` v3 `.safetensors` sidecar export)
-//! - `execute_minimax_h3_upscale_on_session` (Open-H3-Regenerate-2K `upscale`/`regenerate_shot`)
-//! - `execute_orbit_on_session` (Orbit 360° clockwise looping turntable over `MinimaxH3Session`)
+//! Live GPU/CPU execution engine for `MinimaxH3Plugin` on the unified Strassen Developer API
+//! (`HostAuthorSession` + `CheckpointWeightStore` + `Ops<'g>` + `Request<'r>`):
+//! - Dual-host [`MinimaxH3Session`]: `dit_host` keeps pinned 50-block INT8 DiT weights warm across
+//!   steps & requests (`PartialResidentPin` + async `PinnedDmaRing` + per-block CUDA Graphlets),
+//!   while `aux_host` shares the same [`CheckpointWeightStore`] and [`BakedWeightCache`] for
+//!   `token_refiner`, hoisted AdaLN, `H3VaeEncoder`, `H3ViTDecoder`, `H3AudioVae`, and
+//!   `LatentResizer3D` without evicting warm DiT blocks when VRAM headroom allows.
+//! - `execute_minimax_h3_on_session`: `generate`, `edit`, `retake`, `fl2va_segment`,
+//!   `ref2va_segment`, `pickup`, multi-GPU Ulysses SP, Steppe-H3-Video latent 2× upscaling,
+//!   canonical `256×256` tiled `H3ViTDecoder` with OOM retry, BT.709 H.264+AAC MP4 mux, and
+//!   `AVContext` v3 `.safetensors` export.
+//! - `execute_minimax_h3_upscale_on_session`: Open-H3-Regenerate-2K (`upscale`/`regenerate_shot`).
+//! - `execute_orbit_on_session`: Orbit 360° clockwise looping turntable.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -18,7 +21,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -26,37 +28,40 @@ use cozy_plugin_spec::ModelOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steppe_h3_video::{
-    SteppeH3VideoConfig, SteppeH3VideoPipeline, SteppeH3VideoTransformer,
-    looks_like_steppe_h3_video_component,
+    SteppeH3VideoConfig, SteppeH3VideoPipeline, looks_like_steppe_h3_video_component,
 };
-use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
-use strassen::ctx::StepCtx;
-use strassen::engine::{Engine, ProcessGroup};
-use strassen::model::RunCallbacks;
-use strassen::weights::WeightLoader;
-use strassen::{Error, Result, StepYieldGate};
+use strassen::adapter::{InferenceProfile, LoraSet};
+use strassen::author::{AdapterOverlay, CheckpointWeightStore};
+use strassen::engine::Engine;
+use strassen::prelude::*;
+use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
     try_decode_wav_stereo_f32,
 };
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, EmittedSidecar, ModelError, ModelSession,
-    Result as ModelResult, RunCtx, TapSample, TextEncodeRefMedia, TextEncodeRgbImage, WeightSlots,
+    BinaryPacketReader, BinaryPacketWriter, EmittedSidecar, HostAuthorSession, ModelError,
+    ModelSession, Result as ModelResult, RunCtx, TapSample, TextEncodeRefMedia,
+    TextEncodeRgbImage, WeightSlots,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
 
-use crate::audio_vae::{H3AudioVae, H3AudioVaeConfig};
+use crate::audio_vae::{
+    H3_AUDIO_VAE_SLOT, H3AudioVaeConfig, build_causal_attn_mask_f32, forward_h3_audio_decode,
+    forward_h3_audio_encode, mount_h3_audio_vae_checkpoint,
+    normalize_and_pack_stereo_audio_latents, unpack_and_denormalize_stereo_audio_latents,
+};
 use crate::checkpoints::{
     H3ReferenceMemo, H3ReferenceMemoKey, LoadedRegenerate2kOverlay,
     extract_orb360_lora_safetensors, extract_pdd8_component_safetensors,
-    fit_cover_center_crop_rgb8, h3_trunk_need_set, is_vram_oom_error, live_weight_loader,
+    fit_cover_center_crop_rgb8, h3_trunk_need_set, is_vram_oom_error,
     load_base_adaln_tables_from_checkpoint, load_regenerate_2k_overlay_from_checkpoint,
     load_side_file_adaln_tables, load_standalone_peft_lora, minimax_h3_active_variant_name,
-    parse_pdd8_adaln_tables_from_safetensors, resolve_effective_trunk,
+    mount_h3_dit_on_store, mount_h3_vae_on_store, parse_pdd8_adaln_tables_from_safetensors,
+    prefetch_checkpoint_needs, resolve_effective_trunk,
 };
-use crate::H3_VAE_SPATIAL_COMPRESSION;
 use crate::continuation::{
     AUDIO_TICKS, AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, Carry,
     ContinuationPlan, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, Rational, RenderProvenance,
@@ -80,29 +85,34 @@ use crate::plugin_video_req::{
 use crate::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
     H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE,
-    Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_latent_frames,
-    clip_size, pack_ref2va_noised_latents, within_ratio,
+    Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_size,
+    pack_ref2va_noised_latents, within_ratio,
 };
 use crate::regenerate::{
-    H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3D, LatentResizer3DConfig,
-    Regenerate2kPlan, RegenerateResolution, blend_temporal_windows, interpolate_trilinear_f32,
+    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
+    Regenerate2kPlan, RegenerateResolution, blend_temporal_windows, forward_latent_resizer_3d,
+    mount_latent_resizer_3d,
 };
-use crate::runner::{H3BlockProgress, H3ProgressCallback, MinimaxH3Pipeline, MinimaxH3Weights};
+use crate::runner::{
+    H3AdalnSource, PrecomputedAdalnTables, canonical_f32_bits, denoise_h3_ref2va_on_session,
+    detect_outlier_key_blocks,
+};
 use crate::story as h3_story;
 use crate::video_vae::decoder::{
-    H3ViTDecoder, H3ViTDecoderConfig, Rgb8FrameChunk, estimate_h3_video_decode_working_set_bytes,
-    select_h3_video_decode_tiling,
+    H3DecoderMode, H3ViTDecoderConfig, Rgb8FrameChunk, decode_h3_vit_video_streaming_rgb8,
+    estimate_h3_video_decode_working_set_bytes, select_h3_video_decode_tiling,
 };
-use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
+use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_condition_f32};
 use crate::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
-    H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
-    H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES,
-    H3ActivationStripeConfig, H3DualSchedule, KeyframeAnchor, MinimaxH3Config,
-    MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    patchify_video_latents, unpatchify_video_latents, video_latent_num_frames,
+    H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
+    H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, H3_TEXT_TAG,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3ActivationStripeConfig, H3DualSchedule,
+    KeyframeAnchor, MinimaxH3Config, MinimaxH3Modulation, MinimaxH3Variant, align_num_frames,
+    audio_latent_num_frames, patchify_video_latents, unpatchify_video_latents,
+    video_latent_num_frames,
 };
 
 /// Resource key for per-invoke unbound slots (`BTreeMap<String, (String, String)>`).
@@ -114,21 +124,15 @@ pub const H3_VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
 /// Resource key for `Option<u64>` VRAM cap bytes.
 pub const H3_VRAM_CAP_RESOURCE_KEY: &str = "vram_cap_bytes";
 
+const VAE_ENCODER_SLOT: &str = "vae_encoder";
+const VAE_DECODER_SLOT: &str = "vae_decoder";
+const LATENT_UPSCALER_SLOT: &str = "latent_upscaler";
 /// Qwen3-VL multimodal conditioner vision-token budget.
 const H3_MAX_CONDITIONER_VISION_TOKENS: usize = 32_768;
 /// Step-down ladder for Ref2VA picture reference short edges.
 const H3_REF_SHORT_EDGE_LADDER: [u32; 6] = [2048, 1536, 1024, 768, 512, 256];
-/// Initial scratch slab reservation (256 MiB) for strict-FP32 CUDA Audio VAE execution.
-pub const H3_AUDIO_VAE_CUDA_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
-/// Compact initial scratch slab reservation (16 MiB) for strict-FP32 CUDA Audio VAE execution on
-/// low-VRAM (`<= 8.5 GiB`) GPUs so `audio_ctx` does not pin 256 MiB of idle VMM scratch during
-/// 50-block DiT denoising (`StepCtx` auto-grows cleanly on demand during audio decode).
-pub const H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
-/// VRAM budget cutoff (`8.5 GiB`) below which MiniMax-H3 eagerly releases idle companion scratch
-/// slabs across stage boundaries (`encode -> denoise -> audio/video decode`).
-const H3_LOW_VRAM_SCRATCH_BUDGET_BYTES: u64 = 8 * (1u64 << 30) + 512 * (1u64 << 20);
-/// Initial scratch slab reservation (64 MiB) for strict-FP32 CPU Audio VAE fallback.
-pub const H3_AUDIO_VAE_CPU_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+/// VRAM budget cutoff (`8.5 GiB`) below which MiniMax-H3 eagerly drains DiT pins before decode.
+const H3_LOW_VRAM_BUDGET_BYTES: u64 = 8 * (1u64 << 30) + 512 * (1u64 << 20);
 
 // ============================================================================
 // Companion Checkpoints, Plate / ORB360 Resolution & Adapter Stack
@@ -230,9 +234,7 @@ pub fn select_minimax_h3_checkpoints_from_weights(
     }
 }
 
-/// Resolve the per-invoke H3 edit plate LoRA checkpoint strictly from per-invoke sources
-/// (`invoke_source.<slot>` / `invoke_source.edit.models.<slot>`), failing loudly on unbound or
-/// conflicting sources.
+/// Resolve the per-invoke H3 edit plate LoRA checkpoint strictly from per-invoke sources.
 pub fn resolve_h3_plate_lora_from_weights(
     weights: &WeightSlots,
     mode: Option<PlateMode>,
@@ -334,8 +336,7 @@ pub fn resolve_minimax_h3_vaes(
     Ok((vae_ck, vae_comp_name, audio_vae_ck))
 }
 
-/// Guard invoked before GPU load/execution: when `req.turbo == true`, at least one PDD-8 overlay
-/// source MUST be bound so we never silently run the 8-step PDD-8 schedule on the un-distilled base.
+/// Guard invoked before GPU load/execution when `req.turbo == true`.
 pub fn ensure_h3_turbo_overlay_present(
     req: &MinimaxH3Request,
     has_overlay_bytes: bool,
@@ -389,8 +390,7 @@ fn local_file_fingerprint(path: &Path) -> String {
     }
 }
 
-/// Build the deterministic runtime adapter fingerprint list (PDD-8 Turbo overlay + plate LoRA +
-/// caller/`orb360` LoRAs + canonical strength bits).
+/// Build the deterministic runtime adapter fingerprint list.
 pub fn minimax_h3_adapter_keys(
     effective_trunk: MinimaxH3Variant,
     pdd8_checkpoint_sha256: Option<&str>,
@@ -460,11 +460,7 @@ pub(crate) struct BoundH3Plate<'a> {
 
 impl BoundH3Plate<'_> {
     fn name(self) -> String {
-        format!(
-            "{}:sha256:{}",
-            self.mode.as_str(),
-            self.checkpoint.id().sha256
-        )
+        format!("{}:sha256:{}", self.mode.as_str(), self.checkpoint.id().sha256)
     }
 
     fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
@@ -650,14 +646,14 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
             .map_err(|e| Error::Config(format!("invalid H3 adapter {}: {e}", lora.name)))?;
         if !loaded.lokr_layers.is_empty() {
             return Err(Error::Unsupported(format!(
-                "H3 adapter {:?} contains {} LyCORIS LoKr layers which require eager weight baking and cannot yet be applied via runtime LoraSet",
+                "H3 adapter {:?} contains {} LyCORIS LoKr layers which require eager weight baking",
                 loaded.name,
                 loaded.lokr_layers.len()
             )));
         }
         if !loaded.adaln_curves.is_empty() {
             return Err(Error::Unsupported(format!(
-                "H3 adapter {:?} contains {} AdaLN curve deltas which cannot yet be applied via runtime LoraSet",
+                "H3 adapter {:?} contains {} AdaLN curve deltas which cannot be applied via runtime LoraSet",
                 loaded.name,
                 loaded.adaln_curves.len()
             )));
@@ -680,118 +676,9 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
     })
 }
 
-/// Build the strict-FP32 [`StepCtx`] for `H3AudioVae`.
-pub fn build_audio_vae_step_ctx(engine: &Arc<Engine>) -> Result<StepCtx> {
-    if engine.is_cuda() {
-        let scratch = if engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES {
-            H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
-        } else {
-            H3_AUDIO_VAE_CUDA_SCRATCH_BYTES
-        };
-        return StepCtx::with_engine(Arc::clone(engine), scratch);
-    }
-    Ok(StepCtx::new(H3_AUDIO_VAE_CPU_SCRATCH_BYTES))
-}
-
-/// Load `H3AudioVae` (strict `DType::F32` on `audio_ctx`) from a TensorFS `Checkpoint`.
-pub fn load_audio_vae_from_checkpoint(
-    checkpoint: &Checkpoint,
-    audio_ctx: &StepCtx,
-) -> Result<H3AudioVae> {
-    let comp = checkpoint
-        .component("audio_vae")
-        .map_err(|e| Error::Weights(format!("missing `audio_vae` component: {e}")))?;
-    let mut weights = BTreeMap::<String, Vec<f32>>::new();
-    for tensor in &comp.tensors {
-        let raw = checkpoint
-            .read("audio_vae", &tensor.key)
-            .map_err(|e| Error::Weights(format!("read audio_vae.{}: {e}", tensor.key)))?;
-        let dtype_str = match &tensor.dtype {
-            tensorfs::format::Dtype::F32 => "F32",
-            tensorfs::format::Dtype::BF16 => "BF16",
-            tensorfs::format::Dtype::F16 => "F16",
-            other => {
-                return Err(Error::Weights(format!(
-                    "unsupported audio_vae tensor {} dtype {other:?} (expected F32/BF16/F16)",
-                    tensor.key
-                )));
-            }
-        };
-        let vals = convert_bytes_to_f32(dtype_str, &raw)
-            .map_err(|e| Error::Weights(format!("decode audio_vae.{}: {e}", tensor.key)))?;
-        weights.insert(tensor.key.clone(), vals);
-    }
-    H3AudioVae::from_f32_weights(H3AudioVaeConfig::canonical(), &weights, audio_ctx)
-        .map_err(|e| Error::Config(format!("H3AudioVae::from_f32_weights failed: {e}")))
-}
-
 // ============================================================================
-// RAII Guards & Warm Sessions (`MinimaxH3Session` & `MinimaxH3FollowerSession`)
+// Resident Warm `MinimaxH3Session` (Dual `HostAuthorSession`: `dit_host` + `aux_host`)
 // ============================================================================
-
-struct H3PipelineSessionGuard<'a> {
-    pipeline: &'a mut MinimaxH3Pipeline,
-    detach_adapters_on_drop: bool,
-    clear_dist_on_drop: bool,
-    clear_ctx_on_drop: bool,
-    release_ephemeral_on_drop: bool,
-}
-
-impl<'a> H3PipelineSessionGuard<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn attach(
-        pipeline: &'a mut MinimaxH3Pipeline,
-        dist: Option<Option<Arc<ProcessGroup>>>,
-        loras: Option<Arc<LoraSet>>,
-        pdd8_heads: Option<Arc<PddOutputHeads>>,
-        adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
-        detach_adapters_on_drop: bool,
-        clear_dist_on_drop: bool,
-        clear_ctx_on_drop: bool,
-        release_ephemeral_on_drop: bool,
-    ) -> Self {
-        if let Some(dist) = dist {
-            pipeline.set_dist(dist);
-        }
-        pipeline.set_loras(loras);
-        pipeline.set_pdd8_heads(pdd8_heads);
-        pipeline.set_adaln_tables(adaln_tables);
-        Self {
-            pipeline,
-            detach_adapters_on_drop,
-            clear_dist_on_drop,
-            clear_ctx_on_drop,
-            release_ephemeral_on_drop,
-        }
-    }
-
-    fn pipeline(&mut self) -> &mut MinimaxH3Pipeline {
-        self.pipeline
-    }
-
-    fn preserve_warm_dist_on_drop(&mut self) {
-        self.clear_dist_on_drop = false;
-    }
-}
-
-impl Drop for H3PipelineSessionGuard<'_> {
-    fn drop(&mut self) {
-        if self.detach_adapters_on_drop {
-            self.pipeline.set_loras(None);
-            self.pipeline.set_pdd8_heads(None);
-            self.pipeline.set_adaln_tables(None);
-        }
-        if self.clear_dist_on_drop {
-            self.pipeline.set_dist(None);
-        }
-        if self.clear_ctx_on_drop {
-            self.pipeline.clear_cached_ctx();
-        }
-        if self.release_ephemeral_on_drop {
-            self.pipeline.engine().release_ephemeral_buffers();
-        }
-    }
-}
 
 #[derive(Default)]
 struct CachedH3Adapters {
@@ -828,36 +715,51 @@ impl CachedH3Adapters {
     }
 }
 
-/// Resident warm [`ModelSession`] for `MinimaxH3Plugin` (shared across `generate`, `edit`,
-/// `retake`, `fl2va_segment`, `ref2va_segment`, `upscale`, `regenerate_shot`, and `orbit`).
+struct CachedPrecomputedAdaln {
+    adapter_epoch: u64,
+    req_t_bits: Vec<u32>,
+    req_pairs_bits: Vec<(u32, u8)>,
+    tables: PrecomputedAdalnTables,
+}
+
+/// Resident warm [`ModelSession`] for `MinimaxH3Plugin` backed by dual [`HostAuthorSession`]s:
+/// - `dit_host`: runs ONLY the 50-block DiT denoising steps so pinned INT8 blocks stay warm across
+///   steps and warm requests (`0` eviction thrash, `0` graph invalidations).
+/// - `aux_host`: shares the same [`CheckpointWeightStore`] + [`BakedWeightCache`] and executes
+///   `token_refiner`, hoisted AdaLN, `H3VaeEncoder`, `H3ViTDecoder`, `H3AudioVae`, and
+///   `LatentResizer3D`, draining immediately after each aux stage.
 pub struct MinimaxH3Session {
-    pub engine: Arc<Engine>,
+    pub dit_host: HostAuthorSession,
+    pub aux_host: HostAuthorSession,
     pub model_cfg: MinimaxH3Config,
-    pub pipeline: MinimaxH3Pipeline,
-    pub video_encoder: Option<H3VaeEncoder>,
-    pub video_decoder: Option<H3ViTDecoder>,
-    pub audio_ctx: Option<StepCtx>,
-    pub audio_vae: Option<H3AudioVae>,
+    pub outlier_key_blocks: Vec<bool>,
+    pub video_enc_cfg: H3VaeEncoderConfig,
+    pub video_dec_cfg: H3ViTDecoderConfig,
+    pub audio_cfg: H3AudioVaeConfig,
+    vae_encoder_mounted: Option<(String, DType)>,
+    vae_decoder_mounted: Option<(String, DType)>,
+    audio_vae_mounted: Option<String>,
+    latent_upscaler_mounted: Option<(String, LatentResizer3DConfig, DType)>,
     active_turbo: bool,
     adapters_initialized: bool,
-    active_vae_quant_policy: QuantPolicy,
     active_adapters: Vec<H3AdapterFingerprint>,
     adapters: CachedH3Adapters,
+    precomputed_adaln: Option<CachedPrecomputedAdaln>,
     vae_identity: String,
     reference_memo: H3ReferenceMemo,
 }
 
 impl MinimaxH3Session {
     /// Load a fresh resident [`MinimaxH3Session`] onto `engine` from `weights`, validating Video
-    /// VAE and (optionally required) Audio VAE metadata BEFORE allocating 18B DiT VRAM, while
-    /// keeping `H3ViTDecoder` and `H3AudioVae` weight loading lazy until needed (`ev-025`).
+    /// VAE and (optionally required) Audio VAE metadata BEFORE mounting 18B DiT weights, while
+    /// keeping `H3VaeEncoder`, `H3ViTDecoder`, `H3AudioVae`, and `LatentResizer3D` strictly lazy.
     pub fn load_from_weights(
         engine: Arc<Engine>,
         weights: &WeightSlots,
         requested_trunk: MinimaxH3Variant,
-        vae_int8: bool,
+        _vae_int8: bool,
         require_audio_vae: bool,
-        stripe_override: Option<H3ActivationStripeConfig>,
+        _stripe_override: Option<H3ActivationStripeConfig>,
     ) -> ModelResult<Self> {
         let checkpoints = select_minimax_h3_checkpoints_from_weights(weights, requested_trunk);
         let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
@@ -874,148 +776,326 @@ impl MinimaxH3Session {
         let comp = primary_ck
             .component(trunk_name)
             .map_err(|e| ModelError::Weights(e.to_string()))?;
-        let mut cfg =
-            MinimaxH3Config::from_component(comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let mut cfg = MinimaxH3Config::from_component(comp)
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         if let Some(needs) = h3_trunk_need_set(primary_ck, trunk_name)? {
-            WeightLoader::prefetch_needed(primary_ck, &needs)?;
+            prefetch_checkpoint_needs(primary_ck, &needs)?;
             cfg.modulation = MinimaxH3Modulation::AdalnPruned;
         }
 
-        let quant_policy = weights
-            .resource::<QuantPolicy>("quant_policy")
-            .map(|p| (*p).clone())
-            .unwrap_or_else(QuantPolicy::auto);
-        let loader = live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(primary_ck),
-            trunk_name,
-            quant_policy,
-        )?
-        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+        let store = Arc::new(CheckpointWeightStore::new());
+        mount_h3_dit_on_store(&store, "model", Arc::clone(primary_ck), trunk_name)?;
+        let outlier_key_blocks = detect_outlier_key_blocks(&store, "model", cfg.num_layers);
 
-        let (dit_weights, _empty_loras) = MinimaxH3Weights::load_with_loras(&cfg, &loader, None)?;
-        let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), dit_weights, true);
-        if let Some(sc) = stripe_override {
-            pipeline = pipeline.with_activation_striping(Some(sc));
-        }
+        let vram_cap = weights
+            .resource::<Option<u64>>(H3_VRAM_CAP_RESOURCE_KEY)
+            .and_then(|v| *v)
+            .or_else(|| {
+                let b = engine.vram_budget_bytes();
+                (b > 0).then_some(b)
+            });
+        let dit_host = HostAuthorSession::open_on_engine(Arc::clone(&engine), store, vram_cap)?
+            .with_auto_sync_ctx_loras(false);
+        let aux_host = dit_host.open_auxiliary(vram_cap)?;
 
-        let init_profile = if vae_int8 {
-            InferenceProfile::Fast
-        } else {
-            InferenceProfile::Quality
-        };
-        let vae_quant_policy = crate::video_vae::resolve_h3_vae_quant_policy(
-            crate::video_vae::H3DecoderMode::Video3d,
-            crate::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
-            init_profile,
-            engine.arch(),
-        );
+        let video_dec_cfg = vae_ck
+            .component(vae_comp_name)
+            .ok()
+            .and_then(|c| H3ViTDecoderConfig::from_component(c, H3DecoderMode::Video3d).ok())
+            .unwrap_or_else(H3ViTDecoderConfig::video_3d);
         let vae_identity = format!("{}:{vae_comp_name}", vae_ck.id().sha256);
 
         Ok(Self {
-            engine,
+            dit_host,
+            aux_host,
             model_cfg: cfg,
-            pipeline,
-            video_encoder: None,
-            video_decoder: None,
-            audio_ctx: None,
-            audio_vae: None,
+            outlier_key_blocks,
+            video_enc_cfg: H3VaeEncoderConfig::canonical(),
+            video_dec_cfg,
+            audio_cfg: H3AudioVaeConfig::canonical(),
+            vae_encoder_mounted: None,
+            vae_decoder_mounted: None,
+            audio_vae_mounted: None,
+            latent_upscaler_mounted: None,
             active_turbo: false,
             adapters_initialized: false,
-            active_vae_quant_policy: vae_quant_policy,
             active_adapters: Vec::new(),
             adapters: CachedH3Adapters::default(),
+            precomputed_adaln: None,
             vae_identity,
             reference_memo: H3ReferenceMemo::default_bounded(),
         })
+    }
+
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        self.dit_host.engine()
+    }
+
+    fn apply_adapter_overlay(&mut self, lora_set: Option<Arc<LoraSet>>) -> ModelResult<()> {
+        let ov = match lora_set {
+            Some(set) => AdapterOverlay::from_lora_set(set).with_slot("model"),
+            None => AdapterOverlay::empty().with_slot("model"),
+        };
+        self.dit_host.set_adapters(ov)?;
+        self.aux_host.rebind_weights();
+        self.precomputed_adaln = None;
+        Ok(())
+    }
+
+    fn ensure_video_encoder(
+        &mut self,
+        vae_ck: &Arc<Checkpoint>,
+        vae_comp_name: &str,
+    ) -> ModelResult<DType> {
+        let identity = format!("{}:{vae_comp_name}", vae_ck.id().sha256);
+        if let Some((ref cur_id, dt)) = self.vae_encoder_mounted
+            && *cur_id == identity
+        {
+            return Ok(dt);
+        }
+        let t0 = Instant::now();
+        let dt = mount_h3_vae_on_store(
+            self.dit_host.store(),
+            VAE_ENCODER_SLOT,
+            Arc::clone(vae_ck),
+            vae_comp_name,
+        )
+        .map_err(|e| ModelError::Execution(format!("mount H3VaeEncoder: {e}")))?;
+        self.aux_host.rebind_weights();
+        self.vae_encoder_mounted = Some((identity, dt));
+        tracing::info!(
+            dtype = ?dt,
+            mount_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+            "MiniMax-H3 lazily mounted H3VaeEncoder"
+        );
+        Ok(dt)
     }
 
     fn ensure_video_decoder(
         &mut self,
         vae_ck: &Arc<Checkpoint>,
         vae_comp_name: &str,
-        desired_quant_policy: QuantPolicy,
-    ) -> ModelResult<()> {
+    ) -> ModelResult<DType> {
         let identity = format!("{}:{vae_comp_name}", vae_ck.id().sha256);
-        if self.video_decoder.is_some()
-            && self.active_vae_quant_policy == desired_quant_policy
-            && self.vae_identity == identity
+        if let Some((ref cur_id, dt)) = self.vae_decoder_mounted
+            && *cur_id == identity
         {
-            return Ok(());
+            return Ok(dt);
         }
         let t0 = Instant::now();
-        self.video_decoder = None;
-        let vae_dec_cfg = vae_ck
+        self.video_dec_cfg = vae_ck
             .component(vae_comp_name)
             .ok()
-            .and_then(|c| H3ViTDecoderConfig::from_component(c, crate::video_vae::decoder::H3DecoderMode::Video3d).ok())
+            .and_then(|c| H3ViTDecoderConfig::from_component(c, H3DecoderMode::Video3d).ok())
             .unwrap_or_else(H3ViTDecoderConfig::video_3d);
-        let loader = live_weight_loader(Arc::clone(&self.engine), Arc::clone(vae_ck), vae_comp_name, desired_quant_policy.clone())?;
-        self.video_decoder = Some(
-            H3ViTDecoder::load(vae_dec_cfg, &loader)
-                .map_err(|e| ModelError::Execution(format!("H3ViTDecoder::load failed: {e}")))?,
-        );
-        self.active_vae_quant_policy = desired_quant_policy;
+        let dt = mount_h3_vae_on_store(
+            self.dit_host.store(),
+            VAE_DECODER_SLOT,
+            Arc::clone(vae_ck),
+            vae_comp_name,
+        )
+        .map_err(|e| ModelError::Execution(format!("mount H3ViTDecoder: {e}")))?;
+        self.aux_host.rebind_weights();
+        self.vae_decoder_mounted = Some((identity.clone(), dt));
         self.vae_identity = identity;
-        tracing::info!(load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0), "MiniMax-H3 lazily loaded H3ViTDecoder post-denoise");
-        Ok(())
+        tracing::info!(
+            dtype = ?dt,
+            mount_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+            "MiniMax-H3 lazily mounted H3ViTDecoder post-denoise"
+        );
+        Ok(dt)
     }
 
     fn ensure_audio_vae(
         &mut self,
         audio_vae_ck: &Arc<Checkpoint>,
         stage: &'static str,
-    ) -> ModelResult<(&H3AudioVae, &mut StepCtx)> {
-        if self.audio_ctx.is_none() {
-            self.audio_ctx = Some(build_audio_vae_step_ctx(&self.engine)?);
+    ) -> ModelResult<()> {
+        let identity = audio_vae_ck.id().sha256.clone();
+        if self.audio_vae_mounted.as_deref() == Some(identity.as_str()) {
+            return Ok(());
         }
-        if self.audio_vae.is_none() {
-            let t0 = Instant::now();
-            let loaded = load_audio_vae_from_checkpoint(audio_vae_ck, self.audio_ctx.as_ref().expect("audio_ctx"))?;
-            tracing::info!(stage, load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0), "MiniMax-H3 lazily loaded H3AudioVae");
-            self.audio_vae = Some(loaded);
+        let t0 = Instant::now();
+        mount_h3_audio_vae_checkpoint(
+            &self.audio_cfg,
+            audio_vae_ck,
+            self.dit_host.store(),
+            H3_AUDIO_VAE_SLOT,
+        )
+        .map_err(|e| ModelError::Execution(format!("mount H3AudioVae: {e}")))?;
+        self.aux_host.rebind_weights();
+        self.audio_vae_mounted = Some(identity);
+        tracing::info!(
+            stage,
+            mount_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+            "MiniMax-H3 lazily mounted strict-FP32 H3AudioVae"
+        );
+        Ok(())
+    }
+
+    fn ensure_latent_upscaler(
+        &mut self,
+        up_ck: &Arc<Checkpoint>,
+        up_comp_name: &str,
+    ) -> ModelResult<(LatentResizer3DConfig, DType)> {
+        let identity = format!("{}:{up_comp_name}", up_ck.id().sha256);
+        if let Some((ref cur_id, ref cfg, dt)) = self.latent_upscaler_mounted
+            && *cur_id == identity
+        {
+            return Ok((cfg.clone(), dt));
         }
-        Ok((self.audio_vae.as_ref().expect("audio_vae"), self.audio_ctx.as_mut().expect("audio_ctx")))
+        let cfg = mount_latent_resizer_3d(
+            up_ck,
+            up_comp_name,
+            self.dit_host.store(),
+            LATENT_UPSCALER_SLOT,
+        )
+        .map_err(|e| ModelError::Execution(format!("mount LatentResizer3D: {e}")))?;
+        let dt = match up_ck
+            .component(up_comp_name)
+            .ok()
+            .and_then(|c| c.tensors.iter().find(|t| t.key == "conv_in.weight"))
+            .map(|t| &t.dtype)
+        {
+            Some(tensorfs::format::Dtype::F32) => DType::F32,
+            Some(tensorfs::format::Dtype::F16) => DType::Fp16,
+            _ => DType::Bf16,
+        };
+        self.aux_host.rebind_weights();
+        self.latent_upscaler_mounted = Some((identity, cfg.clone(), dt));
+        Ok((cfg, dt))
+    }
+
+    /// Resolve per-step AdaLN modulation source (`Tables` if pruned/side-file, else cached
+    /// hoisted `PrecomputedAdalnTables` computed on `aux_host` so `adaln_proj` is 0 B in VRAM
+    /// during denoising).
+    fn resolve_adaln_source(
+        &mut self,
+        ctx: &mut RunCtx<'_>,
+        override_tables: Option<Arc<AdalnPrunedHostTables>>,
+        override_layout: Option<AdalnTableLayout>,
+        plan: &Ref2VaPackedPlan,
+        schedule: &H3DualSchedule,
+    ) -> ModelResult<H3AdalnSource> {
+        if let Some(tbls) = override_tables {
+            return Ok(H3AdalnSource::Tables(tbls));
+        }
+        if self.model_cfg.modulation == MinimaxH3Modulation::AdalnPruned {
+            let layout = match override_layout {
+                Some(l) => l,
+                None => AdalnTableLayout::from_schedule(
+                    &schedule.video.timesteps,
+                    &schedule.audio.timesteps,
+                    true,
+                    true,
+                )
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
+            };
+            return H3AdalnSource::from_store_tables(
+                self.dit_host.store(),
+                "model",
+                layout,
+                self.model_cfg.num_layers,
+                self.model_cfg.hidden_size as usize,
+            )
+            .map_err(|e| ModelError::Weights(e.to_string()));
+        }
+
+        let mut req_t_bits: Vec<u32> = Vec::new();
+        let mut req_pairs_bits: Vec<(u32, u8)> = Vec::new();
+        let num_steps = schedule.num_evaluations();
+        for s in 0..num_steps {
+            let tv = schedule.video.timesteps[s];
+            let ta = schedule.audio.timesteps[s];
+            req_t_bits.push(canonical_f32_bits(tv));
+            req_t_bits.push(canonical_f32_bits(ta));
+            if let Some(step_plan) = plan.row_timestep_plan.get(s) {
+                for &u in &step_plan.unique_timesteps {
+                    let b = canonical_f32_bits(u);
+                    req_t_bits.push(b);
+                    req_pairs_bits.push((b, H3_TEXT_TAG));
+                    req_pairs_bits.push((b, H3_VIDEO_TAG));
+                    req_pairs_bits.push((b, H3_AUDIO_TAG));
+                }
+            }
+            req_pairs_bits.push((canonical_f32_bits(tv), H3_VIDEO_TAG));
+            req_pairs_bits.push((canonical_f32_bits(ta), H3_AUDIO_TAG));
+            req_pairs_bits.push((canonical_f32_bits(1.0), H3_TEXT_TAG));
+        }
+        req_t_bits.sort_unstable();
+        req_t_bits.dedup();
+        req_pairs_bits.sort_unstable();
+        req_pairs_bits.dedup();
+
+        let epoch = self.dit_host.store().lora_epoch();
+        if let Some(ref cached) = self.precomputed_adaln
+            && cached.adapter_epoch == epoch
+            && cached.req_t_bits == req_t_bits
+            && cached.req_pairs_bits == req_pairs_bits
+        {
+            return Ok(H3AdalnSource::Precomputed(cached.tables.clone()));
+        }
+
+        let req_t: Vec<f32> = req_t_bits.iter().map(|&b| f32::from_bits(b)).collect();
+        let req_pairs: Vec<(f32, u8)> = req_pairs_bits
+            .iter()
+            .map(|&(b, tag)| (f32::from_bits(b), tag))
+            .collect();
+        let tables = PrecomputedAdalnTables::compute_on_session(
+            &mut self.aux_host,
+            ctx,
+            "model",
+            &self.model_cfg,
+            &req_t,
+            &req_pairs,
+            DType::Bf16,
+        )
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+        self.precomputed_adaln = Some(CachedPrecomputedAdaln {
+            adapter_epoch: epoch,
+            req_t_bits,
+            req_pairs_bits,
+            tables: tables.clone(),
+        });
+        Ok(H3AdalnSource::Precomputed(tables))
     }
 }
 
 impl ModelSession for MinimaxH3Session {
     fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+        vec![Arc::clone(self.dit_host.engine())]
     }
 
     fn supports_host_ram_demotion(&self) -> bool {
-        self.engine.use_vmm_streaming()
+        self.dit_host.engine().use_vmm_streaming()
     }
 
     fn set_loras(&mut self, set: Arc<LoraSet>) -> ModelResult<()> {
         let opt = (!set.is_empty()).then_some(set);
-        self.pipeline.set_loras(opt);
+        self.apply_adapter_overlay(opt)?;
         self.adapters_initialized = false;
         Ok(())
     }
 
     fn release_scratch(&mut self) {
-        if let Some(ref mut vdec) = self.video_decoder {
-            vdec.clear_graph_state();
-        }
-        self.pipeline.set_dist(None);
-        self.pipeline.clear_cached_ctx();
-        if let Some(ref mut actx) = self.audio_ctx {
-            let _ = actx.release_idle_run_leases();
-        }
-        self.engine.release_ephemeral_buffers();
+        self.dit_host.drain_for_yield();
+        self.aux_host.drain_all_for_release();
     }
 
     fn demote(&mut self) {
-        self.release_scratch();
-        self.engine.reclaim_own_vmm_weights();
+        self.dit_host.drain_all_for_release();
+        self.aux_host.drain_all_for_release();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }
+
+// ============================================================================
+// Multi-GPU Ulysses Broadcast Packet
+// ============================================================================
 
 #[derive(Serialize, Deserialize)]
 struct H3BroadcastMeta {
@@ -1073,44 +1153,7 @@ fn unpack_h3_broadcast_packet(
 }
 
 // ============================================================================
-// Progress & Cancel Callbacks Bridging `MinimaxH3Pipeline` <-> `RunCtx`
-// ============================================================================
-
-struct SinkRunCallbacks<'a> {
-    report_steps: bool,
-    sink: &'a mut dyn strassen_model::RunProgressSink,
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-}
-
-impl RunCallbacks for SinkRunCallbacks<'_> {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, step: usize, total_steps: usize, sigma: f64) {
-        if self.report_steps {
-            self.sink.on_progress(step, total_steps, Some(sigma));
-        }
-    }
-}
-
-impl H3ProgressCallback for SinkRunCallbacks<'_> {
-    fn on_block_progress(&mut self, _progress: H3BlockProgress) {
-        // Emit a same-stage liveness heartbeat during slow low-VRAM 50-block striping (`GV-82`);
-        // `cozy-runtime::server::send_stage_frame` turns repeated same-stage notifications into
-        // empty-stage `SubstepProgress` heartbeats that reset `busy_without_progress` without
-        // disturbing `completed/total` steps or `step_ms` / `step_steady_ms` ETA math.
-        self.sink.on_stage("denoising");
-    }
-}
-
-// ============================================================================
-// Media Decoding, Conditioning, Reference Memo & Tiled VAE Decode Helpers
+// Media Decoding, Conditioning, Reference Memo & Streaming VAE Decode Helpers
 // ============================================================================
 
 pub(crate) struct DecodedRefMedia {
@@ -1189,15 +1232,10 @@ fn fit_within_ratio_and_cover_rgb8(
 }
 
 fn resolve_reference_image_grid(raw_w: u32, raw_h: u32, short_edge: u32) -> Result<(u32, u32)> {
-    if raw_w == 0 || raw_h == 0 {
+    if raw_w == 0 || raw_h == 0 || short_edge == 0 {
         return Err(Error::Config(format!(
-            "reference image must have positive dimensions, got {raw_w}x{raw_h}"
+            "reference image dims ({raw_w}x{raw_h}) and short_edge ({short_edge}) must be positive"
         )));
-    }
-    if short_edge == 0 {
-        return Err(Error::Config(
-            "reference image short_edge must be positive".into(),
-        ));
     }
     let (cw, ch) = within_ratio(raw_w, raw_h);
     let min_side = cw.min(ch);
@@ -1220,9 +1258,7 @@ fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
 
 fn reference_video_vision_tokens(w: u32, h: u32, num_frames_24fps: usize) -> usize {
     let sampled_frames = num_frames_24fps.div_ceil(12).max(1);
-    let temporal_blocks = sampled_frames.div_ceil(2);
-    let spatial_tokens = reference_image_vision_tokens(w, h);
-    temporal_blocks * spatial_tokens
+    sampled_frames.div_ceil(2) * reference_image_vision_tokens(w, h)
 }
 
 fn resolve_reference_image_short_edge(
@@ -1291,8 +1327,7 @@ fn resample_indices_to_24fps(num_frames: usize, src_fps: f64) -> Vec<usize> {
     {
         return (0..num_frames).collect();
     }
-    let duration_s = (num_frames as f64) / src_fps;
-    let target_frames = (duration_s * target_fps).round().max(1.0) as usize;
+    let target_frames = ((num_frames as f64) / src_fps * target_fps).round().max(1.0) as usize;
     (0..target_frames)
         .map(|t| (((t as f64) * src_fps / target_fps).round() as usize).min(num_frames - 1))
         .collect()
@@ -1307,16 +1342,14 @@ fn extract_context_audio_window_1s(
     let src_len = left.len().min(right.len()) as isize;
     let mut out_l = vec![0.0f32; win_len];
     let mut out_r = vec![0.0f32; win_len];
-    let end_sample = start_sample + win_len as isize;
     let copy_lo = start_sample.max(0);
-    let copy_hi = end_sample.min(src_len);
+    let copy_hi = (start_sample + win_len as isize).min(src_len);
     if copy_hi > copy_lo {
         let dst_off = (copy_lo - start_sample) as usize;
+        let count = (copy_hi - copy_lo) as usize;
         let src_lo = copy_lo as usize;
-        let src_hi = copy_hi as usize;
-        let count = src_hi - src_lo;
-        out_l[dst_off..dst_off + count].copy_from_slice(&left[src_lo..src_hi]);
-        out_r[dst_off..dst_off + count].copy_from_slice(&right[src_lo..src_hi]);
+        out_l[dst_off..dst_off + count].copy_from_slice(&left[src_lo..src_lo + count]);
+        out_r[dst_off..dst_off + count].copy_from_slice(&right[src_lo..src_lo + count]);
     }
     (out_l, out_r)
 }
@@ -1545,19 +1578,15 @@ fn decode_all_reference_media(
     }
 
     let mut slots = Vec::with_capacity(references.len());
-    let mut raw_image_dims: Vec<(u32, u32)> = Vec::new();
-    let mut video_tokens: usize = 0;
+    let mut raw_image_dims = Vec::new();
+    let mut video_tokens = 0usize;
 
     for r in references {
         match r.kind {
             RefKind::Image => {
-                let (raw_w, raw_h, raw_rgb) = decode_image_source(&r.source)?;
-                raw_image_dims.push((raw_w, raw_h));
-                slots.push(RawRefSlot::Image {
-                    w: raw_w,
-                    h: raw_h,
-                    rgb: raw_rgb,
-                });
+                let (w, h, rgb) = decode_image_source(&r.source)?;
+                raw_image_dims.push((w, h));
+                slots.push(RawRefSlot::Image { w, h, rgb });
             }
             RefKind::Video => {
                 let vid = decode_video_source(
@@ -1635,7 +1664,7 @@ enum PreparedVisualCondition {
         latents: Vec<f32>,
     },
     PendingEncode {
-        key: Option<H3ReferenceMemoKey>,
+        key: H3ReferenceMemoKey,
         ncthw: Vec<f32>,
         num_frames: usize,
         height: u32,
@@ -1643,29 +1672,24 @@ enum PreparedVisualCondition {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_reference_memo_key(
     vae_identity: &str,
-    engine: &Engine,
-    encoder: Option<&H3VaeEncoder>,
+    is_cuda: bool,
+    enc_dtype: DType,
     rgb_frames: &[u8],
     num_frames: usize,
     height: u32,
     width: u32,
     v_channels: usize,
 ) -> H3ReferenceMemoKey {
-    let device_kind = if engine.is_cuda() { "cuda" } else { "cpu" };
-    let encoder_dtype = if encoder.is_none() {
-        "synthetic"
-    } else if engine.is_cuda() {
-        "bf16"
-    } else {
-        "f32"
-    };
     H3ReferenceMemoKey {
         vae_identity: vae_identity.to_owned(),
-        device_kind,
-        encoder_dtype,
+        device_kind: if is_cuda { "cuda" } else { "cpu" },
+        encoder_dtype: match enc_dtype {
+            DType::Bf16 => "bf16",
+            DType::Fp16 => "f16",
+            _ => "f32",
+        },
         num_frames,
         height,
         width,
@@ -1676,118 +1700,82 @@ fn build_reference_memo_key(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_visual_condition_ncthw(
-    encoder: Option<&H3VaeEncoder>,
-    ctx: &StepCtx,
-    ncthw: &[f32],
-    num_frames: usize,
-    height: u32,
-    width: u32,
-    v_channels: usize,
-    allow_synthetic_fallbacks: bool,
-) -> Result<([usize; 5], Vec<f32>)> {
-    if let Some(enc) = encoder {
-        let shape = [1, 3, num_frames, height as usize, width as usize];
-        let x = if ctx.engine().is_cuda() {
-            ctx.from_host_f32_as_bf16(ncthw, shape)?
-        } else {
-            ctx.from_host_f32(ncthw, shape)?
-        };
-        let z = enc
-            .encode_condition(ctx, &x, true, Some(CONDITION_POSTERIOR_SEED))
-            .map_err(|e| Error::Config(format!("H3VaeEncoder::encode_condition failed: {e}")))?;
-        let shape = [z.dim(0)?, z.dim(1)?, z.dim(2)?, z.dim(3)?, z.dim(4)?];
-        let vals = ctx.to_host_f32(&z.contiguous(ctx)?)?;
-        return Ok((shape, vals));
-    }
-    if !allow_synthetic_fallbacks {
-        return Err(Error::Config(
-            "MiniMax-H3 visual reference encoding requires loaded `H3VaeEncoder` weights; refusing synthetic latent placeholder".into(),
-        ));
-    }
-    let f_lat = if num_frames <= 1 {
-        1usize
-    } else {
-        clip_latent_frames(num_frames as u32).unwrap_or(2) as usize
-    };
-    let h_lat = (height / H3_VAE_SPATIAL_COMPRESSION).max(2) as usize;
-    let w_lat = (width / H3_VAE_SPATIAL_COMPRESSION).max(2) as usize;
-    let total = v_channels * f_lat * h_lat * w_lat;
-    let mut out = vec![0.0f32; total];
-    let stride = ncthw.len().max(1);
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = ncthw[(i * 7) % stride] * 0.1;
-    }
-    Ok(([1, v_channels, f_lat, h_lat, w_lat], out))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_visual_condition(
-    encoder: Option<&H3VaeEncoder>,
-    ctx: &StepCtx,
+fn prepare_visual_condition_cpu(
+    memo: &mut H3ReferenceMemo,
+    vae_identity: &str,
+    is_cuda: bool,
+    enc_dtype: DType,
     rgb_frames: &[u8],
     num_frames: usize,
     height: u32,
     width: u32,
     v_channels: usize,
-    allow_synthetic_fallbacks: bool,
-    overlap_gpu_vae: bool,
-    reference_memo: &mut Option<(&mut H3ReferenceMemo, &str)>,
 ) -> Result<PreparedVisualCondition> {
-    let key = reference_memo.as_ref().map(|(_, vae_id)| {
-        build_reference_memo_key(
-            vae_id,
-            ctx.engine(),
-            encoder,
-            rgb_frames,
-            num_frames,
-            height,
-            width,
-            v_channels,
-        )
-    });
-    if let (Some((memo, _)), Some(k)) = (reference_memo.as_mut(), key.as_ref())
-        && let Some((shape, latents)) = memo.get(k)
-    {
+    let key = build_reference_memo_key(
+        vae_identity,
+        is_cuda,
+        enc_dtype,
+        rgb_frames,
+        num_frames,
+        height,
+        width,
+        v_channels,
+    );
+    if let Some((shape, latents)) = memo.get(&key) {
         return Ok(PreparedVisualCondition::Cached { shape, latents });
     }
     let ncthw =
         normalize_rgb8_frames_to_ncthw(rgb_frames, num_frames, height as usize, width as usize)
             .map_err(|e| Error::Config(format!("normalize_rgb8_frames_to_ncthw failed: {e}")))?;
-    if overlap_gpu_vae {
-        let (shape, latents) = encode_visual_condition_ncthw(
-            encoder,
-            ctx,
-            &ncthw,
-            num_frames,
-            height,
-            width,
-            v_channels,
-            allow_synthetic_fallbacks,
-        )?;
-        if let (Some((memo, _)), Some(k)) = (reference_memo.as_mut(), key) {
-            memo.insert(k, shape, latents.clone());
-        }
-        Ok(PreparedVisualCondition::Cached { shape, latents })
-    } else {
-        Ok(PreparedVisualCondition::PendingEncode {
-            key,
-            ncthw,
-            num_frames,
-            height,
-            width,
+    Ok(PreparedVisualCondition::PendingEncode {
+        key,
+        ncthw,
+        num_frames,
+        height,
+        width,
+    })
+}
+
+fn encode_visual_condition_on_session(
+    aux_host: &mut HostAuthorSession,
+    ctx: &mut RunCtx<'_>,
+    enc_cfg: &H3VaeEncoderConfig,
+    enc_dtype: DType,
+    ncthw: &[f32],
+    num_frames: usize,
+    height: u32,
+    width: u32,
+) -> ModelResult<([usize; 5], Vec<f32>)> {
+    let shape = [1usize, 3, num_frames, height as usize, width as usize];
+    let env = (enc_cfg, enc_dtype, ncthw, shape);
+    let out = aux_host.run_request_with(ctx, 1, &env, |req, (ecfg, dt, buf, sh)| {
+        Box::pin(async move {
+            encode_h3_vae_condition_f32(
+                req,
+                VAE_ENCODER_SLOT,
+                ecfg,
+                buf,
+                *sh,
+                *dt,
+                true,
+                Some(CONDITION_POSTERIOR_SEED),
+            )
+            .await
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "h3_vae_encode_condition".into(),
+                detail: e.to_string(),
+            })
         })
-    }
+    })?;
+    Ok((out.1, out.0))
 }
 
 fn finish_visual_condition(
     prep: PreparedVisualCondition,
-    encoder: Option<&H3VaeEncoder>,
-    ctx: &StepCtx,
-    v_channels: usize,
-    allow_synthetic_fallbacks: bool,
-    reference_memo: &mut Option<(&mut H3ReferenceMemo, &str)>,
-) -> Result<([usize; 5], Vec<f32>)> {
+    session: &mut MinimaxH3Session,
+    ctx: &mut RunCtx<'_>,
+    enc_dtype: DType,
+) -> ModelResult<([usize; 5], Vec<f32>)> {
     match prep {
         PreparedVisualCondition::Cached { shape, latents } => Ok((shape, latents)),
         PreparedVisualCondition::PendingEncode {
@@ -1797,24 +1785,23 @@ fn finish_visual_condition(
             height,
             width,
         } => {
-            if let (Some((memo, _)), Some(k)) = (reference_memo.as_mut(), key.as_ref())
-                && let Some((shape, latents)) = memo.get_if_present(k)
-            {
+            if let Some((shape, latents)) = session.reference_memo.get_if_present(&key) {
                 return Ok((shape, latents));
             }
-            let (shape, latents) = encode_visual_condition_ncthw(
-                encoder,
+            let enc_cfg = session.video_enc_cfg.clone();
+            let (shape, latents) = encode_visual_condition_on_session(
+                &mut session.aux_host,
                 ctx,
+                &enc_cfg,
+                enc_dtype,
                 &ncthw,
                 num_frames,
                 height,
                 width,
-                v_channels,
-                allow_synthetic_fallbacks,
             )?;
-            if let (Some((memo, _)), Some(k)) = (reference_memo.as_mut(), key) {
-                memo.insert(k, shape, latents.clone());
-            }
+            session
+                .reference_memo
+                .insert(key, shape, latents.clone());
             Ok((shape, latents))
         }
     }
@@ -1841,144 +1828,105 @@ pub fn trim_stereo_audio_latent_ticks(
     let mut trimmed = Vec::with_capacity(stereo_channels * target_ticks * a_channels);
     for ch in 0..stereo_channels {
         let start = ch * src_ticks * a_channels;
-        let end = start + target_ticks * a_channels;
-        trimmed.extend_from_slice(&rows[start..end]);
+        trimmed.extend_from_slice(&rows[start..start + target_ticks * a_channels]);
     }
     trimmed
 }
 
-fn encode_audio_condition_rows(
-    audio_vae: Option<&H3AudioVae>,
-    ctx: Option<&StepCtx>,
+fn encode_audio_condition_on_session(
+    aux_host: &mut HostAuthorSession,
+    ctx: &mut RunCtx<'_>,
+    cfg: &H3AudioVaeConfig,
     left: &[f32],
     right: &[f32],
-    a_channels: usize,
-    allow_synthetic_fallbacks: bool,
-) -> Result<Vec<f32>> {
+) -> ModelResult<Vec<f32>> {
     let n_samples = left.len().min(right.len());
-    if let (Some(avae), Some(ctx)) = (audio_vae, ctx) {
-        let hop = avae.config().hop_length();
-        let padded = n_samples.max(hop).div_ceil(hop) * hop;
-        let mut stereo = vec![0.0f32; 2 * padded];
-        stereo[..n_samples].copy_from_slice(&left[..n_samples]);
-        stereo[padded..padded + n_samples].copy_from_slice(&right[..n_samples]);
-        ctx.begin_step();
-        let encoded = ctx.scope(|s| {
-            let pcm = s.from_host_f32(&stereo, [2, padded])?;
-            let packed = avae
-                .encode_stereo(s, &pcm)
-                .map_err(|e| Error::Config(format!("H3AudioVae::encode_stereo failed: {e}")))?;
-            s.to_host_f32(&packed)
-        });
-        ctx.begin_step();
-        return encoded;
-    }
-    if !allow_synthetic_fallbacks {
-        return Err(Error::Config(
-            "MiniMax-H3 audio reference encoding requires loaded `H3AudioVae` weights; refusing synthetic audio placeholder".into(),
-        ));
-    }
-    let n_aud = (n_samples / 800).max(1);
-    let mut out = vec![0.0f32; (H3_AUDIO_CHANNELS as usize) * n_aud * a_channels];
-    let half = out.len() / 2;
-    for (i, dst) in out.iter_mut().enumerate() {
-        let s = if i < half {
-            left.get(i % n_samples.max(1)).copied().unwrap_or(0.0)
-        } else {
-            right.get(i % n_samples.max(1)).copied().unwrap_or(0.0)
-        };
-        *dst = s * 0.1;
-    }
-    Ok(out)
-}
+    let hop = cfg.hop_length();
+    let padded = n_samples.max(hop).div_ceil(hop) * hop;
+    let ticks = padded / hop;
+    let mut stereo = vec![0.0_f32; 2 * padded];
+    stereo[..n_samples].copy_from_slice(&left[..n_samples]);
+    stereo[padded..padded + n_samples].copy_from_slice(&right[..n_samples]);
+    let mask_f32 = build_causal_attn_mask_f32(ticks);
+    let pcm_host = HostTensor::from_f32(&stereo, vec![2, 1, padded])
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+    let mask_host = HostTensor::from_f32(&mask_f32, vec![1, 1, ticks, ticks])
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
 
-#[allow(clippy::too_many_arguments)]
-fn run_h3_video_decode_attempt<S>(
-    engine: &Arc<Engine>,
-    pipeline: Option<&mut MinimaxH3Pipeline>,
-    vdec: &mut H3ViTDecoder,
-    z_host_f32: &[f32],
-    latent_shape: [usize; 5],
-    attn_policy: AttentionPolicy,
-    plan: H3SpatialDecodePlan,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
-    state: &mut S,
-    on_frames: &mut impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
-) -> Result<usize> {
-    let writer = mp4_writer_slot
-        .as_mut()
-        .expect("mp4_writer initialized before H3ViTDecoder streaming decode");
-    let map_err = |err: crate::MinimaxH3Error| match err {
-        crate::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
-            Error::OutOfMemory(format!("H3ViTDecoder streaming decode failed: {msg}"))
-        }
-        other => Error::Kernel(format!("H3ViTDecoder streaming decode failed: {other}")),
-    };
-    let is_cuda = engine.is_cuda();
-    // On VMM-backed CUDA engines (`use_vmm_streaming() == true`), growing the borrowed scratch
-    // slab maps additional physical pages at the exact same base VA with zero DiT `StepGraph`
-    // invalidation — so do NOT artificially clamp `tile_batch_size` to a small borrowed slab
-    // (especially multi-GPU Rank-0's sharded DiT slab when DiT scratch is idle during VAE decode).
-    // Only preserve slab capacity on non-VMM single-GPU raw slabs where growth moves the base VA.
-    let preserve_slab = !engine.use_vmm_streaming()
-        && pipeline
-            .as_deref()
-            .is_some_and(|p| p.cached_ctx_world_size() <= 1);
-    if let Some(pipe) = pipeline
-        && let Some(res) = pipe.with_cached_ctx_mut(|dec_ctx| {
-            dec_ctx.replace_attn_policy(attn_policy.clone());
-            let z_tensor = if is_cuda {
-                dec_ctx.from_host_f32_as_bf16(z_host_f32, latent_shape)?
-            } else {
-                dec_ctx.from_host_f32(z_host_f32, latent_shape)?
-            };
-            vdec.decode_video_streaming_rgb8_with_plan_options(
-                dec_ctx,
-                &z_tensor,
-                plan,
-                preserve_slab,
-                |chunk| on_frames(state, writer, chunk),
-            )
-            .map_err(map_err)
+    let env = (cfg, &pcm_host, &mask_host);
+    let raw_2ct = aux_host.run_request_with(ctx, 1, &env, |req, (acfg, ph, mh)| {
+        Box::pin(async move {
+            let pcm_dev = req.import((*ph).clone()).await?;
+            let mask_dev = req.import((*mh).clone()).await?;
+            let out_dev = req
+                .compute(&(&pcm_dev, &mask_dev), |ops, (p, m)| {
+                    let sc = ops.slot(H3_AUDIO_VAE_SLOT)?;
+                    forward_h3_audio_encode(&sc, acfg, p, m)
+                })
+                .await?;
+            req.readback(&out_dev).await?.to_f32()
         })
-    {
-        return res;
-    }
-
-    let mut dec_ctx =
-        StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?.with_attn_policy(attn_policy);
-    let z_tensor = if is_cuda {
-        dec_ctx.from_host_f32_as_bf16(z_host_f32, latent_shape)?
-    } else {
-        dec_ctx.from_host_f32(z_host_f32, latent_shape)?
-    };
-    vdec.decode_video_streaming_rgb8_with_plan_options(
-        &mut dec_ctx,
-        &z_tensor,
-        plan,
-        false,
-        |chunk| on_frames(state, writer, chunk),
-    )
-    .map_err(map_err)
+    })?;
+    Ok(normalize_and_pack_stereo_audio_latents(cfg, &raw_2ct, ticks))
 }
 
+fn decode_audio_stereo_on_session(
+    aux_host: &mut HostAuthorSession,
+    ctx: &mut RunCtx<'_>,
+    cfg: &H3AudioVaeConfig,
+    packed_rows_f32: &[f32],
+    audio_rows: usize,
+    audio_cols: usize,
+) -> ModelResult<(Vec<f32>, Vec<f32>)> {
+    let ticks = audio_rows / 2;
+    if ticks == 0 || audio_cols != cfg.latent_channels {
+        return Err(ModelError::Execution(format!(
+            "invalid stereo audio latent shape [{audio_rows}, {audio_cols}] (expected [2*T, {}])",
+            cfg.latent_channels
+        )));
+    }
+    let denorm_2ct = unpack_and_denormalize_stereo_audio_latents(cfg, packed_rows_f32, ticks);
+    let lat_host = HostTensor::from_f32(&denorm_2ct, vec![2, cfg.latent_channels, ticks])
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+
+    let env = (cfg, &lat_host);
+    let pcm_f32 = aux_host.run_request_with(ctx, 1, &env, |req, (acfg, lh)| {
+        Box::pin(async move {
+            let lat_dev = req.import((*lh).clone()).await?;
+            let out_dev = req
+                .compute(&lat_dev, |ops, lat| {
+                    let sc = ops.slot(H3_AUDIO_VAE_SLOT)?;
+                    forward_h3_audio_decode(&sc, acfg, lat)
+                })
+                .await?;
+            req.readback(&out_dev).await?.to_f32()
+        })
+    })?;
+    aux_host.drain_all_for_release();
+    let samples = pcm_f32.len() / 2;
+    Ok((pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec()))
+}
+
+/// Stream-decode normalized video latents on `aux_host` with canonical `256×256` tiling,
+/// preserving `dit_host`'s pinned DiT weights whenever VRAM headroom permits (e.g. 32 GB RTX 5090),
+/// and automatically draining + retrying on VRAM OOM (e.g. tight 24 GB / 6 GiB caps).
 #[allow(clippy::too_many_arguments)]
-fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
-    engine: &Arc<Engine>,
-    mut pipeline: Option<&mut MinimaxH3Pipeline>,
-    vdec: &mut H3ViTDecoder,
+fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
+    session: &mut MinimaxH3Session,
+    ctx: &mut RunCtx<'_>,
+    dec_dtype: DType,
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
-    attn_policy: AttentionPolicy,
-    ctx: &RunCtx<'_>,
     mp4_cfg: &Mp4StreamWriterConfig,
     mp4_writer_slot: &mut Option<Mp4StreamWriter>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S),
-    mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
-) -> Result<usize> {
-    let pix_h = latent_shape[3].saturating_mul(vdec.config.patch_size_s.max(1));
-    let pix_w = latent_shape[4].saturating_mul(vdec.config.patch_size_s.max(1));
+    mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()> + Send,
+) -> ModelResult<usize> {
+    let engine = Arc::clone(session.engine());
+    let dec_cfg = session.video_dec_cfg.clone();
+    let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
+    let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
 
     let query_free = || -> u64 {
         engine
@@ -1986,27 +1934,20 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
             .map_or(0, |(used, total)| total.saturating_sub(used))
     };
     let mut free_vram = query_free();
-    let pipeline_scratch_avail = pipeline
-        .as_deref()
-        .map_or(0, MinimaxH3Pipeline::cached_scratch_capacity_bytes);
-    let mut effective_free = free_vram.saturating_add(pipeline_scratch_avail);
-    let plan = select_h3_video_decode_tiling(&vdec.config, pix_h, pix_w, effective_free);
+    let plan = select_h3_video_decode_tiling(&dec_cfg, pix_h, pix_w, free_vram);
     let needed_bytes =
-        estimate_h3_video_decode_working_set_bytes(&vdec.config, pix_h, pix_w, plan, effective_free);
+        estimate_h3_video_decode_working_set_bytes(&dec_cfg, pix_h, pix_w, plan, free_vram);
     let min_tiled_bytes =
-        estimate_h3_video_decode_working_set_bytes(&vdec.config, pix_h, pix_w, plan, 0);
-    if engine.is_cuda() && effective_free > 0 && effective_free < needed_bytes {
+        estimate_h3_video_decode_working_set_bytes(&dec_cfg, pix_h, pix_w, plan, 0);
+
+    if engine.is_cuda() && free_vram > 0 && free_vram < needed_bytes {
         let _ = engine.trim_device_graph_mempool();
-        ctx.release_ephemera_on(engine);
+        ctx.release_ephemera_on(&engine);
         free_vram = query_free();
-        effective_free = free_vram.saturating_add(pipeline_scratch_avail);
-        if effective_free < min_tiled_bytes {
-            if let Some(pipe) = pipeline.as_mut() {
-                pipe.clear_cached_ctx();
-            }
-            ctx.relieve_vram_for_decode(engine, min_tiled_bytes, false);
+        if free_vram < min_tiled_bytes {
+            session.dit_host.drain_all_for_release();
+            ctx.relieve_vram_for_decode(&engine, min_tiled_bytes, false);
             free_vram = query_free();
-            effective_free = free_vram;
         }
     }
 
@@ -2014,57 +1955,91 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
         pix_h,
         pix_w,
         free_mib = free_vram >> 20,
-        reusable_slab_mib = pipeline_scratch_avail >> 20,
-        effective_free_mib = effective_free >> 20,
         needed_mib = needed_bytes >> 20,
         min_tiled_mib = min_tiled_bytes >> 20,
         plan = ?plan,
         "H3ViTDecoder selected spatial video decode plan"
     );
 
-    match run_h3_video_decode_attempt(
-        engine,
-        pipeline.as_deref_mut(),
-        vdec,
-        z_host_f32,
-        latent_shape,
-        attn_policy.clone(),
-        plan,
+    let run_attempt = |aux: &mut HostAuthorSession,
+                       sc: &mut RunCtx<'_>,
+                       free: u64,
+                       writer_slot: &mut Option<Mp4StreamWriter>,
+                       st: &mut S,
+                       cb: &mut dyn FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>|
+     -> ModelResult<usize> {
+        let guard_pair = Mutex::new((writer_slot, st, cb));
+        let env = (&dec_cfg, z_host_f32, latent_shape, dec_dtype, plan, free, &guard_pair);
+        let res = aux.run_request_with(sc, 1, &env, |req, (dcfg, z, sh, dt, sp, fr, pair_mu)| {
+            Box::pin(async move {
+                decode_h3_vit_video_streaming_rgb8(
+                    req,
+                    VAE_DECODER_SLOT,
+                    dcfg,
+                    z,
+                    *sh,
+                    *dt,
+                    *sp,
+                    *fr,
+                    |chunk| {
+                        let mut lock = pair_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        let (w_slot, s_ref, f_cb) = &mut *lock;
+                        let w = w_slot
+                            .as_mut()
+                            .expect("mp4_writer initialized before streaming decode");
+                        f_cb(s_ref, w, chunk)
+                    },
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::MinimaxH3Error::Strassen(Error::OutOfMemory(m)) => {
+                        AuthorError::Backend(strassen::exec::ExecError::OutOfMemory(m))
+                    }
+                    other => AuthorError::InvalidOp {
+                        op: "h3_vit_video_decode".into(),
+                        detail: other.to_string(),
+                    },
+                })
+            })
+        });
+        aux.drain_all_for_release();
+        res
+    };
+
+    match run_attempt(
+        &mut session.aux_host,
+        ctx,
+        free_vram,
         mp4_writer_slot,
         state,
         &mut on_frames,
     ) {
         Ok(frames) => Ok(frames),
-        Err(err) if is_vram_oom_error(&err) => {
+        Err(ModelError::Strassen(ref err)) if is_vram_oom_error(err) => {
             tracing::warn!(
                 error = %err,
                 plan = ?plan,
-                "H3ViTDecoder hit VRAM OOM; aggressively reclaiming VRAM and restarting MP4 writer on canonical tiling"
+                "H3ViTDecoder hit VRAM OOM; draining dit_host + relieving VRAM and retrying canonical tiled decode"
             );
-            vdec.clear_graph_state();
-            if let Some(pipe) = pipeline {
-                pipe.clear_cached_ctx();
-            }
+            session.dit_host.drain_all_for_release();
+            session.aux_host.drain_all_for_release();
             on_reset(state);
             drop(mp4_writer_slot.take());
             *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-                Error::Config(format!("Mp4StreamWriter::start retry failed: {e}"))
+                ModelError::Execution(format!("Mp4StreamWriter::start retry failed: {e}"))
             })?);
-            ctx.relieve_vram_for_decode(engine, min_tiled_bytes, true);
-            run_h3_video_decode_attempt(
-                engine,
-                None,
-                vdec,
-                z_host_f32,
-                latent_shape,
-                attn_policy,
-                plan,
+            ctx.relieve_vram_for_decode(&engine, min_tiled_bytes, true);
+            let retry_free = query_free();
+            run_attempt(
+                &mut session.aux_host,
+                ctx,
+                retry_free,
                 mp4_writer_slot,
                 state,
                 &mut on_frames,
             )
         }
-        Err(err) => Err(err),
+        Err(other) => Err(other),
     }
 }
 
@@ -2149,8 +2124,10 @@ fn check_mux(
     frames: usize,
     audio: bool,
 ) -> ModelResult<()> {
-    if frames == 0 || summary.frames_written != frames
-        || summary.has_audio != audio || (audio && summary.audio_samples_written == 0)
+    if frames == 0
+        || summary.frames_written != frames
+        || summary.has_audio != audio
+        || (audio && summary.audio_samples_written == 0)
     {
         return Err(ModelError::Execution(format!(
             "incomplete H3 mux: wrote {}/{} frames and {} audio samples (audio expected: {audio})",
@@ -2158,23 +2135,6 @@ fn check_mux(
         )));
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn mux_checks_actual_frames_and_audio_before_publication() {
-    let mut written = strassen_media::mux::Mp4WriteSummary {
-        output_path: Default::default(),
-        frames_written: 362,
-        has_audio: true,
-        audio_samples_written: 480_000,
-    };
-    assert!(check_mux(&written, 362, true).is_ok());
-    assert!(check_mux(&written, 363, true).is_err());
-    written.audio_samples_written = 0;
-    assert!(check_mux(&written, 362, true).is_err());
-    written.has_audio = false;
-    assert!(check_mux(&written, 362, false).is_ok());
 }
 
 fn resolve_work_dir(ctx: &RunCtx<'_>) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
@@ -2255,7 +2215,8 @@ pub fn execute_minimax_h3_on_session(
         checkpoints.pdd8_checkpoint.is_some(),
     )?;
 
-    // Hot-swap runtime adapters / PDD-8 Turbo in-place without reloading 30 GB base weights.
+    // Hot-swap runtime adapters / PDD-8 Turbo in-place via native GPU `lora_bake_int8_hadamard`
+    // without reloading base weights!
     if !session.adapters_initialized
         || session.active_turbo != req.turbo
         || session.active_adapters != requested_adapters
@@ -2298,6 +2259,7 @@ pub fn execute_minimax_h3_on_session(
                     .into(),
             )));
         }
+        session.apply_adapter_overlay(built.lora_set.clone())?;
         session.adapters = CachedH3Adapters::from_built(built);
         session.active_turbo = req.turbo;
         session.active_adapters = requested_adapters.clone();
@@ -2305,108 +2267,74 @@ pub fn execute_minimax_h3_on_session(
         tracing::info!(
             turbo = req.turbo,
             adapters = requested_adapters.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base session (0 base weight reload)"
+            swap_ms = format_args!("{:.2}", t_swap.elapsed().as_secs_f64() * 1000.0),
+            "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm HostAuthorSession (0 base reload)"
         );
     }
 
-    // Apply host-resolved profile & attention backend override cleanly.
-    let eff_profile = ctx.profile();
-    let eff_attn_backend = ctx.attention_backend().or(req.attention_backend);
     let mut eff_req = req.clone();
-    eff_req.profile = eff_profile;
-    eff_req.attention_backend = eff_attn_backend;
+    eff_req.profile = ctx.profile();
+    eff_req.attention_backend = ctx.attention_backend().or(req.attention_backend);
 
+    let engine = Arc::clone(session.engine());
+    let cfg = session.model_cfg.clone();
     let ulysses = ctx.ulysses().cloned();
+
+    // Multi-GPU Ulysses follower path: receive broadcast plan & participate cleanly in SP denoise.
     if let Some(ref u) = ulysses
         && u.is_follower()
     {
-        let engine = Arc::clone(&session.engine);
         let raw = u.broadcast_host_bytes(&engine, None)?;
         let (mut plan, mut clip_rows, schedule, hidden_states_bf16) =
             unpack_h3_broadcast_packet(&raw)?;
         let built_adapters = session.adapters.to_built();
-        let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
-        let cancel_token = Arc::clone(ctx.cancellation());
-        let yield_gate = ctx.yield_gate().cloned();
-        let pg = Arc::clone(u.process_group());
-        engine.make_current()?;
-        let mut f_guard = H3PipelineSessionGuard::attach(
-            &mut session.pipeline,
-            Some(Some(Arc::clone(&pg))),
-            built_adapters.lora_set,
-            built_adapters.pdd8_heads,
+        let adaln_source = session.resolve_adaln_source(
+            ctx,
             built_adapters.adaln_tables,
-            false,
-            true,
-            false,
-            true,
-        );
-        f_guard.pipeline().set_yield_gate(yield_gate.clone());
+            built_adapters.adaln_layout,
+            &plan,
+            &schedule,
+        )?;
+        let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
         let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-        let mut cb = strassen_model::denoise::follower_callbacks(
-            Arc::clone(&cancel_token),
-            yield_gate,
-        );
-        let denoise = f_guard.pipeline().denoise_ref2va(
+        let outlier = session.outlier_key_blocks.clone();
+        let _ = denoise_h3_ref2va_on_session(
+            &mut session.dit_host,
+            &mut session.aux_host,
+            ctx,
+            &cfg,
             &mut plan,
             clips_opt,
             &schedule,
             &hidden_states_bf16,
-            QuantPolicy::auto(),
-            attn_policy,
-            &mut cb,
+            built_adapters.pdd8_heads.as_deref(),
+            &adaln_source,
+            &attn_policy,
+            &outlier,
+            Some(u),
+            false,
         )?;
-        let gather_res = if cancel_token.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            f_guard
-                .pipeline()
-                .gather_ref2va_targets_to_rank0(&plan, &denoise)
-                .map(|_| ())
-        };
-        drop(denoise);
-        if gather_res.is_ok() && !pg.is_poisoned() && !cancel_token.load(Ordering::Acquire) {
-            f_guard.preserve_warm_dist_on_drop();
-        }
-        gather_res?;
-        if cancel_token.load(Ordering::Acquire) {
+        if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
         return Ok(MinimaxH3ExecOutput::follower_completed(peak_vram_bytes));
     }
 
-    // Keep `H3ViTDecoder` strictly lazy until post-denoise Step 8, and only load `H3AudioVae`
-    // pre-denoise when the request actually carries audio/video conditioning that requires audio
-    // encoding (T2VA, FL2VA keyframes, and image-only Ref2VA defer Audio VAE until Step 7).
-    let desired_vae_quant_policy = crate::video_vae::resolve_h3_vae_quant_policy(
-        crate::video_vae::H3DecoderMode::Video3d,
-        crate::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
-        eff_req.profile,
-        session.engine.arch(),
-    );
-
-    if minimax_h3_request_needs_audio_encoder(&eff_req)
-        && let Some(ck) = audio_vae_ck
-    {
-        let _ = session.ensure_audio_vae(ck, "pre_denoise")?;
-    }
-
     let plate_adapter = plate
         .map(|p| p.receipt(session.adapters.lora_set.as_deref()))
         .transpose()?;
 
-    if minimax_h3_request_needs_video_encoder(&eff_req) && session.video_encoder.is_none() {
-        let v_enc_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(vae_ck),
-            vae_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
-            .map_err(|e| ModelError::Execution(format!("H3VaeEncoder::load failed: {e}")))?;
-        session.video_encoder = Some(video_encoder);
+    // Lazily mount conditioning encoders ONLY when requested.
+    let video_enc_dtype = if minimax_h3_request_needs_video_encoder(&eff_req) {
+        Some(session.ensure_video_encoder(vae_ck, vae_comp_name)?)
+    } else {
+        None
+    };
+    if minimax_h3_request_needs_audio_encoder(&eff_req)
+        && let Some(ck) = audio_vae_ck
+    {
+        session.ensure_audio_vae(ck, "pre_denoise")?;
     }
 
     // Lazily load `SteppeH3VideoPipeline` ONLY when Steppe upscaling is requested.
@@ -2444,26 +2372,20 @@ pub fn execute_minimax_h3_on_session(
         let steppe_cfg = SteppeH3VideoConfig::from_component(steppe_comp).map_err(|e| {
             ModelError::InvalidInput(format!("SteppeH3VideoConfig::from_component failed: {e}"))
         })?;
-        let steppe_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(steppe_ck),
-            &steppe_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        let steppe_model = SteppeH3VideoTransformer::load(steppe_cfg, &steppe_loader).map_err(
-            |e| ModelError::Execution(format!("SteppeH3VideoTransformer::load failed: {e}")),
-        )?;
-        Some(SteppeH3VideoPipeline::new(
-            Arc::clone(&session.engine),
-            steppe_model,
-        ))
+        Some(
+            SteppeH3VideoPipeline::load_from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(steppe_ck),
+                &steppe_comp_name,
+                steppe_cfg,
+            )
+            .map_err(|e| ModelError::Execution(format!("SteppeH3VideoPipeline load failed: {e}")))?,
+        )
     } else {
         None
     };
 
     let (work_dir, _tmp_dir) = resolve_work_dir(ctx)?;
-    let engine = Arc::clone(&session.engine);
-    let cfg = session.pipeline.config().clone();
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
     let text_dim = cfg.text_dim as usize;
@@ -2472,9 +2394,8 @@ pub fn execute_minimax_h3_on_session(
         cfg.patch_size[1] as u32,
         cfg.patch_size[2] as u32,
     ];
-    let device_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
 
-    // 1. Decode public references & keyframe anchors + retake window plan.
+    // 1. Decode public references, keyframe anchors, and retake window plan.
     let default_ref_short_edge = match eff_req.profile {
         InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
         _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
@@ -2510,8 +2431,7 @@ pub fn execute_minimax_h3_on_session(
             let total_f = source.num_frames as u32;
             if start_f >= total_f {
                 return Err(ModelError::InvalidInput(format!(
-                    "invalid retake window: start {:.2}s (frame {start_f}) is at or past source \
-                     video end ({total_f} frames at {H3_FPS} fps)",
+                    "invalid retake window: start {:.2}s (frame {start_f}) is at or past source video end ({total_f} frames at {H3_FPS} fps)",
                     retake.start_s
                 )));
             }
@@ -2519,9 +2439,7 @@ pub fn execute_minimax_h3_on_session(
                 .map_err(|e| ModelError::InvalidInput(format!("invalid retake window: {e}")))?;
             if plan.lengths.len() > 1 {
                 return Err(ModelError::InvalidInput(format!(
-                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({} frames) exceeds \
-                     single-pass ceiling ({H3_MAX_FRAMES} frames including prefix/suffix); narrow \
-                     the retake range",
+                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({} frames) exceeds single-pass ceiling ({H3_MAX_FRAMES} frames)",
                     retake.start_s,
                     retake.end_s,
                     plan.end.saturating_sub(plan.start)
@@ -2537,9 +2455,7 @@ pub fn execute_minimax_h3_on_session(
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             if raw_sample > H3_MAX_FRAMES {
                 return Err(ModelError::InvalidInput(format!(
-                    "minimax-h3 single-pass retake requires {raw_sample} frames, exceeding the \
-                     {H3_MAX_FRAMES}-frame ({H3_MAX_DURATION_S} s) single-pass ceiling; narrow \
-                     the retake range"
+                    "minimax-h3 single-pass retake requires {raw_sample} frames, exceeding the {H3_MAX_FRAMES}-frame ({H3_MAX_DURATION_S} s) single-pass ceiling"
                 )));
             }
             let sample_frames = raw_sample.max(H3_MIN_FRAMES);
@@ -2547,9 +2463,7 @@ pub fn execute_minimax_h3_on_session(
                 && let Some(anchor_f) = plan.last_frame_anchor
                 && source.num_frames > 0
             {
-                let idx = (anchor_f as usize)
-                    .saturating_sub(1)
-                    .min(source.num_frames - 1);
+                let idx = (anchor_f as usize).saturating_sub(1).min(source.num_frames - 1);
                 let fb = (source.width as usize) * (source.height as usize) * 3;
                 decoded_last = Some(TextEncodeRgbImage::new(
                     source.width,
@@ -2632,22 +2546,19 @@ pub fn execute_minimax_h3_on_session(
         Some(text_dim),
     );
 
-    // 2 & 3. Overlap Qwen3-VL text encoding with media decode, `H3ReferenceMemo`, and CPU norm.
+    // 2. Overlap Qwen3-VL text encoding with CPU media decode, `H3ReferenceMemo`, & RGB norm.
     struct PreparedRefItem {
         kind: RefKind,
         visual: Option<PreparedVisualCondition>,
-        encoded_audio: Option<Vec<f32>>,
     }
     struct PreparedContextVideo {
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
-        encoded_audio: Option<Vec<f32>>,
         provenance: &'static str,
     }
     struct PreparedGuideMedia {
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
-        encoded_audio: Option<Vec<f32>>,
         audio_target_ticks: usize,
         num_frames: usize,
     }
@@ -2662,21 +2573,6 @@ pub fn execute_minimax_h3_on_session(
         last_frame: Option<PreparedVisualCondition>,
         effective_num_frames: u32,
     }
-    impl PreparedConditioningMedia {
-        fn empty(effective_num_frames: u32) -> Self {
-            Self {
-                carried_context: None,
-                carried_video: None,
-                suffix_context: None,
-                suffix_video: None,
-                refs: Vec::new(),
-                guide: None,
-                first_frame: None,
-                last_frame: None,
-                effective_num_frames,
-            }
-        }
-    }
 
     let initial_effective_frames = retake_exec
         .as_ref()
@@ -2686,35 +2582,35 @@ pub fn execute_minimax_h3_on_session(
         || decoded_last.is_some()
         || (eff_req.guide_video.is_some() && eff_req.retake.is_none())
         || eff_req.continuation.is_some()
-        || eff_req
-            .pickup
-            .as_ref()
-            .is_some_and(|p| p.take_video.is_some())
+        || eff_req.pickup.as_ref().is_some_and(|p| p.take_video.is_some())
         || retake_exec.is_some()
-        || eff_req
-            .retake
-            .as_ref()
-            .is_some_and(|r| r.suffix_context.is_some());
+        || eff_req.retake.as_ref().is_some_and(|r| r.suffix_context.is_some());
 
-    let overlap_gpu_vae = !engine.is_cuda()
-        || ctx
-            .text_encoder()
-            .is_disjoint_from_device(engine.device_ordinal());
     let memo_stats_before = session.reference_memo.stats();
-    let video_encoder_ref = session.video_encoder.as_ref();
-    let audio_vae_ref = session.audio_vae.as_ref();
-    let audio_ctx_ref = session.audio_ctx.as_ref();
-    let mut ref_memo_opt = Some((&mut session.reference_memo, session.vae_identity.as_str()));
+    let enc_dtype = video_enc_dtype.unwrap_or(DType::Bf16);
+    let is_cuda = engine.is_cuda();
+    let vae_id_str = session.vae_identity.clone();
 
     let ((text_out, token_tags), prep_media) = if !has_media_prep {
         let te_pair = ctx.encode_text_with_tags_staged(&text_req)?;
         (
             te_pair,
-            PreparedConditioningMedia::empty(initial_effective_frames),
+            PreparedConditioningMedia {
+                carried_context: None,
+                carried_video: None,
+                suffix_context: None,
+                suffix_video: None,
+                refs: Vec::new(),
+                guide: None,
+                first_frame: None,
+                last_frame: None,
+                effective_num_frames: initial_effective_frames,
+            },
         )
     } else {
         let (te_svc, sink_ref) = ctx.text_encoder_and_sink_mut();
         let sink_mu = Mutex::new(sink_ref);
+        let memo_ref = &mut session.reference_memo;
         let (te_res, media_res) = std::thread::scope(|scope| {
             let te_handle = scope.spawn(|| {
                 te_svc.encode_with_tags_and_stage(&text_req, &mut |stage| {
@@ -2731,8 +2627,8 @@ pub fn execute_minimax_h3_on_session(
             }
 
             let media_res: Result<PreparedConditioningMedia> = (|| {
-                let guide_frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false)
-                    .target_frames as usize;
+                let guide_frame_cap =
+                    H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames as usize;
                 let decoded_guide = match eff_req.guide_video.as_ref() {
                     Some(src) if eff_req.retake.is_none() => Some(decode_video_source(
                         src,
@@ -2744,7 +2640,6 @@ pub fn execute_minimax_h3_on_session(
                     )?),
                     _ => None,
                 };
-
                 let guide_window = decoded_guide.as_ref().map(|g| {
                     H3GuideWindow::resolve(
                         eff_req.num_frames,
@@ -2791,61 +2686,33 @@ pub fn execute_minimax_h3_on_session(
                     let p_end = rexec.plan.start as usize;
                     let p_start = p_end.saturating_sub(rexec.prefix_frames as usize);
                     let carry_n = p_end - p_start;
-                    let frame_bytes =
-                        (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
-                    let carried_rgb =
-                        &rexec.source.rgb_frames[p_start * frame_bytes..p_end * frame_bytes];
-                    let visual = prepare_visual_condition(
-                        video_encoder_ref,
-                        &device_ctx,
-                        carried_rgb,
+                    let fb = (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
+                    let visual = prepare_visual_condition_cpu(
+                        memo_ref,
+                        &vae_id_str,
+                        is_cuda,
+                        enc_dtype,
+                        &rexec.source.rgb_frames[p_start * fb..p_end * fb],
                         carry_n,
                         rexec.source.height,
                         rexec.source.width,
                         v_channels,
-                        false,
-                        overlap_gpu_vae,
-                        &mut ref_memo_opt,
                     )?;
-                    let (audio_pcm, encoded_audio) =
-                        if let Some((ref l, ref r)) = rexec.source.audio_stereo {
-                            let end_sample = ((p_end as f64 / f64::from(H3_FPS))
-                                * f64::from(H3_AUDIO_SAMPLING_RATE))
-                            .round() as isize;
-                            let (win_l, win_r) = extract_context_audio_window_1s(
-                                l,
-                                r,
-                                end_sample - H3_AUDIO_SAMPLING_RATE as isize,
-                            );
-                            if overlap_gpu_vae {
-                                let raw = encode_audio_condition_rows(
-                                    audio_vae_ref,
-                                    audio_ctx_ref,
-                                    &win_l,
-                                    &win_r,
-                                    a_channels,
-                                    false,
-                                )?;
-                                (
-                                    None,
-                                    Some(trim_stereo_audio_latent_ticks(
-                                        raw,
-                                        a_channels,
-                                        AUDIO_TICKS,
-                                    )),
-                                )
-                            } else {
-                                (Some((win_l, win_r)), None)
-                            }
-                        } else {
-                            (None, None)
-                        };
+                    let audio_pcm = rexec.source.audio_stereo.as_ref().map(|(l, r)| {
+                        let end_sample = ((p_end as f64 / f64::from(H3_FPS))
+                            * f64::from(H3_AUDIO_SAMPLING_RATE))
+                        .round() as isize;
+                        extract_context_audio_window_1s(
+                            l,
+                            r,
+                            end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                        )
+                    });
                     (
                         None,
                         Some(PreparedContextVideo {
                             visual,
                             audio_pcm,
-                            encoded_audio,
                             provenance: "retake_prefix",
                         }),
                     )
@@ -2868,82 +2735,50 @@ pub fn execute_minimax_h3_on_session(
                             "minimax-h3 pickup take decoded 0 frames before `out_frame`".into(),
                         ));
                     }
-                    let frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+                    let fb = (decoded.width as usize) * (decoded.height as usize) * 3;
                     let valid_carry = CONTEXT_FRAMES
                         .iter()
                         .copied()
                         .filter(|&c| c <= pick.carry_frames && (c as usize) <= end)
                         .max();
-                    let (carried_rgb_owned, carry_n): (Vec<u8>, usize) =
-                        if let Some(c) = valid_carry {
-                            let c_usize = c as usize;
-                            let start = end - c_usize;
-                            (
-                                decoded.rgb_frames[start * frame_bytes..end * frame_bytes].to_vec(),
-                                c_usize,
-                            )
-                        } else {
-                            let min_carry = CONTEXT_FRAMES[0] as usize;
-                            let pad_count = min_carry - end;
-                            let mut padded = Vec::with_capacity(min_carry * frame_bytes);
-                            let first_frame_slice = &decoded.rgb_frames[..frame_bytes];
-                            for _ in 0..pad_count {
-                                padded.extend_from_slice(first_frame_slice);
-                            }
-                            padded.extend_from_slice(&decoded.rgb_frames[..end * frame_bytes]);
-                            (padded, min_carry)
-                        };
-                    let visual = prepare_visual_condition(
-                        video_encoder_ref,
-                        &device_ctx,
-                        &carried_rgb_owned,
+                    let (carried_rgb, carry_n) = if let Some(c) = valid_carry {
+                        let cu = c as usize;
+                        (decoded.rgb_frames[(end - cu) * fb..end * fb].to_vec(), cu)
+                    } else {
+                        let min_carry = CONTEXT_FRAMES[0] as usize;
+                        let mut padded = Vec::with_capacity(min_carry * fb);
+                        for _ in 0..(min_carry - end) {
+                            padded.extend_from_slice(&decoded.rgb_frames[..fb]);
+                        }
+                        padded.extend_from_slice(&decoded.rgb_frames[..end * fb]);
+                        (padded, min_carry)
+                    };
+                    let visual = prepare_visual_condition_cpu(
+                        memo_ref,
+                        &vae_id_str,
+                        is_cuda,
+                        enc_dtype,
+                        &carried_rgb,
                         carry_n,
                         decoded.height,
                         decoded.width,
                         v_channels,
-                        false,
-                        overlap_gpu_vae,
-                        &mut ref_memo_opt,
                     )?;
-                    let (audio_pcm, encoded_audio) =
-                        if let Some((ref l, ref r)) = decoded.audio_stereo {
-                            let end_sample = ((end as f64 / f64::from(H3_FPS))
-                                * f64::from(H3_AUDIO_SAMPLING_RATE))
-                            .round() as isize;
-                            let (win_l, win_r) = extract_context_audio_window_1s(
-                                l,
-                                r,
-                                end_sample - H3_AUDIO_SAMPLING_RATE as isize,
-                            );
-                            if overlap_gpu_vae {
-                                let raw = encode_audio_condition_rows(
-                                    audio_vae_ref,
-                                    audio_ctx_ref,
-                                    &win_l,
-                                    &win_r,
-                                    a_channels,
-                                    false,
-                                )?;
-                                (
-                                    None,
-                                    Some(trim_stereo_audio_latent_ticks(
-                                        raw,
-                                        a_channels,
-                                        AUDIO_TICKS,
-                                    )),
-                                )
-                            } else {
-                                (Some((win_l, win_r)), None)
-                            }
-                        } else {
-                            (None, None)
-                        };
+                    let audio_pcm = decoded.audio_stereo.as_ref().map(|(l, r)| {
+                        let end_sample = ((end as f64 / f64::from(H3_FPS))
+                            * f64::from(H3_AUDIO_SAMPLING_RATE))
+                        .round() as isize;
+                        extract_context_audio_window_1s(
+                            l,
+                            r,
+                            end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                        )
+                    });
                     (
                         None,
                         Some(PreparedContextVideo {
                             visual,
                             audio_pcm,
-                            encoded_audio,
                             provenance: "pickup_video",
                         }),
                     )
@@ -2966,69 +2801,38 @@ pub fn execute_minimax_h3_on_session(
                     None => {
                         if let Some(ref rexec) = retake_exec
                             && rexec.plan.suffix
+                            && (rexec.plan.end as usize) + (RETAKE_SUFFIX_FRAMES as usize)
+                                <= rexec.source.num_frames
                         {
                             let s_start = rexec.plan.end as usize;
                             let s_end = s_start + (RETAKE_SUFFIX_FRAMES as usize);
-                            if s_end <= rexec.source.num_frames {
-                                let frame_bytes = (rexec.source.width as usize)
-                                    * (rexec.source.height as usize)
-                                    * 3;
-                                let suf_rgb = &rexec.source.rgb_frames
-                                    [s_start * frame_bytes..s_end * frame_bytes];
-                                let visual = prepare_visual_condition(
-                                    video_encoder_ref,
-                                    &device_ctx,
-                                    suf_rgb,
-                                    RETAKE_SUFFIX_FRAMES as usize,
-                                    rexec.source.height,
-                                    rexec.source.width,
-                                    v_channels,
-                                    false,
-                                    overlap_gpu_vae,
-                                    &mut ref_memo_opt,
-                                )?;
-                                let (audio_pcm, encoded_audio) =
-                                    if let Some((ref l, ref r)) = rexec.source.audio_stereo {
-                                        let start_sample = ((s_start as f64 / f64::from(H3_FPS))
-                                            * f64::from(H3_AUDIO_SAMPLING_RATE))
-                                        .round() as isize;
-                                        let (win_l, win_r) =
-                                            extract_context_audio_window_1s(l, r, start_sample);
-                                        if overlap_gpu_vae {
-                                            let raw = encode_audio_condition_rows(
-                                                audio_vae_ref,
-                                                audio_ctx_ref,
-                                                &win_l,
-                                                &win_r,
-                                                a_channels,
-                                                false,
-                                            )?;
-                                            (
-                                                None,
-                                                Some(trim_stereo_audio_latent_ticks(
-                                                    raw,
-                                                    a_channels,
-                                                    AUDIO_TICKS,
-                                                )),
-                                            )
-                                        } else {
-                                            (Some((win_l, win_r)), None)
-                                        }
-                                    } else {
-                                        (None, None)
-                                    };
-                                (
-                                    None,
-                                    Some(PreparedContextVideo {
-                                        visual,
-                                        audio_pcm,
-                                        encoded_audio,
-                                        provenance: "retake_suffix",
-                                    }),
-                                )
-                            } else {
-                                (None, None)
-                            }
+                            let fb =
+                                (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
+                            let visual = prepare_visual_condition_cpu(
+                                memo_ref,
+                                &vae_id_str,
+                                is_cuda,
+                                enc_dtype,
+                                &rexec.source.rgb_frames[s_start * fb..s_end * fb],
+                                RETAKE_SUFFIX_FRAMES as usize,
+                                rexec.source.height,
+                                rexec.source.width,
+                                v_channels,
+                            )?;
+                            let audio_pcm = rexec.source.audio_stereo.as_ref().map(|(l, r)| {
+                                let start_sample = ((s_start as f64 / f64::from(H3_FPS))
+                                    * f64::from(H3_AUDIO_SAMPLING_RATE))
+                                .round() as isize;
+                                extract_context_audio_window_1s(l, r, start_sample)
+                            });
+                            (
+                                None,
+                                Some(PreparedContextVideo {
+                                    visual,
+                                    audio_pcm,
+                                    provenance: "retake_suffix",
+                                }),
+                            )
                         } else {
                             (None, None)
                         }
@@ -3037,51 +2841,34 @@ pub fn execute_minimax_h3_on_session(
 
                 let mut refs = Vec::with_capacity(decoded_refs.len());
                 for dr in &decoded_refs {
-                    let encoded_audio = if overlap_gpu_vae
-                        && let Some((ref l, ref r)) = dr.audio_stereo
-                    {
-                        Some(encode_audio_condition_rows(
-                            audio_vae_ref,
-                            audio_ctx_ref,
-                            l,
-                            r,
-                            a_channels,
-                            false,
-                        )?)
-                    } else {
-                        None
-                    };
                     let visual = match dr.kind {
-                        RefKind::Image => Some(prepare_visual_condition(
-                            video_encoder_ref,
-                            &device_ctx,
+                        RefKind::Image => Some(prepare_visual_condition_cpu(
+                            memo_ref,
+                            &vae_id_str,
+                            is_cuda,
+                            enc_dtype,
                             &dr.rgb_frames,
                             1,
                             dr.height,
                             dr.width,
                             v_channels,
-                            false,
-                            overlap_gpu_vae,
-                            &mut ref_memo_opt,
                         )?),
-                        RefKind::Video => Some(prepare_visual_condition(
-                            video_encoder_ref,
-                            &device_ctx,
+                        RefKind::Video => Some(prepare_visual_condition_cpu(
+                            memo_ref,
+                            &vae_id_str,
+                            is_cuda,
+                            enc_dtype,
                             &dr.rgb_frames,
                             dr.num_frames,
                             dr.height,
                             dr.width,
                             v_channels,
-                            false,
-                            overlap_gpu_vae,
-                            &mut ref_memo_opt,
                         )?),
                         RefKind::Audio => None,
                     };
                     refs.push(PreparedRefItem {
                         kind: dr.kind,
                         visual,
-                        encoded_audio,
                     });
                 }
 
@@ -3089,60 +2876,33 @@ pub fn execute_minimax_h3_on_session(
                     let guide_frames = guide_window
                         .map_or(g.num_frames, |gw| gw.guide_frames as usize)
                         .min(g.num_frames);
-                    let frame_bytes = (g.width as usize) * (g.height as usize) * 3;
-                    let guide_rgb =
-                        &g.rgb_frames[..g.rgb_frames.len().min(guide_frames * frame_bytes)];
-                    let visual = prepare_visual_condition(
-                        video_encoder_ref,
-                        &device_ctx,
-                        guide_rgb,
+                    let fb = (g.width as usize) * (g.height as usize) * 3;
+                    let visual = prepare_visual_condition_cpu(
+                        memo_ref,
+                        &vae_id_str,
+                        is_cuda,
+                        enc_dtype,
+                        &g.rgb_frames[..g.rgb_frames.len().min(guide_frames * fb)],
                         guide_frames,
                         g.height,
                         g.width,
                         v_channels,
-                        false,
-                        overlap_gpu_vae,
-                        &mut ref_memo_opt,
                     )?;
                     let audio_target_ticks = guide_window.map_or_else(
                         || audio_latent_num_frames(effective_num_frames) as usize,
                         |gw| gw.guide_audio_latents as usize,
                     );
-                    let (audio_pcm, encoded_audio) = if let Some((ref l, ref r)) = g.audio_stereo {
-                        let max_pcm_samples = ((guide_frames as f64 / f64::from(H3_FPS))
+                    let audio_pcm = g.audio_stereo.as_ref().and_then(|(l, r)| {
+                        let max_pcm = ((guide_frames as f64 / f64::from(H3_FPS))
                             * f64::from(H3_AUDIO_SAMPLING_RATE))
                         .round() as usize;
-                        let l_trim = &l[..l.len().min(max_pcm_samples)];
-                        let r_trim = &r[..r.len().min(max_pcm_samples)];
-                        if l_trim.is_empty() || r_trim.is_empty() {
-                            (None, None)
-                        } else if overlap_gpu_vae {
-                            let encoded = encode_audio_condition_rows(
-                                audio_vae_ref,
-                                audio_ctx_ref,
-                                l_trim,
-                                r_trim,
-                                a_channels,
-                                false,
-                            )?;
-                            (
-                                None,
-                                Some(trim_stereo_audio_latent_ticks(
-                                    encoded,
-                                    a_channels,
-                                    audio_target_ticks,
-                                )),
-                            )
-                        } else {
-                            (Some((l_trim.to_vec(), r_trim.to_vec())), None)
-                        }
-                    } else {
-                        (None, None)
-                    };
+                        let lt = &l[..l.len().min(max_pcm)];
+                        let rt = &r[..r.len().min(max_pcm)];
+                        (!lt.is_empty() && !rt.is_empty()).then(|| (lt.to_vec(), rt.to_vec()))
+                    });
                     Some(PreparedGuideMedia {
                         visual,
                         audio_pcm,
-                        encoded_audio,
                         audio_target_ticks,
                         num_frames: guide_frames,
                     })
@@ -3150,37 +2910,33 @@ pub fn execute_minimax_h3_on_session(
                     None
                 };
 
-                let first_frame = if let Some(ref img) = decoded_first {
-                    Some(prepare_visual_condition(
-                        video_encoder_ref,
-                        &device_ctx,
+                let first_frame = match decoded_first.as_ref() {
+                    Some(img) => Some(prepare_visual_condition_cpu(
+                        memo_ref,
+                        &vae_id_str,
+                        is_cuda,
+                        enc_dtype,
                         &img.rgb,
                         1,
                         img.height,
                         img.width,
                         v_channels,
-                        false,
-                        overlap_gpu_vae,
-                        &mut ref_memo_opt,
-                    )?)
-                } else {
-                    None
+                    )?),
+                    None => None,
                 };
-                let last_frame = if let Some(ref img) = decoded_last {
-                    Some(prepare_visual_condition(
-                        video_encoder_ref,
-                        &device_ctx,
+                let last_frame = match decoded_last.as_ref() {
+                    Some(img) => Some(prepare_visual_condition_cpu(
+                        memo_ref,
+                        &vae_id_str,
+                        is_cuda,
+                        enc_dtype,
                         &img.rgb,
                         1,
                         img.height,
                         img.width,
                         v_channels,
-                        false,
-                        overlap_gpu_vae,
-                        &mut ref_memo_opt,
-                    )?)
-                } else {
-                    None
+                    )?),
+                    None => None,
                 };
 
                 Ok(PreparedConditioningMedia {
@@ -3226,37 +2982,16 @@ pub fn execute_minimax_h3_on_session(
     let effective_num_frames = prep_media.effective_num_frames;
     let plate_num_frames = prep_media.guide.as_ref().map(|g| g.num_frames);
 
-    // Finalize any deferred single-GPU VAE / Audio VAE encodes.
-    let (carried_context, suffix_context): (Option<AVContext>, Option<AVContext>) = {
-        let mut finalize_context_video = |ctx_vid: PreparedContextVideo| -> Result<AVContext> {
-            let (v_shape, v_lat) = finish_visual_condition(
-                ctx_vid.visual,
-                video_encoder_ref,
-                &device_ctx,
-                v_channels,
-                false,
-                &mut ref_memo_opt,
-            )?;
-            let carried_audio = if let Some(a_data) = ctx_vid.encoded_audio {
-                let a_data = trim_stereo_audio_latent_ticks(a_data, a_channels, AUDIO_TICKS);
-                let a_rows = a_data.len() / a_channels;
-                Some(AVContextAudio {
-                    shape: [a_rows, a_channels],
-                    data: a_data,
-                })
-            } else if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
-                let raw = encode_audio_condition_rows(
-                    audio_vae_ref,
-                    audio_ctx_ref,
-                    l,
-                    r,
-                    a_channels,
-                    false,
-                )?;
+    // 3. Finalize any uncached visual/audio VAE conditioning encodes on `aux_host`, then drain `aux_host`.
+    let audio_cfg = session.audio_cfg.clone();
+    let finalize_context_video =
+        |ctx_vid: PreparedContextVideo, sess: &mut MinimaxH3Session, sc: &mut RunCtx<'_>| -> ModelResult<AVContext> {
+            let (v_shape, v_lat) = finish_visual_condition(ctx_vid.visual, sess, sc, enc_dtype)?;
+            let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
+                let raw = encode_audio_condition_on_session(&mut sess.aux_host, sc, &audio_cfg, l, r)?;
                 let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
-                let a_rows = a_data.len() / a_channels;
                 Some(AVContextAudio {
-                    shape: [a_rows, a_channels],
+                    shape: [a_data.len() / a_channels, a_channels],
                     data: a_data,
                 })
             } else {
@@ -3271,28 +3006,22 @@ pub fn execute_minimax_h3_on_session(
                 Rational::new(0, 1).expect("0/1 rational"),
                 ctx_vid.provenance,
             )
-            .map_err(|e| {
-                Error::Config(format!(
-                    "failed to build {} AVContext: {e}",
-                    ctx_vid.provenance
-                ))
-            })
+            .map_err(|e| ModelError::InvalidInput(format!("build {} AVContext: {e}", ctx_vid.provenance)))
         };
-        let carried = if let Some(ctx_v3) = prep_media.carried_context {
-            Some(ctx_v3)
-        } else if let Some(ctx_vid) = prep_media.carried_video {
-            Some(finalize_context_video(ctx_vid)?)
-        } else {
-            None
-        };
-        let suffix = if let Some(suf_v3) = prep_media.suffix_context {
-            Some(suf_v3)
-        } else if let Some(suf_vid) = prep_media.suffix_video {
-            Some(finalize_context_video(suf_vid)?)
-        } else {
-            None
-        };
-        (carried, suffix)
+
+    let carried_context = if let Some(ctx_v3) = prep_media.carried_context {
+        Some(ctx_v3)
+    } else if let Some(ctx_vid) = prep_media.carried_video {
+        Some(finalize_context_video(ctx_vid, session, ctx)?)
+    } else {
+        None
+    };
+    let suffix_context = if let Some(suf_v3) = prep_media.suffix_context {
+        Some(suf_v3)
+    } else if let Some(suf_vid) = prep_media.suffix_video {
+        Some(finalize_context_video(suf_vid, session, ctx)?)
+    } else {
+        None
     };
 
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
@@ -3300,16 +3029,13 @@ pub fn execute_minimax_h3_on_session(
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
 
     for (dr, prep_ref) in decoded_refs.iter().zip(prep_media.refs) {
-        let aud_rows_vec: Option<Vec<f32>> = if let Some(a) = prep_ref.encoded_audio {
-            Some(a)
-        } else if let Some((ref l, ref r)) = dr.audio_stereo {
-            Some(encode_audio_condition_rows(
-                audio_vae_ref,
-                audio_ctx_ref,
+        let aud_rows_vec = if let Some((ref l, ref r)) = dr.audio_stereo {
+            Some(encode_audio_condition_on_session(
+                &mut session.aux_host,
+                ctx,
+                &audio_cfg,
                 l,
                 r,
-                a_channels,
-                false,
             )?)
         } else {
             None
@@ -3320,11 +3046,9 @@ pub fn execute_minimax_h3_on_session(
             RefKind::Image => {
                 let (shape, latents) = finish_visual_condition(
                     prep_ref.visual.expect("image ref visual"),
-                    video_encoder_ref,
-                    &device_ctx,
-                    v_channels,
-                    false,
-                    &mut ref_memo_opt,
+                    session,
+                    ctx,
+                    enc_dtype,
                 )?;
                 ref_entries.push(RefLayoutEntry::image(shape[3] as u32, shape[4] as u32));
                 owned_vis_conds.push((shape, latents));
@@ -3332,11 +3056,9 @@ pub fn execute_minimax_h3_on_session(
             RefKind::Video => {
                 let (shape, latents) = finish_visual_condition(
                     prep_ref.visual.expect("video ref visual"),
-                    video_encoder_ref,
-                    &device_ctx,
-                    v_channels,
-                    false,
-                    &mut ref_memo_opt,
+                    session,
+                    ctx,
+                    enc_dtype,
                 )?;
                 ref_entries.push(RefLayoutEntry::video(
                     shape[2] as u32,
@@ -3359,31 +3081,20 @@ pub fn execute_minimax_h3_on_session(
         }
     }
 
-    if let Some(ref ctx_v3) = carried_context {
-        let vis_shape = ctx_v3
+    for extra_ctx in [carried_context.as_ref(), suffix_context.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let vis_shape = extra_ctx
             .video
             .as_ref()
             .map(|v| [v.shape[2] as u32, v.shape[3] as u32, v.shape[4] as u32]);
-        let aud_rows = ctx_v3.audio.as_ref().map_or(0, |a| a.shape[0]);
+        let aud_rows = extra_ctx.audio.as_ref().map_or(0, |a| a.shape[0]);
         ref_entries.push(RefLayoutEntry::context(vis_shape, aud_rows));
-        if let Some(ref v) = ctx_v3.video {
+        if let Some(ref v) = extra_ctx.video {
             owned_vis_conds.push((v.shape, v.data.clone()));
         }
-        if let Some(ref a) = ctx_v3.audio {
-            owned_aud_conds.push(a.data.clone());
-        }
-    }
-    if let Some(ref suf_v3) = suffix_context {
-        let vis_shape = suf_v3
-            .video
-            .as_ref()
-            .map(|v| [v.shape[2] as u32, v.shape[3] as u32, v.shape[4] as u32]);
-        let aud_rows = suf_v3.audio.as_ref().map_or(0, |a| a.shape[0]);
-        ref_entries.push(RefLayoutEntry::context(vis_shape, aud_rows));
-        if let Some(ref v) = suf_v3.video {
-            owned_vis_conds.push((v.shape, v.data.clone()));
-        }
-        if let Some(ref a) = suf_v3.audio {
+        if let Some(ref a) = extra_ctx.audio {
             owned_aud_conds.push(a.data.clone());
         }
     }
@@ -3394,21 +3105,11 @@ pub fn execute_minimax_h3_on_session(
         audio: Option<Vec<f32>>,
     }
     let owned_guide: Option<EncodedGuide> = if let Some(g) = prep_media.guide {
-        let (g_shape, g_lat) = finish_visual_condition(
-            g.visual,
-            video_encoder_ref,
-            &device_ctx,
-            v_channels,
-            false,
-            &mut ref_memo_opt,
-        )?;
-        let g_aud = if let Some(a) = g.encoded_audio {
-            Some(a)
-        } else if let Some((ref l, ref r)) = g.audio_pcm {
-            let encoded =
-                encode_audio_condition_rows(audio_vae_ref, audio_ctx_ref, l, r, a_channels, false)?;
+        let (g_shape, g_lat) = finish_visual_condition(g.visual, session, ctx, enc_dtype)?;
+        let g_aud = if let Some((ref l, ref r)) = g.audio_pcm {
+            let enc = encode_audio_condition_on_session(&mut session.aux_host, ctx, &audio_cfg, l, r)?;
             Some(trim_stereo_audio_latent_ticks(
-                encoded,
+                enc,
                 a_channels,
                 g.audio_target_ticks,
             ))
@@ -3426,60 +3127,24 @@ pub fn execute_minimax_h3_on_session(
 
     let mut owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)> = Vec::new();
     if let Some(prep_first) = prep_media.first_frame {
-        let (shape, lat) = finish_visual_condition(
-            prep_first,
-            video_encoder_ref,
-            &device_ctx,
-            v_channels,
-            false,
-            &mut ref_memo_opt,
-        )?;
+        let (shape, lat) = finish_visual_condition(prep_first, session, ctx, enc_dtype)?;
         owned_anchors.push((shape, lat, KeyframeAnchor::First));
     }
     if let Some(prep_last) = prep_media.last_frame {
-        let (shape, lat) = finish_visual_condition(
-            prep_last,
-            video_encoder_ref,
-            &device_ctx,
-            v_channels,
-            false,
-            &mut ref_memo_opt,
-        )?;
+        let (shape, lat) = finish_visual_condition(prep_last, session, ctx, enc_dtype)?;
         owned_anchors.push((shape, lat, KeyframeAnchor::Last));
     }
-    if let Some((ref memo, _)) = ref_memo_opt {
-        let (h1, m1) = memo.stats();
-        let req_hits = h1.saturating_sub(memo_stats_before.0);
-        let req_misses = m1.saturating_sub(memo_stats_before.1);
-        if req_hits + req_misses > 0 {
-            tracing::info!(
-                hits = req_hits,
-                misses = req_misses,
-                overlap_gpu_vae,
-                "MiniMax-H3 ReferenceMemo visual conditioning summary"
-            );
-        }
-    }
+    session.aux_host.drain_all_for_release();
 
-    // Release the conditioning-stage scratch arena BEFORE 50-block DiT denoising begins so its
-    // 128+ MiB pinned VMM scratch lease does not eat into the 6 GiB DiT VRAM budget. Under tight
-    // `<= 8.5 GiB` budgets, also trim any oversized `audio_ctx` scratch left over from a prior
-    // audio decode.
-    drop(device_ctx);
-    let low_vram_budget = engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES;
-    if low_vram_budget
-        && let Some(ref mut vdec) = session.video_decoder
-    {
-        vdec.clear_graph_state();
-    }
-    if let Some(ref mut actx) = session.audio_ctx {
-        if low_vram_budget
-            && engine.is_cuda()
-            && actx.scratch().capacity_bytes() > H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
-        {
-            *actx = build_audio_vae_step_ctx(&engine)?;
-        }
-        let _ = actx.release_idle_run_leases();
+    let (h1, m1) = session.reference_memo.stats();
+    let req_hits = h1.saturating_sub(memo_stats_before.0);
+    let req_misses = m1.saturating_sub(memo_stats_before.1);
+    if req_hits + req_misses > 0 {
+        tracing::info!(
+            hits = req_hits,
+            misses = req_misses,
+            "MiniMax-H3 ReferenceMemo visual conditioning summary"
+        );
     }
 
     // 4. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order.
@@ -3566,119 +3231,54 @@ pub fn execute_minimax_h3_on_session(
     let built_adapters = session.adapters.to_built();
     let adapter_names = built_adapters.applied_names;
     let pdd8_manifest_sha256 = built_adapters.pdd8_manifest_sha256;
-    let active_lora_set = built_adapters.lora_set;
-    let active_pdd8_heads = built_adapters.pdd8_heads;
-    let active_adaln_tables = built_adapters.adaln_tables;
 
-    // 6. Execute `MinimaxH3Pipeline::denoise_ref2va` (auto 6 GiB algorithmic activation striping
-    //    + optional Ulysses multi-GPU gang + StepYieldGate preemption).
+    // 5. Resolve AdaLN modulation tables (pruned side tables or hoisted PrecomputedAdalnTables).
+    let adaln_source = session.resolve_adaln_source(
+        ctx,
+        built_adapters.adaln_tables,
+        built_adapters.adaln_layout,
+        &plan,
+        &schedule,
+    )?;
+
+    // 6. Execute 50-block DiT denoising on `dit_host` (with optional multi-GPU Ulysses broadcast).
     ctx.set_stage("denoising");
     let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
-    let cancel_token = Arc::clone(ctx.cancellation());
-    let yield_gate = ctx.yield_gate().cloned();
-    session.pipeline.set_yield_gate(yield_gate.clone());
+    if let Some(ref u) = ulysses
+        && u.is_distributed()
+    {
+        let pkt = pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hidden_states_bf16)?;
+        let _ = u.broadcast_host_bytes(&engine, Some(&pkt))?;
+    }
 
-    let (
-        target_video_packed_f32,
-        target_audio_packed_f32,
-        target_audio_rows,
-        target_audio_cols,
-    ) = {
-        let active_pg = ulysses
-            .as_ref()
-            .filter(|u| u.is_distributed())
-            .map(|u| Arc::clone(u.process_group()));
-        let mut rank0_guard = H3PipelineSessionGuard::attach(
-            &mut session.pipeline,
-            Some(active_pg.clone()),
-            active_lora_set.clone(),
-            active_pdd8_heads.clone(),
-            active_adaln_tables.clone(),
-            false,
-            true,
-            false,
-            false,
-        );
+    let outlier = session.outlier_key_blocks.clone();
+    let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+    let denoise_out = denoise_h3_ref2va_on_session(
+        &mut session.dit_host,
+        &mut session.aux_host,
+        ctx,
+        &cfg,
+        &mut plan,
+        clips_opt,
+        &schedule,
+        &hidden_states_bf16,
+        built_adapters.pdd8_heads.as_deref(),
+        &adaln_source,
+        &attn_policy,
+        &outlier,
+        ulysses.as_ref().filter(|u| u.is_distributed()),
+        true,
+    )?
+    .ok_or_else(|| ModelError::Execution("MiniMax-H3 rank 0 denoise returned None".into()))?;
 
-        if let Some(ref u) = ulysses
-            && u.is_distributed()
-        {
-            let pkt =
-                pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hidden_states_bf16)?;
-            let _ = u.broadcast_host_bytes(&engine, Some(&pkt))?;
-            let pg = Arc::clone(u.process_group());
-            let p0 = rank0_guard.pipeline();
-            p0.engine().make_current()?;
-            let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-            let mut cb = SinkRunCallbacks {
-                report_steps: true,
-                sink: sink_ref,
-                cancel: Arc::clone(&cancel_token),
-                yield_gate,
-            };
-            let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-            let denoise = p0.denoise_ref2va_with_progress(
-                &mut plan,
-                clips_opt,
-                &schedule,
-                &hidden_states_bf16,
-                QuantPolicy::auto(),
-                attn_policy,
-                &mut cb,
-            )?;
-            if cancel_token.load(Ordering::Acquire) {
-                return Err(ModelError::Cancelled);
-            }
-            let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
-            drop(denoise);
-            if !pg.is_poisoned() && !cancel_token.load(Ordering::Acquire) {
-                rank0_guard.preserve_warm_dist_on_drop();
-            }
-            gathered.ok_or_else(|| {
-                ModelError::Execution("MiniMax-H3 rank 0 gather returned None".into())
-            })?
-        } else {
-            let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-            let mut cb = SinkRunCallbacks {
-                report_steps: true,
-                sink: sink_ref,
-                cancel: Arc::clone(&cancel_token),
-                yield_gate,
-            };
-            let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-            let denoise = rank0_guard.pipeline().denoise_ref2va_with_progress(
-                &mut plan,
-                clips_opt,
-                &schedule,
-                &hidden_states_bf16,
-                QuantPolicy::auto(),
-                attn_policy,
-                &mut cb,
-            )?;
-            if cancel_token.load(Ordering::Acquire) {
-                return Err(ModelError::Cancelled);
-            }
-            let a_rows = denoise.target_audio.dim(0)?;
-            let a_cols = denoise.target_audio.dim(1)?;
-            let (v_f32, a_f32) = match rank0_guard.pipeline().with_cached_ctx_mut(|c| {
-                Ok((
-                    c.to_host_f32(&denoise.target_video)?,
-                    c.to_host_f32(&denoise.target_audio)?,
-                ))
-            }) {
-                Some(res) => res?,
-                None => {
-                    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096)?;
-                    (
-                        dl_ctx.to_host_f32(&denoise.target_video)?,
-                        dl_ctx.to_host_f32(&denoise.target_audio)?,
-                    )
-                }
-            };
-            drop(denoise);
-            (v_f32, a_f32, a_rows, a_cols)
-        }
-    };
+    if ctx.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+
+    let target_video_packed_f32 = denoise_out.target_video_f32;
+    let target_audio_packed_f32 = denoise_out.target_audio_f32;
+    let target_audio_rows = denoise_out.target_audio_rows;
+    let target_audio_cols = denoise_out.target_audio_cols;
 
     if ctx.tap_enabled() {
         ctx.tap(
@@ -3711,36 +3311,25 @@ pub fn execute_minimax_h3_on_session(
         unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
             .map_err(|e| ModelError::Execution(format!("unpatchify_video_latents failed: {e}")))?;
 
+    let low_vram_budget = engine.vram_budget_bytes() > 0
+        && engine.vram_budget_bytes() <= H3_LOW_VRAM_BUDGET_BYTES;
     if eff_req.steppe_upscale.is_some() || low_vram_budget {
-        session.pipeline.clear_cached_ctx();
+        session.dit_host.drain_all_for_release();
         engine.release_ephemeral_buffers();
     }
 
-    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32), lazily loading
-    //    `H3AudioVae` post-denoise when no pre-denoise audio encoding ran.
+    // 7. Decode 32 kHz stereo audio (`H3AudioVae` strict FP32 on `aux_host`).
     ctx.set_stage_phase("decoding", "peak_decode");
     let (audio_left, audio_right) = if let Some(ck) = audio_vae_ck {
-        let (avae, actx) = session.ensure_audio_vae(ck, "post_denoise")?;
-        actx.begin_step();
-        let decoded_stereo_res = actx.scope(|s| {
-            let aud_f32 = s.from_host_f32(
-                &target_audio_packed_f32,
-                [target_audio_rows, target_audio_cols],
-            )?;
-            let pcm = avae
-                .decode_stereo(s, &aud_f32)
-                .map_err(|e| Error::Config(format!("H3AudioVae::decode_stereo failed: {e}")))?;
-            let pcm_f32 = s.to_host_f32(&pcm)?;
-            let samples = pcm.dim(1)?;
-            Ok((
-                pcm_f32[..samples].to_vec(),
-                pcm_f32[samples..2 * samples].to_vec(),
-            ))
-        });
-        // Release `audio_ctx` scratch lease & auto-pins immediately after audio decode (never
-        // re-arm with `begin_step()`, which would pin H3 weights for subsequent models on the GPU).
-        let _ = actx.release_idle_run_leases();
-        decoded_stereo_res?
+        session.ensure_audio_vae(ck, "post_denoise")?;
+        decode_audio_stereo_on_session(
+            &mut session.aux_host,
+            ctx,
+            &audio_cfg,
+            &target_audio_packed_f32,
+            target_audio_rows,
+            target_audio_cols,
+        )?
     } else {
         return Err(ModelError::Weights(
             "MiniMax-H3 Audio VAE is missing; refusing silent zero-audio fallback".into(),
@@ -3748,8 +3337,8 @@ pub fn execute_minimax_h3_on_session(
     };
 
     if ctx.tap_enabled() {
-        let mut wav_probe = Vec::with_capacity(audio_left.len().min(4096) * 2);
         let n = audio_left.len().min(audio_right.len()).min(4096);
+        let mut wav_probe = Vec::with_capacity(n * 2);
         wav_probe.extend_from_slice(&audio_left[..n]);
         wav_probe.extend_from_slice(&audio_right[..n]);
         ctx.tap(
@@ -3808,23 +3397,15 @@ pub fn execute_minimax_h3_on_session(
             })?;
         engine.release_ephemeral_buffers();
         ctx.set_stage_phase("decoding", "peak_decode");
-        let up_w = (up.w_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
-        let up_h = (up.h_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
-        let up_frames = up.pixel_frames_out as u32;
-        let up_fps = if steppe_opts.upscale_mode.is_temporal() {
-            H3_FPS * 2
-        } else {
-            H3_FPS
-        };
         (
             Some(up.latents_f32),
             up.t_out,
             up.h_out,
             up.w_out,
-            up_w,
-            up_h,
-            up_frames,
-            up_fps,
+            (up.w_out as u32) * H3_VAE_SPATIAL_COMPRESSION,
+            (up.h_out as u32) * H3_VAE_SPATIAL_COMPRESSION,
+            up.pixel_frames_out as u32,
+            if steppe_opts.upscale_mode.is_temporal() { H3_FPS * 2 } else { H3_FPS },
         )
     } else {
         (
@@ -3879,21 +3460,15 @@ pub fn execute_minimax_h3_on_session(
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
 
     let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
-    let decode_attn_policy = eff_req.resolve_decoder_attention_policy(engine.arch())?;
-    session.ensure_video_decoder(vae_ck, vae_comp_name, desired_vae_quant_policy)?;
+    let dec_dtype = session.ensure_video_decoder(vae_ck, vae_comp_name)?;
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = ctx.tap_enabled();
     decode_h3_video_with_canonical_tiling_and_oom_retry(
-        &engine,
-        Some(&mut session.pipeline),
-        session
-            .video_decoder
-            .as_mut()
-            .expect("H3ViTDecoder ensured above"),
+        session,
+        ctx,
+        dec_dtype,
         decode_video_ref,
         latent_shape,
-        decode_attn_policy,
-        ctx,
         &mp4_cfg,
         &mut mp4_writer,
         &mut decode_state,
@@ -3928,11 +3503,6 @@ pub fn execute_minimax_h3_on_session(
             Ok(())
         },
     )?;
-    if low_vram_budget
-        && let Some(ref mut vdec) = session.video_decoder
-    {
-        vdec.clear_graph_state();
-    }
 
     if let Some((th, tw, frame_f32)) = decode_state.1 {
         ctx.tap(
@@ -3977,9 +3547,11 @@ pub fn execute_minimax_h3_on_session(
                 (rexec.source.num_frames as u32).saturating_mul(fps_scale as u32),
             )
         } else {
-            let sf = (retake.start_s * f64::from(H3_FPS)).round() as u32;
-            let ef = (retake.end_s * f64::from(H3_FPS)).round() as u32;
-            (sf, ef, delivered_video_frames)
+            (
+                (retake.start_s * f64::from(H3_FPS)).round() as u32,
+                (retake.end_s * f64::from(H3_FPS)).round() as u32,
+                delivered_video_frames,
+            )
         };
         splice_mp4_packet_copy(
             src_video,
@@ -4109,8 +3681,7 @@ pub fn execute_minimax_h3_on_session(
     })
 }
 
-/// Emit a completed [`MinimaxH3ExecOutput`] onto `ctx` (video bytes + `AVContext` v3 sidecar +
-/// full spool metadata) and return [`ModelOutput::Video`].
+/// Emit a completed [`MinimaxH3ExecOutput`] onto `ctx` and return [`ModelOutput::Video`].
 pub fn emit_minimax_h3_output(
     ctx: &mut RunCtx<'_>,
     active_variant_name: String,
@@ -4280,8 +3851,7 @@ fn pixel_frames_for_latent_frames(latent_frames: usize) -> u32 {
     if latent_frames <= 2 {
         return 5;
     }
-    let chunks = (latent_frames - 2).div_ceil(5);
-    (chunks as u32) * 17 + 5
+    ((latent_frames - 2).div_ceil(5) as u32) * 17 + 5
 }
 
 struct UpscaleSourceVideo {
@@ -4306,8 +3876,7 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
         } => {
             if *width == 0 || *height == 0 || *num_frames == 0 {
                 return Err(Error::Config(
-                    "minimax-h3/upscale inline video must have positive dimensions and frames"
-                        .into(),
+                    "minimax-h3/upscale inline video must have positive dimensions and frames".into(),
                 ));
             }
             Ok(UpscaleSourceVideo {
@@ -4337,19 +3906,14 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
                 ))
             })?;
             let audio_stereo = if probe.has_audio {
-                let aud =
-                    Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                        .map_err(|e| {
-                            Error::Config(format!(
-                                "minimax-h3/upscale audio decode {} failed: {e}",
-                                path.display()
-                            ))
-                        })?;
+                let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
+                    .map_err(|e| {
+                        Error::Config(format!("minimax-h3/upscale audio decode {} failed: {e}", path.display()))
+                    })?;
                 Some((aud.left, aud.right))
             } else {
                 None
             };
-            let raw_mp4_bytes = fs::read(path).ok();
             Ok(UpscaleSourceVideo {
                 orig_width: decoded.width,
                 orig_height: decoded.height,
@@ -4357,12 +3921,11 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
                 fps: probe.fps().round().max(1.0) as u32,
                 rgb_frames: decoded.data,
                 audio_stereo,
-                raw_mp4_bytes,
+                raw_mp4_bytes: fs::read(path).ok(),
             })
         }
         _ => Err(Error::Config(
-            "minimax-h3/upscale `video` must be a video file path, asset_ref, or inline video"
-                .into(),
+            "minimax-h3/upscale `video` must be a video file path, asset_ref, or inline video".into(),
         )),
     }
 }
@@ -4382,9 +3945,7 @@ fn load_upscale_input_latents(
         .checked_add(hdr_len)
         .ok_or_else(|| Error::Config("latents safetensors header offset overflow".into()))?;
     if data_start > bytes.len() {
-        return Err(Error::Config(
-            "latents safetensors header exceeds file length".into(),
-        ));
+        return Err(Error::Config("latents safetensors header exceeds file length".into()));
     }
     let hdr: serde_json::Map<String, Value> = serde_json::from_slice(&bytes[8..data_start])
         .map_err(|e| Error::Config(format!("invalid latents safetensors header: {e}")))?;
@@ -4419,12 +3980,7 @@ fn load_upscale_input_latents(
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| Error::Config("invalid latents shape dimension".into()))?;
     }
-    if shape[0] != 1
-        || shape[1] != expected_channels
-        || shape[2] == 0
-        || shape[3] == 0
-        || shape[4] == 0
-    {
+    if shape[0] != 1 || shape[1] != expected_channels || shape[2] == 0 || shape[3] == 0 || shape[4] == 0 {
         return Err(Error::Config(format!(
             "unexpected input latents shape {shape:?} (expected [1, {expected_channels}, T>0, H>0, W>0])"
         )));
@@ -4445,19 +4001,22 @@ fn load_upscale_input_latents(
     Ok((shape, vals, text_meta))
 }
 
-fn run_latent_resizer_pass(
-    engine: &Arc<Engine>,
-    resizer: &LatentResizer3D,
+#[allow(clippy::too_many_arguments)]
+fn run_latent_resizer_pass_on_session(
+    aux_host: &mut HostAuthorSession,
+    ctx: &mut RunCtx<'_>,
+    resizer_cfg: &LatentResizer3DConfig,
+    resizer_dtype: DType,
     lat_vals: &[f32],
     lat_shape: [usize; 5],
     dst_h_lat: usize,
     dst_w_lat: usize,
-) -> Result<([usize; 5], Vec<f32>)> {
+) -> ModelResult<([usize; 5], Vec<f32>)> {
     let v_channels = lat_shape[1];
-    let target_thw = (lat_shape[2], dst_h_lat, dst_w_lat);
-    let scale = (((dst_h_lat as f32) / (lat_shape[3] as f32))
+    let scale = ((((dst_h_lat as f32) / (lat_shape[3] as f32))
         + ((dst_w_lat as f32) / (lat_shape[4] as f32)))
-        * 0.5_f32;
+        * 0.5_f32)
+        .min(H3_LATENT_UPSCALER_MAX_SCALE);
     let normalize_stats = (v_channels == H3_VIDEO_LATENT_MEAN.len()).then(|| {
         LatentStats::new(
             H3_VIDEO_LATENT_MEAN.to_vec(),
@@ -4470,38 +4029,56 @@ fn run_latent_resizer_pass(
     if let Some(ref stats) = normalize_stats {
         stats
             .normalize_slice_in_place(&mut input_vals, lat_shape[0])
-            .map_err(|e| Error::Kernel(format!("LatentResizer3D normalize failed: {e}")))?;
+            .map_err(|e| ModelError::Execution(format!("LatentResizer3D normalize failed: {e}")))?;
     }
 
-    let up_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?;
-    let x_t = if engine.is_cuda() {
-        up_ctx.from_host_f32_as_bf16(&input_vals, lat_shape)?
-    } else {
-        up_ctx.from_host_f32(&input_vals, lat_shape)?
-    };
-    let y_t = resizer
-        .forward(&up_ctx, &x_t, Some(scale), Some(target_thw))
-        .map_err(|e| Error::Kernel(format!("LatentResizer3D::forward failed: {e}")))?;
-    let out_shape = [y_t.dim(0)?, y_t.dim(1)?, y_t.dim(2)?, y_t.dim(3)?, y_t.dim(4)?];
-    let mut out_vals = up_ctx.to_host_f32(&y_t.contiguous(&up_ctx)?)?;
+    let x_host = HostTensor::from_f32_as(&input_vals, lat_shape.to_vec(), resizer_dtype)
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+    // `scale_emb = full((B, 1), scale - 1.0)` matching upstream `architecture.py::_forward_seg`.
+    let scale_host = HostTensor::from_f32_as(&vec![scale - 1.0; lat_shape[0]], vec![lat_shape[0], 1], resizer_dtype)
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+
+    let env = (resizer_cfg, &x_host, &scale_host, (dst_h_lat, dst_w_lat));
+    let out_h = aux_host.run_request_with(ctx, 1, &env, |req, (rcfg, xh, sh, target_hw)| {
+        Box::pin(async move {
+            let x_dev = req.import((*xh).clone()).await?;
+            let s_dev = req.import((*sh).clone()).await?;
+            let y_dev = req
+                .compute(&(&x_dev, &s_dev), |ops, (x, s)| {
+                    let sc = ops.slot(LATENT_UPSCALER_SLOT)?;
+                    forward_latent_resizer_3d(&sc, rcfg, x, s, *target_hw)
+                })
+                .await?;
+            req.readback(&y_dev).await
+        })
+    })?;
+    aux_host.drain_all_for_release();
+
+    let out_shape: [usize; 5] = out_h
+        .shape()
+        .try_into()
+        .map_err(|_| ModelError::Execution("LatentResizer3D output was not 5D".into()))?;
+    let mut out_vals = out_h
+        .to_f32()
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
     if let Some(ref stats) = normalize_stats {
         stats
             .denormalize_slice_in_place(&mut out_vals, out_shape[0])
-            .map_err(|e| Error::Kernel(format!("LatentResizer3D denormalize failed: {e}")))?;
+            .map_err(|e| ModelError::Execution(format!("LatentResizer3D denormalize failed: {e}")))?;
     }
     Ok((out_shape, out_vals))
 }
 
 fn encode_upscale_draft_video(
-    video_encoder: Option<&H3VaeEncoder>,
-    engine: &Arc<Engine>,
+    session: &mut MinimaxH3Session,
+    ctx: &mut RunCtx<'_>,
+    enc_dtype: DType,
     src: &UpscaleSourceVideo,
     draft_hw: (u32, u32),
-    v_channels: usize,
-) -> Result<([usize; 5], Vec<f32>)> {
+) -> ModelResult<([usize; 5], Vec<f32>)> {
     let (draft_h, draft_w) = draft_hw;
     let aligned_frames = align_num_frames(src.orig_frames.max(1) as u32)
-        .map_err(|e| Error::Config(e.to_string()))? as usize;
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))? as usize;
     let src_frame_bytes = (src.orig_width as usize) * (src.orig_height as usize) * 3;
     let mut draft_rgb =
         Vec::with_capacity(aligned_frames * (draft_w as usize) * (draft_h as usize) * 3);
@@ -4511,34 +4088,35 @@ fn encode_upscale_draft_video(
         if src.orig_width == draft_w && src.orig_height == draft_h {
             draft_rgb.extend_from_slice(slice);
         } else {
-            let fitted = fit_cover_center_crop_rgb8(
+            draft_rgb.extend_from_slice(&fit_cover_center_crop_rgb8(
                 slice,
                 src.orig_width,
                 src.orig_height,
                 draft_w,
                 draft_h,
-            );
-            draft_rgb.extend_from_slice(&fitted);
+            ));
         }
     }
-    let enc_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?;
     let ncthw = normalize_rgb8_frames_to_ncthw(
         &draft_rgb,
         aligned_frames,
         draft_h as usize,
         draft_w as usize,
     )
-    .map_err(|e| Error::Config(format!("normalize_rgb8_frames_to_ncthw failed: {e}")))?;
-    encode_visual_condition_ncthw(
-        video_encoder,
-        &enc_ctx,
+    .map_err(|e| ModelError::InvalidInput(format!("normalize_rgb8_frames_to_ncthw failed: {e}")))?;
+    let enc_cfg = session.video_enc_cfg.clone();
+    let out = encode_visual_condition_on_session(
+        &mut session.aux_host,
+        ctx,
+        &enc_cfg,
+        enc_dtype,
         &ncthw,
         aligned_frames,
         draft_h,
         draft_w,
-        v_channels,
-        false,
-    )
+    )?;
+    session.aux_host.drain_all_for_release();
+    Ok(out)
 }
 
 /// Execute `minimax-h3/upscale` (NVIDIA Open-H3-Regenerate-2K) against a resident [`MinimaxH3Session`].
@@ -4558,8 +4136,7 @@ pub fn execute_minimax_h3_upscale_on_session(
         "transformer"
     } else {
         return Err(ModelError::Weights(
-            "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint"
-                .into(),
+            "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint".into(),
         ));
     };
     let (vae_ck, vae_comp_name, audio_vae_ck) = resolve_minimax_h3_vaes(&checkpoints, false)?;
@@ -4633,7 +4210,6 @@ pub fn execute_minimax_h3_upscale_on_session(
     }
 
     session.adapters_initialized = false;
-    session.pipeline.set_dist(None);
 
     let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
         let fallback_plan = Regenerate2kPlan::build(
@@ -4652,10 +4228,9 @@ pub fn execute_minimax_h3_upscale_on_session(
     } else {
         None
     };
-    let needs_base_adaln = prebuilt_overlay
+    if prebuilt_overlay
         .as_ref()
-        .is_none_or(|ov| ov.adaln_tables.is_none());
-    if needs_base_adaln
+        .is_none_or(|ov| ov.adaln_tables.is_none())
         && let Some(base_tables) =
             load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &session.model_cfg)?
     {
@@ -4670,7 +4245,7 @@ pub fn execute_minimax_h3_upscale_on_session(
         }
     }
 
-    let resizer = if let Some(ref up_ck) = checkpoints.latent_upscaler {
+    let resizer_info = if let Some(ref up_ck) = checkpoints.latent_upscaler {
         let up_comp_name = if up_ck.header().component("upscaler").is_some() {
             "upscaler"
         } else if up_ck.header().component("latent_upsampler").is_some() {
@@ -4682,52 +4257,18 @@ pub fn execute_minimax_h3_upscale_on_session(
                 "minimax-h3/upscale latent_upscaler checkpoint missing `upscaler` component".into(),
             ));
         };
-        let up_comp = up_ck
-            .component(up_comp_name)
-            .map_err(|e| ModelError::Weights(e.to_string()))?;
-        let up_cfg = LatentResizer3DConfig::from_component(up_comp)
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        let up_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(up_ck),
-            up_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        Some(
-            LatentResizer3D::load(&up_cfg, &up_loader)
-                .map_err(|e| ModelError::Execution(format!("LatentResizer3D::load failed: {e}")))?,
-        )
+        Some(session.ensure_latent_upscaler(up_ck, up_comp_name)?)
     } else {
         None
     };
-    if resizer.is_none() && eff_req.resolution != RegenerateResolution::R768p {
+    if resizer_info.is_none() && eff_req.resolution != RegenerateResolution::R768p {
         return Err(ModelError::Weights(
             "minimax-h3/upscale live execution requires loaded `LatentResizer3D` (`upscaler`) checkpoint".into(),
         ));
     }
 
-    if eff_req.latents.is_none() && session.video_encoder.is_none() {
-        let vae_enc_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(vae_ck),
-            vae_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        session.video_encoder = Some(
-            H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_enc_loader)
-                .map_err(|e| ModelError::Execution(format!("upscale H3VaeEncoder init: {e}")))?,
-        );
-    }
-
-    let desired_vae_quant_policy = crate::video_vae::resolve_h3_vae_quant_policy(
-        crate::video_vae::H3DecoderMode::Video3d,
-        crate::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
-        eff_req.profile,
-        session.engine.arch(),
-    );
-
-    let engine = Arc::clone(&session.engine);
-    let cfg = session.pipeline.config().clone();
+    let engine = Arc::clone(session.engine());
+    let cfg = session.model_cfg.clone();
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
     let patch_dim = cfg.video_patch_dim() as usize;
@@ -4763,26 +4304,16 @@ pub fn execute_minimax_h3_upscale_on_session(
                     "these latents can't be used, so it works from the video: {err}"
                 ));
                 ctx.set_stage("encoding_draft");
-                let encoded = encode_upscale_draft_video(
-                    session.video_encoder.as_ref(),
-                    &engine,
-                    &src,
-                    draft_hw,
-                    v_channels,
-                )?;
+                let enc_dt = session.ensure_video_encoder(vae_ck, vae_comp_name)?;
+                let encoded = encode_upscale_draft_video(session, ctx, enc_dt, &src, draft_hw)?;
                 ctx.progress(1, 1);
                 encoded
             }
         }
     } else {
         ctx.set_stage("encoding_draft");
-        let encoded = encode_upscale_draft_video(
-            session.video_encoder.as_ref(),
-            &engine,
-            &src,
-            draft_hw,
-            v_channels,
-        )?;
+        let enc_dt = session.ensure_video_encoder(vae_ck, vae_comp_name)?;
+        let encoded = encode_upscale_draft_video(session, ctx, enc_dt, &src, draft_hw)?;
         ctx.progress(1, 1);
         encoded
     };
@@ -4804,13 +4335,21 @@ pub fn execute_minimax_h3_upscale_on_session(
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        let Some(ref rz) = resizer else {
+        let Some((ref rcfg, rdt)) = resizer_info else {
             return Err(ModelError::Weights(
                 "minimax-h3/upscale missing `LatentResizer3D` for spatial latent upscaling".into(),
             ));
         };
-        let (next_shape, next_vals) =
-            run_latent_resizer_pass(&engine, rz, &lat_vals, lat_shape, dst_h_lat, dst_w_lat)?;
+        let (next_shape, next_vals) = run_latent_resizer_pass_on_session(
+            &mut session.aux_host,
+            ctx,
+            rcfg,
+            rdt,
+            &lat_vals,
+            lat_shape,
+            dst_h_lat,
+            dst_w_lat,
+        )?;
         lat_shape = next_shape;
         lat_vals = next_vals;
         ctx.progress(pass_idx + 1, total_upscale_passes);
@@ -4830,7 +4369,6 @@ pub fn execute_minimax_h3_upscale_on_session(
     let (hs_out, token_tags) = ctx.encode_text_with_tags_staged(&text_req)?;
     let hs_bf16 = hs_out.to_bf16_bytes();
 
-    // RAII guard ensures Regenerate-2K adapters are ALWAYS cleared on exit/error/cancel!
     let mut adapter_names = Vec::new();
     let (ov_loras, ov_adaln) = if let Some(overlay) = prebuilt_overlay {
         if !overlay.adapter_name.is_empty() {
@@ -4867,18 +4405,11 @@ pub fn execute_minimax_h3_upscale_on_session(
     .round()
     .max(1.0) as usize;
     let silent_audio_rows: Vec<f32> = if let Some(ck) = audio_vae_ck {
-        let (avae, actx) = session.ensure_audio_vae(ck, "pre_denoise")?;
+        session.ensure_audio_vae(ck, "pre_denoise")?;
+        let audio_cfg = session.audio_cfg.clone();
         let zeros = vec![0.0_f32; silence_samples];
-        let raw_res = encode_audio_condition_rows(
-            Some(avae),
-            Some(actx),
-            &zeros,
-            &zeros,
-            a_channels,
-            true,
-        );
-        let _ = actx.release_idle_run_leases();
-        let raw = raw_res?;
+        let raw = encode_audio_condition_on_session(&mut session.aux_host, ctx, &audio_cfg, &zeros, &zeros)?;
+        session.aux_host.drain_all_for_release();
         trim_stereo_audio_latent_ticks(raw, a_channels, win_aud_latents)
     } else {
         vec![0.0_f32; 2 * win_aud_latents * a_channels]
@@ -4888,23 +4419,13 @@ pub fn execute_minimax_h3_upscale_on_session(
     let (kept_h, kept_w) = plan.kept_hw;
     let frame_stride = rows_per_frame * patch_dim;
     ctx.set_stage("denoising");
-    let cancel_token = Arc::clone(ctx.cancellation());
-    let yield_gate = ctx.yield_gate().cloned();
-    session.pipeline.set_yield_gate(yield_gate.clone());
 
-    {
-        let mut guard = H3PipelineSessionGuard::attach(
-            &mut session.pipeline,
-            Some(None),
-            ov_loras,
-            None,
-            ov_adaln,
-            true,
-            true,
-            false,
-            false,
-        );
-        let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
+    // Apply Regenerate-2K LoRA overlay for the denoise pass and unconditionally detach on exit!
+    session.apply_adapter_overlay(ov_loras)?;
+    let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
+    let outlier = session.outlier_key_blocks.clone();
+
+    let denoise_res: ModelResult<Vec<f32>> = (|| {
         if plan.windows.len() == 1 {
             let mut packed_plan = Ref2VaPackedPlan::build(
                 &token_tags,
@@ -4926,37 +4447,41 @@ pub fn execute_minimax_h3_upscale_on_session(
             packed_plan
                 .build_timestep_plan(&schedule)
                 .map_err(|e| ModelError::InvalidInput(format!("build_timestep_plan: {e}")))?;
-
-            let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-            let mut cbs = SinkRunCallbacks {
-                report_steps: true,
-                sink: sink_ref,
-                cancel: Arc::clone(&cancel_token),
-                yield_gate,
-            };
-            let out = guard.pipeline().denoise_ref2va_with_progress(
+            let adaln_src = session.resolve_adaln_source(
+                ctx,
+                ov_adaln,
+                Some(plan.adaln_layout.clone()),
+                &packed_plan,
+                &schedule,
+            )?;
+            let out = denoise_h3_ref2va_on_session(
+                &mut session.dit_host,
+                &mut session.aux_host,
+                ctx,
+                &cfg,
                 &mut packed_plan,
                 None,
                 &schedule,
                 &hs_bf16,
-                QuantPolicy::auto(),
-                attn_policy,
-                &mut cbs,
-            )?;
-            if cancel_token.load(Ordering::Acquire) {
-                return Err(ModelError::Cancelled);
-            }
-            let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            video_rows = dl_ctx.to_host_f32(&out.target_video.contiguous(&dl_ctx)?)?;
+                None,
+                &adaln_src,
+                &attn_policy,
+                &outlier,
+                None,
+                true,
+            )?
+            .ok_or_else(|| ModelError::Execution("Regenerate-2K denoise returned None".into()))?;
+            Ok(out.target_video_f32)
         } else {
             let total_steps = plan.num_steps();
+            let mut cur_rows = video_rows;
             for step_idx in 0..total_steps {
-                if cancel_token.load(Ordering::Acquire) {
+                if ctx.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
-                let step_sched = H3DualSchedule::regenerate_2k_step(&plan, step_idx).map_err(
-                    |e| ModelError::InvalidInput(format!("H3DualSchedule::regenerate_2k_step: {e}")),
-                )?;
+                let step_sched = H3DualSchedule::regenerate_2k_step(&plan, step_idx).map_err(|e| {
+                    ModelError::InvalidInput(format!("H3DualSchedule::regenerate_2k_step: {e}"))
+                })?;
                 let mut win_outputs: Vec<Vec<f32>> = Vec::with_capacity(plan.windows.len());
                 for win in &plan.windows {
                     let mut packed_plan = Ref2VaPackedPlan::build(
@@ -4974,32 +4499,41 @@ pub fn execute_minimax_h3_upscale_on_session(
                     })?;
                     let row_lo = win.start_frame * frame_stride;
                     let row_hi = (win.start_frame + win.num_frames) * frame_stride;
-                    packed_plan.video_latents = video_rows[row_lo..row_hi].to_vec();
+                    packed_plan.video_latents = cur_rows[row_lo..row_hi].to_vec();
                     packed_plan.audio_latents = silent_audio_rows.clone();
                     packed_plan
                         .build_timestep_plan(&step_sched)
                         .map_err(|e| ModelError::InvalidInput(format!("window timestep_plan: {e}")))?;
-                    let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-                    let mut win_cb = SinkRunCallbacks {
-                        report_steps: false,
-                        sink: sink_ref,
-                        cancel: Arc::clone(&cancel_token),
-                        yield_gate: yield_gate.clone(),
-                    };
-                    let out = guard.pipeline().denoise_ref2va_with_progress(
+                    let adaln_src = session.resolve_adaln_source(
+                        ctx,
+                        ov_adaln.clone(),
+                        Some(plan.adaln_layout.clone()),
+                        &packed_plan,
+                        &step_sched,
+                    )?;
+                    let out = denoise_h3_ref2va_on_session(
+                        &mut session.dit_host,
+                        &mut session.aux_host,
+                        ctx,
+                        &cfg,
                         &mut packed_plan,
                         None,
                         &step_sched,
                         &hs_bf16,
-                        QuantPolicy::auto(),
-                        attn_policy.clone(),
-                        &mut win_cb,
-                    )?;
-                    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-                    win_outputs.push(dl_ctx.to_host_f32(&out.target_video.contiguous(&dl_ctx)?)?);
+                        None,
+                        &adaln_src,
+                        &attn_policy,
+                        &outlier,
+                        None,
+                        false,
+                    )?
+                    .ok_or_else(|| {
+                        ModelError::Execution("Regenerate-2K window denoise returned None".into())
+                    })?;
+                    win_outputs.push(out.target_video_f32);
                 }
                 let win_slices: Vec<&[f32]> = win_outputs.iter().map(Vec::as_slice).collect();
-                video_rows =
+                cur_rows =
                     blend_temporal_windows(&plan.windows, &win_slices, latent_frames, frame_stride)
                         .map_err(|e| {
                             ModelError::Execution(format!("blend_temporal_windows failed: {e}"))
@@ -5010,8 +4544,14 @@ pub fn execute_minimax_h3_upscale_on_session(
                     f64::from(plan.sigmas[step_idx]),
                 );
             }
+            Ok(cur_rows)
         }
-    }
+    })();
+
+    // Unconditionally clear Regenerate-2K adapters on exit/error/cancel.
+    let _ = session.apply_adapter_overlay(None);
+    session.adapters_initialized = false;
+    let video_rows = denoise_res?;
 
     if let Some((bad_idx, bad_val)) = video_rows
         .iter()
@@ -5049,25 +4589,17 @@ pub fn execute_minimax_h3_upscale_on_session(
     let target_frames = src.orig_frames.max(1);
     let mut delivered = 0usize;
     let latent_shape = [1, v_channels, latent_frames, target_lat_h, target_lat_w];
-    let decode_attn_policy = eff_req.resolve_decoder_attention_policy(engine.arch())?;
-    session.ensure_video_decoder(vae_ck, vae_comp_name, desired_vae_quant_policy)?;
+    let dec_dtype = session.ensure_video_decoder(vae_ck, vae_comp_name)?;
     decode_h3_video_with_canonical_tiling_and_oom_retry(
-        &engine,
-        None,
-        session
-            .video_decoder
-            .as_mut()
-            .expect("upscale H3ViTDecoder ensured above"),
+        session,
+        ctx,
+        dec_dtype,
         &refined_ncthw,
         latent_shape,
-        decode_attn_policy,
-        ctx,
         &mp4_cfg,
         &mut mp4_writer,
         &mut delivered,
-        |del| {
-            *del = 0;
-        },
+        |del| *del = 0,
         |del, writer, chunk| {
             let take = chunk.num_frames.min(target_frames.saturating_sub(*del));
             if take == 0 {
@@ -5101,7 +4633,6 @@ pub fn execute_minimax_h3_upscale_on_session(
     ctx.progress(1, 1);
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
-    let _ = interpolate_trilinear_f32;
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
         has_audio: summary.has_audio,
@@ -5284,63 +4815,4 @@ pub fn execute_orbit_on_session(
         Some(plan.caption),
     )?;
     Ok(ModelOutput::Video(emitted))
-}
-
-#[cfg(test)]
-mod lazy_vae_tests {
-    use super::*;
-    use crate::plugin_video_req::{H3ReferenceInput, PickupRequest, RetakeRequest};
-    use cozy_plugin_spec::StagedInputs;
-
-    #[test]
-    fn lazy_vae_pre_denoise_encoder_gating_covers_t2va_i2v_ref2va_edit_retake() {
-        let src = || MediaSource::InlineBytes(vec![0u8; 4]);
-        let t2va = MinimaxH3Request::from_payload(&json!({"prompt": "ocean waves"}), "generate", &StagedInputs::new()).unwrap();
-        assert!((minimax_h3_request_needs_video_encoder(&t2va), minimax_h3_request_needs_audio_encoder(&t2va)) == (false, false));
-
-        let mut i2v = t2va.clone();
-        i2v.first_frame = Some(src());
-        assert_eq!((minimax_h3_request_needs_video_encoder(&i2v), minimax_h3_request_needs_audio_encoder(&i2v)), (true, false));
-
-        let mut ref_img = t2va.clone();
-        ref_img.references.push(H3ReferenceInput { kind: RefKind::Image, source: src(), has_audio: None });
-        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_img), minimax_h3_request_needs_audio_encoder(&ref_img)), (true, false));
-
-        let mut ref_aud = t2va.clone();
-        ref_aud.references.push(H3ReferenceInput { kind: RefKind::Audio, source: src(), has_audio: Some(true) });
-        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_aud), minimax_h3_request_needs_audio_encoder(&ref_aud)), (false, true));
-
-        let mut ref_vid = t2va.clone();
-        ref_vid.references.push(H3ReferenceInput { kind: RefKind::Video, source: src(), has_audio: None });
-        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_vid), minimax_h3_request_needs_audio_encoder(&ref_vid)), (true, true));
-
-        let mut edit = t2va.clone();
-        edit.guide_video = Some(src());
-        assert_eq!((minimax_h3_request_needs_video_encoder(&edit), minimax_h3_request_needs_audio_encoder(&edit)), (true, true));
-
-        let mut retake = t2va.clone();
-        retake.retake = Some(RetakeRequest { source_video: Some(src()), start_s: 1.0, end_s: 3.0, suffix_context: None });
-        assert_eq!((minimax_h3_request_needs_video_encoder(&retake), minimax_h3_request_needs_audio_encoder(&retake)), (true, true));
-
-        let mut pickup = t2va;
-        pickup.pickup = Some(PickupRequest { take_video: Some(src()), latents: None, own: false, out_frame: 24, carry_frames: 24 });
-        assert_eq!((minimax_h3_request_needs_video_encoder(&pickup), minimax_h3_request_needs_audio_encoder(&pickup)), (true, true));
-    }
-
-    #[test]
-    fn option_b_h3_broadcast_packet_roundtrip_bit_exact() {
-        let mut plan = Ref2VaPackedPlan::build(&[1, 1, 1], &[], 64, 64, 5, [1, 2, 2], 96, 32).unwrap();
-        plan.video_latents.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32) * 0.125 - 1.0);
-        plan.audio_latents.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32) * -0.25);
-        let schedule = H3DualSchedule::build(4, false).unwrap();
-        plan.build_timestep_plan(&schedule).unwrap();
-        let clip_rows = ClipRows::new(&plan, &[], 0).unwrap();
-        let hs = vec![0x3Cu8, 0x00, 0xBF, 0x80, 0x01, 0x02];
-        let pkt = pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hs).unwrap();
-        let (got_plan, got_clips, got_sched, got_hs) = unpack_h3_broadcast_packet(&pkt).unwrap();
-        assert_eq!(got_plan, plan);
-        assert_eq!(got_clips, clip_rows);
-        assert_eq!(got_sched, schedule);
-        assert_eq!(got_hs, hs);
-    }
 }

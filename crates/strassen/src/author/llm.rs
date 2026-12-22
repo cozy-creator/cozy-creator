@@ -683,6 +683,9 @@ impl<'g> Kv<'g> {
         let prec_override = match p.approx {
             Approx::Exact => Some(PrecisionReq::exact_dense()),
             Approx::MayApproximate { .. } => None,
+            Approx::Int8Dense | Approx::SolBlockSparse { .. } => {
+                Some(PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8))
+            }
         };
         match (cache, kv) {
             (Cache::Shared(src), None) => {

@@ -7587,6 +7587,107 @@ impl ProcessGroup {
         }
     }
 
+    /// Gather uneven (possibly zero-length) host byte shards from every rank onto `root` via
+    /// [`Self::gather_bytes_ragged`], returning `Ok(Some(concatenated))` on `root` and `Ok(None)`
+    /// on follower ranks. Zero-cost clone when `world_size == 1`.
+    pub fn gather_host_bytes_ragged(
+        &self,
+        engine: &Arc<Engine>,
+        local_bytes: &[u8],
+        rank_byte_counts: &[usize],
+        root: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if rank_byte_counts.len() != self.world_size {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged rank_byte_counts len ({}) != world_size ({})",
+                rank_byte_counts.len(),
+                self.world_size
+            )));
+        }
+        if root >= self.world_size {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged root ({root}) >= world_size ({})",
+                self.world_size
+            )));
+        }
+        if rank_byte_counts[self.rank] != local_bytes.len() {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged rank {} local_bytes ({}) != rank_byte_counts[{}] ({})",
+                self.rank,
+                local_bytes.len(),
+                self.rank,
+                rank_byte_counts[self.rank]
+            )));
+        }
+        if self.world_size == 1 {
+            return Ok(Some(local_bytes.to_vec()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(cuda) = engine.cuda_inner() else {
+                return Err(Error::Unsupported(
+                    "ProcessGroup::gather_host_bytes_ragged with world_size > 1 requires a CUDA Engine"
+                        .into(),
+                ));
+            };
+            let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+            let _protect = cuda.varena_owner.protect_reclaim();
+            let total_bytes: usize = rank_byte_counts
+                .iter()
+                .try_fold(0usize, |acc, &b| acc.checked_add(b))
+                .ok_or_else(|| Error::Config("gather_host_bytes_ragged total byte overflow".into()))?;
+            if total_bytes == 0 {
+                return Ok((self.rank == root).then(Vec::new));
+            }
+            let send_buf = if !local_bytes.is_empty() {
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    local_bytes.len().max(256),
+                    cuda.compute_stream,
+                )?;
+                buf.upload_sync(local_bytes, cuda.compute_stream)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let recv_buf = if self.rank == root {
+                Some(DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    total_bytes.max(256),
+                    cuda.compute_stream,
+                )?)
+            } else {
+                None
+            };
+            self.gather_bytes_ragged(
+                engine,
+                send_buf.as_ref().map(DeviceBuf::ptr),
+                local_bytes.len(),
+                rank_byte_counts,
+                recv_buf.as_ref().map(DeviceBuf::ptr),
+                root,
+            )?;
+            if let Some(ref recv) = recv_buf {
+                let mut out = vec![0u8; total_bytes];
+                recv.download_sync(&mut out, cuda.compute_stream)?;
+                Ok(Some(out))
+            } else {
+                cuda.driver.synchronize_stream(cuda.compute_stream)?;
+                Ok(None)
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = engine;
+            Err(Error::Unsupported(format!(
+                "ProcessGroup::gather_host_bytes_ragged with world_size={} requires --features cuda",
+                self.world_size
+            )))
+        }
+    }
+
     /// Reference pure-Rust uneven ragged sequence gather (handles uneven row counts and zero-row
     /// ranks identically to the CUDA P2P `gather_bytes_ragged` implementation).
     pub fn gather_bytes_ragged_cpu(

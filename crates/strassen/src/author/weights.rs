@@ -1310,6 +1310,24 @@ impl CheckpointWeightStore {
         .slice_dim0(index)
     }
 
+    /// Read a dense float weight tensor from `slot:key` decoded into host `Vec<f32>`.
+    pub fn read_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
+        let meta = self.resolve(slot, key)?;
+        let dt = match meta.encoding {
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::Bf16 => DType::Bf16,
+            WeightEncoding::F16 => DType::Fp16,
+            other => {
+                return Err(AuthorError::InvalidOp {
+                    op: "CheckpointWeightStore::read_f32".into(),
+                    detail: format!("non-dense '{slot}:{key}' ({other})"),
+                });
+            }
+        };
+        let bytes = self.load_weight_bytes(slot, key)?;
+        decode_f32_slice(&bytes, dt)
+    }
+
     pub fn set_adapters(&self, overlay: impl Into<AdapterOverlay>) -> AuthorResult<u64> {
         let ov = overlay.into();
         self.set_adapter_stack(if ov.is_empty() {
@@ -2797,6 +2815,45 @@ fn collect_op_weights<'a>(
             if let Some(b) = bias {
                 out.push((b, vec![*out_channels]));
             }
+        }
+        OpKind::Conv1d {
+            in_channels,
+            out_channels,
+            kernel,
+            groups,
+            weight,
+            bias,
+            ..
+        } => {
+            out.push((weight, vec![*out_channels, in_channels / (*groups).max(1), *kernel]));
+            if let Some(b) = bias {
+                out.push((b, vec![*out_channels]));
+            }
+        }
+        OpKind::ConvTranspose1d {
+            in_channels,
+            out_channels,
+            kernel,
+            groups,
+            weight,
+            bias,
+            ..
+        } => {
+            out.push((weight, vec![*in_channels, out_channels / (*groups).max(1), *kernel]));
+            if let Some(b) = bias {
+                out.push((b, vec![*out_channels]));
+            }
+        }
+        OpKind::Snake1d { alpha, beta, .. } => {
+            let c = in0().get(1).copied().unwrap_or(0);
+            out.push((alpha, vec![c]));
+            if let Some(b) = beta {
+                out.push((b, vec![c]));
+            }
+        }
+        OpKind::KaiserSincResample1d { filter, .. } => {
+            let k = usize::try_from(filter.bytes / 4).unwrap_or(0);
+            out.push((filter, vec![k]));
         }
         OpKind::BatchNorm2d {
             weight,

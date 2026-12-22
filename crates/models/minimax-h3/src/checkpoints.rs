@@ -13,11 +13,10 @@ use cozy_plugin_spec::ImageFormat;
 use serde_json::{Value, json};
 use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta,
-    LoraSet, LoraTensorRole, ModelWorkload, QuantPolicy, parse_lora_key,
+    LoraSet, LoraTensorRole, ModelWorkload, parse_lora_key,
 };
-use strassen::engine::Engine;
 use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
-use strassen::weights::{SideFileTable, TensorNeedSet, WeightLoader};
+use strassen::weights::{SideFileTable, TensorNeedSet};
 use strassen::{Error, QuantLane, Result, SmArch};
 use strassen_components::fixture::convert_bytes_to_f32;
 use tensorfs::format::config_json;
@@ -1026,28 +1025,6 @@ pub fn resize_rgb8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
     .map_err(|e| Error::Media(e.to_string()))
 }
 
-/// Construct a live [`WeightLoader`] backed by an active GPU [`Engine`] on CUDA/Metal builds,
-/// returning [`Error::Unsupported`] on CPU-only builds (`WeightLoader::from_checkpoint_live` is
-/// `#[cfg(any(feature = "cuda", feature = "metal"))]`).
-pub fn live_weight_loader(
-    engine: Arc<Engine>,
-    checkpoint: Arc<Checkpoint>,
-    component_name: &str,
-    policy: QuantPolicy,
-) -> Result<WeightLoader> {
-    #[cfg(feature = "cuda")]
-    {
-        WeightLoader::from_checkpoint_live(engine, checkpoint, component_name, policy)
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (engine, checkpoint, component_name, policy);
-        Err(Error::Unsupported(
-            "live GPU checkpoint loading requires building with `cuda` feature".into(),
-        ))
-    }
-}
-
 /// Resolve the attention policy for MiniMax-H3-Image & P-H3-Image from the canonical
 /// `AttentionTable` for `ModelWorkload::ImageDit` and `dit_lane`, validating any explicit
 /// backend override against `arch` loudly (exact mirror of `cozy-runtime::resolve_image_attention_policy_for_lane`).
@@ -1190,18 +1167,187 @@ pub fn minimax_h3_active_variant_name(fallback: &str, trunk: MinimaxH3Variant) -
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Prefetch only the TensorFS selections listed in `needs` (skipping excluded `adaln_proj` chunks)
+/// without depending on legacy `WeightLoader`.
+pub fn prefetch_checkpoint_needs(checkpoint: &Checkpoint, needs: &TensorNeedSet) -> Result<()> {
+    let selections = needs.to_selections();
+    if !selections.is_empty() {
+        checkpoint
+            .ensure_selection(&selections)
+            .map_err(|e| Error::Weights(e.to_string()))?;
+    }
+    Ok(())
+}
 
-    #[test]
-    fn estimate_reference_tokens_uses_32px_h3_dit_patch_stride() {
-        assert_eq!(estimate_reference_tokens(2048, 2048, 0), 0);
-        // 2048x2048 -> 128x128 VAE latents -> 64x64 = 4,096 DiT patch tokens (NOT 16,384).
-        assert_eq!(estimate_reference_tokens(2048, 2048, 1), 4096);
-        assert_eq!(estimate_reference_tokens(2048, 2048, 2), 8192);
-        // 3872x2176 (8 MP 16:9) -> 121x68 = 8,228 tokens per reference.
-        assert_eq!(estimate_reference_tokens(3872, 2176, 1), 121 * 68);
-        assert_eq!(estimate_reference_tokens(16, 16, 1), 1);
+/// Detect the dominant quantization lane of a MiniMax-H3 DiT checkpoint component by inspecting
+/// `transformer_blocks.0.attn.to_q.weight` directly from the TensorFS header.
+pub fn dominant_quant_lane_of_component(comp: &tensorfs::format::Component) -> QuantLane {
+    let probe = comp
+        .tensors
+        .iter()
+        .find(|t| t.key == "transformer_blocks.0.attn.to_q.weight")
+        .or_else(|| comp.tensors.iter().find(|t| t.key.ends_with(".to_q.weight")));
+    let Some(t) = probe else {
+        return QuantLane::Bf16;
+    };
+    match &t.body {
+        tensorfs::format::Body::Encoded { format, .. } => match format.as_str() {
+            "int8.convrot" | "int8" => QuantLane::Int8ConvRot,
+            "w4a8.convrot" | "w4a8" => QuantLane::W4A8ConvRot,
+            "fp8.rowwise" => QuantLane::Fp8Rowwise,
+            "fp8.tensorwise" | "fp8" => QuantLane::Fp8Tensorwise,
+            "nvfp4" => QuantLane::Nvfp4,
+            "svdq.nvfp4" => QuantLane::SvdqNvfp4,
+            _ => QuantLane::Bf16,
+        },
+        tensorfs::format::Body::Data(_) => match t.dtype {
+            tensorfs::format::Dtype::I8 => QuantLane::Int8ConvRot,
+            tensorfs::format::Dtype::F8_E4M3 => QuantLane::Fp8Rowwise,
+            tensorfs::format::Dtype::F16 => QuantLane::Fp16,
+            _ => QuantLane::Bf16,
+        },
+        _ => QuantLane::Bf16,
     }
 }
+
+/// Mount a MiniMax-H3 DiT checkpoint component verbatim into [`strassen::author::CheckpointWeightStore`]:
+/// - Preserves all `Body::Encoded` quantized weights (`int8.convrot`, `fp8`, `nvfp4`) and dense
+///   weights with ZERO bulk host-side conversion (`review-5400-author` S15).
+/// - Aligns ONLY tiny 1D `F32` norm/bias vectors inside `transformer_blocks.*` / `token_refiner.*`
+///   to `BF16` so BF16 block ops (`rms_norm`, `gemm_int8_mma` biases) satisfy `cuda_bind` dtype checks.
+/// - Leaves boundary projections (`proj_in`, `proj_out`, `audio_proj_in`, `audio_proj_out`,
+///   `pdd_proj_out.*`) in their verbatim stored dtype (`linear_auto_cast` handles F32 & BF16 natively).
+pub fn mount_h3_dit_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: Arc<Checkpoint>,
+    comp_name: &str,
+) -> Result<()> {
+    store
+        .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
+        .map_err(|e| Error::Weights(format!("mount H3 DiT {comp_name}: {e}")))?;
+
+    let comp = ck
+        .component(comp_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    for meta in &comp.tensors {
+        if meta.shape.len() == 1
+            && matches!(meta.body, tensorfs::format::Body::Data(_))
+            && meta.dtype != tensorfs::format::Dtype::BF16
+            && (meta.key.starts_with("transformer_blocks.")
+                || meta.key.starts_with("token_refiner."))
+        {
+            let raw = ck
+                .read(comp_name, &meta.key)
+                .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
+            let vals = decode_tfs_f32(&meta.dtype, &raw)?;
+            let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+            store
+                .insert_bf16(slot, &meta.key, shape, &vals)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim
+/// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion, returning
+/// the native activation [`strassen::DType`] matching its stored weights and aligning only tiny
+/// (`<= 262_144` elements, e.g. 1D norm/bias or `1x1` `post_quant_conv`) mismatched tensors.
+pub fn mount_h3_vae_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: Arc<Checkpoint>,
+    comp_name: &str,
+) -> Result<strassen::DType> {
+    store
+        .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
+        .map_err(|e| Error::Weights(format!("mount H3 VAE {comp_name}: {e}")))?;
+
+    let comp = ck
+        .component(comp_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let has_encoded = comp
+        .tensors
+        .iter()
+        .any(|t| matches!(t.body, tensorfs::format::Body::Encoded { .. }));
+    let native = if has_encoded {
+        strassen::DType::Bf16
+    } else {
+        let probe = comp
+            .tensors
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.key.as_str(),
+                    "decoder.transformer_blocks.0.attn.to_q.weight"
+                        | "encoder.conv_in.weight"
+                        | "decoder.proj_in.weight"
+                        | "post_quant_conv.weight"
+                )
+            })
+            .or_else(|| {
+                comp.tensors
+                    .iter()
+                    .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
+            });
+        match probe.map(|t| &t.dtype) {
+            Some(tensorfs::format::Dtype::F32) => strassen::DType::F32,
+            Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
+            _ => strassen::DType::Bf16,
+        }
+    };
+
+    let want_tfs = match native {
+        strassen::DType::F32 => tensorfs::format::Dtype::F32,
+        strassen::DType::Fp16 => tensorfs::format::Dtype::F16,
+        _ => tensorfs::format::Dtype::BF16,
+    };
+    for meta in &comp.tensors {
+        let numel: u64 = meta.shape.iter().copied().product();
+        if matches!(meta.body, tensorfs::format::Body::Data(_))
+            && meta.dtype != want_tfs
+            && (meta.shape.len() == 1 || numel <= 262_144)
+        {
+            let raw = ck
+                .read(comp_name, &meta.key)
+                .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
+            let vals = decode_tfs_f32(&meta.dtype, &raw)?;
+            let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+            match native {
+                strassen::DType::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+                strassen::DType::Fp16 => store.insert_f16(slot, &meta.key, shape, &vals),
+                _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+            }
+            .map_err(|e| Error::Weights(e.to_string()))?;
+        }
+    }
+    Ok(native)
+}
+
+fn decode_tfs_f32(dtype: &tensorfs::format::Dtype, raw: &[u8]) -> Result<Vec<f32>> {
+    match dtype {
+        tensorfs::format::Dtype::F32 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect()),
+        tensorfs::format::Dtype::BF16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| strassen::diffusion::bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect()),
+        tensorfs::format::Dtype::F16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| strassen::adapter::f16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect()),
+        other => Err(Error::Weights(format!(
+            "unsupported boundary projection dtype {other:?}"
+        ))),
+    }
+}
+

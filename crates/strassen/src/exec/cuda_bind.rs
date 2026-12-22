@@ -47,6 +47,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "flash_attention_bf16"
         | "flash_attention_d128_causal"
         | "attention_int8_mma"
+        | "block_sparse_attention_int8_mma"
         | "cudnn_sdpa_bf16"
         | "cudnn_sdpa_causal_bf16"
         | "cuda_backend::single_head_sdpa_tiled_bf16" => (OpTag::Attention, BF16),
@@ -104,11 +105,15 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::window_unpartition_unshift" => (OpTag::WindowUnpartitionUnshift, BF16_F32),
         "cuda_backend::deform_conv2d" => (OpTag::DeformConv2d, BF16_F32),
         "cuda_backend::mul_spatial_gate" => (OpTag::MulSpatialGate, DENSE),
-        // These four launch F32 kernels that take no dtype argument.
+        // These launch F32 kernels that take no dtype argument.
         "cuda_backend::l2_normalize_rows" => (OpTag::L2NormalizeRows, F32),
         "cuda_backend::bmm_nt" => (OpTag::BmmNT, F32),
         "cuda_backend::scale_softmax_rows" => (OpTag::ScaleSoftmaxRows, F32),
         "cuda_backend::aim_gate_fuse" => (OpTag::AimGateFuse, F32),
+        "cuda_backend::conv1d_f32" => (OpTag::Conv1d, F32),
+        "cuda_backend::conv_transpose1d_f32" => (OpTag::ConvTranspose1d, F32),
+        "cuda_backend::snake1d_f32" => (OpTag::Snake1d, F32),
+        "cuda_backend::kaiser_sinc_resample1d_f32" => (OpTag::KaiserSincResample1d, F32),
         _ => return None,
     })
 }
@@ -400,23 +405,36 @@ fn bshd(d: &TensorDesc, what: &str) -> Result<[usize; 4], String> {
     }
 }
 
-/// RoPE tables are F32 `[S, D/2]` (`cos_table[s * D/2 + pair]` in `rope.cu`).
+/// RoPE tables are F32 `[S, R/2]` where `0 < R <= head_dim` is an even rotary width
+/// (supports both full RoPE `R == head_dim` and partial RoPE such as MiniMax-H3 `96/128` or `48/64`).
 fn check_rope_tables(tables: &[&TensorDesc], seq: usize, head_dim: usize) -> Result<(), String> {
-    ensure(head_dim % 2 == 0, || {
-        format!("head_dim {head_dim} must be even")
+    ensure(head_dim.is_multiple_of(2) && head_dim > 0, || {
+        format!("head_dim {head_dim} must be positive and even")
     })?;
+    let mut expected_half: Option<usize> = None;
     for t in tables {
+        let half = match t.shape.as_slice() {
+            [s, h] if *s == seq => *h,
+            _ if seq > 0 && t.numel().ok().is_some_and(|n| n.is_multiple_of(seq)) => {
+                t.numel().unwrap_or(0) / seq
+            }
+            _ => 0,
+        };
+        let valid_half = half > 0
+            && half * 2 <= head_dim
+            && expected_half.is_none_or(|prev| prev == half);
         ensure(
-            t.dtype == DType::F32 && t.numel().ok() == Some(seq * head_dim / 2),
+            t.dtype == DType::F32
+                && valid_half
+                && t.numel().ok() == Some(seq * half),
             || {
                 format!(
-                    "cos/sin must be F32 [{seq}, {}], got {:?} {}",
-                    head_dim / 2,
-                    t.shape,
-                    t.dtype
+                    "cos/sin must be F32 [{seq}, R/2] with 0 < R <= {head_dim}, got {:?} {}",
+                    t.shape, t.dtype
                 )
             },
         )?;
+        expected_half = Some(half);
     }
     Ok(())
 }
@@ -783,10 +801,13 @@ fn check_operands(
                 },
             )?;
             let causal = kernel_id.contains("causal");
+            let block_sparse = kernel_id == "block_sparse_attention_int8_mma";
             ensure(
                 matches!(
-                    (p.mask, causal),
-                    (AttentionMask::Dense, false) | (AttentionMask::Causal, true)
+                    (p.mask, causal, block_sparse),
+                    (AttentionMask::Dense, false, false)
+                        | (AttentionMask::Causal, true, false)
+                        | (AttentionMask::SolBlockSparse { block_size: 64, .. }, false, true)
                 ),
                 || format!("mask {:?} does not match this kernel", p.mask),
             )?;
@@ -831,10 +852,12 @@ fn check_operands(
                     !kernel_id.starts_with("flash_attention") || hd == 128,
                     || format!("head_dim {hd} != 128"),
                 )?;
-                // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
+                // `attention_int8_mma` & `block_sparse_attention_int8_mma` are built for head_dim 64, 128, 256.
                 ensure(
-                    kernel_id != "attention_int8_mma"
-                        || (has_workspace && matches!(hd, 64 | 128 | 256)),
+                    !matches!(
+                        kernel_id,
+                        "attention_int8_mma" | "block_sparse_attention_int8_mma"
+                    ) || (has_workspace && matches!(hd, 64 | 128 | 256)),
                     || {
                         format!(
                             "int8 attention needs a workspace and head_dim 64/128/256, got {hd}"
@@ -1716,6 +1739,120 @@ fn check_operands(
                 },
             )?;
             same(ins[0], outs[0], "AIM output")
+        }
+        OpKind::Conv1d {
+            in_channels,
+            out_channels,
+            kernel,
+            stride,
+            pad_left,
+            pad_right,
+            dilation,
+            groups,
+            pad_mode,
+            weight,
+            bias,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c_in, l_in] = dims::<3>(ins[0], "conv1d input")?;
+            let [ob, c_out, l_out] = dims::<3>(outs[0], "conv1d output")?;
+            ensure(
+                ins[0].dtype == DType::F32
+                    && outs[0].dtype == DType::F32
+                    && *groups > 0
+                    && in_channels.is_multiple_of(*groups)
+                    && out_channels.is_multiple_of(*groups)
+                    && *kernel > 0
+                    && *stride > 0
+                    && *dilation > 0
+                    && *pad_mode <= 2
+                    && b == ob
+                    && c_in == *in_channels
+                    && c_out == *out_channels,
+                || format!("conv1d {:?} -> {:?} invalid geometry", ins[0].shape, outs[0].shape),
+            )?;
+            let eff_k = (*dilation) * (kernel.saturating_sub(1)) + 1;
+            let padded = l_in + *pad_left + *pad_right;
+            ensure(
+                padded >= eff_k && (padded - eff_k) / *stride + 1 == l_out,
+                || format!("conv1d output len {l_out} disagrees with padded={padded}, eff_k={eff_k}, stride={stride}"),
+            )?;
+            check_weight(weight, DType::F32, out_channels * (in_channels / groups) * kernel)?;
+            check_weights(&[bias.as_ref()], DType::F32, *out_channels)
+        }
+        OpKind::ConvTranspose1d {
+            in_channels,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            output_padding,
+            dilation,
+            groups,
+            weight,
+            bias,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c_in, l_in] = dims::<3>(ins[0], "conv_transpose1d input")?;
+            let [ob, c_out, l_out] = dims::<3>(outs[0], "conv_transpose1d output")?;
+            ensure(
+                ins[0].dtype == DType::F32
+                    && outs[0].dtype == DType::F32
+                    && *groups > 0
+                    && in_channels.is_multiple_of(*groups)
+                    && out_channels.is_multiple_of(*groups)
+                    && *kernel > 0
+                    && *stride > 0
+                    && *dilation > 0
+                    && b == ob
+                    && c_in == *in_channels
+                    && c_out == *out_channels,
+                || format!("conv_transpose1d {:?} -> {:?} invalid geometry", ins[0].shape, outs[0].shape),
+            )?;
+            let eff_k = (*dilation) * (kernel.saturating_sub(1)) + 1;
+            let expected = (l_in.saturating_sub(1)) * (*stride) + eff_k + *output_padding;
+            ensure(
+                expected >= 2 * (*padding) && expected - 2 * (*padding) == l_out,
+                || format!("conv_transpose1d output len {l_out} disagrees with geometry"),
+            )?;
+            check_weight(weight, DType::F32, in_channels * (out_channels / groups) * kernel)?;
+            check_weights(&[bias.as_ref()], DType::F32, *out_channels)
+        }
+        OpKind::Snake1d { alpha, beta, .. } => {
+            arity(ins, outs, 1, 1)?;
+            let [_, c, _] = dims::<3>(ins[0], "snake1d input")?;
+            same(ins[0], outs[0], "snake1d output")?;
+            ensure(ins[0].dtype == DType::F32, || "snake1d requires F32".to_owned())?;
+            check_weights(&[Some(alpha), beta.as_ref()], DType::F32, c)
+        }
+        OpKind::KaiserSincResample1d {
+            ratio,
+            upsample,
+            filter,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, l_in] = dims::<3>(ins[0], "kaiser_sinc_resample1d input")?;
+            let [ob, oc, l_out] = dims::<3>(outs[0], "kaiser_sinc_resample1d output")?;
+            let expected_l = if *upsample {
+                l_in.checked_mul(*ratio)
+            } else if *ratio > 0 {
+                Some(l_in.div_ceil(*ratio))
+            } else {
+                None
+            };
+            ensure(
+                ins[0].dtype == DType::F32
+                    && outs[0].dtype == DType::F32
+                    && *ratio > 0
+                    && b == ob
+                    && c == oc
+                    && expected_l == Some(l_out),
+                || format!("kaiser_sinc_resample1d {:?} -> {:?} ratio={ratio} up={upsample}", ins[0].shape, outs[0].shape),
+            )?;
+            ensure(
+                filter.encoding == WeightEncoding::F32 && filter.bytes >= 4 && filter.bytes.is_multiple_of(4),
+                || format!("kaiser_sinc_resample1d filter must be F32, got {} ({} B)", filter.encoding, filter.bytes),
+            )
         }
         OpKind::SliceAt { axis, len } => {
             arity(ins, outs, 2, 1)?;

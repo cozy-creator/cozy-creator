@@ -438,11 +438,13 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
 /// so models run end-to-end through [`Request<'r>`] with **zero** direct access to
 /// `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
 pub struct HostAuthorSession {
+    engine: Arc<Engine>,
     session: AuthorSession,
     store: Arc<CheckpointWeightStore>,
     artifacts: Arc<Mutex<ArtifactStore>>,
     baked_cache: Arc<BakedWeightCache>,
     default_slot: String,
+    auto_sync_ctx_loras: bool,
     text_encoder_roles: BTreeSet<String>,
     custom_text_roles: BTreeMap<String, Arc<dyn TextEncoderRole>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
@@ -469,6 +471,78 @@ impl HostAuthorSession {
     /// - Wires a bounded [`BakedWeightCache`] (with pre-Ready GPU LoRA baking on CUDA) onto `store`.
     pub fn open(ctx: &RunCtx<'_>, store: Arc<CheckpointWeightStore>) -> Result<Self> {
         Self::open_inner(ctx, store, true)
+    }
+
+    /// Open a live CUDA-backed [`HostAuthorSession`] directly from a warm-session [`Engine`]
+    /// during [`crate::ModelPlugin::load_session`] (before any [`RunCtx`] exists).
+    pub fn open_on_engine(
+        engine: Arc<Engine>,
+        store: Arc<CheckpointWeightStore>,
+        vram_cap_bytes: Option<u64>,
+    ) -> Result<Self> {
+        let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
+        let live_free = engine
+            .mem_info()
+            .map(|(free, _total)| free)
+            .filter(|&b| b > 0);
+        let raw_usable = match engine_budget.or(live_free) {
+            Some(bytes) => bytes,
+            None if engine.is_cuda() => {
+                return Err(ModelError::Execution(
+                    "cannot resolve real GPU VRAM grant: Engine::vram_budget_bytes() and Engine::mem_info() both reported 0"
+                        .into(),
+                ));
+            }
+            None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
+        };
+        let usable_vram_bytes = match vram_cap_bytes {
+            Some(cap) if cap > 0 => raw_usable.min(cap),
+            _ => raw_usable,
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes,
+            vram_cap_bytes,
+            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+            steps: 1,
+            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+        };
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: true,
+            oom_limit_bytes: vram_cap_bytes,
+        };
+        let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
+            .map_err(|e| ModelError::Execution(e.to_string()))?;
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+
+        let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+
+        Ok(Self {
+            engine,
+            session,
+            store,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            baked_cache,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            auto_sync_ctx_loras: true,
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: None,
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+        })
     }
 
     fn open_inner(
@@ -514,11 +588,13 @@ impl HostAuthorSession {
         text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
 
         let mut host = Self {
+            engine,
             session,
             store,
             artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             baked_cache,
             default_slot: WeightSlot::DEFAULT.to_owned(),
+            auto_sync_ctx_loras: true,
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
@@ -532,6 +608,76 @@ impl HostAuthorSession {
         };
         let _ = host.sync_ctx_loras(ctx)?;
         Ok(host)
+    }
+
+    /// Open a companion auxiliary [`HostAuthorSession`] sharing this session's [`Engine`],
+    /// [`CheckpointWeightStore`], and [`BakedWeightCache`], with its own isolated backend
+    /// pinned-weight set so helper/VAE graphs never evict pinned DiT blocks.
+    pub fn open_auxiliary(&self, vram_cap_bytes: Option<u64>) -> Result<Self> {
+        let cap = vram_cap_bytes.or_else(|| {
+            let b = self.engine.vram_budget_bytes();
+            (b > 0).then_some(b)
+        });
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: true,
+            oom_limit_bytes: cap,
+        };
+        let mut backend = LiveExecBackend::with_config(Arc::clone(&self.engine), config);
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+
+        let budget = build_engine_budget(&self.engine, cap, 1)?;
+        let spec = RequestSpec::new(1, OperationId::new("strassen", "aux-session"), budget);
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&self.store));
+
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+
+        Ok(Self {
+            engine: Arc::clone(&self.engine),
+            session,
+            store: Arc::clone(&self.store),
+            artifacts: Arc::clone(&self.artifacts),
+            baked_cache: Arc::clone(&self.baked_cache),
+            default_slot: self.default_slot.clone(),
+            auto_sync_ctx_loras: false,
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: None,
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+        })
+    }
+
+    /// Rebind this session's backend to the latest revision / `lora_epoch` of its shared
+    /// [`CheckpointWeightStore`] without re-applying or re-baking adapters.
+    pub fn rebind_weights(&mut self) {
+        self.session.rebind_weights(Arc::clone(&self.store));
+    }
+
+    /// Borrow the underlying [`Engine`] owned by this session (for [`crate::ModelSession::engines`]).
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// Configure whether [`Self::run_request`] automatically syncs `ctx.loras()` onto the
+    /// `"__ctx_loras__"` adapter slot (disable when a plugin manages its own multi-layer adapter
+    /// stack directly).
+    pub fn with_auto_sync_ctx_loras(mut self, enabled: bool) -> Self {
+        self.auto_sync_ctx_loras = enabled;
+        self
+    }
+
+    /// Snapshot live backend residency, DMA, and CUDA Graph / Graphlet telemetry.
+    #[inline]
+    pub fn backend_stats(&self) -> &strassen::exec::LiveBackendStats {
+        self.session.backend().stats()
     }
 
     /// Borrow the underlying [`CheckpointWeightStore`].
@@ -734,7 +880,11 @@ impl HostAuthorSession {
             return Err(ModelError::Cancelled);
         }
 
-        let adapter_switched = self.sync_ctx_loras(ctx)?;
+        let adapter_switched = if self.auto_sync_ctx_loras {
+            self.sync_ctx_loras(ctx)?
+        } else {
+            false
+        };
 
         let engine = Arc::clone(ctx.engine());
         let vram_cap_bytes = resolve_vram_cap(ctx);

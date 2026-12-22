@@ -364,6 +364,37 @@ impl SteppeH3VideoPipeline {
         }
     }
 
+    /// Load a [`SteppeH3VideoPipeline`] directly from a TensorFS [`tensorfs::Checkpoint`]
+    /// component on `engine` (isolating `SteppeH3VideoTransformer`'s loader from callers).
+    pub fn load_from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<tensorfs::Checkpoint>,
+        component_name: &str,
+        config: SteppeH3VideoConfig,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let loader = strassen::weights::WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                checkpoint,
+                component_name,
+                strassen::adapter::QuantPolicy::force_bf16(),
+            )?;
+            let model = SteppeH3VideoTransformer::load(config, &loader)?;
+            Ok(Self::new(engine, model))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let loader = strassen::weights::WeightLoader::from_checkpoint_cpu(
+                checkpoint,
+                component_name,
+                strassen::adapter::QuantPolicy::force_bf16(),
+            )?;
+            let model = SteppeH3VideoTransformer::load(config, &loader)?;
+            Ok(Self::new(engine, model))
+        }
+    }
+
     pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
         self.scratch_bytes = scratch_bytes.max(16 * 1024 * 1024);
         self
