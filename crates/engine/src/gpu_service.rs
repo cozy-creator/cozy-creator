@@ -4468,6 +4468,7 @@ impl Pool {
         let meta = JobMeta {
             root_key: Some(root_key),
             run_key: Some(run_key),
+            parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
             request_id: run_id.clone(),
         };
         self.scheduler.submit_job(
@@ -4636,7 +4637,12 @@ impl Pool {
                     (retry_spec.id, retry_spec.enqueued_at) = (self.host_budget.alloc_job_id(), crate::scheduler::Tick(0));
                     active_job_id.store(retry_spec.id.0, Ordering::Release);
                     let (record, scope) = (engine.get(id)?, engine.current_vault_scope());
-                    let meta = JobMeta { root_key: Some(RootKey::new(scope.clone(), record.root_seq())), run_key: Some(RunKey::new(scope, id)), request_id: id.to_owned() };
+                    let meta = JobMeta {
+                        root_key: Some(RootKey::new(scope.clone(), record.root_seq())),
+                        run_key: Some(RunKey::new(scope, id)),
+                        parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
+                        request_id: id.to_owned(),
+                    };
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
                     if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) {

@@ -86,6 +86,7 @@ pub(crate) type PreemptionEventHook = Arc<dyn Fn(&PreemptionLogRecord) + Send + 
 pub(crate) struct JobMeta {
     pub(crate) root_key: Option<RootKey>,
     pub(crate) run_key: Option<RunKey>,
+    pub(crate) parent_run_key: Option<RunKey>,
     pub(crate) request_id: String,
 }
 
@@ -1492,11 +1493,18 @@ impl Reactor {
                     }
                 }
                 InboxMsg::Submit {
-                    spec,
+                    mut spec,
                     meta,
                     mut action,
                     yield_flag,
                 } => {
+                    // Resolve the live attempt on the reactor thread. Only the job ID
+                    // belongs in the replayable event, never the scoped run key.
+                    if let Some(parent) = &meta.parent_run_key {
+                        spec.caller_id = self.active_jobs.iter().find_map(|(&jid, a)| {
+                            (a.meta.run_key.as_ref() == Some(parent)).then_some(jid)
+                        });
+                    }
                     let job_id = spec.id;
                     let min_width = spec.allowed_widths.iter().copied().min().unwrap_or(1).max(1);
                     if !self.spawn_failures.is_empty() {
@@ -2623,6 +2631,17 @@ impl Reactor {
         (ordered_physical_ranks, host_credit, vram_budget, ranks)
     }
 
+    fn require_all_ranks(&self, job_id: JobId, expected: usize, actual: usize) -> Result<(), String> {
+        if actual == expected { return Ok(()); }
+        let detail = format!("gang workers unavailable at dispatch (got {actual}/{expected})");
+        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+            job_id,
+            ok: false,
+            detail: detail.clone(),
+        }));
+        Err(detail)
+    }
+
     fn launch_dispatched_job(&mut self, job_id: JobId, rank_cmds: Vec<CoreCommand>) {
         let Some(pending) = self.pending_jobs.remove(&job_id) else {
             return;
@@ -2689,6 +2708,14 @@ impl Reactor {
             JobAction::OnDispatch(cb) => {
                 let (ordered_physical_ranks, host_credit, vram_budget, ranks) =
                     self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
+                // Only a single-rank grant may use a standalone executor.
+                // Never hand a partial gang to the one-device fallback.
+                if gang_gpus.len() > 1 {
+                    if let Err(detail) = self.require_all_ranks(job_id, gang_gpus.len(), ranks.len()) {
+                        cb(Err(detail));
+                        return;
+                    }
+                }
                 let yield_flag = self
                     .yield_flags
                     .get(&job_id)
@@ -2712,16 +2739,7 @@ impl Reactor {
                 let expected = gang_gpus.len();
                 let (_, _, _, ranks) =
                     self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
-                if ranks.len() != expected {
-                    let msg = format!(
-                        "gang workers unavailable at dispatch (got {}/{expected})",
-                        ranks.len()
-                    );
-                    let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
-                        job_id,
-                        ok: false,
-                        detail: msg.clone(),
-                    }));
+                if let Err(msg) = self.require_all_ranks(job_id, expected, ranks.len()) {
                     let _ = reply.send(Err(io::Error::other(msg)));
                     return;
                 }
@@ -4406,6 +4424,7 @@ mod tests {
             JobMeta {
                 root_key: Some(RootKey::unscoped(7)),
                 run_key: Some(RunKey::unscoped("run-7")),
+                parent_run_key: None,
                 request_id: "run-7".into(),
             },
             JobAction::ExclusiveLease { reply: tx },
@@ -5599,6 +5618,56 @@ mod tests {
                 .any(|(g, inc, c, _)| *g == gpu_id(0) && *inc == 2 && c == "flux3-klein"),
             "queued job must execute on fresh incarnation 2: {loads:?}"
         );
+        sched.stop();
+    }
+
+    #[test]
+    fn parked_rank_child_refusal_preserves_other_scopes_and_replays() {
+        let gpus = (0..2).map(|i| GpuDeviceInfo {
+            gpu: gpu_id(i),
+            ordinal: i,
+            total_vram_bytes: 24 * GIB,
+        }).collect();
+        let sched = NodeScheduler::boot(
+            gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(64 * GIB)), MockSpawner::new(),
+        ).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            let occupancy = sched.gpu_occupancy();
+            occupancy.len() == 2 && occupancy.iter().all(|o| !o.out_of_service)
+        }));
+        let submit = |id: u64, run_key: RunKey, parent_run_key: Option<RunKey>| {
+            let child = parent_run_key.is_some();
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(JobSpec {
+                id: JobId(id),
+                priority: if child { JobPriority::Child } else { JobPriority::Normal },
+                allowed_widths: vec![if child { 2 } else { 1 }],
+                is_gang_capable: child,
+                per_rank_vram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            }, JobMeta {
+                run_key: Some(run_key),
+                parent_run_key,
+                request_id: format!("run-{id}"),
+                ..Default::default()
+            }, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
+            rx
+        };
+        let parent_key = RunKey::new(Some("one".into()), "parent");
+        let parent = submit(1, parent_key.clone(), None).recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        let own = submit(2, RunKey::new(Some("one".into()), "child"), Some(parent_key.clone()));
+        let other = submit(3, RunKey::new(Some("two".into()), "child"), Some(RunKey::new(Some("two".into()), "parent")));
+        sched.release_parent_gpu_for_child_wait(parent_key.clone(), "t".into()).unwrap();
+        assert!(matches!(own.recv_timeout(Duration::from_secs(3)), Ok(Err(reason)) if reason.contains("parked parent")));
+        assert!(matches!(other.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        sched.reacquire_parent_gpu_after_child_wait(parent_key, "t".into()).unwrap();
+        parent.finish(true, "");
+        let grant = other.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert!(grant.has_permanent_workers());
+        assert_eq!(grant.width(), 2);
+        grant.finish(true, "");
+        let replay = sched.replay(None).unwrap();
+        assert!(replay.mismatches.is_empty() && replay.hash_matches);
         sched.stop();
     }
 

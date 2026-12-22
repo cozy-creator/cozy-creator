@@ -207,7 +207,7 @@ impl Core {
     pub fn gpu_status_overlays(&self) -> BTreeMap<PhysicalGpuId, GpuStatusOverlay> {
         self.gpus.iter().map(|(gpu, r)| {
             let (tier1_capable, tier2_yield_eta_ms) = match &r.state {
-                GpuState::Busy { job_id, gang_gpus, phase } if !phase.is_peak() => (
+                GpuState::Busy { job_id, gang_gpus, phase } if !phase.is_peak() && !self.has_suspended_parent_on_gpu(gpu) => (
                     gang_gpus.len() == 1 && !self.coresident_by_gpu.contains_key(gpu)
                         && r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES
                         && r.nvml_free.is_some()
@@ -462,7 +462,10 @@ impl Core {
 
     pub(crate) fn live_inc(&self, gpu: &PhysicalGpuId, inc: u64) -> bool { self.gpus.get(gpu).is_some_and(|r| r.registered && r.incarnation == inc) }
     pub(super) fn can_borrow_gpu(&self, spec: &JobSpec, gpu: &PhysicalGpuId) -> bool {
-        spec.independent_borrower_path || self.gpus.get(gpu).is_some_and(|r| r.can_serve_concurrent_borrower)
+        // The permanent worker is parked. The standalone assignee has no permanent
+        // worker control channel on which to negotiate a second borrower.
+        !self.has_suspended_parent_on_gpu(gpu)
+            && (spec.independent_borrower_path || self.gpus.get(gpu).is_some_and(|r| r.can_serve_concurrent_borrower))
     }
     fn touch_comm_used(&mut self, key: &CommKey) {
         self.comm_use_seq = self.comm_use_seq.saturating_add(1);
@@ -705,7 +708,12 @@ impl Core {
     fn find_best_gang_subset(&self, width: usize, eligible: &[PhysicalGpuId], spec: &JobSpec) -> Option<Vec<PhysicalGpuId>> {
         if width == 0 || eligible.len() < width { return None; }
         if width == 1 { return eligible.iter().max_by_key(|g| self.gpu_score(g, spec)).map(|g| vec![g.clone()]); }
-        let eset: BTreeSet<&PhysicalGpuId> = eligible.iter().collect();
+        // A parked GPU can dispatch a one-rank standalone worker. Its permanent
+        // worker cannot mint or join NCCL until the parent resumes. Apply this
+        // before ranking, including drain targets and cached communicators.
+        let eset: BTreeSet<&PhysicalGpuId> = eligible.iter()
+            .filter(|g| !self.has_suspended_parent_on_gpu(g)).collect();
+        if eset.len() < width { return None; }
         let score = |sub: &[PhysicalGpuId]| (sub.iter().filter(|g| spec.preferred_gpus.contains(g)).count(), sub.iter().filter(|g| !spec.model_key.is_empty() && self.gpus[*g].warm_models.contains(&spec.model_key)).count(), matches!(self.comms.get(&CommKey::new(sub.to_vec())), Some(CommState::Ready { .. })), sub.iter().filter(|g| self.gpus[*g].warm_models.is_empty()).count(), -i64::from(sub.iter().map(|g| self.gpus[g].ordinal).min().unwrap_or(0)));
         match &self.topology {
             PairwiseTopology::SingleGpu => None,
@@ -719,13 +727,30 @@ impl Core {
                 cands.into_iter().max_by_key(|s| score(s)).map(|s| CommKey::new(s).0)
             }
             PairwiseTopology::NvSwitchFull | PairwiseTopology::PcieOnly => {
-                let mut ranked = eligible.to_vec(); ranked.sort_by(|a, b| self.gpu_score(b, spec).cmp(&self.gpu_score(a, spec)));
+                let mut ranked: Vec<_> = eligible.iter().filter(|g| eset.contains(g)).cloned().collect();
+                ranked.sort_by(|a, b| self.gpu_score(b, spec).cmp(&self.gpu_score(a, spec)));
                 let mut best = CommKey::new(ranked[..width].to_vec()).0;
                 for (k, st) in &self.comms { if matches!(st, CommState::Ready { .. }) && k.len() == width && k.0.iter().all(|g| eset.contains(g)) && score(&k.0) > score(&best) { best = k.0.clone(); } }
                 Some(best)
             }
         }
     }
+    /// Waiting for our own parked caller to join the child's gang cannot
+    /// progress. Count busy but otherwise capable ranks as possible so an
+    /// ordinary queue delay never triggers this refusal.
+    fn child_needs_parked_rank(&self, spec: &JobSpec) -> bool {
+        if spec.priority != JobPriority::Child
+            || !spec.caller_id.is_some_and(|id| self.is_parent_suspended(id)) {
+            return false;
+        }
+        let widths = self.effective_widths(spec);
+        if widths.is_empty() || widths.contains(&1) { return false; }
+        let capable: Vec<_> = self.gpus.iter()
+            .filter(|(_, r)| !r.gpu_faulted && r.total_vram >= spec.per_rank_vram_bytes)
+            .map(|(gpu, _)| gpu.clone()).collect();
+        !widths.iter().any(|&w| self.find_best_gang_subset(w as usize, &capable, spec).is_some())
+    }
+
     fn planned_width(&self, spec: &JobSpec, widths: &[u32]) -> u32 {
         let ov = self.gpu_status_overlays();
         let states: Vec<GpuPlanState> = self.ordered_gpus().into_iter().map(|g| {
@@ -932,6 +957,14 @@ impl Core {
             return;
         }
         let gpu = run.gang_gpus[0].clone();
+        if self.coresident_by_gpu.contains_key(&gpu) {
+            cmds.push(Command::ParentGpuReleaseAck {
+                job_id,
+                ok: false,
+                detail: format!("parent job shares GPU {gpu} with a co-resident job"),
+            });
+            return;
+        }
         let Some(r) = self.gpus.get_mut(&gpu) else {
             cmds.push(Command::ParentGpuReleaseAck {
                 job_id,
@@ -1086,6 +1119,10 @@ impl Core {
             while let Some(job_id) = self.next_candidate(at, &tried) {
                 let spec = self.queued[&job_id].spec.clone();
                 let Some(gang) = self.choose_immediate_placement(&spec) else {
+                    if self.child_needs_parked_rank(&spec) {
+                        self.abort_queued_job(at, job_id, "child gang requires a parked parent worker", cmds);
+                        continue;
+                    }
                     if spec.priority == JobPriority::Interactive && self.effective_widths(&spec).contains(&1) {
                         if self.try_preempt_or_coreside(at, &spec, cmds) { continue; }
                     } else if self.gpus.values().any(|r| matches!(r.state, GpuState::Busy { .. })) {
@@ -1850,6 +1887,96 @@ mod tests {
             !big.gpu_status_overlays()[&gpu(0)].tier1_capable,
             "quiescent report while Busy must clear busy_report_received and disable Tier-1 co-residency"
         );
+    }
+
+    #[test]
+    fn parked_rank_cannot_join_a_gang_even_with_a_warm_communicator() {
+        for cached in [false, true] {
+            let mut c = boot(2, PairwiseTopology::PcieOnly, 24, 64);
+            if cached {
+                let mint = c.apply(Tick(2), Event::SubmitJob(job(10, JobPriority::Normal, "warm", vec![2])));
+                let (_, _, run) = finish_comm(&mut c, 3, &mint);
+                assert_eq!(dispatched(&run), vec![JobId(10)]);
+                c.apply(Tick(5), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() });
+            }
+            c.apply(Tick(6), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+            let release = c.apply(Tick(7), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
+            assert!(matches!(release.as_slice(), [Command::ParentGpuReleaseAck { ok: true, .. }]));
+            let mut gang = job(2, JobPriority::Normal, "video", vec![2]);
+            gang.explicit_width = true;
+            assert!(c.find_drain_target(&gang).is_none(), "parked worker cannot run NCCL");
+            let blocked = c.apply(Tick(8), Event::SubmitJob(gang));
+            assert!(blocked.is_empty(), "unexpected mint or dispatch: {blocked:?}");
+            assert_eq!(c.queued_len(), 1);
+            let ack = c.apply(Tick(9), Event::ParentGpuReacquireRequested { job_id: JobId(1), grant_token: "t".into() });
+            assert!(matches!(ack.as_slice(), [Command::ParentGpuReacquired { .. }]));
+            let next = c.apply(Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+            let run = if cached {
+                next
+            } else {
+                assert!(matches!(next.as_slice(), [Command::CompleteJob { .. }, Command::MintNcclUniqueId { .. }]));
+                finish_comm(&mut c, 11, &next[1..]).2
+            };
+            assert_eq!(run.iter().filter(|cmd| matches!(cmd,
+                Command::DispatchGangRank { job_id: JobId(2), world_size: 2, .. }
+            )).count(), 2);
+        }
+    }
+
+    #[test]
+    fn parked_rank_refuses_an_impossible_child_gang_but_allows_disjoint_ranks() {
+        for n in [2, 3] {
+            let mut c = boot(n, PairwiseTopology::NvSwitchFull, 24, 64);
+            c.apply(Tick(2), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+            let mut child = job(2, JobPriority::Child, "video", vec![2]);
+            child.caller_id = Some(JobId(1));
+            child.preferred_gpus = vec![gpu(0), gpu(1)];
+            c.apply(Tick(3), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
+            let cmds = c.apply(Tick(4), Event::SubmitJob(child));
+            if n == 2 {
+                assert!(matches!(cmds.as_slice(), [Command::FailJob { job_id: JobId(2), .. }]), "{cmds:?}");
+                assert_eq!(c.queued_len(), 0);
+            } else {
+                assert!(matches!(cmds.as_slice(), [Command::MintNcclUniqueId { gang_gpus, .. }]
+                    if gang_gpus == &[gpu(1), gpu(2)]), "{cmds:?}");
+                assert_eq!(dispatched(&finish_comm(&mut c, 5, &cmds).2), vec![JobId(2)]);
+            }
+        }
+    }
+
+    #[test]
+    fn parked_rank_standalone_job_cannot_lend_the_parent_worker() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 64);
+        warm(&mut c, 0, "parent", 32);
+        c.apply(Tick(3), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+        c.apply(Tick(4), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
+        let dispatch = c.apply(Tick(5), Event::SubmitJob(job(2, JobPriority::Normal, "standalone", vec![1])));
+        assert_eq!(dispatched(&dispatch), vec![JobId(2)]);
+        let mut other = job(3, JobPriority::Interactive, "chat", vec![1]);
+        other.independent_borrower_path = true;
+        let blocked = c.apply(Tick(6), Event::SubmitJob(other));
+        assert!(blocked.is_empty(), "unexpected borrowing from a parked worker: {blocked:?}");
+        assert!(!c.gpu_status_overlays()[&gpu(0)].tier1_capable);
+        let next = c.apply(Tick(7), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        assert_eq!(dispatched(&next), vec![JobId(3)]);
+    }
+
+    #[test]
+    fn parked_rank_requires_exclusive_ownership() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 64);
+        warm(&mut c, 0, "parent", 32);
+        c.apply(Tick(3), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])));
+        let mut other = job(2, JobPriority::Interactive, "chat", vec![1]);
+        other.independent_borrower_path = true;
+        c.apply(Tick(4), Event::SubmitJob(other));
+        assert_eq!(c.coresident_job(&gpu(0)), Some(JobId(2)));
+        let release = c.apply(Tick(5), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
+        assert!(matches!(release.as_slice(), [Command::ParentGpuReleaseAck { ok: false, .. }]));
+        assert!(!c.has_suspended_parent_on_gpu(&gpu(0)));
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(1), .. })));
+        c.apply(Tick(6), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        let retry = c.apply(Tick(7), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "retry".into() });
+        assert!(matches!(retry.as_slice(), [Command::ParentGpuReleaseAck { ok: true, .. }]));
     }
 
     #[test]
