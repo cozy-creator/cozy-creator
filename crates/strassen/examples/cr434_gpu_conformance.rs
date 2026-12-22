@@ -5887,10 +5887,10 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
                 block_on(async {
                     // 1. Parent runs initial real GPU compute while holding the sole GPU.
                     let x0 = req
-                        .import(HostTensor::from_f32(&[2.0_f32; 16], [1, 16])?)?;
+                        .import(HostTensor::from_f32(&[2.0_f32; 16], [1, 16])?)
+                        .await?;
                     let y0 = req.compute(&x0, |ops, v| ops.add(v, v)).await?;
-                    let y0_host = req.read(&y0).await?;
-                    let y0_vals = y0_host.to_f32_vec()?;
+                    let y0_vals = req.readback(&y0).await?.to_f32()?;
                     if (y0_vals[0] - 4.0).abs() > 1e-4 {
                         return Err(AuthorError::InvalidOp {
                             op: "parent_pre".into(),
@@ -5921,9 +5921,10 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
                     // 3. Next parent device access lazily reacquires GPU 0 once cancelled child
                     //    exits, and executes real CUDA compute cleanly!
                     let x1 = req
-                        .import(HostTensor::from_f32(&[3.5_f32; 16], [1, 16])?)?;
+                        .import(HostTensor::from_f32(&[3.5_f32; 16], [1, 16])?)
+                        .await?;
                     let y1 = req.compute(&x1, |ops, v| ops.add(v, v)).await?;
-                    let y1_vals = req.read(&y1).await?.to_f32_vec()?;
+                    let y1_vals = req.readback(&y1).await?.to_f32()?;
 
                     // 4. Subsequent clean GPU child admission succeeds on the same 1 GPU!
                     let next_val = req.spawn(CLEAN_GPU_CHILD, 6.0_f32).await?;
