@@ -108,7 +108,7 @@ pub fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecEr
 
 /// Bind every compute node of `plan` against the unified prepared [`UlyssesRankConfig`], refusing
 /// topology, dtype, GQA, and per-tensor-scale violations before `Ready` (`cr-444` P0-4, `A14`).
-pub fn bind_cuda_plan_with_ulysses(
+pub(crate) fn bind_cuda_plan_with_ulysses(
     graph: &OpGraph,
     plan: &CompiledPlan,
     prepared_rank: UlyssesRankConfig,
