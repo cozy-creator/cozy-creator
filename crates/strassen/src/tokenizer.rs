@@ -4080,7 +4080,7 @@ mod tests {
             "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
             "model": {
                 "type": "BPE",
-                "vocab": qwen_tok.vocab,
+                "vocab": &*qwen_tok.vocab,
                 "merges": [
                     ["1", "9"], ["19", "2"], ["192", "0"],
                     ["H", "e"], ["He", "l"], ["Hel", "l"], ["Hell", "o"], ["\"", "Hello"],
