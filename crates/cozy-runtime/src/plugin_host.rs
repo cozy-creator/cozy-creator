@@ -2142,6 +2142,7 @@ mod tests {
     use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
     use serde_json::json;
     use strassen::prelude::{HostImage, Image, ImageEncode, ModelInputs, Request, entrypoint};
+    use cozy_plugin_spec::ModelInputs as _;
     use strassen_model::{EntrypointPrepareHints, LocalRunHarness};
 
     use super::*;
@@ -2328,6 +2329,7 @@ mod tests {
                 digest: "sha256:".to_owned() + &"a".repeat(64),
                 media_type: "image/png".to_owned(),
                 length: png.len() as u64,
+                order: 0,
             },
         );
         host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)

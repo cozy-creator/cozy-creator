@@ -350,6 +350,12 @@ mod pkg_original {
     async fn workflow(req: &mut Request<'_>, input: Generate) -> Result<u32> {
         req.spawn(GENERATE, input).await
     }
+
+    #[entrypoint(package = "audit/pkg")]
+    async fn render_img(req: &mut Request<'_>, _input: Generate) -> Result<Image> {
+        let img = HostImage::from_rgb8(4, 4, vec![128u8; 4 * 4 * 3])?;
+        req.image_from_host(img, &ImageEncode::png()).await
+    }
 }
 
 mod pkg_renamed_struct {
@@ -438,7 +444,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     );
 
     // 3. Executable descriptor includes `module`, `export`, and 16-hex `schema_hash`.
-    let desc = (pkg_original::GENERATE_REGISTRATION.describe)();
+    let desc = (pkg_original::GENERATE_REGISTRATION.descriptor)();
     let fn_json = desc.to_package_function_json();
     assert_eq!(fn_json["module"], "audit/pkg");
     assert_eq!(fn_json["export"], "generate");
@@ -479,6 +485,56 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     let payload: serde_json::Value = serde_json::from_str(&recorded[0].3).unwrap();
     assert_eq!(payload["prompt"], "hello");
     assert_eq!(payload["count"], 7);
+
+    // 5. Image output selector is generated on `Operation` & descriptor and unwraps Engine result
+    //    documents (`{"image": {...}, "model": ...}`) automatically during `req.spawn`.
+    assert_eq!(pkg_original::RENDER_IMG.output_selector(), Some("image"));
+    let img_desc = (pkg_original::RENDER_IMG_REGISTRATION.descriptor)();
+    assert_eq!(img_desc.to_package_function_json()["output_selector"], "image");
+
+    struct WrappedImageDispatcher;
+    impl ChildDispatcher for WrappedImageDispatcher {
+        fn submit(
+            &self,
+            call_index: u64,
+            _m: &str,
+            _e: &str,
+            _p: String,
+            cancel: CancelToken,
+        ) -> AuthorResult<PendingChild> {
+            let hex = "ab".repeat(32);
+            let wrapped = serde_json::json!({
+                "image": {
+                    "artifact_id": "art-abababababababab",
+                    "media_type": "image/webp",
+                    "width": 1024,
+                    "height": 1024,
+                    "content_digest": hex,
+                    "byte_len": 4096,
+                    "byte_grant": format!("sha256:{hex}"),
+                },
+                "model": "flux3-klein",
+                "width": 1024,
+                "height": 1024,
+            })
+            .to_string();
+            Ok(PendingChild::ready(call_index, cancel, Ok(wrapped)))
+        }
+    }
+    let mut img_host = SessionRequestHost::new(&mut session)
+        .with_child_dispatcher(Arc::new(WrappedImageDispatcher));
+    let decoded_img = with_request(&mut img_host, |req| {
+        ready(req.spawn(
+            pkg_original::RENDER_IMG,
+            pkg_original::Generate {
+                prompt: Prompt::from_text("fox"),
+                count: 1,
+            },
+        ))
+    })
+    .expect("wrapped Engine result envelope must decode via output_selector");
+    assert_eq!((decoded_img.width(), decoded_img.height()), (1024, 1024));
+    assert_eq!(decoded_img.media_type(), "image/webp");
 }
 
 // ============================================================================

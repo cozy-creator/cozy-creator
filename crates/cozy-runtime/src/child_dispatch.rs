@@ -461,7 +461,11 @@ fn hydrate_artifact_handles(result_json: &str, grants: &[ChildByteGrant]) -> Str
                         map.insert("media_type".into(), Value::String(g.media_type.clone()));
                     }
                     if !map.contains_key("byte_len") {
-                        if let Some(sz) = map.get("size_bytes").and_then(Value::as_u64) {
+                        if let Some(sz) = map
+                            .get("size_bytes")
+                            .or_else(|| map.get("length"))
+                            .and_then(Value::as_u64)
+                        {
                             map.insert("byte_len".into(), json!(sz));
                         } else if let Some(g) = matched_grant {
                             map.insert("byte_len".into(), json!(g.length));
@@ -1129,7 +1133,13 @@ mod tests {
                 cancel.child(),
             )
             .expect("submit_checked succeeds");
-        let _ = pending.wait_raw().expect("child completes");
+        for _ in 0..200 {
+            if pending.is_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending.is_settled(), "checked child must complete");
 
         let pending_unchecked = disp
             .submit_checked(
@@ -1141,7 +1151,13 @@ mod tests {
                 cancel.child(),
             )
             .expect("submit_checked(0) succeeds");
-        let _ = pending_unchecked.wait_raw().expect("child completes");
+        for _ in 0..200 {
+            if pending_unchecked.is_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending_unchecked.is_settled(), "unchecked child must complete");
 
         let frames = sink.frames.lock().unwrap();
         assert_eq!(frames.len(), 2);

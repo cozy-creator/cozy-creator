@@ -185,6 +185,19 @@ pub enum OperationOutputKind {
 
 impl OperationOutputKind {
     #[inline]
+    pub const fn default_selector(self) -> Option<&'static str> {
+        match self {
+            Self::Image => Some("image"),
+            Self::Video => Some("video"),
+            Self::Audio => Some("audio"),
+            Self::Text => Some("text"),
+            Self::Mask => Some("mask"),
+            Self::Tensor => Some("tensor"),
+            Self::Json | Self::Structured => None,
+        }
+    }
+
+    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
@@ -256,6 +269,9 @@ impl OperationDescriptor {
             "result".into(),
             json!({ "kind": self.output_kind.as_str() }),
         );
+        if let Some(selector) = self.output_kind.default_selector() {
+            func.insert("output_selector".into(), Value::String(selector.to_owned()));
+        }
         if !self.media_roles.is_empty() {
             func.insert("media_roles".into(), json!(self.media_roles));
         }
@@ -827,9 +843,12 @@ impl<T: DeserializeOwned> FallbackPayloadSchema<T> for PayloadSchemaProbe<T> {
     }
 }
 
-/// Known output types advertising their exact [`OperationOutputKind`].
+/// Known output types advertising their exact [`OperationOutputKind`] and wire output selector.
 pub trait KnownOutputKind {
     fn output_kind() -> OperationOutputKind;
+    fn output_selector() -> Option<&'static str> {
+        Self::output_kind().default_selector()
+    }
 }
 
 impl KnownOutputKind for Image {
@@ -893,9 +912,17 @@ impl_json_output_kind!(
     Value
 );
 
-impl<T, const N: usize> KnownOutputKind for Bounded<T, N> {
+impl<T: KnownOutputKind, const N: usize> KnownOutputKind for Bounded<T, N> {
     fn output_kind() -> OperationOutputKind {
         OperationOutputKind::Structured
+    }
+    fn output_selector() -> Option<&'static str> {
+        match T::output_kind() {
+            OperationOutputKind::Image => Some("images"),
+            OperationOutputKind::Video => Some("videos"),
+            OperationOutputKind::Audio => Some("audios"),
+            _ => None,
+        }
     }
 }
 impl<T> KnownOutputKind for Outcome<T> {
@@ -910,22 +937,30 @@ pub struct OutputSchemaProbe<T>(pub PhantomData<fn() -> T>);
 #[doc(hidden)]
 pub trait KnownOutputSchema<T> {
     fn output_kind(&self) -> OperationOutputKind;
+    fn output_selector(&self) -> Option<&'static str>;
 }
 
 impl<T: KnownOutputKind> KnownOutputSchema<T> for &OutputSchemaProbe<T> {
     fn output_kind(&self) -> OperationOutputKind {
         T::output_kind()
     }
+    fn output_selector(&self) -> Option<&'static str> {
+        T::output_selector()
+    }
 }
 
 #[doc(hidden)]
 pub trait FallbackOutputSchema<T> {
     fn output_kind(&self) -> OperationOutputKind;
+    fn output_selector(&self) -> Option<&'static str>;
 }
 
 impl<T: Serialize> FallbackOutputSchema<T> for OutputSchemaProbe<T> {
     fn output_kind(&self) -> OperationOutputKind {
         OperationOutputKind::Structured
+    }
+    fn output_selector(&self) -> Option<&'static str> {
+        None
     }
 }
 
