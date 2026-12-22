@@ -5399,12 +5399,18 @@ impl RequestHost for SessionRequestHost<'_> {
             })?
             .slot_id;
         // Max unaliased refs in DeviceTensorStore = 2 (1 for `self.handles`, 1 for `StateSlot`).
-        self.session
-            .in_place_write_slice(slot_id, expected_version, &update_dev, axis_starts, 2)
+        let result = self.session
+            .in_place_write_slice(slot_id, expected_version, &update_dev, axis_starts, 2);
+        // A partial write can lose the target before the caller receives its undo.
+        // Invalidate the attempt here, including when called by native KV updates.
+        if matches!(&result, Err(AuthorError::Exec(crate::exec::ExecError::ValueLost { .. }))) {
+            self.cancel_token.cancel();
+        }
+        result
     }
 
     fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
-        self.session.restore_undo_region(undo)
+        self.session.restore_undo_region(undo).inspect_err(|_| self.cancel_token.cancel())
     }
 
     fn encode_text_role(
