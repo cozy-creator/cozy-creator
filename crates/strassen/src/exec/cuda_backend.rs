@@ -28,23 +28,20 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Error;
 #[cfg(feature = "cuda")]
 use crate::exec::check::verify_schedule;
 use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
+use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
-use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
 #[cfg(feature = "cuda")]
 use crate::exec::executor::{export_bound_outputs, release_exported_device_outputs};
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
-use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
-    StateSlotId,
-};
 use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, FfnAct, GateMode, GraphFingerprint, Layout,
     MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore,
@@ -61,27 +58,32 @@ use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, HardwareBudget, ResidencyMode, ScheduleOp, SlotRef,
     VmmHandleRole,
 };
+use crate::exec::tensor_store::{
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
+    StateSlotId,
+};
 use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::ulysses::UlyssesShardPlan;
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::v1::engine::{Engine, ProcessGroup};
-use crate::Error;
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, DeviceMemView, SyncEvent};
+use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, DeviceMemView, GgmlRopeLaunch, SyncEvent};
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
 #[cfg(any(feature = "cuda", test))]
 use crate::v1::engine::GraphSlotKey;
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
+#[cfg(feature = "cuda")]
+use crate::v1::nn::ggml::{GgmlRopeMode, GgmlType};
 
 mod residency;
-use residency::{PinnedWeightCache, WeightKey};
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
+use residency::{PinnedWeightCache, WeightKey};
 
 /// Canonical alias emphasizing CUDA GPU execution support on [`LiveExecBackend`].
 pub type CudaExecBackend = LiveExecBackend;
@@ -93,7 +95,13 @@ pub trait WeightByteSource: Send + Sync {
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError>;
 
     /// Optional zero-copy read-only backing slice (e.g., page-aligned TensorFS mmap chunk).
-    fn load_weight_readonly_arc(&self, _slot: &str, _key: &str) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> { Ok(None) }
+    fn load_weight_readonly_arc(
+        &self,
+        _slot: &str,
+        _key: &str,
+    ) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> {
+        Ok(None)
+    }
 
     /// Prepare/bake any active adapter overlays for `keys` strictly BEFORE `Ready` so post-Ready
     /// `weight_h2d` never allocates GPU scratch or runs silent host merges (`cr-444` Standards #4).
@@ -110,10 +118,19 @@ pub trait WeightByteSource: Send + Sync {
 }
 
 #[cfg(feature = "cuda")]
-enum LoadedWeightBytes { ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>), Owned(Vec<u8>) }
+enum LoadedWeightBytes {
+    ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    Owned(Vec<u8>),
+}
 #[cfg(feature = "cuda")]
 impl LoadedWeightBytes {
-    #[inline] fn as_slice(&self) -> &[u8] { match self { Self::ReadonlyArc(a) => (**a).as_ref(), Self::Owned(v) => v.as_slice() } }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::ReadonlyArc(a) => (**a).as_ref(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -125,7 +142,12 @@ impl AsRef<[u8]> for LoadedWeightBytes {
 }
 
 #[cfg(feature = "cuda")]
-fn load_weight_for_dma(host_weights: &BTreeMap<(String, String), Vec<u8>>, weight_source: Option<&dyn WeightByteSource>, slot: &str, key: &str) -> Result<LoadedWeightBytes, ExecError> {
+fn load_weight_for_dma(
+    host_weights: &BTreeMap<(String, String), Vec<u8>>,
+    weight_source: Option<&dyn WeightByteSource>,
+    slot: &str,
+    key: &str,
+) -> Result<LoadedWeightBytes, ExecError> {
     super::cancel::check()?;
     let loaded = if let Some(bytes) = host_weights.get(&(slot.to_owned(), key.to_owned())) {
         LoadedWeightBytes::Owned(bytes.clone())
@@ -136,7 +158,10 @@ fn load_weight_for_dma(host_weights: &BTreeMap<(String, String), Vec<u8>>, weigh
             LoadedWeightBytes::Owned(src.load_weight_bytes(slot, key)?)
         }
     } else {
-        return Err(ExecError::MissingWeight { slot: slot.to_owned(), key: key.to_owned() });
+        return Err(ExecError::MissingWeight {
+            slot: slot.to_owned(),
+            key: key.to_owned(),
+        });
     };
     super::cancel::check()?;
     Ok(loaded)
@@ -269,7 +294,9 @@ mod graph_lease_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key};
+    use super::{
+        CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key,
+    };
     use crate::exec::graph::GraphFingerprint;
     use crate::v1::engine::GraphSlotTable;
 
@@ -601,7 +628,11 @@ impl LiveExecBackend {
         self.stats.resident_tensor_bytes = self.tensor_store.resident_tensor_bytes();
     }
 
-    pub fn import_tensor(&mut self, desc: TensorDesc, bytes: &[u8]) -> Result<DeviceTensorId, ExecError> {
+    pub fn import_tensor(
+        &mut self,
+        desc: TensorDesc,
+        bytes: &[u8],
+    ) -> Result<DeviceTensorId, ExecError> {
         self.import_device_tensor(desc, bytes)
     }
 
@@ -701,16 +732,19 @@ impl LiveExecBackend {
     ) -> Result<(), ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
-                .cuda_inner()
-                .map_err(|e| map_strassen_err("restore_undo_region", undo.undo_bytes() as u64, e))?;
+            let cuda = self.engine.cuda_inner().map_err(|e| {
+                map_strassen_err("restore_undo_region", undo.undo_bytes() as u64, e)
+            })?;
             return self.tensor_store.restore_undo_region_cuda(cuda, undo);
         }
         self.tensor_store.restore_undo_region_cpu(undo)
     }
 
-    pub fn abort_state(&mut self, slot_id: StateSlotId, tentative_outputs: &[DeviceTensorId]) -> Result<StateSlot, ExecError> {
+    pub fn abort_state(
+        &mut self,
+        slot_id: StateSlotId,
+        tentative_outputs: &[DeviceTensorId],
+    ) -> Result<StateSlot, ExecError> {
         let slot = self.tensor_store.abort_state(slot_id, tentative_outputs)?;
         self.sync_tensor_store_stats();
         Ok(slot)
@@ -723,13 +757,17 @@ impl LiveExecBackend {
     }
 
     #[inline]
-    pub fn pinned_dma_config(&self) -> PinnedDmaConfig { self.dma_config }
+    pub fn pinned_dma_config(&self) -> PinnedDmaConfig {
+        self.dma_config
+    }
 
     /// Update pinned DMA staging ring config, draining & releasing prior slots cleanly.
     pub fn set_pinned_dma_config(&mut self, config: PinnedDmaConfig) {
         self.dma_config = config;
         #[cfg(feature = "cuda")]
-        if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
+        if let Some(state) = self.cuda_state.as_mut()
+            && let Some(mut ring) = state.dma_ring.take()
+        {
             let _ = ring.drain();
         }
     }
@@ -757,7 +795,10 @@ impl LiveExecBackend {
 
     #[inline]
     pub fn ulysses_rank_config(&self) -> UlyssesRankConfig {
-        self.dist.as_deref().map_or_else(UlyssesRankConfig::single, UlyssesRankConfig::from_process_group)
+        self.dist.as_deref().map_or_else(
+            UlyssesRankConfig::single,
+            UlyssesRankConfig::from_process_group,
+        )
     }
 
     /// The single immutable Ulysses rank topology validated and latched during `prepare()`.
@@ -1056,7 +1097,8 @@ impl LiveExecBackend {
             .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
             .collect();
         let bound_outputs = BTreeMap::new();
-        let out = self.execute_bound_plan_dispatch(graph, plan, &bound_inputs, &bound_outputs, false)?;
+        let out =
+            self.execute_bound_plan_dispatch(graph, plan, &bound_inputs, &bound_outputs, false)?;
         Ok(ExecOutput {
             outputs: out.host_outputs,
             residency_mode: out.residency_mode,
@@ -1169,18 +1211,20 @@ impl LiveExecBackend {
             let Some(input) = inputs.get(&inp_val) else {
                 return Err(ExecError::MissingInput(inp_val));
             };
-            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "missing value descriptor".to_owned(),
-            })?;
-            let slice = plan
-                .arena
-                .value_slices
-                .get(&inp_val)
+            let desc = graph
+                .value_desc(inp_val)
                 .ok_or_else(|| ExecError::Backend {
                     context: format!("input {inp_val}"),
-                    detail: "missing planned arena slice".to_owned(),
+                    detail: "missing value descriptor".to_owned(),
                 })?;
+            let slice =
+                plan.arena
+                    .value_slices
+                    .get(&inp_val)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing planned arena slice".to_owned(),
+                    })?;
             match input {
                 ExecInput::Host(bytes) => {
                     let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
@@ -1225,10 +1269,12 @@ impl LiveExecBackend {
             match &inputs[&inp_val] {
                 ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
                 ExecInput::Device(handle) => {
-                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                        context: format!("input {inp_val}"),
-                        detail: "missing value descriptor".to_owned(),
-                    })?;
+                    let desc = graph
+                        .value_desc(inp_val)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: format!("input {inp_val}"),
+                            detail: "missing value descriptor".to_owned(),
+                        })?;
                     self.copy_device_input(slice, desc, handle)?;
                 }
             }
@@ -1340,23 +1386,22 @@ impl LiveExecBackend {
                             };
                             match end_res {
                                 Ok(()) => {
-                                    let cuda = self.engine.cuda_inner().map_err(|e| {
-                                        map_strassen_err("cuda_graph_sync", 0, e)
-                                    })?;
-                                    cuda.sync_compute_stream().map_err(|e| {
-                                        map_strassen_err("cuda_graph_sync", 0, e)
-                                    })?;
+                                    let cuda = self
+                                        .engine
+                                        .cuda_inner()
+                                        .map_err(|e| map_strassen_err("cuda_graph_sync", 0, e))?;
+                                    cuda.sync_compute_stream()
+                                        .map_err(|e| map_strassen_err("cuda_graph_sync", 0, e))?;
                                     if let Some(state) = self.cuda_state.as_mut() {
-                                        let evicted = state.captured_plans.insert(
-                                            CapturedComputeGraph {
+                                        let evicted =
+                                            state.captured_plans.insert(CapturedComputeGraph {
                                                 fingerprint: plan.graph_fingerprint,
                                                 plan_layout_digest,
                                                 arena_va,
                                                 pinned_vas: required_pinned_vas,
                                                 lease: slot_lease,
                                                 last_touch: 0,
-                                            },
-                                        );
+                                            });
                                         if !evicted.is_empty() {
                                             self.engine.destroy_graph_slots(&evicted);
                                         }
@@ -1464,10 +1509,12 @@ impl LiveExecBackend {
             match &inputs[&inp_val] {
                 ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
                 ExecInput::Device(handle) => {
-                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                        context: format!("input {inp_val}"),
-                        detail: "missing value descriptor".to_owned(),
-                    })?;
+                    let desc = graph
+                        .value_desc(inp_val)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: format!("input {inp_val}"),
+                            detail: "missing value descriptor".to_owned(),
+                        })?;
                     self.copy_device_input(slice, desc, handle)?;
                 }
             }
@@ -1488,16 +1535,31 @@ impl LiveExecBackend {
         for segment in partition_schedule_into_segments(graph, plan) {
             match segment {
                 ScheduleSegment::SyncOrCopy(op_idx) => match &plan.schedule[op_idx] {
-                    ScheduleOp::WeightH2D { slot, weights, bytes, .. } => self.weight_h2d(*slot, weights, *bytes)?,
-                    ScheduleOp::SignalCopyReady { event, slot, .. } => self.signal_copy_ready(*event, *slot)?,
-                    ScheduleOp::WaitCopyReady { event, slot, .. } => self.wait_copy_ready(*event, *slot)?,
-                    ScheduleOp::SignalCopyFree { event, slot, .. } => self.signal_copy_free(*event, *slot)?,
-                    ScheduleOp::WaitCopyFree { event, slot, .. } => self.wait_copy_free(*event, *slot)?,
+                    ScheduleOp::WeightH2D {
+                        slot,
+                        weights,
+                        bytes,
+                        ..
+                    } => self.weight_h2d(*slot, weights, *bytes)?,
+                    ScheduleOp::SignalCopyReady { event, slot, .. } => {
+                        self.signal_copy_ready(*event, *slot)?
+                    }
+                    ScheduleOp::WaitCopyReady { event, slot, .. } => {
+                        self.wait_copy_ready(*event, *slot)?
+                    }
+                    ScheduleOp::SignalCopyFree { event, slot, .. } => {
+                        self.signal_copy_free(*event, *slot)?
+                    }
+                    ScheduleOp::WaitCopyFree { event, slot, .. } => {
+                        self.wait_copy_free(*event, *slot)?
+                    }
                     ScheduleOp::TerminalJoin { drain_events, .. } => {
                         self.terminal_join(drain_events)?;
                         saw_terminal_join = true;
                     }
-                    ScheduleOp::ComputeNode { .. } => self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?,
+                    ScheduleOp::ComputeNode { .. } => {
+                        self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?
+                    }
                     ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. } => {
                         return Err(ExecError::Backend {
                             context: "cuda_streaming_graphlets".to_owned(),
@@ -1505,19 +1567,39 @@ impl LiveExecBackend {
                         });
                     }
                 },
-                ScheduleSegment::ComputeRun { seg_idx, start_op, end_op, capture_safe, used_ring_slots, used_pinned_keys } => {
+                ScheduleSegment::ComputeRun {
+                    seg_idx,
+                    start_op,
+                    end_op,
+                    capture_safe,
+                    used_ring_slots,
+                    used_pinned_keys,
+                } => {
                     self.cost_tracker.mark_compute_start();
                     if !capture_safe || (end_op - start_op) < 2 {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
-                        self.run_or_capture_graphlet(graph, plan, plan_layout_digest, seg_idx, start_op, end_op, arena_va, &used_ring_slots, &used_pinned_keys)?;
+                        self.run_or_capture_graphlet(
+                            graph,
+                            plan,
+                            plan_layout_digest,
+                            seg_idx,
+                            start_op,
+                            end_op,
+                            arena_va,
+                            &used_ring_slots,
+                            &used_pinned_keys,
+                        )?;
                     }
                 }
             }
         }
 
         if !saw_terminal_join {
-            self.engine.cuda_inner().and_then(|c| c.sync_compute_stream()).map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
+            self.engine
+                .cuda_inner()
+                .and_then(|c| c.sync_compute_stream())
+                .map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
             self.cost_tracker.finish_run(None);
         }
         let (host_outputs, device_outputs, ordered_outputs) =
@@ -1564,29 +1646,51 @@ impl LiveExecBackend {
                 plan_layout_digest,
                 seg_idx,
                 arena_va,
-                ring_slot_vas_digest: digest_ring_slot_vas(used_ring_slots, |id| s.staged.get(&id).map_or(0, |st| st.buf.ptr())),
-                staged_offsets_digest: digest_staged_offsets(used_ring_slots, |id| s.staged.get(&id).map(|st| st.offsets.iter())),
-                pinned_vas_digest: digest_pinned_vas(used_pinned_keys, |k| s.pinned.get(k).map_or(0, DeviceBuf::ptr)),
+                ring_slot_vas_digest: digest_ring_slot_vas(used_ring_slots, |id| {
+                    s.staged.get(&id).map_or(0, |st| st.buf.ptr())
+                }),
+                staged_offsets_digest: digest_staged_offsets(used_ring_slots, |id| {
+                    s.staged.get(&id).map(|st| st.offsets.iter())
+                }),
+                pinned_vas_digest: digest_pinned_vas(used_pinned_keys, |k| {
+                    s.pinned.get(k).map_or(0, DeviceBuf::ptr)
+                }),
             }
         };
 
         let replay_slot = {
             let eng = &self.engine;
-            self.cuda_state.as_mut().and_then(|s| s.graphlets.resolve_live(&key, |l| eng.is_graph_slot_live(l)))
+            self.cuda_state.as_mut().and_then(|s| {
+                s.graphlets
+                    .resolve_live(&key, |l| eng.is_graph_slot_live(l))
+            })
         };
         if let Some(slot_idx) = replay_slot {
-            self.engine.cuda_inner().and_then(|c| c.launch_graph(slot_idx)).map_err(|e| map_strassen_err("cuda_graphlet_replay", 0, e))?;
+            self.engine
+                .cuda_inner()
+                .and_then(|c| c.launch_graph(slot_idx))
+                .map_err(|e| map_strassen_err("cuda_graphlet_replay", 0, e))?;
             self.stats.cuda_graphlet_replays = self.stats.cuda_graphlet_replays.saturating_add(1);
             return Ok(());
         }
 
-        if let Some(stale) = self.cuda_state.as_mut().and_then(|s| s.graphlets.take_stale(plan.graph_fingerprint, seg_idx)) {
+        if let Some(stale) = self
+            .cuda_state
+            .as_mut()
+            .and_then(|s| s.graphlets.take_stale(plan.graph_fingerprint, seg_idx))
+        {
             self.engine.destroy_graph_slots(&[stale]);
         }
         let (owner_weak, graph_ns, preferred) = self
             .cuda_state
             .as_ref()
-            .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns, s.graphlets.live_slot_indices()))
+            .map(|s| {
+                (
+                    Arc::downgrade(&s.graph_owner),
+                    s.graph_ns,
+                    s.graphlets.live_slot_indices(),
+                )
+            })
             .ok_or_else(|| ExecError::Backend {
                 context: format!("cuda_graphlet_capture[{seg_idx}]"),
                 detail: "missing CUDA execution state".to_owned(),
@@ -1620,14 +1724,19 @@ impl LiveExecBackend {
                     return Err(map_strassen_err("cuda_graphlet_begin", 0, err));
                 }
                 super::cancel::check()?;
-                self.stats.cuda_graphlet_fallbacks = self.stats.cuda_graphlet_fallbacks.saturating_add(1);
+                self.stats.cuda_graphlet_fallbacks =
+                    self.stats.cuda_graphlet_fallbacks.saturating_add(1);
                 return self.run_schedule_compute_range(graph, plan, start_op, end_op);
             }
-            Err(CaptureSegmentError::Fatal(err)) => return Err(map_strassen_err("cuda_graphlet_begin", 0, err)),
+            Err(CaptureSegmentError::Fatal(err)) => {
+                return Err(map_strassen_err("cuda_graphlet_begin", 0, err));
+            }
         };
 
         if let Err(err) = self.run_schedule_compute_range(graph, plan, start_op, end_op) {
-            if let Ok(cuda) = self.engine.cuda_inner() { cuda.abort_capture_segment(cap_guard); }
+            if let Ok(cuda) = self.engine.cuda_inner() {
+                cuda.abort_capture_segment(cap_guard);
+            }
             self.engine.destroy_graph_slots(&[slot_lease]);
             return Err(err);
         }
@@ -1638,11 +1747,21 @@ impl LiveExecBackend {
             .end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard);
         match end_res {
             Ok(()) => {
-                let evicted = self.cuda_state.as_mut()
-                    .map(|s| s.graphlets.insert(CapturedGraphlet { key, lease: slot_lease }))
+                let evicted = self
+                    .cuda_state
+                    .as_mut()
+                    .map(|s| {
+                        s.graphlets.insert(CapturedGraphlet {
+                            key,
+                            lease: slot_lease,
+                        })
+                    })
                     .unwrap_or_default();
-                if !evicted.is_empty() { self.engine.destroy_graph_slots(&evicted); }
-                self.stats.cuda_graphlet_captures = self.stats.cuda_graphlet_captures.saturating_add(1);
+                if !evicted.is_empty() {
+                    self.engine.destroy_graph_slots(&evicted);
+                }
+                self.stats.cuda_graphlet_captures =
+                    self.stats.cuda_graphlet_captures.saturating_add(1);
                 Ok(())
             }
             Err(CaptureSegmentError::RecoverableCapture(err)) => {
@@ -1651,7 +1770,8 @@ impl LiveExecBackend {
                     return Err(map_strassen_err("cuda_graphlet_end", 0, err));
                 }
                 super::cancel::check()?;
-                self.stats.cuda_graphlet_fallbacks = self.stats.cuda_graphlet_fallbacks.saturating_add(1);
+                self.stats.cuda_graphlet_fallbacks =
+                    self.stats.cuda_graphlet_fallbacks.saturating_add(1);
                 self.run_schedule_compute_range(graph, plan, start_op, end_op)
             }
             Err(CaptureSegmentError::Fatal(err)) => {
@@ -1695,16 +1815,20 @@ impl LiveExecBackend {
                 })?;
                 let mut input_descs = Vec::with_capacity(node.inputs.len());
                 for &val_id in &node.inputs {
-                    input_descs.push(graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} input {val_id}"),
-                        detail: "value desc missing".to_owned(),
+                    input_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: format!("node {node_id} input {val_id}"),
+                            detail: "value desc missing".to_owned(),
+                        }
                     })?);
                 }
                 let mut output_descs = Vec::with_capacity(node.outputs.len());
                 for &val_id in &node.outputs {
-                    output_descs.push(graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
-                        context: format!("node {node_id} output {val_id}"),
-                        detail: "value desc missing".to_owned(),
+                    output_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: format!("node {node_id} output {val_id}"),
+                            detail: "value desc missing".to_owned(),
+                        }
                     })?);
                 }
                 self.execute_node(
@@ -1764,7 +1888,9 @@ fn ring_slot_reservations(plan: &CompiledPlan) -> Result<BTreeMap<SlotId, usize>
             ..
         } = op
         {
-            let needed = staged_weights_bytes(weights).unwrap_or(u64::MAX).max(*bytes);
+            let needed = staged_weights_bytes(weights)
+                .unwrap_or(u64::MAX)
+                .max(*bytes);
             if slots.get(&slot.slot).is_none_or(|&cap| needed > cap as u64) {
                 return Err(ExecError::Backend {
                     context: format!("weight transfer into {slot}"),
@@ -1937,7 +2063,11 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
             let off = base + idx * 4;
             let b = buf.get(off..off + 4).ok_or_else(|| ExecError::Backend {
                 context: "read_elem_f32(F32)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds (len={})", off + 4, buf.len()),
+                detail: format!(
+                    "offset {off}..{} out of bounds (len={})",
+                    off + 4,
+                    buf.len()
+                ),
             })?;
             Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         }
@@ -1945,7 +2075,11 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
             let off = base + idx * 2;
             let b = buf.get(off..off + 2).ok_or_else(|| ExecError::Backend {
                 context: "read_elem_f32(Bf16)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds (len={})", off + 2, buf.len()),
+                detail: format!(
+                    "offset {off}..{} out of bounds (len={})",
+                    off + 2,
+                    buf.len()
+                ),
             })?;
             Ok(bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
         }
@@ -1953,7 +2087,11 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
             let off = base + idx * 2;
             let b = buf.get(off..off + 2).ok_or_else(|| ExecError::Backend {
                 context: "read_elem_f32(Fp16)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds (len={})", off + 2, buf.len()),
+                detail: format!(
+                    "offset {off}..{} out of bounds (len={})",
+                    off + 2,
+                    buf.len()
+                ),
             })?;
             Ok(f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
         }
@@ -1974,28 +2112,34 @@ fn write_elem_f32(
     match dtype {
         DType::F32 => {
             let off = base + idx * 4;
-            let dst = buf.get_mut(off..off + 4).ok_or_else(|| ExecError::Backend {
-                context: "write_elem_f32(F32)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds", off + 4),
-            })?;
+            let dst = buf
+                .get_mut(off..off + 4)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "write_elem_f32(F32)".to_owned(),
+                    detail: format!("offset {off}..{} out of bounds", off + 4),
+                })?;
             dst.copy_from_slice(&val.to_le_bytes());
             Ok(())
         }
         DType::Bf16 => {
             let off = base + idx * 2;
-            let dst = buf.get_mut(off..off + 2).ok_or_else(|| ExecError::Backend {
-                context: "write_elem_f32(Bf16)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds", off + 2),
-            })?;
+            let dst = buf
+                .get_mut(off..off + 2)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "write_elem_f32(Bf16)".to_owned(),
+                    detail: format!("offset {off}..{} out of bounds", off + 2),
+                })?;
             dst.copy_from_slice(&f32_to_bf16_bits(val).to_le_bytes());
             Ok(())
         }
         DType::Fp16 => {
             let off = base + idx * 2;
-            let dst = buf.get_mut(off..off + 2).ok_or_else(|| ExecError::Backend {
-                context: "write_elem_f32(Fp16)".to_owned(),
-                detail: format!("offset {off}..{} out of bounds", off + 2),
-            })?;
+            let dst = buf
+                .get_mut(off..off + 2)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "write_elem_f32(Fp16)".to_owned(),
+                    detail: format!("offset {off}..{} out of bounds", off + 2),
+                })?;
             dst.copy_from_slice(&f32_to_f16_bits(val).to_le_bytes());
             Ok(())
         }
@@ -2168,7 +2312,9 @@ impl ExecBackend for LiveExecBackend {
             if matches!(
                 w.encoding,
                 WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
-            ) && !self.host_weights.contains_key(&(w.slot.clone(), w.key.clone()))
+            ) && !self
+                .host_weights
+                .contains_key(&(w.slot.clone(), w.key.clone()))
                 && !src.serves_packed_encoding(w.encoding)
             {
                 return Err(PlanError::InvalidGraph(format!(
@@ -2379,7 +2525,8 @@ impl ExecBackend for LiveExecBackend {
         }
 
         // Pre-allocate or reuse staging/ring slot buffers so Ready->Running allocates 0 bytes.
-        self.cpu_staged.retain(|sid, _| slot_max_bytes.contains_key(sid));
+        self.cpu_staged
+            .retain(|sid, _| slot_max_bytes.contains_key(sid));
         for (slot_id, cap) in slot_max_bytes {
             let needs_alloc = self
                 .cpu_staged
@@ -2454,32 +2601,27 @@ impl ExecBackend for LiveExecBackend {
                 .map_err(|e| map_strassen_err("prepare_device_outputs", surviving_bytes, e))?;
             let (driver, device, stream) =
                 (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-            let state = self
-                .cuda_state
-                .as_mut()
-                .ok_or_else(|| ExecError::Backend {
-                    context: "prepare_device_outputs".to_owned(),
-                    detail: "CUDA state not initialized".to_owned(),
-                })?;
+            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
+                context: "prepare_device_outputs".to_owned(),
+                detail: "CUDA state not initialized".to_owned(),
+            })?;
             state.prepared_outputs.clear();
             for out_val in device_out_ids {
-                let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
-                    ExecError::Backend {
-                        context: format!("prepare_device_outputs({out_val})"),
-                        detail: "missing planned arena slice".to_owned(),
-                    }
-                })?;
+                let slice =
+                    plan.arena
+                        .value_slices
+                        .get(&out_val)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: format!("prepare_device_outputs({out_val})"),
+                            detail: "missing planned arena slice".to_owned(),
+                        })?;
                 let (_, len) = slice_bounds(slice, "prepare_device_outputs")?;
                 let alloc_len = if len == 0 { 0 } else { len.max(256) };
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    alloc_len,
-                    stream,
-                )
-                .map_err(|e| {
-                    map_strassen_err("prepare_device_outputs_alloc", alloc_len as u64, e)
-                })?;
+                let buf =
+                    DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, stream)
+                        .map_err(|e| {
+                            map_strassen_err("prepare_device_outputs_alloc", alloc_len as u64, e)
+                        })?;
                 state.prepared_outputs.insert(out_val, (buf, len as u64));
                 self.stats.total_device_allocations =
                     self.stats.total_device_allocations.saturating_add(1);
@@ -2493,10 +2635,14 @@ impl ExecBackend for LiveExecBackend {
 
         self.cpu_prepared_outputs.clear();
         for out_val in device_out_ids {
-            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| ExecError::Backend {
-                context: format!("prepare_device_outputs({out_val})"),
-                detail: "missing planned arena slice".to_owned(),
-            })?;
+            let slice =
+                plan.arena
+                    .value_slices
+                    .get(&out_val)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: format!("prepare_device_outputs({out_val})"),
+                        detail: "missing planned arena slice".to_owned(),
+                    })?;
             let (_, len) = slice_bounds(slice, "prepare_device_outputs")?;
             self.cpu_prepared_outputs.insert(out_val, vec![0u8; len]);
             self.stats.total_device_allocations =
@@ -2642,26 +2788,57 @@ impl ExecBackend for LiveExecBackend {
     ) -> Result<(), ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("weight_h2d", 0, e))?;
-            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend { context: format!("weight_h2d({slot})"), detail: "CUDA state not initialized".to_owned() })?;
-            let dma_ring = state.dma_ring.get_or_insert_with(|| PinnedDmaRing::new(cuda.driver_arc(), cuda.context_handle(), cuda.copy_stream(), self.dma_config));
-            let staged = state.staged.get_mut(&slot.slot).ok_or_else(|| ExecError::Backend { context: format!("weight_h2d({slot})"), detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned() })?;
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("weight_h2d", 0, e))?;
+            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
+                context: format!("weight_h2d({slot})"),
+                detail: "CUDA state not initialized".to_owned(),
+            })?;
+            let dma_ring = state.dma_ring.get_or_insert_with(|| {
+                PinnedDmaRing::new(
+                    cuda.driver_arc(),
+                    cuda.context_handle(),
+                    cuda.copy_stream(),
+                    self.dma_config,
+                )
+            });
+            let staged = state
+                .staged
+                .get_mut(&slot.slot)
+                .ok_or_else(|| ExecError::Backend {
+                    context: format!("weight_h2d({slot})"),
+                    detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
+                })?;
             staged.offsets.clear();
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
             let mut h2d_kind = H2dTransferKind::Unknown;
             let h2d_t0 = Instant::now();
             for w in weights {
-                let payload = load_weight_for_dma(&self.host_weights, self.weight_source.as_deref(), &w.slot, &w.key)?;
+                let payload = load_weight_for_dma(
+                    &self.host_weights,
+                    self.weight_source.as_deref(),
+                    &w.slot,
+                    &w.key,
+                )?;
                 let len = payload.as_slice().len();
                 if len as u64 != w.bytes {
-                    return Err(ExecError::ByteLengthMismatch { context: format!("streamed weight '{}'", w.key), expected: usize::try_from(w.bytes).unwrap_or(usize::MAX), actual: len });
+                    return Err(ExecError::ByteLengthMismatch {
+                        context: format!("streamed weight '{}'", w.key),
+                        expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
+                        actual: len,
+                    });
                 }
                 // Kernels load weights (quantized parts included) with 16-byte vector reads.
                 cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
                 let end = cursor + len;
-                if end > staged.capacity_bytes { return Err(ExecError::UnplannedAllocation { count: 1 }); }
+                if end > staged.capacity_bytes {
+                    return Err(ExecError::UnplannedAllocation { count: 1 });
+                }
                 if len > 0 {
-                    let out = dma_ring.upload_bytes(&staged.buf, cursor, payload.as_slice(), None)?;
+                    let out =
+                        dma_ring.upload_bytes(&staged.buf, cursor, payload.as_slice(), None)?;
                     if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
                         h2d_kind = H2dTransferKind::Pinned;
                     } else if out.fallback_bytes > 0 && h2d_kind == H2dTransferKind::Unknown {
@@ -2669,15 +2846,24 @@ impl ExecBackend for LiveExecBackend {
                     }
                     self.stats.record_dma_outcome(out);
                 }
-                staged.offsets.insert((w.slot.clone(), w.key.clone()), (cursor, len));
+                staged
+                    .offsets
+                    .insert((w.slot.clone(), w.key.clone()), (cursor, len));
                 cursor = end;
                 total_bytes = total_bytes.saturating_add(len as u64);
             }
             let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
-            self.stats.streamed_bytes_h2d_last_run = self.stats.streamed_bytes_h2d_last_run.saturating_add(total_bytes);
-            self.stats.streamed_bytes_h2d_total = self.stats.streamed_bytes_h2d_total.saturating_add(total_bytes);
-            self.cost_tracker.record_h2d(total_bytes, h2d_elapsed, h2d_kind);
+            self.stats.streamed_bytes_h2d_last_run = self
+                .stats
+                .streamed_bytes_h2d_last_run
+                .saturating_add(total_bytes);
+            self.stats.streamed_bytes_h2d_total = self
+                .stats
+                .streamed_bytes_h2d_total
+                .saturating_add(total_bytes);
+            self.cost_tracker
+                .record_h2d(total_bytes, h2d_elapsed, h2d_kind);
             return Ok(());
         }
 
@@ -2974,36 +3160,71 @@ impl ExecBackend for LiveExecBackend {
         )
     }
 
-    fn copy_device_input(&mut self, slice: &ArenaSlice, expected_desc: &TensorDesc, handle: &DeviceTensorId) -> Result<(), ExecError> {
+    fn copy_device_input(
+        &mut self,
+        slice: &ArenaSlice,
+        expected_desc: &TensorDesc,
+        handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
         let (off, len) = slice_bounds(slice, "copy_device_input")?;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("copy_device_input", len as u64, e))?;
-            let dst_ptr = if len == 0 { 0 } else { cuda_arena_ptr(self.cuda_state.as_ref(), off, "copy_device_input")? };
-            let dtod = self.tensor_store.copy_to_cuda_arena(cuda, handle, expected_desc, dst_ptr, len)?;
-            self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(dtod);
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("copy_device_input", len as u64, e))?;
+            let dst_ptr = if len == 0 {
+                0
+            } else {
+                cuda_arena_ptr(self.cuda_state.as_ref(), off, "copy_device_input")?
+            };
+            let dtod =
+                self.tensor_store
+                    .copy_to_cuda_arena(cuda, handle, expected_desc, dst_ptr, len)?;
+            self.stats.device_to_device_bytes_last_run = self
+                .stats
+                .device_to_device_bytes_last_run
+                .saturating_add(dtod);
             self.sync_tensor_store_stats();
             return Ok(());
         }
         let bytes = self.tensor_store.read_cpu_resident(handle, expected_desc)?;
         if bytes.len() != len {
-            return Err(ExecError::ByteLengthMismatch { context: "copy_device_input".to_owned(), expected: len, actual: bytes.len() });
+            return Err(ExecError::ByteLengthMismatch {
+                context: "copy_device_input".to_owned(),
+                expected: len,
+                actual: bytes.len(),
+            });
         }
-        let dst = self.cpu_arena.get_mut(off..off + len).ok_or_else(|| ExecError::Backend {
-            context: "copy_device_input".to_owned(),
-            detail: "slice out of arena bounds".to_owned(),
-        })?;
+        let dst = self
+            .cpu_arena
+            .get_mut(off..off + len)
+            .ok_or_else(|| ExecError::Backend {
+                context: "copy_device_input".to_owned(),
+                detail: "slice out of arena bounds".to_owned(),
+            })?;
         dst.copy_from_slice(&bytes);
-        self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+        self.stats.device_to_device_bytes_last_run = self
+            .stats
+            .device_to_device_bytes_last_run
+            .saturating_add(len as u64);
         self.sync_tensor_store_stats();
         Ok(())
     }
 
-    fn retain_device_output(&mut self, val_id: ValId, slice: &ArenaSlice, desc: &TensorDesc) -> Result<DeviceTensorId, ExecError> {
+    fn retain_device_output(
+        &mut self,
+        val_id: ValId,
+        slice: &ArenaSlice,
+        desc: &TensorDesc,
+    ) -> Result<DeviceTensorId, ExecError> {
         let (off, len) = slice_bounds(slice, "retain_device_output")?;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("retain_device_output", len as u64, e))?;
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("retain_device_output", len as u64, e))?;
             let (buf, expected_len) = self
                 .cuda_state
                 .as_mut()
@@ -3017,13 +3238,19 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
             if len > 0 {
-                let src_ptr = cuda_arena_ptr(self.cuda_state.as_ref(), off, "retain_device_output")?;
+                let src_ptr =
+                    cuda_arena_ptr(self.cuda_state.as_ref(), off, "retain_device_output")?;
                 // Asynchronous DtoD stays ordered on compute_stream (no per-output host sync!).
                 cuda.dtod_async(buf.ptr(), src_ptr, len)
                     .map_err(|e| map_strassen_err("retain_device_output_dtod", len as u64, e))?;
             }
-            let handle = self.tensor_store.insert_cuda_device(desc.clone(), buf, len as u64)?;
-            self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+            let handle = self
+                .tensor_store
+                .insert_cuda_device(desc.clone(), buf, len as u64)?;
+            self.stats.device_to_device_bytes_last_run = self
+                .stats
+                .device_to_device_bytes_last_run
+                .saturating_add(len as u64);
             self.sync_tensor_store_stats();
             return Ok(handle);
         }
@@ -3038,13 +3265,19 @@ impl ExecBackend for LiveExecBackend {
                 actual: len,
             });
         }
-        let src = self.cpu_arena.get(off..off + len).ok_or_else(|| ExecError::Backend {
-            context: "retain_device_output".to_owned(),
-            detail: "slice out of arena bounds".to_owned(),
-        })?;
+        let src = self
+            .cpu_arena
+            .get(off..off + len)
+            .ok_or_else(|| ExecError::Backend {
+                context: "retain_device_output".to_owned(),
+                detail: "slice out of arena bounds".to_owned(),
+            })?;
         buf.copy_from_slice(src);
         let handle = self.tensor_store.insert_cpu_resident(desc.clone(), buf)?;
-        self.stats.device_to_device_bytes_last_run = self.stats.device_to_device_bytes_last_run.saturating_add(len as u64);
+        self.stats.device_to_device_bytes_last_run = self
+            .stats
+            .device_to_device_bytes_last_run
+            .saturating_add(len as u64);
         self.sync_tensor_store_stats();
         Ok(handle)
     }
@@ -3063,7 +3296,10 @@ impl ExecBackend for LiveExecBackend {
         let (out, was_resident) = {
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
-                let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("readback_tensor", handle.byte_len(), e))?;
+                let cuda = self
+                    .engine
+                    .cuda_inner()
+                    .map_err(|e| map_strassen_err("readback_tensor", handle.byte_len(), e))?;
                 self.tensor_store.readback_cuda(cuda, handle)?
             } else {
                 self.tensor_store.readback_cpu(handle)?
@@ -3074,17 +3310,25 @@ impl ExecBackend for LiveExecBackend {
             }
         };
         if was_resident {
-            self.stats.device_to_host_output_bytes_last_run =
-                self.stats.device_to_host_output_bytes_last_run.saturating_add(out.len() as u64);
+            self.stats.device_to_host_output_bytes_last_run = self
+                .stats
+                .device_to_host_output_bytes_last_run
+                .saturating_add(out.len() as u64);
         }
         Ok(out)
     }
 
-    fn import_device_tensor(&mut self, desc: TensorDesc, bytes: &[u8]) -> Result<DeviceTensorId, ExecError> {
-        let declared = desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
-            context: "import_tensor".to_owned(),
-            detail: e.to_string(),
-        })?;
+    fn import_device_tensor(
+        &mut self,
+        desc: TensorDesc,
+        bytes: &[u8],
+    ) -> Result<DeviceTensorId, ExecError> {
+        let declared = desc
+            .byte_len()
+            .map_err(|e| ExecError::InvalidTensorBinding {
+                context: "import_tensor".to_owned(),
+                detail: e.to_string(),
+            })?;
         if bytes.len() as u64 != declared {
             return Err(ExecError::ByteLengthMismatch {
                 context: "import_tensor".to_owned(),
@@ -3094,21 +3338,43 @@ impl ExecBackend for LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("import_tensor", declared, e))?;
-            let alloc_len = if bytes.is_empty() { 0 } else { bytes.len().max(256) };
-            let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
-                .map_err(|e| map_strassen_err("import_tensor_alloc", alloc_len as u64, e))?;
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("import_tensor", declared, e))?;
+            let alloc_len = if bytes.is_empty() {
+                0
+            } else {
+                bytes.len().max(256)
+            };
+            let buf = DeviceBuf::alloc_on_stream(
+                cuda.driver_arc(),
+                cuda.device(),
+                alloc_len,
+                cuda.compute_stream(),
+            )
+            .map_err(|e| map_strassen_err("import_tensor_alloc", alloc_len as u64, e))?;
             if !bytes.is_empty() {
-                buf.upload_sync(bytes, cuda.compute_stream()).map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                buf.upload_sync(bytes, cuda.compute_stream())
+                    .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
             }
             let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
-            self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(1);
-            self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(declared);
+            self.stats.total_device_allocations =
+                self.stats.total_device_allocations.saturating_add(1);
+            self.stats.host_to_device_input_bytes_last_run = self
+                .stats
+                .host_to_device_input_bytes_last_run
+                .saturating_add(declared);
             self.sync_tensor_store_stats();
             return Ok(handle);
         }
-        let handle = self.tensor_store.insert_cpu_resident(desc, bytes.to_vec())?;
-        self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(declared);
+        let handle = self
+            .tensor_store
+            .insert_cpu_resident(desc, bytes.to_vec())?;
+        self.stats.host_to_device_input_bytes_last_run = self
+            .stats
+            .host_to_device_input_bytes_last_run
+            .saturating_add(declared);
         self.sync_tensor_store_stats();
         Ok(handle)
     }
@@ -3129,7 +3395,9 @@ impl LiveExecBackend {
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
+            if let Some(state) = self.cuda_state.as_mut()
+                && let Some(mut ring) = state.dma_ring.take()
+            {
                 let _ = ring.drain();
             }
             let _ = self.engine.sync_compute();
@@ -3185,7 +3453,11 @@ fn slice_bounds(slice: &ArenaSlice, ctx: &str) -> Result<(usize, usize), ExecErr
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_arena_ptr(state: Option<&CudaExecState>, off: usize, ctx: &str) -> Result<CuDevicePtr, ExecError> {
+fn cuda_arena_ptr(
+    state: Option<&CudaExecState>,
+    off: usize,
+    ctx: &str,
+) -> Result<CuDevicePtr, ExecError> {
     let arena = state
         .and_then(|s| s.arena.as_ref())
         .ok_or_else(|| ExecError::Backend {
@@ -3360,13 +3632,8 @@ impl LiveExecBackend {
                     .map_err(|e| refuse(e.to_string()))?
                     .checked_next_multiple_of(256)
                     .ok_or_else(|| refuse("modulate_linear x_bytes overflow".to_owned()))?;
-                let mod_ws = modulate_f32_workspace_bytes(
-                    x,
-                    scale,
-                    shift_dt,
-                    *zero_centered,
-                )
-                .map_err(refuse)?;
+                let mod_ws = modulate_f32_workspace_bytes(x, scale, shift_dt, *zero_centered)
+                    .map_err(refuse)?;
                 cuda.cublas()
                     .linear_plan_workspace_bytes(
                         x.dtype,
@@ -3376,9 +3643,9 @@ impl LiveExecBackend {
                         cuda.cublas_workspace().bytes(),
                     )
                     .and_then(|_| {
-                        x_bytes
-                            .checked_add(mod_ws)
-                            .ok_or_else(|| Error::Config("modulate_linear workspace overflow".into()))
+                        x_bytes.checked_add(mod_ws).ok_or_else(|| {
+                            Error::Config("modulate_linear workspace overflow".into())
+                        })
                     })
             }
             ("modulate_workspace_bytes", OpKind::Modulate { zero_centered, .. }) => {
@@ -3484,7 +3751,9 @@ impl LiveExecBackend {
                     .checked_add(k_f32)
                     .and_then(|v| v.checked_add(scores_f32))
                     .and_then(|v| v.checked_add(probs_low))
-                    .ok_or_else(|| Error::Config("single_head_sdpa_tiled workspace overflow".into()))
+                    .ok_or_else(|| {
+                        Error::Config("single_head_sdpa_tiled workspace overflow".into())
+                    })
             }
             ("quick_gelu_workspace_bytes", OpKind::QuickGelu) => {
                 let x = input(0, 1)?;
@@ -3578,6 +3847,91 @@ impl LiveExecBackend {
                         p.mask == AttentionMask::Causal,
                     )
                 }
+            }
+            (
+                "kv_attention_workspace_bytes",
+                OpKind::KvAttention {
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    mask,
+                    has_prefix,
+                    has_new_kv,
+                    ..
+                },
+            ) => {
+                let q = input(0, 4)?;
+                let batch = q.shape[0];
+                let seq_q = q.shape[1];
+                let eb = q.dtype.byte_size();
+                let (prefix_cap, new_seq) = match (*has_prefix, *has_new_kv) {
+                    (true, true) => (input(3, 4)?.shape[1], input(1, 4)?.shape[1]),
+                    (true, false) => (input(1, 4)?.shape[1], 0),
+                    (false, true) => (0, input(1, 4)?.shape[1]),
+                    (false, false) => {
+                        return Err(refuse("kv_attention has no kv inputs".to_owned()));
+                    }
+                };
+                let max_sk = prefix_cap.saturating_add(new_seq).max(1);
+                let cat_half = if *has_prefix && *has_new_kv {
+                    (batch * max_sk * (*kv_heads) * (*head_dim) * eb).next_multiple_of(256) as u64
+                } else {
+                    0
+                };
+                let cat_bytes = cat_half.saturating_mul(2);
+                let is_f16 = q.dtype == DType::Fp16;
+                let sdpa_ws = if heads != kv_heads {
+                    let b_i = as_i32(batch)?;
+                    let sq_i = as_i32(seq_q)?;
+                    let sk_i = as_i32(max_sk)?;
+                    let h_q = as_i32(*heads)?;
+                    let h_kv = as_i32(*kv_heads)?;
+                    let hd = as_i32(*head_dim)?;
+                    let q_seq = i64::from(as_i32(heads * head_dim)?);
+                    let kv_seq = i64::from(as_i32(kv_heads * head_dim)?);
+                    let q_batch = i64::from(sq_i) * q_seq;
+                    let kv_batch = i64::from(sk_i) * kv_seq;
+                    let strides = [
+                        q_batch, q_seq, kv_batch, kv_seq, kv_batch, kv_seq, q_batch, q_seq,
+                    ];
+                    cuda.ops()
+                        .sdpa_workspace_bytes(
+                            b_i,
+                            h_q,
+                            h_kv,
+                            sq_i,
+                            sk_i,
+                            hd,
+                            strides,
+                            *mask == AttentionMask::Causal,
+                            None,
+                            is_f16,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                } else {
+                    let q_stride = i64::from(as_i32(heads * head_dim)?);
+                    let kv_stride = i64::from(as_i32(kv_heads * head_dim)?);
+                    cuda.ops()
+                        .cudnn_sdpa_plan_workspace_bytes(
+                            is_f16,
+                            as_i32(batch)?,
+                            as_i32(*heads)?,
+                            as_i32(seq_q)?,
+                            as_i32(max_sk)?,
+                            as_i32(*head_dim)?,
+                            q_stride,
+                            kv_stride,
+                            kv_stride,
+                            q_stride,
+                            *mask == AttentionMask::Causal,
+                        )
+                        .unwrap_or(0)
+                };
+                Ok(cat_bytes
+                    .saturating_add(sdpa_ws.next_multiple_of(256))
+                    .max(256))
             }
             ("attention_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
@@ -4095,10 +4449,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
             OpKind::LayerNorm {
-                eps,
-                weight,
-                bias,
-                ..
+                eps, weight, bias, ..
             } => {
                 let in_desc = input_descs[0];
                 let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
@@ -4121,9 +4472,16 @@ impl LiveExecBackend {
                     None => None,
                 };
                 let res = match (in_desc.dtype, cuda.conv_vae_ops()) {
-                    (DType::Bf16, Some(cv)) => {
-                        cv.layer_norm_affine_bf16(x_ptr, w_ptr, b_ptr, out_ptr, rows, dim, eps.to_f32(), stream)
-                    }
+                    (DType::Bf16, Some(cv)) => cv.layer_norm_affine_bf16(
+                        x_ptr,
+                        w_ptr,
+                        b_ptr,
+                        out_ptr,
+                        rows,
+                        dim,
+                        eps.to_f32(),
+                        stream,
+                    ),
                     (DType::Bf16, None) => cuda.ops().fused_adaln_layernorm_bf16(
                         out_ptr,
                         x_ptr,
@@ -4137,9 +4495,16 @@ impl LiveExecBackend {
                         eps.to_f32(),
                         stream,
                     ),
-                    (DType::Fp16, Some(cv)) => {
-                        cv.layer_norm_affine_f16(x_ptr, w_ptr, b_ptr, out_ptr, rows, dim, eps.to_f32(), stream)
-                    }
+                    (DType::Fp16, Some(cv)) => cv.layer_norm_affine_f16(
+                        x_ptr,
+                        w_ptr,
+                        b_ptr,
+                        out_ptr,
+                        rows,
+                        dim,
+                        eps.to_f32(),
+                        stream,
+                    ),
                     (DType::Fp16, None) => cuda.ops().fused_adaln_layernorm_f16(
                         out_ptr,
                         x_ptr,
@@ -4153,9 +4518,16 @@ impl LiveExecBackend {
                         eps.to_f32(),
                         stream,
                     ),
-                    (DType::F32, Some(cv)) => {
-                        cv.layer_norm_affine_f32(x_ptr, w_ptr, b_ptr, out_ptr, rows, dim, eps.to_f32(), stream)
-                    }
+                    (DType::F32, Some(cv)) => cv.layer_norm_affine_f32(
+                        x_ptr,
+                        w_ptr,
+                        b_ptr,
+                        out_ptr,
+                        rows,
+                        dim,
+                        eps.to_f32(),
+                        stream,
+                    ),
                     (dt, _) => Err(Error::Unsupported(format!(
                         "CUDA LayerNorm unsupported dtype {dt}"
                     ))),
@@ -4297,24 +4669,27 @@ impl LiveExecBackend {
                 let has_shift = input_descs.len() == 3;
                 let scale_idx = if has_shift { 2 } else { 1 };
                 let scale_desc = input_descs[scale_idx];
-                let scale_rows = scale_desc
-                    .numel()
-                    .map_err(|e| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: e.to_string(),
-                    })?
-                    / dim.max(1);
+                let scale_rows = scale_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })? / dim.max(1);
                 let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1) as i64
                 } else {
                     (rows / scale_rows).max(1) as i64
                 };
                 let nw_info = match weight {
-                    Some(w) => Some((resolve_cuda_weight_ptr(state, w, weight_slot)?, weight_dtype(w)?)),
+                    Some(w) => Some((
+                        resolve_cuda_weight_ptr(state, w, weight_slot)?,
+                        weight_dtype(w)?,
+                    )),
                     None => None,
                 };
                 let nb_info = match bias {
-                    Some(b) => Some((resolve_cuda_weight_ptr(state, b, weight_slot)?, weight_dtype(b)?)),
+                    Some(b) => Some((
+                        resolve_cuda_weight_ptr(state, b, weight_slot)?,
+                        weight_dtype(b)?,
+                    )),
                     None => None,
                 };
                 let fast_half = matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
@@ -4345,9 +4720,11 @@ impl LiveExecBackend {
                         context: node.name.clone(),
                         detail: "CUDA F32-param Modulate requires workspace slice".to_owned(),
                     })?;
-                    let shift_arg = has_shift.then(|| -> Result<_, ExecError> {
-                        Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
-                    }).transpose()?;
+                    let shift_arg = has_shift
+                        .then(|| -> Result<_, ExecError> {
+                            Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
+                        })
+                        .transpose()?;
                     launch_cuda_modulate_f32_path(
                         cuda,
                         &node.name,
@@ -4397,20 +4774,20 @@ impl LiveExecBackend {
                     context: node.name.clone(),
                     detail: "CUDA ModulateLinear requires workspace slice".to_owned(),
                 })?;
-                let scale_rows = scale_desc
-                    .numel()
-                    .map_err(|e| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: e.to_string(),
-                    })?
-                    / (*in_features).max(1);
+                let scale_rows = scale_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })? / (*in_features).max(1);
                 let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1) as i64
                 } else {
                     (rows / scale_rows).max(1) as i64
                 };
                 let nw_info = match norm_weight {
-                    Some(w) => Some((resolve_cuda_weight_ptr(state, w, weight_slot)?, weight_dtype(w)?)),
+                    Some(w) => Some((
+                        resolve_cuda_weight_ptr(state, w, weight_slot)?,
+                        weight_dtype(w)?,
+                    )),
                     None => None,
                 };
                 let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
@@ -4451,8 +4828,8 @@ impl LiveExecBackend {
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    let w_scale_off = ((*out_features as u64) * (*in_features as u64))
-                        .next_multiple_of(256);
+                    let w_scale_off =
+                        ((*out_features as u64) * (*in_features as u64)).next_multiple_of(256);
                     let w_scale_ptr = w_ptr + w_scale_off;
                     return cuda
                         .ops()
@@ -4510,9 +4887,11 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 } else {
-                    let shift_arg = has_shift.then(|| -> Result<_, ExecError> {
-                        Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
-                    }).transpose()?;
+                    let shift_arg = has_shift
+                        .then(|| -> Result<_, ExecError> {
+                            Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
+                        })
+                        .transpose()?;
                     launch_cuda_modulate_f32_path(
                         cuda,
                         &node.name,
@@ -4751,7 +5130,8 @@ impl LiveExecBackend {
                             let k_f32_bytes = (sk_u * hd * 4).next_multiple_of(256);
                             let scores_f32_bytes = (bq * sk_u * 4).next_multiple_of(256);
                             let probs_low_bytes = (bq * sk_u * eb).next_multiple_of(256);
-                            let need = q_f32_bytes + k_f32_bytes + scores_f32_bytes + probs_low_bytes;
+                            let need =
+                                q_f32_bytes + k_f32_bytes + scores_f32_bytes + probs_low_bytes;
                             if ws_len < need {
                                 return Err(Error::Config(format!(
                                     "single_head_sdpa_tiled workspace {ws_len} B < needed {need} B"
@@ -4803,13 +5183,7 @@ impl LiveExecBackend {
                                         stream,
                                     )?;
                                     cv.scale_softmax_rows_f32(
-                                        scores_f32,
-                                        None,
-                                        1,
-                                        1,
-                                        tile_q,
-                                        sk_u,
-                                        stream,
+                                        scores_f32, None, 1, 1, tile_q, sk_u, stream,
                                     )?;
                                     cuda.ops().cast_dtype(
                                         scores_f32,
@@ -5030,10 +5404,22 @@ impl LiveExecBackend {
                     dist_res
                 } else {
                     let meta = node.ulysses_meta.as_ref();
-                    let valid_sq = meta
-                        .map_or(seq_q, |m| (m.global_seq_q as i32).min(seq_q));
-                    let valid_sk = meta
-                        .map_or(seq_k, |m| (m.global_seq_kv as i32).min(seq_k));
+                    let valid_sq = meta.map_or(seq_q, |m| (m.global_seq_q as i32).min(seq_q));
+                    let mut valid_sk = meta.map_or(seq_k, |m| (m.global_seq_kv as i32).min(seq_k));
+                    if input_slices.len() >= 4 {
+                        let mut raw = [0u8; 8];
+                        arena
+                            .download_at_sync(input_slices[3].1.offset as usize, &mut raw, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                        let klen = i64::from_le_bytes(raw);
+                        if klen < 0 {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!("attention negative key_len {klen}"),
+                            });
+                        }
+                        valid_sk = (klen as i32).min(valid_sk);
+                    }
                     let eb = q_desc.dtype.byte_size();
                     run_sdpa(
                         q_ptr,
@@ -5597,7 +5983,8 @@ impl LiveExecBackend {
                             DType::F32 => {
                                 cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                cuda.ops().add_f32_inplace(out_ptr, b_ptr, numel as i64, stream)
+                                cuda.ops()
+                                    .add_f32_inplace(out_ptr, b_ptr, numel as i64, stream)
                             }
                             dt => Err(Error::Unsupported(format!(
                                 "CUDA Add unsupported dtype {dt}"
@@ -5631,7 +6018,8 @@ impl LiveExecBackend {
                                 cuda.ops()
                                     .scale_f32_inplace(out_ptr, -1.0, numel as i64, stream)
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                cuda.ops().add_f32_inplace(out_ptr, a_ptr, numel as i64, stream)
+                                cuda.ops()
+                                    .add_f32_inplace(out_ptr, a_ptr, numel as i64, stream)
                             }
                             dt => Err(Error::Unsupported(format!(
                                 "CUDA Sub unsupported dtype {dt}"
@@ -5673,7 +6061,8 @@ impl LiveExecBackend {
                     },
                     ElementwiseOp::Gelu => match out_desc.dtype {
                         DType::Bf16 => {
-                            cuda.ops().gelu_tanh_bf16(a_ptr, out_ptr, numel as i64, stream)
+                            cuda.ops()
+                                .gelu_tanh_bf16(a_ptr, out_ptr, numel as i64, stream)
                         }
                         DType::Fp16 | DType::F32 => {
                             let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
@@ -5737,15 +6126,18 @@ impl LiveExecBackend {
                         }
                         let (lo, hi) = (min.to_f32(), max.to_f32());
                         match out_desc.dtype {
-                            DType::Bf16 => cuda
-                                .ops()
-                                .clamp_bf16_inplace(out_ptr, lo, hi, numel as i64, stream),
-                            DType::Fp16 => cuda
-                                .ops()
-                                .clamp_f16_inplace(out_ptr, lo, hi, numel as i64, stream),
-                            DType::F32 => cuda
-                                .ops()
-                                .clamp_f32_inplace(out_ptr, lo, hi, numel as i64, stream),
+                            DType::Bf16 => {
+                                cuda.ops()
+                                    .clamp_bf16_inplace(out_ptr, lo, hi, numel as i64, stream)
+                            }
+                            DType::Fp16 => {
+                                cuda.ops()
+                                    .clamp_f16_inplace(out_ptr, lo, hi, numel as i64, stream)
+                            }
+                            DType::F32 => {
+                                cuda.ops()
+                                    .clamp_f32_inplace(out_ptr, lo, hi, numel as i64, stream)
+                            }
                             dt => Err(Error::Unsupported(format!(
                                 "CUDA Clamp unsupported dtype {dt}"
                             ))),
@@ -5830,7 +6222,11 @@ impl LiveExecBackend {
                 for (od, dst) in strides_i64.iter_mut().enumerate() {
                     if od >= pad {
                         let id = od - pad;
-                        *dst = if in_desc.shape[id] == 1 { 0 } else { in_strides[id] };
+                        *dst = if in_desc.shape[id] == 1 {
+                            0
+                        } else {
+                            in_strides[id]
+                        };
                     }
                 }
                 let src_ptr = ptr_of(&input_slices[0].1)?;
@@ -5912,7 +6308,10 @@ impl LiveExecBackend {
                 } else {
                     0
                 };
-                let valid = (*global_len).min(in_axis).saturating_sub(start).min(out_axis);
+                let valid = (*global_len)
+                    .min(in_axis)
+                    .saturating_sub(start)
+                    .min(out_axis);
                 if valid < out_axis {
                     cuda.driver_arc()
                         .memset_d8_on_stream(dst_ptr, 0, output_slices[0].1.len as usize, stream)
@@ -5967,9 +6366,7 @@ impl LiveExecBackend {
                     let inner_bytes = inner * eb;
                     let rank_byte_counts: Vec<usize> = (0..ws_rank.world_size)
                         .map(|r| {
-                            let valid_r = (*global_len)
-                                .saturating_sub(r * in_axis)
-                                .min(in_axis);
+                            let valid_r = (*global_len).saturating_sub(r * in_axis).min(in_axis);
                             valid_r * inner_bytes
                         })
                         .collect();
@@ -6092,7 +6489,14 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 } else {
                     cuda.ops()
-                        .cast_dtype(x_ptr, x_f32, (tokens * *in_features) as i64, x_code, 0, stream)
+                        .cast_dtype(
+                            x_ptr,
+                            x_f32,
+                            (tokens * *in_features) as i64,
+                            x_code,
+                            0,
+                            stream,
+                        )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 }
                 let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
@@ -6164,10 +6568,8 @@ impl LiveExecBackend {
                         .collect();
                     match router_score {
                         RouterScore::Softmax => {
-                            let max_l = row_logits
-                                .iter()
-                                .copied()
-                                .fold(f32::NEG_INFINITY, f32::max);
+                            let max_l =
+                                row_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                             let mut sum = 0.0_f32;
                             for (e, &l) in row_logits.iter().enumerate() {
                                 let v = (l - max_l).exp();
@@ -6186,11 +6588,7 @@ impl LiveExecBackend {
                         }
                     }
                     let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| {
-                        scores[b]
-                            .total_cmp(&scores[a])
-                            .then_with(|| a.cmp(&b))
-                    });
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
                     let mut chosen: Vec<(usize, f32)> = order
                         .into_iter()
                         .take(*top_k)
@@ -6576,7 +6974,14 @@ impl LiveExecBackend {
                 }
                 let r2 = r * r;
                 let c_out = c_in / r2;
-                let shape_i64 = [b as i64, c_out as i64, h as i64, r as i64, w as i64, r as i64];
+                let shape_i64 = [
+                    b as i64,
+                    c_out as i64,
+                    h as i64,
+                    r as i64,
+                    w as i64,
+                    r as i64,
+                ];
                 let strides_i64 = [
                     (c_out * r2 * h * w) as i64,
                     (r2 * h * w) as i64,
@@ -6722,10 +7127,8 @@ impl LiveExecBackend {
                 for plane in 0..(b * c) {
                     let sp = src_ptr + (plane as u64) * src_plane_bytes;
                     let dp = dst_ptr + (plane as u64) * dst_plane_bytes;
-                    cuda.memcpy_2d_dtod_async(
-                        dp, dst_pitch, 0, sp, src_pitch, 0, src_pitch, h_in,
-                    )
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.memcpy_2d_dtod_async(dp, dst_pitch, 0, sp, src_pitch, 0, src_pitch, h_in)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 }
                 Ok(())
             }
@@ -6785,8 +7188,16 @@ impl LiveExecBackend {
                 })?;
                 let x_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-                cv.adaptive_avg_pool2d_1x1(in_desc.dtype, x_ptr, out_ptr, batch, channels, h * w, stream)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                cv.adaptive_avg_pool2d_1x1(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    h * w,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
             OpKind::Interpolate2dBilinear {
                 out_h,
@@ -6922,7 +7333,8 @@ impl LiveExecBackend {
                 let c = in_desc.shape[2];
                 let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
-                    detail: "CUDA WindowUnpartitionUnshift requires conv_vae sidecar ops".to_owned(),
+                    detail: "CUDA WindowUnpartitionUnshift requires conv_vae sidecar ops"
+                        .to_owned(),
                 })?;
                 let x_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
@@ -7145,7 +7557,8 @@ impl LiveExecBackend {
             }
             OpKind::AimGateFuse { swapped } => {
                 let att_desc = input_descs[0];
-                let [batch, hw, channels] = [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
+                let [batch, hw, channels] =
+                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
                 let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
                     detail: "CUDA AimGateFuse requires conv_vae sidecar ops".to_owned(),
@@ -7156,18 +7569,472 @@ impl LiveExecBackend {
                 let smap_ptr = ptr_of(&input_slices[3].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 cv.aim_gate_fuse_f32(
-                    att_ptr,
-                    conv_ptr,
-                    cmap_ptr,
-                    smap_ptr,
-                    out_ptr,
-                    batch,
-                    channels,
-                    hw,
-                    *swapped,
+                    att_ptr, conv_ptr, cmap_ptr, smap_ptr, out_ptr, batch, channels, hw, *swapped,
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::Embedding {
+                vocab_size,
+                embed_dim,
+                weight,
+            } => {
+                let ids_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let n_ids = ids_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let ids_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let w_dt = weight_dtype(weight)?;
+                let src_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("CUDA Embedding unsupported weight dtype {w_dt}"),
+                })?;
+                let dst_ty =
+                    GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA Embedding unsupported output dtype {}",
+                            out_desc.dtype
+                        ),
+                    })?;
+                let nb01 = (*embed_dim) * w_dt.byte_size();
+                let table_bytes = (*vocab_size) * nb01;
+                let dst_row_bytes = (*embed_dim) * out_desc.dtype.byte_size();
+                if w_dt == DType::Bf16 && out_desc.dtype == DType::Bf16 {
+                    cuda.ops()
+                        .gather_rows_bf16(
+                            w_ptr,
+                            ids_ptr,
+                            out_ptr,
+                            n_ids as i64,
+                            *embed_dim as i32,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    cuda.ops()
+                        .ggml_get_rows(
+                            w_ptr,
+                            src_ty.as_raw(),
+                            ids_ptr,
+                            out_ptr,
+                            dst_ty.as_raw(),
+                            *embed_dim as i64,
+                            nb01,
+                            table_bytes,
+                            table_bytes,
+                            n_ids as i64,
+                            1,
+                            1,
+                            4,
+                            n_ids * 4,
+                            n_ids * 4,
+                            dst_row_bytes,
+                            n_ids * dst_row_bytes,
+                            n_ids * dst_row_bytes,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
+            }
+            OpKind::GatherRows { axis } => {
+                let x_desc = input_descs[0];
+                let idx_desc = input_descs[1];
+                let m = idx_desc.shape[0];
+                let in_axis = x_desc.shape[*axis];
+                let outer: usize = x_desc.shape[..*axis].iter().product();
+                let inner: usize = x_desc.shape[*axis + 1..].iter().product();
+                let eb = x_desc.dtype.byte_size();
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let idx_ptr = ptr_of(&input_slices[1].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                if outer == 1 && idx_desc.dtype == DType::I32 && x_desc.dtype == DType::Bf16 {
+                    cuda.ops()
+                        .gather_rows_bf16(x_ptr, idx_ptr, out_ptr, m as i64, inner as i32, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else if outer == 1
+                    && idx_desc.dtype == DType::I32
+                    && let Some(gt) = GgmlType::from_dtype(x_desc.dtype)
+                {
+                    let row_bytes = inner * eb;
+                    let table_bytes = in_axis * row_bytes;
+                    cuda.ops()
+                        .ggml_get_rows(
+                            x_ptr,
+                            gt.as_raw(),
+                            idx_ptr,
+                            out_ptr,
+                            gt.as_raw(),
+                            inner as i64,
+                            row_bytes,
+                            table_bytes,
+                            table_bytes,
+                            m as i64,
+                            1,
+                            1,
+                            4,
+                            m * 4,
+                            m * 4,
+                            row_bytes,
+                            m * row_bytes,
+                            m * row_bytes,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let idx_bytes_len = idx_desc.byte_len().map_err(|e| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: e.to_string(),
+                    })? as usize;
+                    let mut raw_idx = vec![0u8; idx_bytes_len];
+                    arena
+                        .download_at_sync(input_slices[1].1.offset as usize, &mut raw_idx, stream)
+                        .map_err(|e| map_strassen_err(&node.name, idx_bytes_len as u64, e))?;
+                    let row_bytes = inner * eb;
+                    for o in 0..outer {
+                        for mi in 0..m {
+                            let idx_val: i64 = match idx_desc.dtype {
+                                DType::I32 => i64::from(i32::from_le_bytes(
+                                    raw_idx[mi * 4..mi * 4 + 4].try_into().unwrap(),
+                                )),
+                                DType::I64 => i64::from_le_bytes(
+                                    raw_idx[mi * 8..mi * 8 + 8].try_into().unwrap(),
+                                ),
+                                dt => {
+                                    return Err(ExecError::Backend {
+                                        context: node.name.clone(),
+                                        detail: format!("gather_rows unsupported index dtype {dt}"),
+                                    });
+                                }
+                            };
+                            let dst_off = ((o * m + mi) * row_bytes) as u64;
+                            if idx_val < 0 {
+                                cuda.driver_arc()
+                                    .memset_d8_on_stream(out_ptr + dst_off, 0, row_bytes, stream)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            } else {
+                                let row = idx_val as usize;
+                                if row >= in_axis {
+                                    return Err(ExecError::Backend {
+                                        context: node.name.clone(),
+                                        detail: format!(
+                                            "gather_rows index {row} out of bounds for len {in_axis}"
+                                        ),
+                                    });
+                                }
+                                let src_off = ((o * in_axis + row) * row_bytes) as u64;
+                                cuda.dtod_async(out_ptr + dst_off, x_ptr + src_off, row_bytes)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            OpKind::RopePos {
+                head_dim,
+                rot_dim,
+                interleaved,
+                theta,
+                sections,
+            } => {
+                let x_desc = input_descs[0];
+                let pos_desc = input_descs[1];
+                let batch = x_desc.shape[0] as i32;
+                let seq = x_desc.shape[1] as i32;
+                let heads = x_desc.shape[2] as i32;
+                let gt = GgmlType::from_dtype(x_desc.dtype).ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("CUDA RopePos unsupported dtype {}", x_desc.dtype),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let pos_ptr = ptr_of(&input_slices[1].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                cuda.dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let mode = if pos_desc.shape.len() == 2 && pos_desc.shape[0] == 4 {
+                    if *interleaved {
+                        GgmlRopeMode::IMRope as i32
+                    } else {
+                        GgmlRopeMode::MRope as i32
+                    }
+                } else if *interleaved {
+                    GgmlRopeMode::Normal as i32
+                } else {
+                    GgmlRopeMode::Neox as i32
+                };
+                let s1 = *head_dim as i32;
+                let s2 = heads * s1;
+                let s3 = seq * s2;
+                let launch = GgmlRopeLaunch {
+                    src: out_ptr,
+                    pos: pos_ptr,
+                    freq_factors: None,
+                    row_indices: None,
+                    dst: out_ptr,
+                    src_type: gt.as_raw(),
+                    dst_type: gt.as_raw(),
+                    mode,
+                    ne00: *head_dim as i32,
+                    ne01: heads,
+                    ne02: seq,
+                    ne03: batch,
+                    s01: s1,
+                    s02: s2,
+                    s03: s3,
+                    s1,
+                    s2,
+                    s3,
+                    n_dims: *rot_dim as i32,
+                    n_ctx_orig: 0,
+                    freq_base: theta.to_f32(),
+                    freq_scale: 1.0,
+                    ext_factor: 0.0,
+                    attn_factor: 1.0,
+                    beta_fast: 32.0,
+                    beta_slow: 1.0,
+                    truncate: true,
+                    sections: *sections,
+                    set_rows_stride: 0,
+                    inplace: true,
+                };
+                cuda.ops()
+                    .ggml_rope(&launch, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::KvAttention {
+                heads,
+                kv_heads,
+                head_dim,
+                mask,
+                scale,
+                sliding_window,
+                has_prefix,
+                has_new_kv,
+            } => {
+                if sliding_window.is_some() {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "CUDA KvAttention sliding_window is not yet supported".to_owned(),
+                    });
+                }
+                let q_desc = input_descs[0];
+                let batch = q_desc.shape[0];
+                let seq_q = q_desc.shape[1];
+                let eb = q_desc.dtype.byte_size();
+                let q_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let eff_scale =
+                    scale.map_or_else(|| 1.0_f32 / (*head_dim as f32).sqrt(), |s| s.to_f32());
+                let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
+                    let mut raw = [0u8; 8];
+                    arena
+                        .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                    let v = i64::from_le_bytes(raw);
+                    usize::try_from(v).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("kv_attention negative scalar length {v}"),
+                    })
+                };
+                let (prefix_len, valid_sq, k_ptr_final, v_ptr_final, sk_final, sdpa_ws_view) =
+                    match (*has_prefix, *has_new_kv) {
+                        (false, true) => {
+                            let valid_sq = read_i64_scalar(3)?.min(seq_q);
+                            let k_ptr = ptr_of(&input_slices[1].1)?;
+                            let v_ptr = ptr_of(&input_slices[2].1)?;
+                            let ws_v = match workspace_slice {
+                                Some(ws) if ws.len > 0 => ArenaSliceMemView {
+                                    ptr: ptr_of(ws)?,
+                                    bytes: ws.len as usize,
+                                },
+                                _ => ArenaSliceMemView {
+                                    ptr: cuda.cublas_workspace().ptr(),
+                                    bytes: cuda.cublas_workspace().bytes(),
+                                },
+                            };
+                            (0usize, valid_sq, k_ptr, v_ptr, valid_sq, ws_v)
+                        }
+                        (true, false) => {
+                            let p_cap = input_descs[1].shape[1];
+                            let prefix_len = read_i64_scalar(3)?.min(p_cap);
+                            let valid_sq = read_i64_scalar(4)?.min(seq_q);
+                            let k_ptr = ptr_of(&input_slices[1].1)?;
+                            let v_ptr = ptr_of(&input_slices[2].1)?;
+                            let ws_v = match workspace_slice {
+                                Some(ws) if ws.len > 0 => ArenaSliceMemView {
+                                    ptr: ptr_of(ws)?,
+                                    bytes: ws.len as usize,
+                                },
+                                _ => ArenaSliceMemView {
+                                    ptr: cuda.cublas_workspace().ptr(),
+                                    bytes: cuda.cublas_workspace().bytes(),
+                                },
+                            };
+                            (prefix_len, valid_sq, k_ptr, v_ptr, prefix_len, ws_v)
+                        }
+                        (true, true) => {
+                            let p_cap = input_descs[3].shape[1];
+                            let prefix_len = read_i64_scalar(5)?.min(p_cap);
+                            let valid_sq = read_i64_scalar(6)?.min(seq_q);
+                            let k_new = ptr_of(&input_slices[1].1)?;
+                            let v_new = ptr_of(&input_slices[2].1)?;
+                            let k_pre = ptr_of(&input_slices[3].1)?;
+                            let v_pre = ptr_of(&input_slices[4].1)?;
+                            let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "CUDA KvAttention requires prepared workspace".to_owned(),
+                            })?;
+                            let ws_base = ptr_of(ws)?;
+                            if prefix_len == 0 {
+                                let ws_v = ArenaSliceMemView {
+                                    ptr: ws_base,
+                                    bytes: ws.len as usize,
+                                };
+                                (0usize, valid_sq, k_new, v_new, valid_sq, ws_v)
+                            } else {
+                                let total_sk = prefix_len + valid_sq;
+                                let row_bytes = (*kv_heads) * (*head_dim) * eb;
+                                let cat_half = (batch * total_sk * row_bytes).next_multiple_of(256);
+                                let k_cat = ws_base;
+                                let v_cat = ws_base + cat_half as u64;
+                                let sdpa_off = (cat_half * 2) as u64;
+                                let pre_bytes = prefix_len * row_bytes;
+                                let new_bytes = valid_sq * row_bytes;
+                                for bi in 0..batch {
+                                    let dst_b = (bi * total_sk * row_bytes) as u64;
+                                    let pre_b = (bi * p_cap * row_bytes) as u64;
+                                    let new_b = (bi * seq_q * row_bytes) as u64;
+                                    cuda.dtod_async(k_cat + dst_b, k_pre + pre_b, pre_bytes)
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                    cuda.dtod_async(
+                                        k_cat + dst_b + pre_bytes as u64,
+                                        k_new + new_b,
+                                        new_bytes,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                    cuda.dtod_async(v_cat + dst_b, v_pre + pre_b, pre_bytes)
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                    cuda.dtod_async(
+                                        v_cat + dst_b + pre_bytes as u64,
+                                        v_new + new_b,
+                                        new_bytes,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                }
+                                let rem = (ws.len as usize).saturating_sub(sdpa_off as usize);
+                                let ws_v = if rem > 0 {
+                                    ArenaSliceMemView {
+                                        ptr: ws_base + sdpa_off,
+                                        bytes: rem,
+                                    }
+                                } else {
+                                    ArenaSliceMemView {
+                                        ptr: cuda.cublas_workspace().ptr(),
+                                        bytes: cuda.cublas_workspace().bytes(),
+                                    }
+                                };
+                                (prefix_len, valid_sq, k_cat, v_cat, total_sk, ws_v)
+                            }
+                        }
+                        (false, false) => {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "kv_attention has neither prefix nor new KV".to_owned(),
+                            });
+                        }
+                    };
+                let _ = prefix_len;
+                let causal = *mask == AttentionMask::Causal;
+                if valid_sq > 0 && sk_final > 0 {
+                    let qs = (*heads * *head_dim) as i64;
+                    let kvs = (*kv_heads * *head_dim) as i64;
+                    let q_batch_stride = (seq_q as i64) * qs;
+                    let kv_batch_stride = (sk_final as i64) * kvs;
+                    let res = match q_desc.dtype {
+                        DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
+                            cuda.device(),
+                            q_ptr,
+                            k_ptr_final,
+                            v_ptr_final,
+                            out_ptr,
+                            batch as i32,
+                            *heads as i32,
+                            *kv_heads as i32,
+                            valid_sq as i32,
+                            sk_final as i32,
+                            *head_dim as i32,
+                            q_batch_stride,
+                            qs,
+                            kv_batch_stride,
+                            kvs,
+                            kv_batch_stride,
+                            kvs,
+                            q_batch_stride,
+                            qs,
+                            eff_scale,
+                            causal,
+                            true,
+                            &sdpa_ws_view,
+                            stream,
+                        ),
+                        DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
+                            cuda.device(),
+                            q_ptr,
+                            k_ptr_final,
+                            v_ptr_final,
+                            out_ptr,
+                            batch as i32,
+                            *heads as i32,
+                            *kv_heads as i32,
+                            valid_sq as i32,
+                            sk_final as i32,
+                            *head_dim as i32,
+                            q_batch_stride,
+                            qs,
+                            kv_batch_stride,
+                            kvs,
+                            kv_batch_stride,
+                            kvs,
+                            q_batch_stride,
+                            qs,
+                            eff_scale,
+                            causal,
+                            true,
+                            &sdpa_ws_view,
+                            stream,
+                        ),
+                        dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
+                    };
+                    match res {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "cuDNN KvAttention declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={valid_sq}, Sk={sk_final}, D={head_dim})"
+                                ),
+                            });
+                        }
+                        Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
+                    }
+                }
+                if valid_sq < seq_q {
+                    let row_bytes = (*heads) * (*head_dim) * eb;
+                    for bi in 0..batch {
+                        let base = out_ptr + (bi * seq_q * row_bytes) as u64;
+                        let pad_off = (valid_sq * row_bytes) as u64;
+                        let pad_bytes = (seq_q - valid_sq) * row_bytes;
+                        cuda.driver_arc()
+                            .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -7206,7 +8073,12 @@ fn effective_attn_dims(
             p.kv_heads,
             p.head_dim,
         )?;
-        Ok((sp.local_head_count, sp.local_kv_head_count, sp.seq_len, sp.kv_seq_len))
+        Ok((
+            sp.local_head_count,
+            sp.local_kv_head_count,
+            sp.seq_len,
+            sp.kv_seq_len,
+        ))
     } else {
         let sq = meta.map_or(q.shape[1], |m| m.global_seq_q.min(q.shape[1]));
         let sk = meta.map_or(k.shape[1], |m| m.global_seq_kv.min(k.shape[1]));
@@ -7328,16 +8200,17 @@ fn launch_cuda_modulate_f32_path(
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
 
-    let load_dim_f32 = |ptr: CuDevicePtr, dt: DType, dst: CuDevicePtr| -> Result<CuDevicePtr, ExecError> {
-        if dt == DType::F32 {
-            Ok(ptr)
-        } else {
-            cuda.ops()
-                .cast_dtype(ptr, dst, dim as i64, dtype_to_cast_code(dt)?, 0, stream)
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            Ok(dst)
-        }
-    };
+    let load_dim_f32 =
+        |ptr: CuDevicePtr, dt: DType, dst: CuDevicePtr| -> Result<CuDevicePtr, ExecError> {
+            if dt == DType::F32 {
+                Ok(ptr)
+            } else {
+                cuda.ops()
+                    .cast_dtype(ptr, dst, dim as i64, dtype_to_cast_code(dt)?, 0, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                Ok(dst)
+            }
+        };
 
     match norm_kind {
         NormKind::RmsNorm => {
@@ -7397,39 +8270,38 @@ fn launch_cuda_modulate_f32_path(
         }
     }
 
-    let load_mod_param =
-        |ptr: CuDevicePtr, dt: DType| -> Result<CuDevicePtr, ExecError> {
-            let src_f32 = if dt == DType::F32 {
-                ptr
-            } else {
-                cuda.ops()
-                    .cast_dtype(
-                        ptr,
-                        buf_c,
-                        mod_numel as i64,
-                        dtype_to_cast_code(dt)?,
-                        0,
-                        stream,
-                    )
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                buf_c
-            };
-            if mod_rows == rows {
-                Ok(src_f32)
-            } else {
-                cuda.ops()
-                    .copy_strided(
-                        src_f32,
-                        buf_a,
-                        &[mod_rows as i64, rows_per_mod, dim as i64],
-                        &[dim as i64, 0, 1],
-                        4,
-                        stream,
-                    )
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                Ok(buf_a)
-            }
+    let load_mod_param = |ptr: CuDevicePtr, dt: DType| -> Result<CuDevicePtr, ExecError> {
+        let src_f32 = if dt == DType::F32 {
+            ptr
+        } else {
+            cuda.ops()
+                .cast_dtype(
+                    ptr,
+                    buf_c,
+                    mod_numel as i64,
+                    dtype_to_cast_code(dt)?,
+                    0,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            buf_c
         };
+        if mod_rows == rows {
+            Ok(src_f32)
+        } else {
+            cuda.ops()
+                .copy_strided(
+                    src_f32,
+                    buf_a,
+                    &[mod_rows as i64, rows_per_mod, dim as i64],
+                    &[dim as i64, 0, 1],
+                    4,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            Ok(buf_a)
+        }
+    };
 
     // (1 + scale) * normed = normed + scale * normed in full IEEE FP32.
     let scale_f32 = load_mod_param(scale_info.0, scale_info.1)?;
@@ -7665,8 +8537,19 @@ fn launch_cuda_moe_expert_ffn(
     let up_w = resolve_cuda_weight_ptr(state, &ew.up_proj, weight_slot)?;
     let dn_w = resolve_cuda_weight_ptr(state, &ew.down_proj, weight_slot)?;
     let mid_numel = rows * hidden;
-    dispatch_cuda_linear(cuda, dtype, x_ptr, up_w, None, mid_a, rows, hidden, in_features, stream)
-        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    dispatch_cuda_linear(
+        cuda,
+        dtype,
+        x_ptr,
+        up_w,
+        None,
+        mid_a,
+        rows,
+        hidden,
+        in_features,
+        stream,
+    )
+    .map_err(|e| map_strassen_err(node_name, 0, e))?;
     match act {
         FfnAct::SwiGlu => {
             let gw = ew.gate_proj.as_ref().ok_or_else(|| ExecError::Backend {
@@ -7794,8 +8677,19 @@ fn launch_cuda_moe_expert_ffn(
                 .map_err(|e| map_strassen_err(node_name, 0, e))?;
         }
     }
-    dispatch_cuda_linear(cuda, dtype, mid_a, dn_w, None, out_ptr, rows, in_features, hidden, stream)
-        .map_err(|e| map_strassen_err(node_name, 0, e))
+    dispatch_cuda_linear(
+        cuda,
+        dtype,
+        mid_a,
+        dn_w,
+        None,
+        out_ptr,
+        rows,
+        in_features,
+        hidden,
+        stream,
+    )
+    .map_err(|e| map_strassen_err(node_name, 0, e))
 }
 
 /// An int8 or fp8 linear's workspace: the quantized activation `[m, k]` (one byte each), then its
@@ -7950,8 +8844,13 @@ fn dispatch_cuda_linear(
                     stream,
                 )?;
                 if let Some(bp) = b_ptr {
-                    cuda.ops()
-                        .add_bias_bf16(out_ptr, bp, rows as i64, out_features as i32, stream)?;
+                    cuda.ops().add_bias_bf16(
+                        out_ptr,
+                        bp,
+                        rows as i64,
+                        out_features as i32,
+                        stream,
+                    )?;
                 }
             }
             Ok(())
@@ -7983,8 +8882,13 @@ fn dispatch_cuda_linear(
                     stream,
                 )?;
                 if let Some(bp) = b_ptr {
-                    cuda.ops()
-                        .add_bias_f16(out_ptr, bp, rows as i64, out_features as i32, stream)?;
+                    cuda.ops().add_bias_f16(
+                        out_ptr,
+                        bp,
+                        rows as i64,
+                        out_features as i32,
+                        stream,
+                    )?;
                 }
             }
             Ok(())
@@ -8044,8 +8948,13 @@ impl LiveExecBackend {
                 let rows = numel / dim;
                 let w_pair = match weight {
                     Some(w) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            w,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(w)?,
                     )),
                     None => None,
@@ -8055,12 +8964,14 @@ impl LiveExecBackend {
                     let row_base = r * dim;
                     let mut sum_sq = 0.0_f32;
                     for c in 0..dim {
-                        let v = read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
+                        let v =
+                            read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                         sum_sq += v * v;
                     }
                     let inv_rms = 1.0_f32 / (sum_sq / (dim as f32) + eps_f32).sqrt();
                     for c in 0..dim {
-                        let v = read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
+                        let v =
+                            read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match &w_pair {
                             Some((wb, wdt)) => read_elem_f32(wb, 0, c, *wdt)?,
                             None => 1.0_f32,
@@ -8077,10 +8988,7 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::LayerNorm {
-                eps,
-                weight,
-                bias,
-                ..
+                eps, weight, bias, ..
             } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -8097,16 +9005,26 @@ impl LiveExecBackend {
                 let rows = numel / dim;
                 let w_pair = match weight {
                     Some(w) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            w,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(w)?,
                     )),
                     None => None,
                 };
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -8116,19 +9034,22 @@ impl LiveExecBackend {
                     let row_base = r * dim;
                     let mut mean = 0.0_f32;
                     for c in 0..dim {
-                        mean += read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
+                        mean +=
+                            read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                     }
                     mean /= dim as f32;
                     let mut var = 0.0_f32;
                     for c in 0..dim {
-                        let d = read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?
-                            - mean;
+                        let d =
+                            read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?
+                                - mean;
                         var += d * d;
                     }
                     let inv_std = 1.0_f32 / (var / (dim as f32) + eps_f32).sqrt();
                     for c in 0..dim {
-                        let d = read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?
-                            - mean;
+                        let d =
+                            read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?
+                                - mean;
                         let mut v = d * inv_std;
                         if let Some((wb, wdt)) = &w_pair {
                             v *= read_elem_f32(wb, 0, c, *wdt)?;
@@ -8136,7 +9057,13 @@ impl LiveExecBackend {
                         if let Some((bb, bdt)) = &b_pair {
                             v += read_elem_f32(bb, 0, c, *bdt)?;
                         }
-                        write_elem_f32(&mut self.cpu_arena, out_off, row_base + c, out_desc.dtype, v)?;
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            row_base + c,
+                            out_desc.dtype,
+                            v,
+                        )?;
                     }
                 }
                 Ok(())
@@ -8172,16 +9099,26 @@ impl LiveExecBackend {
                 let group_elems = ch_per_group * spatial;
                 let w_pair = match weight {
                     Some(w) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            w,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(w)?,
                     )),
                     None => None,
                 };
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -8194,7 +9131,12 @@ impl LiveExecBackend {
                         for c in c_start..(c_start + ch_per_group) {
                             let base = (n * channels + c) * spatial;
                             for s in 0..spatial {
-                                mean += read_elem_f32(&self.cpu_arena, in_off, base + s, in_desc.dtype)?;
+                                mean += read_elem_f32(
+                                    &self.cpu_arena,
+                                    in_off,
+                                    base + s,
+                                    in_desc.dtype,
+                                )?;
                             }
                         }
                         mean /= group_elems as f32;
@@ -8202,8 +9144,12 @@ impl LiveExecBackend {
                         for c in c_start..(c_start + ch_per_group) {
                             let base = (n * channels + c) * spatial;
                             for s in 0..spatial {
-                                let d = read_elem_f32(&self.cpu_arena, in_off, base + s, in_desc.dtype)?
-                                    - mean;
+                                let d = read_elem_f32(
+                                    &self.cpu_arena,
+                                    in_off,
+                                    base + s,
+                                    in_desc.dtype,
+                                )? - mean;
                                 var += d * d;
                             }
                         }
@@ -8219,8 +9165,12 @@ impl LiveExecBackend {
                             };
                             let base = (n * channels + c) * spatial;
                             for s in 0..spatial {
-                                let d = read_elem_f32(&self.cpu_arena, in_off, base + s, in_desc.dtype)?
-                                    - mean;
+                                let d = read_elem_f32(
+                                    &self.cpu_arena,
+                                    in_off,
+                                    base + s,
+                                    in_desc.dtype,
+                                )? - mean;
                                 let v = d * inv_std * wv + bv;
                                 write_elem_f32(
                                     &mut self.cpu_arena,
@@ -8250,14 +9200,23 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = numel / *in_features;
-                let w_bytes =
-                    resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?
-                        .to_vec();
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -8272,11 +9231,18 @@ impl LiveExecBackend {
                         };
                         let w_row = n * *in_features;
                         for k in 0..*in_features {
-                            let xv = read_elem_f32(&self.cpu_arena, in_off, x_row + k, in_desc.dtype)?;
+                            let xv =
+                                read_elem_f32(&self.cpu_arena, in_off, x_row + k, in_desc.dtype)?;
                             let wv = read_elem_f32(&w_bytes, 0, w_row + k, w_dt)?;
                             acc += xv * wv;
                         }
-                        write_elem_f32(&mut self.cpu_arena, out_off, y_row + n, out_desc.dtype, acc)?;
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            y_row + n,
+                            out_desc.dtype,
+                            acc,
+                        )?;
                     }
                 }
                 Ok(())
@@ -8313,22 +9279,33 @@ impl LiveExecBackend {
                 };
                 let nw_pair = match weight {
                     Some(w) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            w,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(w)?,
                     )),
                     None => None,
                 };
                 let nb_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
                 };
                 let in_off = input_slices[0].1.offset as usize;
-                let shift_arg = has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
+                let shift_arg =
+                    has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
                 let scale_off = input_slices[scale_idx].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
                 let mut mod_row = vec![0.0_f32; dim];
@@ -8352,7 +9329,13 @@ impl LiveExecBackend {
                         &mut mod_row,
                     )?;
                     for (k, &v) in mod_row.iter().enumerate() {
-                        write_elem_f32(&mut self.cpu_arena, out_off, m * dim + k, out_desc.dtype, v)?;
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            m * dim + k,
+                            out_desc.dtype,
+                            v,
+                        )?;
                     }
                 }
                 Ok(())
@@ -8373,7 +9356,8 @@ impl LiveExecBackend {
                 let scale_desc = input_descs[scale_idx];
                 let out_desc = output_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
-                let shift_arg = has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
+                let shift_arg =
+                    has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
                 let scale_off = input_slices[scale_idx].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
@@ -8392,20 +9376,34 @@ impl LiveExecBackend {
                 };
                 let nw_pair = match norm_weight {
                     Some(w) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            w,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(w)?,
                     )),
                     None => None,
                 };
-                let w_bytes =
-                    resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?
-                        .to_vec();
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -8441,7 +9439,13 @@ impl LiveExecBackend {
                             let wv = read_elem_f32(&w_bytes, 0, w_row + k, w_dt)?;
                             acc += mv * wv;
                         }
-                        write_elem_f32(&mut self.cpu_arena, out_off, y_row + n, out_desc.dtype, acc)?;
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            y_row + n,
+                            out_desc.dtype,
+                            acc,
+                        )?;
                     }
                 }
                 Ok(())
@@ -8533,14 +9537,35 @@ impl LiveExecBackend {
                     .ulysses_meta
                     .as_ref()
                     .map_or(seq_q, |m| m.global_seq_q.min(seq_q));
-                let valid_sk = node
+                let mut valid_sk = node
                     .ulysses_meta
                     .as_ref()
                     .map_or(seq_k, |m| m.global_seq_kv.min(seq_k));
+                if input_slices.len() >= 4 {
+                    let klen_off = input_slices[3].1.offset as usize;
+                    let raw: [u8; 8] = self
+                        .cpu_arena
+                        .get(klen_off..klen_off + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "attention key_len out of arena bounds".to_owned(),
+                        })?;
+                    let klen = i64::from_le_bytes(raw);
+                    if klen < 0 {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("attention negative key_len {klen}"),
+                        });
+                    }
+                    valid_sk = (klen as usize).min(valid_sk);
+                }
                 if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
                     return Err(ExecError::Backend {
                         context: node.name.clone(),
-                        detail: format!("Attention heads={heads} not divisible by kv_heads={kv_heads}"),
+                        detail: format!(
+                            "Attention heads={heads} not divisible by kv_heads={kv_heads}"
+                        ),
                     });
                 }
                 let heads_per_kv = heads / kv_heads;
@@ -8620,7 +9645,11 @@ impl LiveExecBackend {
                                     *score_slot = 0.0;
                                 }
                             }
-                            let inv_sum = if sum_exp > 0.0 { 1.0_f32 / sum_exp } else { 0.0 };
+                            let inv_sum = if sum_exp > 0.0 {
+                                1.0_f32 / sum_exp
+                            } else {
+                                0.0
+                            };
                             out_vec.fill(0.0);
                             for (ki, &prob_raw) in scores.iter().enumerate() {
                                 let prob = prob_raw * inv_sum;
@@ -8684,12 +9713,22 @@ impl LiveExecBackend {
                             for i in 0..half {
                                 let (cos_v, sin_v) = if has_tables {
                                     (
-                                        read_elem_f32(&self.cpu_arena, cos_off, s * half + i, cos_dt)?,
-                                        read_elem_f32(&self.cpu_arena, sin_off, s * half + i, sin_dt)?,
+                                        read_elem_f32(
+                                            &self.cpu_arena,
+                                            cos_off,
+                                            s * half + i,
+                                            cos_dt,
+                                        )?,
+                                        read_elem_f32(
+                                            &self.cpu_arena,
+                                            sin_off,
+                                            s * half + i,
+                                            sin_dt,
+                                        )?,
                                     )
                                 } else {
-                                    let freq = 1.0
-                                        / theta_f64.powf((2 * i) as f64 / (*head_dim as f64));
+                                    let freq =
+                                        1.0 / theta_f64.powf((2 * i) as f64 / (*head_dim as f64));
                                     let angle = (s as f64) * freq;
                                     (angle.cos() as f32, angle.sin() as f32)
                                 };
@@ -8851,14 +9890,23 @@ impl LiveExecBackend {
                         out_desc.shape[3],
                     )
                 };
-                let w_bytes =
-                    resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?
-                        .to_vec();
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -8900,7 +9948,8 @@ impl LiveExecBackend {
                                             } else {
                                                 ((n * *in_channels + ic) * h_in + iy) * w_in + ix
                                             };
-                                            let w_idx = ((oc * in_per_g + ic_rel) * kh + ky) * kw + kx;
+                                            let w_idx =
+                                                ((oc * in_per_g + ic_rel) * kh + ky) * kw + kx;
                                             let xv = read_elem_f32(
                                                 &self.cpu_arena,
                                                 in_off,
@@ -8952,14 +10001,23 @@ impl LiveExecBackend {
                 );
                 let (t_out, h_out, w_out) =
                     (out_desc.shape[2], out_desc.shape[3], out_desc.shape[4]);
-                let w_bytes =
-                    resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?
-                        .to_vec();
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
@@ -9003,12 +10061,12 @@ impl LiveExecBackend {
                                                         continue;
                                                     }
                                                     let ix = ix as usize;
-                                                    let in_idx = ((((n * *in_channels + ic) * t_in
-                                                        + it)
-                                                        * h_in
-                                                        + iy)
-                                                        * w_in)
-                                                        + ix;
+                                                    let in_idx =
+                                                        ((((n * *in_channels + ic) * t_in + it)
+                                                            * h_in
+                                                            + iy)
+                                                            * w_in)
+                                                            + ix;
                                                     let w_idx = ((((oc * in_per_g + ic_rel) * kt
                                                         + kz)
                                                         * kh
@@ -9028,10 +10086,10 @@ impl LiveExecBackend {
                                             }
                                         }
                                     }
-                                    let out_idx = ((((n * *out_channels + oc) * t_out + ot) * h_out
-                                        + oh)
-                                        * w_out)
-                                        + ow;
+                                    let out_idx =
+                                        ((((n * *out_channels + oc) * t_out + ot) * h_out + oh)
+                                            * w_out)
+                                            + ow;
                                     write_elem_f32(
                                         &mut self.cpu_arena,
                                         out_off,
@@ -9096,7 +10154,11 @@ impl LiveExecBackend {
                         ElementwiseOp::Scale(s) => a * s.to_f32(),
                         ElementwiseOp::Relu => a.max(0.0_f32),
                         ElementwiseOp::LeakyRelu(s) => {
-                            if a >= 0.0_f32 { a } else { a * s.to_f32() }
+                            if a >= 0.0_f32 {
+                                a
+                            } else {
+                                a * s.to_f32()
+                            }
                         }
                         ElementwiseOp::Sigmoid => exec_sigmoid_f64(f64::from(a)) as f32,
                         ElementwiseOp::TwoSigmoid => (2.0 * exec_sigmoid_f64(f64::from(a))) as f32,
@@ -9214,7 +10276,10 @@ impl LiveExecBackend {
                 } else {
                     0
                 };
-                let copy_len = (*global_len).min(in_axis).saturating_sub(start).min(out_axis);
+                let copy_len = (*global_len)
+                    .min(in_axis)
+                    .saturating_sub(start)
+                    .min(out_axis);
                 let row_bytes = copy_len * inner * eb;
                 for o in 0..outer {
                     let s = in_off + (o * in_axis + start) * inner * eb;
@@ -9285,13 +10350,20 @@ impl LiveExecBackend {
                 let rw_dt = weight_dtype(router_weight)?;
                 let rb_pair = match router_bias {
                     Some(b) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
-                            .to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(b)?,
                     )),
                     None => None,
                 };
-                let run_ffn = |ew: &MoeExpertWeights, x_tok: &[f32]| -> Result<Vec<f32>, ExecError> {
+                let run_ffn = |ew: &MoeExpertWeights,
+                               x_tok: &[f32]|
+                 -> Result<Vec<f32>, ExecError> {
                     let up_b = resolve_cpu_weight_slice(
                         &self.cpu_pinned,
                         &self.cpu_staged,
@@ -9351,7 +10423,10 @@ impl LiveExecBackend {
                             FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
                             FfnAct::Gelu => {
                                 let k = (2.0_f32 / std::f32::consts::PI).sqrt();
-                                0.5_f32 * up_v * (1.0_f32 + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
+                                0.5_f32
+                                    * up_v
+                                    * (1.0_f32
+                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
                             }
                             FfnAct::GeluErf => gelu_erf(up_v),
                             FfnAct::Relu2 => {
@@ -9413,11 +10488,7 @@ impl LiveExecBackend {
                         }
                     }
                     let mut order: Vec<usize> = (0..*experts).collect();
-                    order.sort_by(|&a, &b| {
-                        scores[b]
-                            .total_cmp(&scores[a])
-                            .then_with(|| a.cmp(&b))
-                    });
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
                     let mut chosen: Vec<(usize, f32)> = order
                         .into_iter()
                         .take(*top_k)
@@ -9684,8 +10755,7 @@ impl LiveExecBackend {
                     }
                     let s_off = src_base + src_idx * elem_bytes;
                     let d_off = dst_base + out_idx * elem_bytes;
-                    self.cpu_arena
-                        .copy_within(s_off..s_off + elem_bytes, d_off);
+                    self.cpu_arena.copy_within(s_off..s_off + elem_bytes, d_off);
                 }
                 Ok(())
             }
@@ -9796,8 +10866,7 @@ impl LiveExecBackend {
                             let s_off = s_plane + (ih * w + iw) * eb;
                             for ry in 0..2 {
                                 for rx in 0..2 {
-                                    let d_off =
-                                        d_plane + ((ih * 2 + ry) * w2 + (iw * 2 + rx)) * eb;
+                                    let d_off = d_plane + ((ih * 2 + ry) * w2 + (iw * 2 + rx)) * eb;
                                     self.cpu_arena.copy_within(s_off..s_off + eb, d_off);
                                 }
                             }
@@ -9853,10 +10922,34 @@ impl LiveExecBackend {
                 let hw = h * w;
                 let in_off = input_slices[0].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
-                let w_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?.to_vec();
-                let b_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, bias, weight_slot)?.to_vec();
-                let m_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, running_mean, weight_slot)?.to_vec();
-                let v_b = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, running_var, weight_slot)?.to_vec();
+                let w_b = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let b_b = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    bias,
+                    weight_slot,
+                )?
+                .to_vec();
+                let m_b = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    running_mean,
+                    weight_slot,
+                )?
+                .to_vec();
+                let v_b = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    running_var,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_dt = weight_dtype(bias)?;
                 let m_dt = weight_dtype(running_mean)?;
@@ -9872,7 +10965,9 @@ impl LiveExecBackend {
                     if !*abs_var && (!rv.is_finite() || rv < 0.0) {
                         return Err(ExecError::Backend {
                             context: node.name.clone(),
-                            detail: format!("BatchNorm2d channel {ci} has invalid running_var {rv}"),
+                            detail: format!(
+                                "BatchNorm2d channel {ci} has invalid running_var {rv}"
+                            ),
                         });
                     }
                     let safe_var = f64::from(if *abs_var { rv.abs() } else { rv });
@@ -9886,9 +10981,16 @@ impl LiveExecBackend {
                         let sh = shift[ci];
                         let base = (bi * channels + ci) * hw;
                         for i in 0..hw {
-                            let xv = read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
+                            let xv =
+                                read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
                             let y = (f64::from(xv) * s + sh) as f32;
-                            write_elem_f32(&mut self.cpu_arena, out_off, base + i, out_desc.dtype, y)?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                base + i,
+                                out_desc.dtype,
+                                y,
+                            )?;
                         }
                     }
                 }
@@ -9912,7 +11014,12 @@ impl LiveExecBackend {
                         let base = (bi * channels + ci) * hw;
                         let mut sum = 0.0_f64;
                         for i in 0..hw {
-                            sum += f64::from(read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?);
+                            sum += f64::from(read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                base + i,
+                                in_desc.dtype,
+                            )?);
                         }
                         write_elem_f32(
                             &mut self.cpu_arena,
@@ -9988,10 +11095,30 @@ impl LiveExecBackend {
                         let r1 = s_base + y1 * in_w;
                         let dst_row = o_base + oy * (*out_w);
                         for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
-                            let v00 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r0 + x0, in_desc.dtype)?);
-                            let v01 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r0 + x1, in_desc.dtype)?);
-                            let v10 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r1 + x0, in_desc.dtype)?);
-                            let v11 = f64::from(read_elem_f32(&self.cpu_arena, in_off, r1 + x1, in_desc.dtype)?);
+                            let v00 = f64::from(read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                r0 + x0,
+                                in_desc.dtype,
+                            )?);
+                            let v01 = f64::from(read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                r0 + x1,
+                                in_desc.dtype,
+                            )?);
+                            let v10 = f64::from(read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                r1 + x0,
+                                in_desc.dtype,
+                            )?);
+                            let v11 = f64::from(read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                r1 + x1,
+                                in_desc.dtype,
+                            )?);
                             let top = v00 * (1.0 - wx) + v01 * wx;
                             let bot = v10 * (1.0 - wx) + v11 * wx;
                             write_elem_f32(
@@ -10044,8 +11171,10 @@ impl LiveExecBackend {
                                     if sx >= *w {
                                         continue;
                                     }
-                                    let s_off = src_base + ((bi * (*h) + sy) * (*w) + sx) * row_bytes;
-                                    let d_off = dst_base + (win_base + (ly * (*w_sp) + lx) * c) * eb;
+                                    let s_off =
+                                        src_base + ((bi * (*h) + sy) * (*w) + sx) * row_bytes;
+                                    let d_off =
+                                        dst_base + (win_base + (ly * (*w_sp) + lx) * c) * eb;
                                     self.cpu_arena.copy_within(s_off..s_off + row_bytes, d_off);
                                 }
                             }
@@ -10108,8 +11237,18 @@ impl LiveExecBackend {
                                 let k_base = ((bw * win_n + j) * 3 + 1) * c + h_off;
                                 let mut dot = 0.0_f64;
                                 for d in 0..head_dim {
-                                    let qv = read_elem_f32(&self.cpu_arena, qkv_off, q_base + d, qkv_desc.dtype)?;
-                                    let kv = read_elem_f32(&self.cpu_arena, qkv_off, k_base + d, qkv_desc.dtype)?;
+                                    let qv = read_elem_f32(
+                                        &self.cpu_arena,
+                                        qkv_off,
+                                        q_base + d,
+                                        qkv_desc.dtype,
+                                    )?;
+                                    let kv = read_elem_f32(
+                                        &self.cpu_arena,
+                                        qkv_off,
+                                        k_base + d,
+                                        qkv_desc.dtype,
+                                    )?;
                                     dot += f64::from(qv) * f64::from(kv);
                                 }
                                 let mut s = dot * eff_scale;
@@ -10129,8 +11268,18 @@ impl LiveExecBackend {
                                 if has_shift {
                                     let jh = j / *w_sp;
                                     let jw = j % *w_sp;
-                                    let label_j = exec_shift_region_1d(wy * (*h_sp) + jh, *hp, *h_sp, *shift_h) * 3
-                                        + exec_shift_region_1d(wx * (*w_sp) + jw, *wp, *w_sp, *shift_w);
+                                    let label_j = exec_shift_region_1d(
+                                        wy * (*h_sp) + jh,
+                                        *hp,
+                                        *h_sp,
+                                        *shift_h,
+                                    ) * 3
+                                        + exec_shift_region_1d(
+                                            wx * (*w_sp) + jw,
+                                            *wp,
+                                            *w_sp,
+                                            *shift_w,
+                                        );
                                     if label_i != label_j {
                                         s += -100.0;
                                     }
@@ -10151,10 +11300,21 @@ impl LiveExecBackend {
                                 let mut acc = 0.0_f64;
                                 for (j, &prob) in scores.iter().enumerate() {
                                     let v_base = ((bw * win_n + j) * 3 + 2) * c + h_off;
-                                    let vv = read_elem_f32(&self.cpu_arena, qkv_off, v_base + d, qkv_desc.dtype)?;
+                                    let vv = read_elem_f32(
+                                        &self.cpu_arena,
+                                        qkv_off,
+                                        v_base + d,
+                                        qkv_desc.dtype,
+                                    )?;
                                     acc += (prob * inv_sum) * f64::from(vv);
                                 }
-                                write_elem_f32(&mut self.cpu_arena, out_off, out_base + d, out_desc.dtype, acc as f32)?;
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    out_base + d,
+                                    out_desc.dtype,
+                                    acc as f32,
+                                )?;
                             }
                         }
                     }
@@ -10247,11 +11407,23 @@ impl LiveExecBackend {
                     None
                 };
                 let out_off = output_slices[0].1.offset as usize;
-                let w_bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?.to_vec();
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
                 let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(bs) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, bs, weight_slot)?.to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            bs,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(bs)?,
                     )),
                     None => None,
@@ -10274,7 +11446,12 @@ impl LiveExecBackend {
                         let off_g = ci / c_in_per_off_group;
                         let plane_base = (bi * c_in + ci) * in_hw;
                         for i in 0..in_hw {
-                            in_plane[i] = read_elem_f32(&self.cpu_arena, in_off, plane_base + i, in_desc.dtype)?;
+                            in_plane[i] = read_elem_f32(
+                                &self.cpu_arena,
+                                in_off,
+                                plane_base + i,
+                                in_desc.dtype,
+                            )?;
                         }
                         let col_ci_base = ci * k_area * out_hw;
                         for ky in 0..kh {
@@ -10282,7 +11459,8 @@ impl LiveExecBackend {
                             for kx in 0..kw {
                                 let kx_dil = (kx as isize) * dil_w;
                                 let k_idx = ky * kw + kx;
-                                let off_tap_y = off_batch_base + (2 * (off_g * k_area + k_idx)) * out_hw;
+                                let off_tap_y =
+                                    off_batch_base + (2 * (off_g * k_area + k_idx)) * out_hw;
                                 let off_tap_x = off_tap_y + out_hw;
                                 let mask_tap = mask_batch_base + (off_g * k_area + k_idx) * out_hw;
                                 let col_k_base = col_ci_base + k_idx * out_hw;
@@ -10292,8 +11470,18 @@ impl LiveExecBackend {
                                     for ox in 0..w_out {
                                         let pos = row_off + ox;
                                         let base_w = (ox as isize) * stride_w - pad_w + kx_dil;
-                                        let dy = read_elem_f32(&self.cpu_arena, off_off, off_tap_y + pos, off_desc.dtype)?;
-                                        let dx = read_elem_f32(&self.cpu_arena, off_off, off_tap_x + pos, off_desc.dtype)?;
+                                        let dy = read_elem_f32(
+                                            &self.cpu_arena,
+                                            off_off,
+                                            off_tap_y + pos,
+                                            off_desc.dtype,
+                                        )?;
+                                        let dx = read_elem_f32(
+                                            &self.cpu_arena,
+                                            off_off,
+                                            off_tap_x + pos,
+                                            off_desc.dtype,
+                                        )?;
                                         let mut val = exec_bilinear_sample_zero_oob(
                                             &in_plane,
                                             h_in,
@@ -10302,7 +11490,12 @@ impl LiveExecBackend {
                                             (base_w as f64) + f64::from(dx),
                                         );
                                         if let Some((m_off, m_dt)) = mask_info {
-                                            let mv = read_elem_f32(&self.cpu_arena, m_off, mask_tap + pos, m_dt)?;
+                                            let mv = read_elem_f32(
+                                                &self.cpu_arena,
+                                                m_off,
+                                                mask_tap + pos,
+                                                m_dt,
+                                            )?;
                                             val *= f64::from(mv);
                                         }
                                         col[col_k_base + pos] = val;
@@ -10343,7 +11536,13 @@ impl LiveExecBackend {
                             }
                             let dst_base = (bi * c_out + oc) * out_hw;
                             for (pos, &v) in acc.iter().enumerate() {
-                                write_elem_f32(&mut self.cpu_arena, out_off, dst_base + pos, out_desc.dtype, v as f32)?;
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    dst_base + pos,
+                                    out_desc.dtype,
+                                    v as f32,
+                                )?;
                             }
                         }
                     }
@@ -10369,9 +11568,21 @@ impl LiveExecBackend {
                         let base = (bi * channels + ci) * hw;
                         let g_base = bi * hw;
                         for i in 0..hw {
-                            let xv = read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
-                            let gv = read_elem_f32(&self.cpu_arena, gate_off, g_base + i, gate_desc.dtype)?;
-                            write_elem_f32(&mut self.cpu_arena, out_off, base + i, out_desc.dtype, xv * gv)?;
+                            let xv =
+                                read_elem_f32(&self.cpu_arena, in_off, base + i, in_desc.dtype)?;
+                            let gv = read_elem_f32(
+                                &self.cpu_arena,
+                                gate_off,
+                                g_base + i,
+                                gate_desc.dtype,
+                            )?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                base + i,
+                                out_desc.dtype,
+                                xv * gv,
+                            )?;
                         }
                     }
                 }
@@ -10393,13 +11604,29 @@ impl LiveExecBackend {
                     let base = r * cols;
                     let mut sum_sq = 0.0_f64;
                     for c in 0..cols {
-                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?);
+                        let v = f64::from(read_elem_f32(
+                            &self.cpu_arena,
+                            in_off,
+                            base + c,
+                            in_desc.dtype,
+                        )?);
                         sum_sq += v * v;
                     }
                     let inv = 1.0 / sum_sq.sqrt().max(eps64);
                     for c in 0..cols {
-                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?);
-                        write_elem_f32(&mut self.cpu_arena, out_off, base + c, out_desc.dtype, (v * inv) as f32)?;
+                        let v = f64::from(read_elem_f32(
+                            &self.cpu_arena,
+                            in_off,
+                            base + c,
+                            in_desc.dtype,
+                        )?);
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            base + c,
+                            out_desc.dtype,
+                            (v * inv) as f32,
+                        )?;
                     }
                 }
                 Ok(())
@@ -10424,11 +11651,27 @@ impl LiveExecBackend {
                         for col in 0..n {
                             let mut acc = 0.0_f64;
                             for i in 0..k {
-                                let av = read_elem_f32(&self.cpu_arena, a_off, ab + r * k + i, a_desc.dtype)?;
-                                let bv = read_elem_f32(&self.cpu_arena, b_off, bb + col * k + i, b_desc.dtype)?;
+                                let av = read_elem_f32(
+                                    &self.cpu_arena,
+                                    a_off,
+                                    ab + r * k + i,
+                                    a_desc.dtype,
+                                )?;
+                                let bv = read_elem_f32(
+                                    &self.cpu_arena,
+                                    b_off,
+                                    bb + col * k + i,
+                                    b_desc.dtype,
+                                )?;
                                 acc += f64::from(av) * f64::from(bv);
                             }
-                            write_elem_f32(&mut self.cpu_arena, out_off, ob + r * n + col, out_desc.dtype, acc as f32)?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                ob + r * n + col,
+                                out_desc.dtype,
+                                acc as f32,
+                            )?;
                         }
                     }
                 }
@@ -10447,7 +11690,13 @@ impl LiveExecBackend {
                 let out_off = output_slices[0].1.offset as usize;
                 let s_pair = match scales {
                     Some(s) => Some((
-                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, s, weight_slot)?.to_vec(),
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            s,
+                            weight_slot,
+                        )?
+                        .to_vec(),
                         weight_dtype(s)?,
                     )),
                     None => None,
@@ -10463,7 +11712,12 @@ impl LiveExecBackend {
                     let base = r * cols;
                     let mut max_v = f64::NEG_INFINITY;
                     for (c, slot) in buf.iter_mut().enumerate() {
-                        let v = f64::from(read_elem_f32(&self.cpu_arena, in_off, base + c, in_desc.dtype)?) * sc;
+                        let v = f64::from(read_elem_f32(
+                            &self.cpu_arena,
+                            in_off,
+                            base + c,
+                            in_desc.dtype,
+                        )?) * sc;
                         *slot = v;
                         if v > max_v {
                             max_v = v;
@@ -10476,7 +11730,13 @@ impl LiveExecBackend {
                     }
                     let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
                     for (c, &v) in buf.iter().enumerate() {
-                        write_elem_f32(&mut self.cpu_arena, out_off, base + c, out_desc.dtype, (v * inv) as f32)?;
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            base + c,
+                            out_desc.dtype,
+                            (v * inv) as f32,
+                        )?;
                     }
                 }
                 Ok(())
@@ -10487,7 +11747,8 @@ impl LiveExecBackend {
                 let cmap_desc = input_descs[2];
                 let smap_desc = input_descs[3];
                 let out_desc = output_descs[0];
-                let [batch, hw, channels] = [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
+                let [batch, hw, channels] =
+                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
                 let att_off = input_slices[0].1.offset as usize;
                 let conv_off = input_slices[1].1.offset as usize;
                 let cmap_off = input_slices[2].1.offset as usize;
@@ -10495,20 +11756,493 @@ impl LiveExecBackend {
                 let out_off = output_slices[0].1.offset as usize;
                 for bi in 0..batch {
                     for pos in 0..hw {
-                        let sm = read_elem_f32(&self.cpu_arena, smap_off, bi * hw + pos, smap_desc.dtype)?;
+                        let sm = read_elem_f32(
+                            &self.cpu_arena,
+                            smap_off,
+                            bi * hw + pos,
+                            smap_desc.dtype,
+                        )?;
                         let s_gate = exec_sigmoid_f64(f64::from(sm)) as f32;
                         let row_off = (bi * hw + pos) * channels;
                         for ci in 0..channels {
-                            let cm = read_elem_f32(&self.cpu_arena, cmap_off, bi * channels + ci, cmap_desc.dtype)?;
+                            let cm = read_elem_f32(
+                                &self.cpu_arena,
+                                cmap_off,
+                                bi * channels + ci,
+                                cmap_desc.dtype,
+                            )?;
                             let c_gate = exec_sigmoid_f64(f64::from(cm)) as f32;
-                            let a_val = read_elem_f32(&self.cpu_arena, att_off, row_off + ci, att_desc.dtype)?;
-                            let c_val = read_elem_f32(&self.cpu_arena, conv_off, (bi * channels + ci) * hw + pos, conv_desc.dtype)?;
+                            let a_val = read_elem_f32(
+                                &self.cpu_arena,
+                                att_off,
+                                row_off + ci,
+                                att_desc.dtype,
+                            )?;
+                            let c_val = read_elem_f32(
+                                &self.cpu_arena,
+                                conv_off,
+                                (bi * channels + ci) * hw + pos,
+                                conv_desc.dtype,
+                            )?;
                             let out_v = if !*swapped {
                                 a_val * c_gate + c_val * s_gate
                             } else {
                                 a_val * s_gate + c_val * c_gate
                             };
-                            write_elem_f32(&mut self.cpu_arena, out_off, row_off + ci, out_desc.dtype, out_v)?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                row_off + ci,
+                                out_desc.dtype,
+                                out_v,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Embedding {
+                vocab_size,
+                embed_dim,
+                weight,
+            } => {
+                let ids_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let n_ids = ids_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let ids_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let w_dt = weight_dtype(weight)?;
+                let same_dt = w_dt == out_desc.dtype;
+                let row_bytes = (*embed_dim) * out_desc.dtype.byte_size();
+                for i in 0..n_ids {
+                    let id_i64: i64 = match ids_desc.dtype {
+                        DType::I32 => {
+                            let off = ids_off + i * 4;
+                            i64::from(i32::from_le_bytes(
+                                self.cpu_arena[off..off + 4].try_into().unwrap(),
+                            ))
+                        }
+                        DType::I64 => {
+                            let off = ids_off + i * 8;
+                            i64::from_le_bytes(self.cpu_arena[off..off + 8].try_into().unwrap())
+                        }
+                        dt => {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!("CPU Embedding unsupported id dtype {dt}"),
+                            });
+                        }
+                    };
+                    let dst_base = out_off + i * row_bytes;
+                    if id_i64 < 0 {
+                        self.cpu_arena[dst_base..dst_base + row_bytes].fill(0);
+                        continue;
+                    }
+                    let row = id_i64 as usize;
+                    if row >= *vocab_size {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CPU Embedding token id {row} out of vocab bounds {vocab_size}"
+                            ),
+                        });
+                    }
+                    if same_dt {
+                        let src_base = row * row_bytes;
+                        self.cpu_arena[dst_base..dst_base + row_bytes]
+                            .copy_from_slice(&w_bytes[src_base..src_base + row_bytes]);
+                    } else {
+                        for d in 0..*embed_dim {
+                            let v = read_elem_f32(&w_bytes, 0, row * (*embed_dim) + d, w_dt)?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                i * (*embed_dim) + d,
+                                out_desc.dtype,
+                                v,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::GatherRows { axis } => {
+                let x_desc = input_descs[0];
+                let idx_desc = input_descs[1];
+                let m = idx_desc.shape[0];
+                let in_axis = x_desc.shape[*axis];
+                let outer: usize = x_desc.shape[..*axis].iter().product();
+                let inner: usize = x_desc.shape[*axis + 1..].iter().product();
+                let eb = x_desc.dtype.byte_size();
+                let row_bytes = inner * eb;
+                let x_base = input_slices[0].1.offset as usize;
+                let idx_base = input_slices[1].1.offset as usize;
+                let out_base = output_slices[0].1.offset as usize;
+                for o in 0..outer {
+                    for mi in 0..m {
+                        let id_i64: i64 = match idx_desc.dtype {
+                            DType::I32 => {
+                                let off = idx_base + mi * 4;
+                                i64::from(i32::from_le_bytes(
+                                    self.cpu_arena[off..off + 4].try_into().unwrap(),
+                                ))
+                            }
+                            DType::I64 => {
+                                let off = idx_base + mi * 8;
+                                i64::from_le_bytes(self.cpu_arena[off..off + 8].try_into().unwrap())
+                            }
+                            dt => {
+                                return Err(ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: format!("CPU GatherRows unsupported idx dtype {dt}"),
+                                });
+                            }
+                        };
+                        let dst_off = out_base + (o * m + mi) * row_bytes;
+                        if id_i64 < 0 {
+                            self.cpu_arena[dst_off..dst_off + row_bytes].fill(0);
+                            continue;
+                        }
+                        let row = id_i64 as usize;
+                        if row >= in_axis {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "CPU GatherRows index {row} out of bounds for axis {axis} len {in_axis}"
+                                ),
+                            });
+                        }
+                        let src_off = x_base + (o * in_axis + row) * row_bytes;
+                        self.cpu_arena
+                            .copy_within(src_off..src_off + row_bytes, dst_off);
+                    }
+                }
+                Ok(())
+            }
+            OpKind::RopePos {
+                head_dim,
+                rot_dim,
+                interleaved,
+                theta,
+                sections,
+            } => {
+                let x_desc = input_descs[0];
+                let pos_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let [batch, seq, heads, _] = [
+                    x_desc.shape[0],
+                    x_desc.shape[1],
+                    x_desc.shape[2],
+                    x_desc.shape[3],
+                ];
+                let half = *rot_dim / 2;
+                let x_off = input_slices[0].1.offset as usize;
+                let pos_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let is_mrope = pos_desc.shape.len() == 2 && pos_desc.shape[0] == 4;
+                let sec0 = sections[0].max(0) as usize;
+                let sec1 = sec0 + sections[1].max(0) as usize;
+                let sec2 = sec1 + sections[2].max(0) as usize;
+                let theta_f64 = f64::from(theta.to_f32().max(1.0));
+                let read_pos = |axis_idx: usize, s_idx: usize| -> i32 {
+                    let elem = if is_mrope {
+                        axis_idx * seq + s_idx
+                    } else {
+                        s_idx
+                    };
+                    let off = pos_off + elem * 4;
+                    i32::from_le_bytes(self.cpu_arena[off..off + 4].try_into().unwrap())
+                };
+                for b in 0..batch {
+                    for s in 0..seq {
+                        for h in 0..heads {
+                            let base = ((b * seq + s) * heads + h) * (*head_dim);
+                            for i in 0..half {
+                                let p_axis = if !is_mrope {
+                                    0
+                                } else if i < sec0 {
+                                    0
+                                } else if i < sec1 {
+                                    1
+                                } else if i < sec2 {
+                                    2
+                                } else {
+                                    3
+                                };
+                                let pos_val = read_pos(p_axis, s);
+                                let freq = 1.0 / theta_f64.powf((2 * i) as f64 / (*rot_dim as f64));
+                                let angle = f64::from(pos_val) * freq;
+                                let (cos_v, sin_v) = (angle.cos() as f32, angle.sin() as f32);
+                                let (idx0, idx1) = if *interleaved {
+                                    (base + 2 * i, base + 2 * i + 1)
+                                } else {
+                                    (base + i, base + half + i)
+                                };
+                                let x0 = read_elem_f32(&self.cpu_arena, x_off, idx0, x_desc.dtype)?;
+                                let x1 = read_elem_f32(&self.cpu_arena, x_off, idx1, x_desc.dtype)?;
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    idx0,
+                                    out_desc.dtype,
+                                    x0 * cos_v - x1 * sin_v,
+                                )?;
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    idx1,
+                                    out_desc.dtype,
+                                    x0 * sin_v + x1 * cos_v,
+                                )?;
+                            }
+                            for d in *rot_dim..*head_dim {
+                                let v =
+                                    read_elem_f32(&self.cpu_arena, x_off, base + d, x_desc.dtype)?;
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    base + d,
+                                    out_desc.dtype,
+                                    v,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::KvAttention {
+                heads,
+                kv_heads,
+                head_dim,
+                mask,
+                scale,
+                sliding_window,
+                has_prefix,
+                has_new_kv,
+            } => {
+                let q_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let batch = q_desc.shape[0];
+                let seq_q = q_desc.shape[1];
+                let read_i64 = |idx: usize| -> Result<usize, ExecError> {
+                    let off = input_slices[idx].1.offset as usize;
+                    let raw: [u8; 8] = self
+                        .cpu_arena
+                        .get(off..off + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "kv_attention scalar length out of arena bounds".to_owned(),
+                        })?;
+                    let v = i64::from_le_bytes(raw);
+                    usize::try_from(v).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("kv_attention negative scalar length {v}"),
+                    })
+                };
+                let (k_new_info, v_new_info, k_pre_info, v_pre_info, prefix_len, valid_sq) =
+                    match (*has_prefix, *has_new_kv) {
+                        (false, true) => {
+                            let valid_sq = read_i64(3)?.min(seq_q);
+                            (
+                                Some((
+                                    input_slices[1].1.offset as usize,
+                                    input_descs[1].shape[1],
+                                    input_descs[1].dtype,
+                                )),
+                                Some((
+                                    input_slices[2].1.offset as usize,
+                                    input_descs[2].shape[1],
+                                    input_descs[2].dtype,
+                                )),
+                                None,
+                                None,
+                                0usize,
+                                valid_sq,
+                            )
+                        }
+                        (true, false) => {
+                            let p_cap = input_descs[1].shape[1];
+                            let prefix_len = read_i64(3)?.min(p_cap);
+                            let valid_sq = read_i64(4)?.min(seq_q);
+                            (
+                                None,
+                                None,
+                                Some((
+                                    input_slices[1].1.offset as usize,
+                                    p_cap,
+                                    input_descs[1].dtype,
+                                )),
+                                Some((
+                                    input_slices[2].1.offset as usize,
+                                    p_cap,
+                                    input_descs[2].dtype,
+                                )),
+                                prefix_len,
+                                valid_sq,
+                            )
+                        }
+                        (true, true) => {
+                            let p_cap = input_descs[3].shape[1];
+                            let prefix_len = read_i64(5)?.min(p_cap);
+                            let valid_sq = read_i64(6)?.min(seq_q);
+                            (
+                                Some((
+                                    input_slices[1].1.offset as usize,
+                                    input_descs[1].shape[1],
+                                    input_descs[1].dtype,
+                                )),
+                                Some((
+                                    input_slices[2].1.offset as usize,
+                                    input_descs[2].shape[1],
+                                    input_descs[2].dtype,
+                                )),
+                                Some((
+                                    input_slices[3].1.offset as usize,
+                                    p_cap,
+                                    input_descs[3].dtype,
+                                )),
+                                Some((
+                                    input_slices[4].1.offset as usize,
+                                    p_cap,
+                                    input_descs[4].dtype,
+                                )),
+                                prefix_len,
+                                valid_sq,
+                            )
+                        }
+                        (false, false) => {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "kv_attention requires prefix or new KV".to_owned(),
+                            });
+                        }
+                    };
+                let total_sk = prefix_len + if *has_new_kv { valid_sq } else { 0 };
+                let heads_per_kv = *heads / (*kv_heads);
+                let eff_scale =
+                    scale.map_or_else(|| 1.0_f32 / (*head_dim as f32).sqrt(), |s| s.to_f32());
+                let q_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let mut scores = vec![0.0_f32; total_sk];
+                let mut out_vec = vec![0.0_f32; *head_dim];
+                let causal_offset = total_sk as isize - valid_sq as isize;
+                for b in 0..batch {
+                    for h in 0..*heads {
+                        let kvh = h / heads_per_kv;
+                        for qi in 0..seq_q {
+                            let q_base = ((b * seq_q + qi) * (*heads) + h) * (*head_dim);
+                            if qi >= valid_sq || total_sk == 0 {
+                                for d in 0..*head_dim {
+                                    write_elem_f32(
+                                        &mut self.cpu_arena,
+                                        out_off,
+                                        q_base + d,
+                                        out_desc.dtype,
+                                        0.0,
+                                    )?;
+                                }
+                                continue;
+                            }
+                            let max_allowed_ki = match *mask {
+                                AttentionMask::Causal => (qi as isize) + causal_offset,
+                                AttentionMask::Dense
+                                | AttentionMask::BlockSparse { .. }
+                                | AttentionMask::RowBias => (total_sk as isize) - 1,
+                            };
+                            let min_allowed_ki = match *sliding_window {
+                                Some(w) => max_allowed_ki + 1 - (w as isize),
+                                None => 0,
+                            };
+                            let mut max_score = f32::NEG_INFINITY;
+                            for (ki, score_slot) in scores.iter_mut().enumerate() {
+                                let ki_i = ki as isize;
+                                if ki_i > max_allowed_ki || ki_i < min_allowed_ki {
+                                    *score_slot = f32::NEG_INFINITY;
+                                    continue;
+                                }
+                                let (k_off, k_stride, k_dt, local_ki) = if ki < prefix_len {
+                                    let (o, s, dt) = k_pre_info.unwrap();
+                                    (o, s, dt, ki)
+                                } else {
+                                    let (o, s, dt) = k_new_info.unwrap();
+                                    (o, s, dt, ki - prefix_len)
+                                };
+                                let k_base =
+                                    ((b * k_stride + local_ki) * (*kv_heads) + kvh) * (*head_dim);
+                                let mut dot = 0.0_f32;
+                                for d in 0..*head_dim {
+                                    let qv = read_elem_f32(
+                                        &self.cpu_arena,
+                                        q_off,
+                                        q_base + d,
+                                        q_desc.dtype,
+                                    )?;
+                                    let kv =
+                                        read_elem_f32(&self.cpu_arena, k_off, k_base + d, k_dt)?;
+                                    dot += qv * kv;
+                                }
+                                let s = dot * eff_scale;
+                                *score_slot = s;
+                                if s > max_score {
+                                    max_score = s;
+                                }
+                            }
+                            let mut sum_exp = 0.0_f32;
+                            for score_slot in &mut scores {
+                                if score_slot.is_finite() {
+                                    *score_slot = (*score_slot - max_score).exp();
+                                    sum_exp += *score_slot;
+                                } else {
+                                    *score_slot = 0.0;
+                                }
+                            }
+                            let inv_sum = if sum_exp > 0.0 {
+                                1.0_f32 / sum_exp
+                            } else {
+                                0.0
+                            };
+                            out_vec.fill(0.0);
+                            for (ki, &prob_raw) in scores.iter().enumerate() {
+                                let prob = prob_raw * inv_sum;
+                                if prob == 0.0 {
+                                    continue;
+                                }
+                                let (v_off, v_stride, v_dt, local_ki) = if ki < prefix_len {
+                                    let (o, s, dt) = v_pre_info.unwrap();
+                                    (o, s, dt, ki)
+                                } else {
+                                    let (o, s, dt) = v_new_info.unwrap();
+                                    (o, s, dt, ki - prefix_len)
+                                };
+                                let v_base =
+                                    ((b * v_stride + local_ki) * (*kv_heads) + kvh) * (*head_dim);
+                                for (d, acc) in out_vec.iter_mut().enumerate() {
+                                    let vv =
+                                        read_elem_f32(&self.cpu_arena, v_off, v_base + d, v_dt)?;
+                                    *acc += prob * vv;
+                                }
+                            }
+                            for (d, &val) in out_vec.iter().enumerate() {
+                                write_elem_f32(
+                                    &mut self.cpu_arena,
+                                    out_off,
+                                    q_base + d,
+                                    out_desc.dtype,
+                                    val,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -10804,8 +12538,8 @@ mod compound_ops_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let ladder = compile_plan_ladder(graph, ExecTarget::CpuRef, &budget)
-            .expect("compile_plan_ladder");
+        let ladder =
+            compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).expect("compile_plan_ladder");
         let plan = ladder.primary().expect("tier 0");
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
         for (slot, key, vals) in weights {
@@ -10843,11 +12577,7 @@ mod compound_ops_tests {
             1.0_f32,
             "sanity: naive BF16 1+scale must quantize away 0.003"
         );
-        let out_mod = run_cpu_bf16(
-            &g_mod,
-            &[vec![1.0; 4], vec![-1.0; 4], vec![0.003; 4]],
-            &[],
-        );
+        let out_mod = run_cpu_bf16(&g_mod, &[vec![1.0; 4], vec![-1.0; 4], vec![0.003; 4]], &[]);
         for &v in &out_mod {
             assert!(
                 (v - scale_bf16).abs() < 1e-4,
@@ -10949,7 +12679,10 @@ mod compound_ops_tests {
                 bias: None,
             },
             vec![x, scale],
-            vec![("mod_noshift.out".to_owned(), TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16))],
+            vec![(
+                "mod_noshift.out".to_owned(),
+                TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16),
+            )],
             PrecisionReq::exact_dense(),
             &[],
             &[],
@@ -10960,7 +12693,10 @@ mod compound_ops_tests {
                 mode: GateMode::Tanh,
             },
             vec![x, m, gate],
-            vec![("gate_scalar_f32.out".to_owned(), TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16))],
+            vec![(
+                "gate_scalar_f32.out".to_owned(),
+                TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16),
+            )],
             PrecisionReq::exact_dense(),
             &[],
             &[],
@@ -10991,7 +12727,10 @@ mod compound_ops_tests {
             "qg",
             OpKind::QuickGelu,
             vec![xq],
-            vec![("qg.out".to_owned(), TensorDesc::contiguous(vec![1], DType::Bf16))],
+            vec![(
+                "qg.out".to_owned(),
+                TensorDesc::contiguous(vec![1], DType::Bf16),
+            )],
             PrecisionReq::exact_dense(),
             &[],
             &[],
@@ -11011,7 +12750,10 @@ mod compound_ops_tests {
                 max: CanonicalF32::new(1.0),
             }),
             vec![xc],
-            vec![("cl.out".to_owned(), TensorDesc::contiguous(vec![3], DType::Bf16))],
+            vec![(
+                "cl.out".to_owned(),
+                TensorDesc::contiguous(vec![3], DType::Bf16),
+            )],
             PrecisionReq::exact_dense(),
             &[],
             &[],
@@ -11148,7 +12890,10 @@ mod compound_ops_tests {
         let err = be
             .resolve_ulysses_topology(&g_dist)
             .expect_err("distributed graph must refuse single-rank backend");
-        assert!(err.to_string().contains("distributed graph requires Ulysses rank 0/2"));
+        assert!(
+            err.to_string()
+                .contains("distributed graph requires Ulysses rank 0/2")
+        );
     }
 }
 
@@ -11266,8 +13011,7 @@ mod cr444_runtime_safety_tests {
             .expect_err("surviving device output bytes must trigger OOM before Ready");
         assert!(matches!(oom, ExecError::OutOfMemory { .. }));
 
-        be.config_mut().oom_limit_bytes =
-            Some(plan.peak_vram_with_surviving_outputs(&g, [y]));
+        be.config_mut().oom_limit_bytes = Some(plan.peak_vram_with_surviving_outputs(&g, [y]));
         let ok = be
             .execute_plan_with_bindings(&g, &plan, &ins, &dev_out)
             .expect("within-budget surviving device output must succeed");

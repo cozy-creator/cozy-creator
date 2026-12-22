@@ -245,9 +245,7 @@ impl HeadDimConstraint {
             (Self::OneOf(dims), Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| dims.contains(&d))
             }
-            (Self::Max(hi), Some(actual)) => {
-                i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi)
-            }
+            (Self::Max(hi), Some(actual)) => i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi),
             (Self::Range { min, max }, Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| d >= min && d <= max)
             }
@@ -647,6 +645,16 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_embedding", OpTag::Embedding, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_rows", OpTag::GatherRows, EXACT) },
+    cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention", OpTag::KvAttention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention_causal", OpTag::KvAttention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
+    backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
+    KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
+    KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, effects: exact_sparsity(Sparsity::Causal), capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention_causal", OpTag::KvAttention, NO_W) },
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -676,15 +684,28 @@ pub fn select_kernel_from_table(
     let primary = input_descs.first();
     let head_dim = match &node.op {
         OpKind::Attention(params) => Some(params.head_dim),
-        OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
+        OpKind::KvAttention { head_dim, .. } => Some(*head_dim),
+        OpKind::RoPE { head_dim, .. }
+        | OpKind::QkNormRope { head_dim, .. }
+        | OpKind::RopePos { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
-    let is_gqa = matches!(&node.op, OpKind::Attention(params) if params.kv_heads != params.heads);
+    let is_gqa = matches!(&node.op, OpKind::Attention(params) if params.kv_heads != params.heads)
+        || matches!(
+            &node.op,
+            OpKind::KvAttention {
+                heads, kv_heads, ..
+            } if kv_heads != heads
+        );
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
         OpKind::Attention(params) => {
             let mask_sparsity = params.mask.required_sparsity().mask();
+            req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
+        }
+        OpKind::KvAttention { mask, .. } => {
+            let mask_sparsity = mask.required_sparsity().mask();
             req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
         }
         // Raw H2D weight transfer moves encoded bytes verbatim; its fidelity matches the payload.
@@ -790,7 +811,9 @@ pub fn resolve_workspaces(
     mut query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
 ) -> Result<(), PlanError> {
     for choice in choices.iter_mut().filter(|c| c.workspace_bytes.is_none()) {
-        if super::cancel::requested() { return Err(PlanError::Cancelled); }
+        if super::cancel::requested() {
+            return Err(PlanError::Cancelled);
+        }
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
@@ -815,7 +838,9 @@ pub fn select_kernels_for_graph_with_table(
 ) -> Result<Vec<KernelChoice>, PlanError> {
     let mut choices = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
-        if super::cancel::requested() { return Err(PlanError::Cancelled); }
+        if super::cancel::requested() {
+            return Err(PlanError::Cancelled);
+        }
         let mut input_descs = Vec::with_capacity(node.inputs.len());
         for &val_id in &node.inputs {
             let desc = graph.value_desc(val_id).ok_or_else(|| {

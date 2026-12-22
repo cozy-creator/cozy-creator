@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::author::llm::{CachedKvLayer, CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
@@ -276,6 +277,9 @@ impl BoundedPlanCache {
     }
 }
 
+/// Default maximum materialized LLM prefixes retained in [`AuthorSession`]'s bounded LRU cache.
+pub const DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES: usize = 32;
+
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
 ///
 /// Reconciles bounded plan caching, `#5332` weight rebind invalidation, and single-loop
@@ -290,6 +294,7 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
+    llm_prefix_cache: LlmPrefixCache,
     next_child_seq: u64,
 }
 
@@ -318,6 +323,7 @@ impl AuthorSession {
             ),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
+            llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
             next_child_seq: 0,
         }
     }
@@ -396,7 +402,33 @@ impl AuthorSession {
     }
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {
+        self.clear_llm_prefix_cache();
         self.backend.invalidate_tensor_generation()
+    }
+
+    pub(crate) fn weights_revision_pair(&self) -> (u64, u64) {
+        (self.bound_store_revision, self.bound_adapter_digest)
+    }
+
+    pub(crate) fn lookup_llm_prefix(
+        &mut self,
+        query: &LlmPrefixQuery,
+    ) -> Option<(usize, Vec<CachedKvLayer>)> {
+        self.llm_prefix_cache.lookup_best(query)
+    }
+
+    pub(crate) fn store_llm_prefix(&mut self, entry: CachedPrefixEntry) {
+        let evicted = self.llm_prefix_cache.insert(entry);
+        for dev in evicted {
+            let _ = self.backend.release_tensor(&dev);
+        }
+    }
+
+    pub fn clear_llm_prefix_cache(&mut self) {
+        let evicted = self.llm_prefix_cache.drain_all();
+        for dev in evicted {
+            let _ = self.backend.release_tensor(&dev);
+        }
     }
 
     pub fn create_state(&mut self, initial: DeviceTensorId) -> AuthorResult<StateSlotId> {
@@ -467,6 +499,7 @@ impl AuthorSession {
         let (rev, digest) = (store.revision(), store.adapter_digest());
         if !same || rev != self.bound_store_revision {
             self.plan_cache.clear();
+            self.clear_llm_prefix_cache();
         }
         let cloned = Arc::clone(&store);
         self.backend.bind_weight_source(cloned);
@@ -502,6 +535,7 @@ impl AuthorSession {
 
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
+        self.clear_llm_prefix_cache();
         self.backend.drain_and_release_ephemeral();
     }
 
@@ -609,6 +643,12 @@ impl AuthorSession {
             step_down,
         };
         Ok((bound_out, receipt))
+    }
+}
+
+impl Drop for AuthorSession {
+    fn drop(&mut self) {
+        self.clear_llm_prefix_cache();
     }
 }
 

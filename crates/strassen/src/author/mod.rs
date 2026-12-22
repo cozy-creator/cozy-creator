@@ -20,6 +20,7 @@ pub mod child;
 pub mod contract;
 pub mod facade;
 pub mod host_tensor;
+pub mod llm;
 pub mod media;
 pub mod needs;
 pub mod net;
@@ -50,6 +51,14 @@ pub use contract::{
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
+};
+pub use llm::{
+    Cache, Chat, DeltaNet, DetokenizeOpts, Draft, DraftFn, DraftMode, DraftPolicy, ForwardFn,
+    GenerateOptions, Generated, Generating, GeneratingFuture, Grammar, Kv, KvRows, KvView,
+    LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
+    MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform,
+    Part, PatchGrid, Patches, Penalties, Pos, Reasoning, Sampling, Session, SlotFacts, SourceRange,
+    StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
@@ -90,7 +99,7 @@ pub use sampler::{
 };
 pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
 pub use text::{
-    Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template,
+    Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,
 };
 pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};

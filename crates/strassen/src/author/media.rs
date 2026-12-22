@@ -1775,11 +1775,14 @@ impl<'r> VideoWriter<'r> {
 /// Unique call identifier linking a resolved prompt enhancement to its child call (`API-REVISION.md` A18).
 pub type CallId = u64;
 
-/// Prompt enhancement policy / resolution state (`API-REVISION.md` A18).
+/// Prompt enhancement policy / resolution state (`API-REVISION.md` A18, `f0fb08ccc` §4).
+///
+/// The call service applies no implicit enhancement: `Enhance::Auto` is resolved explicitly
+/// inside the package's own entrypoint (or skipped gracefully when no enhancer is installed).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Enhance {
-    /// Let the call service run the operation's declared `#[entrypoint(enhance = ...)]` child.
+    /// Run the package's declared prompt enhancement inside the entrypoint when installed.
     #[default]
     Auto,
     /// Disable prompt enhancement; pass `Prompt::text` verbatim.
@@ -1787,6 +1790,8 @@ pub enum Enhance {
     /// Already enhanced by an ancestor call or Calcifer speculative pre-pass.
     Resolved {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         canvas: Option<Canvas>,
         lineage: CallId,
@@ -1868,10 +1873,22 @@ impl Prompt {
     ) -> Self {
         self.enhance = Enhance::Resolved {
             text: text.into(),
+            negative_prompt: None,
             canvas,
             lineage,
         };
         self
+    }
+
+    /// Optional negative prompt emitted by an enhancer (`Enhance::Resolved`), if any.
+    #[inline]
+    pub fn negative_prompt_hint(&self) -> Option<&str> {
+        match &self.enhance {
+            Enhance::Resolved {
+                negative_prompt, ..
+            } => negative_prompt.as_deref(),
+            Enhance::Auto | Enhance::Off => None,
+        }
     }
 
     /// Effective prompt text (resolved enhanced text when [`Enhance::Resolved`], else raw `text`).

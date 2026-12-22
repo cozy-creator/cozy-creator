@@ -66,6 +66,24 @@ mod consumer_qwen_image_edit {
             .adapter("dit", AdapterUse::Caller(i.loras.clone())))
     }
 
+    fn test_lm_forward<'g>(
+        _ops: &Ops<'g>,
+        _toks: &Toks<'g>,
+        _pos: &Pos<'g>,
+        _kv: &mut Kv<'g>,
+    ) -> Result<LmOut<'g>> {
+        Ok(LmOut {
+            logits: None,
+            hidden: None,
+        })
+    }
+
+    const TEST_LM: Lm = Lm {
+        forward: test_lm_forward,
+        media: None,
+        draft: None,
+    };
+
     #[entrypoint(package = "consumer-qwen", needs = qwen_needs)]
     async fn edit(req: &mut Request<'_>, input: QwenEditInput) -> Result<QwenEditOutput> {
         if input.size.width == 0
@@ -83,10 +101,17 @@ mod consumer_qwen_image_edit {
         }
 
         // Role-scoped multimodal text encoding preserving ordered references, mask, and image spans.
+        let media: Vec<Media> = input
+            .prompt
+            .references
+            .iter()
+            .cloned()
+            .map(Media::Image)
+            .collect();
         let encoded = req
             .encode_text(
                 "text_encoder",
-                &TextEncode::chat(input.prompt.effective()).with_images(&input.prompt.references),
+                &TextEncode::chat(&TEST_LM, input.prompt.effective()).with_media(&media),
             )
             .reusable()
             .await?;
@@ -229,6 +254,24 @@ mod consumer_klein_base {
         dit.add(x, flat)
     }
 
+    fn test_lm_forward<'g>(
+        _ops: &Ops<'g>,
+        _toks: &Toks<'g>,
+        _pos: &Pos<'g>,
+        _kv: &mut Kv<'g>,
+    ) -> Result<LmOut<'g>> {
+        Ok(LmOut {
+            logits: None,
+            hidden: None,
+        })
+    }
+
+    const TEST_LM: Lm = Lm {
+        forward: test_lm_forward,
+        media: None,
+        draft: None,
+    };
+
     #[entrypoint(package = "consumer-klein")]
     async fn generate(req: &mut Request<'_>, input: KleinInput) -> Result<KleinOutput> {
         // Packed latent `[1, tokens, C]` = `[1, 4, 4]` declared explicitly via NoiseSpec.
@@ -242,10 +285,16 @@ mod consumer_klein_base {
 
         // Branch-specific prompt lengths (`cond_tokens != uncond_tokens`) bound via SeqLayout.
         let cond_enc = req
-            .encode_text("text_encoder", &TextEncode::raw(input.prompt.effective()))
+            .encode_text(
+                "text_encoder",
+                &TextEncode::raw(&TEST_LM, input.prompt.effective()),
+            )
             .await?;
         let uncond_enc = req
-            .encode_text("text_encoder", &TextEncode::raw(&input.uncond_prompt))
+            .encode_text(
+                "text_encoder",
+                &TextEncode::raw(&TEST_LM, &input.uncond_prompt),
+            )
             .await?;
         let cond_tokens = cond_enc.shape_seq_len()?;
         let uncond_tokens = uncond_enc.shape_seq_len()?;
@@ -633,12 +682,30 @@ mod consumer_routed_stateful {
         pub cache_version: u64,
     }
 
+    fn test_lm_forward<'g>(
+        _ops: &Ops<'g>,
+        _toks: &Toks<'g>,
+        _pos: &Pos<'g>,
+        _kv: &mut Kv<'g>,
+    ) -> Result<LmOut<'g>> {
+        Ok(LmOut {
+            logits: None,
+            hidden: None,
+        })
+    }
+
+    const TEST_LM: Lm = Lm {
+        forward: test_lm_forward,
+        media: None,
+        draft: None,
+    };
+
     #[entrypoint(package = "consumer-routed")]
     async fn step_routed(req: &mut Request<'_>, input: RoutedInput) -> Result<RoutedOutput> {
         // Logical embedding gather through host-bound multi-chunk `tensorfs` table role
         // (package never touches chunk indices, addresses, or hardware budgets!).
         let emb = req
-            .encode_text("embedder", &TextEncode::raw(&input.token_query))
+            .encode_text("embedder", &TextEncode::raw(&TEST_LM, &input.token_query))
             .await?;
         let gathered_rows = req.readback(&emb.hidden).await?.to_f32()?;
 
@@ -735,7 +802,7 @@ use strassen::author::{
     RequestSpec, TextEncoderRole, TextMeta, checked_max_abs_diff_f32,
 };
 use strassen::prelude::{
-    Bounded, Canvas, DType, Image, Loras, Prompt, TensorArtifact, TensorDesc, TensorSpace,
+    Bounded, Canvas, DType, Image, Loras, Media, Prompt, TensorArtifact, TensorDesc, TensorSpace,
     TextEncode,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -818,9 +885,12 @@ impl TextEncoderRole for QwenTestTextEncoder {
         artifacts: &ArtifactStore,
     ) -> AuthorResult<EncodedHostOutput> {
         let mut hidden = vec![0.25_f32; 16];
-        let mut image_spans = Vec::with_capacity(spec.images.len());
+        let mut image_spans = Vec::with_capacity(spec.media.len());
         let mut cursor = 2usize;
-        for (idx, img) in spec.images.iter().enumerate() {
+        for (idx, item) in spec.media.iter().enumerate() {
+            let Media::Image(img) = item else {
+                continue;
+            };
             let host = artifacts.resolve_image(img)?;
             let pixel_sig = f32::from(host.bytes()[0]) / 255.0;
             // Ordered reference weighting: swapping [ref_a, ref_b] changes hidden[0] & hidden[1]!

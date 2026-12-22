@@ -110,6 +110,24 @@ mod sample_pkg {
         Ok(format!("enhanced: {raw}"))
     }
 
+    fn stub_lm_forward<'g>(
+        _ops: &Ops<'g>,
+        _toks: &Toks<'g>,
+        _pos: &Pos<'g>,
+        _kv: &mut Kv<'g>,
+    ) -> Result<LmOut<'g>> {
+        Ok(LmOut {
+            logits: None,
+            hidden: None,
+        })
+    }
+
+    pub const STUB_LM: Lm = Lm {
+        forward: stub_lm_forward,
+        media: None,
+        draft: None,
+    };
+
     #[entrypoint(
         package = "sample-pkg",
         needs = generate_needs,
@@ -118,10 +136,17 @@ mod sample_pkg {
     )]
     async fn generate(req: &mut Request<'_>, input: Generate) -> Result<Image> {
         let cfg: DitSlotConfig = req.config("dit")?;
+        let media: Vec<Media> = input
+            .prompt
+            .references
+            .iter()
+            .cloned()
+            .map(Media::Image)
+            .collect();
         let text = req
             .encode_text(
                 "text_encoder",
-                &TextEncode::chat(input.prompt.effective()).with_images(&input.prompt.references),
+                &TextEncode::chat(&STUB_LM, input.prompt.effective()).with_media(&media),
             )
             .await?;
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
@@ -210,9 +235,10 @@ use strassen::author::{
 use strassen::exec::ExecError;
 use strassen::prelude::{
     Accum, AudioSpec, Canvas, Children, DType, Grid, Guidance, Guided, HostImage, Image,
-    ImageEncode, Index, Interval, Loras, NoiseKey, NoiseSpec, NoiseStream, Operation, PixelSpec,
-    Prediction, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind, TensorDesc,
-    TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation, VideoSpec, Window,
+    ImageEncode, Index, Interval, Loras, Media, NoiseKey, NoiseSpec, NoiseStream, Operation,
+    PixelSpec, Prediction, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind,
+    TensorDesc, TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation, VideoSpec,
+    Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -253,9 +279,11 @@ impl TextEncoderRole for StubTextRole {
         artifacts: &ArtifactStore,
     ) -> AuthorResult<EncodedHostOutput> {
         let mut sig = 1.0_f32;
-        for (idx, img) in spec.images.iter().enumerate() {
-            let host = artifacts.resolve_image(img)?;
-            sig += ((idx + 1) as f32) * (f32::from(host.bytes()[0]) + 1.0);
+        for (idx, item) in spec.media.iter().enumerate() {
+            if let Media::Image(img) = item {
+                let host = artifacts.resolve_image(img)?;
+                sig += ((idx + 1) as f32) * (f32::from(host.bytes()[0]) + 1.0);
+            }
         }
         Ok(EncodedHostOutput {
             hidden: HostTensor::from_f32(&[sig, 2.0, 3.0, 4.0], [1, 4])?,
@@ -646,10 +674,7 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
     let expected = HostTensor::from_f32(&[-1.0; 4], [1, 4]).unwrap();
     let dev_id = host
         .session_mut()
-        .import_tensor(
-            TensorDesc::contiguous([1, 4], DType::F32),
-            expected.bytes(),
-        )
+        .import_tensor(TensorDesc::contiguous([1, 4], DType::F32), expected.bytes())
         .unwrap();
     let restored = host.session_mut().readback_tensor(&dev_id).unwrap();
     assert_eq!(restored, expected.bytes());
@@ -729,14 +754,27 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
     {
         use strassen::prelude::*;
         let mut r = strassen::author::MemoryWeightResolver::new();
-        r.insert_f32("model", "moe.gate.weight", vec![2, 4]).unwrap();
+        r.insert_f32("model", "moe.gate.weight", vec![2, 4])
+            .unwrap();
         for e in 0..2 {
-            r.insert_bf16("model", format!("moe.experts.{e}.gate_proj.weight"), vec![8, 4])
-                .unwrap();
-            r.insert_bf16("model", format!("moe.experts.{e}.up_proj.weight"), vec![8, 4])
-                .unwrap();
-            r.insert_bf16("model", format!("moe.experts.{e}.down_proj.weight"), vec![4, 8])
-                .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.gate_proj.weight"),
+                vec![8, 4],
+            )
+            .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.up_proj.weight"),
+                vec![8, 4],
+            )
+            .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.down_proj.weight"),
+                vec![4, 8],
+            )
+            .unwrap();
         }
         let seq_layout = SeqLayout::new()
             .seg("text", 2, SegKind::Dense)
@@ -824,8 +862,7 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
             assert!(!req.has_role("control"));
             assert_eq!(req.config::<sample_pkg::DitSlotConfig>("dit")?, cfg);
             let ids = req.tokenize("clip", "a red fox", &TokenizeOpts::default())?;
-            assert_eq!(ids.dtype(), DType::I64);
-            assert_eq!(ids.shape(), &[1, 3]);
+            assert_eq!(ids.ids().len(), 3);
             let subset = req.adapter_set("dit", &["ic_lora"])?;
             assert_eq!(subset.names(), &["ic_lora"]);
             assert!(req.adapter_set("dit", &["missing_lora"]).is_err());
@@ -858,20 +895,26 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
             assert_eq!(perm_t.shape(), &[2, 3]);
 
             // A10: role-scoped TextEncode + ordered reference swap invalidation!
-            let ab = [img_a.clone(), img_b.clone()];
-            let ba = [img_b.clone(), img_a.clone()];
+            let ab = [Media::Image(img_a.clone()), Media::Image(img_b.clone())];
+            let ba = [Media::Image(img_b.clone()), Media::Image(img_a.clone())];
             let e_ab = req
-                .encode_text("text_encoder", &TextEncode::chat("hi").with_images(&ab))
+                .encode_text(
+                    "text_encoder",
+                    &TextEncode::chat(&sample_pkg::STUB_LM, "hi").with_media(&ab),
+                )
                 .reusable()
                 .await?;
             let e_ba = req
-                .encode_text("text_encoder", &TextEncode::chat("hi").with_images(&ba))
+                .encode_text(
+                    "text_encoder",
+                    &TextEncode::chat(&sample_pkg::STUB_LM, "hi").with_media(&ba),
+                )
                 .await?;
             assert!(e_ab.mask.is_some() && e_ab.pooled.is_some());
             assert_ne!(e_ab.meta.reference_digests, e_ba.meta.reference_digests);
             assert_ne!(e_ab.meta.conditioning_digest, e_ba.meta.conditioning_digest);
             assert!(
-                req.encode_text("missing_role", &TextEncode::raw("x"))
+                req.encode_text("missing_role", &TextEncode::raw(&sample_pkg::STUB_LM, "x"))
                     .await
                     .is_err()
             );

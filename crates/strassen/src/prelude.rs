@@ -147,6 +147,14 @@ pub use crate::author::facade::{
     Bindings, Conditioning, Request, Seed, State, StateBindings, Steps, Tensor,
 };
 pub use crate::author::host_tensor::HostTensor;
+pub use crate::author::llm::{
+    Cache, Chat, DeltaNet, DetokenizeOpts, Draft, DraftFn, DraftMode, DraftPolicy, ForwardFn,
+    GenerateOptions, Generated, Generating, GeneratingFuture, Grammar, Kv, KvRows, KvView, Lm,
+    LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn,
+    MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid,
+    Patches, Penalties, Pos, Reasoning, Sampling, Session, SlotFacts, SourceRange, StopReason,
+    Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
+};
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
     Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode,
@@ -170,8 +178,8 @@ pub use crate::author::sampler::{
     StepInfo, Truncation,
 };
 pub use crate::author::text::{
-    Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template, TextEncode, TextMeta,
-    TokenKind,
+    Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template, TextEncode,
+    TextMeta, TokenKind,
 };
 pub use crate::author::tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
 pub use crate::exec::graph::{

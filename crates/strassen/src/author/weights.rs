@@ -1520,6 +1520,11 @@ fn collect_op_weights<'a>(
                 .map(|d| d.shape.clone())
                 .unwrap_or_default(),
         )),
+        OpKind::Embedding {
+            vocab_size,
+            embed_dim,
+            weight,
+        } => out.push((weight, vec![*vocab_size, *embed_dim])),
         OpKind::ScaleSoftmaxRows { scales: Some(s) } => {
             out.push((s, vec![in0().get(1).copied().unwrap_or(0), 1, 1]))
         }
