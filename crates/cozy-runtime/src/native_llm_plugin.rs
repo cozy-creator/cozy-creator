@@ -1104,7 +1104,7 @@ impl StrassenNativeLlmSession {
 
         let vram_cap_bytes = weights
             .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
-            .copied()
+            .map(|b| *b)
             .filter(|&b| b > 0);
         let _vram_budget_hint = weights.resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY);
 
@@ -1247,7 +1247,7 @@ impl StrassenNativeLlmSession {
     /// live for every visible streamed chunk.
     pub fn execute_request(
         &mut self,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         req: &StrassenNativeLlmRequest,
         mut on_delta: Option<TextDeltaSink<'_>>,
     ) -> ModelResult<(ModelOutput, BTreeMap<String, Value>, u64)> {
@@ -1570,8 +1570,8 @@ impl StrassenNativeLlmSession {
                     .saturating_sub(reps_before);
                 sess.settle_request_keep_warm();
 
-                let gen = run_res.map_err(map_author_err)?;
-                (gen, llm_stats, caps_d, reps_d)
+                let gen_out = run_res.map_err(map_author_err)?;
+                (gen_out, llm_stats, caps_d, reps_d)
             };
 
             if matches!(generated.stop, StopReason::Cancelled) || cancel.load(Ordering::Acquire) {
