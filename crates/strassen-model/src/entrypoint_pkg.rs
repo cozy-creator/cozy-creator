@@ -102,6 +102,11 @@ pub enum SlotMountKind {
         max_layers: Option<usize>,
         fallback_template: Option<fn() -> TextEncodeRequest>,
     },
+    /// Mount a full generative native `strassen-llm` chat / VLM checkpoint (`Qwen3`, `Qwen3-VL`,
+    /// `Qwen3.5`) with LM head, vision tower, tokenizer, optional checkpoint `system_prompt.txt`,
+    /// and metadata config stored under `"llm_meta"`. Refuses unsupported architectures cleanly
+    /// with `ModelError::LlmUnavailable` and encode-only checkpoints with a clear validation error.
+    NativeLlm,
 }
 
 /// One declarative weight slot to mount onto a [`crate::HostAuthorSession`].
@@ -128,6 +133,10 @@ pub struct EntrypointMountPlan {
     pub warm_key: Option<WarmSessionKeySpec>,
     /// Optional `(weight_slot, preferred_component)` checked for quant policy validation (`S4`).
     pub primary_quant_slot: Option<(String, Option<String>)>,
+    /// When `true`, host this package on a cooperative single-worker multi-request
+    /// [`crate::WorkerLlmHost`] sharing ONE pinned weight set, ONE shared VRAM budget, and ONE
+    /// project-scoped prefix cache across concurrent interleaved generations (no request-wide lock).
+    pub concurrent_llm_worker: bool,
 }
 
 /// Staged input media file to register into `ArtifactStore` before invoking `#[entrypoint]`.
@@ -138,10 +147,26 @@ pub struct StagedMediaRegistration {
     pub media_type: String,
 }
 
+/// Staged input video file + sampling parameters to decode with real source FPS and per-frame
+/// timestamps into `ArtifactStore` before invoking `#[entrypoint]`.
+#[derive(Debug, Clone)]
+pub struct StagedVideoRegistration {
+    pub artifact_id: String,
+    pub path: PathBuf,
+    pub fps: Option<f64>,
+    pub min_frames: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub max_edge: Option<u32>,
+    pub video_end: Option<f64>,
+}
+
 /// Pure prepared hints returned by [`EntrypointPackage::prepare`] (both during `PrepareRequest`
 /// with `staged = None` and once staged files arrive on `Invoke` with `staged = Some(...)`).
 #[derive(Debug, Clone)]
 pub struct EntrypointPrepareHints {
+    /// Optional target package ID when one `EntrypointPackage` serves companion specs (e.g.
+    /// `_/qwen3.5` + `_/qwen3`). Defaults to `pkg.spec().id` when `None`.
+    pub target_package: Option<&'static str>,
     /// Canonical `#[entrypoint]` name to dispatch via [`OperationRegistry`].
     pub canonical_entrypoint: String,
     /// Normalized JSON wire payload ready to pass directly into [`OperationRegistry::dispatch`].
@@ -158,9 +183,14 @@ pub struct EntrypointPrepareHints {
     pub session_key_tags: BTreeMap<String, String>,
     pub steps_hint: usize,
     pub default_profile: InferenceProfile,
-    /// Staged input media files to bind into `ArtifactStore` for this invocation (cleaned up via
+    /// Staged input image files to bind into `ArtifactStore` for this invocation (cleaned up via
     /// RAII guard on completion/error/cancel).
     pub staged_media: Vec<StagedMediaRegistration>,
+    /// Optional Lanczos3 max-edge resize applied to `staged_media` images when staging (e.g. VLM `max_edge`).
+    pub staged_image_max_edge: Option<u32>,
+    /// Staged input video files to decode with exact `frame_times` into `ArtifactStore` (cleaned up
+    /// via RAII guard on completion/error/cancel).
+    pub staged_videos: Vec<StagedVideoRegistration>,
     /// Per-request immutable resolved configs injected into `req.config::<T>(key)` (e.g. Klein's
     /// resolved staged layout geometry used for BOTH admission and execution!).
     pub resolved_slot_configs: BTreeMap<String, Value>,
@@ -171,6 +201,7 @@ pub struct EntrypointPrepareHints {
 impl EntrypointPrepareHints {
     pub fn new(canonical_entrypoint: impl Into<String>, payload: Value) -> Self {
         Self {
+            target_package: None,
             canonical_entrypoint: canonical_entrypoint.into(),
             payload,
             features: BTreeMap::new(),
@@ -183,6 +214,8 @@ impl EntrypointPrepareHints {
             steps_hint: 1,
             default_profile: InferenceProfile::Quality,
             staged_media: Vec::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             output_meta: RunArtifactMeta::default(),
         }

@@ -39,10 +39,11 @@ use crate::host_binding::{
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
     LLM_TEXT_ENCODER_FAMILIES, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
-    resolve_checkpoint,
+    resolve_checkpoint, resolve_checkpoint_for_ckpt,
 };
 use crate::model_need::{
-    AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
+    AnswerDemux, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
+    SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
 use crate::quantize::{self, QuantizeRequest};
@@ -242,6 +243,10 @@ struct LoadedConstruction {
     package_interface: Option<Value>,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
+    /// Physical per-layer weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
+    /// from native LLM checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total
+    /// weight coverage for VRAM regime selection and live admission (`cr-445`).
+    llm_layout: Option<(u64, u64, Vec<u64>)>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -519,13 +524,17 @@ impl LoadedConstruction {
     fn block_count(&self) -> usize {
         self.dit_plan
             .as_ref()
-            .map_or(0, |p| p.weights.blocks.len())
+            .map(|p| p.weights.blocks.len())
+            .or_else(|| self.llm_layout.as_ref().map(|(_, _, b)| b.len()))
+            .unwrap_or(0)
     }
 
     fn verified_peak_vram(&self) -> u64 {
         self.dit_plan
             .as_ref()
-            .map_or(0, |p| p.weights.total_stored_bytes)
+            .map(|p| p.weights.total_stored_bytes)
+            .or_else(|| self.llm_layout.as_ref().map(|(total, _, _)| *total))
+            .unwrap_or(0)
     }
 
     fn residency_mode_value(&self) -> Option<Value> {
@@ -537,25 +546,34 @@ impl LoadedConstruction {
     /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
     fn regime_weight_profile(&self) -> RegimeWeightProfile {
         let weight_bytes = self.estimated_gpu_weight_bytes();
-        let Some(plan) = self.dit_plan.as_ref() else {
+        if let Some(plan) = self.dit_plan.as_ref() {
+            let max_block = plan
+                .weights
+                .blocks
+                .iter()
+                .map(|b| b.aligned_bytes)
+                .max()
+                .unwrap_or(0);
             return RegimeWeightProfile {
-                total_weight_bytes: weight_bytes,
-                pinned_weight_bytes: weight_bytes,
-                max_block_bytes: 0,
+                total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes),
+                pinned_weight_bytes: plan.weights.pinned.aligned_bytes,
+                max_block_bytes: max_block,
                 tiled_activation_bytes: 0,
             };
-        };
-        let max_block = plan
-            .weights
-            .blocks
-            .iter()
-            .map(|b| b.aligned_bytes)
-            .max()
-            .unwrap_or(0);
+        }
+        if let Some((total, pinned, blocks)) = self.llm_layout.as_ref() {
+            let max_block = blocks.iter().copied().max().unwrap_or(0);
+            return RegimeWeightProfile {
+                total_weight_bytes: (*total).max(weight_bytes),
+                pinned_weight_bytes: *pinned,
+                max_block_bytes: max_block,
+                tiled_activation_bytes: 0,
+            };
+        }
         RegimeWeightProfile {
-            total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes),
-            pinned_weight_bytes: plan.weights.pinned.aligned_bytes,
-            max_block_bytes: max_block,
+            total_weight_bytes: weight_bytes,
+            pinned_weight_bytes: weight_bytes,
+            max_block_bytes: 0,
             tiled_activation_bytes: 0,
         }
     }
@@ -608,6 +626,12 @@ impl LoadedConstruction {
                     plan.weights.pinned.aligned_bytes,
                     blocks,
                 )
+            } else if let Some((total, pinned, blocks)) = self.llm_layout.as_ref() {
+                let block_vmm: Vec<u64> = blocks
+                    .iter()
+                    .map(|&b| crate::gpu_residency::vmm_align_saturating(b))
+                    .collect();
+                ((*total).max(weight_bytes), *pinned, block_vmm)
             } else {
                 (weight_bytes, weight_bytes, Vec::new())
             };
@@ -1416,7 +1440,7 @@ impl BackgroundPrewarmCoordinator {
                     Ok(None) => {}
                     Err(_) => return,
                 }
-            } else if declared.is_empty() && primary.is_none() && let Ok(resolved) = resolve_checkpoint(ck.header()) {
+            } else if declared.is_empty() && primary.is_none() && let Ok(resolved) = resolve_checkpoint_for_ckpt(&ck) {
                 primary = Some((ck, resolved));
             }
         }
@@ -1607,7 +1631,8 @@ pub struct ExecutorSession {
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
-    plugin_host: crate::plugin_host::PluginHost,
+    plugin_host: Arc<crate::plugin_host::PluginHost>,
+    active_llm_tasks: Arc<(Mutex<usize>, Condvar)>,
     wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
     request_seq: Arc<AtomicU64>,
@@ -1643,6 +1668,7 @@ pub struct ExecutorSession {
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
+        self.wait_for_active_concurrent_llm();
         let cuda_poisoned = self.is_cuda_poisoned();
         let any_poisoned = self.worker_state.is_cuda_poisoned();
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
@@ -1741,7 +1767,8 @@ impl ExecutorSession {
             weightless_constructions: BTreeMap::new(),
             prepared,
             requested_attention_pins: BTreeMap::new(),
-            plugin_host: crate::plugin_host::PluginHost::default_builtin(),
+            plugin_host: Arc::new(crate::plugin_host::PluginHost::default_builtin()),
+            active_llm_tasks: Arc::new((Mutex::new(0), Condvar::new())),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
@@ -1781,7 +1808,574 @@ impl ExecutorSession {
     /// Mutably access this session's unified [`crate::plugin_host::PluginHost`] (for registering
     /// or overriding plugins during tests and wave cutovers).
     pub fn plugin_host_mut(&mut self) -> &mut crate::plugin_host::PluginHost {
-        &mut self.plugin_host
+        self.wait_for_active_concurrent_llm();
+        Arc::get_mut(&mut self.plugin_host)
+            .expect("plugin_host_mut called while concurrent LLM invoke holds Arc")
+    }
+
+    /// Block until all concurrently spawned LLM invoke threads have finished and released their
+    /// handles (used before `Release`, `Map`, non-LLM `Invoke`, or session shutdown).
+    pub(crate) fn wait_for_active_concurrent_llm(&self) {
+        let (lock, cvar) = &*self.active_llm_tasks;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Returns `true` when `invoke` targets a loaded native Strassen LLM construction eligible
+    /// for non-blocking multiplexed execution atop the construction's shared [`WorkerLlmHost`].
+    fn is_concurrent_llm_invoke(&self, invoke: &executor_api::Invoke) -> bool {
+        !self.is_cuda_poisoned()
+            && self.wasm_plugin.is_none()
+            && invoke.entrypoint != api::interface::RECIPES
+            && resolve_invoke_comm_key(invoke) == 0
+            && self
+                .constructions
+                .get(&invoke.construction)
+                .is_some_and(|c| c.family() == "llm")
+    }
+
+    /// Validate upfront admission/preparation on the IPC loop thread and spawn an owned thread
+    /// executing this LLM `Invoke` concurrently against the construction's shared
+    /// `WorkerLlmHost` over `FrameSinkWriter(sink)` so subsequent `PrepareRequest`, concurrent
+    /// `Invoke`, `Cancel`, and `ForgetProject` commands stay immediately responsive (`cr-445`).
+    fn spawn_concurrent_llm_invoke(
+        &mut self,
+        invoke: executor_api::Invoke,
+        sink: Arc<dyn FrameSink>,
+    ) -> io::Result<()> {
+        let t0 = Instant::now();
+        let req_id = invoke.request_id.clone();
+        let send_final = |mut frame: Frame| -> io::Result<()> {
+            if frame.request_id.is_empty() && !req_id.is_empty() {
+                frame.request_id = req_id.clone();
+            }
+            let mut w = FrameSinkWriter(Arc::clone(&sink));
+            write_frame(&mut w, &frame)
+        };
+        let _prepared_pin = self.requested_attention_pins.remove(&req_id);
+        let target_label = self
+            .constructions
+            .get(&invoke.construction)
+            .map(|c| format!("{}/{}", c.family(), invoke.entrypoint))
+            .unwrap_or_else(|| format!("llm/{}", invoke.entrypoint));
+        let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let (devices, target_devs) = match resolve_and_validate_invoke_devices(
+            &self.devices,
+            &invoke.target_devices,
+            cvd.as_deref(),
+            Some("llm"),
+            &invoke.entrypoint,
+            &target_label,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_request(&req_id);
+                clear_cancel_flag(&self.cancelled_ids, &req_id);
+                let (code, message) = match err {
+                    InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
+                    InvokeDeviceError::UnsupportedMultiGpu(msg) => ("unsupported_multi_gpu", msg),
+                };
+                return send_final(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: req_id.clone(),
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "runtime".into(),
+                        code: code.into(),
+                        message,
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
+        };
+        if !target_devs.is_empty() && self.worker_state.any_device_cuda_poisoned(&target_devs) {
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_request(&req_id);
+            clear_cancel_flag(&self.cancelled_ids, &req_id);
+            let reason = self
+                .worker_state
+                .cuda_poisoned_reason_for(&target_devs)
+                .unwrap_or_else(|| {
+                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
+                });
+            return send_final(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: req_id.clone(),
+                quiescent: false,
+                poisoned: reason.clone(),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: CUDA_CONTEXT_POISONED_CODE.into(),
+                    message: reason,
+                    traceback: String::new(),
+                }),
+                ..Frame::default()
+            });
+        }
+        let invoke_project_scope = invoke
+            .project_scope
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project_scopes
+                    .remove(&req_id)
+            });
+        if let Some(ref scope) = invoke_project_scope {
+            self.worker_state.record_project_scope(scope);
+        }
+        self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
+
+        let was_cancelled = is_cancelled(&self.cancelled_ids, &req_id);
+        let prepared_app = {
+            let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let app = prepared.apps.remove(&req_id);
+            prepared.project_scopes.remove(&req_id);
+            app
+        };
+        if was_cancelled {
+            clear_cancel_flag(&self.cancelled_ids, &req_id);
+            return send_final(cancelled_invoke_frame(&req_id, t0));
+        }
+        let mut prepared_app = match prepared_app {
+            Some(p) if p.construction == invoke.construction => p,
+            Some(p) => {
+                clear_cancel_flag(&self.cancelled_ids, &req_id);
+                return send_final(refusal(
+                    "invoke",
+                    "invalid_request",
+                    &format!(
+                        "invoke construction {:?} does not match prepare_request construction {:?}",
+                        invoke.construction, p.construction
+                    ),
+                ));
+            }
+            None => {
+                clear_cancel_flag(&self.cancelled_ids, &req_id);
+                return send_final(refusal("invoke", "invalid_request", "invoke without prepare_request"));
+            }
+        };
+        let cancel_flag = Arc::clone(&prepared_app.cancelled);
+        let plugin_id = prepared_app.call.plugin_id;
+        if let Err(err) = self.plugin_host.resolve_prepared_inputs(
+            plugin_id,
+            &mut prepared_app.call,
+            &invoke.inputs,
+        ) {
+            clear_cancel_flag(&self.cancelled_ids, &req_id);
+            return match err {
+                ResolvePreparedError::NotStaged(staged_err) => {
+                    send_final(input_not_staged_invoke_frame(req_id.clone(), &staged_err, t0))
+                }
+                ResolvePreparedError::TypeMismatch(detail) => {
+                    send_final(refusal("invoke", "invalid_request", &detail))
+                }
+            };
+        }
+        if invoke.worker_incarnation > 0 {
+            let current_inc = self.worker_state.worker_incarnation();
+            if current_inc > 1 && invoke.worker_incarnation < current_inc {
+                clear_cancel_flag(&self.cancelled_ids, &req_id);
+                return send_final(refusal(
+                    "invoke",
+                    "stale_worker_incarnation",
+                    &format!(
+                        "stale worker_incarnation {} (worker is at incarnation {current_inc})",
+                        invoke.worker_incarnation
+                    ),
+                ));
+            }
+            self.worker_state
+                .set_worker_incarnation(invoke.worker_incarnation);
+        }
+        if let Some(credit_bytes) = invoke.host_ram_credit_bytes {
+            self.worker_state.set_host_ram_credit_bytes(credit_bytes);
+            self.vram_authority
+                .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
+        }
+
+        self.ensure_external_vram_donor_registered();
+        for &dev in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, target_devs.len() == 1);
+            ctx.set_software_vram_cap(self.vram_cap_bytes);
+        }
+
+        let already_active_worker = self
+            .constructions
+            .get(&invoke.construction)
+            .is_some_and(|c| c.warm_runner.is_leased());
+        let effective_vram_budget = target_devs
+            .iter()
+            .filter_map(|&d| self.vram_authority.device(d))
+            .map(|ctx| ctx.snapshot().effective_capacity_bytes)
+            .filter(|&b| b > 0)
+            .min()
+            .unwrap_or(self.vram_budget_bytes);
+
+        let mut gang_vram_guard = None;
+        let mut active_model_leases = Vec::new();
+        if !target_devs.is_empty() && !already_active_worker {
+            let admission_spec = self
+                .constructions
+                .get(&invoke.construction)
+                .map(|c| c.live_admission_spec(prepared_app.geometry, 1, target_devs.len()))
+                .unwrap_or(LiveAdmissionSpec {
+                    total_weight_bytes: 0,
+                    pinned_weight_bytes: 0,
+                    block_vmm_bytes: Vec::new(),
+                    peak_activation_bytes: 0,
+                    min_activation_bytes: 0,
+                    steps: 1,
+                });
+            let mut protected = BTreeSet::from([invoke.construction.clone()]);
+            if let Some(inc_wr) = self
+                .constructions
+                .get(&invoke.construction)
+                .map(|c| Arc::clone(&c.warm_runner))
+            {
+                for (name, c) in &self.constructions {
+                    if Arc::ptr_eq(&c.warm_runner, &inc_wr) {
+                        protected.insert(name.clone());
+                    }
+                }
+            }
+            let mut decisions = Vec::with_capacity(target_devs.len());
+            let mut per_gpu_floors = Vec::with_capacity(target_devs.len());
+            for &dev in &target_devs {
+                let ctx = self.vram_authority.get_or_create_device(dev, 0);
+                match ctx.evaluate_live_admission(&admission_spec, &protected) {
+                    Ok(decision) => {
+                        per_gpu_floors.push((dev, decision.min_floor_bytes));
+                        decisions.push(decision);
+                    }
+                    Err(refusal_err) => {
+                        clear_cancel_flag(&self.cancelled_ids, &req_id);
+                        let (code, msg) = match refusal_err {
+                            LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
+                                "unknown_device_capacity",
+                                format!("unknown device VRAM capacity on gpu={gpu_id}"),
+                            ),
+                            LiveAdmissionRefusal::ZeroUsableCapacity { gpu_id } => (
+                                "zero_usable_capacity",
+                                format!("zero usable VRAM capacity on gpu={gpu_id}"),
+                            ),
+                            LiveAdmissionRefusal::InfeasibleFloor {
+                                gpu_id,
+                                required_bytes,
+                                available_bytes,
+                                shortfall_bytes,
+                                ..
+                            } => (
+                                "device_out_of_memory",
+                                format!(
+                                    "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)"
+                                ),
+                            ),
+                        };
+                        return send_final(typed_invoke_refusal(req_id.clone(), code, msg, t0));
+                    }
+                }
+            }
+            match self.vram_authority.reserve_gang_floor_per_gpu(
+                &per_gpu_floors,
+                &req_id,
+                &protected,
+            ) {
+                Ok(g) => gang_vram_guard = Some(g),
+                Err(insuff) => {
+                    clear_cancel_flag(&self.cancelled_ids, &req_id);
+                    let avail = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
+                    return send_final(typed_invoke_refusal(
+                        req_id.clone(),
+                        "device_out_of_memory",
+                        format!(
+                            "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
+                            insuff.gpu_id, insuff.needed_bytes, avail, insuff.shortfall_bytes
+                        ),
+                        t0,
+                    ));
+                }
+            }
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            if let Some(primary_decision) = decisions.first() {
+                let act_bytes = if matches!(
+                    primary_decision.residency_mode,
+                    strassen::exec::ResidencyMode::ActivationStriped { .. }
+                ) {
+                    primary_decision.min_activation_bytes
+                } else {
+                    primary_decision.peak_activation_bytes
+                };
+                if let Err(err) = self.relieve_vram_pressure_for_invoke(
+                    &invoke.construction,
+                    &target_devs,
+                    primary_decision.varena_regime,
+                    act_bytes,
+                    primary_decision.tail_ring_slots.max(1),
+                ) {
+                    clear_cancel_flag(&self.cancelled_ids, &req_id);
+                    let variant_name = self
+                        .constructions
+                        .get(&invoke.construction)
+                        .map(|c| c.variant_name())
+                        .unwrap_or_default();
+                    let block_count = self
+                        .constructions
+                        .get(&invoke.construction)
+                        .map_or(0, |c| c.block_count());
+                    let peak = self
+                        .constructions
+                        .get(&invoke.construction)
+                        .map_or(0, |c| c.default_peak_vram_bytes());
+                    let frame = invoke_error_to_frame(
+                        map_varena_reclaim_invoke_err(err),
+                        req_id.clone(),
+                        &variant_name,
+                        block_count,
+                        peak,
+                        t0,
+                    )?;
+                    return send_final(frame);
+                }
+            }
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            let _ = decisions;
+        }
+        for &d in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(d).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(d, phys_vram);
+            ctx.set_software_vram_cap(self.vram_cap_bytes);
+            active_model_leases.push(ctx.acquire_model_lease(&invoke.construction));
+        }
+
+        let loaded = self
+            .constructions
+            .get(&invoke.construction)
+            .expect("LLM construction checked above");
+        let output_schema = Self::resolve_output_schema_for(
+            loaded
+                .package_interface
+                .as_ref()
+                .or(self.package_interface.as_ref()),
+            &invoke.entrypoint,
+        );
+        let family = loaded.family();
+        let variant_name = loaded.variant_name();
+        let block_count = loaded.block_count();
+        let verified_peak_vram = loaded.verified_peak_vram();
+        let (plugin_call, mut adjustments, active_variant_override) = (
+            prepared_app.call,
+            prepared_app.adjustments,
+            prepared_app.variant_name,
+        );
+        let effective_variant_name =
+            active_variant_override.unwrap_or_else(|| variant_name.clone());
+        let (device_ordinal, sidecar_path) = match probe_plugin_device(
+            loaded,
+            &devices,
+            self.config.target_arch,
+            self.config.target_arch_explicit,
+            self.config.sidecar_path.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                clear_cancel_flag(&self.cancelled_ids, &req_id);
+                let frame = invoke_error_to_frame(
+                    err,
+                    req_id.clone(),
+                    &effective_variant_name,
+                    block_count,
+                    verified_peak_vram,
+                    t0,
+                )?;
+                return send_final(frame);
+            }
+        };
+
+        let primary_checkpoint = Arc::clone(&loaded.primary_checkpoint);
+        let owned_slots: Vec<(String, Arc<Checkpoint>, Option<PathBuf>)> = loaded
+            .slots
+            .iter()
+            .map(|(k, s)| (k.clone(), Arc::clone(&s.checkpoint), s.store_path.clone()))
+            .collect();
+        let tokenizer = loaded.tokenizer.clone();
+        let tokenizer_2 = loaded.tokenizer_2.clone();
+        let store_root = loaded.store_root.clone();
+        let warm_runner = Arc::clone(&loaded.warm_runner);
+        let plugin_host = Arc::clone(&self.plugin_host);
+        let cancelled_ids = Arc::clone(&self.cancelled_ids);
+        let active_fetcher = Arc::clone(&self.active_fetcher);
+        let worker_state = Arc::clone(&self.worker_state);
+        let invoke_lease_guard = worker_state.acquire_invoke_leases(&req_id, &invoke.store_leases);
+        let authority_scope = derive_authority_scope(
+            invoke_project_scope.as_deref(),
+            invoke.scope_id,
+            &invoke.actor,
+        );
+        let quant_policy = strassen::adapter::QuantPolicy::auto();
+        let vram_cap_bytes = self.vram_cap_bytes;
+        let policies = RunPolicies {
+            device: device_ordinal,
+            vram_budget_bytes: effective_vram_budget,
+            vram_cap_bytes,
+            sidecar_path: sidecar_path.clone(),
+            profile: plugin_call.profile,
+            attention_backend: plugin_call.attention_backend,
+            quant_policy: quant_policy.clone(),
+        };
+        let active_llm_guard = ActiveLlmTaskGuard::enter(Arc::clone(&self.active_llm_tasks));
+        let thread_name = format!(
+            "cozy-llm-inv-{}",
+            req_id.chars().take(16).collect::<String>()
+        );
+        let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
+            let _active_guard = active_llm_guard;
+            let _gang_guard = gang_vram_guard;
+            let _model_leases = active_model_leases;
+            let _store_leases = invoke_lease_guard;
+            let _cancel_flag_guard = CancelFlagGuard::new(Arc::clone(&cancelled_ids), req_id.clone());
+
+            let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
+            let slots_view: Vec<(&str, Arc<Checkpoint>)> = owned_slots
+                .iter()
+                .map(|(k, ck, _)| (k.as_str(), Arc::clone(ck)))
+                .collect();
+            let slot_store_paths: BTreeMap<&str, Option<&Path>> = owned_slots
+                .iter()
+                .map(|(k, _, p)| (k.as_str(), p.as_deref()))
+                .collect();
+            let binding = AppBinding {
+                family,
+                variant_name: &variant_name,
+                primary_checkpoint,
+                vae_checkpoint: None,
+                vae_explicit: false,
+                audio_vae_checkpoint: None,
+                vocoder_checkpoint: None,
+                connectors_checkpoint: None,
+                latent_upsampler_checkpoint: None,
+                pdd8_checkpoint: None,
+                regenerate_lora_checkpoint: None,
+                flash_vsr_checkpoint: None,
+                text_connector_checkpoint: None,
+                slots: slots_view,
+                slot_store_paths,
+                unbound_slots,
+                invoke_unbound: &invoke.unbound,
+                tokenizer,
+                tokenizer_2,
+                store_root: store_root.as_deref(),
+                invoke_sources: &invoke.sources,
+                invoke_store: invoke.store.as_deref(),
+                object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
+            };
+            let load_ctx = LoadCtx {
+                device: device_ordinal,
+                vram_budget_bytes: effective_vram_budget,
+                vram_cap_bytes,
+                sidecar_path: &sidecar_path,
+                quant_policy,
+            };
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let mut sink_writer = FrameSinkWriter(Arc::clone(&sink));
+            let mut run_ctx = RunCtx::new(
+                &invoke.request_id,
+                Arc::clone(&cancel_flag),
+                &mut sink_writer,
+                policies,
+            )
+            .with_target_devices(&target_devs)
+            .with_scratch_base(work_base)
+            .with_authority_scope(authority_scope);
+
+            let app_res = plugin_host
+                .execute_prepared(
+                    plugin_id,
+                    &binding,
+                    &warm_runner,
+                    plugin_call,
+                    &load_ctx,
+                    &mut run_ctx,
+                )
+                .map_err(map_strassen_invoke_err);
+            adjustments.extend(run_ctx.take_warnings());
+            drop(run_ctx);
+            clear_cancel_flag(&cancelled_ids, &req_id);
+
+            let mut frame = match app_res {
+                Ok(app_out) if app_out.is_cancelled() => cancelled_invoke_frame(&req_id, t0),
+                Ok(app_out) => {
+                    let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
+                    attach_frame_adjustments(
+                        finalize_spool_result(
+                            write_plugin_spool_outputs(
+                                &invoke,
+                                &output_schema,
+                                &effective_variant_name,
+                                &app_out,
+                            ),
+                            &invoke,
+                            peak_vram,
+                            !devices.is_empty(),
+                            t0,
+                        ),
+                        &adjustments,
+                    )
+                }
+                Err(err) => invoke_error_to_frame(
+                    err,
+                    req_id.clone(),
+                    &effective_variant_name,
+                    block_count,
+                    verified_peak_vram,
+                    t0,
+                )
+                .unwrap_or_else(|e| refusal("invoke", "internal_error", &e.to_string())),
+            };
+            if frame.request_id.is_empty() {
+                frame.request_id = req_id.clone();
+            }
+            if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
+                frame.quiescent = false;
+                if frame.poisoned.is_empty() {
+                    frame.poisoned = reason.clone();
+                }
+                if let Some(ref mut outcome) = frame.outcome {
+                    outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
+                }
+                worker_state.mark_devices_cuda_poisoned(&target_devs, &reason);
+            }
+            let _ = write_frame(&mut sink_writer, &frame);
+        });
+        if let Err(err) = spawn_res {
+            clear_cancel_flag(&self.cancelled_ids, &req_id);
+            return send_final(refusal(
+                "invoke",
+                "thread_spawn_failed",
+                &format!("failed to spawn concurrent LLM invoke thread: {err}"),
+            ));
+        }
+        Ok(())
     }
 
     /// Access this session's Option B pure-executor [`WorkerState`].
@@ -2549,11 +3143,20 @@ impl ExecutorSession {
 
     fn on_forget_project(&mut self, project: &str) -> Frame {
         let (stage_memo_dropped, prepared_dropped) = self.worker_state.forget_project(project);
+        let mut seen_warm = BTreeSet::new();
+        let mut llm_prefix_dropped = 0usize;
+        for loaded in self.constructions.values() {
+            if seen_warm.insert(Arc::as_ptr(&loaded.warm_runner) as usize) {
+                llm_prefix_dropped =
+                    llm_prefix_dropped.saturating_add(loaded.warm_runner.forget_project(project));
+            }
+        }
         tracing::info!(
             project = %project,
             stage_memo_dropped,
             prepared_dropped,
-            "evicted project-scoped worker caches and preparations on ForgetProject"
+            llm_prefix_dropped,
+            "evicted project-scoped worker caches, LLM prefix caches, and preparations on ForgetProject"
         );
         Frame {
             reply: "forget_project".into(),
@@ -2563,6 +3166,7 @@ impl ExecutorSession {
                 "project": project,
                 "stage_memo_dropped": stage_memo_dropped,
                 "prepared_dropped": prepared_dropped,
+                "llm_prefix_dropped": llm_prefix_dropped,
             }),
             ..Frame::default()
         }
@@ -2615,6 +3219,7 @@ impl ExecutorSession {
                 nccl_version: self.worker_state.nccl_version_int(),
                 parallel_capabilities,
                 step_yield: 1,
+                concurrent_llm: option_b_worker,
                 sidecar_schema_hash,
                 sidecar_sha256,
                 active_leases: self.worker_state.active_leases(),
@@ -3074,15 +3679,21 @@ impl ExecutorSession {
         );
 
         // Load-time manifest field validation (`cr-362` / `cr-402` S6 / `cr-410` Wave 5).
-        if let Some(ref doc) = construction_interface
-            && let Some(fam) = doc.get("family").and_then(Value::as_str)
-            && self.plugin_host.registry().contains(fam)
-            && let Err(detail) = self
-                .plugin_host
-                .registry()
-                .validate_package_interface(fam, doc)
-        {
-            return refusal("load", "manifest_field_unsupported", &detail);
+        if let Some(ref doc) = construction_interface {
+            let iface_key = doc
+                .get("package")
+                .and_then(Value::as_str)
+                .filter(|p| self.plugin_host.registry().contains(p))
+                .or_else(|| doc.get("family").and_then(Value::as_str));
+            if let Some(fam) = iface_key
+                && self.plugin_host.registry().contains(fam)
+                && let Err(detail) = self
+                    .plugin_host
+                    .registry()
+                    .validate_package_interface(fam, doc)
+            {
+                return refusal("load", "manifest_field_unsupported", &detail);
+            }
         }
 
         let bindings: Vec<&executor_api::Binding> = load
@@ -3343,7 +3954,7 @@ impl ExecutorSession {
                 && !is_explicit_te_for_non_llm
                 && (primary.is_none() || primary_is_face_identity || primary_is_llm)
             {
-                match resolve_checkpoint(ck.header()) {
+                match resolve_checkpoint_for_ckpt(&ck) {
                     Ok(model) => {
                         let should_replace = match primary.as_ref().map(|(_, m)| m.family()) {
                             None => true,
@@ -3406,6 +4017,11 @@ impl ExecutorSession {
                     .saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES)
             });
         let header = primary_checkpoint.header();
+        let llm_layout = if model.family() == "llm" {
+            strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
+        } else {
+            None
+        };
         let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
             let weights = match CheckpointResolver::resolve(header, arch) {
                 Ok(w) => w,
@@ -3435,15 +4051,20 @@ impl ExecutorSession {
                 lane,
             )
         } else {
-            let total_bytes = header
-                .component(model.component_name())
-                .map(|c| {
-                    c.tensors
-                        .iter()
-                        .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
-                        .sum::<u64>()
-                })
-                .unwrap_or(0);
+            let total_bytes = llm_layout
+                .as_ref()
+                .map(|(t, _, _)| *t)
+                .unwrap_or_else(|| {
+                    header
+                        .component(model.component_name())
+                        .map(|c| {
+                            c.tensors
+                                .iter()
+                                .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
+                                .sum::<u64>()
+                        })
+                        .unwrap_or(0)
+                });
             (None, total_bytes, QuantLane::Bf16)
         };
 
@@ -3489,6 +4110,7 @@ impl ExecutorSession {
             package_interface: construction_interface,
             model,
             dit_plan,
+            llm_layout,
             primary_checkpoint,
             vae_checkpoint,
             vae_explicit,
@@ -3857,12 +4479,18 @@ impl ExecutorSession {
         };
 
         let family = loaded.family();
+        let dispatch_key = loaded
+            .package_interface
+            .as_ref()
+            .and_then(|d| d.get("package").and_then(Value::as_str))
+            .filter(|p| self.plugin_host.registry().contains(p))
+            .unwrap_or(family);
         let variant = loaded.variant_name();
         let block_count = loaded.block_count();
         let residency_mode = loaded.residency_mode_value();
 
         // Pure `#[entrypoint]` package dispatch (`Owner decision 2026-12-22`).
-        if self.plugin_host.registry().contains(family) {
+        if self.plugin_host.registry().contains(dispatch_key) {
             let meta = PrepareMeta {
                 application: construction_app,
                 variant_name: &variant,
@@ -3872,7 +4500,7 @@ impl ExecutorSession {
                 encode_only: false,
             };
             let prep_call = match self.plugin_host.prepare_request(
-                family,
+                dispatch_key,
                 &prep.entrypoint,
                 &prep.payload.0,
                 &meta,
@@ -4854,6 +5482,11 @@ impl ExecutorSession {
         let Some(incoming) = self.constructions.get(incoming_name) else {
             return Ok(());
         };
+        if incoming.warm_runner.is_leased() {
+            // Concurrent request joining an already-active shared `WorkerLlmHost`: weights are
+            // already resident and protected by the shared `LiveExecBackend` budget.
+            return Ok(());
+        }
         let profile = incoming.regime_weight_profile();
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
         let incoming_already_on_gpu =
@@ -4862,10 +5495,16 @@ impl ExecutorSession {
             .warm_runner
             .with_runner(WarmRunner::engines)
             .unwrap_or_default();
+        let incoming_live_resident = incoming
+            .warm_runner
+            .with_runner(|r| r.resident_weight_vram_bytes(dev))
+            .unwrap_or(0);
         let incoming_uses_vmm = incoming_engines
             .iter()
             .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
-        let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_uses_vmm {
+        let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_live_resident > 0 {
+            incoming_live_resident
+        } else if incoming_already_on_gpu && incoming_uses_vmm {
             incoming_engines
                 .iter()
                 .filter(|e| e.device_ordinal() == dev)
@@ -6402,6 +7041,11 @@ impl ExecutorSession {
             pg: Arc::clone(pg),
             succeeded: false,
         });
+        let authority_scope = derive_authority_scope(
+            invoke_project_scope.as_deref(),
+            invoke.scope_id,
+            &invoke.actor,
+        );
         let mut run_ctx = RunCtx::new(
             &invoke.request_id,
             Arc::clone(&cancel_flag),
@@ -6410,6 +7054,7 @@ impl ExecutorSession {
         )
         .with_target_devices(&target_devs)
         .with_scratch_base(work_base)
+        .with_authority_scope(authority_scope)
         .with_te_binding(te_binding.as_ref());
         if let Some(ref pg) = active_pg {
             run_ctx = run_ctx.with_process_group(Arc::clone(pg));
@@ -8034,12 +8679,64 @@ pub fn send_progress_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
-/// Emit one streaming text-delta `Event::Progress` (`Kind::Text`) frame over IPC (`cr-401`).
-pub fn send_text_delta<W: Write + ?Sized>(
+/// Derive an explicit KV prefix-cache authority scope from `Invoke.project_scope`,
+/// `Invoke.scope_id`, and `Invoke.actor` so projects/tenants can NEVER cross-read cached LLM KV
+/// prefixes and `Command::ForgetProject { project }` evicts that exact scope (`cr-445`).
+fn derive_authority_scope(
+    project_scope: Option<&str>,
+    scope_id: Option<executor_api::ScopeId>,
+    actor: &str,
+) -> Option<String> {
+    if let Some(proj) = project_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(proj.to_owned());
+    }
+    if let Some(sid) = scope_id
+        && sid.0 != 0
+    {
+        return Some(format!("scope:{}", sid.0));
+    }
+    let actor = actor.trim();
+    if !actor.is_empty() {
+        return Some(format!("actor:{actor}"));
+    }
+    None
+}
+
+struct ActiveLlmTaskGuard {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ActiveLlmTaskGuard {
+    fn enter(state: Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let mut count = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        drop(count);
+        Self { state }
+    }
+}
+
+impl Drop for ActiveLlmTaskGuard {
+    fn drop(&mut self) {
+        let mut count = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.state.1.notify_all();
+        }
+    }
+}
+
+/// Emit one committed structured text-delta `Event::Progress` (`Kind::Text`) frame over IPC
+/// with full part/sequence/byte-offset tracking (`cr-401`, `cr-445`).
+#[allow(clippy::too_many_arguments)]
+pub fn send_committed_text_delta<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     output: &str,
     index: u32,
+    part_index: u32,
+    part_kind: &str,
+    sequence: u64,
+    byte_offset: u64,
     delta: &str,
 ) -> io::Result<()> {
     if delta.is_empty() {
@@ -8052,11 +8749,26 @@ pub fn send_text_delta<W: Write + ?Sized>(
         text: Some(executor_api::TextFrame {
             output: output.to_owned(),
             index,
+            part_index,
+            part_kind: part_kind.to_owned(),
+            sequence,
+            byte_offset,
             delta: delta.to_owned(),
         }),
         ..Frame::default()
     };
     write_frame(writer, &frame)
+}
+
+/// Emit one streaming text-delta `Event::Progress` (`Kind::Text`) frame over IPC (`cr-401`).
+pub fn send_text_delta<W: Write + ?Sized>(
+    writer: &mut W,
+    request_id: &str,
+    output: &str,
+    index: u32,
+    delta: &str,
+) -> io::Result<()> {
+    send_committed_text_delta(writer, request_id, output, index, 0, "text", 0, 0, delta)
 }
 
 /// Resolve the logical CUDA device ordinal (for `cuDeviceGet`) given `Start.devices` and an
@@ -9808,23 +10520,40 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let mut result = Ok(());
     while let Ok(msg) = rx.recv() {
         match msg {
-            ReaderMsg::Command(cmd) => match session.handle_command_with_writer(cmd, writer) {
-                Ok(Some(frame)) => {
-                    if let Err(err) = write_frame(&mut *writer, &frame) {
-                        result = Err(Error::Io(err));
-                        break;
-                    }
-                    let _ = writer.flush();
-                    if session.is_cuda_poisoned() {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
+            ReaderMsg::Command(Command::Invoke(invoke))
+                if yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
+            {
+                let sink = Arc::clone(yield_sink.as_ref().expect("checked Some"));
+                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink) {
                     result = Err(Error::Io(err));
                     break;
                 }
-            },
+            }
+            ReaderMsg::Command(cmd) => {
+                if matches!(
+                    cmd,
+                    Command::Release(_) | Command::Map(_) | Command::Invoke(_) | Command::Start(_)
+                ) {
+                    session.wait_for_active_concurrent_llm();
+                }
+                match session.handle_command_with_writer(cmd, writer) {
+                    Ok(Some(frame)) => {
+                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                            result = Err(Error::Io(err));
+                            break;
+                        }
+                        let _ = writer.flush();
+                        if session.is_cuda_poisoned() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result = Err(Error::Io(err));
+                        break;
+                    }
+                }
+            }
             ReaderMsg::Reply(frame) => {
                 if let Err(err) = write_frame(&mut *writer, &frame) { result = Err(Error::Io(err)); break; }
                 let _ = writer.flush();
@@ -9847,6 +10576,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
             }
         }
     }
+    session.wait_for_active_concurrent_llm();
     demux.close();
     drop(rx);
     if result.is_ok() && !session.is_cuda_poisoned() {
@@ -12409,6 +13139,7 @@ mod tests {
             package_interface: None,
             model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
+            llm_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
@@ -13936,6 +14667,7 @@ mod tests {
             package_interface: Some(pkg_iface),
             model,
             dit_plan: None,
+            llm_layout: None,
             primary_checkpoint: base_dit,
             vae_checkpoint: Some(vae_ck),
             vae_explicit: true,
@@ -16803,6 +17535,109 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 constructions: vec!["qwen-turbo".into()],
             }));
             assert!(!turbo_wr.is_occupied());
+        }
+
+        #[test]
+        fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
+            use tensorfs::format::{
+                Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
+                Tensor,
+            };
+
+            const GIB: u64 = 1 << 30;
+            let chunk_obj = ObjectRef::new("a".repeat(64), 16 * GIB).unwrap();
+            let mut tensors = vec![Tensor {
+                key: "model.embed_tokens.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![1024, 1024],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: GIB,
+                }),
+            }];
+            // 24 transformer blocks × 640 MiB = 15 GiB; total = 16 GiB.
+            let block_bytes = (15 * GIB) / 24;
+            for i in 0..24 {
+                tensors.push(Tensor {
+                    key: format!("model.layers.{i}.mlp.gate_proj.weight"),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, 1024],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: GIB + (i as u64) * block_bytes,
+                        length: block_bytes,
+                    }),
+                });
+            }
+            let comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "1", "Qwen35"),
+                config: Config::default(),
+                tensors,
+                assets: BTreeMap::new(),
+                ..Default::default()
+            };
+            let hdr =
+                Header::new(vec![chunk_obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let (total, pinned, blocks) =
+                strassen_model::native_llm::extract_llm_block_layout(&hdr, "model")
+                    .expect("layout extracted");
+            assert_eq!(blocks.len(), 24);
+            assert_eq!(pinned + blocks.iter().sum::<u64>(), total);
+            assert_eq!(total, 16 * GIB);
+
+            let profile = RegimeWeightProfile {
+                total_weight_bytes: total,
+                pinned_weight_bytes: pinned,
+                max_block_bytes: blocks.iter().copied().max().unwrap_or(0),
+                tiled_activation_bytes: 0,
+            };
+            let sel = varena::select_regime(profile.to_regime_input(4 * GIB, 0));
+            assert_ne!(
+                sel.regime,
+                varena::ExecutionRegime::FullResident,
+                "16 GiB 24-block LLM under 4 GiB usable VRAM MUST NOT select FullResident"
+            );
+
+            // Unknown block layout (no layers.<N>. keys) must report pinned == total and refuse
+            // FullResident under a tighter budget.
+            let unknown_comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "1", "UnknownLlm"),
+                config: Config::default(),
+                tensors: vec![Tensor {
+                    key: "monolith.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, 1024],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 16 * GIB,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            };
+            let hdr_u =
+                Header::new(vec![chunk_obj], None, vec![unknown_comp], Metadata::new()).unwrap();
+            let (u_total, u_pinned, u_blocks) =
+                strassen_model::native_llm::extract_llm_block_layout(&hdr_u, "model")
+                    .expect("unknown layout extracted");
+            assert!(u_blocks.is_empty());
+            assert_eq!(u_pinned, u_total);
+            let u_profile = RegimeWeightProfile {
+                total_weight_bytes: u_total,
+                pinned_weight_bytes: u_pinned,
+                max_block_bytes: 0,
+                tiled_activation_bytes: 0,
+            };
+            let u_sel = varena::select_regime(u_profile.to_regime_input(4 * GIB, 0));
+            assert_ne!(
+                u_sel.regime,
+                varena::ExecutionRegime::FullResident,
+                "unknown 16 GiB layout under 4 GiB VRAM MUST NOT select FullResident"
+            );
         }
     }
 }

@@ -1099,6 +1099,11 @@ pub struct Hello {
     /// `SuspendGang` / `YieldLenderVram` / `RestoreLender` / `ResumeGang`.
     #[serde(skip_serializing_if = "is_zero")]
     pub step_yield: u32,
+    /// Cooperative multi-request shared-LLM hosting capability: `1` when this worker multiplexes
+    /// concurrent `Invoke` commands for the same resident LLM construction over one shared
+    /// `WorkerLlmHost` without a request-wide lock (`cr-445`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub concurrent_llm: u32,
     /// Runtime-verified Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`) read from
     /// the actually loaded/probed sidecar library (`None` when no GPU sidecar is verified).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1137,6 +1142,18 @@ pub struct TextFrame {
     pub output: String,
     pub index: u32,
     pub delta: String,
+    /// Structured part index within this item (`0` for primary text part).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub part_index: u32,
+    /// Structured part kind (`"text"`, `"thinking"`; empty defaults to `"text"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub part_kind: String,
+    /// Monotonic committed delta sequence number within this item.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sequence: u64,
+    /// Starting UTF-8 byte offset of `delta` within the item's committed part text.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub byte_offset: u64,
 }
 
 /// The result document the invoke wrote to its spool (`RESULT_DOCUMENT`): its digest and length.
@@ -1903,6 +1920,7 @@ mod tests {
                 output: "caption".into(),
                 index: 0,
                 delta: "hello".into(),
+                ..TextFrame::default()
             }),
             ..Frame::default()
         };

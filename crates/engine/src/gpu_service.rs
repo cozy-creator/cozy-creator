@@ -4361,6 +4361,7 @@ impl Pool {
             (committed, credit)
         };
         let independent_borrower_path = uses_custom_gpu;
+        let shared_llm_model = record.family() == Some("llm") && !uses_custom_gpu;
         let priority = if record.invocation.background {
             JobPriority::Background
         } else if record.invocation.priority == api::machine::RequestPriority::Interactive {
@@ -4403,6 +4404,7 @@ impl Pool {
             enqueued_at: Tick(0),
             independent_borrower_path,
             explicit_width,
+            shared_llm_model,
             ..JobSpec::default()
         }
     }

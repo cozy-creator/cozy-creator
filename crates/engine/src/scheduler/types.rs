@@ -105,6 +105,9 @@ pub struct JobSpec {
     pub preferred_gpus: Vec<PhysicalGpuId>, pub is_gang_capable: bool,
     #[serde(default)] pub independent_borrower_path: bool,
     #[serde(default)] pub explicit_width: bool,
+    /// True when this job targets a native Strassen LLM construction capable of sharing one
+    /// persistent worker (`WorkerLlmHost`) concurrently across multiple active chats (`cr-445`).
+    #[serde(default)] pub shared_llm_model: bool,
 }
 impl JobSpec {
     /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
@@ -125,6 +128,9 @@ impl JobSpec {
 pub enum Event {
     BootTopology { gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget_limit_bytes: u64 },
     WorkerRegistered { gpu: PhysicalGpuId, worker_incarnation: u64, step_yield: bool, nccl_version: i32, #[serde(default)] can_serve_concurrent_borrower: bool },
+    /// Advertises whether a registered permanent worker supports concurrent same-model shared-LLM
+    /// multiplexing (`Hello.concurrent_llm > 0`, `cr-445`).
+    WorkerLlmConcurrency { gpu: PhysicalGpuId, worker_incarnation: u64, enabled: bool },
     WorkerExited { gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
     GpuFault { gpu: PhysicalGpuId, reason: String },
     GpuRecovered { gpu: PhysicalGpuId },

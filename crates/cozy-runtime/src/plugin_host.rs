@@ -45,12 +45,12 @@ use crate::media_io::{
     parse_sha256_digest,
 };
 use crate::server::{
-    GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame,
-    send_stage_frame_with_phase, send_text_delta,
+    GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
+    send_stage_frame, send_stage_frame_with_phase, send_text_delta,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{SharedVaeKey, WarmRunner, WarmRunnerKey};
+use crate::warm_cache::{SharedVaeKey, WarmRunner, WarmRunnerKey, is_sticky_device_fault_error};
 
 #[path = "native_te_adapter.rs"]
 pub mod native_te_adapter;
@@ -96,7 +96,7 @@ fn normalize_lookup_key(raw: &str) -> String {
 pub struct PluginRegistry {
     by_canonical_id: BTreeMap<&'static str, Arc<EntrypointPackage>>,
     lookup: BTreeMap<String, &'static str>,
-    operations: strassen::author::OperationRegistry,
+    operations: Arc<strassen::author::OperationRegistry>,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -119,6 +119,8 @@ impl PluginRegistry {
         let mut reg = Self::new();
         reg.register_package(flux_3_klein::package())
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::package())
+            .expect("built-in qwen_lm EntrypointPackage registration must never collide");
         reg
     }
 
@@ -184,7 +186,7 @@ impl PluginRegistry {
             }
         }
         for &entry in package.entrypoints {
-            self.operations
+            Arc::make_mut(&mut self.operations)
                 .register(entry)
                 .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))?;
         }
@@ -261,7 +263,7 @@ impl PluginRegistry {
         &mut self,
         reg: &'static strassen::author::OperationRegistration,
     ) -> std::result::Result<(), PluginHostError> {
-        self.operations
+        Arc::make_mut(&mut self.operations)
             .register(reg)
             .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))
     }
@@ -272,10 +274,16 @@ impl PluginRegistry {
         &self.operations
     }
 
+    /// Borrow a cloneable [`Arc`] handle to the unified [`strassen::author::OperationRegistry`].
+    #[inline]
+    pub fn operations_arc(&self) -> &Arc<strassen::author::OperationRegistry> {
+        &self.operations
+    }
+
     /// Mutably borrow the unified [`strassen::author::OperationRegistry`].
     #[inline]
     pub fn operations_mut(&mut self) -> &mut strassen::author::OperationRegistry {
-        &mut self.operations
+        Arc::make_mut(&mut self.operations)
     }
 
     /// Validate a `cozy.package/1` interface document against a registered package's [`ModelSpec`]
@@ -285,11 +293,36 @@ impl PluginRegistry {
         id_or_alias: &str,
         interface_doc: &Value,
     ) -> std::result::Result<(), String> {
-        let Some(pkg) = self.resolve(id_or_alias) else {
+        let doc_pkg = interface_doc
+            .get("package")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(pkg) = doc_pkg
+            .and_then(|p| self.resolve(p))
+            .or_else(|| self.resolve(id_or_alias))
+        else {
             return Ok(());
         };
         let primary_spec = pkg.spec();
         let companion_specs = pkg.companion_specs;
+        let preferred_spec = doc_pkg
+            .or(Some(id_or_alias))
+            .and_then(|q| {
+                let norm = normalize_lookup_key(q);
+                companion_specs
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(primary_spec))
+                    .find(|s| {
+                        s.id == q
+                            || normalize_lookup_key(s.id) == norm
+                            || s.aliases
+                                .iter()
+                                .any(|&a| a == q || normalize_lookup_key(a) == norm)
+                    })
+            })
+            .unwrap_or(primary_spec);
         for raw in api::interface::entrypoints(interface_doc) {
             let func = api::interface::normalized_function(raw)?;
             let Some(ep_name) = func.get("name").and_then(Value::as_str) else {
@@ -314,9 +347,10 @@ impl PluginRegistry {
             if is_weights_derive {
                 continue;
             }
-            let resolved_ep = primary_spec
+            let resolved_ep = preferred_spec
                 .entrypoint(ep_name)
-                .map(|ep| (primary_spec, ep))
+                .map(|ep| (preferred_spec, ep))
+                .or_else(|| primary_spec.entrypoint(ep_name).map(|ep| (primary_spec, ep)))
                 .or_else(|| {
                     companion_specs
                         .iter()
@@ -326,12 +360,12 @@ impl PluginRegistry {
             if resolved_ep.is_none() && wire_fields.is_none() {
                 return Err(format!(
                     "manifest for package `{}` declares unknown entrypoint `{ep_name}`",
-                    primary_spec.id
+                    preferred_spec.id
                 ));
             }
             let (spec, ep_spec) = match resolved_ep {
                 Some((s, e)) => (s, Some(e)),
-                None => (primary_spec, None),
+                None => (preferred_spec, None),
             };
 
             let mut declared_fields: Vec<String> = Vec::new();
@@ -635,6 +669,32 @@ pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
     resolve_architecture(header).map(ResolvedCheckpoint::from_dit)
 }
 
+/// Identify any migrated Strassen model (DiT OR generative native LLM/VLM) from an opened
+/// TensorFS [`tensorfs::store::Checkpoint`], validating LLM headers (architecture + LM head /
+/// `tie_word_embeddings`) upfront before GPU work with real user-facing error reasons.
+pub fn resolve_checkpoint_for_ckpt(ckpt: &tensorfs::store::Checkpoint) -> Result<ResolvedCheckpoint> {
+    if let Ok(arch) = resolve_architecture(ckpt.header()) {
+        return Ok(ResolvedCheckpoint::from_dit(arch));
+    }
+    match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None) {
+        Ok((arch, comp_name)) => Ok(ResolvedCheckpoint::non_dit(
+            "llm",
+            format!("{}:{comp_name}", arch.as_str()),
+            comp_name,
+        )),
+        Err(llm_err) => {
+            // If this checkpoint actually carries an LLM architecture (e.g. encode-only diffusion
+            // text encoder, or unsupported Qwen4/MoE LLM), surface the real LLM validation error
+            // loudly instead of masking it behind a generic `model_unmigrated` diffusion message.
+            if strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, None).is_ok() {
+                Err(llm_err)
+            } else {
+                resolve_architecture(ckpt.header()).map(ResolvedCheckpoint::from_dit)
+            }
+        }
+    }
+}
+
 /// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
 /// and recommended `varena` lookahead depth.
 pub fn inspect_checkpoint(
@@ -843,6 +903,35 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
         }
         if let Err(err) = send_text_delta(&mut self.writer, &self.request_id, output, index, delta)
         {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
+
+    fn on_committed_text_delta(
+        &mut self,
+        output: &str,
+        index: u32,
+        part_index: u32,
+        part_kind: &str,
+        sequence: u64,
+        byte_offset: u64,
+        delta: &str,
+    ) {
+        if delta.is_empty() || self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        if let Err(err) = send_committed_text_delta(
+            &mut self.writer,
+            &self.request_id,
+            output,
+            index,
+            part_index,
+            part_kind,
+            sequence,
+            byte_offset,
+            delta,
+        ) {
             self.cancel.store(true, Ordering::Release);
             self.io_error = Some(err);
         }
@@ -1201,12 +1290,14 @@ impl PluginHost {
 
         let weights = strassen_model::WeightSlots::new();
         let request_id = run_ctx.request_id().to_owned();
+        let target_pkg = call.hints.target_package.unwrap_or(spec.id);
         let invoke_meta = strassen_model::InvokeMeta {
-            variant_name: spec.id.to_owned(),
+            variant_name: target_pkg.to_owned(),
             vram_cap_bytes: None,
             invoke_unbound: BTreeMap::new(),
             request_id: Some(request_id.clone()),
-            operation_package: Some(spec.id.to_owned()),
+            authority_scope: run_ctx.authority_scope().map(str::to_owned),
+            operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
         };
         let work_dir = run_ctx.create_work_dir()?;
@@ -1217,7 +1308,7 @@ impl PluginHost {
         let expected_hash = self
             .registry
             .operations()
-            .get(spec.id, &call.hints.canonical_entrypoint)
+            .get(target_pkg, &call.hints.canonical_entrypoint)
             .map(|r| r.schema_hash());
 
         let mut progress_sink = IpcRunProgressSink::new(
@@ -1258,7 +1349,7 @@ impl PluginHost {
         let run_res = host.run_entrypoint(
             &mut plugin_ctx,
             self.registry.operations(),
-            spec.id,
+            target_pkg,
             &call.hints.canonical_entrypoint,
             expected_hash,
             &call.hints,
@@ -1540,7 +1631,7 @@ impl PluginHost {
 
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
-            // Detect primary checkpoint lane and validate `quant_policy` BEFORE touching GPU/cache!
+            let target_pkg = call.hints.target_package.unwrap_or(spec.id);
             let primary_lane = mount_plan
                 .primary_quant_slot
                 .as_ref()
@@ -1560,8 +1651,10 @@ impl PluginHost {
                 pkg.workload.unwrap_or(ModelWorkload::ImageDit),
                 primary_lane,
             );
-            validate_quant_policy(&load_ctx.quant_policy, spec.title, &supported_policies)
-                .map_err(model_error_to_strassen)?;
+            if !mount_plan.concurrent_llm_worker {
+                validate_quant_policy(&load_ctx.quant_policy, spec.title, &supported_policies)
+                    .map_err(model_error_to_strassen)?;
+            }
 
             let warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
                 let primary_sha = spec_key
@@ -1653,10 +1746,178 @@ impl PluginHost {
                 key
             };
 
+            if mount_plan.concurrent_llm_worker {
+                static NEXT_LLM_WORKER_REQ_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let worker = warm_cache.get_or_open_shared(
+                    warm_key,
+                    |r| match r {
+                        WarmRunner::LlmWorker(w) => Some(Arc::clone(w)),
+                        WarmRunner::Entrypoint(_) => None,
+                    },
+                    WarmRunner::LlmWorker,
+                    |ev_dev| {
+                        let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+                    },
+                    || -> Result<Arc<strassen_model::WorkerLlmHost>> {
+                        let engine = build_plugin_engine(
+                            load_ctx.device,
+                            load_ctx.sidecar_path,
+                            load_ctx.vram_cap_bytes,
+                        )?;
+                        let host = strassen_model::WorkerLlmHost::open_for_plan(
+                            engine,
+                            &load_weights,
+                            &mount_plan,
+                        )
+                        .map_err(model_error_to_strassen)?;
+                        Ok(Arc::new(host))
+                    },
+                )?;
+
+                let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
+                    &active_dit,
+                    bind.active_slots()
+                        .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
+                        .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
+                    &call.hints.lora_activations,
+                );
+                let active_loras = if lora_slots.is_empty() {
+                    LoraSet::empty_arc()
+                } else {
+                    crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?
+                };
+                let request_id = run_ctx.request_id().to_owned();
+                let cancel_token = run_ctx.cancel_token();
+                let authority_scope = run_ctx.authority_scope().map(str::to_owned);
+                let is_follower = run_ctx
+                    .process_group()
+                    .is_some_and(|pg| pg.is_distributed() && pg.rank() > 0);
+                let expected_hash = self
+                    .registry
+                    .operations()
+                    .get(target_pkg, &call.hints.canonical_entrypoint)
+                    .map(|r| r.schema_hash());
+                let text_output_field = call
+                    .hints
+                    .output_meta
+                    .text_output_field
+                    .clone()
+                    .unwrap_or_else(|| "text".to_owned());
+                let numeric_req_id =
+                    NEXT_LLM_WORKER_REQ_ID.fetch_add(1, Ordering::Relaxed).max(1);
+                let job = strassen_model::LlmWorkerJob::from_hints(
+                    numeric_req_id,
+                    target_pkg,
+                    expected_hash,
+                    Arc::clone(self.registry.operations_arc()),
+                    &call.hints,
+                    authority_scope,
+                    Arc::clone(&cancel_token),
+                    active_loras,
+                    false,
+                );
+
+                let mut progress_sink = IpcRunProgressSink::new(
+                    &request_id,
+                    run_ctx.writer_mut(),
+                    Arc::clone(&cancel_token),
+                );
+                let stream_res = worker.submit_and_stream(job, |delta| {
+                    let (part_kind, chunk) = match &delta.part {
+                        strassen::prelude::Part::Text(s) => ("text", s.as_str()),
+                        strassen::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
+                        strassen::prelude::Part::ToolCall { .. } => return,
+                    };
+                    if chunk.is_empty() {
+                        return;
+                    }
+                    let index = if text_output_field == "texts" {
+                        (delta.item as u32).saturating_add(1)
+                    } else {
+                        0
+                    };
+                    progress_sink.on_committed_text_delta(
+                        &text_output_field,
+                        index,
+                        delta.part_index as u32,
+                        part_kind,
+                        delta.seq,
+                        delta.byte_offset as u64,
+                        chunk,
+                    );
+                });
+                let io_err = progress_sink.take_io_error();
+                if let Some(io_err) = io_err {
+                    return Err(Error::Io(io_err));
+                }
+                if cancel_token.load(Ordering::Acquire)
+                    || matches!(stream_res, Err(ModelError::Cancelled))
+                {
+                    return Ok(AppOutputs::Cancelled {
+                        peak_vram_bytes: worker
+                            .engine()
+                            .mem_info()
+                            .map_or(0, |(used, _)| used),
+                    });
+                }
+                return match stream_res {
+                    Ok(outcome) => {
+                        let mut meta = call.hints.output_meta.clone();
+                        for (k, v) in outcome.output_meta {
+                            meta.extra_doc_fields.insert(k, v);
+                        }
+                        let st = &outcome.llm_stats;
+                        meta.extra_doc_fields.insert(
+                            "timing".into(),
+                            serde_json::json!({
+                                "prefill_ms": st.last_prefill_us as f64 / 1000.0,
+                                "decode_ms": st.last_decode_us as f64 / 1000.0,
+                                "ttft_ms": st.last_ttft_us as f64 / 1000.0,
+                                "first_visible_delta_ms": st.last_first_visible_text_us as f64 / 1000.0,
+                                "prefill_tokens": st.last_prefill_tokens,
+                                "decode_steps": st.last_decode_steps,
+                                "prefix_cache_hits": st.prefix_cache_hits,
+                                "prefix_cache_misses": st.prefix_cache_misses,
+                                "pinned_uploaded_bytes": outcome.pinned_uploaded_bytes_delta,
+                                "pinned_weights_evicted": outcome.pinned_weights_evicted_delta,
+                                "resident_pinned_bytes": outcome.resident_pinned_bytes,
+                                "cuda_graph_captures": outcome.cuda_graph_captures_delta,
+                                "cuda_graph_replays": outcome.cuda_graph_replays_delta,
+                                "kv_grows": st.kv_grows,
+                                "cow_kv_writes": st.cow_kv_writes,
+                                "in_place_kv_writes": st.in_place_kv_writes,
+                            }),
+                        );
+                        convert_entrypoint_output(
+                            outcome.raw_output,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            meta,
+                            outcome.peak_vram_bytes,
+                            is_follower,
+                        )
+                    }
+                    Err(err) => {
+                        let mapped = model_error_to_strassen(err);
+                        if is_sticky_device_fault_error(&mapped) {
+                            let _ = warm_cache.clear();
+                        } else if mapped.is_oom() {
+                            worker.release_scratch();
+                        }
+                        Err(mapped)
+                    }
+                };
+            }
+
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key,
-                |r| Ok(*r.0),
-                |runner| WarmRunner(Box::new(runner)),
+                |r| match r {
+                    WarmRunner::Entrypoint(s) => Ok(*s),
+                    other => Err(other),
+                },
+                |runner| WarmRunner::Entrypoint(Box::new(runner)),
                 |ev_dev| {
                     let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
                 },
@@ -1745,7 +2006,8 @@ impl PluginHost {
                 vram_cap_bytes: load_ctx.vram_cap_bytes,
                 invoke_unbound: bind.invoke_unbound.clone(),
                 request_id: Some(request_id.clone()),
-                operation_package: Some(spec.id.to_owned()),
+                authority_scope: run_ctx.authority_scope().map(str::to_owned),
+                operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
             };
             let work_dir = run_ctx.create_work_dir()?;
@@ -1760,7 +2022,7 @@ impl PluginHost {
             let expected_hash = self
                 .registry
                 .operations()
-                .get(spec.id, &call.hints.canonical_entrypoint)
+                .get(target_pkg, &call.hints.canonical_entrypoint)
                 .map(|r| r.schema_hash());
 
             // Honor requested attention precision independently of weight quantization (`S4`).
@@ -1832,7 +2094,7 @@ impl PluginHost {
                             lease.host.run_entrypoint(
                                 &mut plugin_ctx,
                                 self.registry.operations(),
-                                spec.id,
+                                target_pkg,
                                 &call.hints.canonical_entrypoint,
                                 expected_hash,
                                 &call.hints,
@@ -1922,21 +2184,22 @@ impl PluginHost {
         let spec = pkg.spec();
         let meta = PluginPrepareMeta::default();
         let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged_inputs()))?;
+        let target_pkg = hints.target_package.unwrap_or(spec.id);
         let expected_hash = self
             .registry
             .operations()
-            .get(spec.id, &hints.canonical_entrypoint)
+            .get(target_pkg, &hints.canonical_entrypoint)
             .map(|r| r.schema_hash());
         if expected_hash.is_none() {
             return Err(PluginHostError::UnsupportedEntrypoint {
-                id: spec.id.to_owned(),
+                id: target_pkg.to_owned(),
                 entrypoint: hints.canonical_entrypoint,
             });
         }
         let (out, _) = host.run_entrypoint(
             ctx,
             self.registry.operations(),
-            spec.id,
+            target_pkg,
             &hints.canonical_entrypoint,
             expected_hash,
             &hints,
@@ -2107,13 +2370,27 @@ fn convert_entrypoint_output(
     }
     if let Some(obj) = raw_output.as_object()
         && obj.len() == 1
-        && let Some(text) = obj.get("text").and_then(Value::as_str)
     {
-        return Ok(AppOutputs::Text {
-            text: text.to_owned(),
-            extra_doc_fields: meta.extra_doc_fields,
-            peak_vram_bytes,
-        });
+        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+            return Ok(AppOutputs::Text {
+                text: text.to_owned(),
+                extra_doc_fields: meta.extra_doc_fields,
+                peak_vram_bytes,
+            });
+        }
+        if let Some(arr) = obj.get("texts").and_then(Value::as_array)
+            && arr.iter().all(|v| v.is_string())
+        {
+            let texts = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            return Ok(AppOutputs::TextBatch {
+                texts,
+                extra_doc_fields: meta.extra_doc_fields,
+                peak_vram_bytes,
+            });
+        }
     }
     Ok(AppOutputs::Json {
         document: raw_output,
@@ -2260,6 +2537,9 @@ mod tests {
         let host = PluginHost::default_builtin();
         assert!(host.registry().contains("flux3-klein"));
         assert!(host.registry().contains("_/flux.3-klein"));
+        assert!(host.registry().contains("_/qwen3.5"));
+        assert!(host.registry().contains("_/qwen3"));
+        assert!(host.registry().contains("llm"));
         for op in ["generate", "generate_turbo", "image", "upscale"] {
             assert!(
                 host.registry()
@@ -2268,6 +2548,14 @@ mod tests {
                     .is_some(),
                 "missing built-in #[entrypoint] {op}"
             );
+        }
+        for pkg in ["_/qwen3.5", "_/qwen3"] {
+            for op in ["ask", "caption", "write"] {
+                assert!(
+                    host.registry().operations().get(pkg, op).is_some(),
+                    "missing built-in #[entrypoint] {pkg}/{op}"
+                );
+            }
         }
 
         // Unmigrated legacy family refuses loudly with `model_unmigrated`.

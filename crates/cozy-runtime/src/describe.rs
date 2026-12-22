@@ -94,27 +94,33 @@ mod tests {
             "at least one built-in EntrypointPackage must be registered"
         );
 
-        let klein = packages
-            .iter()
-            .find(|p| p["interface"]["package"] == "_/flux.3-klein")
-            .expect("_/flux.3-klein must be described");
-        let klein_funcs = klein["interface"]["functions"]
-            .as_array()
-            .expect("klein functions");
-        for op in ["generate", "generate_turbo", "image", "upscale"] {
-            let func = klein_funcs
+        for (pkg_id, ops) in [
+            ("_/flux.3-klein", &["generate", "generate_turbo", "image", "upscale"][..]),
+            ("_/qwen3.5", &["ask", "caption", "write"][..]),
+            ("_/qwen3", &["ask", "caption", "write"][..]),
+        ] {
+            let pkg_doc = packages
                 .iter()
-                .find(|f| f["name"] == op)
-                .unwrap_or_else(|| panic!("missing function {op} in describe output"));
-            let hash = func["schema_hash"]
-                .as_str()
-                .expect("registered #[entrypoint] must stamp 16-hex schema_hash");
-            assert_eq!(hash.len(), 16, "{op} schema_hash must be 16 hex chars");
-            let reg = registry
-                .operations()
-                .get("_/flux.3-klein", op)
-                .expect("registered in OperationRegistry");
-            assert_eq!(hash, format!("{:016x}", reg.schema_hash()));
+                .find(|p| p["interface"]["package"] == pkg_id)
+                .unwrap_or_else(|| panic!("{pkg_id} must be described"));
+            let funcs = pkg_doc["interface"]["functions"]
+                .as_array()
+                .expect("package functions");
+            for &op in ops {
+                let func = funcs
+                    .iter()
+                    .find(|f| f["name"] == op)
+                    .unwrap_or_else(|| panic!("missing function {pkg_id}/{op} in describe output"));
+                let hash = func["schema_hash"]
+                    .as_str()
+                    .expect("registered #[entrypoint] must stamp 16-hex schema_hash");
+                assert_eq!(hash.len(), 16, "{pkg_id}/{op} schema_hash must be 16 hex chars");
+                let reg = registry
+                    .operations()
+                    .get(pkg_id, op)
+                    .expect("registered in OperationRegistry");
+                assert_eq!(hash, format!("{:016x}", reg.schema_hash()));
+            }
         }
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring

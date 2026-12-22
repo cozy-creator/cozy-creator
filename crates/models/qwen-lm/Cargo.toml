@@ -1,6 +1,6 @@
 [package]
 name = "qwen-lm"
-description = "Unified pure-Rust Strassen prefill & atomic rollback decode state machine for Qwen2.5-VL / Qwen3 / Qwen3-VL / Qwen3.5 / Qwen3.5-MoE / Qwen4Exp / Mistral3 / Gemma4 (cr-401, cr-417, cr-418)"
+description = "Pure #[entrypoint] native Strassen LLM/VLM chat, caption, and writing operations (qwen3.5, qwen3) built exclusively on strassen::prelude and strassen-llm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,29 +11,19 @@ publish.workspace = true
 name = "qwen_lm"
 path = "src/lib.rs"
 
-[[bin]]
-name = "qwen-bench"
-path = "src/bin/qwen_bench.rs"
-
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
-cuda = ["strassen/cuda", "strassen-model/cuda"]
-# Apple Silicon Metal / MPS GGML kernel execution (`PR-L8c`).
+cuda = ["strassen/cuda", "strassen-llm/cuda", "strassen-model/cuda"]
 metal = ["strassen/metal", "strassen-model/metal"]
 
 [dependencies]
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
-cozytensors.workspace = true
-llguidance = { version = "=1.11.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
-strassen-media = { workspace = true, features = ["ffmpeg"] }
+strassen-llm = { workspace = true }
 strassen-model.workspace = true
-tensorfs = { workspace = true, default-features = false }
-thiserror.workspace = true
 tracing.workspace = true
 
 [lints]

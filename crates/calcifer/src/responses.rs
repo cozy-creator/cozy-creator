@@ -478,13 +478,38 @@ impl Answering {
     }
 
     fn words(&mut self, key: &str, delta: &str) {
+        self.words_at(key, delta, None);
+    }
+
+    /// Append committed delta bytes starting at `byte_offset`, discarding any prefix already
+    /// emitted (e.g. queued deltas overlapping a lag catch-up snapshot; Codex LLM-REVIEW P4.2).
+    fn words_at(&mut self, key: &str, delta: &str, byte_offset: Option<u64>) {
         if delta.is_empty() {
             return;
         }
         let at = self.item(key);
-        self.items[at].words.push_str(delta);
+        let said = self.items[at].words.len();
+        let slice = match slice_unemitted_delta(said, delta, byte_offset) {
+            DeltaSlice::Advance(s) => s,
+            DeltaSlice::Discard => return,
+            DeltaSlice::Gap => {
+                // Gap ahead of what we said: snapshot authoritative committed text first, then
+                // apply any tail beyond the snapshot without duplicating bytes.
+                self.caught_up();
+                let new_said = self.items[at].words.len();
+                match slice_unemitted_delta(new_said, delta, byte_offset) {
+                    DeltaSlice::Advance(s) => s,
+                    DeltaSlice::Discard => return,
+                    DeltaSlice::Gap => delta,
+                }
+            }
+        };
+        if slice.is_empty() {
+            return;
+        }
+        self.items[at].words.push_str(slice);
         let id = self.items[at].id.clone();
-        self.say(json!({"type": "response.output_text.delta", "item_id": id, "output_index": at, "content_index": 0, "delta": delta, "logprobs": []}));
+        self.say(json!({"type": "response.output_text.delta", "item_id": id, "output_index": at, "content_index": 0, "delta": slice, "logprobs": []}));
     }
 
     /// The words its record holds now, of each output, past what was said: after a stream that fell behind.
@@ -545,7 +570,12 @@ impl Answering {
 
     fn heard(&mut self, event: Event) {
         match event {
-            Event::OutputTextDelta { item_id, delta, .. } => self.words(&item_id, &delta),
+            Event::OutputTextDelta {
+                item_id,
+                delta,
+                byte_offset,
+                ..
+            } => self.words_at(&item_id, &delta, byte_offset),
             Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } => self.finish(&run),
             _ => {}
         }
@@ -639,6 +669,36 @@ fn answers(result: Option<&Value>) -> Vec<(String, String)> {
     said
 }
 
+enum DeltaSlice<'a> {
+    Advance(&'a str),
+    Discard,
+    Gap,
+}
+
+/// Pure offset-alignment rule ensuring a lag catch-up snapshot discards overlapping queued deltas
+/// and forwards only strictly unemitted UTF-8 suffix bytes (`LLM-REVIEW.md` P4.2).
+fn slice_unemitted_delta(said_bytes: usize, delta: &str, byte_offset: Option<u64>) -> DeltaSlice<'_> {
+    let Some(off) = byte_offset else {
+        return DeltaSlice::Advance(delta);
+    };
+    let off = off as usize;
+    let end = off.saturating_add(delta.len());
+    if end <= said_bytes {
+        return DeltaSlice::Discard;
+    }
+    if off < said_bytes {
+        let skip = said_bytes - off;
+        if !delta.is_char_boundary(skip) {
+            return DeltaSlice::Discard;
+        }
+        return DeltaSlice::Advance(&delta[skip..]);
+    }
+    if off > said_bytes {
+        return DeltaSlice::Gap;
+    }
+    DeltaSlice::Advance(delta)
+}
+
 /// Extract OpenAI Responses `usage` and `incomplete_details` metadata from a completed run result.
 fn extract_response_metadata(result: Option<&Value>) -> (Value, Value) {
     let Some(obj) = result.and_then(Value::as_object) else {
@@ -684,8 +744,49 @@ fn extract_response_metadata(result: Option<&Value>) -> (Value, Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, extract_response_metadata};
+    use super::{DeltaSlice, answers, extract_response_metadata, slice_unemitted_delta};
     use serde_json::json;
+
+    #[test]
+    fn lag_snapshot_discards_overlapping_queued_deltas_and_preserves_capacity_metadata() {
+        // Suppose stream emitted "Hel" (3 bytes), then lagged and caught up from snapshot to
+        // "Hello, world" (12 bytes). Queued deltas at offsets 3..8 ("lo, w"), 8..12 ("orld"),
+        // partial overlap 10..15 ("ld!!!"), and fresh tail 15..16 ("?") must yield exact
+        // lossless "Hello, world!!!?" with ZERO duplicated bytes!
+        let mut emitted = "Hello, world".to_owned();
+        let queued = [
+            (3u64, "lo, w"),
+            (8u64, "orld"),
+            (10u64, "ld!!!"),
+            (15u64, "?"),
+        ];
+        for (off, delta) in queued {
+            match slice_unemitted_delta(emitted.len(), delta, Some(off)) {
+                DeltaSlice::Advance(s) => emitted.push_str(s),
+                DeltaSlice::Discard => {}
+                DeltaSlice::Gap => panic!("unexpected gap at off={off}"),
+            }
+        }
+        assert_eq!(emitted, "Hello, world!!!?");
+        assert!(matches!(
+            slice_unemitted_delta(5, "world", Some(10)),
+            DeltaSlice::Gap
+        ));
+
+        let cap = json!({
+            "texts": ["partial answer"],
+            "finish_reason": "capacity",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 57, "total_tokens": 257}
+        });
+        assert_eq!(
+            answers(Some(&cap)),
+            vec![("texts/1".to_owned(), "partial answer".to_owned())]
+        );
+        let (usage, incomplete) = extract_response_metadata(Some(&cap));
+        assert_eq!(usage["input_tokens"], json!(200));
+        assert_eq!(usage["output_tokens"], json!(57));
+        assert_eq!(incomplete["reason"], json!("context_length_exceeded"));
+    }
 
     #[test]
     fn responses_renders_only_declared_answer_selectors_and_preserves_metadata() {

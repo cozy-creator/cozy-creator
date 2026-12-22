@@ -93,6 +93,12 @@ pub trait WarmCacheValue {
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
         None
     }
+
+    /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
+    /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
+    fn is_busy(&self) -> bool {
+        false
+    }
 }
 
 impl WarmCacheValue for () {}
@@ -577,6 +583,7 @@ enum WarmSlot<T> {
 /// resident at the same time.
 pub struct WarmRunnerCache<T> {
     inner: Mutex<WarmSlot<T>>,
+    init_lock: Mutex<()>,
 }
 
 impl<T> Default for WarmRunnerCache<T> {
@@ -589,6 +596,7 @@ impl<T> WarmRunnerCache<T> {
     pub const fn new() -> Self {
         Self {
             inner: Mutex::new(WarmSlot::Empty),
+            init_lock: Mutex::new(()),
         }
     }
 
@@ -600,36 +608,47 @@ impl<T> WarmRunnerCache<T> {
         )
     }
 
-    /// Returns `true` when a runner is currently checked out under an active [`WarmLease`].
-    pub fn is_leased(&self) -> bool {
-        matches!(
-            *self.inner.lock().unwrap_or_else(|e| e.into_inner()),
-            WarmSlot::Leased(_)
-        )
+    /// Returns `true` when a runner is currently checked out under an active [`WarmLease`] or has
+    /// active concurrent shared work in flight.
+    pub fn is_leased(&self) -> bool
+    where
+        T: WarmCacheValue,
+    {
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Leased(_) => true,
+            WarmSlot::Warm(entry) => entry.value.is_busy(),
+            WarmSlot::Empty => false,
+        }
     }
 
     /// Returns the current [`WarmResidency`] tier derived from live mapped GPU weight bytes
     /// (`WarmCacheValue::has_mapped_gpu_weights`, `cr-378` RT-4) when available, falling back to
     /// the stored slot residency for non-VMM/CPU runners.
     ///
-    /// An actively `Leased` slot ALWAYS reports `Some(WarmResidency::Gpu)` so `vram_authority` and
-    /// sibling lanes never observe an executing model as `Cold` (`cr-358`).
+    /// An actively `Leased` slot (or busy shared LLM worker) ALWAYS reports
+    /// `Some(WarmResidency::Gpu)` so `vram_authority` and sibling lanes never observe an executing
+    /// model as `Cold` (`cr-358`).
     pub fn residency(&self) -> Option<WarmResidency>
     where
         T: WarmCacheValue,
     {
         match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
             WarmSlot::Empty => None,
-            WarmSlot::Warm(entry) => Some(entry.value.has_mapped_gpu_weights().map_or(
-                entry.residency,
-                |mapped| {
-                    if mapped {
-                        WarmResidency::Gpu
-                    } else {
-                        WarmResidency::HostRam
-                    }
-                },
-            )),
+            WarmSlot::Warm(entry) => {
+                if entry.value.is_busy() {
+                    return Some(WarmResidency::Gpu);
+                }
+                Some(entry.value.has_mapped_gpu_weights().map_or(
+                    entry.residency,
+                    |mapped| {
+                        if mapped {
+                            WarmResidency::Gpu
+                        } else {
+                            WarmResidency::HostRam
+                        }
+                    },
+                ))
+            }
             WarmSlot::Leased(_) => Some(WarmResidency::Gpu),
         }
     }
@@ -707,13 +726,19 @@ impl<T> WarmRunnerCache<T> {
         &self,
         can_demote: impl FnOnce(&T) -> bool,
         on_demote: impl FnOnce(&mut T),
-    ) -> WarmDemoteOutcome {
+    ) -> WarmDemoteOutcome
+    where
+        T: WarmCacheValue,
+    {
         let evicted = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match &mut *guard {
                 WarmSlot::Empty => return WarmDemoteOutcome::Empty,
                 WarmSlot::Leased(meta) => return WarmDemoteOutcome::Leased(meta.key.device),
                 WarmSlot::Warm(entry) => {
+                    if entry.value.is_busy() {
+                        return WarmDemoteOutcome::Leased(entry.key.device);
+                    }
                     if can_demote(&entry.value) {
                         on_demote(&mut entry.value);
                         entry.residency = WarmResidency::HostRam;
@@ -992,6 +1017,62 @@ impl<T> WarmRunnerCache<T> {
         drop(drop_outside);
     }
 
+    /// Concurrently fetch (or lazily construct under a cold-init guard) a shared handle `U`
+    /// (such as `Arc<WorkerLlmHost>`) WITHOUT taking an exclusive lease or holding any lock
+    /// across caller execution (`cr-445`).
+    pub fn get_or_open_shared<U, E>(
+        &self,
+        key: WarmRunnerKey,
+        extract_clone: impl Fn(&T) -> Option<U>,
+        wrap: fn(U) -> T,
+        mut on_evict: impl FnMut(i32),
+        build: impl FnOnce() -> std::result::Result<U, E>,
+    ) -> std::result::Result<U, E>
+    where
+        U: Clone,
+        T: WarmCacheValue,
+    {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let WarmSlot::Warm(entry) = &mut *guard
+                && entry.key == key
+                && let Some(handle) = extract_clone(&entry.value)
+            {
+                entry.residency = WarmResidency::Gpu;
+                entry.last_used_seq = next_warm_use_seq();
+                return Ok(handle);
+            }
+        }
+        let _init_guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let WarmSlot::Warm(entry) = &mut *guard
+                && entry.key == key
+                && let Some(handle) = extract_clone(&entry.value)
+            {
+                entry.residency = WarmResidency::Gpu;
+                entry.last_used_seq = next_warm_use_seq();
+                return Ok(handle);
+            }
+            match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                WarmSlot::Warm(e) => Some(e),
+                other => {
+                    *guard = other;
+                    None
+                }
+            }
+        };
+        if let Some(evicted) = stale {
+            let dev = evicted.key.device;
+            drop(evicted);
+            on_evict(dev);
+        }
+        let fresh = build()?;
+        let out = fresh.clone();
+        self.insert(key, wrap(fresh));
+        Ok(out)
+    }
+
     /// Stores a warm runner under `key` at [`WarmResidency::Gpu`], dropping any previous entry
     /// outside the lock.
     pub fn insert(&self, key: WarmRunnerKey, value: T) {
@@ -1164,17 +1245,24 @@ impl<T> Drop for WarmRunnerCache<T> {
     }
 }
 
-/// Unified resident GPU `#[entrypoint]` session cached on `LoadedConstruction` under
-/// `--features cuda` or `--features metal` (`Owner decision 2026-12-22`).
+/// Unified resident GPU `#[entrypoint]` session or concurrent cooperative [`WorkerLlmHost`]
+/// cached on `LoadedConstruction` under `--features cuda` or `--features metal`
+/// (`Owner decision 2026-12-22`, `cr-445`).
 #[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) struct WarmRunner(pub(crate) Box<crate::plugin_host::WarmEntrypointSession>);
+pub(crate) enum WarmRunner {
+    Entrypoint(Box<crate::plugin_host::WarmEntrypointSession>),
+    LlmWorker(Arc<strassen_model::WorkerLlmHost>),
+}
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
     /// Release ephemeral GPU scratch buffers WITHOUT unmapping VMM weights (used on recoverable
     /// OOM so resident weights stay mapped when they fit, `cr-378` RT-4).
     pub(crate) fn release_scratch(&mut self) {
-        self.0.release_scratch();
+        match self {
+            Self::Entrypoint(s) => s.release_scratch(),
+            Self::LlmWorker(w) => w.release_scratch(),
+        }
     }
 
     /// Demote this runner to host RAM (`Map(Level::Ram)`): release non-`varena` GPU ephemeral
@@ -1182,7 +1270,10 @@ impl WarmRunner {
     /// engine's mapped GPU weight pages while preserving pre-packed host-RAM weight regions
     /// (`cr-378` RT-4).
     pub(crate) fn demote(&mut self) {
-        self.0.demote();
+        match self {
+            Self::Entrypoint(s) => s.demote(),
+            Self::LlmWorker(w) => w.demote(),
+        }
     }
 
     /// Return all `strassen::engine::Engine` instances owned by this warm runner so
@@ -1193,7 +1284,10 @@ impl WarmRunner {
         allow(dead_code)
     )]
     pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
-        self.0.engines()
+        match self {
+            Self::Entrypoint(s) => s.engines(),
+            Self::LlmWorker(w) => vec![Arc::clone(w.engine())],
+        }
     }
 
     /// Bind this warm runner's owning CUDA primary context onto the calling thread (no-op on
@@ -1206,12 +1300,35 @@ impl WarmRunner {
 
     /// Returns `true` when this warm runner's primary weights are VMM-backed and can be cleanly
     /// unmapped to host RAM (`Map(Level::Ram)`) leaving 0 resident GPU weight bytes.
-    ///
-    /// Non-VMM utility runners (`bi-ref-net`, `face-identity`, `upscale-dat2`) or any runner with
-    /// zero VMM engines return `false` so demotion drops the runner instead of stranding
-    /// un-evictable non-VMM GPU allocations under `WarmResidency::HostRam`.
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
-        self.0.supports_host_ram_demotion()
+        match self {
+            Self::Entrypoint(s) => s.supports_host_ram_demotion(),
+            Self::LlmWorker(w) => w.supports_host_ram_demotion(),
+        }
+    }
+
+    /// Live GPU-resident weight bytes currently mapped on `dev` (covering both VMM weight regions
+    /// and pinned `LiveExecBackend` arena weights on `WorkerLlmHost`).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
+        match self {
+            Self::Entrypoint(s) => s
+                .engines()
+                .iter()
+                .filter(|e| e.device_ordinal() == dev)
+                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes())),
+            Self::LlmWorker(w) => {
+                if w.engine().device_ordinal() == dev {
+                    w.resident_pinned_bytes()
+                        .max(w.engine().vmm_weight_vram_bytes())
+                } else {
+                    0
+                }
+            }
+        }
     }
 }
 
@@ -1229,23 +1346,17 @@ impl WarmCacheValue for WarmRunner {
         WarmRunner::release_scratch(self);
     }
 
-    fn has_mapped_gpu_weights(&self) -> Option<bool> {
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        {
-            let engines = self.engines();
-            let mut any_vmm = false;
-            let mut mapped_bytes = 0u64;
-            for eng in &engines {
-                if eng.use_vmm_streaming() {
-                    any_vmm = true;
-                    mapped_bytes = mapped_bytes.saturating_add(eng.vmm_weight_vram_bytes());
-                }
-            }
-            any_vmm.then_some(mapped_bytes > 0)
+    fn is_busy(&self) -> bool {
+        match self {
+            Self::Entrypoint(_) => false,
+            Self::LlmWorker(w) => w.is_busy(),
         }
-        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-        {
-            None
+    }
+
+    fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        match self {
+            Self::Entrypoint(s) => s.has_mapped_gpu_weights(),
+            Self::LlmWorker(w) => Some(w.has_mapped_gpu_weights()),
         }
     }
 }
@@ -1258,6 +1369,43 @@ pub(crate) type ConstructionWarmCache = WarmRunnerCache<WarmRunner>;
 /// (preserves identical unload / `Map(Level::Ram)` / key-invalidation lifecycle on CPU builds).
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 pub(crate) type ConstructionWarmCache = WarmRunnerCache<()>;
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl ConstructionWarmCache {
+    /// Evict all project-scoped LLM prefix cache entries belonging to `project` without blocking
+    /// the warm cache mutex across IPC/worker teardown.
+    pub(crate) fn forget_project(&self, project: &str) -> usize {
+        enum Target {
+            Worker(Arc<strassen_model::WorkerLlmHost>),
+            EntrypointDone(usize),
+            None,
+        }
+        let target = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                WarmSlot::Warm(entry) => match &mut entry.value {
+                    WarmRunner::LlmWorker(w) => Target::Worker(Arc::clone(w)),
+                    WarmRunner::Entrypoint(s) => {
+                        Target::EntrypointDone(s.host_mut().forget_project(project))
+                    }
+                },
+                WarmSlot::Empty | WarmSlot::Leased(_) => Target::None,
+            }
+        };
+        match target {
+            Target::Worker(w) => w.forget_project(project),
+            Target::EntrypointDone(n) => n,
+            Target::None => 0,
+        }
+    }
+}
+
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
+impl ConstructionWarmCache {
+    pub(crate) fn forget_project(&self, _project: &str) -> usize {
+        0
+    }
+}
 
 #[cfg(test)]
 mod tests {
