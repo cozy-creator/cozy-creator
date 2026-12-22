@@ -1968,10 +1968,9 @@ mod tests {
 
     use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
     use strassen::author::MemoryWeightResolver;
-    use strassen::exec::cuda_bind::bind_cuda_plan;
     use strassen::exec::kernels::ExecTarget;
     use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
-    use strassen::exec::{AttentionMask, WeightEncoding};
+    use strassen::exec::{AttentionMask, Sparsity, WeightEncoding, bind_cuda_plan};
     use strassen::prelude::*;
     use strassen::SmArch;
 
@@ -2005,7 +2004,7 @@ mod tests {
 
     #[test]
     fn h3_3d_rope_dual_modality_geometry_and_sol_sparsity_invariants() {
-        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 128, &[]).unwrap();
+        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 128, Vec::new()).unwrap();
         assert_eq!(geom.num_latent_frames, 107);
         assert_eq!(geom.num_audio_latents_per_channel, 603);
         assert_eq!(geom.audio_tokens, 1206);
@@ -2023,7 +2022,7 @@ mod tests {
         assert!(!h3_block_is_exact_layer(0, false, &sol));
         assert!(!h3_block_is_exact_layer(1, false, &sol));
         assert!(!h3_block_is_exact_layer(45, true, &sol));
-        assert_eq!(AttentionMask::sol_block_sparse(geom.protected_prefix, 1.0).required_sparsity().mask(), 1 << 0);
+        assert_eq!(AttentionMask::sol_block_sparse(geom.protected_prefix, 1.0).required_sparsity(), Sparsity::BlockSparse);
     }
 
     #[test]
