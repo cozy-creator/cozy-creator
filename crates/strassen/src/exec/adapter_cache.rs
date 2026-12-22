@@ -1111,8 +1111,8 @@ fn bake_quantized_weight_cpu(
             let blks = k / 16;
             for r in 0..n {
                 let row = &merged[r * k..(r + 1) * k];
-                let w_row = &mut out[w_off + r * (k / 2)..w_off + (r + 1) * (k / 2)];
-                let s_row = &mut out[s_off + r * blks..s_off + (r + 1) * blks];
+                let w_row_base = w_off + r * (k / 2);
+                let s_row_base = s_off + r * blks;
                 for b in 0..blks {
                     let blk_slice = &row[b * 16..(b + 1) * 16];
                     let blk_amax = blk_slice.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
@@ -1122,13 +1122,13 @@ fn bake_quantized_weight_cpu(
                         0.0
                     };
                     let sc_code = e4m3_at_least(need);
-                    s_row[b] = sc_code;
+                    out[s_row_base + b] = sc_code;
                     let eff = decode_e4m3_byte(sc_code) * scale2;
                     let inv = if eff > 0.0 { 1.0 / eff } else { 0.0 };
                     for i in 0..8 {
                         let lo = encode_e2m1_nearest(blk_slice[2 * i] * inv);
                         let hi = encode_e2m1_nearest(blk_slice[2 * i + 1] * inv);
-                        w_row[b * 8 + i] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                        out[w_row_base + b * 8 + i] = (lo & 0x0F) | ((hi & 0x0F) << 4);
                     }
                 }
             }
