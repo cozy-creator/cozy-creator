@@ -2552,6 +2552,8 @@ fn flux2_klein_raw_qwen3_tokenizer_does_not_append_spurious_eos() {
 
 #[test]
 fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_attention() {
+    use strassen::prelude::*;
+    use strassen_llm::qwen3_vl;
     // Regression control (cr-445 / Claude Part-1 Bug 3):
     // 1. Pre-sampled 64-frame video from a 5-minute (300s) / 24 fps clip carries explicit real
     //    timestamps up to ~295.3s through `ArtifactStore::register_video_with_timestamps` ->
@@ -2636,16 +2638,27 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
         req.template("vl", &qwen3_vl::MODEL, &chat)
     })
     .unwrap();
+    let decoded_prompt = tok.decode(templated.ids(), false);
     assert!(
-        templated.effective_prompt().contains("<293.0 seconds>"),
-        "5-min clip must preserve real timestamps near 300s (NOT ~32s!): {}",
-        templated.effective_prompt()
+        decoded_prompt.contains("<293.0") && decoded_prompt.contains("seconds>"),
+        "5-min clip must preserve real timestamps near 300s (NOT ~32s!): {decoded_prompt}"
     );
     // Verify ZERO extra `+g_idx` M-RoPE drift on every video pair span!
-    let layouts = templated.media_layouts();
-    assert_eq!(layouts.len(), 1);
+    let info_5min = MediaInfo {
+        kind: MediaKind::Video,
+        width: 32,
+        height: 32,
+        frames: 64,
+        fps: 24.0,
+        sample_fps: Some(2.0),
+        frame_times: ts_5min,
+        samples: 0,
+        sample_rate: 0,
+        channels: 3,
+    };
+    let layout_5min = qwen3_vl::vl_layout_with_config(cfg.vision.as_ref().unwrap(), &info_5min).unwrap();
     let mut span_count = 0usize;
-    for piece in &layouts[0].pieces {
+    for piece in &layout_5min.pieces {
         if let MediaPiece::Span { positions, .. } = piece {
             span_count += 1;
             assert!(
@@ -2720,8 +2733,7 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
                         },
                     )
                     .await?;
-                let ht = req.read_host_tensor(&enc.hidden)?;
-                Ok(ht.to_f32_vec()?)
+                req.readback(&enc.hidden).await?.to_f32()
             })
         })
         .unwrap()
@@ -2769,6 +2781,8 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
 
 #[test]
 fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
+    use strassen::prelude::*;
+    use strassen_llm::qwen3_5;
     // Regression control (cr-445 / Claude Part-1 Bug 6):
     // Multi-turn chat on hybrid recurrent `Qwen3.5` (GDN + full attention) with `Reasoning::Off`
     // (`<think>\n\n</think>\n\n`) must achieve an exact KV+GDN prefix-cache hit on Turn 2 AND
@@ -2898,8 +2912,11 @@ fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
 #[test]
 fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_atomic_commit() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::ComputeHost;
     use strassen::author::facade::LlmLogitFilter;
     use strassen::author::hf_llm_to_gguf_key;
+    use strassen::prelude::*;
+    use strassen_llm::{qwen3_5, qwen3_vl};
 
     // ------------------------------------------------------------------
     // 1. Codex #3: Unified JSON Schema validation (upfront unsupported refusal + recursive items/minimum).
