@@ -259,6 +259,12 @@ pub fn qwen2_latent_noise_spec(
     .with_draw_order([0, 2, 1])
 }
 
+/// Extract ordered reference content digests from bound reference records for [`qwen2_latent_noise_spec`].
+#[inline]
+fn bound_ref_digests_from_refs(bound_refs: &[BoundReferenceRecord]) -> Vec<String> {
+    bound_refs.iter().map(|r| r.digest.clone()).collect()
+}
+
 /// RAII request-scoped cleanup guard removing temporary staged reference images from the warm
 /// [`ArtifactStore`] on EVERY completion path (normal completion, early error, or cancellation;
 /// `S3`) while leaving any explicitly exported artifacts untouched.
@@ -719,10 +725,10 @@ async fn run_qwen2_request<'a, 'r>(
         (env.native_te_drop_prefix, formatted_native.as_deref())
     {
         let te_spec = qwen_image_2_raw_encode(formatted, &env.media_handles, drop_prefix, 0);
-        req.encode_text("text_encoder", &te_spec).await?
+        req.encode_text("text_encoder", &te_spec).reusable().await?
     } else {
         let te_spec = qwen_image_2_encode(&env.prompt_text, &env.media_handles, None, 0, 0);
-        req.encode_text("text_encoder", &te_spec).await?
+        req.encode_text("text_encoder", &te_spec).reusable().await?
     };
     let te_ms = t_req0.elapsed().as_secs_f64() * 1000.0;
     let expected_ctx_dim = env.cfg.context_in_dim as usize;
@@ -962,14 +968,14 @@ pub struct QwenImage2Session {
     active_adapters: Vec<ActiveQwen2AdapterKey>,
     active_adapter_names: Vec<String>,
     active_pdd_plan: Option<PddPlan>,
-    active_pdd_heads: Option<HostTensor>,
     engine: Arc<Engine>,
 }
 
 impl QwenImage2Session {
-    /// Atomically replace the active adapter stack on `self.host` (`§1.5`): on any failure
-    /// (overlay validation, LoRA shape mismatch, GPU prebake failure), rolls back both the
-    /// adapter stack and any PDD output heads so the previously active adapters stay 100% intact!
+    /// Atomically replace the active adapter stack AND companion PDD output heads on `self.host`
+    /// (`§1.5`): both the PDD head slices and every adapter overlay are validated before any store
+    /// mutation, and on any failure (including a failed FIRST activation with no prior PDD heads)
+    /// adapters, PDD overrides, slot membership, and store revision roll back atomically!
     fn apply_adapter_stack_atomic(
         &mut self,
         requested_keys: Vec<ActiveQwen2AdapterKey>,
@@ -981,10 +987,6 @@ impl QwenImage2Session {
         let mut new_names: Vec<String> = Vec::with_capacity(new_stack.capacity());
 
         let (new_pdd_plan, new_pdd_heads) = if let Some((name, overlay)) = pdd_overlay {
-            self.host
-                .store()
-                .bind_dim0_slices(QWEN2_PDD_SLOT, "pdd_head", &overlay.heads)
-                .map_err(|e| ModelError::Weights(format!("bind PDD output heads failed: {e}")))?;
             new_names.push(name.clone());
             new_stack.push((
                 name,
@@ -1003,22 +1005,12 @@ impl QwenImage2Session {
             ));
         }
 
-        if let Err(err) = self.host.set_adapter_stack(new_stack) {
-            // `CheckpointWeightStore::set_adapter_stack` already rolled back all LoRA overlays.
-            // Also restore previous PDD heads if we rebound `QWEN2_PDD_SLOT` above.
-            if new_pdd_heads.is_some()
-                && let Some(ref prev_heads) = self.active_pdd_heads
-            {
-                let _ =
-                    self.host
-                        .store()
-                        .bind_dim0_slices(QWEN2_PDD_SLOT, "pdd_head", prev_heads);
-            }
-            return Err(err);
-        }
+        self.host.set_adapter_stack_with_dim0_slices(
+            new_stack,
+            Some((QWEN2_PDD_SLOT, "pdd_head", new_pdd_heads.as_ref())),
+        )?;
 
         self.active_pdd_plan = new_pdd_plan;
-        self.active_pdd_heads = new_pdd_heads;
         self.active_adapter_names = new_names;
         self.active_adapters = requested_keys;
         Ok(())
@@ -1277,7 +1269,7 @@ impl QwenImage2Plugin {
             0,
             Some(cfg.context_in_dim as usize),
         );
-        let bound_ref_digests: Vec<String> = bound_refs.iter().map(|r| r.digest.clone()).collect();
+        let bound_ref_digests = bound_ref_digests_from_refs(&bound_refs);
         let tap_enabled = ctx.tap_enabled();
         let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
         let in_c = cfg.packed_in_channels() as usize;
@@ -1583,7 +1575,6 @@ impl ModelPlugin for QwenImage2Plugin {
             active_adapters: Vec::new(),
             active_adapter_names: Vec::new(),
             active_pdd_plan: None,
-            active_pdd_heads: None,
             engine,
         }))
     }
@@ -1851,9 +1842,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
-    use strassen::SmArch;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+    use strassen::exec::WeightByteSource;
     use strassen::yield_gate::StepYieldGate;
+    use strassen::{SmArch, WeightResolver};
     use strassen_model::{InvokeMeta, LocalRunHarness, VRAM_CAP_BYTES_RESOURCE_KEY};
 
     use super::*;
@@ -1884,7 +1876,6 @@ mod tests {
             active_adapters: Vec::new(),
             active_adapter_names: Vec::new(),
             active_pdd_plan: None,
-            active_pdd_heads: None,
             engine,
         };
         (sess, store)
@@ -2241,5 +2232,193 @@ mod tests {
         sess.demote();
         assert_eq!(sess.host.resident_pinned_weight_count(), 0);
         assert_eq!(sess.host.resident_gpu_bytes(), 0);
+    }
+
+    /// Claude #4/#5 + Codex `AUDIT.md` #4: turbo PDD head overrides + adapter overlays + store
+    /// revision must commit and roll back atomically — including on a failed FIRST activation
+    /// when no prior PDD heads exist, on a failed replacement activation, on an invalid heads
+    /// tensor, and on deactivation back to base mode.
+    #[test]
+    fn turbo_pdd_heads_rollback_atomically_on_failed_first_and_replacement_activation() {
+        let (mut sess, store) = make_cpu_session_with_proj(None);
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let make_plan = |steps: usize| PddPlan {
+            steps,
+            sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+            heads_shape: [steps, 2, 2],
+        };
+        let make_heads = |val: f32| {
+            HostTensor::from_f32(&vec![val; 4 * 2 * 2], [4, 2, 2]).unwrap()
+        };
+        let pdd_key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "turbo_lora".into(),
+                sha256: sha.into(),
+                kind: "fun_acc_pdd",
+            }]
+        };
+
+        // 1. Failed FIRST activation (no prior PDD heads): valid heads + incompatible 8x8 LoRA.
+        //    Must leave store revision, overrides, slot table, active plan, and output untouched!
+        let rev0 = store.revision();
+        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        let bad_first = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(9.0),
+            lora: make_proj_lora("pdd_bad_first", 8, 8, 5.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("bad_first"),
+                Some(("turbo:bad_first".into(), bad_first)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.revision(),
+            rev0,
+            "failed first turbo activation must not bump store revision"
+        );
+        assert!(
+            store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err(),
+            "failed first turbo activation must not leave leaked PDD head overrides"
+        );
+        assert!(sess.active_pdd_plan.is_none());
+        assert!(sess.active_adapters.is_empty());
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // 2. Valid Turbo PDD A activation -> heads=2.0, LoRA A (+1.0).
+        let pdd_a = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(2.0),
+            lora: make_proj_lora("pdd_a", 4, 4, 1.0),
+        };
+        sess.apply_adapter_stack_atomic(
+            pdd_key("pdd_a"),
+            Some(("turbo:a".into(), pdd_a)),
+            Vec::new(),
+        )
+        .unwrap();
+        let rev_a = store.revision();
+        assert!(rev_a > rev0);
+        assert_eq!(sess.active_pdd_plan, Some(make_plan(4)));
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        let h0_a = store
+            .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
+            .unwrap();
+        let vals_a: Vec<f32> = h0_a
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals_a, vec![2.0; 4]);
+
+        // 3. Failed REPLACEMENT activation (Turbo PDD B: heads=9.0 + incompatible 8x8 LoRA) ->
+        //    must keep Turbo PDD A heads (2.0), revision, active plan, AND LoRA A output intact!
+        let pdd_b_bad = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(9.0),
+            lora: make_proj_lora("pdd_b_bad", 8, 8, 7.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("pdd_b_bad"),
+                Some(("turbo:b_bad".into(), pdd_b_bad)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(store.revision(), rev_a);
+        assert_eq!(sess.active_pdd_plan, Some(make_plan(4)));
+        assert_eq!(sess.active_adapters, pdd_key("pdd_a"));
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        let h0_after = store
+            .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
+            .unwrap();
+        let vals_after: Vec<f32> = h0_after
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            vals_after,
+            vec![2.0; 4],
+            "failed replacement must preserve previous PDD head weights"
+        );
+
+        // 4. Failed activation with invalid rank-1 heads tensor + valid LoRA B -> untouched A!
+        let pdd_bad_heads = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: HostTensor::from_f32(&[3.0; 4], [4]).unwrap(),
+            lora: make_proj_lora("pdd_good_lora", 4, 4, 3.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("bad_heads"),
+                Some(("turbo:bad_heads".into(), pdd_bad_heads)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(store.revision(), rev_a);
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+
+        // 5. Deactivate Turbo -> Base clears PDD overrides cleanly and restores identity output.
+        sess.apply_adapter_stack_atomic(Vec::new(), None, Vec::new())
+            .unwrap();
+        assert!(sess.active_pdd_plan.is_none());
+        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// Claude #5: verify the plugin's bound-reference digest wiring (`bound_ref_digests_from_refs`
+    /// -> `qwen2_latent_noise_spec` -> `Request::noise`) produces distinct initial noise for T2I,
+    /// 1-ref A, 1-ref B, and reversed 2-ref edits at the same seed while keeping identical inputs
+    /// bit-identical.
+    #[test]
+    fn plugin_wires_bound_ref_digests_into_request_noise() {
+        let (mut sess, _) = make_cpu_session_with_proj(None);
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let sample_noise = |sess: &mut QwenImage2Session,
+                            ctx: &mut RunCtx<'_>,
+                            refs: &[BoundReferenceRecord]|
+         -> Vec<f32> {
+            let digests = bound_ref_digests_from_refs(refs);
+            let spec = qwen2_latent_noise_spec(42, 8, 4, &digests);
+            sess.host
+                .run_request(ctx, 1, move |req| {
+                    Box::pin(async move {
+                        let t = req.noise(&spec)?;
+                        req.readback(&t).await
+                    })
+                })
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+
+        let ref_a = BoundReferenceRecord {
+            digest: "sha256:1111aaaa".into(),
+            role: "edit".into(),
+        };
+        let ref_b = BoundReferenceRecord {
+            digest: "sha256:2222bbbb".into(),
+            role: "reference".into(),
+        };
+
+        let n_t2i = sample_noise(&mut sess, &mut ctx, &[]);
+        let n_ref_a1 = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_a));
+        let n_ref_a2 = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_a));
+        let n_ref_b = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_b));
+        let n_ab = sample_noise(&mut sess, &mut ctx, &[ref_a.clone(), ref_b.clone()]);
+        let n_ba = sample_noise(&mut sess, &mut ctx, &[ref_b, ref_a]);
+
+        assert_eq!(n_ref_a1, n_ref_a2, "same bound ref digest must be bit-identical");
+        assert_ne!(n_t2i, n_ref_a1, "I2I noise must not collide with T2I noise at same seed");
+        assert_ne!(n_ref_a1, n_ref_b, "distinct refs must yield distinct noise at same seed");
+        assert_ne!(n_ab, n_ba, "reversing reference order must change noise stream");
     }
 }

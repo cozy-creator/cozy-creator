@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::HostTensor;
 use crate::author::llm::{CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
@@ -788,8 +789,18 @@ impl AuthorSession {
         &mut self,
         stack: Vec<(String, AdapterOverlay)>,
     ) -> AuthorResult<u64> {
-        let store = self.require_store("set_adapter_stack")?;
-        let res = store.set_adapter_stack(stack);
+        self.set_adapter_stack_with_dim0_slices(stack, None)
+    }
+
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
+    /// companion weight slot (`CheckpointWeightStore::set_adapter_stack_with_dim0_slices`).
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> AuthorResult<u64> {
+        let store = self.require_store("set_adapter_stack_with_dim0_slices")?;
+        let res = store.set_adapter_stack_with_dim0_slices(stack, slot_slices);
         self.rebind_weights(store);
         res
     }

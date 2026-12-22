@@ -1046,6 +1046,19 @@ impl HostAuthorSession {
             .map_err(map_author_error)
     }
 
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
+    /// companion slot (e.g. Fun-Acc PDD heads). Validation and rollback cover adapters, companion
+    /// slot overrides, and store revision together as one transaction.
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> Result<u64> {
+        self.session
+            .set_adapter_stack_with_dim0_slices(stack, slot_slices)
+            .map_err(map_author_error)
+    }
+
     /// Push or update a named adapter overlay on this session's weight store.
     pub fn push_adapter(
         &mut self,
