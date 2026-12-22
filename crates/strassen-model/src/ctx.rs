@@ -263,12 +263,16 @@ pub trait LoraLoader: Send + Sync {
 }
 
 /// Generic per-invoke host metadata attached to [`RunCtx::invoke_meta`] (active model variant
-/// name, optional software VRAM cap, and explicitly unbound per-invoke slot diagnostics).
+/// name, optional software VRAM cap, explicitly unbound per-invoke slot diagnostics, and live
+/// request/operation identity).
 #[derive(Debug, Clone, Default)]
 pub struct InvokeMeta {
     pub variant_name: String,
     pub vram_cap_bytes: Option<u64>,
     pub invoke_unbound: BTreeMap<String, (String, String)>,
+    pub request_id: Option<String>,
+    pub operation_package: Option<String>,
+    pub operation_name: Option<String>,
 }
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]

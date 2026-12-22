@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use strassen::author::facade::{SessionRequestHost, make_request};
+use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::pipeline::{compile_plan_for, decode_f32_slice, encode_f32_slice};
 use strassen::author::{
     AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointWeightStore, ChildDispatcher,
@@ -44,20 +44,25 @@ use strassen::prelude::{
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 
-struct NoopWake;
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
+struct ThreadWake(std::thread::Thread);
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::from(Arc::new(NoopWake));
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(fut);
     loop {
         if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
             return v;
         }
-        std::thread::yield_now();
+        std::thread::park();
     }
 }
 
@@ -773,29 +778,30 @@ fn check_4_resident_request_loop_spill_and_state(
     let mut host = SessionRequestHost::new(&mut session);
 
     // 4a. `[y, y]` alias refcount == 2 (charged once).
-    let (alias_h0, alias_b0, alias_b1) = {
-        let mut req = make_request(&mut host);
-        let refs = block_on(async {
+    with_request(&mut host, |req| {
+        block_on(async {
             let x = req
                 .import(HostTensor::from_f32(&det_f32(dim, 41, 1.0), [1, dim])?)
                 .await?;
-            req.compute_many(&x, |ops, v| {
-                let y = ops.linear("alias", v, dim)?;
-                Ok(vec![y, y])
-            })
-            .await
+            let _refs = req
+                .compute_many(&x, |ops, v| {
+                    let y = ops.linear("alias", v, dim)?;
+                    Ok(vec![y, y])
+                })
+                .await?;
+            Ok::<_, AuthorError>(())
         })
-        .map_err(|e| e.to_string())?;
-        (
-            refs[0].handle_id(),
-            refs[0].backing_id(),
-            refs[1].backing_id(),
-        )
-    };
-    let alias_dev = host
-        .device_tensor_id(alias_h0)
-        .ok_or("missing alias device handle")?
-        .clone();
+    })
+    .map_err(|e| e.to_string())?;
+    let alias_backings = host.last_graph_output_backings().to_vec();
+    if alias_backings.len() != 2 {
+        return Err(format!(
+            "expected 2 alias output backings, got {}",
+            alias_backings.len()
+        ));
+    }
+    let (alias_b0, alias_dev) = alias_backings[0].clone();
+    let alias_b1 = alias_backings[1].0;
     let alias_refcount = host
         .session()
         .tensor_store()
@@ -809,8 +815,7 @@ fn check_4_resident_request_loop_spill_and_state(
 
     // 4b. Multi-step `compute_many` (ref K/V `[k, v]`) + `req.sample` -> 0 B H2D & 0 B D2H!
     host.clear_run_io_history();
-    let (kv_h0, sample_hid) = {
-        let mut req = make_request(&mut host);
+    with_request(&mut host, |req| {
         block_on(async {
             let ref_in = req
                 .import(HostTensor::from_f32(&det_f32(dim, 42, 0.5), [1, dim])?)
@@ -826,7 +831,7 @@ fn check_4_resident_request_loop_spill_and_state(
                 .import(HostTensor::from_f32(&vec![1.0_f32; dim], [1, dim])?)
                 .await?;
             let sampler = Sampler::flow_euler(4)?;
-            let out = req
+            let _out = req
                 .sample(x0, sampler, &kv, |ops, x, _t, kv_vals| {
                     let h = ops.linear("step", x, dim)?;
                     ops.add(h, kv_vals[0])
@@ -843,10 +848,16 @@ fn check_4_resident_request_loop_spill_and_state(
                     ops.add(x, cond)
                 })
                 .await?;
-            Ok::<_, AuthorError>((kv[0].handle_id(), out.handle_id()))
+            Ok::<_, AuthorError>(())
         })
-        .map_err(|e| e.to_string())?
-    };
+    })
+    .map_err(|e| e.to_string())?;
+    let sample_dev = host
+        .last_graph_output_backings()
+        .first()
+        .ok_or("missing sample dev handle")?
+        .1
+        .clone();
     let sample_runs = host.run_io_history().len();
     let sample_h2d: u64 = host.run_io_history().iter().map(|&(h, _)| h).sum();
     let sample_d2h: u64 = host.run_io_history().iter().map(|&(_, d)| d).sum();
@@ -861,45 +872,46 @@ fn check_4_resident_request_loop_spill_and_state(
     host.clear_run_io_history();
     let (final_bytes_resident, version_after_abort) = {
         let sampler = Sampler::flow_euler(4).map_err(|e| e.to_string())?;
-        let mut req = make_request(&mut host);
-        block_on(async {
-            let r = req
-                .import(HostTensor::from_f32(&vec![0.25_f32; dim], [1, dim])?)
-                .await?;
-            let cond_kv = req
-                .compute_many(&r, |ops, v| {
-                    Ok(vec![
-                        ops.linear("ref_k", v, dim)?,
-                        ops.linear("ref_v", v, dim)?,
-                    ])
-                })
-                .await?;
-            let x0 = req
-                .import(HostTensor::from_f32(&vec![2.0_f32; dim], [1, dim])?)
-                .await?;
-            let mut state = req.state(x0).await?;
+        with_request(&mut host, |req| {
+            block_on(async {
+                let r = req
+                    .import(HostTensor::from_f32(&vec![0.25_f32; dim], [1, dim])?)
+                    .await?;
+                let cond_kv = req
+                    .compute_many(&r, |ops, v| {
+                        Ok(vec![
+                            ops.linear("ref_k", v, dim)?,
+                            ops.linear("ref_v", v, dim)?,
+                        ])
+                    })
+                    .await?;
+                let x0 = req
+                    .import(HostTensor::from_f32(&vec![2.0_f32; dim], [1, dim])?)
+                    .await?;
+                let mut state = req.state(x0).await?;
 
-            for step in sampler.steps() {
-                req.advance(&mut state, &cond_kv, |ops, lat, kv_vals| {
-                    let pred = ops.add(lat, kv_vals[1])?;
-                    sampler.step_op(ops, lat, pred, step)
-                })
-                .await?;
-            }
+                for step in sampler.steps() {
+                    req.advance(&mut state, &cond_kv, |ops, lat, kv_vals| {
+                        let pred = ops.add(lat, kv_vals[1])?;
+                        sampler.step_op(ops, lat, pred, step)
+                    })
+                    .await?;
+                }
 
-            let bad = req
-                .advance(&mut state, &(), |ops, lat, ()| ops.reshape(lat, [dim]))
-                .await;
-            if bad.is_ok() {
-                return Err(AuthorError::InvalidOp {
-                    op: "conformance_4c".into(),
-                    detail: "expected mismatched state shape advance to abort".into(),
-                });
-            }
-            let v_after = state.version();
-            let finished = state.finish();
-            let bytes = req.readback(&finished).await?.into_bytes();
-            Ok::<_, AuthorError>((bytes, v_after))
+                let bad = req
+                    .advance(&mut state, &(), |ops, lat, ()| ops.reshape(lat, [dim]))
+                    .await;
+                if bad.is_ok() {
+                    return Err(AuthorError::InvalidOp {
+                        op: "conformance_4c".into(),
+                        detail: "expected mismatched state shape advance to abort".into(),
+                    });
+                }
+                let v_after = state.version();
+                let finished = state.finish();
+                let bytes = req.readback(&finished).await?.into_bytes();
+                Ok::<_, AuthorError>((bytes, v_after))
+            })
         })
         .map_err(|e| e.to_string())?
     };
@@ -929,14 +941,7 @@ fn check_4_resident_request_loop_spill_and_state(
     }
 
     // 4d. Forced `spill_tensor` + transparent restore bit-exact vs resident.
-    let kv_dev = host
-        .device_tensor_id(kv_h0)
-        .ok_or("missing kv dev handle")?
-        .clone();
-    let sample_dev = host
-        .device_tensor_id(sample_hid)
-        .ok_or("missing sample dev handle")?
-        .clone();
+    let kv_dev = alias_dev.clone();
     let resident_before_spill = host
         .session_mut()
         .readback_tensor(&sample_dev)
@@ -1441,30 +1446,36 @@ fn check_8_async_spawn_permit_and_clean_teardown(
     let mut host = SessionRequestHost::new(&mut session)
         .with_child_dispatcher(disp)
         .with_wait_permit(hook);
-    let mut req = make_request(&mut host);
+    let img_handles: Vec<Image> = {
+        let mut store = host.artifact_store().lock().unwrap();
+        [10u8, 20, 30, 40]
+            .into_iter()
+            .map(|v| store.register_image_rgb8(1, 1, vec![v, v, v]).unwrap())
+            .collect()
+    };
 
     // Parent holds permit -> nested child MUST deadlock unless PermitReleaseGuard releases it!
     permit.acquire();
-    let outcomes = block_on(async {
-        let mut jobs = Children::from([
-            req.spawn(ECHO_IMAGE, Image::from_encoded("image/raw", 1, 1, vec![10])),
-            req.spawn(ECHO_IMAGE, Image::from_encoded("image/raw", 1, 1, vec![20])),
-            req.spawn(ECHO_IMAGE, Image::from_encoded("image/raw", 1, 1, vec![30])),
-            req.spawn(ECHO_IMAGE, Image::from_encoded("image/raw", 1, 1, vec![40])),
-        ]);
-        jobs.cancel_slot(1);
-        let mut seen = BTreeMap::new();
-        while let Some((slot, res)) = jobs.next_completed().await {
-            seen.insert(slot, res.is_ok());
-        }
-        seen
+    let (outcomes, parent_ok) = with_request(&mut host, |req| {
+        let outcomes = block_on(async {
+            let mut jobs = Children::from([
+                req.spawn(ECHO_IMAGE, img_handles[0].clone()),
+                req.spawn(ECHO_IMAGE, img_handles[1].clone()),
+                req.spawn(ECHO_IMAGE, img_handles[2].clone()),
+                req.spawn(ECHO_IMAGE, img_handles[3].clone()),
+            ]);
+            jobs.cancel_slot(1);
+            let mut seen = BTreeMap::new();
+            while let Some((slot, res)) = jobs.next_completed().await {
+                seen.insert(slot, res.is_ok());
+            }
+            seen
+        });
+        (outcomes, req.check_cancelled().is_ok())
     });
     let permit_held_after = *permit.held.lock().unwrap();
     let permit_releases = permit.releases.load(Ordering::Relaxed);
     permit.release();
-
-    let parent_ok = req.check_cancelled().is_ok();
-    drop(req);
     drop(host);
 
     if outcomes.get(&0) != Some(&true)
@@ -1607,7 +1618,9 @@ fn check_9_native_int8_fp8_nvfp4_linears(
             })
             .ok_or_else(|| format!("{enc} missing compute node"))?;
         if chosen != expected_kernel {
-            return Err(format!("{enc} planned {chosen}, expected {expected_kernel}"));
+            return Err(format!(
+                "{enc} planned {chosen}, expected {expected_kernel}"
+            ));
         }
         bind_cuda_plan(&g, &plan).map_err(|e| format!("{enc} bind failed: {e}"))?;
         bound_kernels.push(chosen.to_owned());

@@ -250,6 +250,12 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
         .map(|f| emit_resolve_staged_field(f, &crate_path))
         .collect();
 
+    // Trait-based runtime field schemas (`API-REVISION.md` A8).
+    let runtime_field_stmts: Vec<TokenStream> = fields
+        .iter()
+        .map(|f| emit_runtime_field_spec(f, &crate_path))
+        .collect();
+
     Ok(quote! {
         #[must_use = "every declared model input field must be consumed"]
         #[derive(Debug)]
@@ -286,6 +292,10 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
                 staged: &#crate_path::StagedInputs,
             ) -> ::core::result::Result<(), #crate_path::SchemaError> {
                 <Self as #crate_path::ModelInputs>::resolve_staged(self, staged)
+            }
+
+            fn flattened_runtime_fields() -> ::std::vec::Vec<#crate_path::RuntimeFieldSpec> {
+                <Self as #crate_path::ModelInputs>::runtime_fields()
             }
         }
 
@@ -361,6 +371,12 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
                     #( #into_fields_inits, )*
                 }
             }
+
+            fn runtime_fields() -> ::std::vec::Vec<#crate_path::RuntimeFieldSpec> {
+                let mut __fields = ::std::vec::Vec::new();
+                #( #runtime_field_stmts )*
+                __fields
+            }
         }
     })
 }
@@ -425,10 +441,11 @@ fn validate_schema(
             }
         } else if let Some((_, span)) = &f.args.staged_media
             && !f.classified.is_prompt()
+            && f.classified.leaf != LeafType::Other
         {
             return Err(syn::Error::new(
                 *span,
-                "`staged_media(...)` is only valid on `StagedMedia`, `Option<StagedMedia>`, `Vec<StagedMedia>`, or `PromptInput` fields",
+                "`staged_media(...)` is only valid on `StagedMedia`, `Option<StagedMedia>`, `Vec<StagedMedia>`, `PromptInput`, or `InputFieldSchema` prompt/media fields",
             ));
         }
 
@@ -441,7 +458,7 @@ fn validate_schema(
                         "integer field `range(...)` bounds must be integer literals",
                     ));
                 }
-            } else if !f.classified.is_float() {
+            } else if !f.classified.is_float() && f.classified.leaf != LeafType::Other {
                 return Err(syn::Error::new(
                     range.span,
                     "`range(...)` is only valid on numeric fields",
@@ -475,10 +492,11 @@ fn validate_schema(
         if let Some((_, span)) = &f.args.max_items
             && !f.classified.is_vec
             && !f.classified.is_prompt()
+            && f.classified.leaf != LeafType::Other
         {
             return Err(syn::Error::new(
                 *span,
-                "`max_items` is only valid on `Vec<T>`, `Option<Vec<T>>`, or `PromptInput` fields",
+                "`max_items` is only valid on `Vec<T>`, `Option<Vec<T>>`, `PromptInput`, or `InputFieldSchema` collection/prompt fields",
             ));
         }
     }
@@ -552,11 +570,15 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             constraints.push(quote! {
                 #crate_path::FieldConstraint::RangeF64 { min: #min_f, max: #max_f }
             });
-        } else {
-            let min_i = min.as_i64().expect("validated integer min");
-            let max_i = max.as_i64().expect("validated integer max");
+        } else if let (Some(min_i), Some(max_i)) = (min.as_i64(), max.as_i64()) {
             constraints.push(quote! {
                 #crate_path::FieldConstraint::RangeI64 { min: #min_i, max: #max_i }
+            });
+        } else {
+            let min_f = min.as_f64();
+            let max_f = max.as_f64();
+            constraints.push(quote! {
+                #crate_path::FieldConstraint::RangeF64 { min: #min_f, max: #max_f }
             });
         }
     }
@@ -883,8 +905,84 @@ fn emit_parse_wire_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStre
             #crate_path::__private::parse_opt_aspect_ratio(#name, __cozy_raw)?
         },
         _ => quote! {
-            #crate_path::__private::deserialize_field::<#ty>(#name, __cozy_raw)?
+            {
+                #[allow(unused_imports)]
+                use #crate_path::__private::{
+                    FallbackFieldSchema as _,
+                    SpecializedFieldSchema as _,
+                };
+                let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                    ::core::marker::PhantomData,
+                );
+                (&__probe).parse_wire(#name, __cozy_raw)?
+            }
         },
+    }
+}
+
+fn emit_runtime_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
+    let ty = &f.ty;
+    if f.args.flatten.is_some() {
+        return quote! {
+            __fields.extend(<#ty as #crate_path::FlattenInputs>::flattened_runtime_fields());
+        };
+    }
+    let name = &f.name;
+    let doc = &f.doc;
+    let aliases: Vec<&str> = f.args.aliases.iter().map(|(a, _)| a.as_str()).collect();
+    let required = !f.classified.is_option && f.args.default.is_none() && !f.args.omissible;
+    let default_val = if f.args.omissible {
+        quote! { ::core::option::Option::None }
+    } else {
+        emit_default_value(f, crate_path)
+    };
+    let advanced = f.args.advanced;
+    let hidden = f.args.hidden;
+    let type_json_override = match &f.args.type_json {
+        Some(raw) => quote! {
+            #crate_path::__private::serde_json::from_str::<#crate_path::__private::serde_json::Value>(#raw)
+                .ok()
+        },
+        None => quote! { ::core::option::Option::None },
+    };
+    let explicit_media = match f
+        .args
+        .staged_media
+        .as_ref()
+        .and_then(|(kinds, _)| kinds.first().copied())
+    {
+        Some(kind) => {
+            let kt = emit_media_kind(kind, crate_path);
+            quote! { ::core::option::Option::Some(#kt) }
+        }
+        None => quote! { ::core::option::Option::None },
+    };
+
+    quote! {
+        {
+            #[allow(unused_imports)]
+            use #crate_path::__private::{
+                FallbackFieldSchema as _,
+                SpecializedFieldSchema as _,
+            };
+            let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                ::core::marker::PhantomData,
+            );
+            let __default_opt: ::core::option::Option<#crate_path::DefaultValue> = #default_val;
+            __fields.push(#crate_path::RuntimeFieldSpec {
+                name: #name,
+                aliases: &[ #( #aliases ),* ],
+                doc: #doc,
+                type_json: #type_json_override.unwrap_or_else(|| (&__probe).field_type_json()),
+                required: #required,
+                default: __default_opt.map(|d| d.to_json()),
+                media_kind: #explicit_media.or_else(|| (&__probe).media_kind()),
+                is_prompt: (&__probe).is_prompt(),
+                is_list: (&__probe).is_list(),
+                advanced: #advanced,
+                hidden: #hidden,
+            });
+        }
     }
 }
 
@@ -1102,7 +1200,8 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
         }
     }
 
-    // 5. StagedMedia / PromptInput ref validation (defends against direct Rust construction too).
+    // 5. StagedMedia / PromptInput ref validation (defends against direct Rust construction too)
+    //    plus trait-based `InputFieldSchema::validate_field` for facade / custom types.
     if f.classified.is_staged_media() {
         let check = quote! {
             __val.validate_ref(#name)?;
@@ -1118,6 +1217,69 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
         } else {
             stmts.push(quote! {
                 self.#ident.validate_refs(#name)?;
+            });
+        }
+    } else if f.classified.leaf == LeafType::Other {
+        let ty = &f.ty;
+        stmts.push(quote! {
+            {
+                #[allow(unused_imports)]
+                use #crate_path::__private::{
+                    FallbackFieldSchema as _,
+                    SpecializedFieldSchema as _,
+                };
+                let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                    ::core::marker::PhantomData,
+                );
+                (&__probe).validate_wire(#name, &self.#ident)?;
+            }
+        });
+        if let Some(RangeSpec { min, max, .. }) = f.args.range {
+            if let (Some(min_i), Some(max_i)) = (min.as_i64(), max.as_i64()) {
+                stmts.push(quote! {
+                    {
+                        #[allow(unused_imports)]
+                        use #crate_path::__private::{
+                            FallbackFieldSchema as _,
+                            SpecializedFieldSchema as _,
+                        };
+                        let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                            ::core::marker::PhantomData,
+                        );
+                        (&__probe).check_range_i64_wire(#name, &self.#ident, #min_i, #max_i)?;
+                    }
+                });
+            } else {
+                let min_f = min.as_f64();
+                let max_f = max.as_f64();
+                stmts.push(quote! {
+                    {
+                        #[allow(unused_imports)]
+                        use #crate_path::__private::{
+                            FallbackFieldSchema as _,
+                            SpecializedFieldSchema as _,
+                        };
+                        let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                            ::core::marker::PhantomData,
+                        );
+                        (&__probe).check_range_f64_wire(#name, &self.#ident, #min_f, #max_f)?;
+                    }
+                });
+            }
+        }
+        if let Some((max_items, _)) = f.args.max_items {
+            stmts.push(quote! {
+                {
+                    #[allow(unused_imports)]
+                    use #crate_path::__private::{
+                        FallbackFieldSchema as _,
+                        SpecializedFieldSchema as _,
+                    };
+                    let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                        ::core::marker::PhantomData,
+                    );
+                    (&__probe).check_max_items_wire(#name, &self.#ident, #max_items)?;
+                }
             });
         }
     }
@@ -1246,6 +1408,39 @@ fn emit_resolve_staged_field(f: &ParsedField, crate_path: &TokenStream) -> Token
         } else {
             quote! {
                 self.#ident.resolve_staged(#name, &[ #( #kinds_tokens ),* ], staged)?;
+            }
+        };
+    }
+
+    if f.classified.leaf == LeafType::Other {
+        let ty = &f.ty;
+        let kinds_tokens: Vec<TokenStream> = match &f.args.staged_media {
+            Some((kinds, _)) => kinds
+                .iter()
+                .map(|&k| emit_media_kind(k, crate_path))
+                .collect(),
+            None => vec![
+                quote! { #crate_path::MediaKind::Image },
+                quote! { #crate_path::MediaKind::Video },
+                quote! { #crate_path::MediaKind::Audio },
+            ],
+        };
+        return quote! {
+            {
+                #[allow(unused_imports)]
+                use #crate_path::__private::{
+                    FallbackFieldSchema as _,
+                    SpecializedFieldSchema as _,
+                };
+                let __probe = #crate_path::__private::SchemaProbe::<#ty>(
+                    ::core::marker::PhantomData,
+                );
+                (&__probe).resolve_staged_wire(
+                    #name,
+                    &mut self.#ident,
+                    &[ #( #kinds_tokens ),* ],
+                    staged,
+                )?;
             }
         };
     }

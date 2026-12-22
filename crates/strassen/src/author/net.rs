@@ -49,6 +49,21 @@ pub enum AuthorError {
     InvalidShape { op: String, detail: String },
     #[error("invalid operation '{op}': {detail}")]
     InvalidOp { op: String, detail: String },
+    #[error("unsupported operation '{op}': {detail}")]
+    Unsupported { op: String, detail: String },
+    #[error("schema hash mismatch for '{op}': expected {expected:#018x}, actual {actual:#018x}")]
+    SchemaMismatch {
+        op: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("ambiguous slot '{role}': candidates {candidates:?}")]
+    AmbiguousSlot {
+        role: String,
+        candidates: Vec<String>,
+    },
+    #[error("missing lineage in '{op}': {detail}")]
+    MissingLineage { op: String, detail: String },
     #[error("graph recording error: {0}")]
     Graph(#[from] GraphError),
     #[error("execution planning error: {0}")]
@@ -59,6 +74,8 @@ pub enum AuthorError {
     Exec(#[from] ExecError),
     #[error("request cancelled")]
     Cancelled,
+    #[error("child operation {call_index} cancelled")]
+    ChildCancelled { call_index: u64 },
     #[error("child dispatch queue full (capacity {capacity})")]
     ChildQueueFull { capacity: usize },
     #[error("child dispatch error ({code}): {detail}")]
@@ -473,6 +490,7 @@ pub struct Ops<'p> {
     slot: String,
     prefix: String,
     precision: Option<PrecisionReq>,
+    adapter_subset: Option<Vec<String>>,
     _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
 }
 
@@ -554,6 +572,7 @@ impl<'p> Ops<'p> {
                 slot: default_slot.into(),
                 prefix: String::new(),
                 precision: None,
+                adapter_subset: None,
                 _invariant: PhantomData,
             };
             let input_vals: Vec<Value<'_>> = input_ids
@@ -589,8 +608,66 @@ impl<'p> Ops<'p> {
             slot: slot_name.to_owned(),
             prefix: String::new(),
             precision: self.precision,
+            adapter_subset: None,
             _invariant: PhantomData,
         })
+    }
+
+    /// Return a scoped [`Ops`] bound to `role` with an explicit per-calculation adapter subset
+    /// built via `req.adapter_set(role, names)?` (`API-REVISION.md` A9).
+    pub fn slot_with(
+        &self,
+        role: impl AsRef<str>,
+        set: &crate::author::needs::AdapterSet,
+    ) -> AuthorResult<Ops<'p>> {
+        let role_name = role.as_ref();
+        if set.role() != role_name {
+            return Err(AuthorError::InvalidOp {
+                op: "Ops::slot_with".into(),
+                detail: format!(
+                    "AdapterSet for role '{}' cannot be bound onto role '{role_name}'",
+                    set.role()
+                ),
+            });
+        }
+        if !self.sink.has_slot(role_name) {
+            return Err(AuthorError::UnknownSlot {
+                slot: role_name.to_owned(),
+            });
+        }
+        Ok(Ops {
+            sink: self.sink,
+            slot: role_name.to_owned(),
+            prefix: String::new(),
+            precision: self.precision,
+            adapter_subset: Some(set.names().to_vec()),
+            _invariant: PhantomData,
+        })
+    }
+
+    /// Inspect the logical [`TensorDesc`] (shape + logical dtype) of a bound weight in the
+    /// active slot & prefix, or `None` if absent (`API-REVISION.md` A8/A9).
+    pub fn weight_desc(&self, key: &str) -> Option<TensorDesc> {
+        let full = self.full_key(key);
+        let meta = self.sink.resolve_weight(&self.slot, &full).ok()?;
+        let shape = meta.shape?;
+        let dtype = match meta.encoding {
+            WeightEncoding::Bf16
+            | WeightEncoding::NvFp4
+            | WeightEncoding::GgmlQ8_0
+            | WeightEncoding::GgmlQ4K => DType::Bf16,
+            WeightEncoding::F16 => DType::Fp16,
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::Int8 => DType::I8,
+            WeightEncoding::Fp8 => DType::Fp8E4m3,
+        };
+        Some(TensorDesc::contiguous(shape, dtype))
+    }
+
+    /// Active per-calculation adapter subset bound via [`Self::slot_with`], if any.
+    #[inline]
+    pub fn active_adapter_subset(&self) -> Option<&[String]> {
+        self.adapter_subset.as_deref()
     }
 
     /// Return a child [`Ops`] with `name` appended to the dot-separated key prefix.
@@ -608,6 +685,7 @@ impl<'p> Ops<'p> {
             slot: self.slot.clone(),
             prefix: next_prefix,
             precision: self.precision,
+            adapter_subset: self.adapter_subset.clone(),
             _invariant: PhantomData,
         }
     }
@@ -620,6 +698,7 @@ impl<'p> Ops<'p> {
             slot: self.slot.clone(),
             prefix: self.prefix.clone(),
             precision: Some(req),
+            adapter_subset: self.adapter_subset.clone(),
             _invariant: PhantomData,
         }
     }

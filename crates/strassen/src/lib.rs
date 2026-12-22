@@ -45,15 +45,31 @@ pub use author::{
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;
+
+/// Hidden macro-support re-exports used exclusively by `#[entrypoint]` and `#[derive(ModelInputs)]`
+/// expansions so external packages compile with only `--extern strassen` and `use strassen::prelude::*;`.
+#[doc(hidden)]
+pub mod __private {
+    pub use cozy_plugin_spec;
+    pub use serde;
+    pub use serde_json;
+
+    pub use crate::author::registry::{
+        DispatchToken, FallbackInputDecode, FallbackOutputSchema, FallbackPayloadSchema,
+        InputDecodeProbe, KnownOutputSchema, ModelInputsInputDecode, ModelInputsPayloadSchema,
+        OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe, PrimitivePayloadSchema,
+        UnitInputDecode, fnv1a_entrypoint_hash,
+    };
+}
+
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BlockCostEntry, BoundExecOutput,
-    BoundOutputValue, CachedLoraWeightSource, CompiledPlan, CostProfileSource, CostProfileStore,
-    CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, DeviceTensorId, DeviceTensorStore,
-    EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding, ExecTarget, GpuCostProfile, GpuSkuKey,
-    GraphBuilder, H2dTransferKind, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder,
-    ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
-    StateSlot, StateSlotId, default_cost_profile_path, execute_plan_with_bindings,
+    BoundOutputValue, CachedLoraWeightSource, CompiledPlan, CostProfileSource, CudaExecBackend,
+    DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding,
+    ExecTarget, GpuCostProfile, GpuSkuKey, GraphBuilder, H2dTransferKind, HardwareBudget,
+    LiveBackendConfig, LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder,
+    ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchReport, StateSlot,
+    StateSlotId, default_cost_profile_path, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

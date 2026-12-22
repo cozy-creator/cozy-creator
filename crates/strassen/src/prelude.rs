@@ -1,15 +1,16 @@
-//! Narrow `cr-434` model-author prelude (`strassen::prelude`).
+//! Narrow `cr-434` / `cr-444` model-author prelude (`strassen::prelude`).
 //!
 //! Ordinary model packages import `use strassen::prelude::*;` and NEVER touch `Engine`,
-//! `CudaExecBackend`, `PlanLadder`, `HardwareBudget`, or raw CUDA/VMM internals.
+//! `CudaExecBackend`, `PlanLadder`, `HardwareBudget`, `DispatchToken`, `SessionRequestHost`,
+//! `with_request`, `ArtifactStore`, or raw CUDA/VMM internals.
 //!
-//! # Compile-Fail Author Boundary Proofs (`cr-434` §2, §6, §11; `22ad3025f:signatures.rs`)
+//! # Compile-Fail Author Boundary Proofs (`cr-434` §2, §6, §11; `cr-444` Spec #1)
 //!
 //! 1. `wrong_request` — cannot pass a [`Tensor`] from request `'b` into [`Request`] `'a`:
 //! ```compile_fail
 //! use strassen::prelude::*;
-//! async fn bad<'a, 'b>(r: &mut Request<'a>, x: Tensor<'b>) -> Result<Image> {
-//!     r.decode_image(&x).await
+//! async fn bad<'a, 'b>(r: &mut Request<'a>, x: Tensor<'b>) -> Result<HostTensor> {
+//!     r.readback(&x).await
 //! }
 //! ```
 //!
@@ -79,21 +80,56 @@
 //!     req.advance(&mut s, &c, |_, (v, _), _| Ok(v)).await
 //! }
 //! ```
+//!
+//! 11. `sealed_entrypoint_bypass` — `#[entrypoint]` emits NO public `<name>_invoke` bypass:
+//! ```compile_fail
+//! mod pkg {
+//!     use strassen::prelude::*;
+//!     #[entrypoint(package = "probe")]
+//!     async fn echo(_req: &mut Request<'_>, n: u32) -> Result<u32> {
+//!         Ok(n + 1)
+//!     }
+//! }
+//! async fn bypass(req: &mut strassen::prelude::Request<'_>) -> strassen::prelude::Result<u32> {
+//!     pkg::echo_invoke(req, 41).await
+//! }
+//! ```
+//!
+//! 12. `no_dispatch_token_in_prelude` — sealed host `DispatchToken` is NEVER exported in prelude:
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! fn forge(_token: DispatchToken) {}
+//! ```
 
 #![forbid(unsafe_code)]
 
 pub use cozy_inputs_derive::{ModelInputs, entrypoint};
 
-pub use crate::author::child::{CancelToken, Child, Children, Operation};
-pub use crate::author::facade::{
-    Bindings, Canvas, EntrypointDescriptor, Image, IntoNoiseSpec, Prompt, Request, Seed, State,
-    Steps, Tensor,
-};
+pub use crate::author::child::{CancelToken, Child, ChildEvent, ChildEvents, Children, Operation};
+pub use crate::author::facade::{Bindings, Request, Seed, State, Steps, Tensor};
 pub use crate::author::host_tensor::HostTensor;
-pub use crate::author::net::{AuthorError, AuthorResult, Ops, Value, WeightSlot};
+pub use crate::author::media::{
+    AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
+    Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode,
+    Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, TensorArtifact, TensorSpace,
+    Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+};
+pub use crate::author::needs::{
+    AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
+};
+pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Ops, Value, WeightSlot};
+pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
+pub use crate::author::pending::{Pending, PendingFuture};
+pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use crate::author::sampler::{Guidance, Sampler, SamplerKind, StepBranch, StepInfo};
-pub use crate::exec::graph::{DType, GateMode, Layout, NormKind, TensorDesc};
+pub use crate::author::text::{
+    Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template, TextEncode, TextMeta,
+    TokenKind,
+};
+pub use crate::author::tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
+pub use crate::exec::graph::{DType, GateMode, Layout, NormKind, PrecisionReq, TensorDesc};
+pub use crate::tokenizer::Tokenizer;
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;

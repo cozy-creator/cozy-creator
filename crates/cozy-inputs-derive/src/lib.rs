@@ -27,8 +27,9 @@ pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Declare a typed Strassen package entrypoint (`cr-434` §1 & §3), generating
-/// `pub const <NAME>: Operation<I, O>`, `<name>_descriptor()`, and `<name>_invoke(...)`.
+/// Declare a typed Strassen package entrypoint (`cr-434` §1 & §3, `cr-444` Spec #1,
+/// `API-REVISION.md` A8/A14/A18), generating `pub const <NAME>: Operation<I, O>`,
+/// `<name>_descriptor()`, and the host-sealed `<NAME>_REGISTRATION` (with NO public direct invoke).
 #[proc_macro_attribute]
 pub fn entrypoint(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = match entrypoint::EntrypointArgs::parse(attr) {

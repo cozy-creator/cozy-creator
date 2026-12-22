@@ -39,7 +39,9 @@ pub use crate::spec::{
     RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, ToolDeclSpec,
     WeightsOutputSpec, entrypoint_spec,
 };
-pub use crate::traits::{__private, FlattenInputs, ModelInputs};
+pub use crate::traits::{
+    __private, FlattenInputs, InputFieldSchema, ModelInputs, RuntimeFieldSpec,
+};
 pub use crate::types::{
     AspectRatio, CanvasInput, ImageFormat, MediaKind, PromptInput, PromptReference,
     ResolvedStagedMedia, StagedInputs, StagedMedia,

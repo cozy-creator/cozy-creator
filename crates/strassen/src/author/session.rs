@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
@@ -358,7 +357,7 @@ impl AuthorSession {
     }
 
     fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool)> {
-        if self.spec.cancel.load(Ordering::Acquire) {
+        if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         self.sync_store_if_mutated();

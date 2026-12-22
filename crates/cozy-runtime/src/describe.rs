@@ -22,7 +22,18 @@ fn entry(spec: &ModelSpec) -> Value {
 
 /// One JSON line describing every package `registry` serves, sorted by package id.
 pub(crate) fn document(registry: &PluginRegistry) -> String {
-    let packages: Vec<Value> = registry.packages().into_iter().map(entry).collect();
+    let mut packages: Vec<Value> = registry.packages().into_iter().map(entry).collect();
+    if !registry.operations().is_empty() {
+        let op_doc = registry.operations().describe_document_json();
+        if let Some(extra) = op_doc.get("packages").and_then(Value::as_array) {
+            packages.extend(extra.iter().cloned());
+        }
+        packages.sort_by(|a, b| {
+            let ka = a["interface"]["package"].as_str().unwrap_or("");
+            let kb = b["interface"]["package"].as_str().unwrap_or("");
+            ka.cmp(kb)
+        });
+    }
     json!({ "format": FORMAT, "packages": packages }).to_string()
 }
 

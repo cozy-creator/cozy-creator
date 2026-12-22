@@ -20,19 +20,26 @@ pub mod child;
 pub mod contract;
 pub mod facade;
 pub mod host_tensor;
+pub mod media;
+pub mod needs;
 pub mod net;
+pub mod noise;
+pub mod pending;
 pub mod pipeline;
+pub mod registry;
 pub mod rope;
 pub mod sampler;
 pub mod session;
+pub mod text;
+pub mod tile;
 pub mod tiling;
 pub mod weights;
 
 pub use crate::exec::graph::{GateMode, NormKind};
 pub use child::{
-    CancelToken, Child, ChildCompleter, ChildDispatcher, ChildFuture, ChildRawOutcome,
-    ChildWaitPermit, Children, NextCompleted, Operation, PendingChild, PermitReleaseGuard,
-    spawn_via_dispatcher,
+    CancelToken, Child, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents, ChildFuture,
+    ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted, Operation,
+    PendingChild, PermitReleaseGuard, spawn_via_dispatcher,
 };
 pub use contract::{
     ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
@@ -42,16 +49,31 @@ pub use contract::{
 pub use host_tensor::{
     HostTensor, decode_graph_outputs, validate_graph_inputs, validate_graph_inputs_map,
 };
+pub use media::{
+    AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
+    CallId, Canvas, Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels,
+    ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps,
+    TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+};
+pub use needs::{
+    AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
+};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Ops, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
 };
+pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
+pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
     DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec, StepInput,
     Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop,
     run_tiled_2d,
+};
+pub use registry::{
+    DispatchToken, EntrypointInvokeFn, EntrypointNeedsFn, MediaRoleSpec, OperationDescriptor,
+    OperationOutputKind, OperationRegistration, OperationRegistry,
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use sampler::{
@@ -60,6 +82,11 @@ pub use sampler::{
     log_snr, step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
 pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
+pub use text::{
+    Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template,
+    TextEncode, TextEncoderRole, TextMeta, TokenKind,
+};
+pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
     extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
