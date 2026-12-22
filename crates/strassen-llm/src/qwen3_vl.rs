@@ -1331,11 +1331,15 @@ pub fn forward<'g>(
     }
 
     let x = o.tap_layer("result_pre_norm", None, x);
-    let z = o.tap_layer(
-        "result_norm",
-        None,
-        o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,
-    );
+    let z = if o.has_weight("output_norm.weight") || p.needs_logits() {
+        o.tap_layer(
+            "result_norm",
+            None,
+            o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,
+        )
+    } else {
+        x
+    };
 
     // Headless encoders and nonterminal prefill chunks NEVER touch output-head weights!
     let logits = if p.needs_logits() {

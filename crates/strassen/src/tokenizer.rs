@@ -488,6 +488,106 @@ impl Tokenizer {
         Self::from_json_str(s)
     }
 
+    /// Construct a Qwen2/Qwen3/Qwen3-VL ByteLevel BPE [`Tokenizer`] directly from HuggingFace
+    /// `vocab.json` + `merges.txt` + optional `tokenizer_config.json` (used by checkpoints such as
+    /// MiniMax-H3's Qwen3-VL-32B that package `vocab.json` + `merges.txt` without `tokenizer.json`).
+    pub fn from_hf_vocab_and_merges(
+        vocab_json: &[u8],
+        merges_txt: &[u8],
+        tokenizer_config_json: Option<&[u8]>,
+    ) -> Result<Self> {
+        let vocab_str = std::str::from_utf8(vocab_json)
+            .map_err(|e| Error::Config(format!("vocab.json is not valid UTF-8: {e}")))?;
+        let vocab_val: Value = serde_json::from_str(vocab_str)?;
+        if !vocab_val.is_object() {
+            return Err(Error::Config("vocab.json root must be a JSON object".into()));
+        }
+
+        let merges_str = std::str::from_utf8(merges_txt)
+            .map_err(|e| Error::Config(format!("merges.txt is not valid UTF-8: {e}")))?;
+        let merges_arr: Vec<Value> = merges_str
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() || line.starts_with("#version:") {
+                    None
+                } else {
+                    Some(Value::String(line.to_owned()))
+                }
+            })
+            .collect();
+
+        let mut added_tokens: Vec<Value> = Vec::new();
+        if let Some(cfg_bytes) = tokenizer_config_json
+            && let Ok(cfg_str) = std::str::from_utf8(cfg_bytes)
+            && let Ok(cfg_val) = serde_json::from_str::<Value>(cfg_str)
+            && let Some(decoder) = cfg_val
+                .get("added_tokens_decoder")
+                .and_then(Value::as_object)
+        {
+            let mut entries: Vec<(u32, &serde_json::Map<String, Value>)> = decoder
+                .iter()
+                .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_object()?)))
+                .collect();
+            entries.sort_by_key(|&(id, _)| id);
+            for (id, entry) in entries {
+                let Some(content) = entry.get("content").and_then(Value::as_str) else {
+                    continue;
+                };
+                added_tokens.push(serde_json::json!({
+                    "id": id,
+                    "content": content,
+                    "single_word": entry.get("single_word").and_then(Value::as_bool).unwrap_or(false),
+                    "lstrip": entry.get("lstrip").and_then(Value::as_bool).unwrap_or(false),
+                    "rstrip": entry.get("rstrip").and_then(Value::as_bool).unwrap_or(false),
+                    "normalized": entry.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                    "special": entry.get("special").and_then(Value::as_bool).unwrap_or(true),
+                }));
+            }
+        }
+
+        let synthetic = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": added_tokens,
+            "normalizer": { "type": "NFC" },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": QWEN2_PRE_REGEX },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "vocab": vocab_val,
+                "merges": merges_arr
+            }
+        });
+
+        let tok = Self::from_json_value(&synthetic)?;
+        if let Some(cfg_bytes) = tokenizer_config_json {
+            tok.with_hf_tokenizer_config_json(cfg_bytes)
+        } else {
+            Ok(tok)
+        }
+    }
+
     /// Parse a HuggingFace `tokenizer.json` document from a JSON string.
     pub fn from_json_str(json_str: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(json_str)?;

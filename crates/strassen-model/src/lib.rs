@@ -20,6 +20,7 @@ pub mod diffusion;
 pub mod error;
 pub mod geometry;
 pub mod media;
+pub mod native_llm;
 pub mod oracle;
 pub mod output;
 pub mod plugin;
