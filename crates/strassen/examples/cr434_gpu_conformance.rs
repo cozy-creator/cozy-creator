@@ -853,7 +853,7 @@ fn verify_unsupported_encoded_checkpoint_refused(
                         Part {
                             role: "weight".into(),
                             dtype: CozyDtype::F4,
-                            shape: vec![64, 32],
+                            shape: vec![64, 64],
                             chunk: 0,
                             offset: 0,
                             length: 2048,

@@ -274,6 +274,21 @@ mod graph_lease_tests {
     use crate::v1::engine::GraphSlotTable;
 
     #[test]
+    fn zero_max_graph_slots_declines_cleanly_without_out_of_range_slot() {
+        let fp = GraphFingerprint([9, 8, 7, 6]);
+        let owner = Arc::new(());
+        let mut table = GraphSlotTable::new(0);
+        let err = table
+            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&owner), &[], &[])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exceeded Engine max_graph_slots (0)"),
+            "expected recoverable max_graph_slots(0) decline, got: {msg}"
+        );
+    }
+
+    #[test]
     fn replay_refuses_a_slot_evicted_and_reassigned_to_another_owner() {
         let fp = GraphFingerprint([1, 2, 3, 4]);
         let (ours, theirs) = (Arc::new(()), Arc::new(()));

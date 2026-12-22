@@ -721,7 +721,7 @@ pub(crate) struct GraphSlotTable {
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 impl GraphSlotTable {
     pub(crate) fn new(max_slots: usize) -> Self {
-        let cap = max_slots.max(1);
+        let cap = max_slots;
         Self { capacity: cap, tick: 0, next_gen: 1, free_slots: (0..cap).rev().collect(), slot_gens: vec![0; cap], entries: HashMap::with_capacity(cap), lru_evictions: 0, dead_reclaimed: 0 }
     }
 
