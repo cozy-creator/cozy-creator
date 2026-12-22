@@ -8455,7 +8455,7 @@ fn case_16_fp8_nvfp4_lora(
         )
         .map_err(|e| e.to_string())?;
         let mut backend = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
-        backend.bind_weight_source(Arc::clone(&nvfp4_store));
+        backend.bind_weight_source(Arc::clone(&nvfp4_store) as Arc<dyn WeightByteSource>);
         if !matches!(
             compile_plan_for(&nvfp4_graph, &backend, &default_budget(256 << 20)),
             Err(PlanError::KernelSelectionRefused { .. })
