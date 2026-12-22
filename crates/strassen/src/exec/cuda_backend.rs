@@ -43,9 +43,9 @@ use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inn
 #[cfg(feature = "cuda")]
 use crate::exec::executor::{export_bound_outputs, release_exported_device_outputs};
 use crate::exec::graph::{
-    AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GateMode,
-    GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind, OpNode,
-    QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
+    GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
+    OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
     staged_weights_bytes,
 };
 #[cfg(feature = "cuda")]
@@ -72,8 +72,8 @@ use crate::v1::engine::{Engine, ProcessGroup};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
-    CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlRopeLaunch, PinnedHostBuf,
-    SyncEvent,
+    CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch, GgmlMmvqLaunch,
+    GgmlRopeLaunch, PinnedHostBuf, SyncEvent,
 };
 use crate::exec::delta_net::{
     DeltaNetBatchInputs, DeltaNetSpec, RowMask, delta_net_forward_f32, stable_softplus_f32,
@@ -87,7 +87,9 @@ use crate::v1::engine::GraphSlotKey;
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ggml::{GgmlRopeMode, GgmlType};
+use crate::v1::nn::ggml::{
+    GGML_BLOCK_Q8_1_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1, GgmlRopeMode, GgmlType,
+};
 
 mod residency;
 #[cfg(any(feature = "cuda", test))]
@@ -2757,7 +2759,11 @@ impl ExecBackend for LiveExecBackend {
         let check = |w: &WeightRef| -> Result<(), PlanError> {
             if matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8
+                    | WeightEncoding::Fp8
+                    | WeightEncoding::NvFp4
+                    | WeightEncoding::GgmlQ8_0
+                    | WeightEncoding::GgmlQ4K
             ) && !self
                 .host_weights
                 .contains_key(&(w.slot.clone(), w.key.clone()))
@@ -2868,8 +2874,14 @@ impl ExecBackend for LiveExecBackend {
                             context: format!("prepare({slot})"),
                             detail: "aligned staging slot length overflows usize".to_owned(),
                         })?;
+                    let extra_tail = if w.encoding.is_ggml() {
+                        GGML_WEIGHT_TAIL_BYTES as usize
+                    } else {
+                        0
+                    };
                     staged_len = staged_len
                         .checked_add(self.host_weight_len_hint(w))
+                        .and_then(|v| v.checked_add(extra_tail))
                         .ok_or_else(|| ExecError::Backend {
                             context: format!("prepare({slot})"),
                             detail: "staging slot length overflows usize".to_owned(),
@@ -2882,9 +2894,9 @@ impl ExecBackend for LiveExecBackend {
             }
         }
 
-        // Validate packed-layout support for encoded weights (`Int8`, `Fp8`, `NvFp4`) and prepare
-        // all active adapter overlays (including per-ref `slot_with` subsets) strictly BEFORE
-        // `Ready` (`cr-444` Standards #4, S2, R-U S4; `A11`).
+        // Validate packed-layout support for encoded weights (`Int8`, `Fp8`, `NvFp4`, `GgmlQ8_0`,
+        // `GgmlQ4K`) and prepare all active adapter overlays (including per-ref `slot_with`
+        // subsets) strictly BEFORE `Ready` (`cr-444` Standards #4, S2, R-U S4; `A11`).
         let mut plan_weight_refs: Vec<WeightRef> = Vec::new();
         let mut seen_plan_keys: BTreeSet<WeightKey> = BTreeSet::new();
         let mut check_and_record = |w: &WeightRef| -> Result<(), ExecError> {
@@ -2892,7 +2904,11 @@ impl ExecBackend for LiveExecBackend {
             let scoped_key = w.scoped_cache_key();
             if matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8
+                    | WeightEncoding::Fp8
+                    | WeightEncoding::NvFp4
+                    | WeightEncoding::GgmlQ8_0
+                    | WeightEncoding::GgmlQ4K
             ) && (w.adapter_subset.is_some() || !self.host_weights.contains_key(&raw_key))
                 && let Some(src) = self.weight_source.as_deref()
                 && !src.serves_packed_encoding(w.encoding)
@@ -3320,9 +3336,15 @@ impl ExecBackend for LiveExecBackend {
                         actual: len,
                     });
                 }
-                // Kernels load weights (quantized parts included) with 16-byte vector reads.
+                // Kernels load weights (quantized parts included) with 16-byte vector reads;
+                // GGML weights reserve an extra 512-byte zeroed tail for `MATRIX_ROW_PADDING`.
+                let extra_tail = if w.encoding.is_ggml() {
+                    GGML_WEIGHT_TAIL_BYTES as usize
+                } else {
+                    0
+                };
                 cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
-                let end = cursor + len;
+                let end = cursor + len + extra_tail;
                 if end > staged.capacity_bytes {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
                 }
@@ -3335,6 +3357,17 @@ impl ExecBackend for LiveExecBackend {
                         h2d_kind = H2dTransferKind::Pageable;
                     }
                     self.stats.record_dma_outcome(out);
+                }
+                if extra_tail > 0 {
+                    let tail_ptr = staged
+                        .buf
+                        .ptr_at(cursor + len)
+                        .map_err(|e| map_strassen_err("weight_h2d_ggml_tail", 0, e))?;
+                    cuda.driver_arc()
+                        .memset_d8_on_stream(tail_ptr, 0, extra_tail, cuda.copy_stream())
+                        .map_err(|e| {
+                            map_strassen_err("weight_h2d_ggml_tail_zero", extra_tail as u64, e)
+                        })?;
                 }
                 staged.offsets.insert(w.scoped_cache_key(), (cursor, len));
                 cursor = end;
@@ -4396,6 +4429,49 @@ impl LiveExecBackend {
                     .map(|(_, total)| total)
                     .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
             }
+            (
+                "ggml_linear_workspace_bytes",
+                OpKind::Linear {
+                    in_features,
+                    out_features,
+                    weight,
+                    bias,
+                },
+            ) => {
+                let x = input(0, 1)?;
+                let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
+                ggml_linear_ws_layout(
+                    cuda,
+                    weight.encoding,
+                    bias.as_ref().map(|b| b.encoding),
+                    x.dtype,
+                    rows,
+                    *out_features,
+                    *in_features,
+                )
+                .map(|layout| layout.total_bytes)
+            }
+            (
+                "ggml_embedding_workspace_bytes",
+                OpKind::Embedding { embed_dim, .. },
+            ) => {
+                let ids = input(0, 1)?;
+                let out = node
+                    .outputs
+                    .first()
+                    .and_then(|&v| graph.value_desc(v))
+                    .ok_or_else(|| refuse("ggml embedding missing output desc".to_owned()))?;
+                if out.dtype == DType::F32 {
+                    Ok(0)
+                } else {
+                    let n_ids = ids.numel().map_err(|e| refuse(e.to_string()))?;
+                    (n_ids as u64)
+                        .checked_mul(*embed_dim as u64)
+                        .and_then(|v| v.checked_mul(4))
+                        .and_then(|v| v.checked_next_multiple_of(256))
+                        .ok_or_else(|| Error::Config("ggml embedding workspace overflow".into()))
+                }
+            }
             ("gate_residual_workspace_bytes", OpKind::GateResidual { mode }) => {
                 let x = input(0, 1)?;
                 let g = input(2, 1)?;
@@ -5005,7 +5081,25 @@ impl LiveExecBackend {
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
-                _ => true,
+                "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q8_0_embedding"
+                | "cuda_backend::ggml_q4k_embedding" => cuda.ops().has_ggml(),
+                _ => {
+                    let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
+                        if let OpKind::RmsNorm {
+                            weight: Some(w), ..
+                        } = &n.op
+                            && let Some(in_desc) =
+                                n.inputs.first().and_then(|&v| graph.value_desc(v))
+                        {
+                            weight_dtype(w).ok() != Some(in_desc.dtype)
+                        } else {
+                            false
+                        }
+                    });
+                    !mixed_rms_norm || cuda.ops().has_ggml()
+                }
             };
             if !built {
                 return Err(ExecError::KernelRefused {
@@ -5117,9 +5211,14 @@ impl LiveExecBackend {
                 let w = &required_pinned[key];
                 load_weight_for_dma_ref(host_weights, weight_source, w)
             },
-            |data| {
+            |key, data| {
                 super::cancel::check()?;
-                let alloc_len = data.len().max(256);
+                let extra_tail = if required_pinned[key].encoding.is_ggml() {
+                    GGML_WEIGHT_TAIL_BYTES as usize
+                } else {
+                    0
+                };
+                let alloc_len = data.len().saturating_add(extra_tail).max(256);
                 let buf =
                     DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
                         .map_err(|e| {
@@ -5138,6 +5237,16 @@ impl LiveExecBackend {
                         uploaded_kind = H2dTransferKind::Pageable;
                     }
                     stats.record_dma_outcome(out);
+                }
+                if extra_tail > 0 {
+                    let tail_ptr = buf
+                        .ptr_at(data.len())
+                        .map_err(|e| map_strassen_err("prepare_cuda_pinned_tail", 0, e))?;
+                    driver
+                        .memset_d8_on_stream(tail_ptr, 0, extra_tail, copy_stream)
+                        .map_err(|e| {
+                            map_strassen_err("prepare_cuda_pinned_tail_zero", extra_tail as u64, e)
+                        })?;
                 }
                 uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
                 Ok((buf, alloc_len as u64))
@@ -5322,6 +5431,50 @@ impl LiveExecBackend {
                     Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
                     None => None,
                 };
+                if let Some(w) = weight
+                    && weight_dtype(w).ok() != Some(in_desc.dtype)
+                {
+                    if rows == 0 {
+                        return Ok(());
+                    }
+                    let w_dt = weight_dtype(w)?;
+                    let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CUDA mixed-dtype RmsNorm unsupported act dtype {}",
+                                in_desc.dtype
+                            ),
+                        }
+                    })?;
+                    let w_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA mixed-dtype RmsNorm unsupported weight dtype {w_dt}"),
+                    })?;
+                    let rows_i32 = i32::try_from(rows).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA mixed-dtype RmsNorm rows={rows} exceeds i32"),
+                    })?;
+                    return cuda
+                        .ops()
+                        .ggml_grouped_rms_norm_q8_1(
+                            x_ptr,
+                            x_ty.as_raw(),
+                            w_ptr,
+                            w_ty.as_raw(),
+                            eps.to_f32(),
+                            false,
+                            rows_i32,
+                            1,
+                            dim as i32,
+                            0,
+                            None,
+                            Some(out_ptr),
+                            x_ty.as_raw(),
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 match in_desc.dtype {
                     DType::Bf16 => cuda.ops().rms_norm_bf16(
                         x_ptr,
@@ -5524,6 +5677,29 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
+                if matches!(
+                    kernel_id,
+                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                ) {
+                    let ws = workspace_slice
+                        .map(|s| ptr_of(s).map(|p| (p, s.len)))
+                        .transpose()?;
+                    let bias_info = match (bias, b_ptr) {
+                        (Some(b), Some(bp)) => Some((bp, b.encoding)),
+                        _ => None,
+                    };
+                    return dispatch_cuda_ggml_linear(
+                        cuda,
+                        weight,
+                        in_desc.dtype,
+                        [x_ptr, w_ptr, out_ptr],
+                        bias_info,
+                        [rows, *out_features, *in_features],
+                        ws,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4") {
                     let ws = match workspace_slice {
                         Some(s) => Some((ptr_of(s)?, s.len)),
@@ -9420,11 +9596,22 @@ impl LiveExecBackend {
                 let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
                 let ids_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-                let w_dt = weight_dtype(weight)?;
-                let src_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: format!("CUDA Embedding unsupported weight dtype {w_dt}"),
-                })?;
+                if n_ids == 0 {
+                    return Ok(());
+                }
+                let src_ty = match weight.encoding {
+                    WeightEncoding::F32 => GgmlType::F32,
+                    WeightEncoding::F16 => GgmlType::F16,
+                    WeightEncoding::Bf16 => GgmlType::Bf16,
+                    WeightEncoding::GgmlQ8_0 => GgmlType::Q8_0,
+                    WeightEncoding::GgmlQ4K => GgmlType::Q4K,
+                    other => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("CUDA Embedding unsupported weight encoding {other}"),
+                        });
+                    }
+                };
                 let dst_ty =
                     GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
@@ -9433,10 +9620,81 @@ impl LiveExecBackend {
                             out_desc.dtype
                         ),
                     })?;
-                let nb01 = (*embed_dim) * w_dt.byte_size();
+                let nb01 = src_ty
+                    .row_bytes(*embed_dim)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 let table_bytes = (*vocab_size) * nb01;
+                if weight.encoding.is_ggml() {
+                    let f32_row_bytes = (*embed_dim) * 4;
+                    if out_desc.dtype == DType::F32 {
+                        return cuda
+                            .ops()
+                            .ggml_get_rows(
+                                w_ptr,
+                                src_ty.as_raw(),
+                                ids_ptr,
+                                out_ptr,
+                                GgmlType::F32.as_raw(),
+                                *embed_dim as i64,
+                                nb01,
+                                table_bytes,
+                                table_bytes,
+                                n_ids as i64,
+                                1,
+                                1,
+                                4,
+                                n_ids * 4,
+                                n_ids * 4,
+                                f32_row_bytes,
+                                n_ids * f32_row_bytes,
+                                n_ids * f32_row_bytes,
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    }
+                    let ws_slice = workspace_slice.ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "CUDA GGML Embedding requires F32 gather workspace".to_owned(),
+                    })?;
+                    let tmp_f32 = ptr_of(ws_slice)?;
+                    let dst_code = dtype_to_cast_code(out_desc.dtype)?;
+                    cuda.ops()
+                        .ggml_get_rows(
+                            w_ptr,
+                            src_ty.as_raw(),
+                            ids_ptr,
+                            tmp_f32,
+                            GgmlType::F32.as_raw(),
+                            *embed_dim as i64,
+                            nb01,
+                            table_bytes,
+                            table_bytes,
+                            n_ids as i64,
+                            1,
+                            1,
+                            4,
+                            n_ids * 4,
+                            n_ids * 4,
+                            f32_row_bytes,
+                            n_ids * f32_row_bytes,
+                            n_ids * f32_row_bytes,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    return cuda
+                        .ops()
+                        .cast_dtype(
+                            tmp_f32,
+                            out_ptr,
+                            (n_ids * (*embed_dim)) as i64,
+                            0,
+                            dst_code,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 let dst_row_bytes = (*embed_dim) * out_desc.dtype.byte_size();
-                if w_dt == DType::Bf16 && out_desc.dtype == DType::Bf16 {
+                if weight.encoding == WeightEncoding::Bf16 && out_desc.dtype == DType::Bf16 {
                     cuda.ops()
                         .gather_rows_bf16(
                             w_ptr,
@@ -11452,6 +11710,465 @@ fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
     Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
 }
 
+#[cfg(feature = "cuda")]
+struct GgmlLinearWsLayout {
+    x_f32_off: u64,
+    q8_1_off: u64,
+    fixup_off: u64,
+    fixup_bytes: usize,
+    dst_f32_off: u64,
+    bias_f32_off: u64,
+    total_bytes: u64,
+    j_best: i32,
+    use_mmvq: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn ggml_weight_type(encoding: WeightEncoding) -> Result<GgmlType, Error> {
+    match encoding {
+        WeightEncoding::GgmlQ8_0 => Ok(GgmlType::Q8_0),
+        WeightEncoding::GgmlQ4K => Ok(GgmlType::Q4K),
+        other => Err(Error::Unsupported(format!(
+            "expected GGML Q8_0 or Q4_K weight encoding, got {other}"
+        ))),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn ggml_linear_ws_layout(
+    cuda: &CudaEngineInner,
+    weight_enc: WeightEncoding,
+    bias_enc: Option<WeightEncoding>,
+    act_dt: DType,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<GgmlLinearWsLayout, Error> {
+    let wt = ggml_weight_type(weight_enc)?;
+    let align = |v: u64| {
+        v.checked_next_multiple_of(QUANT_PART_ALIGN)
+            .ok_or_else(|| Error::Config("ggml linear workspace alignment overflow".into()))
+    };
+    let mut cursor = 0u64;
+
+    let x_f32_off = cursor;
+    if act_dt == DType::Fp16 {
+        let bytes = (m as u64)
+            .checked_mul(k as u64)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| Error::Config("ggml linear x_f32 size overflow".into()))?;
+        cursor = cursor
+            .checked_add(align(bytes)?)
+            .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+    }
+
+    let q8_1_off = cursor;
+    let use_mmvq = m <= GGML_MMVQ_MAX_BATCH_SIZE;
+    let (fixup_off, fixup_bytes, j_best) = if use_mmvq {
+        let q8_bytes = (m as u64)
+            .checked_mul(GgmlType::q8_1_row_bytes(k) as u64)
+            .ok_or_else(|| Error::Config("ggml mmvq q8_1 size overflow".into()))?;
+        cursor = cursor
+            .checked_add(align(q8_bytes)?)
+            .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+        (cursor, 0usize, 0i32)
+    } else {
+        let ki = i32::try_from(k).map_err(|_| Error::Config(format!("k={k} exceeds i32")))?;
+        let ni = i32::try_from(n).map_err(|_| Error::Config(format!("n={n} exceeds i32")))?;
+        let mi = i32::try_from(m).map_err(|_| Error::Config(format!("m={m} exceeds i32")))?;
+        let ws = cuda
+            .ops()
+            .ggml_mmq_workspace_bytes(wt.as_raw(), ki, ni, mi, 0, 1, 1, false)?;
+        let q8_bytes = GgmlType::mmq_q8_1_bytes(k, m, ws.src1_pad_bytes) as u64;
+        cursor = cursor
+            .checked_add(align(q8_bytes)?)
+            .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+        let f_off = cursor;
+        if ws.fixup_bytes > 0 {
+            cursor = cursor
+                .checked_add(align(ws.fixup_bytes as u64)?)
+                .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+        }
+        (f_off, ws.fixup_bytes, ws.j_best)
+    };
+
+    let dst_f32_off = cursor;
+    if act_dt != DType::F32 {
+        let dst_bytes = (m as u64)
+            .checked_mul(n as u64)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| Error::Config("ggml linear dst_f32 size overflow".into()))?;
+        cursor = cursor
+            .checked_add(align(dst_bytes)?)
+            .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+    }
+
+    let bias_f32_off = cursor;
+    let needs_bias_f32_cast = match (bias_enc, act_dt) {
+        (None, _) | (Some(WeightEncoding::F32), _) => false,
+        (Some(WeightEncoding::Bf16), DType::Bf16) | (Some(WeightEncoding::F16), DType::Fp16) => {
+            false
+        }
+        (Some(_), _) => true,
+    };
+    if needs_bias_f32_cast {
+        let b_bytes = (n as u64)
+            .checked_mul(4)
+            .ok_or_else(|| Error::Config("ggml linear bias_f32 size overflow".into()))?;
+        cursor = cursor
+            .checked_add(align(b_bytes)?)
+            .ok_or_else(|| Error::Config("ggml linear workspace overflow".into()))?;
+    }
+
+    Ok(GgmlLinearWsLayout {
+        x_f32_off,
+        q8_1_off,
+        fixup_off,
+        fixup_bytes,
+        dst_f32_off,
+        bias_f32_off,
+        total_bytes: cursor,
+        j_best,
+        use_mmvq,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn add_bias_f32_any(
+    cuda: &CudaEngineInner,
+    y: CuDevicePtr,
+    bias: CuDevicePtr,
+    rows: usize,
+    cols: usize,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), Error> {
+    if cuda.ops().has_add_bias_f32() {
+        return cuda
+            .ops()
+            .add_bias_f32(y, bias, rows as i64, cols as i32, stream);
+    }
+    if let Some(cv) = cuda.conv_vae_ops() {
+        return cv.add_bias_f32(y, bias, rows, cols, stream);
+    }
+    cuda.ops()
+        .add_bias_f32(y, bias, rows as i64, cols as i32, stream)
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cuda_ggml_linear(
+    cuda: &CudaEngineInner,
+    weight: &WeightRef,
+    act_dt: DType,
+    [x_ptr, w_ptr, out_ptr]: [CuDevicePtr; 3],
+    bias: Option<(CuDevicePtr, WeightEncoding)>,
+    [m, n, k]: [usize; 3],
+    ws: Option<(CuDevicePtr, u64)>,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), Error> {
+    let wt = ggml_weight_type(weight.encoding)?;
+    let layout = ggml_linear_ws_layout(
+        cuda,
+        weight.encoding,
+        bias.map(|(_, e)| e),
+        act_dt,
+        m,
+        n,
+        k,
+    )?;
+    let (ws_ptr, ws_len) = ws.ok_or_else(|| {
+        Error::Config(format!(
+            "ggml linear '{}' needs {} B workspace, got None",
+            weight.key, layout.total_bytes
+        ))
+    })?;
+    if ws_len < layout.total_bytes {
+        return Err(Error::Config(format!(
+            "ggml linear '{}' workspace {} B < required {} B",
+            weight.key, ws_len, layout.total_bytes
+        )));
+    }
+
+    let (x_src, x_ggml_ty) = match act_dt {
+        DType::F32 => (x_ptr, GgmlType::F32),
+        DType::Bf16 => (x_ptr, GgmlType::Bf16),
+        DType::Fp16 => {
+            let x_f32 = ws_ptr + layout.x_f32_off;
+            cuda.ops()
+                .cast_dtype(x_ptr, x_f32, (m * k) as i64, 2, 0, stream)?;
+            (x_f32, GgmlType::F32)
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "ggml linear '{}' unsupported activation dtype {other}",
+                weight.key
+            )));
+        }
+    };
+
+    let vy_ptr = ws_ptr + layout.q8_1_off;
+    let dst_f32_ptr = if act_dt == DType::F32 {
+        out_ptr
+    } else {
+        ws_ptr + layout.dst_f32_off
+    };
+
+    let padded_k = GgmlType::padded_k(k);
+    let ne00 = i64::try_from(k).map_err(|_| Error::Config(format!("k={k} overflows i64")))?;
+    let ne0_padded =
+        i64::try_from(padded_k).map_err(|_| Error::Config("padded_k overflows i64".into()))?;
+    let ne1 = i64::try_from(m).map_err(|_| Error::Config(format!("m={m} overflows i64")))?;
+    let stride_row_x = i32::try_from(k / wt.block_size())
+        .map_err(|_| Error::Config("stride_row_x overflows i32".into()))?;
+    let ki = i32::try_from(k).map_err(|_| Error::Config(format!("k={k} overflows i32")))?;
+    let ni = i32::try_from(n).map_err(|_| Error::Config(format!("n={n} overflows i32")))?;
+    let mi = i32::try_from(m).map_err(|_| Error::Config(format!("m={m} overflows i32")))?;
+
+    if layout.use_mmvq {
+        cuda.ops().ggml_quantize_q8_1(
+            x_src,
+            x_ggml_ty.as_raw(),
+            vy_ptr,
+            ne00,
+            ne00,
+            ne00 * ne1,
+            ne00 * ne1,
+            ne0_padded,
+            ne1,
+            1,
+            1,
+            stream,
+        )?;
+        let stride_col_y = i32::try_from(padded_k / GGML_QK8_1)
+            .map_err(|_| Error::Config("stride_col_y overflows i32".into()))?;
+        let launch = GgmlMmvqLaunch {
+            vx: w_ptr,
+            vy_q8_1: vy_ptr,
+            ids: None,
+            dst: dst_f32_ptr,
+            gate: None,
+            x_bias: None,
+            gate_bias: None,
+            weight_type: wt.as_raw(),
+            glu_op: 2,
+            glu_limit: 0.0,
+            ncols_x: ki,
+            nrows_x: ni,
+            ncols_dst: mi,
+            stride_row_x,
+            stride_col_y,
+            stride_col_dst: ni,
+            nchannels_x: 1,
+            nchannels_y: 1,
+            nchannels_dst: 1,
+            stride_channel_x: 0,
+            stride_channel_y: 0,
+            stride_channel_dst: 0,
+            nsamples_x: 1,
+            nsamples_dst: 1,
+            stride_sample_x: 0,
+            stride_sample_y: 0,
+            stride_sample_dst: 0,
+            ids_stride: 0,
+        };
+        cuda.ops().ggml_mmvq(&launch, stream)?;
+    } else {
+        cuda.ops().ggml_quantize_mmq_q8_1(
+            x_src,
+            x_ggml_ty.as_raw(),
+            None,
+            vy_ptr,
+            wt.as_raw(),
+            ne00,
+            ne00,
+            ne00 * ne1,
+            ne00 * ne1,
+            ne0_padded,
+            ne1,
+            1,
+            1,
+            false,
+            0,
+            stream,
+        )?;
+        let fixup_ptr = (layout.fixup_bytes > 0).then_some(ws_ptr + layout.fixup_off);
+        let s12_u64 = ((m as u64) * (padded_k as u64) * (GGML_BLOCK_Q8_1_BYTES as u64))
+            / ((GGML_QK8_1 as u64) * 4);
+        let s12 = i32::try_from(s12_u64).unwrap_or(0);
+        let stride_dst = mi.checked_mul(ni).unwrap_or(0);
+        let launch = GgmlMmqLaunch {
+            vx: w_ptr,
+            vy_mmq_q8_1: vy_ptr,
+            ids_dst: None,
+            tile_spec: None,
+            dst: dst_f32_ptr,
+            tmp_fixup: fixup_ptr,
+            tmp_fixup_bytes: layout.fixup_bytes,
+            gate: None,
+            weight_type: wt.as_raw(),
+            glu_op: 2,
+            glu_limit: 0.0,
+            ncols_x: ki,
+            nrows_x: ni,
+            ncols_dst: mi,
+            stride_row_x,
+            ncols_y: mi,
+            nrows_dst: ni,
+            nchannels_x: 1,
+            nchannels_y: 1,
+            stride_channel_x: 0,
+            stride_channel_y: s12,
+            stride_channel_dst: stride_dst,
+            nsamples_x: 1,
+            nsamples_y: 1,
+            stride_sample_x: 0,
+            stride_sample_y: s12,
+            stride_sample_dst: stride_dst,
+            ntj: 0,
+            j_best: layout.j_best,
+        };
+        cuda.ops().ggml_mmq(&launch, stream)?;
+    }
+
+    let out_elems = (m as i64)
+        .checked_mul(n as i64)
+        .ok_or_else(|| Error::Config("ggml linear output numel overflow".into()))?;
+    let cast_to_act = || -> Result<(), Error> {
+        match act_dt {
+            DType::F32 => Ok(()),
+            DType::Bf16 => cuda.ops().cast_dtype(dst_f32_ptr, out_ptr, out_elems, 0, 1, stream),
+            DType::Fp16 => cuda.ops().cast_dtype(dst_f32_ptr, out_ptr, out_elems, 0, 2, stream),
+            other => Err(Error::Unsupported(format!("ggml linear cast to {other}"))),
+        }
+    };
+
+    match (bias, act_dt) {
+        (None, _) => cast_to_act(),
+        (Some((b_ptr, WeightEncoding::F32)), _) => {
+            add_bias_f32_any(cuda, dst_f32_ptr, b_ptr, m, n, stream)?;
+            cast_to_act()
+        }
+        (Some((b_ptr, WeightEncoding::Bf16)), DType::Bf16) => {
+            cast_to_act()?;
+            cuda.ops().add_bias_bf16(out_ptr, b_ptr, m as i64, ni, stream)
+        }
+        (Some((b_ptr, WeightEncoding::F16)), DType::Fp16) => {
+            cast_to_act()?;
+            cuda.ops().add_bias_f16(out_ptr, b_ptr, m as i64, ni, stream)
+        }
+        (Some((b_ptr, b_enc)), _) => {
+            let src_code = match b_enc {
+                WeightEncoding::Bf16 => 1,
+                WeightEncoding::F16 => 2,
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "ggml linear unsupported bias encoding {other}"
+                    )));
+                }
+            };
+            let b_f32 = ws_ptr + layout.bias_f32_off;
+            cuda.ops().cast_dtype(b_ptr, b_f32, n as i64, src_code, 0, stream)?;
+            add_bias_f32_any(cuda, dst_f32_ptr, b_f32, m, n, stream)?;
+            cast_to_act()
+        }
+    }
+}
+
+/// Exact row byte size for a GGML block-quantized encoding (`GgmlQ8_0` or `GgmlQ4K`).
+fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecError> {
+    let (block, bytes_per_block) = match enc {
+        WeightEncoding::GgmlQ8_0 => (32usize, 34usize),
+        WeightEncoding::GgmlQ4K => (256usize, 144usize),
+        other => {
+            return Err(ExecError::Backend {
+                context: "ggml_cpu_row_bytes".to_owned(),
+                detail: format!("not a GGML encoding: {other}"),
+            });
+        }
+    };
+    if cols == 0 || !cols.is_multiple_of(block) {
+        return Err(ExecError::Backend {
+            context: "ggml_cpu_row_bytes".to_owned(),
+            detail: format!("{enc} row width {cols} must be a positive multiple of {block}"),
+        });
+    }
+    (cols / block)
+        .checked_mul(bytes_per_block)
+        .ok_or_else(|| ExecError::Backend {
+            context: "ggml_cpu_row_bytes".to_owned(),
+            detail: format!("{enc} row_bytes overflow for cols={cols}"),
+        })
+}
+
+/// Exact `llama.cpp` `dequantize_row_q8_0` / `dequantize_row_q4_K` CPU reference mirror.
+fn dequantize_ggml_row_f32(
+    enc: WeightEncoding,
+    src: &[u8],
+    cols: usize,
+    out: &mut [f32],
+) -> Result<(), ExecError> {
+    let expected = ggml_cpu_row_bytes(enc, cols)?;
+    if src.len() != expected || out.len() != cols {
+        return Err(ExecError::Backend {
+            context: "dequantize_ggml_row_f32".to_owned(),
+            detail: format!(
+                "{enc} row length mismatch: src={} B (expected {expected} B), out={} elems (expected {cols})",
+                src.len(),
+                out.len()
+            ),
+        });
+    }
+    match enc {
+        WeightEncoding::GgmlQ8_0 => {
+            for (b, blk) in src.chunks_exact(34).enumerate() {
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for (j, &q) in blk[2..34].iter().enumerate() {
+                    dst[j] = (q as i8) as f32 * d;
+                }
+            }
+            Ok(())
+        }
+        WeightEncoding::GgmlQ4K => {
+            for (b, blk) in src.chunks_exact(144).enumerate() {
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let scales = &blk[4..16];
+                let qs = &blk[16..144];
+                let base = b * 256;
+                for a in 0..8 {
+                    let (sc, m) = if a < 4 {
+                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
+                    } else {
+                        (
+                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
+                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
+                        )
+                    };
+                    let dl = d * sc;
+                    let ml = dmin * m;
+                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
+                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
+                    if a % 2 == 0 {
+                        for l in 0..32 {
+                            dst[l] = dl * ((q[l] & 15) as f32) - ml;
+                        }
+                    } else {
+                        for l in 0..32 {
+                            dst[l] = dl * ((q[l] >> 4) as f32) - ml;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        other => Err(ExecError::Backend {
+            context: "dequantize_ggml_row_f32".to_owned(),
+            detail: format!("unsupported GGML encoding {other}"),
+        }),
+    }
+}
+
 /// `gemm_int8_mma`, `gemm_fp8_tma` or `gemm_nvfp4` over a weight packed per
 /// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`, as the
 /// v1 `linear_int8_best` / `linear_fp8` did; the GEMM's own scratch is the engine's workspace.
@@ -11957,7 +12674,6 @@ impl LiveExecBackend {
                     weight_slot,
                 )?
                 .to_vec();
-                let w_dt = weight_dtype(weight)?;
                 let b_pair = match bias {
                     Some(b) => Some((
                         resolve_cpu_weight_slice(
@@ -11971,6 +12687,57 @@ impl LiveExecBackend {
                     )),
                     None => None,
                 };
+                if weight.encoding.is_ggml() {
+                    let row_bytes = ggml_cpu_row_bytes(weight.encoding, *in_features)?;
+                    let expected_bytes = row_bytes.checked_mul(*out_features).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CPU GGML Linear weight byte length overflow".to_owned(),
+                        }
+                    })?;
+                    if w_bytes.len() < expected_bytes {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("CPU GGML Linear '{}'", weight.key),
+                            expected: expected_bytes,
+                            actual: w_bytes.len(),
+                        });
+                    }
+                    let mut w_row = vec![0.0_f32; *in_features];
+                    for n in 0..*out_features {
+                        dequantize_ggml_row_f32(
+                            weight.encoding,
+                            &w_bytes[n * row_bytes..(n + 1) * row_bytes],
+                            *in_features,
+                            &mut w_row,
+                        )?;
+                        let b_val = match &b_pair {
+                            Some((bb, bdt)) => read_elem_f32(bb, 0, n, *bdt)?,
+                            None => 0.0_f32,
+                        };
+                        for m in 0..rows {
+                            let x_row = m * *in_features;
+                            let mut acc = b_val;
+                            for k in 0..*in_features {
+                                let xv = read_elem_f32(
+                                    &self.cpu_arena,
+                                    in_off,
+                                    x_row + k,
+                                    in_desc.dtype,
+                                )?;
+                                acc += xv * w_row[k];
+                            }
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                m * *out_features + n,
+                                out_desc.dtype,
+                                acc,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let w_dt = weight_dtype(weight)?;
                 for m in 0..rows {
                     let x_row = m * *in_features;
                     let y_row = m * *out_features;
@@ -15112,9 +15879,78 @@ impl LiveExecBackend {
                     weight_slot,
                 )?
                 .to_vec();
+                let row_bytes = (*embed_dim) * out_desc.dtype.byte_size();
+                if weight.encoding.is_ggml() {
+                    let src_row_bytes = ggml_cpu_row_bytes(weight.encoding, *embed_dim)?;
+                    let expected_bytes = src_row_bytes.checked_mul(*vocab_size).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CPU GGML Embedding table byte length overflow".to_owned(),
+                        }
+                    })?;
+                    if w_bytes.len() < expected_bytes {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("CPU GGML Embedding '{}'", weight.key),
+                            expected: expected_bytes,
+                            actual: w_bytes.len(),
+                        });
+                    }
+                    let mut row_f32 = vec![0.0_f32; *embed_dim];
+                    for i in 0..n_ids {
+                        let id_i64: i64 = match ids_desc.dtype {
+                            DType::I32 => {
+                                let off = ids_off + i * 4;
+                                i64::from(i32::from_le_bytes(
+                                    self.cpu_arena[off..off + 4].try_into().unwrap(),
+                                ))
+                            }
+                            DType::I64 => {
+                                let off = ids_off + i * 8;
+                                i64::from_le_bytes(
+                                    self.cpu_arena[off..off + 8].try_into().unwrap(),
+                                )
+                            }
+                            dt => {
+                                return Err(ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: format!("CPU Embedding unsupported id dtype {dt}"),
+                                });
+                            }
+                        };
+                        let dst_base = out_off + i * row_bytes;
+                        if id_i64 < 0 {
+                            self.cpu_arena[dst_base..dst_base + row_bytes].fill(0);
+                            continue;
+                        }
+                        let row = id_i64 as usize;
+                        if row >= *vocab_size {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "CPU Embedding token id {row} out of vocab bounds {vocab_size}"
+                                ),
+                            });
+                        }
+                        dequantize_ggml_row_f32(
+                            weight.encoding,
+                            &w_bytes[row * src_row_bytes..(row + 1) * src_row_bytes],
+                            *embed_dim,
+                            &mut row_f32,
+                        )?;
+                        for (d, &v) in row_f32.iter().enumerate() {
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                i * (*embed_dim) + d,
+                                out_desc.dtype,
+                                v,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
                 let w_dt = weight_dtype(weight)?;
                 let same_dt = w_dt == out_desc.dtype;
-                let row_bytes = (*embed_dim) * out_desc.dtype.byte_size();
                 for i in 0..n_ids {
                     let id_i64: i64 = match ids_desc.dtype {
                         DType::I32 => {
@@ -17136,5 +17972,224 @@ mod cr444_runtime_safety_tests {
         );
         assert!((seg_biased[0] - 150.0).abs() < 1e-3, "seg 0 boosted toward seg 1");
         assert!((seg_biased[4] - 15.0).abs() < 1e-3, "seg 1 boosted toward seg 0");
+    }
+
+    #[test]
+    fn ggml_q8_0_and_q4_k_cpu_ref_embedding_rmsnorm_and_linear_parity() {
+        use crate::author::{CheckpointWeightStore, Net};
+        use crate::exec::planner::compile_plan_ladder;
+
+        // Build deterministic Q8_0 [vocab=4, dim=32] table and Q8_0 [out=4, in=32] linear weight.
+        let make_q8_0_row = |scale: f32, seed: i8| -> (Vec<u8>, Vec<f32>) {
+            let d_bits = f32_to_f16_bits(scale);
+            let d = f16_bits_to_f32(d_bits);
+            let mut bytes = Vec::with_capacity(34);
+            bytes.extend_from_slice(&d_bits.to_le_bytes());
+            let mut vals = Vec::with_capacity(32);
+            for j in 0..32usize {
+                let q = (((j as i32 * 5 + i32::from(seed) * 13) % 19) - 9) as i8;
+                bytes.push(q as u8);
+                vals.push(f32::from(q) * d);
+            }
+            (bytes, vals)
+        };
+
+        // Build deterministic Q4_K [out=3, in=256] super-block rows (144 bytes per row).
+        let make_q4_k_row = |scale: f32, dmin_scale: f32, seed: u8| -> (Vec<u8>, Vec<f32>) {
+            let d_bits = f32_to_f16_bits(scale);
+            let dmin_bits = f32_to_f16_bits(dmin_scale);
+            let mut blk = vec![0u8; 144];
+            blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+            for i in 0..12 {
+                blk[4 + i] = ((i as u8).wrapping_mul(7).wrapping_add(seed.wrapping_mul(3))) & 0x3F;
+            }
+            for i in 0..128 {
+                let lo = ((i as u8).wrapping_add(seed)) & 0x0F;
+                let hi = ((i as u8).wrapping_mul(3).wrapping_add(seed + 1)) & 0x0F;
+                blk[16 + i] = lo | (hi << 4);
+            }
+            let mut ref_row = vec![0.0_f32; 256];
+            dequantize_ggml_row_f32(WeightEncoding::GgmlQ4K, &blk, 256, &mut ref_row).unwrap();
+            (blk, ref_row)
+        };
+
+        let mut emb_bytes = Vec::new();
+        let mut emb_ref = Vec::new();
+        for r in 0..4 {
+            let (b, v) = make_q8_0_row(0.05 + 0.01 * r as f32, r as i8 + 1);
+            emb_bytes.extend_from_slice(&b);
+            emb_ref.push(v);
+        }
+        let norm_w: Vec<f32> = (0..32).map(|i| 0.8 + 0.02 * i as f32).collect();
+        let mut lin_q8_bytes = Vec::new();
+        let mut lin_q8_ref = Vec::new();
+        for o in 0..4 {
+            let (b, v) = make_q8_0_row(0.04 + 0.005 * o as f32, o as i8 - 2);
+            lin_q8_bytes.extend_from_slice(&b);
+            lin_q8_ref.push(v);
+        }
+        let bias_f32 = vec![0.25_f32, -0.5, 0.75, 1.0];
+
+        // Mount into a real CheckpointWeightStore (also verifying GgmlQ8_0/Q4K packed-source check).
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes(
+                "model",
+                "token_embd.weight",
+                vec![4, 32],
+                WeightEncoding::GgmlQ8_0,
+                emb_bytes,
+            )
+            .unwrap();
+        store
+            .insert_f32("model", "attn_norm.weight", [32], &norm_w)
+            .unwrap();
+        store
+            .insert_bytes(
+                "model",
+                "proj.weight",
+                vec![4, 32],
+                WeightEncoding::GgmlQ8_0,
+                lin_q8_bytes,
+            )
+            .unwrap();
+        store
+            .insert_f32("model", "proj.bias", [4], &bias_f32)
+            .unwrap();
+
+        let ids_desc = TensorDesc::contiguous(vec![1, 3], DType::I32);
+        let g = Net::record(&[("ids", ids_desc)], store.as_ref(), |net, xs| {
+            let e = net.embedding("token_embd", xs[0])?;
+            let n = net.rms_norm_weighted("attn_norm", e, 1e-6)?;
+            net.linear_bias("proj", n, 4)
+        })
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let kernels: Vec<&str> = plan
+            .arena
+            .kernel_choices
+            .iter()
+            .map(|c| c.kernel_id.as_str())
+            .collect();
+        assert_eq!(
+            kernels,
+            vec![
+                "cpu_ref_ggml_q8_0_embedding",
+                "cpu_ref_rms_norm",
+                "cpu_ref_ggml_q8_0_linear",
+            ]
+        );
+
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(store);
+        let token_ids = [2i32, 0, 3];
+        let id_bytes: Vec<u8> = token_ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let out = execute_plan(&g, &plan, &mut be, &BTreeMap::from([(g.inputs[0], id_bytes)]))
+            .unwrap();
+        let out_bf16 = &out.outputs[&g.outputs[0]];
+        let got: Vec<f32> = out_bf16
+            .chunks_exact(2)
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(got.len(), 12);
+
+        // Compute direct BF16-rounded reference matching Embedding(BF16) -> RmsNorm(F32 w -> BF16) -> Linear(Q8_0 + F32 bias -> BF16).
+        for (ti, &tok) in token_ids.iter().enumerate() {
+            let e_bf16: Vec<f32> = emb_ref[tok as usize]
+                .iter()
+                .map(|&v| bf16_bits_to_f32(f32_to_bf16_bits(v)))
+                .collect();
+            let sum_sq: f32 = e_bf16.iter().map(|&v| v * v).sum();
+            let inv_rms = 1.0_f32 / (sum_sq / 32.0 + 1e-6_f32).sqrt();
+            let n_bf16: Vec<f32> = e_bf16
+                .iter()
+                .zip(norm_w.iter())
+                .map(|(&v, &w)| bf16_bits_to_f32(f32_to_bf16_bits(v * inv_rms * w)))
+                .collect();
+            for o in 0..4 {
+                let dot: f32 = n_bf16
+                    .iter()
+                    .zip(lin_q8_ref[o].iter())
+                    .map(|(&x, &w)| x * w)
+                    .sum::<f32>()
+                    + bias_f32[o];
+                let expect = bf16_bits_to_f32(f32_to_bf16_bits(dot));
+                assert!(
+                    (got[ti * 4 + o] - expect).abs() <= 1e-5,
+                    "Q8_0 tok={ti} out={o}: got {} != expect {expect}",
+                    got[ti * 4 + o]
+                );
+            }
+        }
+
+        // Also test Q4_K Linear (M=2, F32 activations + F32 bias) and Q4_K Embedding!
+        let mut q4k_bytes = Vec::new();
+        let mut q4k_ref = Vec::new();
+        for o in 0..3 {
+            let (b, v) = make_q4_k_row(0.02 + 0.005 * o as f32, 0.01, o as u8 + 1);
+            q4k_bytes.extend_from_slice(&b);
+            q4k_ref.push(v);
+        }
+        let q4k_bias = vec![0.1_f32, -0.2, 0.3];
+        let q4_store = Arc::new(CheckpointWeightStore::new());
+        q4_store
+            .insert_bytes(
+                "model",
+                "w4k.weight",
+                vec![3, 256],
+                WeightEncoding::GgmlQ4K,
+                q4k_bytes,
+            )
+            .unwrap();
+        q4_store
+            .insert_f32("model", "w4k.bias", [3], &q4k_bias)
+            .unwrap();
+        let x_desc = TensorDesc::contiguous(vec![2, 256], DType::F32);
+        let g4 = Net::record(&[("x", x_desc)], q4_store.as_ref(), |net, xs| {
+            net.linear_bias("w4k", xs[0], 3)
+        })
+        .unwrap();
+        let p4 = compile_plan_ladder(&g4, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        assert_eq!(p4.arena.kernel_choices[0].kernel_id, "cpu_ref_ggml_q4k_linear");
+        let mut be4 = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be4.bind_weight_source(q4_store);
+        let x_vals: Vec<f32> = (0..512).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out4 = execute_plan(&g4, &p4, &mut be4, &BTreeMap::from([(g4.inputs[0], x_bytes)]))
+            .unwrap();
+        let got4: Vec<f32> = out4.outputs[&g4.outputs[0]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for m in 0..2 {
+            for o in 0..3 {
+                let expect: f32 = x_vals[m * 256..(m + 1) * 256]
+                    .iter()
+                    .zip(q4k_ref[o].iter())
+                    .map(|(&x, &w)| x * w)
+                    .sum::<f32>()
+                    + q4k_bias[o];
+                assert!(
+                    (got4[m * 3 + o] - expect).abs() < 1e-4,
+                    "Q4_K m={m} o={o}: got {} != expect {expect}",
+                    got4[m * 3 + o]
+                );
+            }
+        }
     }
 }

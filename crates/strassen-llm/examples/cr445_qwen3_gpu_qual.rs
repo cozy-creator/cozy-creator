@@ -34,8 +34,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde::Serialize;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AuthorError, AuthorSession, CheckpointMount, CheckpointWeightStore, OperationId, RequestSpec,
-    SafetensorsMountOptions, WeightResolver,
+    AuthorError, AuthorSession, CheckpointMount, CheckpointWeightStore, GgufMetadata,
+    GgufMountOptions, OperationId, RequestSpec, SafetensorsMountOptions, WeightResolver,
 };
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
@@ -478,6 +478,7 @@ mod user_pkg {
 #[derive(Debug, Clone)]
 enum CheckpointCliSource {
     HfDir(PathBuf),
+    GgufFile(PathBuf),
     TensorFs {
         store_path: PathBuf,
         checkpoint: String,
@@ -504,7 +505,7 @@ struct CliArgs {
 fn print_usage() {
     eprintln!(
         "Usage: cr445_qwen3_gpu_qual \\\n\
-         \t(--checkpoint-dir <dir> | --tensorfs-store <path> --checkpoint <digest-or-ref> --component <name>) \\\n\
+         \t(--checkpoint-dir <dir> | --gguf-file <path> | --tensorfs-store <path> --checkpoint <digest-or-ref> --component <name>) \\\n\
          \t[--strip-lm-head] [--cuda] [--vram-cap-gib <f64>] \\\n\
          \t[--out-json <path>] [--dump-dir <dir>] \\\n\
          \t[--prompt <str>] [--chat-prompt <str>] [--system-prompt <str>] \\\n\
@@ -515,6 +516,7 @@ fn print_usage() {
 fn parse_cli() -> Result<CliArgs, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut checkpoint_dir: Option<PathBuf> = None;
+    let mut gguf_file: Option<PathBuf> = None;
     let mut tensorfs_store: Option<PathBuf> = None;
     let mut checkpoint_ref: Option<String> = None;
     let mut component: Option<String> = None;
@@ -547,6 +549,10 @@ fn parse_cli() -> Result<CliArgs, String> {
             checkpoint_dir = Some(PathBuf::from(next_val(&raw, &mut i, "--checkpoint-dir")?));
         } else if let Some(v) = arg.strip_prefix("--checkpoint-dir=") {
             checkpoint_dir = Some(PathBuf::from(v));
+        } else if arg == "--gguf-file" {
+            gguf_file = Some(PathBuf::from(next_val(&raw, &mut i, "--gguf-file")?));
+        } else if let Some(v) = arg.strip_prefix("--gguf-file=") {
+            gguf_file = Some(PathBuf::from(v));
         } else if arg == "--tensorfs-store" {
             tensorfs_store = Some(PathBuf::from(next_val(&raw, &mut i, "--tensorfs-store")?));
         } else if let Some(v) = arg.strip_prefix("--tensorfs-store=") {
@@ -630,24 +636,37 @@ fn parse_cli() -> Result<CliArgs, String> {
         i += 1;
     }
 
-    let source = match (checkpoint_dir, tensorfs_store, checkpoint_ref, component) {
-        (Some(dir), None, None, None) => CheckpointCliSource::HfDir(dir),
-        (None, Some(store_path), Some(checkpoint), Some(component)) => {
+    let source = match (
+        checkpoint_dir,
+        gguf_file,
+        tensorfs_store,
+        checkpoint_ref,
+        component,
+    ) {
+        (Some(dir), None, None, None, None) => CheckpointCliSource::HfDir(dir),
+        (None, Some(path), None, None, None) => CheckpointCliSource::GgufFile(path),
+        (None, None, Some(store_path), Some(checkpoint), Some(component)) => {
             CheckpointCliSource::TensorFs {
                 store_path,
                 checkpoint,
                 component,
             }
         }
-        (Some(_), Some(_), _, _) | (Some(_), _, Some(_), _) | (Some(_), _, _, Some(_)) => {
+        (Some(_), Some(_), _, _, _)
+        | (Some(_), _, Some(_), _, _)
+        | (Some(_), _, _, Some(_), _)
+        | (Some(_), _, _, _, Some(_))
+        | (_, Some(_), Some(_), _, _)
+        | (_, Some(_), _, Some(_), _)
+        | (_, Some(_), _, _, Some(_)) => {
             return Err(
-                "--checkpoint-dir cannot be combined with --tensorfs-store/--checkpoint/--component"
+                "--checkpoint-dir, --gguf-file, and --tensorfs-store/--checkpoint/--component are mutually exclusive"
                     .to_owned(),
             );
         }
         _ => {
             return Err(
-                "must provide either --checkpoint-dir <dir> OR all three of --tensorfs-store <path> --checkpoint <digest-or-ref> --component <name>"
+                "must provide one of: --checkpoint-dir <dir>, --gguf-file <path>, OR all three of --tensorfs-store <path> --checkpoint <digest-or-ref> --component <name>"
                     .to_owned(),
             );
         }
@@ -922,6 +941,7 @@ fn query_sidecar_info(engine: &Engine, is_cuda: bool) -> SidecarInfo {
 
 enum CheckpointBacking {
     HfDir(PathBuf),
+    GgufFile(PathBuf),
     TensorFs {
         checkpoint: Arc<Checkpoint>,
         component: String,
@@ -940,12 +960,45 @@ impl LoadedCheckpoint {
     fn open(source: &CheckpointCliSource) -> Result<Self, String> {
         match source {
             CheckpointCliSource::HfDir(dir) => Self::open_hf_dir(dir),
+            CheckpointCliSource::GgufFile(path) => Self::open_gguf_file(path),
             CheckpointCliSource::TensorFs {
                 store_path,
                 checkpoint,
                 component,
             } => Self::open_tensorfs(store_path, checkpoint, component),
         }
+    }
+
+    fn open_gguf_file(path: &Path) -> Result<Self, String> {
+        let meta = GgufMetadata::from_file(path)
+            .map_err(|e| format!("parse GGUF metadata '{}': {e}", path.display()))?;
+        let cfg_bytes = meta
+            .to_hf_config_json()
+            .map_err(|e| format!("synthesize Qwen3Config from GGUF '{}': {e}", path.display()))?;
+        let config = Qwen3Config::from_hf_config_json(&cfg_bytes)
+            .map_err(|e| format!("parse GGUF Qwen3Config '{}': {e}", path.display()))?;
+        let tokenizer = meta
+            .build_tokenizer()
+            .map_err(|e| format!("build tokenizer from GGUF '{}': {e}", path.display()))?;
+        let file_bytes = std::fs::metadata(path).map(|m| m.len()).ok();
+        let identity = serde_json::json!({
+            "kind": "gguf_file",
+            "path": path.display().to_string(),
+            "gguf_version": meta.version,
+            "architecture": meta.architecture,
+            "tensor_count": meta.tensor_count,
+            "file_bytes": file_bytes,
+            "tie_word_embeddings": meta.tie_word_embeddings,
+            "has_chat_template": tokenizer.chat_template().is_some(),
+            "tokenizer_vocab_size": tokenizer.vocab_size(),
+        });
+        Ok(Self {
+            source_kind: "gguf_file",
+            identity,
+            config,
+            tokenizer,
+            backing: CheckpointBacking::GgufFile(path.to_path_buf()),
+        })
     }
 
     fn open_hf_dir(dir: &Path) -> Result<Self, String> {
@@ -1044,6 +1097,16 @@ impl LoadedCheckpoint {
                     .mount_safetensors_dir(slot, dir, opts)
                     .map_err(|e| format!("mount HF safetensors dir '{}': {e}", dir.display()))
             }
+            CheckpointBacking::GgufFile(path) => {
+                let mut opts = GgufMountOptions::new().with_hf_llm_aliases();
+                if strip_lm_head {
+                    opts = opts.without_lm_head();
+                }
+                store
+                    .mount_gguf_file(slot, path, opts)
+                    .map_err(|e| format!("mount GGUF file '{}': {e}", path.display()))?;
+                Ok(store.slot_key_count(slot))
+            }
             CheckpointBacking::TensorFs {
                 checkpoint,
                 component,
@@ -1115,7 +1178,7 @@ fn open_tensorfs_checkpoint(
         })?;
         (lane.to_owned(), r)
     } else {
-        let preferred = ["int8", "int8.convrot", "default", "bf16", "fp16"];
+        let preferred = ["q8_0", "q4_k", "int8", "int8.convrot", "default", "bf16", "fp16"];
         preferred
             .iter()
             .find_map(|&p| release.lanes.get(p).map(|r| (p.to_owned(), r)))
@@ -1222,7 +1285,11 @@ fn classify_dispatched_lanes(
 ) -> Vec<String> {
     let mut lanes = BTreeSet::new();
     for k in kernels {
-        if k.contains("int8") {
+        if k.contains("ggml_q8_0") {
+            lanes.insert("ggml.q8_0".to_owned());
+        } else if k.contains("ggml_q4k") {
+            lanes.insert("ggml.q4_k".to_owned());
+        } else if k.contains("int8") {
             lanes.insert("int8.convrot".to_owned());
         } else if k.contains("fp8") {
             lanes.insert("fp8.rowwise".to_owned());
