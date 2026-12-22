@@ -619,6 +619,7 @@ fn resolve_te_hardware_budget(engine: &Engine, vram_cap_bytes: Option<u64>) -> H
 /// Field drop order is safety-critical: `_reclaim_guard` unregisters first, `session` drops next
 /// so all `DeviceBuf`s release while the CUDA context is live, and `engine` drops last.
 pub struct StrassenNativeTeService {
+    #[cfg(feature = "cuda")]
     _reclaim_guard: Option<varena::HookGuard>,
     session: Arc<Mutex<AuthorSession>>,
     mounted: MountedNativeLlm,
@@ -695,6 +696,7 @@ impl StrassenNativeTeService {
         // Register a `HookPriority::WarmCache` reclaim hook on `varena::GpuMemoryManager` so any
         // downstream DiT or VAE encountering VRAM pressure automatically evicts resident pinned
         // TE weights (`DeviceBuf`s in `varena::PersistentPool`) before `varena` can ever OOM.
+        #[cfg(feature = "cuda")]
         let reclaim_guard = if engine.is_cuda() {
             let dev = engine.device_ordinal();
             varena::GpuMemoryManager::get(dev).map(|mgr| {
@@ -732,6 +734,7 @@ impl StrassenNativeTeService {
         };
 
         Ok(Self {
+            #[cfg(feature = "cuda")]
             _reclaim_guard: reclaim_guard,
             session,
             mounted,
@@ -2499,7 +2502,7 @@ mod tests {
         let mut chunk = vec![0u8; ALIGN as usize];
         chunk[..32].fill(0x3f);
         let chunk_ref = store.put_bytes(&chunk).unwrap();
-        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        let cfg_map = serde_json::json!({
             "architectures": [architecture_class],
             "model_type": model_type,
             "num_hidden_layers": 2,
@@ -2511,14 +2514,14 @@ mod tests {
             "vocab_size": 16,
             "rms_norm_eps": 1e-6,
             "rope_theta": 1_000_000.0
-        }))
-        .unwrap();
-        let mut assets = BTreeMap::new();
-        assets.insert("config.json".into(), store.put_bytes(&cfg_bytes).unwrap());
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let comp = Component {
             name: "text_encoder".into(),
             class: ClassRef::new("transformers", "4.57.0", architecture_class),
-            config: Config::new(),
+            config: cfg_map,
             tensors: vec![CozyTensor {
                 key: "model.embed_tokens.weight".into(),
                 dtype: CozyDtype::F32,
@@ -2529,7 +2532,7 @@ mod tests {
                     length: 32,
                 }),
             }],
-            assets,
+            assets: BTreeMap::new(),
             config_file: None,
         };
         let hdr = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();

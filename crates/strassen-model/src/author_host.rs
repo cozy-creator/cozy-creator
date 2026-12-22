@@ -1646,7 +1646,7 @@ mod tests {
         chunk_bytes.resize(final_len as usize, 0);
         let chunk_ref = store_fs.put_bytes(&chunk_bytes).unwrap();
 
-        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        let cfg_map = serde_json::json!({
             "architectures": ["Qwen3Model"],
             "model_type": "qwen3",
             "num_hidden_layers": 1,
@@ -1658,8 +1658,10 @@ mod tests {
             "vocab_size": 16,
             "rms_norm_eps": 1e-6,
             "rope_theta": 1_000_000.0
-        }))
-        .unwrap();
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let vocab_bytes = serde_json::to_vec(&serde_json::json!({
             "h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "ll": 5, "hello": 6, "Ġ": 7, "w": 8,
             "r": 9, "d": 10, "a": 11, "b": 12, "c": 13, "x": 14, "y": 15
@@ -1668,7 +1670,6 @@ mod tests {
         let merges_bytes = b"#version: 0.2\nh e\nl l\n".to_vec();
 
         let mut assets = BTreeMap::new();
-        assets.insert("config.json".into(), store_fs.put_bytes(&cfg_bytes).unwrap());
         assets.insert(
             "processor/vocab.json".into(),
             store_fs.put_bytes(&vocab_bytes).unwrap(),
@@ -1681,7 +1682,7 @@ mod tests {
         let te_comp = Component {
             name: "text_encoder".into(),
             class: ClassRef::new("transformers", "4.57.0", "Qwen3Model"),
-            config: Config::new(),
+            config: cfg_map,
             tensors,
             assets,
             config_file: None,
