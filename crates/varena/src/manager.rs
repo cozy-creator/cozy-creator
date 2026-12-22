@@ -56,8 +56,6 @@ pub enum ExternalVramKind {
     GraphExec,
     /// NCCL communicator per-peer/per-channel GPU memory (`ncclCommMemStats` / `cuMemGetInfo` delta).
     NcclComm,
-    /// VRAM grant issued to an in-process or sidecar LLM runtime sharing this GPU.
-    InProcessLlmGrant,
     /// Observed VRAM occupied by foreign processes on a shared GPU.
     ForeignProcess,
 }
@@ -438,7 +436,7 @@ pub struct Stats {
     /// Fixed safety slack (`MEASURED_BASELINE_SLACK_BYTES` once measured, fallback before).
     pub physical_reserve_bytes: usize,
     /// Total external VRAM bytes debited against this GPU (`LibraryBaseline`, `ModuleCode`,
-    /// `GraphExec`, `NcclComm`, `InProcessLlmGrant`, `ForeignProcess`).
+    /// `GraphExec`, `NcclComm`, `ForeignProcess`).
     pub external_vram_bytes: usize,
     pub vram_cap_bytes: Option<usize>,
     pub usable_capacity_bytes: usize,
@@ -690,7 +688,7 @@ pub struct GpuMemoryManager {
     preexisting_external_at_open: usize,
     /// Live unaccounted non-varena VRAM (`total - (driver_free + tracked_vmm + own_external)`),
     /// refreshed strictly outside `reserve_lock` so pre-existing external allocations
-    /// are NEVER subtracted twice once debited under `InProcessLlmGrant` and freed external VRAM
+    /// are NEVER subtracted twice once debited as own external VRAM and freed external VRAM
     /// recovers automatically without restarting the worker.
     unaccounted_external_bytes: AtomicUsize,
     /// True if constructed with an explicit test/caller physical reserve (`with_backend_and_reserve`).
@@ -1286,7 +1284,7 @@ impl GpuMemoryManager {
 
     /// Measure and record live CUDA/cuBLAS/cuDNN library baseline overhead, excluding `varena`'s
     /// own VMM slabs and non-baseline external debits (including pre-existing or exited external
-    /// LLM sidecars, `var-048`). Returns the recorded baseline overhead in bytes.
+    /// allocations, `var-048`). Returns the recorded baseline overhead in bytes.
     pub fn measure_baseline_overhead(&self) -> usize {
         let live_free = self
             .backend
@@ -1355,7 +1353,7 @@ impl GpuMemoryManager {
     /// Refresh live unaccounted non-varena GPU usage strictly outside `reserve_lock` from a
     /// freshly observed `(driver_free, driver_total)` pair so:
     /// - Pre-existing external allocations (another process already holding VRAM at `open()`) are
-    ///   NEVER subtracted twice once debited via `ExternalVramKind::InProcessLlmGrant`.
+    ///   NEVER subtracted twice once debited via `debit_external_vram`.
     /// - Freed external VRAM recovers the device ceiling automatically without restarting the
     ///   worker.
     /// - On shared GPUs (`is_shared() == true`), post-open foreign growth does NOT shrink the
@@ -1705,7 +1703,7 @@ impl GpuMemoryManager {
 
     /// Measured usable VRAM capacity available for VMM slabs on this GPU:
     /// `min(vram_cap, nvml_free_at_open) - safety_slack - own_external_vram_bytes`
-    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`, `InProcessLlmGrant`).
+    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`).
     pub fn usable_capacity_bytes(&self) -> usize {
         self.effective_ceiling_bytes()
             .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire))

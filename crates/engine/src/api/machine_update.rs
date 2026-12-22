@@ -259,9 +259,7 @@ fn stage(
     let binary = choose("engine", BINARY, cohort.engine, false)?;
     let allow_dev_sidecar = binary.as_ref().is_some_and(|b| !b.file.is_empty());
     let strassen = choose("strassen", "", cohort.strassen, allow_dev_sidecar)?;
-    if let Some(choice) = &strassen
-        && choice.file.is_empty()
-    {
+    if let Some(choice) = strassen.as_ref().filter(|choice| choice.file.is_empty()) {
         return Err(Error::validation(
             "invalid_update",
             format!(

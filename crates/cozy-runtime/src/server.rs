@@ -3480,7 +3480,7 @@ impl ExecutorSession {
         let has_text_encoder = text_encoder_binding.is_some();
         let has_pdd8_turbo = pdd8_checkpoint.is_some();
         // An LLM-encoded family resolves its text encoder now, from metadata alone, so a request
-        // that needs it is refused with `llm_unavailable` before any GPU work (cr-434).
+        // that needs it is refused with `llm_unavailable` before any GPU work (cr-445).
         let llm_te = LLM_TEXT_ENCODER_FAMILIES.contains(&family).then(|| {
             let binding = text_encoder_binding
                 .map(|(snapshot, store, component)| TeBinding {
@@ -5627,7 +5627,7 @@ impl ExecutorSession {
         let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
 
         // A prompt the plugin declares for encoding on an LLM-encoded construction that no native
-        // encoder can serve is refused here, before any GPU work (cr-434).
+        // encoder can serve is refused here, before any GPU work (cr-445).
         if prepared_app.call.invocation.text_pre_encode.is_some()
             && self
                 .constructions
@@ -11254,7 +11254,7 @@ mod tests {
         assert_eq!(te.binding.snapshot, h3_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
-        // No architecture is parity-qualified for native TE yet (cr-434): a request that encodes
+        // No architecture is parity-qualified for native TE yet (cr-445): a request that encodes
         // a prompt is refused with `llm_unavailable` before any GPU work.
         assert!(!te.servable);
     }

@@ -9,7 +9,7 @@
 //!   (`POST <base_url>/chat/completions`) against a separately run server such as stock
 //!   `llama-server`, vLLM or a hosted API. The `cozy run` judge on cozy-llama was deleted
 //!   (2026-12-22); other judge requests fail with [`VLM_JUDGE_UNAVAILABLE`] until the native judge
-//!   lands (cr-434).
+//!   lands (cr-445).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +32,7 @@ use crate::{EvalError, Result};
 /// preserving detail).
 pub const DEFAULT_VLM_MAX_SIDE: usize = 768;
 
-/// Refusal for every VLM judge request until the native judge lands (cr-434).
+/// Refusal for every VLM judge request until the native judge lands (cr-445).
 pub const VLM_JUDGE_UNAVAILABLE: &str =
     "VLM judge unavailable: cozy-llama removed; native judge pending";
 

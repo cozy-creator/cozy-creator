@@ -232,8 +232,7 @@ jobs:
           tests=(
             "server::tests::hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced"
             "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
-            "server::tests::llm_donor_reclaim_clears_varena_external_charge_for_retry_allocation"
-            "gpu_residency::tests::cuda_manager_partial_offload_varena_charge_local_headroom_and_reclaim_error_propagation"
+            "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
           )
           out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
           printf '%s\n' "$out"
