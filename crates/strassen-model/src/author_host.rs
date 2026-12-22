@@ -411,8 +411,13 @@ fn build_text_encode_request(
                 }
             }
         }
-        req.images = rgb_images;
-        req.references = ref_media;
+        if req.qwen3vl_mode.is_some() {
+            req.images.clear();
+            req.references = ref_media;
+        } else {
+            req.images = rgb_images;
+            req.references.clear();
+        }
     }
 
     Ok(req)
@@ -543,6 +548,7 @@ impl HostAuthorSession {
         };
         let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
 
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
@@ -576,6 +582,63 @@ impl HostAuthorSession {
         })
     }
 
+    /// Open a live CUDA-backed [`HostAuthorSession`] directly from `(engine, vram_cap_bytes, store)`
+    /// inside `ModelPlugin::load_session` (where `&RunCtx` is not yet constructed).
+    ///
+    /// Clears any leftover overlays on `store`, attaches a bounded [`BakedWeightCache`] wired to
+    /// `engine` (enabling native GPU `lora_bake_int8_convrot`), and enables CUDA Graphs +
+    /// [`PinnedDmaConfig::default`]. Per-request VRAM grants, cancellation tokens, and `ctx.loras()`
+    /// are synchronized on every [`Self::run_request_with`] call without wiping model-managed named
+    /// adapters (such as PDD / Turbo overlays).
+    pub fn open_for_engine(
+        engine: Arc<Engine>,
+        vram_cap_bytes: Option<u64>,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let cap = vram_cap_bytes.filter(|&b| b > 0);
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: true,
+            oom_limit_bytes: cap,
+        };
+        let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
+            .map_err(|e| ModelError::Execution(e.to_string()))?;
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
+
+        store.clear_adapters();
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+
+        let budget = build_engine_budget(&engine, cap, 1)?;
+        let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+
+        Ok(Self {
+            engine,
+            session,
+            store,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            baked_cache,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            auto_sync_ctx_loras: true,
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: Some([0u8; 32]),
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+        })
+    }
+
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
@@ -594,6 +657,7 @@ impl HostAuthorSession {
             LiveExecBackend::with_config(Arc::clone(&engine), config)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
         if let Some(pg) = ctx.process_group() {
             backend.set_process_group(Some(Arc::clone(pg)));
         }
@@ -1101,16 +1165,23 @@ impl HostAuthorSession {
         let res = {
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
-            let sink_cell = RefCell::new((sink, 0usize, 0usize));
+            let sink_cell = RefCell::new((sink, 0usize, 0usize, String::new()));
 
             let mut host = SessionRequestHost::new(&mut self.session)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
-                .with_progress_cb(|step, total, _msg| {
+                .with_progress_cb(|step, total, msg| {
                     let mut guard = sink_cell.borrow_mut();
-                    guard.1 = step;
-                    guard.2 = total;
-                    guard.0.on_progress(step, total, None);
+                    if !msg.is_empty() && guard.3 != msg {
+                        guard.0.on_stage(msg);
+                        guard.3.clear();
+                        guard.3.push_str(msg);
+                    }
+                    if total > 0 || step > 0 {
+                        guard.1 = step;
+                        guard.2 = total;
+                        guard.0.on_progress(step, total, None);
+                    }
                 });
 
             if wants_previews {
@@ -1167,18 +1238,29 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
-        // Settle request scratch (arena, staging, request handles) unconditionally on success,
-        // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
-        self.session.drain_ephemeral_keep_pinned();
-        // A8: if this request switched adapters and then failed (e.g. during pre-Ready adapter
-        // baking), invalidate `active_adapter_fingerprint` and clear the broken overlay so the
-        // next request ALWAYS reconciles cleanly instead of silently running the failed adapter!
+        // Settle request scratch unconditionally on error/cancellation; on healthy completion keep
+        // pinned weights + high-water CUDA arena + captured CUDA Graphs warm when VRAM headroom
+        // allows (still drains cleanly under tight VRAM caps and on `drain_for_yield()`).
+        if res.is_ok() {
+            self.session.settle_request_keep_warm();
+        } else {
+            self.session.drain_ephemeral_keep_pinned();
+        }
+        // A8: if this request switched `ctx.loras()` and then failed (e.g. during pre-Ready adapter
+        // baking), remove ONLY `CTX_LORA_ADAPTER_NAME` so model-managed overlays stay intact while
+        // the next request ALWAYS reconciles `ctx.loras()` cleanly.
         if adapter_switched && res.is_err() {
-            self.store.clear_adapters();
+            let _ = self.store.remove_adapter(CTX_LORA_ADAPTER_NAME);
             self.session.rebind_weights(Arc::clone(&self.store));
-            self.active_adapter_fingerprint = None;
+            self.active_adapter_fingerprint = Some([0u8; 32]);
         }
         res.map_err(map_author_error)
+    }
+
+    /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
+    #[inline]
+    pub fn backend_stats(&self) -> strassen::exec::LiveBackendStats {
+        self.session.backend().stats().clone()
     }
 
     /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving
@@ -1537,7 +1619,10 @@ mod tests {
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {
                     let enc = req
-                        .encode_text("text_encoder", &TextEncode::raw(&TEST_LM, "clean session b"))
+                        .encode_text(
+                            "text_encoder",
+                            &TextEncode::raw(&TEST_LM, "clean session b"),
+                        )
                         .await?;
                     let y = req
                         .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))

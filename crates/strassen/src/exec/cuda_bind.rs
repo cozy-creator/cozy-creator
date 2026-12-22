@@ -684,13 +684,10 @@ fn check_operands(
             ensure(*norm_kind == NormKind::LayerNorm || bias.is_none(), || {
                 "RmsNorm modulate does not accept a norm bias".to_owned()
             })?;
-            let needs_f32_ws = scale.dtype != ins[0].dtype
-                || shift_opt.is_none()
-                || *zero_centered
-                || ins[0].dtype == DType::F32;
+            let needs_f32_ws =
+                scale.dtype != ins[0].dtype || *zero_centered || ins[0].dtype == DType::F32;
             ensure(!needs_f32_ws || has_workspace, || {
-                "F32-parameter / scale-only / zero-centered / F32 modulate needs a workspace"
-                    .to_owned()
+                "F32-parameter / zero-centered / F32 modulate needs a workspace".to_owned()
             })?;
             check_weights(&[weight.as_ref(), bias.as_ref()], ins[0].dtype, dim)
         }
@@ -1076,7 +1073,10 @@ fn check_operands(
             })?;
             if let Some(kl_idx) = extra.key_len_input {
                 ensure(kl_idx < ins.len(), || {
-                    format!("key_len_input index {kl_idx} out of bounds for {}", ins.len())
+                    format!(
+                        "key_len_input index {kl_idx} out of bounds for {}",
+                        ins.len()
+                    )
                 })?;
                 let kl = ins[kl_idx];
                 ensure(
@@ -1102,10 +1102,9 @@ fn check_operands(
                 match b_kind {
                     crate::exec::graph::AttnBiasKind::Key => {
                         let _ = (sq, sk);
-                        ensure(
-                            !bd.shape.is_empty() && bd.shape.len() <= 4,
-                            || format!("Bias::Key rank must be 1..=4, got {:?}", bd.shape),
-                        )?;
+                        ensure(!bd.shape.is_empty() && bd.shape.len() <= 4, || {
+                            format!("Bias::Key rank must be 1..=4, got {:?}", bd.shape)
+                        })?;
                     }
                     crate::exec::graph::AttnBiasKind::Segment => {
                         let nq = extra.q_segments.len();
@@ -2318,10 +2317,12 @@ fn check_operands(
             )?;
             let valid_idx = if *has_state_in {
                 let st = ins[5];
-                ensure(
-                    st.dtype == DType::F32 && st.shape == [b, hv, d, d],
-                    || format!("delta_net state_in must be F32 [{b}, {hv}, {d}, {d}], got {:?} {}", st.shape, st.dtype),
-                )?;
+                ensure(st.dtype == DType::F32 && st.shape == [b, hv, d, d], || {
+                    format!(
+                        "delta_net state_in must be F32 [{b}, {hv}, {d}, {d}], got {:?} {}",
+                        st.shape, st.dtype
+                    )
+                })?;
                 6
             } else {
                 5
@@ -2332,7 +2333,12 @@ fn check_operands(
                 || "delta_net valid_rows must be 1-element I64".to_owned(),
             )?;
             same(ins[2], outs[0], "delta_net output y vs v")?;
-            shaped(outs[1], Some(&[b, hv, d, d]), DType::F32, "delta_net state_out")
+            shaped(
+                outs[1],
+                Some(&[b, hv, d, d]),
+                DType::F32,
+                "delta_net state_out",
+            )
         }
         OpKind::GdnDecayGate {
             num_v_heads,
@@ -2341,18 +2347,26 @@ fn check_operands(
         } => {
             arity(ins, outs, 1, 1)?;
             same(ins[0], outs[0], "gdn_decay_gate output")?;
-            ensure(
-                ins[0].shape.last().copied() == Some(*num_v_heads),
-                || format!("gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}", ins[0].shape),
-            )?;
+            ensure(ins[0].shape.last().copied() == Some(*num_v_heads), || {
+                format!(
+                    "gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}",
+                    ins[0].shape
+                )
+            })?;
             ensure(
                 a_log.encoding.is_dense() && dt_bias.encoding.is_dense(),
                 || "gdn_decay_gate weights must be dense float".to_owned(),
             )?;
             ensure(
-                a_log.bytes == (*num_v_heads as u64) * a_log.encoding.device_bytes(&[1]).unwrap_or(0)
-                    && dt_bias.bytes == (*num_v_heads as u64) * dt_bias.encoding.device_bytes(&[1]).unwrap_or(0),
-                || format!("gdn_decay_gate weight byte lengths do not match num_v_heads={num_v_heads}"),
+                a_log.bytes
+                    == (*num_v_heads as u64) * a_log.encoding.device_bytes(&[1]).unwrap_or(0)
+                    && dt_bias.bytes
+                        == (*num_v_heads as u64) * dt_bias.encoding.device_bytes(&[1]).unwrap_or(0),
+                || {
+                    format!(
+                        "gdn_decay_gate weight byte lengths do not match num_v_heads={num_v_heads}"
+                    )
+                },
             )
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers

@@ -911,9 +911,257 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
     };
 
     let mut emitted_frames = 0usize;
-    let mut prev_overlap: Option<(Vec<f32>, Vec<usize>)> = None;
     let num_sub = usize::from(plan.token_drop > 0) + 1;
     let mut acc = H3DecodePhaseAcc::default();
+
+    // Fast pipelined path for uniform canonical tiled 3D decode: run GPU decode + D2H readback on
+    // the main thread while a dedicated background CPU worker runs Rayon 16-bit spatial stitch +
+    // temporal overlap cross-fade + ImageNet RGB8 conversion concurrently with the NEXT window's
+    // GPU compute (`~8s` hidden on 15s, `~2.3s` hidden on 5s)!
+    let pipelined_grid = match spatial_plan {
+        H3SpatialDecodePlan::Tiled {
+            tile_size,
+            min_overlap,
+        } => {
+            let ratio = cfg.patch_size_s;
+            let pix_h = z_pad_sh[3] * ratio;
+            let pix_w = z_pad_sh[4] * ratio;
+            TileGridPlan::build(pix_h, pix_w, tile_size, min_overlap, ratio)
+                .ok()
+                .filter(|g| g.num_tiles() > 1 && g.all_tiles_same_size())
+        }
+        H3SpatialDecodePlan::Untiled => None,
+    };
+
+    if let Some(grid) = pipelined_grid {
+        let ratio = cfg.patch_size_s;
+        let num_rows = grid.num_rows();
+        let num_cols = grid.num_cols();
+        let y_overlaps = grid.y.overlaps.clone();
+        let x_overlaps = grid.x.overlaps.clone();
+        let plan_worker = plan.clone();
+
+        let (tx_in, rx_in) = std::sync::mpsc::sync_channel::<HostTensor>(1);
+        let (tx_out, rx_out) =
+            std::sync::mpsc::sync_channel::<Result<(Vec<Rgb8FrameChunk>, f64, f64)>>(2);
+
+        let worker = std::thread::spawn(move || {
+            let mut prev_overlap: Option<(Vec<f32>, Vec<usize>)> = None;
+            let mut worker_emitted = 0usize;
+            while let Ok(out_h) = rx_in.recv() {
+                let res = (|| -> Result<(Vec<Rgb8FrameChunk>, f64, f64)> {
+                    let t_st = Instant::now();
+                    let (clip, clip_sh) = if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
+                        stitch_batched_tiles_16bit_to_ncthw_f32(
+                            out_h.bytes(),
+                            out_h.dtype() == DType::Fp16,
+                            out_h.shape(),
+                            num_rows,
+                            num_cols,
+                            &y_overlaps,
+                            &x_overlaps,
+                        )?
+                    } else {
+                        let out_f32 = out_h
+                            .to_f32()
+                            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+                        let out_sh = out_h.shape().to_vec();
+                        let mut rows = Vec::with_capacity(num_rows);
+                        for r in 0..num_rows {
+                            let mut row = Vec::with_capacity(num_cols);
+                            for c in 0..num_cols {
+                                row.push(slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1)?);
+                            }
+                            rows.push(row);
+                        }
+                        stitch_tiles_f32(&rows, &y_overlaps, &x_overlaps)?
+                    };
+                    let st_ms = t_st.elapsed().as_secs_f64() * 1000.0;
+
+                    let t_rgb = Instant::now();
+                    let mut chunks = Vec::new();
+                    let clip_t = clip_sh[2];
+                    for j in 0..num_sub {
+                        let f_start = j * plan_worker.chunk_num_frames;
+                        let f_end = (f_start + plan_worker.chunk_num_frames).min(clip_t);
+                        let raw_len = f_end.saturating_sub(f_start);
+                        if raw_len <= plan_worker.frame_pre_padding {
+                            continue;
+                        }
+                        let trimmed = slice_axis_f32(
+                            &clip,
+                            &clip_sh,
+                            2,
+                            f_start + plan_worker.frame_pre_padding,
+                            raw_len - plan_worker.frame_pre_padding,
+                        )?;
+                        if j == 0 {
+                            let piece = match prev_overlap.take() {
+                                Some((ov_buf, ov_sh)) => blend_f32(
+                                    &ov_buf,
+                                    &ov_sh,
+                                    &trimmed.0,
+                                    &trimmed.1,
+                                    plan_worker.frame_overlap,
+                                    -3,
+                                )?,
+                                None => trimmed,
+                            };
+                            let rem = plan_worker.output_frames.saturating_sub(worker_emitted);
+                            if rem > 0 {
+                                let pt = piece.1[2];
+                                let take = pt.min(rem);
+                                let ready = if take == pt {
+                                    piece
+                                } else {
+                                    slice_axis_f32(&piece.0, &piece.1, 2, 0, take)?
+                                };
+                                let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
+                                let rgb8 = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w)?;
+                                worker_emitted += t;
+                                chunks.push(Rgb8FrameChunk {
+                                    num_frames: t,
+                                    height: h,
+                                    width: w,
+                                    data: rgb8,
+                                });
+                            }
+                        } else {
+                            prev_overlap = Some(trimmed);
+                        }
+                    }
+                    let rgb_ms = t_rgb.elapsed().as_secs_f64() * 1000.0;
+                    Ok((chunks, st_ms, rgb_ms))
+                })();
+                if tx_out.send(res).is_err() {
+                    return;
+                }
+            }
+            if let Some((ov_buf, ov_sh)) = prev_overlap.take() {
+                let rem = plan_worker.output_frames.saturating_sub(worker_emitted);
+                if rem > 0 {
+                    let res = (|| -> Result<(Vec<Rgb8FrameChunk>, f64, f64)> {
+                        let t_rgb = Instant::now();
+                        let take = ov_sh[2].min(rem);
+                        let ready = if take == ov_sh[2] {
+                            (ov_buf, ov_sh)
+                        } else {
+                            slice_axis_f32(&ov_buf, &ov_sh, 2, 0, take)?
+                        };
+                        let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
+                        let rgb8 = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w)?;
+                        let rgb_ms = t_rgb.elapsed().as_secs_f64() * 1000.0;
+                        Ok((
+                            vec![Rgb8FrameChunk {
+                                num_frames: t,
+                                height: h,
+                                width: w,
+                                data: rgb8,
+                            }],
+                            0.0,
+                            rgb_ms,
+                        ))
+                    })();
+                    let _ = tx_out.send(res);
+                }
+            }
+        });
+
+        let mut first_err: Option<MinimaxH3Error> = None;
+        for win in &plan.windows {
+            while let Ok(item) = rx_out.try_recv() {
+                match item {
+                    Ok((chunks, st_ms, rgb_ms)) => {
+                        acc.stitch_ms += st_ms;
+                        acc.rgb8_ms += rgb_ms;
+                        for ch in chunks {
+                            emitted_frames += ch.num_frames;
+                            if let Err(e) = on_frames(ch) {
+                                first_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                    }
+                }
+                if first_err.is_some() {
+                    break;
+                }
+            }
+            if first_err.is_some() {
+                break;
+            }
+            acc.windows += 1;
+            let (z_win, z_win_sh) =
+                slice_axis_f32(&z_padded, &z_pad_sh, 2, win.latent_start, win.latent_len())?;
+            let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
+            for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+                for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+                    let (yt, ysh) = slice_axis_f32(&z_win, &z_win_sh, -2, ys / ratio, yl / ratio)?;
+                    flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+                }
+            }
+            let refs: Vec<(&[f32], &[usize])> =
+                flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
+            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
+            let out_h = run_decoder_tiles_batch_host(
+                req,
+                slot,
+                cfg,
+                &batched,
+                &bsh,
+                act_dtype,
+                free_vram_bytes,
+                &mut acc,
+            )
+            .await?;
+            if tx_in.send(out_h).is_err() {
+                break;
+            }
+        }
+        drop(tx_in);
+        for item in rx_out {
+            if first_err.is_some() {
+                continue;
+            }
+            match item {
+                Ok((chunks, st_ms, rgb_ms)) => {
+                    acc.stitch_ms += st_ms;
+                    acc.rgb8_ms += rgb_ms;
+                    for ch in chunks {
+                        emitted_frames += ch.num_frames;
+                        if let Err(e) = on_frames(ch) {
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_err = Some(e);
+                }
+            }
+        }
+        let _ = worker.join();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        tracing::info!(
+            total_frames = emitted_frames,
+            windows = acc.windows,
+            eff_batch = acc.eff_batch,
+            gpu_ms = format_args!("{:.2}", acc.gpu_ms),
+            readback_ms = format_args!("{:.2}", acc.readback_ms),
+            stitch_ms = format_args!("{:.2}", acc.stitch_ms),
+            rgb8_ms = format_args!("{:.2}", acc.rgb8_ms),
+            total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+            "H3ViTDecoder streaming RGB8 decode complete (pipelined)"
+        );
+        return Ok(emitted_frames);
+    }
+
+    let mut prev_overlap: Option<(Vec<f32>, Vec<usize>)> = None;
 
     for win in &plan.windows {
         acc.windows += 1;

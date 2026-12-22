@@ -1957,6 +1957,9 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
         estimate_h3_video_decode_working_set_bytes(&dec_cfg, pix_h, pix_w, plan, 0);
 
     if engine.is_cuda() && free_vram > 0 && free_vram < needed_bytes {
+        // First release only DiT's activation arena while preserving all 18.4 GiB pinned DiT
+        // weights (e.g. after 15s `settle_request_keep_warm` holds a 10.5 GiB arena).
+        session.dit_host.drain_for_yield();
         let _ = engine.trim_device_graph_mempool();
         ctx.release_ephemera_on(&engine);
         free_vram = query_free();
