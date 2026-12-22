@@ -44,7 +44,8 @@ pub fn dev_source_file(name: &str) -> bool {
         | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
-        | "crates/strassen-kernels/kernels.toml" | "crates/strassen-kernels/UPSTREAM-PINS.toml"
+        | "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
+        | "crates/strassen-kernels/UPSTREAM-PINS.toml"
         | "crates/strassen-kernels/TOOLCHAIN-PINS.toml" | "crates/strassen-kernels/kernel-pins.toml"
         | "crates/strassen-kernels/CMakeLists.txt" | "crates/strassen-kernels/CMakePresets.json"
         | "crates/tensorfs-tools/keeps.json" | "crates/tensorfs/spec/selection.json"
@@ -2730,7 +2731,7 @@ mod tests {
     #[test]
     fn dev_source_file_includes_strassen_kernels_spec_pins_cmake_and_headers() {
         for required in [
-            "crates/strassen-kernels/kernels.toml",
+            "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h",
             "crates/strassen-kernels/UPSTREAM-PINS.toml",
             "crates/strassen-kernels/TOOLCHAIN-PINS.toml",
             "crates/strassen-kernels/kernel-pins.toml",

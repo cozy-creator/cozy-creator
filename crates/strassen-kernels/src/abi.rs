@@ -3,7 +3,7 @@
 //!
 //! All C-ABI structs, `Fn*` signatures, `RawKernelTable`, sub-bundles, `SIDECAR_ABI_VERSION`,
 //! `SIDECAR_SCHEMA_HASH`, and `required_sidecar_symbols_for` are generated at build time from
-//! `crates/strassen-kernels/kernels.toml` (`cr-403`).
+//! `crates/strassen-kernels/csrc/include/strassen_kernels_abi.h` (`cr-403`, `cr-440`).
 
 #![allow(unsafe_code)]
 
@@ -112,6 +112,12 @@ pub type CuModule = *mut c_void;
 pub type CuFunction = *mut c_void;
 
 include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
+
+// Phase 1 zero-break cutover lock (`cr-440`): `strassen_kernels_abi.h` MUST preserve the exact
+// pre-cutover `SIDECAR_SCHEMA_HASH` from retired `kernels.toml` so published `kernel-blobs-*`
+// sidecars remain 100% compatible. Remove or update when Phase 2 intentionally prunes ABI slots.
+const _: () = assert!(SIDECAR_SCHEMA_HASH == 0x62b371fdd186e5fc);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 253);
 
 /// Single exported symbol per sidecar returning the static [`RawKernelTable`].
 pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
@@ -1042,7 +1048,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
             assert_eq!(size_of::<StrassenCudnnSdpaDesc>(), 120);
         }
 
-        // Shared generated head_dim capability predicates from kernels.toml
+        // Shared generated head_dim capability predicates from strassen_kernels_abi.h
         assert!(attention_forward_supports_head_dim(64));
         assert!(attention_forward_supports_head_dim(128));
         assert!(attention_forward_supports_head_dim(256));
@@ -1668,14 +1674,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             );
         }
 
-        // 2. `kernels.toml` + codegen sync check + every cuDNN execute slot accepts explicit workspace.
-        let spec_path = manifest_dir.join("kernels.toml");
+        // 2. `strassen_kernels_abi.h` + codegen sync check + every cuDNN execute slot accepts explicit workspace.
+        let spec_path = manifest_dir.join("csrc/include/strassen_kernels_abi.h");
         let spec = strassen_kernels_codegen::load_spec_from_path(&spec_path)
-            .expect("kernels.toml must parse cleanly");
+            .expect("strassen_kernels_abi.h must parse cleanly");
         assert_eq!(
             strassen_kernels_codegen::compute_schema_hash(&spec),
             SIDECAR_SCHEMA_HASH,
-            "compiled-in SIDECAR_SCHEMA_HASH drifted from kernels.toml"
+            "compiled-in SIDECAR_SCHEMA_HASH drifted from strassen_kernels_abi.h"
         );
         let generated_rust = strassen_kernels_codegen::generate_rust(&spec)
             .expect("strassen-kernels-codegen generate_rust must succeed");
@@ -1694,7 +1700,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                         | "cudnn_release_scratch"
                         | "cudnn_scratch_generation"
                 ),
-                "retired shared-workspace ABI slot `{}` must stay removed from kernels.toml",
+                "retired shared-workspace ABI slot `{}` must stay removed from strassen_kernels_abi.h",
                 k.name
             );
             if k.group == "cudnn"

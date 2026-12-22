@@ -6,7 +6,7 @@
 #   crates/strassen-kernels/csrc/**
 #   crates/strassen-kernels/codegen/**          (excluding target/)
 #   crates/strassen-kernels/cmake/**
-#   crates/strassen-kernels/kernels.toml
+#   crates/strassen-kernels/csrc/include/strassen_kernels_abi.h
 #   crates/strassen-kernels/CMakeLists.txt
 #   crates/strassen-kernels/CMakePresets.json
 #   crates/strassen-kernels/UPSTREAM-PINS.toml
@@ -68,7 +68,7 @@ required_dirs=(
 )
 
 required_files=(
-    "crates/strassen-kernels/kernels.toml"
+    "crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
     "crates/strassen-kernels/CMakeLists.txt"
     "crates/strassen-kernels/CMakePresets.json"
     "crates/strassen-kernels/UPSTREAM-PINS.toml"

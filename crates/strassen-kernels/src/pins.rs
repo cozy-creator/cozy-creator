@@ -350,8 +350,9 @@ mod tests {
 
     #[test]
     fn strict_validation_catches_stale_schema_missing_sms_and_invalid_sha256() {
-        let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels.toml");
-        let spec = load_spec_from_path(&spec_path).expect("load kernels.toml");
+        let spec_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/include/strassen_kernels_abi.h");
+        let spec = load_spec_from_path(&spec_path).expect("load strassen_kernels_abi.h");
         let schema_hash = compute_schema_hash(&spec);
         let input_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let valid_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -417,7 +418,7 @@ mod tests {
         assert!(err.contains("missing required schema_hash"));
 
         // 3c. Committed placeholder `kernel-pins.toml` omits `schema_hash`, derives it from
-        // `kernels.toml`, and fails closed when compiled under strict release policy (`cl-1446`).
+        // `strassen_kernels_abi.h`, and fails closed when compiled under strict release policy (`cl-1446`).
         let placeholder = parse_kernel_pins(include_str!("../kernel-pins.toml"))
             .expect("parse checked-in placeholder kernel-pins.toml");
         assert_eq!(placeholder.schema_hash, None);

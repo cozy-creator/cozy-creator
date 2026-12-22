@@ -22,7 +22,7 @@ const DENSE: &[DType] = &[DType::Bf16, DType::Fp16, DType::F32];
 const ANY: &[DType] = &[];
 
 /// Op and activation dtypes each CUDA kernel id runs: one entry per CUDA `KERNEL_TABLE` row the
-/// backend implements (`kernels.toml` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
+/// backend implements (`strassen_kernels_abi.h` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
 /// id (block-sparse attention, the unbound `cuda_backend::` vision ops) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
     Some(match kernel_id {

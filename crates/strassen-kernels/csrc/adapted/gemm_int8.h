@@ -37,7 +37,7 @@ enum {
     kActSwiglu = Prologue::ACT_SWIGLU,
 };
 
-// `struct Prologue` is generated directly from `kernels.toml` inside `kernel_table.hpp`.
+// `struct Prologue` is defined in `strassen_kernels_abi.h` (included via `kernel_table.hpp`).
 
 // Each 256-group of every row of `x` [M, K] (after `prologue`) times the regular Hadamard / 16,
 // then per-row int8: `q` [M, K], `scales` [M]. K % 256 == 0, K <= kMaxK.

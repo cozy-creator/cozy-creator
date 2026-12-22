@@ -5,8 +5,8 @@
 # Sigstore-attested `KERNEL-PINS-<hash12>.toml` emitted by `.github/workflows/_build-kernels.yaml`
 # via `COZY_KERNEL_PINS_FILE=<path>`.
 #
-# `schema_hash` is intentionally omitted here and derived directly from `kernels.toml` at build time
-# so editing `kernels.toml` never breaks `cargo check` (`cl-1446`). Populated release manifests MUST
+# `schema_hash` is intentionally omitted here and derived directly from `csrc/include/strassen_kernels_abi.h`
+# at build time so editing `strassen_kernels_abi.h` never breaks `cargo check` (`cl-1446`). Populated release manifests MUST
 # include an exact `schema_hash` matching `SIDECAR_SCHEMA_HASH`.
 
 schema_version = 1

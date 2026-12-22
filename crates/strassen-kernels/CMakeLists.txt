@@ -202,7 +202,7 @@ foreach(_req ${_ck_required})
     endif()
 endforeach()
 
-# Codegen: emit kernel_table.{hpp,cu} + required_symbols.cmake from kernels.toml.
+# Codegen: emit kernel_table.{hpp,cu} + required_symbols.cmake from csrc/include/strassen_kernels_abi.h.
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 file(GLOB_RECURSE _codegen_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/*.rs")
 add_custom_command(
@@ -210,8 +210,8 @@ add_custom_command(
     COMMAND "${CARGO_EXECUTABLE}" run --quiet
         --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml"
         --target-dir "${CMAKE_CURRENT_BINARY_DIR}/codegen-target" --
-        --spec "${CMAKE_CURRENT_SOURCE_DIR}/kernels.toml" --sm "${STRASSEN_SM}" --os "${STRASSEN_OS}" --out-dir "${GEN_DIR}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels.toml" "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml" ${_codegen_srcs}
+        --spec "${CSRC_DIR}/include/strassen_kernels_abi.h" --sm "${STRASSEN_SM}" --os "${STRASSEN_OS}" --out-dir "${GEN_DIR}"
+    DEPENDS "${CSRC_DIR}/include/strassen_kernels_abi.h" "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml" ${_codegen_srcs}
     COMMENT "[strassen-kernels] generating kernel_table.{hpp,cu} + required_symbols.cmake (sm${STRASSEN_SM}, ${STRASSEN_OS})"
     VERBATIM
 )

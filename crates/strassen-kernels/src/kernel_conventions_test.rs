@@ -85,7 +85,7 @@ fn p038_conv3d_int8_mma_forbids_atomic_add_and_dead_gn_stats() {
     assert!(!cu_code.contains("atomicAdd"), "conv3d_int8_mma.cu must not use atomicAdd (05 P0.38)");
     // Production GroupNorm uses `comfy-kitchen` `group_norm_silu_pad3d` / `group_norm_stats_3d`
     // and `custom/norm.cu` `group_norm_{bf16,f16}`; dead unexported `group_norm_stats_int8` code
-    // has no ABI slot in `kernels.toml` and must not linger in `conv3d_int8_mma.{cu,cuh}`.
+    // has no ABI slot in `strassen_kernels_abi.h` and must not linger in `conv3d_int8_mma.{cu,cuh}`.
     for dead_sym in [
         "group_norm_stats_int8",
         "group_norm_stats_int8_workspace_bytes",
@@ -177,16 +177,18 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
     );
 
     let spec = strassen_kernels_codegen::load_spec_from_path(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels.toml"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc/include/strassen_kernels_abi.h"),
     )
-    .expect("parse kernels.toml");
+    .expect("parse strassen_kernels_abi.h");
     for (sm, os) in [("sm89", "linux"), ("sm100", "linux"), ("sm120", "windows")] {
         let cu = strassen_kernels_codegen::generate_cpp_source(&spec, sm, os).unwrap();
         assert!(
-            cu.contains("#define STRASSEN_KERNEL_ATTRS_IMPL 1")
+            cu.contains("#include \"strassen_kernels_abi.h\"")
+                && cu.contains("#define STRASSEN_KERNEL_ATTRS_IMPL 1")
                 && cu.contains("#include \"kernel_attrs.cuh\"")
-                && cu.contains("init_registered_kernel_attrs_for_current_context();"),
-            "generated kernel_table.cu ({sm}, {os}) must run module-load kernel attr init"
+                && cu.contains("init_registered_kernel_attrs_for_current_context();")
+                && cu.contains("strassen_kernel_manifest(void)"),
+            "generated kernel_table.cu ({sm}, {os}) must include strassen_kernels_abi.h, emit manifest, and run module-load kernel attr init"
         );
     }
 }
@@ -284,4 +286,71 @@ int main() {
     assert!(cc.status.success(), "c++ failed:\n{}", String::from_utf8_lossy(&cc.stderr));
     let out = std::process::Command::new(&bin).output().expect("run host mock");
     assert!(out.status.success(), "host mock failed:\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let spec_path = csrc_root().join("include/strassen_kernels_abi.h");
+    let spec = strassen_kernels_codegen::load_spec_from_path(&spec_path)
+        .expect("parse strassen_kernels_abi.h");
+    let hpp = strassen_kernels_codegen::generate_cpp_header(&spec).expect("generate kernel_table.hpp");
+    let cu = strassen_kernels_codegen::generate_cpp_source(&spec, "sm90", "linux")
+        .expect("generate kernel_table.cu");
+
+    let mock_cuda = concat!(
+        "#pragma once\n#include <stddef.h>\n",
+        "enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorInvalidConfiguration = 9, ",
+        "cudaErrorInvalidDevice = 10, cudaErrorInvalidResourceHandle = 33, cudaErrorStreamCaptureUnsupported = 900, cudaErrorUnknown = 999 };\n",
+        "enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone = 0, cudaStreamCaptureStatusActive = 1 };\n",
+        "enum cudaDeviceAttr { cudaDevAttrMaxSharedMemoryPerBlockOptin = 97 };\n",
+        "enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize = 8 };\n",
+        "constexpr unsigned int cudaOccupancyDisableCachingOverride = 1u;\n",
+        "struct CUstream_st; typedef struct CUstream_st* cudaStream_t;\n",
+        "cudaError_t cudaGetDevice(int*); cudaError_t cudaGetLastError(void);\n",
+        "cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus*);\n",
+        "cudaError_t cudaDeviceGetAttribute(int*, cudaDeviceAttr, int);\n",
+        "cudaError_t cudaFuncSetAttribute(const void*, cudaFuncAttribute, int);\n",
+        "cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int*, const void*, int, size_t, unsigned int);\n",
+    );
+    let check_c = dir.path().join("check_abi.c");
+    let kt_hpp = dir.path().join("kernel_table.hpp");
+    let kt_cu = dir.path().join("kernel_table.cu");
+    let kt_obj = dir.path().join("kernel_table.o");
+    std::fs::write(&check_c, "#include \"strassen_kernels_abi.h\"\n").expect("write check_abi.c");
+    std::fs::write(&kt_hpp, hpp).expect("write kernel_table.hpp");
+    std::fs::write(&kt_cu, cu).expect("write kernel_table.cu");
+
+    // 1. Pure C11 pedantic check of `strassen_kernels_abi.h` (using non-CUDA cudaStream_t fallback).
+    let cc = std::process::Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", "-I"])
+        .arg(csrc_root().join("include"))
+        .arg(&check_c)
+        .output()
+        .expect("run cc");
+    assert!(
+        cc.status.success(),
+        "C11 compile of strassen_kernels_abi.h failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    // 2. C++20 compile of generated `kernel_table.cu` + `kernel_table.hpp` + `strassen_kernels_abi.h`
+    //    verifying every struct `static_assert`, `KernelTable` layout, and `strassen_kernel_manifest()`.
+    std::fs::write(dir.path().join("cuda_runtime.h"), mock_cuda).expect("write mock cuda_runtime.h");
+    let cxx = std::process::Command::new("c++")
+        .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-DSTRASSEN_BUILT_SM=90", "-x", "c++", "-c", "-I"])
+        .arg(dir.path())
+        .arg("-I")
+        .arg(csrc_root().join("include"))
+        .arg(&kt_cu)
+        .arg("-o")
+        .arg(&kt_obj)
+        .output()
+        .expect("run c++");
+    assert!(
+        cxx.status.success(),
+        "C++20 compile of generated kernel_table.cu failed:\n{}",
+        String::from_utf8_lossy(&cxx.stderr)
+    );
 }

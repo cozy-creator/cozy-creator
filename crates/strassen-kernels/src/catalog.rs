@@ -145,7 +145,7 @@ pub struct ArchSpec {
 impl ArchSpec {
     /// Canonical required C-ABI symbols exported by the per-SM sidecar library for `(self, is_windows)`.
     ///
-    /// Derived directly from `crates/strassen-kernels/kernels.toml` predicates (`cr-403`),
+    /// Derived directly from `crates/strassen-kernels/csrc/include/strassen_kernels_abi.h` predicates (`cr-403`, `cr-440`),
     /// matching the generated `required_symbols.cmake` verified by CI.
     pub fn required_sidecar_symbols(self, is_windows: bool) -> Vec<&'static str> {
         crate::abi::required_sidecar_symbols_for(self.arch, is_windows)

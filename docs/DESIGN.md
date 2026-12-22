@@ -77,7 +77,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 |---|---|---|---|
 | **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Each package declares typed Rust inputs once. The generated catalog exports static `ModelSpec` values without GPU dependencies. |
 | **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`ModelPlugin`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` trait with zero `cozy-runtime` dependency; all 23 diffusion/video/vision models live on `ModelPlugin`; zero `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`. |
-| **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`kernels.toml` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 241 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)`; 5 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
+| **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 253 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)`; self-reporting `strassen_kernel_manifest()`; 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
 | **6** | **Multi-GPU Scheduling & Collectives** | [`Engine::NodeScheduler`](../crates/engine/src/scheduler/) + permanent per-GPU workers | Zero-CUDA deterministic `Core::apply` + SQLite WAL (`cozy machine replay`); on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`; 8-step interactive gang preemption. |
@@ -304,9 +304,9 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 - **Scattered Inline PTX:** Inline assembly outside `csrc/ptx/` is blocked in CI (`scripts/check-ptx-isolation.sh`).
 - **CUDA-Rust (`rust-gpu`):** Cannot consume upstream CUTLASS/CuTe/ggml headers or Hopper/Blackwell `wgmma`/`tcgen05` intrinsics cleanly. Rust owns host orchestration, safety, and `varena`; CUDA C++17/20 and Metal MSL 3.1+ own device code.
 
-### 3.2 Tier 1 Codegen ABI (`kernels.toml` -> `kernel_table.hpp` + `abi.rs`)
+### 3.2 Tier 1 Codegen ABI (`strassen_kernels_abi.h` -> `kernel_table.hpp` + `abi.rs`)
 
-[`crates/strassen-kernels/kernels.toml`](../crates/strassen-kernels/kernels.toml) is the single declarative schema for all **241** exported GPU kernel operations. `crates/strassen-kernels/codegen` executes automatically during both CMake (`sk_codegen`) and Cargo (`build.rs`) builds to emit:
+[`crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`](../crates/strassen-kernels/csrc/include/strassen_kernels_abi.h) is the single real C/C++20 ABI header for all **253** exported GPU kernel operations (`cr-440`), directly `#include`d by `kernel_table.hpp`, `kernel_table.cu`, and every `.cu`/`.cpp` unit so `nvcc`/`clang`/`msvc` enforce signature parity at compile time. `crates/strassen-kernels/codegen` executes automatically during both CMake (`sk_codegen`) and Cargo (`build.rs`) builds to emit:
 
 - **`kernel_table.hpp` & `kernel_table.cu`:** Packed C++ dispatch struct (`StrassenKernelTable`) with fixed 24-byte validation header:
   ```text
@@ -352,7 +352,7 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 
 Cozy eliminated legacy separate `strassen-*` sidecar release channels in favor of **one shipped unit** with compile-time digest pins:
 
-1. **Content-Addressed Kernel Blobs:** [`scripts/kernel-input-hash.sh`](../scripts/kernel-input-hash.sh) hashes every kernel source, `kernels.toml`, `UPSTREAM-PINS.toml`, `TOOLCHAIN-PINS.toml`, and `CMakeLists.txt` into a deterministic 12-hex digest (`<hash12>`, e.g. `b6f54c6054c4`). [`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml) skips compilation on a cache hit and otherwise publishes immutable, Sigstore-attested per-SM archives under tag **`kernel-blobs-<hash12>`** alongside `kernel-pins.toml`.
+1. **Content-Addressed Kernel Blobs:** [`scripts/kernel-input-hash.sh`](../scripts/kernel-input-hash.sh) hashes every kernel source (including `csrc/include/strassen_kernels_abi.h`), `UPSTREAM-PINS.toml`, `TOOLCHAIN-PINS.toml`, and `CMakeLists.txt` into a deterministic 12-hex digest (`<hash12>`, e.g. `b6f54c6054c4`). [`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml) skips compilation on a cache hit and otherwise publishes immutable, Sigstore-attested per-SM archives under tag **`kernel-blobs-<hash12>`** alongside `kernel-pins.toml`.
 2. **Compile-Time `KERNEL_PINS` Embedding ([`pins.rs`](../crates/strassen-kernels/src/pins.rs)):** `rc-dev.yaml` and `cozy-publish.yaml` pass `COZY_KERNEL_PINS_FILE` with Cargo feature `strict-kernel-pins` (or `strict-kernel-pins-linux-x86_64`), baking exact SHA-256 digests, `SIDECAR_SCHEMA_HASH`, and blob URLs into the `cozy` executable.
 3. **Atomic Co-Install & Rollback (`cl-1446`):** Downloading or updating kernels for a host GPU verifies SHA-256, Sigstore attestation, and embedded `(built_sm, built_os)`, staging all required files into a sibling temporary directory before atomic rename. Missing or truncated companion blobs (`M16`) roll back without touching the active sidecar.
 
@@ -756,7 +756,7 @@ While the workspace is in `0.y.z`:
   4. Executor IPC protocol (`crates/executor-api`).
   5. Project storage (`crates/project-vault`, `crates/project-mount`, `project.db` / Automerge).
   6. TensorFS `.cozytensors` CBOR headers, chunk layout, and `selection.json` (`crates/cozytensors`, `crates/tensorfs`).
-  7. Kernel sidecar C-ABI (`crates/strassen-kernels/kernels.toml`, runtime-guarded by `SIDECAR_ABI_VERSION` + 64-bit `SIDECAR_SCHEMA_HASH`).
+  7. Kernel sidecar C-ABI (`crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`, runtime-guarded by `SIDECAR_ABI_VERSION` + 64-bit `SIDECAR_SCHEMA_HASH`).
   8. `crates/strassen` & `crates/strassen-model` public Rust API (`#[non_exhaustive]` on extensible configs/enums; `strassen::internal` excluded).
 - **Minor Releases (`v0.x` -> `v0.(x+1)`):** May introduce breaking changes when accompanied by bumped ABI/protocol version constants and strictly forward-versioned additive `project.db` migrations.
 - **Bidirectional N±1 Client ↔ Worker Skew:** Rolling upgrades between `v0.x` and `v0.(x±1)` are guaranteed by: (1) tolerant-reader JSON ignoring unknown optional fields, (2) explicit `protocol_version` handshake negotiation, (3) explicit capability advertisement (`Hello::parallel_capabilities`, lane/tool capabilities), and (4) structured HTTP `426 Upgrade Required` refusals on N±2 skew or missing required capabilities.
@@ -790,7 +790,7 @@ For contributors consulting older tracker issues or commit messages, the followi
 
 | Retired Artifact | Living Replacement |
 |---|---|
-| `docs/KERNEL-ARCHITECTURE.md` | Section 3 of this document + `crates/strassen-kernels/kernels.toml` & `UPSTREAM-PINS.toml` |
+| `docs/KERNEL-ARCHITECTURE.md` | Section 3 of this document + `crates/strassen-kernels/csrc/include/strassen_kernels_abi.h` & `UPSTREAM-PINS.toml` |
 | `docs/remote-development.md` | Section 9.1 of this document + `crates/cli/DEV.md` |
 | `docs/VERSIONING.md` | Section 9.2 of this document |
 | `docs/canvas-migration.md`, `docs/external-agent-trial.md` | PixiJS canvas live in `web/app`; agent journeys live in `crates/cozy-journeys` (`J2`) & `web/journeys` (`UI-1`–`UI-5`) |

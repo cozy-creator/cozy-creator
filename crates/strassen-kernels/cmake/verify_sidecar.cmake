@@ -83,7 +83,7 @@ foreach(_sub custom adapted shims)
             file(STRINGS "${_file}" _kt_inc REGEX "^[ \t]*#[ \t]*include[ \t]*\"kernel_table\\.hpp\"")
             if(NOT _kt_inc)
                 message(FATAL_ERROR
-                    "verify_sidecar: first-party kernel unit ${_file} must #include \"kernel_table.hpp\" to enforce kernels.toml C-ABI signatures")
+                    "verify_sidecar: first-party kernel unit ${_file} must #include \"kernel_table.hpp\" to enforce strassen_kernels_abi.h C-ABI signatures")
             endif()
         endforeach()
     endif()

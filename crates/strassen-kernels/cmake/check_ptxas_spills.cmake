@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.27)
 #   2. Preserves stdout/stderr diagnostics verbatim and fails immediately if the compiler fails.
 #   3. Parses `nvcc --ptxas-options=-v` records (`Compiling entry function ...` /
 #      `Function properties for ...` + `<S> bytes spill stores, <L> bytes spill loads`).
-#   4. Consumes `STRASSEN_SPILL_ALLOWANCES` (`<kernel>=<max_bytes>`) generated from `kernels.toml`
+#   4. Consumes `STRASSEN_SPILL_ALLOWANCES` (`<kernel>=<max_bytes>`) generated from `strassen_kernels_abi.h`
 #      plus optional regex patterns from `SPILL_ALLOWLIST_TXT` (`scripts/ci/kernel-spill-allowlist.txt`).
 #   5. Fails the build if ANY kernel or device function exceeds its declared spill budget
 #      (default budget: 0 bytes spill stores, 0 bytes spill loads).
@@ -52,7 +52,7 @@ if(NOT _combined MATCHES "ptxas info")
     return()
 endif()
 
-# Load generated per-kernel spill budgets from `required_symbols.cmake` (`kernels.toml`).
+# Load generated per-kernel spill budgets from `required_symbols.cmake` (`strassen_kernels_abi.h`).
 set(_budget_names "")
 set(_budget_vals "")
 if(DEFINED SPILL_ALLOWANCES_CMAKE AND EXISTS "${SPILL_ALLOWANCES_CMAKE}")
@@ -116,7 +116,7 @@ function(_sk_check_kernel_spill raw_name arch stores loads out_violations_var)
         endif()
     endforeach()
 
-    # Resolve declared `max_spill_bytes` from `kernels.toml` (default: 0).
+    # Resolve declared `max_spill_bytes` from `strassen_kernels_abi.h` (default: 0).
     list(LENGTH _budget_names _num_budgets)
     if(_num_budgets GREATER 0)
         math(EXPR _last_b "${_num_budgets} - 1")
@@ -193,5 +193,5 @@ endif()
 if(_violations)
     string(JOIN "\n  - " _msg ${_violations})
     message(FATAL_ERROR
-        "check_ptxas_spills.cmake: register spill budget exceeded (declare justified max_spill_bytes in kernels.toml or fix spills):\n  - ${_msg}")
+        "check_ptxas_spills.cmake: register spill budget exceeded (declare justified max_spill_bytes in strassen_kernels_abi.h or fix spills):\n  - ${_msg}")
 endif()
