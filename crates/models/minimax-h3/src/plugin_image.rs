@@ -514,7 +514,7 @@ struct H3ImageSessionMeta {
 // ============================================================================
 
 #[entrypoint(package = "_/minimax-h3-image")]
-pub async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorResult<Image> {
+async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorResult<Image> {
     let layout = match req.config::<ResolvedH3ImageLayout>(H3_IMAGE_LAYOUT_SLOT) {
         Ok(l) => l,
         Err(_) => {

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1376,7 +1376,7 @@ async fn encode_h3_qwen3vl_on_request<'r>(
             TextEncodeRefMedia::Audio => {
                 audio_idx += 1;
                 formatted.push_str(&format!("<Audio {audio_idx}>: "));
-                let handle = req.register_audio_placeholder()?;
+                let handle = req.register_audio_placeholder(H3_AUDIO_SAMPLING_RATE, 2)?;
                 media_items.push(Media::Audio(handle));
             }
             TextEncodeRefMedia::Image(img) => {

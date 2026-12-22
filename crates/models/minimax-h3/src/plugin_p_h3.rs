@@ -533,7 +533,7 @@ struct PH3ImageSessionMeta {
 // ============================================================================
 
 #[entrypoint(package = "_/p-h3-image")]
-pub async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> AuthorResult<Image> {
+async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> AuthorResult<Image> {
     let layout = match req.config::<ResolvedPH3ImageLayout>(PH3_LAYOUT_SLOT) {
         Ok(l) => l,
         Err(_) => {
@@ -551,7 +551,7 @@ pub async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> A
 }
 
 #[entrypoint(package = "_/p-h3-image")]
-pub async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Image> {
+async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Image> {
     let layout = match req.config::<ResolvedPH3ImageLayout>(PH3_LAYOUT_SLOT) {
         Ok(l) => l,
         Err(_) => {

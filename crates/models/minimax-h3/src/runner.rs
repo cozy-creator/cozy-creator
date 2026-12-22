@@ -1754,7 +1754,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                 req.import(HostTensor::zeros(TensorDesc::contiguous(
                     vec![stage.pad_len, h],
                     DType::Bf16,
-                )))
+                ))?)
                 .await?,
             )
         } else {

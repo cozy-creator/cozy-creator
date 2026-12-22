@@ -346,27 +346,27 @@ async fn dispatch_h3_prepared_request(req: &mut Request<'_>) -> AuthorResult<Vid
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn generate(req: &mut Request<'_>, _input: GenerateInput) -> AuthorResult<Video> {
+async fn generate(req: &mut Request<'_>, _input: GenerateInput) -> AuthorResult<Video> {
     dispatch_h3_prepared_request(req).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn edit(req: &mut Request<'_>, _input: EditInput) -> AuthorResult<Video> {
+async fn edit(req: &mut Request<'_>, _input: EditInput) -> AuthorResult<Video> {
     dispatch_h3_prepared_request(req).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn retake(req: &mut Request<'_>, _input: RetakeInput) -> AuthorResult<Video> {
+async fn retake(req: &mut Request<'_>, _input: RetakeInput) -> AuthorResult<Video> {
     dispatch_h3_prepared_request(req).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn upscale(req: &mut Request<'_>, _input: UpscaleInput) -> AuthorResult<Video> {
+async fn upscale(req: &mut Request<'_>, _input: UpscaleInput) -> AuthorResult<Video> {
     dispatch_h3_prepared_request(req).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn fl2va_segment(
+async fn fl2va_segment(
     req: &mut Request<'_>,
     _input: Fl2vaSegmentInput,
 ) -> AuthorResult<Video> {
@@ -374,7 +374,7 @@ pub async fn fl2va_segment(
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn ref2va_segment(
+async fn ref2va_segment(
     req: &mut Request<'_>,
     _input: Ref2vaSegmentInput,
 ) -> AuthorResult<Video> {
@@ -382,7 +382,7 @@ pub async fn ref2va_segment(
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-pub async fn regenerate_shot(
+async fn regenerate_shot(
     req: &mut Request<'_>,
     _input: RegenerateShotInput,
 ) -> AuthorResult<Video> {
@@ -390,7 +390,7 @@ pub async fn regenerate_shot(
 }
 
 #[entrypoint(package = "_/orbit")]
-pub async fn orbit(req: &mut Request<'_>, _input: OrbitInput) -> AuthorResult<Video> {
+async fn orbit(req: &mut Request<'_>, _input: OrbitInput) -> AuthorResult<Video> {
     dispatch_h3_prepared_request(req).await
 }
 
@@ -830,7 +830,7 @@ pub fn video_package() -> EntrypointPackage {
             &REGENERATE_SHOT_REGISTRATION,
             &ORBIT_REGISTRATION,
         ],
-        workload: Some(ModelWorkload::VideoDit),
+        workload: Some(ModelWorkload::H3Turbo),
         resolve_alias: Some(resolve_h3_entrypoint_alias),
         wire_fields: Some(wire_fields_for_h3_entrypoint),
         prepare: prepare_h3,
