@@ -8477,12 +8477,512 @@ fn case_16_fp8_nvfp4_lora(
         })
     };
 
+    // 16c. Codex #5420 review item #1 LIVE GPU control:
+    //      Stacked opposing named overlays ("pos" +1.0, "neg" -1.0 on col 1) over base
+    //      [1/64, 0, ...] on BOTH `fp8` and `nvfp4`: MUST perform ONE on-device GPU refit
+    //      (preserving col 0 = 1/64 = 0.015625, NOT erasing it to 0!), keep disjoint slot "aux"
+    //      untouched, support named subset selection ("pos" only -> +1.0 on col 1), and execute
+    //      live on GPU!
+    let mut opposing_json = serde_json::Map::new();
+    {
+        let (om, on, ok) = (16usize, 64usize, 256usize);
+        let mut base_adv = vec![0.0_f32; on * ok];
+        base_adv[0] = 1.0 / 64.0;
+        for row in 1..on {
+            base_adv[row * ok] = 0.0625;
+        }
+        let mut down_pos = vec![0.0_f32; ok];
+        down_pos[1] = 1.0;
+        let mut down_neg = vec![0.0_f32; ok];
+        down_neg[1] = -1.0;
+        let mut up_row0 = vec![0.0_f32; on];
+        up_row0[0] = 1.0;
+
+        let make_named_ov = |name: &str, down: Vec<f32>| -> Result<AdapterOverlay, String> {
+            let d = LoraLayerDelta::new(
+                "proj",
+                ok,
+                on,
+                1,
+                1.0,
+                down,
+                up_row0.clone(),
+                None,
+                LoraFormat::StandardLora,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(AdapterOverlay::from_lora_set(Arc::new(
+                LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+                    name,
+                    LoraFormat::StandardLora,
+                    1.0,
+                    vec![d],
+                )),
+            ))
+            .for_slot("model"))
+        };
+        let ov_pos = make_named_ov("pos", down_pos)?;
+        let ov_neg = make_named_ov("neg", down_neg)?;
+
+        // Input x: x[r, 0] = 1.0, x[r, 1] = 1.0, rest 0.0 -> output y[r, 0] = w[0, 0] + w[0, 1].
+        let mut x_adv = vec![0.0_f32; om * ok];
+        for r in 0..om {
+            x_adv[r * ok] = 1.0;
+            x_adv[r * ok + 1] = 1.0;
+        }
+        let x_adv_bf16 = bf16_roundtrip(&x_adv);
+        let x_adv_bytes = encode_f32_slice(&x_adv_bf16, DType::Bf16).map_err(|e| e.to_string())?;
+
+        for (enc_name, enc) in [("fp8", WeightEncoding::Fp8), ("nvfp4", WeightEncoding::NvFp4)] {
+            let base_bytes = match enc {
+                WeightEncoding::Fp8 => {
+                    encode_fp8_rowwise_packed(&base_adv, on, ok).map_err(|e| e.to_string())?
+                }
+                WeightEncoding::NvFp4 => {
+                    encode_nvfp4_packed(&base_adv, on, ok).map_err(|e| e.to_string())?
+                }
+                _ => unreachable!(),
+            };
+            let cache_op = Arc::new(BakedWeightCache::new(32 << 20));
+            let store_op = Arc::new(CheckpointWeightStore::new());
+            store_op.attach_baked_cache(Arc::clone(&cache_op), Some(Arc::clone(engine)));
+            store_op
+                .insert_bytes("model", "proj.weight", [on, ok], enc, base_bytes.clone())
+                .map_err(|e| e.to_string())?;
+            store_op
+                .insert_bytes("aux", "proj.weight", [on, ok], enc, base_bytes.clone())
+                .map_err(|e| e.to_string())?;
+            store_op
+                .push_adapter("pos", ov_pos.clone())
+                .map_err(|e| format!("{enc_name} push pos: {e}"))?;
+            // Clear opportunistic cache from single-overlay prebake so the stacked ("pos"+"neg")
+            // load proves ONE combined GPU refit with 0 CPU fallbacks!
+            cache_op.clear();
+            let bakes_before_stack = cache_op.stats().gpu_bakes;
+            store_op
+                .push_adapter("neg", ov_neg.clone())
+                .map_err(|e| format!("{enc_name} push neg: {e}"))?;
+            let stacked_bytes = store_op
+                .load_weight_bytes("model", "proj.weight")
+                .map_err(|e| format!("{enc_name} stacked load: {e}"))?;
+            let stats_after_stack = cache_op.stats();
+            let stack_gpu_bakes = stats_after_stack.gpu_bakes.saturating_sub(bakes_before_stack);
+            if stack_gpu_bakes != 1 || stats_after_stack.cpu_bakes != 0 {
+                return Err(format!(
+                    "{enc_name} opposing stack expected exactly 1 combined GPU refit & 0 CPU bakes, got gpu_delta={stack_gpu_bakes} stats={stats_after_stack:?}"
+                ));
+            }
+            let dec = match enc {
+                WeightEncoding::Fp8 => {
+                    decode_fp8_rowwise_packed(&stacked_bytes, on, ok).map_err(|e| e.to_string())?
+                }
+                WeightEncoding::NvFp4 => {
+                    decode_nvfp4_packed(&stacked_bytes, on, ok).map_err(|e| e.to_string())?
+                }
+                _ => unreachable!(),
+            };
+            if (dec[0] - 1.0 / 64.0).abs() > 1e-4 || dec[1].abs() > 1e-4 {
+                return Err(format!(
+                    "{enc_name} GPU opposing LoRA stack failed to preserve [1/64, 0]: got col0={} col1={}",
+                    dec[0], dec[1]
+                ));
+            }
+            // Disjoint slot "aux" untouched.
+            if store_op
+                .load_weight_bytes("aux", "proj.weight")
+                .map_err(|e| e.to_string())?
+                != base_bytes
+            {
+                return Err(format!("{enc_name} disjoint slot 'aux' was unexpectedly mutated"));
+            }
+            // Subset ("pos" only) applies +1.0 on col 1 on GPU.
+            let subset = vec!["pos".to_owned()];
+            let pos_only_bytes = store_op
+                .load_weight_bytes_for_subset("model", "proj.weight", Some(&subset))
+                .map_err(|e| e.to_string())?;
+            let pos_dec = match enc {
+                WeightEncoding::Fp8 => {
+                    decode_fp8_rowwise_packed(&pos_only_bytes, on, ok).map_err(|e| e.to_string())?
+                }
+                WeightEncoding::NvFp4 => {
+                    decode_nvfp4_packed(&pos_only_bytes, on, ok).map_err(|e| e.to_string())?
+                }
+                _ => unreachable!(),
+            };
+            if (pos_dec[1] - 1.0).abs() > 0.05 {
+                return Err(format!(
+                    "{enc_name} GPU pos-only subset expected ~1.0 on col 1, got {}",
+                    pos_dec[1]
+                ));
+            }
+
+            // Execute stacked opposing weight live on GPU when the card supports this lane's GEMM!
+            let lane_can_gemm = match enc {
+                WeightEncoding::Fp8 => {
+                    actual_target == ExecTarget::Sm89 || SmMask::FP8_TMA.contains(actual_target)
+                }
+                WeightEncoding::NvFp4 => SmMask::NVFP4.contains(actual_target),
+                _ => false,
+            };
+            let live_y0 = if lane_can_gemm {
+                let g = Ops::record(
+                    &[("x", TensorDesc::contiguous(vec![om, ok], DType::Bf16))],
+                    store_op.as_ref(),
+                    |ops, xs| ops.linear("proj", xs[0], on),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut backend = LiveExecBackend::with_config_cuda(
+                    Arc::clone(engine),
+                    LiveBackendConfig {
+                        enable_cuda_graphs: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                backend.bind_weight_source(Arc::clone(&store_op) as Arc<dyn WeightByteSource>);
+                let plan = compile_plan_for(&g, &backend, &default_budget(128 << 20))
+                    .map_err(|e| format!("{enc_name} opposing plan: {e}"))?
+                    .primary()
+                    .ok_or("empty opposing plan")?
+                    .clone();
+                let out = backend
+                    .execute_plan_with_graph_capture(
+                        &g,
+                        &plan,
+                        &BTreeMap::from([(g.inputs[0], x_adv_bytes.clone())]),
+                    )
+                    .map_err(|e| format!("{enc_name} opposing exec: {e}"))?;
+                let got = decode_f32_slice(&out.outputs[&g.outputs[0]], DType::Bf16)
+                    .map_err(|e| e.to_string())?;
+                if (got[0] - 1.0 / 64.0).abs() > 2e-3 {
+                    return Err(format!(
+                        "{enc_name} live GPU opposing stack y[0]={} != 0.015625 (col 0 erased!)",
+                        got[0]
+                    ));
+                }
+                Some(got[0])
+            } else {
+                None
+            };
+            opposing_json.insert(
+                enc_name.to_owned(),
+                serde_json::json!({
+                    "single_refit_gpu_bakes": stack_gpu_bakes,
+                    "cpu_bakes": stats_after_stack.cpu_bakes,
+                    "decoded_col0": dec[0],
+                    "decoded_col1": dec[1],
+                    "pos_subset_col1": pos_dec[1],
+                    "disjoint_aux_untouched": true,
+                    "live_gpu_y0": live_y0,
+                }),
+            );
+        }
+    }
+
+    // 16d. Codex #5420 review item #2 LIVE GPU control:
+    //      (a) Tight EXACT-CAP FP8 run on Ada `sm_89` (and Blackwell `sm_120`) with sibling
+    //          shared-input projections (exercising quant reuse + planned arena workspace),
+    //          confirming `allocated_quant_act_scratch_bytes == 0` on `sm_89`,
+    //          `resident + arena + quant_scratch <= exact_cap`, `allocations_since_ready == 0`,
+    //          both with CUDA graphs ON and OFF!
+    //      (b) Streamed FP8 multi-block selection under a tight VRAM cap forcing `WeightH2D`
+    //          streaming (`ResidencyMode != FullResident`) with stacked opposing named LoRAs!
+    let mut exact_cap_json = serde_json::Value::Null;
+    let mut streamed_fp8_json = serde_json::Value::Null;
+    if actual_target == ExecTarget::Sm89 || SmMask::FP8_TMA.contains(actual_target) {
+        let (em, en, ek) = (16usize, 128usize, 256usize);
+        let wq = det_f32(en * ek, 1621, 0.22);
+        let wk = det_f32(en * ek, 1622, 0.22);
+        let wq_bytes = encode_fp8_rowwise_packed(&wq, en, ek).map_err(|e| e.to_string())?;
+        let wk_bytes = encode_fp8_rowwise_packed(&wk, en, ek).map_err(|e| e.to_string())?;
+        let wq_deq = decode_fp8_rowwise_packed(&wq_bytes, en, ek).map_err(|e| e.to_string())?;
+        let wk_deq = decode_fp8_rowwise_packed(&wk_bytes, en, ek).map_err(|e| e.to_string())?;
+        let store_ec = Arc::new(CheckpointWeightStore::new());
+        store_ec
+            .insert_bytes("model", "q.weight", [en, ek], WeightEncoding::Fp8, wq_bytes)
+            .map_err(|e| e.to_string())?;
+        store_ec
+            .insert_bytes("model", "k.weight", [en, ek], WeightEncoding::Fp8, wk_bytes)
+            .map_err(|e| e.to_string())?;
+        let g_ec = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![em, ek], DType::Bf16))],
+            store_ec.as_ref(),
+            |ops, xs| {
+                let q = ops.linear("q", xs[0], en)?;
+                let k = ops.linear("k", xs[0], en)?;
+                ops.add(q, k)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let x_ec = bf16_roundtrip(&det_f32(em * ek, 1623, 0.4));
+        let x_ec_bytes = encode_f32_slice(&x_ec, DType::Bf16).map_err(|e| e.to_string())?;
+        let ref_q = linear_f64_ref(&x_ec, &wq_deq, em, en, ek);
+        let ref_k = linear_f64_ref(&x_ec, &wk_deq, em, en, ek);
+        let ref_sum: Vec<f32> = ref_q.iter().zip(&ref_k).map(|(a, b)| a + b).collect();
+
+        // Measure planned peak first, then enforce EXACT cap = `plan.peak_total_vram_bytes`!
+        let mut probe_be = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+        probe_be.bind_weight_source(Arc::clone(&store_ec) as Arc<dyn WeightByteSource>);
+        let probe_plan = compile_plan_for(&g_ec, &probe_be, &default_budget(256 << 20))
+            .map_err(|e| format!("exact-cap probe plan: {e}"))?
+            .primary()
+            .ok_or("empty exact-cap probe plan")?
+            .clone();
+        let exact_cap = probe_plan.peak_total_vram_bytes;
+        drop(probe_be);
+
+        let exact_budget = HardwareBudget {
+            usable_vram_bytes: exact_cap,
+            vram_cap_bytes: Some(exact_cap),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut run_exact = |enable_graphs: bool| -> Result<(NumericDiff, usize, u64, u64, u64), String> {
+            let mut be = LiveExecBackend::with_config_cuda(
+                Arc::clone(engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: enable_graphs,
+                    oom_limit_bytes: Some(exact_cap),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            be.bind_weight_source(Arc::clone(&store_ec) as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_for(&g_ec, &be, &exact_budget)
+                .map_err(|e| format!("exact-cap plan (graphs={enable_graphs}): {e}"))?
+                .primary()
+                .ok_or("empty exact-cap plan")?
+                .clone();
+            let out1 = be
+                .execute_plan_with_graph_capture(
+                    &g_ec,
+                    &plan,
+                    &BTreeMap::from([(g_ec.inputs[0], x_ec_bytes.clone())]),
+                )
+                .map_err(|e| format!("exact-cap run1 (graphs={enable_graphs}): {e}"))?;
+            let out2 = be
+                .execute_plan_with_graph_capture(
+                    &g_ec,
+                    &plan,
+                    &BTreeMap::from([(g_ec.inputs[0], x_ec_bytes.clone())]),
+                )
+                .map_err(|e| format!("exact-cap run2 (graphs={enable_graphs}): {e}"))?;
+            let qscratch = be.allocated_quant_act_scratch_bytes();
+            let total_res = be
+                .resident_pinned_bytes()
+                .saturating_add(be.allocated_arena_bytes() as u64)
+                .saturating_add(qscratch as u64);
+            if actual_target == ExecTarget::Sm89 && qscratch != 0 {
+                return Err(format!(
+                    "sm_89 exact-cap MUST NOT allocate out-of-arena quant_act_scratch, got {qscratch} B"
+                ));
+            }
+            if actual_target == ExecTarget::Sm89 && total_res > exact_cap {
+                return Err(format!(
+                    "sm_89 exact-cap exceeded: resident+arena+qscratch={total_res} > cap={exact_cap}"
+                ));
+            }
+            let allocs = out1.allocations_during_run.max(out2.allocations_during_run);
+            if allocs != 0 {
+                return Err(format!("exact-cap unexpected post-Ready allocs: {allocs}"));
+            }
+            let got = decode_f32_slice(&out2.outputs[&g_ec.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let diff = checked_diff_f32(&got, &ref_sum)?;
+            if diff.rel_l2_error > 0.06 {
+                return Err(format!("exact-cap F64 parity failed: {diff:?}"));
+            }
+            Ok((diff, qscratch, total_res, be.stats().cuda_graph_captures, be.stats().cuda_graph_replays))
+        };
+        let (d_graph, qs_graph, tot_graph, caps_ec, reps_ec) = run_exact(true)?;
+        let (d_eager, qs_eager, tot_eager, _, _) = run_exact(false)?;
+        if caps_ec == 0 || reps_ec == 0 {
+            return Err(format!(
+                "exact-cap graphs=true expected captures>0 & replays>0, got {caps_ec}/{reps_ec}"
+            ));
+        }
+        exact_cap_json = serde_json::json!({
+            "exact_cap_bytes": exact_cap,
+            "graphs_on": {
+                "quant_act_scratch_bytes": qs_graph,
+                "resident_plus_arena_bytes": tot_graph,
+                "captures": caps_ec,
+                "replays": reps_ec,
+                "diff": diff_json(d_graph),
+            },
+            "graphs_off": {
+                "quant_act_scratch_bytes": qs_eager,
+                "resident_plus_arena_bytes": tot_eager,
+                "diff": diff_json(d_eager),
+            },
+        });
+
+        // (b) Streamed multi-block FP8 selection with stacked opposing named LoRAs!
+        let (sm, sdim, nblocks) = (16usize, 256usize, 6usize);
+        let cache_st = Arc::new(BakedWeightCache::new(64 << 20));
+        let store_st = Arc::new(CheckpointWeightStore::new());
+        store_st.attach_baked_cache(Arc::clone(&cache_st), Some(Arc::clone(engine)));
+        let mut block_deqs = Vec::with_capacity(nblocks);
+        let mut pos_deltas = Vec::with_capacity(nblocks);
+        let mut neg_deltas = Vec::with_capacity(nblocks);
+        let mut down_p = vec![0.0_f32; sdim];
+        down_p[1] = 1.0;
+        let mut down_n = vec![0.0_f32; sdim];
+        down_n[1] = -1.0;
+        let mut up0 = vec![0.0_f32; sdim];
+        up0[0] = 1.0;
+        for bi in 0..nblocks {
+            let mut w_b = det_f32(sdim * sdim, 1640 + bi as u64, 0.04);
+            for col in 0..sdim {
+                w_b[col] = 0.0;
+            }
+            w_b[0] = 1.0 / 64.0;
+            let packed_b = encode_fp8_rowwise_packed(&w_b, sdim, sdim).map_err(|e| e.to_string())?;
+            block_deqs.push(decode_fp8_rowwise_packed(&packed_b, sdim, sdim).map_err(|e| e.to_string())?);
+            store_st
+                .insert_bytes(
+                    "model",
+                    format!("blocks.{bi}.proj.weight"),
+                    [sdim, sdim],
+                    WeightEncoding::Fp8,
+                    packed_b,
+                )
+                .map_err(|e| e.to_string())?;
+            let mk = format!("blocks.{bi}.proj");
+            pos_deltas.push(
+                LoraLayerDelta::new(mk.clone(), sdim, sdim, 1, 1.0, down_p.clone(), up0.clone(), None, LoraFormat::StandardLora)
+                    .map_err(|e| e.to_string())?,
+            );
+            neg_deltas.push(
+                LoraLayerDelta::new(mk, sdim, sdim, 1, 1.0, down_n.clone(), up0.clone(), None, LoraFormat::StandardLora)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        store_st
+            .push_adapter(
+                "stream_pos",
+                AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                    LoraAdapter::from_layers("stream_pos", LoraFormat::StandardLora, 1.0, pos_deltas),
+                )))
+                .for_slot("model"),
+            )
+            .map_err(|e| format!("streamed push pos: {e}"))?;
+        store_st
+            .push_adapter(
+                "stream_neg",
+                AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                    LoraAdapter::from_layers("stream_neg", LoraFormat::StandardLora, 1.0, neg_deltas),
+                )))
+                .for_slot("model"),
+            )
+            .map_err(|e| format!("streamed push neg: {e}"))?;
+        // Evict opportunistic pre-bake so cold streaming prepare MUST run GPU baking!
+        cache_st.clear();
+        let bakes_before_stream = cache_st.stats().gpu_bakes;
+
+        let g_st = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![sm, sdim], DType::Bf16))],
+            store_st.as_ref(),
+            |ops, xs| {
+                let mut h = xs[0];
+                for bi in 0..nblocks {
+                    let b = ops.block(bi as u32, format!("blocks.{bi}"));
+                    h = b.linear("proj", h, sdim)?;
+                }
+                Ok(h)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut be_st = LiveExecBackend::with_config_cuda(
+            Arc::clone(engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        be_st.bind_weight_source(Arc::clone(&store_st) as Arc<dyn WeightByteSource>);
+        let full_st = compile_plan_for(&g_st, &be_st, &default_budget(256 << 20))
+            .map_err(|e| format!("streamed full probe: {e}"))?
+            .primary()
+            .ok_or("empty full probe")?
+            .clone();
+        // Force streaming residency by capping strictly below FullResident peak!
+        let tight_stream_cap = full_st.peak_total_vram_bytes.saturating_sub(128 << 10);
+        let stream_budget = HardwareBudget {
+            usable_vram_bytes: tight_stream_cap,
+            vram_cap_bytes: Some(tight_stream_cap),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let stream_plan = compile_plan_for(&g_st, &be_st, &stream_budget)
+            .map_err(|e| format!("streamed tight plan: {e}"))?
+            .primary()
+            .ok_or("empty streamed plan")?
+            .clone();
+        if stream_plan.residency_mode == ResidencyMode::FullResident {
+            return Err(format!(
+                "expected streamed FP8 plan under tight cap {tight_stream_cap}, got FullResident"
+            ));
+        }
+        let x_st = bf16_roundtrip(&det_f32(sm * sdim, 1650, 0.35));
+        let x_st_bytes = encode_f32_slice(&x_st, DType::Bf16).map_err(|e| e.to_string())?;
+        let out_st = be_st
+            .execute_plan_with_graph_capture(
+                &g_st,
+                &stream_plan,
+                &BTreeMap::from([(g_st.inputs[0], x_st_bytes)]),
+            )
+            .map_err(|e| format!("streamed FP8 exec: {e}"))?;
+        let st_stats = cache_st.stats();
+        let stream_gpu_bakes = st_stats.gpu_bakes.saturating_sub(bakes_before_stream);
+        if stream_gpu_bakes < nblocks as u64 || st_stats.cpu_bakes != 0 {
+            return Err(format!(
+                "streamed FP8 opposing LoRA expected >= {nblocks} GPU bakes & 0 CPU bakes, got gpu_delta={stream_gpu_bakes} stats={st_stats:?}"
+            ));
+        }
+        if actual_target == ExecTarget::Sm89 && be_st.allocated_quant_act_scratch_bytes() != 0 {
+            return Err(format!(
+                "streamed sm_89 FP8 must have 0 out-of-arena quant_act_scratch, got {}",
+                be_st.allocated_quant_act_scratch_bytes()
+            ));
+        }
+        if out_st.allocations_during_run != 0 {
+            return Err(format!(
+                "streamed FP8 unexpected post-Ready allocs: {}",
+                out_st.allocations_during_run
+            ));
+        }
+        let mut ref_h = x_st;
+        for bd in &block_deqs {
+            ref_h = bf16_roundtrip(&linear_f64_ref(&ref_h, bd, sm, sdim, sdim));
+        }
+        let got_st = decode_f32_slice(&out_st.outputs[&g_st.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let d_st = checked_diff_f32(&got_st, &ref_h)?;
+        if d_st.rel_l2_error > 0.12 {
+            return Err(format!("streamed FP8 opposing stack F64 parity failed: {d_st:?}"));
+        }
+        streamed_fp8_json = serde_json::json!({
+            "residency_mode": format!("{:?}", stream_plan.residency_mode),
+            "tight_cap_bytes": tight_stream_cap,
+            "plan_peak_bytes": stream_plan.peak_total_vram_bytes,
+            "gpu_bakes": stream_gpu_bakes,
+            "cpu_bakes": st_stats.cpu_bakes,
+            "quant_act_scratch_bytes": be_st.allocated_quant_act_scratch_bytes(),
+            "allocations_during_run": out_st.allocations_during_run,
+            "diff": diff_json(d_st),
+        });
+    }
+
     Ok(CaseReceipt {
         name: "fp8_nvfp4_lora",
         status: CaseStatus::Passed,
         actual_dispatched_lane: format!("gpu_fp8_nvfp4_lora_{actual_target}"),
         kernels_used: kernels_used.into_iter().collect(),
-        reference: "independent F64 dequant + (alpha/rank)*strength*B@A oracle + ExecError::Unsupported GPU DoRA refusal".to_owned(),
+        reference: "independent F64 dequant + (alpha/rank)*strength*B@A oracle + opposing stacked LoRAs + exact-cap Ada + streamed FP8 + GPU DoRA refusal".to_owned(),
         result: serde_json::json!({
             "alpha": alpha,
             "rank": rank,
@@ -8490,6 +8990,9 @@ fn case_16_fp8_nvfp4_lora(
             "effective_scale": effective_scale,
             "fp8": fp8_gemm_json,
             "nvfp4": nvfp4_gemm_json,
+            "opposing_named_loras": opposing_json,
+            "exact_cap_fp8": exact_cap_json,
+            "streamed_fp8_opposing_loras": streamed_fp8_json,
         }),
         peak_vram_plan_bytes: peak_plan_vram,
         peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),

@@ -1496,6 +1496,16 @@ impl LiveExecBackend {
         self.cpu_arena.len()
     }
 
+    /// Current byte capacity of the out-of-arena `quant_act_scratch` buffer (`0` for Ada `sm_89`
+    /// `cublaslt_matmul_fp8`, which uses its planned arena workspace slice exclusively).
+    pub fn allocated_quant_act_scratch_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
+        }
+        0
+    }
+
     /// Number of live captured CUDA Graphs currently cached across plans.
     pub fn cached_captured_graph_count(&self) -> usize {
         #[cfg(feature = "cuda")]

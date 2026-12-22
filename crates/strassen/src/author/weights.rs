@@ -4255,4 +4255,142 @@ mod tests {
             "expected ggml refusal, got {err}"
         );
     }
+
+    #[test]
+    fn opposing_named_fp8_nvfp4_loras_preserve_small_coeff_and_subset_isolation() {
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::exec::adapter_cache::{
+            BakedWeightCache, decode_fp8_rowwise_packed, decode_nvfp4_packed,
+            encode_fp8_rowwise_packed, encode_nvfp4_packed,
+        };
+
+        let (n, k) = (16usize, 64usize);
+        // Codex #5420 item #1 adversarial control: base row 0 = [1/64, 0, ...], with opposing
+        // rank-1 unit deltas on column 1 from separately named overlays "pos" (+1) and "neg" (-1).
+        // Repeated per-overlay quantization would scale row 0 to amax=1.0 and erase col 0 (1/64 -> 0);
+        // grouped single-refit baking sums +1 + -1 = 0 before quantizing and preserves 1/64!
+        let mut base_w = vec![0.0_f32; n * k];
+        base_w[0] = 1.0 / 64.0;
+        for row in 1..n {
+            base_w[row * k] = 0.0625;
+        }
+        let mut down_pos = vec![0.0_f32; k];
+        down_pos[1] = 1.0;
+        let mut down_neg = vec![0.0_f32; k];
+        down_neg[1] = -1.0;
+        let mut up_row0 = vec![0.0_f32; n];
+        up_row0[0] = 1.0;
+
+        let make_overlay = |name: &str, down: Vec<f32>| {
+            let d = LoraLayerDelta::new(
+                "proj",
+                k,
+                n,
+                1,
+                1.0,
+                down,
+                up_row0.clone(),
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap();
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers(name, LoraFormat::StandardLora, 1.0, vec![d]),
+            )))
+            .for_slot("model")
+        };
+
+        let dora_delta = LoraLayerDelta::new(
+            "proj",
+            k,
+            n,
+            1,
+            1.0,
+            down_pos.clone(),
+            up_row0.clone(),
+            Some(vec![1.0_f32; n]),
+            LoraFormat::Dora,
+        )
+        .unwrap();
+        let dora_overlay = AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+            LoraAdapter::from_layers("dora_bad", LoraFormat::Dora, 1.0, vec![dora_delta]),
+        )))
+        .for_slot("model");
+
+        for enc in [WeightEncoding::Fp8, WeightEncoding::NvFp4] {
+            let base_bytes = match enc {
+                WeightEncoding::Fp8 => encode_fp8_rowwise_packed(&base_w, n, k).unwrap(),
+                WeightEncoding::NvFp4 => encode_nvfp4_packed(&base_w, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            let aux_base = base_bytes.clone();
+            let store = CheckpointWeightStore::new();
+            let cache = Arc::new(BakedWeightCache::new(16 << 20));
+            store.attach_baked_cache(Arc::clone(&cache), None);
+            store
+                .insert_bytes("model", "proj.weight", [n, k], enc, base_bytes.clone())
+                .unwrap();
+            store
+                .insert_bytes("aux", "proj.weight", [n, k], enc, aux_base.clone())
+                .unwrap();
+
+            store
+                .push_adapter("pos", make_overlay("pos", down_pos.clone()))
+                .unwrap();
+            let digest_both = store
+                .push_adapter("neg", make_overlay("neg", down_neg.clone()))
+                .unwrap();
+
+            // 1. Full opposing stack ("pos" + "neg"): single refit preserves col 0 = 1/64, col 1 = 0!
+            let full_bytes = store.load_weight_bytes("model", "proj.weight").unwrap();
+            let full_dec = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&full_bytes, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&full_bytes, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                (full_dec[0] - 1.0 / 64.0).abs() < 1e-4,
+                "{enc}: opposing named LoRAs erased col 0 (got {}, expected {})",
+                full_dec[0],
+                1.0 / 64.0
+            );
+            assert!(
+                full_dec[1].abs() < 1e-4,
+                "{enc}: opposing named LoRAs left residual on col 1 (got {})",
+                full_dec[1]
+            );
+
+            // 2. Disjoint slot "aux" stays untouched by overlays targeting "model".
+            assert_eq!(
+                store.load_weight_bytes("aux", "proj.weight").unwrap(),
+                aux_base
+            );
+
+            // 3. Subset selection ("pos" only) applies +1.0 on col 1 cleanly.
+            let subset = vec!["pos".to_owned()];
+            let pos_bytes = store
+                .load_weight_bytes_for_subset("model", "proj.weight", Some(&subset))
+                .unwrap();
+            let pos_dec = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&pos_bytes, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&pos_bytes, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                (pos_dec[1] - 1.0).abs() < 0.05,
+                "{enc}: pos-only subset expected ~1.0 on col 1, got {}",
+                pos_dec[1]
+            );
+
+            // 4. DoRA refusal preserves active stack digest without mutation.
+            let err = store
+                .push_adapter("dora_bad", dora_overlay.clone())
+                .expect_err("DoRA on FP8/NVFP4 must refuse");
+            assert!(
+                matches!(err, AuthorError::Exec(ExecError::Unsupported { .. })),
+                "{enc}: expected ExecError::Unsupported for DoRA, got {err:?}"
+            );
+            assert_eq!(store.adapter_digest(), digest_both);
+        }
+    }
 }
