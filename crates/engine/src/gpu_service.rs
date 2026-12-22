@@ -9305,6 +9305,7 @@ if __name__ == "__main__":
         fs::set_permissions(&strassen_bin, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&custom_bin, b"not-an-executable-elf").unwrap();
         fs::set_permissions(&custom_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.path().join("custom.wasm"), b"\0asm").unwrap();
 
         let gens_dir = dir.path().join("gens");
         let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
