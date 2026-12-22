@@ -533,7 +533,7 @@ impl ModelPlugin for MinimaxH3Plugin {
     }
 
     fn load_session_for(&self, engine: Arc<Engine>, weights: &WeightSlots, key: Option<&WarmSessionKeySpec>) -> ModelResult<Box<dyn ModelSession>> {
-        let flag = |name: &str| key.and_then(|k| k.extra_flags.iter().find(|(kn, _)| kn == name).map(|(_, v)| v.as_str()));
+        let flag = |name: &str| key.and_then(|k| k.extra_flags.iter().find(|(kn, _)| kn.as_str() == name).map(|(_, v)| v.as_str()));
         let requested_trunk = match flag("requested_trunk") {
             Some("Ref2va") => MinimaxH3Variant::Ref2va,
             Some("Custom") => MinimaxH3Variant::Custom,

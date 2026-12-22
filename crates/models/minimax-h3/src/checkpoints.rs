@@ -1191,7 +1191,7 @@ pub fn dominant_quant_lane_of_component(comp: &tensorfs::format::Component) -> Q
         return QuantLane::Bf16;
     };
     match &t.body {
-        tensorfs::format::Body::Encoded { format, .. } => match format.as_str() {
+        tensorfs::format::Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
             "int8.convrot" | "int8" => QuantLane::Int8ConvRot,
             "w4a8.convrot" | "w4a8" => QuantLane::W4A8ConvRot,
             "fp8.rowwise" => QuantLane::Fp8Rowwise,

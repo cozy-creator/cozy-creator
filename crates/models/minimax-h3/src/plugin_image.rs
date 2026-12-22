@@ -58,7 +58,6 @@ use crate::runner::{
 use crate::video_vae::decoder::{
     H3DecoderMode, H3ViTDecoderConfig, decode_h3_vit_image_rgb8,
 };
-use crate::video_vae::encoder::H3VaeEncoderConfig;
 use crate::{MinimaxH3Modulation, build_h3_rope_tables};
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
@@ -726,7 +725,7 @@ impl MinimaxH3ImagePlugin {
                 let env = (&cfg, &text_host);
                 let out = s.aux_host.run_request_with(split_ctx, 1, &env, |r, (c, th)| {
                     Box::pin(async move {
-                        let t_in = r.import(th.clone()).await?;
+                        let t_in = r.import((*th).clone()).await?;
                         let refined = r.compute(&t_in, |ops, x| forward_h3_token_refiner(ops, &c.dit, x)).await?;
                         r.readback(&refined).await
                     })

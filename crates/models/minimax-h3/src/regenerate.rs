@@ -222,7 +222,7 @@ pub fn forward_latent_resizer_3d<'g>(
 
     let mut h = ops.conv3d("conv_in", x, c, [3, 3, 3], [1, 1, 1], [1, 1, 1])?;
 
-    let mut run_half = |stage: &str, count: usize, mut cur: Value<'g>| -> AuthorResult<Value<'g>> {
+    let run_half = |stage: &str, count: usize, mut cur: Value<'g>| -> AuthorResult<Value<'g>> {
         let mut idx = 0usize;
         for b_i in 0..count {
             cur = ops.block(idx, stage, |blk| res_block_emb_3d(blk, cfg, cur, emb))?;

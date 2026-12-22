@@ -958,7 +958,7 @@ impl Pdd8TurboOverlay {
     pub fn compose_with_stack(&self, stack: &H3AdapterStack) -> H3AdapterStack {
         let mut out = H3AdapterStack::new();
         out.push_lora_adapter(H3AdapterKind::Pdd8Turbo, self.lora.clone());
-        for ad in stack.adapters() {
+        for ad in stack.entries() {
             out.push(ad.clone());
         }
         out

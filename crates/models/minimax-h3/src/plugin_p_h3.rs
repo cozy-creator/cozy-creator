@@ -647,7 +647,7 @@ impl PH3ImagePlugin {
                 let env = (&dit_cfg, &text_host);
                 let out = s.aux_host.run_request_with(split_ctx, 1, &env, |r, (dcfg, th)| {
                     Box::pin(async move {
-                        let text_in = r.import(th.clone()).await?;
+                        let text_in = r.import((*th).clone()).await?;
                         let refined = r.compute(&text_in, |ops, x| forward_h3_token_refiner(ops, dcfg, x)).await?;
                         r.readback(&refined).await
                     })

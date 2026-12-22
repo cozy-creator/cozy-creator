@@ -307,7 +307,7 @@ impl H3DitBlockSpec {
             Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
         } else if matches!(
             self.attn_policy.backend,
-            AttentionBackend::Int8Mma | AttentionBackend::SparseSol
+            AttentionBackend::Int8Mma
         ) || matches!(
             self.attn_policy.dense_step_backend,
             AttentionBackend::Int8Mma
@@ -642,26 +642,25 @@ pub fn forward_h3_project_static_rows<'g>(
     for &run in runs {
         let (src, offset, len) = match run {
             H3StaticRun::Text { offset, len } => (
-                refined_text.ok_or_else(|| {
-                    AuthorError::InvalidGraph("missing text_embeds for H3StaticRun::Text".into())
+                refined_text.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_project_static".into(),
+                    detail: "missing text_embeds for H3StaticRun::Text".into(),
                 })?,
                 offset,
                 len,
             ),
             H3StaticRun::CondVideo { offset, len } => (
-                cond_v_h.ok_or_else(|| {
-                    AuthorError::InvalidGraph(
-                        "missing cond_video for H3StaticRun::CondVideo".into(),
-                    )
+                cond_v_h.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_project_static".into(),
+                    detail: "missing cond_video for H3StaticRun::CondVideo".into(),
                 })?,
                 offset,
                 len,
             ),
             H3StaticRun::CondAudio { offset, len } => (
-                cond_a_h.ok_or_else(|| {
-                    AuthorError::InvalidGraph(
-                        "missing cond_audio for H3StaticRun::CondAudio".into(),
-                    )
+                cond_a_h.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_project_static".into(),
+                    detail: "missing cond_audio for H3StaticRun::CondAudio".into(),
                 })?,
                 offset,
                 len,
@@ -748,8 +747,9 @@ pub fn forward_h3_ref2va_dit_step<'g>(
     for &run in &spec.pack_runs {
         match run {
             H3PackRun::Static { offset, len } => {
-                let s = static_packed.ok_or_else(|| {
-                    AuthorError::InvalidGraph("H3PackRun::Static requires static_packed".into())
+                let s = static_packed.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_ref2va_step".into(),
+                    detail: "H3PackRun::Static requires static_packed".into(),
                 })?;
                 let total = ops.shape(s)?[0];
                 packed_parts.push(if offset == 0 && len == total {
@@ -760,10 +760,9 @@ pub fn forward_h3_ref2va_dit_step<'g>(
                 cursor += len;
             }
             H3PackRun::TargetAudio { offset, len } => {
-                let a = ta_h.ok_or_else(|| {
-                    AuthorError::InvalidGraph(
-                        "H3PackRun::TargetAudio with target_audio_len == 0".into(),
-                    )
+                let a = ta_h.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_ref2va_step".into(),
+                    detail: "H3PackRun::TargetAudio with target_audio_len == 0".into(),
                 })?;
                 let total = ops.shape(a)?[0];
                 packed_parts.push(if offset == 0 && len == total {
@@ -775,10 +774,9 @@ pub fn forward_h3_ref2va_dit_step<'g>(
                 cursor += len;
             }
             H3PackRun::TargetVideo { offset, len } => {
-                let v = tv_h.ok_or_else(|| {
-                    AuthorError::InvalidGraph(
-                        "H3PackRun::TargetVideo with target_video_len == 0".into(),
-                    )
+                let v = tv_h.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_ref2va_step".into(),
+                    detail: "H3PackRun::TargetVideo with target_video_len == 0".into(),
                 })?;
                 let total = ops.shape(v)?[0];
                 packed_parts.push(if offset == 0 && len == total {
@@ -790,8 +788,9 @@ pub fn forward_h3_ref2va_dit_step<'g>(
                 cursor += len;
             }
             H3PackRun::Pad { len } => {
-                let z = pad_zeros.ok_or_else(|| {
-                    AuthorError::InvalidGraph("H3PackRun::Pad requires pad_zeros".into())
+                let z = pad_zeros.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "h3_ref2va_step".into(),
+                    detail: "H3PackRun::Pad requires pad_zeros".into(),
                 })?;
                 let total = ops.shape(z)?[0];
                 packed_parts.push(if len == total { z } else { ops.slice(z, 0, 0, len)? });
@@ -1382,7 +1381,9 @@ pub fn denoise_h3_ref2va_on_session(
                     vec![stage.pad_len, h],
                     DType::Bf16,
                 ))
-            });
+            })
+            .transpose()
+            .map_err(|e| ModelError::Execution(e.to_string()))?;
         let cos_host = HostTensor::from_f32(&stage.rope_cos, vec![stage.s_r, half])
             .map_err(|e| ModelError::Execution(e.to_string()))?;
         let sin_host = HostTensor::from_f32(&stage.rope_sin, vec![stage.s_r, half])

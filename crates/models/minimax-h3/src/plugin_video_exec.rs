@@ -1992,8 +1992,8 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
                 )
                 .await
                 .map_err(|e| match e {
-                    crate::MinimaxH3Error::Strassen(Error::OutOfMemory(m)) => {
-                        AuthorError::Backend(strassen::exec::ExecError::OutOfMemory(m))
+                    crate::MinimaxH3Error::Strassen(err @ Error::OutOfMemory(_)) => {
+                        AuthorError::Strassen(err)
                     }
                     other => AuthorError::InvalidOp {
                         op: "h3_vit_video_decode".into(),
@@ -4391,7 +4391,7 @@ pub fn execute_minimax_h3_upscale_on_session(
     let noise_rows = rng.draw_normal("regenerate_video_noise", &[low_rows.len()]);
     let start = plan.start_sigma as f32;
     let one_minus_start = 1.0_f32 - start;
-    let mut video_rows: Vec<f32> = low_rows
+    let video_rows: Vec<f32> = low_rows
         .iter()
         .zip(noise_rows.iter())
         .map(|(&lo, &eps)| one_minus_start * lo + start * eps)
