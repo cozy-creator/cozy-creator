@@ -54,10 +54,10 @@ fn cpu_session() -> AuthorSession {
         block_compute_ms_hint: 0.1,
     };
     let spec = RequestSpec::new(1, OperationId::new("audit", "control"), budget);
-    AuthorSession::new(spec, Engine::cpu(SmArch::Sm120))
+    AuthorSession::new(Engine::cpu(SmArch::Sm120), spec)
 }
 
-fn make_f32_tensor(req: &mut Request<'_>, shape: Vec<usize>, vals: &[f32]) -> Tensor<'_> {
+fn make_f32_tensor<'r>(req: &mut Request<'r>, shape: Vec<usize>, vals: &[f32]) -> Tensor<'r> {
     let ht = HostTensor::from_f32(vals, shape).unwrap();
     ready(req.import(ht)).unwrap()
 }
@@ -291,8 +291,8 @@ fn p1_8_zero_input_compute_with_ops_seq_layout_succeeds() {
     let mut host = SessionRequestHost::new(&mut session);
     with_request(&mut host, |req| {
         let layout = SeqLayout::new()
-            .seg("text", 4, SegKind::Text)
-            .seg("img", 8, SegKind::Image);
+            .seg("text", 4, SegKind::Causal)
+            .seg("img", 8, SegKind::Dense);
         let out = ready(req.compute(&(), |ops, ()| {
             let seq = ops.seq(&layout);
             let total = seq.total_len_value();
@@ -497,6 +497,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     let payload: serde_json::Value = serde_json::from_str(&recorded[0].3).unwrap();
     assert_eq!(payload["prompt"], "hello");
     assert_eq!(payload["count"], 7);
+    drop(host);
 
     // 5. Image output selector is generated on `Operation` & descriptor and unwraps Engine result
     //    documents (`{"image": {...}, "model": ...}`) automatically during `req.spawn`.
