@@ -19,9 +19,10 @@ use serde::Serialize;
 use strassen::Engine;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
-    ComputeHost, EncodedHostOutput, HostTensor, LayerPack, OperationId, OperationRegistry,
-    RequestSpec, Taps, Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
+    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
+    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
+    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
+    TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -293,51 +294,68 @@ fn build_text_encode_request(
         }
     }
 
-    match &spec.taps {
-        Taps::Final => {}
-        Taps::FinalNorm => {
-            req.include_final_norm = true;
-            req.pre_final_norm = false;
+    let mut layer_indices = Vec::new();
+    let mut saw_final_norm = false;
+    let mut saw_pre_final_norm = false;
+    for tap in &spec.taps.ordered {
+        match tap {
+            Tap::FinalNorm => saw_final_norm = true,
+            Tap::PreFinalNorm => saw_pre_final_norm = true,
+            Tap::BlockOut(i) | Tap::AfterMedia(i) => layer_indices.push(*i as usize),
+            Tap::Embedding | Tap::Named(_, _) => {}
         }
-        Taps::PreFinalNorm => {
-            req.pre_final_norm = true;
-            req.include_final_norm = false;
-        }
-        Taps::Layers { ids, pack } => {
-            req.layer_indices = ids.clone();
-            match pack {
-                LayerPack::Concat => {
-                    req.concat_layers = true;
-                }
-                LayerPack::Stack => {
-                    req.concat_layers = false;
-                }
-                LayerPack::Interleaved => {
-                    req.concat_layers = true;
-                    req.packing = Some("gemma_interleaved".into());
-                }
+    }
+    if saw_final_norm {
+        req.include_final_norm = true;
+        req.pre_final_norm = false;
+    } else if saw_pre_final_norm {
+        req.pre_final_norm = true;
+        req.include_final_norm = false;
+    }
+    if !layer_indices.is_empty() {
+        req.layer_indices = layer_indices;
+        match spec.taps.pack {
+            LayerPack::Concat => {
+                req.concat_layers = true;
+            }
+            LayerPack::Stack => {
+                req.concat_layers = false;
+            }
+            LayerPack::Interleaved => {
+                req.concat_layers = true;
+                req.packing = Some("gemma_interleaved".into());
             }
         }
     }
 
     // Resolve ordered reference handles through ArtifactStore preserving exact index order!
-    if !spec.images.is_empty() {
+    if !spec.media.is_empty() {
         req.return_image_pad_mask = true;
-        let mut rgb_images = Vec::with_capacity(spec.images.len());
-        let mut ref_media = Vec::with_capacity(spec.images.len());
-        for img in spec.images {
-            let host_img = artifacts.resolve_image(img)?;
-            let rgb = host_img.to_rgb8()?;
-            let mut rgb_entry =
-                TextEncodeRgbImage::validated(host_img.width(), host_img.height(), rgb).map_err(
-                    |e| AuthorError::InvalidOp {
+        let mut rgb_images = Vec::with_capacity(spec.media.len());
+        let mut ref_media = Vec::with_capacity(spec.media.len());
+        for media in spec.media {
+            match media {
+                Media::Image(img) => {
+                    let host_img = artifacts.resolve_image(img)?;
+                    let rgb = host_img.to_rgb8()?;
+                    let mut rgb_entry =
+                        TextEncodeRgbImage::validated(host_img.width(), host_img.height(), rgb)
+                            .map_err(|e| AuthorError::InvalidOp {
+                                op: "Request::encode_text".into(),
+                                detail: e.to_string(),
+                            })?;
+                    rgb_entry.id = Some(img.artifact_id().to_owned());
+                    ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
+                    rgb_images.push(rgb_entry);
+                }
+                Media::Video { .. } | Media::Audio(_) => {
+                    return Err(AuthorError::Unsupported {
                         op: "Request::encode_text".into(),
-                        detail: e.to_string(),
-                    },
-                )?;
-            rgb_entry.id = Some(img.artifact_id().to_owned());
-            ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
-            rgb_images.push(rgb_entry);
+                        detail: "legacy TextEncoderService bridge only accepts Media::Image"
+                            .to_owned(),
+                    });
+                }
+            }
         }
         req.images = rgb_images;
         req.references = ref_media;
@@ -914,7 +932,25 @@ mod tests {
     use crate::ctx::{InvokeMeta, LocalRunHarness, NoopProgressSink};
     use crate::text_encoder::TextEncoderService;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::prelude::{ImageEncode, TextEncode};
+    use strassen::prelude::{ImageEncode, Kv, Lm, LmOut, Media, Ops, Pos, TextEncode, Toks};
+
+    fn test_stub_lm_forward<'g>(
+        _o: &Ops<'g>,
+        _t: &Toks<'g>,
+        _p: &Pos<'g>,
+        _kv: &mut Kv<'g>,
+    ) -> AuthorResult<LmOut<'g>> {
+        Ok(LmOut {
+            logits: None,
+            hidden: None,
+        })
+    }
+
+    const TEST_LM: Lm = Lm {
+        forward: test_stub_lm_forward,
+        media: None,
+        draft: None,
+    };
 
     struct MultimodalEchoEncoder;
 
@@ -1010,11 +1046,11 @@ mod tests {
                 &(img_a.clone(), img_b.clone()),
                 |req, (a, b)| {
                     Box::pin(async move {
-                        let refs_ab = [a.clone(), b.clone()];
+                        let refs_ab = [Media::Image(a.clone()), Media::Image(b.clone())];
                         let enc_ab = req
                             .encode_text(
                                 "text_encoder",
-                                &TextEncode::chat("a fox with refs").with_images(&refs_ab),
+                                &TextEncode::chat(&TEST_LM, "a fox with refs").with_media(&refs_ab),
                             )
                             .await?;
                         let mask_ab = req
@@ -1028,18 +1064,18 @@ mod tests {
                             .await?;
                         let hidden_ab_rb = req.readback(&hidden_ab).await?;
 
-                        let refs_ba = [b.clone(), a.clone()];
+                        let refs_ba = [Media::Image(b.clone()), Media::Image(a.clone())];
                         let enc_ba = req
                             .encode_text(
                                 "text_encoder",
-                                &TextEncode::chat("a fox with refs").with_images(&refs_ba),
+                                &TextEncode::chat(&TEST_LM, "a fox with refs").with_media(&refs_ba),
                             )
                             .await?;
                         let hidden_ba_rb = req.readback(&enc_ba.hidden).await?;
 
                         // Empty prompt & zero-reference run must still succeed cleanly.
                         let enc_empty = req
-                            .encode_text("text_encoder", &TextEncode::raw(""))
+                            .encode_text("text_encoder", &TextEncode::raw(&TEST_LM, ""))
                             .await?;
 
                         // RecordingProgressSink wants_previews() == true -> preview succeeds!
@@ -1138,7 +1174,7 @@ mod tests {
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {
                     let enc = req
-                        .encode_text("text_encoder", &TextEncode::raw("boost"))
+                        .encode_text("text_encoder", &TextEncode::raw(&TEST_LM, "boost"))
                         .await?;
                     let y = req
                         .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))
@@ -1158,7 +1194,7 @@ mod tests {
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {
                     let enc = req
-                        .encode_text("text_encoder", &TextEncode::raw("clean session b"))
+                        .encode_text("text_encoder", &TextEncode::raw(&TEST_LM, "clean session b"))
                         .await?;
                     let y = req
                         .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))
