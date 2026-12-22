@@ -211,6 +211,100 @@ mod user_pkg {
         req.template(role, model, &chat)
     }
 
+    fn oracle_rms<'g>(
+        b: &Ops<'g>,
+        name: &str,
+        x: Value<'g>,
+        cfg: &qwen3_5::Qwen35Config,
+    ) -> Result<Value<'g>> {
+        if !cfg.zero_centered_rmsnorm {
+            return b.rms_norm_weighted(name, x, cfg.rms_norm_eps);
+        }
+        let sh = b.shape(x)?;
+        let dt = b.dtype(x)?;
+        let dim = *sh.last().unwrap();
+        let base = b.rms_norm(name, x, cfg.rms_norm_eps)?;
+        let w = b.weight_tensor(&format!("{name}.weight"), &[dim], dt)?;
+        let mut wsh = vec![1usize; sh.len()];
+        wsh[sh.len() - 1] = dim;
+        let w_exp = b.expand(b.reshape(w, wsh)?, &sh)?;
+        b.add(base, b.mul(base, w_exp)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_draft_block<'g>(
+        b: &Ops<'g>,
+        e: Value<'g>,
+        h_prev_v: Value<'g>,
+        pos_v: Value<'g>,
+        seq_len: usize,
+        cfg: &qwen3_5::Qwen35Config,
+        enorm_k: &str,
+        hnorm_k: &str,
+        eh_k: &str,
+        post_k: &str,
+    ) -> Result<(Value<'g>, Value<'g>, Value<'g>)> {
+        let h = cfg.hidden_size;
+        let q_dim = cfg.heads * cfg.head_dim;
+        let kv_dim = cfg.kv_heads * cfg.head_dim;
+        let en = oracle_rms(b, enorm_k, e, cfg)?;
+        let hn = oracle_rms(b, hnorm_k, h_prev_v, cfg)?;
+        let eh = b.concat(&[en, hn], 2)?;
+        let x = b.linear(eh_k, eh, h)?;
+        let an = oracle_rms(b, "attn_norm", x, cfg)?;
+
+        let qg = b.linear_opt_bias("attn_q", an, 2 * q_dim)?;
+        let qg5 = b.reshape(qg, [1, seq_len, cfg.heads, 2, cfg.head_dim])?;
+        let q = b.reshape(
+            b.slice(qg5, 3, 0, 1)?,
+            [1, seq_len, cfg.heads, cfg.head_dim],
+        )?;
+        let gate = b.reshape(
+            b.slice(qg5, 3, 1, 1)?,
+            [1, seq_len, cfg.heads, cfg.head_dim],
+        )?;
+        let k = b.reshape(
+            b.linear_opt_bias("attn_k", an, kv_dim)?,
+            [1, seq_len, cfg.kv_heads, cfg.head_dim],
+        )?;
+        let v = b.reshape(
+            b.linear_opt_bias("attn_v", an, kv_dim)?,
+            [1, seq_len, cfg.kv_heads, cfg.head_dim],
+        )?;
+        let q = oracle_rms(b, "attn_q_norm", q, cfg)?;
+        let k = oracle_rms(b, "attn_k_norm", k, cfg)?;
+        let q = b.rope_pos_sections(
+            q,
+            pos_v,
+            cfg.partial_rotary_dim,
+            false,
+            cfg.rope_theta,
+            cfg.mrope_sections,
+        )?;
+        let k = b.rope_pos_sections(
+            k,
+            pos_v,
+            cfg.partial_rotary_dim,
+            false,
+            cfg.rope_theta,
+            cfg.mrope_sections,
+        )?;
+        let mut attn = Attn::new(cfg.heads, cfg.kv_heads, cfg.head_dim);
+        attn.scale = Some(1.0_f32 / (cfg.head_dim as f32).sqrt());
+        attn.causal = Causal::BottomRight;
+        let y = b.attention(q, &[(k, v)], &attn)?;
+        let gy = b.mul(y, b.sigmoid(gate)?)?;
+        let flat = b.reshape(gy, [1, seq_len, q_dim])?;
+        let ao = b.linear_opt_bias("attn_output", flat, h)?;
+        let u = b.add(x, ao)?;
+        let fn_in = oracle_rms(b, post_k, u, cfg)?;
+        let g_mlp = b.linear("ffn_gate", fn_in, cfg.intermediate_size)?;
+        let u_mlp = b.linear("ffn_up", fn_in, cfg.intermediate_size)?;
+        let mlp = b.linear("ffn_down", b.silu_mul(g_mlp, u_mlp)?, h)?;
+        let y_out = b.add(u, mlp)?;
+        Ok((k, v, y_out))
+    }
+
     /// Direct stateless shifted-target oracle for `qwen3_5::draft_forward` (ZERO shared code with
     /// `GenerateRunner` or `run_draft_forward_step`!):
     /// Given `ids[0..L]`, `positions[0..L]`, and exact shifted target carries `[0, h_0..h_{L-2}]`,
@@ -256,91 +350,23 @@ mod user_pkg {
                 let s = ops.slot(role)?;
                 let e_raw = s.embedding("token_embd", ids_v)?;
                 let e = s.reshape(e_raw, [1, seq_len, h])?;
-                let q_dim = cfg.heads * cfg.head_dim;
-                let kv_dim = cfg.kv_heads * cfg.head_dim;
-                let rms = |b: &Ops<'_>, name: &str, x: Value<'_>| -> Result<Value<'_>> {
-                    if !cfg.zero_centered_rmsnorm {
-                        return b.rms_norm_weighted(name, x, cfg.rms_norm_eps);
-                    }
-                    let sh = b.shape(x)?;
-                    let dt = b.dtype(x)?;
-                    let dim = *sh.last().unwrap();
-                    let base = b.rms_norm(name, x, cfg.rms_norm_eps)?;
-                    let w = b.weight_tensor(&format!("{name}.weight"), &[dim], dt)?;
-                    let mut wsh = vec![1usize; sh.len()];
-                    wsh[sh.len() - 1] = dim;
-                    let w_exp = b.expand(b.reshape(w, wsh)?, &sh)?;
-                    b.add(base, b.mul(base, w_exp)?)
-                };
-
                 let use_hf = s.has_weight("mtp.eh_proj.weight");
-                let run_block = |b: &Ops<'_>,
-                                 enorm_k: &str,
-                                 hnorm_k: &str,
-                                 eh_k: &str,
-                                 post_k: &str|
-                 -> Result<(Value<'_>, Value<'_>, Value<'_>)> {
-                    let en = rms(b, enorm_k, e)?;
-                    let hn = rms(b, hnorm_k, h_prev_v)?;
-                    let eh = b.concat(&[en, hn], 2)?;
-                    let x = b.linear(eh_k, eh, h)?;
-                    let an = rms(b, "attn_norm", x)?;
-
-                    let qg = b.linear_opt_bias("attn_q", an, 2 * q_dim)?;
-                    let qg5 = b.reshape(qg, [1, seq_len, cfg.heads, 2, cfg.head_dim])?;
-                    let q = b.reshape(b.slice(qg5, 3, 0, 1)?, [1, seq_len, cfg.heads, cfg.head_dim])?;
-                    let gate =
-                        b.reshape(b.slice(qg5, 3, 1, 1)?, [1, seq_len, cfg.heads, cfg.head_dim])?;
-                    let k = b.reshape(
-                        b.linear_opt_bias("attn_k", an, kv_dim)?,
-                        [1, seq_len, cfg.kv_heads, cfg.head_dim],
-                    )?;
-                    let v = b.reshape(
-                        b.linear_opt_bias("attn_v", an, kv_dim)?,
-                        [1, seq_len, cfg.kv_heads, cfg.head_dim],
-                    )?;
-                    let q = rms(b, "attn_q_norm", q)?;
-                    let k = rms(b, "attn_k_norm", k)?;
-                    let q = b.rope_pos_sections(
-                        q,
-                        pos_v,
-                        cfg.partial_rotary_dim,
-                        false,
-                        cfg.rope_theta,
-                        cfg.mrope_sections,
-                    )?;
-                    let k = b.rope_pos_sections(
-                        k,
-                        pos_v,
-                        cfg.partial_rotary_dim,
-                        false,
-                        cfg.rope_theta,
-                        cfg.mrope_sections,
-                    )?;
-                    let mut attn = Attn::new(cfg.heads, cfg.kv_heads, cfg.head_dim);
-                    attn.scale = Some(1.0_f32 / (cfg.head_dim as f32).sqrt());
-                    attn.causal = Causal::BottomRight;
-                    let y = b.attention(q, &[(k, v)], &attn)?;
-                    let gy = b.mul(y, b.sigmoid(gate)?)?;
-                    let flat = b.reshape(gy, [1, seq_len, q_dim])?;
-                    let ao = b.linear_opt_bias("attn_output", flat, h)?;
-                    let u = b.add(x, ao)?;
-                    let fn_in = rms(b, post_k, u)?;
-                    let g_mlp = b.linear("ffn_gate", fn_in, cfg.intermediate_size)?;
-                    let u_mlp = b.linear("ffn_up", fn_in, cfg.intermediate_size)?;
-                    let mlp = b.linear("ffn_down", b.silu_mul(g_mlp, u_mlp)?, h)?;
-                    let y_out = b.add(u, mlp)?;
-                    Ok((k, v, y_out))
-                };
-
                 let (k_out, v_out, y) = if use_hf {
                     let b = s.sub("mtp");
-                    run_block(&b, "enorm", "hnorm", "eh_proj", "ffn_norm")?
+                    oracle_draft_block(
+                        &b, e, h_prev_v, pos_v, seq_len, cfg, "enorm", "hnorm", "eh_proj",
+                        "ffn_norm",
+                    )?
                 } else {
                     let mut kv_out = None;
                     let y = s.block(cfg.trunk_layers, "blk", |b| {
-                        let (k, v, y_blk) = run_block(
+                        let (k, v, y_blk) = oracle_draft_block(
                             b,
+                            e,
+                            h_prev_v,
+                            pos_v,
+                            seq_len,
+                            cfg,
                             "nextn.enorm",
                             "nextn.hnorm",
                             "nextn.eh_proj",
@@ -357,7 +383,7 @@ mod user_pkg {
                 } else {
                     cfg.shared_head_norm_or_target()
                 };
-                let h_out = rms(&s, head_norm, y)?;
+                let h_out = oracle_rms(&s, head_norm, y, cfg)?;
                 let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
                 let logits = s.linear("output", last_row, cfg.vocab_size)?;
                 Ok(vec![k_out, v_out, logits])
