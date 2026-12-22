@@ -781,6 +781,19 @@ impl AuthorSession {
         Ok(digest)
     }
 
+    /// Atomically replace the entire named adapter stack (`CheckpointWeightStore::set_adapter_stack`).
+    /// On validation or prebake failure, rolls back to the exact previous stack and keeps backend
+    /// bindings synchronized with the restored store state.
+    pub fn set_adapter_stack(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+    ) -> AuthorResult<u64> {
+        let store = self.require_store("set_adapter_stack")?;
+        let res = store.set_adapter_stack(stack);
+        self.rebind_weights(store);
+        res
+    }
+
     pub fn push_adapter(
         &mut self,
         name: impl Into<String>,

@@ -26,8 +26,8 @@ use strassen::author::{
     TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
@@ -501,6 +501,21 @@ pub fn mount_hf_llm_checkpoint_slot(
     Some((cfg_bytes, tok))
 }
 
+/// High-water VRAM telemetry recorded across a [`HostAuthorSession::run_request_with`] call (`S5`).
+///
+/// Explicitly separates true high-water peak VRAM sampled across stages/steps, end-of-request
+/// post-settle residency, and configured VRAM cap alongside sampling provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct RequestVramTelemetry {
+    pub peak_vram_bytes: u64,
+    pub peak_plan_vram_bytes: u64,
+    pub end_residency_bytes: u64,
+    pub vram_cap_bytes: Option<u64>,
+    pub sample_count: u64,
+    pub sample_source: &'static str,
+    pub sample_interval: &'static str,
+}
+
 /// Host-owned execution session stored inside a model's [`crate::ModelSession`] (`cr-434`/`cr-444`).
 ///
 /// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], and [`ArtifactStore`]
@@ -526,6 +541,7 @@ pub struct HostAuthorSession {
     active_adapter_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
+    last_vram_telemetry: RequestVramTelemetry,
 }
 
 impl HostAuthorSession {
@@ -567,7 +583,7 @@ impl HostAuthorSession {
             .or_else(|| {
                 engine
                     .mem_info()
-                    .map(|(free, _total)| free)
+                    .map(|(used, total)| total.saturating_sub(used))
                     .filter(|&b| b > 0)
             })
             .or(cap)
@@ -612,6 +628,7 @@ impl HostAuthorSession {
             active_adapter_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         })
     }
 
@@ -627,6 +644,59 @@ impl HostAuthorSession {
             .map(|v| *v)
             .filter(|&b| b > 0);
         Self::open_for_engine(engine, cap, store)
+    }
+
+    /// Open a CPU-backed [`HostAuthorSession`] for deterministic in-memory unit tests in model
+    /// crates (production entrypoints MUST call [`Self::open`] / [`Self::open_for_session`]).
+    #[doc(hidden)]
+    pub fn open_for_cpu_test(
+        engine: Arc<Engine>,
+        vram_cap_bytes: Option<u64>,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let cap = vram_cap_bytes.filter(|&b| b > 0);
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: cap,
+        };
+        let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
+        store.clear_adapters();
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        let usable = cap.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES);
+        let budget = HardwareBudget {
+            usable_vram_bytes: usable,
+            vram_cap_bytes: cap,
+            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+            steps: 1,
+            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+        };
+        let spec = RequestSpec::new(1, OperationId::new("strassen", "cpu_test"), budget);
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+        Ok(Self {
+            session,
+            store,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            baked_cache,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: Some([0u8; 32]),
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
+        })
     }
 
     /// Borrow the owning [`Engine`] for [`crate::ModelSession::engines`].
@@ -700,6 +770,7 @@ impl HostAuthorSession {
             active_adapter_fingerprint: None,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         };
         let _ = host.sync_ctx_loras(ctx)?;
         // Automatically mount a bound qualified native `strassen-llm` text encoder (if present in
@@ -818,20 +889,23 @@ impl HostAuthorSession {
         self.session.rebind_weights(Arc::clone(&self.store));
     }
 
-    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
-    /// standalone `.gguf`) on `role` (or an embedded `"text_encoder"` component on any bound
-    /// checkpoint) and mount it natively when it uses a qualified `strassen-llm` architecture
-    /// (`Qwen3`, `Qwen3-VL`, or `Qwen3.5`).
+    /// Inspect `weights` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
+    /// standalone `.gguf`) on `role` (or by leaf name / embedded `"text_encoder"` component) and
+    /// mount it natively when it uses a qualified `strassen-llm` architecture (`Qwen3`,
+    /// `Qwen3-VL`, or `Qwen3.5`).
     ///
     /// Returns `Ok(None)` cleanly when no text-encoder checkpoint is bound or its architecture is
     /// not natively qualified (leaving the legacy host bridge untouched).
-    pub fn try_mount_native_text_encoder_from_ctx(
+    pub fn try_mount_native_text_encoder_from_weights(
         &mut self,
-        ctx: &RunCtx<'_>,
+        weights: &WeightSlots,
         role: &str,
     ) -> Result<Option<MountedNativeLlm>> {
-        if let Some(ck) = ctx.weights().checkpoint(role) {
-            let comp = ctx.weights().component_name(role);
+        if let Some(ck) = weights
+            .checkpoint(role)
+            .or_else(|| weights.checkpoint_by_leaf(role))
+        {
+            let comp = weights.component_name(role);
             if inspect_cozytensors_te_arch(ck, comp)
                 .ok()
                 .and_then(|a| a.to_native_llm())
@@ -842,7 +916,7 @@ impl HostAuthorSession {
                 return Ok(Some(mounted));
             }
         }
-        if let Some(path) = ctx.weights().path(role)
+        if let Some(path) = weights.path(role)
             && path.is_file()
             && path
                 .extension()
@@ -857,7 +931,7 @@ impl HostAuthorSession {
             return Ok(Some(mounted));
         }
         // Fallback: unified checkpoint (e.g. `anima`) carrying an embedded `text_encoder` component.
-        for (_, ck) in ctx.weights().checkpoints() {
+        for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
                 && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
                     .ok()
@@ -873,6 +947,16 @@ impl HostAuthorSession {
             }
         }
         Ok(None)
+    }
+
+    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint and mount it natively onto
+    /// `role` when qualified (delegates to [`Self::try_mount_native_text_encoder_from_weights`]).
+    pub fn try_mount_native_text_encoder_from_ctx(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        role: &str,
+    ) -> Result<Option<MountedNativeLlm>> {
+        self.try_mount_native_text_encoder_from_weights(ctx.weights(), role)
     }
 
     /// True if `role` is bound to a mounted native on-device `strassen-llm` text encoder.
@@ -949,6 +1033,17 @@ impl HostAuthorSession {
     /// Replace all active adapter overlays on this session's weight store.
     pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
         self.session.set_adapters(overlay).map_err(map_author_error)
+    }
+
+    /// Atomically replace the entire named adapter stack on this session's weight store.
+    /// If validation or GPU prebake fails, rolls back to the exact previous stack (`§1.5`).
+    pub fn set_adapter_stack(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+    ) -> Result<u64> {
+        self.session
+            .set_adapter_stack(stack)
+            .map_err(map_author_error)
     }
 
     /// Push or update a named adapter overlay on this session's weight store.
@@ -1093,6 +1188,17 @@ impl HostAuthorSession {
         let declared_roles = self.declared_roles.clone();
         let role_adapters = self.role_adapters.clone();
         let artifacts = Arc::clone(&self.artifacts);
+        self.session.clear_peak_plan_vram_bytes();
+        let vram_samples = RefCell::new((0u64, 0u64));
+        let sample_vram = |eng: &Engine| {
+            if let Some((used, _total)) = eng.mem_info() {
+                let mut g = vram_samples.borrow_mut();
+                g.0 = g.0.max(used);
+                g.1 = g.1.saturating_add(1);
+            }
+        };
+        sample_vram(&engine);
+        let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
 
         let res = {
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
@@ -1103,12 +1209,14 @@ impl HostAuthorSession {
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
                 .with_stage_cb(|stage| {
+                    sample_vram(&engine);
                     let mut guard = sink_cell.borrow_mut();
                     guard.0.on_stage(stage);
                     guard.3.clear();
                     guard.3.push_str(stage);
                 })
                 .with_progress_cb(|step, total, msg| {
+                    sample_vram(&engine);
                     let mut guard = sink_cell.borrow_mut();
                     if !msg.is_empty() && guard.3 != msg {
                         guard.0.on_stage(msg);
@@ -1179,6 +1287,15 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
+        // Sample live VRAM right before settling so pre-settle peak is never missed, then settle.
+        sample_vram(&engine);
+        let peak_plan_vram_bytes = self.session.peak_plan_vram_bytes();
+        let pre_settle_backend_bytes = self
+            .session
+            .backend()
+            .resident_pinned_bytes()
+            .saturating_add(self.session.backend().allocated_arena_bytes() as u64);
+
         // Settle request scratch unconditionally on error/cancellation; on healthy completion keep
         // pinned weights + high-water CUDA arena + captured CUDA Graphs warm when VRAM headroom
         // allows (still drains cleanly under tight VRAM caps and on `drain_for_yield()`).
@@ -1187,6 +1304,37 @@ impl HostAuthorSession {
         } else {
             self.session.drain_ephemeral_keep_pinned();
         }
+        let end_driver_used = engine.mem_info().map(|(used, _)| used);
+        let end_backend_bytes = self
+            .session
+            .backend()
+            .resident_pinned_bytes()
+            .saturating_add(self.session.backend().allocated_arena_bytes() as u64);
+        let (sampled_peak, sample_count) = *vram_samples.borrow();
+        let (peak_vram_bytes, end_residency_bytes, sample_source) = match end_driver_used {
+            Some(end_used) => (
+                sampled_peak
+                    .max(end_used)
+                    .max(peak_plan_vram_bytes)
+                    .max(pre_settle_backend_bytes),
+                end_used,
+                "engine.mem_info+plan_high_water",
+            ),
+            None => (
+                peak_plan_vram_bytes.max(pre_settle_backend_bytes),
+                end_backend_bytes,
+                "author_session.plan_and_backend",
+            ),
+        };
+        self.last_vram_telemetry = RequestVramTelemetry {
+            peak_vram_bytes,
+            peak_plan_vram_bytes,
+            end_residency_bytes,
+            vram_cap_bytes,
+            sample_count,
+            sample_source,
+            sample_interval: "request_start,every_stage_and_step,pre_settle,post_settle",
+        };
         // A8: if this request switched `ctx.loras()` and then failed (e.g. during pre-Ready adapter
         // baking), remove ONLY `CTX_LORA_ADAPTER_NAME` so model-managed overlays stay intact while
         // the next request ALWAYS reconciles `ctx.loras()` cleanly.
@@ -1196,6 +1344,22 @@ impl HostAuthorSession {
             self.active_adapter_fingerprint = Some([0u8; 32]);
         }
         res.map_err(map_author_error)
+    }
+
+    /// Structured high-water peak VRAM, post-settle end residency, and cap telemetry from the most
+    /// recent [`Self::run_request_with`] call (`S5`).
+    #[inline]
+    pub fn last_request_vram_telemetry(&self) -> RequestVramTelemetry {
+        self.last_vram_telemetry
+    }
+
+    /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
+    #[inline]
+    pub fn resident_gpu_bytes(&self) -> u64 {
+        self.session
+            .backend()
+            .resident_pinned_bytes()
+            .saturating_add(self.session.backend().allocated_arena_bytes() as u64)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).

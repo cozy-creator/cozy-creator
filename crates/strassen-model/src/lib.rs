@@ -34,7 +34,9 @@ pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, decode_checkpoint_tensor_f32,
     load_checkpoint_lora_component, load_composed_checkpoint_loras, load_peft_lora_from_checkpoint,
 };
-pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
+pub use crate::author_host::{
+    HostAuthorSession, RequestVramTelemetry, mount_hf_llm_checkpoint_slot,
+};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::weights::{load_checkpoint_tokenizer, open_component_loader};
 
