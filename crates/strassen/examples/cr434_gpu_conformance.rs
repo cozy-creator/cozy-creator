@@ -1089,9 +1089,9 @@ fn check_6_streaming_cuda_graphlets(
     engine: &Arc<Engine>,
     is_cuda: bool,
 ) -> Result<serde_json::Value, String> {
-    // 4 transformer-like blocks, each with ~4 MiB weights (rounds to 6 MiB VMM/block -> 24 MiB total).
+    // 8 transformer-like blocks, each with ~4 MiB weights (32 MiB total raw weights).
     // Tight 20 MiB budget forces PartialResidentPin (or FullDoubleBuffered) streaming with 2 ring slots!
-    let (num_blocks, seq, dim) = (4usize, 16usize, 1024usize);
+    let (num_blocks, seq, dim) = (8usize, 16usize, 1024usize);
     let mut resolver = MemoryWeightResolver::new();
     for i in 0..num_blocks {
         resolver

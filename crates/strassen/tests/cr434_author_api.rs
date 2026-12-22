@@ -140,8 +140,27 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// Canonical `ChildDispatcher` test double completing jobs asynchronously on a worker thread.
-struct AsyncTagDispatcher;
+/// Canonical `ChildDispatcher` test double completing jobs asynchronously on a worker thread,
+/// optionally gated on an explicit release signal so cancellation tests are 100% deterministic.
+struct AsyncTagDispatcher {
+    gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+}
+
+impl AsyncTagDispatcher {
+    fn immediate() -> Self {
+        Self { gate: None }
+    }
+
+    fn gated() -> (Self, Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        (
+            Self {
+                gate: Some(Arc::clone(&gate)),
+            },
+            gate,
+        )
+    }
+}
 
 impl ChildDispatcher for AsyncTagDispatcher {
     fn submit(
@@ -152,9 +171,21 @@ impl ChildDispatcher for AsyncTagDispatcher {
         _payload_json: String,
         child_cancel: CancelToken,
     ) -> AuthorResult<PendingChild> {
-        let (pending, completer) = PendingChild::channel(call_index, child_cancel.clone(), || {});
+        let gate_for_cancel = self.gate.clone();
+        let (pending, completer) = PendingChild::channel(call_index, child_cancel.clone(), move || {
+            if let Some(g) = &gate_for_cancel {
+                g.1.notify_all();
+            }
+        });
+        let gate = self.gate.clone();
         let tag = op_export.as_bytes().to_vec();
         std::thread::spawn(move || {
+            if let Some(g) = gate {
+                let mut released = g.0.lock().unwrap();
+                while !*released && !child_cancel.is_cancelled() {
+                    released = g.1.wait(released).unwrap();
+                }
+            }
             if child_cancel.is_cancelled() {
                 completer.complete(Err(AuthorError::Cancelled));
                 return;
@@ -223,7 +254,7 @@ fn entrypoint_alias_preservation_and_across_forwards() {
     let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session)
         .with_image_decoder(|t| Ok(Image::from_encoded("image/raw", 1, 1, t.bytes().to_vec())))
-        .with_child_dispatcher(Arc::new(AsyncTagDispatcher));
+        .with_child_dispatcher(Arc::new(AsyncTagDispatcher::immediate()));
     let (refs_handles, refs_backings, img) = {
         let mut req = make_request(&mut host);
         let (refs, img) = block_on(async {
@@ -387,8 +418,9 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
     drop(host);
 
     // 6. Verify canonical `#5390` `Children::from` stable slots + `next_completed()` + isolated `cancel_slot`.
+    let (dispatcher, gate) = AsyncTagDispatcher::gated();
     let mut host2 =
-        SessionRequestHost::new(&mut session).with_child_dispatcher(Arc::new(AsyncTagDispatcher));
+        SessionRequestHost::new(&mut session).with_child_dispatcher(Arc::new(dispatcher));
     let mut req2 = make_request(&mut host2);
     let outcomes = block_on(async {
         let mut jobs = strassen::prelude::Children::from([
@@ -406,6 +438,8 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             ),
         ]);
         jobs.cancel_slot(1);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
         let mut done = Vec::new();
         while let Some((slot, res)) = jobs.next_completed().await {
             done.push((slot, res.is_ok()));

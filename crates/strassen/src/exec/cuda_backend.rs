@@ -2668,46 +2668,6 @@ impl ExecBackend for LiveExecBackend {
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_ephemeral_internal(false);
     }
-}
-
-impl LiveExecBackend {
-    fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda() {
-            if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
-                let _ = ring.drain();
-            }
-            let _ = self.engine.sync_compute();
-            let _ = self.engine.sync_copy();
-            if let Some(state) = self.cuda_state.as_mut() {
-                retire_graphs(&self.engine, state, true);
-                state.last_residency_mode = None;
-                state.events.clear();
-                state.staged.clear();
-                state.alloc_witness = None;
-                state.arena = None;
-                state.prefetched.clear();
-                if clear_pinned {
-                    state.pinned.clear();
-                }
-            }
-        }
-        if let Some(pg) = &self.dist {
-            pg.clear_workspaces();
-        }
-        self.cpu_arena.clear();
-        self.cpu_staged.clear();
-        self.cpu_prefetched.clear();
-        if clear_pinned {
-            self.cpu_pinned.clear();
-        }
-        self.cpu_ready_events.clear();
-        self.cpu_free_events.clear();
-        self.inject_oom_once_at_node = None;
-        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
-        self.stats.captured_graph_count = 0;
-        self.stats.drain_count = self.stats.drain_count.saturating_add(1);
-    }
 
     fn begin_run_telemetry(&mut self) {
         self.stats.device_to_device_bytes_last_run = 0;
@@ -2855,6 +2815,46 @@ impl LiveExecBackend {
         self.stats.host_to_device_input_bytes_last_run = self.stats.host_to_device_input_bytes_last_run.saturating_add(declared);
         self.sync_tensor_store_stats();
         Ok(handle)
+    }
+}
+
+impl LiveExecBackend {
+    fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
+                let _ = ring.drain();
+            }
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+            if let Some(state) = self.cuda_state.as_mut() {
+                retire_graphs(&self.engine, state, true);
+                state.last_residency_mode = None;
+                state.events.clear();
+                state.staged.clear();
+                state.alloc_witness = None;
+                state.arena = None;
+                state.prefetched.clear();
+                if clear_pinned {
+                    state.pinned.clear();
+                }
+            }
+        }
+        if let Some(pg) = &self.dist {
+            pg.clear_workspaces();
+        }
+        self.cpu_arena.clear();
+        self.cpu_staged.clear();
+        self.cpu_prefetched.clear();
+        if clear_pinned {
+            self.cpu_pinned.clear();
+        }
+        self.cpu_ready_events.clear();
+        self.cpu_free_events.clear();
+        self.inject_oom_once_at_node = None;
+        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+        self.stats.captured_graph_count = 0;
+        self.stats.drain_count = self.stats.drain_count.saturating_add(1);
     }
 }
 
