@@ -823,6 +823,28 @@ impl<'p> Net<'p> {
         self.linear_impl(name, x, out_features, BiasMode::Optional)
     }
 
+    /// Linear projection resolving explicit checkpoint `weight_key` (`[out_features, in_features]`)
+    /// and optional `bias_key` (`[out_features]`), e.g. `MultiheadAttention` `in_proj_weight`/`in_proj_bias`.
+    pub fn linear_with_keys(
+        &self,
+        name: &str,
+        weight_key: &str,
+        bias_key: Option<&str>,
+        x: Value<'p>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: self.scoped_op_name(name),
+            detail: "linear requires rank >= 1 input".to_owned(),
+        })?;
+        let weight = self.resolve_weight_checked(weight_key, Some(&[out_features, in_features]))?;
+        let bias = bias_key
+            .map(|bk| self.resolve_weight_checked(bk, Some(&[out_features])))
+            .transpose()?;
+        self.push_linear(name, x, x_desc, in_features, out_features, weight, bias)
+    }
+
     fn linear_impl(
         &self,
         name: &str,
@@ -835,29 +857,32 @@ impl<'p> Net<'p> {
             op: self.scoped_op_name(name),
             detail: "linear requires rank >= 1 input".to_owned(),
         })?;
-        let weight = self.resolve_weight_checked(
-            &format!("{name}.weight"),
-            Some(&[out_features, in_features]),
-        )?;
+        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[out_features, in_features]))?;
         let bias = self.resolve_bias(name, out_features, bias_mode)?;
+        self.push_linear(name, x, x_desc, in_features, out_features, weight, bias)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_linear(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        x_desc: TensorDesc,
+        in_features: usize,
+        out_features: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    ) -> AuthorResult<Value<'p>> {
         let mut out_shape = x_desc.shape.clone();
         if let Some(last) = out_shape.last_mut() {
             *last = out_features;
         }
         let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
-        let prec = self
-            .precision
-            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let prec = self.precision.unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
         let op_name = self.scoped_op_name(name);
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::Linear {
-                in_features,
-                out_features,
-                weight,
-                bias,
-            },
+            OpKind::Linear { in_features, out_features, weight, bias },
             vec![x.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,

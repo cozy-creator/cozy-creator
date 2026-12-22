@@ -18,6 +18,7 @@ pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{
     CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
 };
+pub use cuda_bind::bind_cuda_plan;
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
