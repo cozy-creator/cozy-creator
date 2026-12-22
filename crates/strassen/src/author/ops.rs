@@ -780,6 +780,7 @@ impl<'g> Ops<'g> {
         let mut any_kv_part = false;
         let mut trimmed_ks = Vec::with_capacity(kv.len());
         let mut trimmed_vs = Vec::with_capacity(kv.len());
+        let structural = self.net.with_precision(PrecisionReq::exact_dense());
         for &(ki, vi) in kv {
             let kd = self.net.desc(ki)?;
             let vd = self.net.desc(vi)?;
@@ -805,8 +806,8 @@ impl<'g> Ops<'g> {
                         detail: "joint K/V valid length overflow".into(),
                     })?;
             if kv.len() > 1 && world_size <= 1 && valid_i < kd.shape[1] {
-                trimmed_ks.push(self.net.slice(ki, 1, 0, valid_i)?);
-                trimmed_vs.push(self.net.slice(vi, 1, 0, valid_i)?);
+                trimmed_ks.push(structural.slice(ki, 1, 0, valid_i)?);
+                trimmed_vs.push(structural.slice(vi, 1, 0, valid_i)?);
             } else {
                 trimmed_ks.push(ki);
                 trimmed_vs.push(vi);
@@ -817,8 +818,8 @@ impl<'g> Ops<'g> {
             (trimmed_ks[0], trimmed_vs[0])
         } else {
             (
-                self.net.concat(&trimmed_ks, 1)?,
-                self.net.concat(&trimmed_vs, 1)?,
+                structural.concat(&trimmed_ks, 1)?,
+                structural.concat(&trimmed_vs, 1)?,
             )
         };
         let k_desc = self.net.desc(k)?;

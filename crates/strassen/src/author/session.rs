@@ -812,6 +812,13 @@ impl AuthorSession {
         self.backend.drain_ephemeral_keep_pinned();
     }
 
+    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
+    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
+    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
+    pub fn settle_request_keep_warm(&mut self) {
+        self.backend.settle_request_keep_warm();
+    }
+
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {
         self.weights
             .as_ref()

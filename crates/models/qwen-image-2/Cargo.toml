@@ -1,6 +1,6 @@
 [package]
 name = "qwen-image-2"
-description = "Qwen-Image 2.1 4MP DiT topology (297-tensor QwenImage21Transformer2DModel, 3-axis M-RoPE, causal prefix KV-cache, Turbo/PDD scheduler, VAE metadata) and CUDA/cuBLASLt/varena GPU runner"
+description = "Qwen-Image 2.1 4MP DiT built on the Strassen Developer API (strassen::prelude, HostAuthorSession, native int8.convrot + PDD LoRA, NdRope, unified QwenImageVae)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,24 +13,26 @@ path = "src/lib.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
-cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-model/cuda"]
+cuda = [
+    "strassen/cuda",
+    "strassen-components/cuda",
+    "strassen-llm/cuda",
+    "strassen-model/cuda",
+]
 
 [dependencies]
 cozy-model-catalog = { path = "../../cozy-model-catalog" }
 cozy-plugin-spec = { path = "../../cozy-plugin-spec" }
-strassen = { path = "../../strassen" }
-strassen-components.workspace = true
-strassen-media.workspace = true
-strassen-model = { path = "../../strassen-model" }
 serde.workspace = true
 serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-llm = { path = "../../strassen-llm" }
+strassen-media.workspace = true
+strassen-model = { path = "../../strassen-model" }
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true
