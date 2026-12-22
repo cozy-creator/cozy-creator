@@ -1753,6 +1753,9 @@ impl LiveExecBackend {
             if let Some((slot_idx, check_receipt)) = fast_hit {
                 super::cancel::check()?;
                 self.validate_bound_inputs(graph, plan, inputs)?;
+                self.stats.pinned_bytes_uploaded_last_run = 0;
+                self.stats.streamed_bytes_h2d_last_run = 0;
+                self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
                 self.begin_run_telemetry();
                 self.prepare_device_outputs(graph, plan, output_bindings)?;
                 let allocs_before = self.allocations_since_ready();

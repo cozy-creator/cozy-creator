@@ -2540,12 +2540,14 @@ impl<'r> Request<'r> {
             if reusable
                 && !cache_hit
                 && let Some(key) = cache_key
-                && let Some(q) = host.borrow().reusable_commit_queue()
             {
-                if let Ok(mut guard) = q.lock() {
-                    guard.push((key, vec![t.handle_id]));
+                let commit_q = host.borrow().reusable_commit_queue();
+                if let Some(q) = commit_q {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, vec![t.handle_id]));
+                    }
+                    host.borrow_mut().flush_reusable_commits();
                 }
-                host.borrow_mut().flush_reusable_commits();
             }
             Ok(t)
         })
@@ -2692,13 +2694,15 @@ impl<'r> Request<'r> {
             if reusable
                 && !cache_hit
                 && let Some(key) = cache_key
-                && let Some(q) = host.borrow().reusable_commit_queue()
             {
-                let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
-                if let Ok(mut guard) = q.lock() {
-                    guard.push((key, hids));
+                let commit_q = host.borrow().reusable_commit_queue();
+                if let Some(q) = commit_q {
+                    let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, hids));
+                    }
+                    host.borrow_mut().flush_reusable_commits();
                 }
-                host.borrow_mut().flush_reusable_commits();
             }
             Ok(ts)
         })

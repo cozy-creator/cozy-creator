@@ -295,12 +295,11 @@ fn p1_8_zero_input_compute_with_ops_seq_layout_succeeds() {
             .seg("img", 8, SegKind::Dense);
         let out = ready(req.compute(&(), |ops, ()| {
             let seq = ops.seq(&layout);
-            let total = seq.total_len_value();
-            ops.cast(total, DType::F32)
+            Ok(seq.total_len_value())
         }))
         .unwrap();
-        let vals = ready(req.readback(&out)).unwrap().to_f32().unwrap();
-        assert_eq!(vals, vec![12.0]);
+        let ht = ready(req.readback(&out)).unwrap();
+        assert_eq!(ht.as_bytes(), &12_i64.to_le_bytes());
     });
 }
 

@@ -109,7 +109,26 @@ pub fn compute_wire_schema_hash(
     h = mix_bytes(h, b"strassen.entrypoint.wire/2");
     h = mix_bytes(h, package.as_bytes());
     h = mix_bytes(h, name.as_bytes());
-    h = mix_json(h, input_schema);
+    // Strip the struct-derived `entrypoint` label from `input_schema` because the real wire
+    // operation `name` is already hashed above; renaming a Rust input struct without changing its
+    // wire fields must preserve `schema_hash` (`AUDIT.md` #2).
+    if let Value::Object(map) = input_schema {
+        let mut keys: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|&k| k != "entrypoint")
+            .collect();
+        keys.sort_unstable();
+        h = mix_bytes(h, b"{");
+        h = mix_bytes(h, &(keys.len() as u64).to_le_bytes());
+        for k in keys {
+            h = mix_bytes(h, k.as_bytes());
+            h = mix_json(h, &map[k]);
+        }
+        h = mix_bytes(h, b"}");
+    } else {
+        h = mix_json(h, input_schema);
+    }
     h = mix_bytes(h, output_kind.as_str().as_bytes());
     h = mix_bytes(h, &(media_roles.len() as u64).to_le_bytes());
     for mr in media_roles {
