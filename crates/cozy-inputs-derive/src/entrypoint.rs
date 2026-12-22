@@ -247,8 +247,7 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
                         let __probe = #strassen_path::__private::InputDecodeProbe::<#input_ty>(
                             ::core::marker::PhantomData,
                         );
-                        let __probe_ref = &__probe;
-                        (&__probe_ref).decode_input(#op_name, payload)?
+                        (&&&__probe).decode_input(#op_name, payload)?
                     };
                     #needs_path(&input)
                 }
@@ -285,19 +284,18 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
             let __in_probe = #strassen_path::__private::PayloadSchemaProbe::<#input_ty>(
                 ::core::marker::PhantomData,
             );
-            let __in_ref = &__in_probe;
             let __out_probe = #strassen_path::__private::OutputSchemaProbe::<#output_ty>(
                 ::core::marker::PhantomData,
             );
             #strassen_path::prelude::OperationDescriptor {
                 package: #pkg_expr,
                 name: #op_name,
-                summary: (&__in_ref).summary(),
+                summary: (&&&__in_probe).summary(),
                 schema_hash: #hash_expr,
-                input_schema: (&__in_ref).input_schema(),
-                output_kind: (&__out_probe).output_kind(),
-                media_roles: (&__in_ref).media_roles(),
-                defaults: (&__in_ref).defaults(),
+                input_schema: (&&&__in_probe).input_schema(),
+                output_kind: (&&__out_probe).output_kind(),
+                media_roles: (&&&__in_probe).media_roles(),
+                defaults: (&&&__in_probe).defaults(),
                 ranks: #ranks_slice,
                 enhance: #enhance_expr,
                 has_needs: #has_needs,
@@ -342,8 +340,7 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
                                 let __probe = #strassen_path::__private::InputDecodeProbe::<#input_ty>(
                                     ::core::marker::PhantomData,
                                 );
-                                let __probe_ref = &__probe;
-                                (&__probe_ref).decode_input(#op_name, payload)?
+                                (&&&__probe).decode_input(#op_name, payload)?
                             };
                             let output: #output_ty = #call_expr;
                             #strassen_path::__private::serde_json::to_value(output).map_err(|e| {
