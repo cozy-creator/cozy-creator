@@ -5020,7 +5020,12 @@ impl LiveExecBackend {
                             sib_plan.dtype
                         ),
                     })?;
-                cuda.ops()
+                let used_scratch = state
+                    .quant_act_scratch
+                    .as_ref()
+                    .is_some_and(|qbuf| qbuf.ptr() == dst_q8);
+                let q_res = cuda
+                    .ops()
                     .ggml_quantize_q8_1(
                         x_ptr,
                         x_ty.as_raw(),
@@ -5035,7 +5040,23 @@ impl LiveExecBackend {
                         1,
                         stream,
                     )
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                if used_scratch
+                    && let Ok(mut guard) = state.cached_ggml_q8_1.lock()
+                {
+                    if q_res.is_ok() {
+                        *guard = Some(CachedGgmlQ81 {
+                            x_val,
+                            x_ptr,
+                            m: 1,
+                            k,
+                            q8_ptr: dst_q8,
+                        });
+                    } else {
+                        *guard = None;
+                    }
+                }
+                q_res?;
                 dst_q8
             };
             let dst_f32_ptr = if sib_plan.keep_f32 {
@@ -5060,7 +5081,7 @@ impl LiveExecBackend {
                 x_bias: None,
                 gate_bias: None,
                 weight_type: wt.as_raw(),
-                glu_op: 2,
+                glu_op: 0,
                 glu_limit: 0.0,
                 ncols_x: k as i32,
                 nrows_x: n as i32,
@@ -10486,7 +10507,7 @@ impl LiveExecBackend {
                 | "cuda_backend::ggml_q4k_linear"
                 | "cuda_backend::ggml_q8_0_embedding"
                 | "cuda_backend::ggml_q4k_embedding" => cuda.ops().has_ggml(),
-                "cuda_backend::argmax" => cuda.ops().has_argmax_f32(),
+                "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
                         if let OpKind::RmsNorm {
@@ -10575,6 +10596,34 @@ impl LiveExecBackend {
                 mirror_room = 0;
             }
         }
+        let arena_vmm_slack = plan
+            .vmm_reservations
+            .iter()
+            .filter(|r| r.role == VmmHandleRole::ActivationArena)
+            .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes))
+            .saturating_sub(required_arena_bytes as u64);
+        let cur_scratch_bytes = state
+            .quant_act_scratch
+            .as_ref()
+            .map_or(0u64, |b| b.bytes() as u64)
+            .saturating_add(
+                state
+                    .fused_out_scratch
+                    .as_ref()
+                    .map_or(0u64, |b| b.bytes() as u64),
+            )
+            .saturating_add(
+                state
+                    .kv_meta_scratch
+                    .as_ref()
+                    .map_or(0u64, |b| b.bytes() as u64),
+            )
+            .saturating_add(
+                state
+                    .f32_decode_scratch
+                    .as_ref()
+                    .map_or(0u64, |f| f.buf.bytes() as u64),
+            );
         let usable_budget_bytes: u64 = self
             .config
             .oom_limit_bytes
@@ -10595,6 +10644,7 @@ impl LiveExecBackend {
                 .total_bytes()
                 .saturating_add(missing_bytes)
                 .saturating_add(required_arena_bytes as u64)
+                .saturating_add(cur_scratch_bytes)
                 .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                 <= usable_budget_bytes;
         let can_retain_cross_plan = can_retain_pinned
@@ -10603,6 +10653,7 @@ impl LiveExecBackend {
                 .total_bytes()
                 .saturating_add(missing_bytes)
                 .saturating_add(retained_arena_bytes)
+                .saturating_add(cur_scratch_bytes)
                 .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                 <= usable_budget_bytes;
 
@@ -10832,123 +10883,240 @@ impl LiveExecBackend {
             } else {
                 (0, 0, 0, (0, 0, 0))
             };
-        let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let need_quant_realloc = if plan.residency_mode != ResidencyMode::FullResident {
-            cur_quant_scratch > 0
+        // Charge all optional non-arena scratch buffers strictly against existing VMM reservation
+        // slack (`arena_vmm_slack` + `mirror_room`) AND the remaining VRAM grant (`usable_budget_bytes`),
+        // never exceeding the plan's grant or double-counting slack shared with `bf16_norm` mirrors
+        // (`cr-454` Codex review item #4).
+        let mut scratch_arena_slack = arena_vmm_slack;
+        let post_arena_bytes = state.arena.as_ref().map_or(0u64, |b| b.bytes() as u64);
+        let mut scratch_budget_room = if usable_budget_bytes > 0 {
+            usable_budget_bytes.saturating_sub(
+                state
+                    .pinned
+                    .total_bytes()
+                    .saturating_add(missing_bytes)
+                    .saturating_add(post_arena_bytes),
+            )
         } else {
-            cur_quant_scratch < required_quant_scratch
+            u64::MAX
         };
-        if need_quant_realloc {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_quant_scratch_sync", 0, e))?;
-            retire_graphs(&self.engine, state, true);
-            exec_layout_changed = true;
-            self.stats.captured_graph_count = 0;
-            state.quant_act_scratch = None;
-            if required_quant_scratch > 0 {
-                if let Ok(buf) = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    required_quant_scratch,
-                    compute_stream,
+        let charge_optional_scratch = |bytes: u64,
+                                       arena_slack: &mut u64,
+                                       m_room: &mut u64,
+                                       b_room: &mut u64|
+         -> bool {
+            if bytes == 0 {
+                return true;
+            }
+            if bytes > *b_room || bytes > arena_slack.saturating_add(*m_room) {
+                return false;
+            }
+            *b_room = b_room.saturating_sub(bytes);
+            if bytes <= *arena_slack {
+                *arena_slack -= bytes;
+            } else {
+                let spill = bytes - *arena_slack;
+                *arena_slack = 0;
+                *m_room = m_room.saturating_sub(spill);
+            }
+            true
+        };
+
+        let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
+        let keep_quant = plan.residency_mode == ResidencyMode::FullResident
+            && cur_quant_scratch >= required_quant_scratch
+            && cur_quant_scratch > 0
+            && charge_optional_scratch(
+                cur_quant_scratch as u64,
+                &mut scratch_arena_slack,
+                &mut mirror_room,
+                &mut scratch_budget_room,
+            );
+        if !keep_quant {
+            let alloc_quant = if plan.residency_mode == ResidencyMode::FullResident
+                && required_quant_scratch > 0
+                && charge_optional_scratch(
+                    required_quant_scratch as u64,
+                    &mut scratch_arena_slack,
+                    &mut mirror_room,
+                    &mut scratch_budget_room,
                 ) {
+                required_quant_scratch
+            } else {
+                0
+            };
+            if cur_quant_scratch > 0 || alloc_quant > 0 {
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("prepare_cuda_quant_scratch_sync", 0, e))?;
+                retire_graphs(&self.engine, state, true);
+                exec_layout_changed = true;
+                self.stats.captured_graph_count = 0;
+                state.quant_act_scratch = None;
+                if alloc_quant > 0
+                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
+                        Arc::clone(&driver),
+                        device,
+                        alloc_quant,
+                        compute_stream,
+                    )
+                {
                     state.quant_act_scratch = Some(buf);
                     self.stats.total_device_allocations =
                         self.stats.total_device_allocations.saturating_add(1);
                 }
             }
         }
+
         let cur_fused_out = state.fused_out_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let need_fused_realloc = if plan.residency_mode != ResidencyMode::FullResident {
-            cur_fused_out > 0
-        } else {
-            cur_fused_out < required_fused_out
-        };
-        if need_fused_realloc {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_fused_scratch_sync", 0, e))?;
-            retire_graphs(&self.engine, state, true);
-            exec_layout_changed = true;
-            self.stats.captured_graph_count = 0;
-            state.fused_out_scratch = None;
-            if required_fused_out > 0 {
-                if let Ok(buf) = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    required_fused_out,
-                    compute_stream,
+        let keep_fused = plan.residency_mode == ResidencyMode::FullResident
+            && cur_fused_out >= required_fused_out
+            && cur_fused_out > 0
+            && charge_optional_scratch(
+                cur_fused_out as u64,
+                &mut scratch_arena_slack,
+                &mut mirror_room,
+                &mut scratch_budget_room,
+            );
+        if !keep_fused {
+            let alloc_fused = if plan.residency_mode == ResidencyMode::FullResident
+                && required_fused_out > 0
+                && charge_optional_scratch(
+                    required_fused_out as u64,
+                    &mut scratch_arena_slack,
+                    &mut mirror_room,
+                    &mut scratch_budget_room,
                 ) {
+                required_fused_out
+            } else {
+                0
+            };
+            if cur_fused_out > 0 || alloc_fused > 0 {
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("prepare_cuda_fused_scratch_sync", 0, e))?;
+                retire_graphs(&self.engine, state, true);
+                exec_layout_changed = true;
+                self.stats.captured_graph_count = 0;
+                state.fused_out_scratch = None;
+                if alloc_fused > 0
+                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
+                        Arc::clone(&driver),
+                        device,
+                        alloc_fused,
+                        compute_stream,
+                    )
+                {
                     state.fused_out_scratch = Some(buf);
                     self.stats.total_device_allocations =
                         self.stats.total_device_allocations.saturating_add(1);
                 }
             }
         }
+
         let cur_kv_meta = state.kv_meta_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let need_kv_meta_realloc = if plan.residency_mode != ResidencyMode::FullResident {
-            cur_kv_meta > 0
-        } else {
-            cur_kv_meta < required_kv_meta
-        };
-        if need_kv_meta_realloc {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_kv_meta_scratch_sync", 0, e))?;
-            retire_graphs(&self.engine, state, true);
-            exec_layout_changed = true;
-            self.stats.captured_graph_count = 0;
-            state.kv_meta_scratch = None;
-            if required_kv_meta > 0 {
-                if let Ok(buf) = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    required_kv_meta,
-                    compute_stream,
+        let keep_kv_meta = plan.residency_mode == ResidencyMode::FullResident
+            && cur_kv_meta >= required_kv_meta
+            && cur_kv_meta > 0
+            && charge_optional_scratch(
+                cur_kv_meta as u64,
+                &mut scratch_arena_slack,
+                &mut mirror_room,
+                &mut scratch_budget_room,
+            );
+        if !keep_kv_meta {
+            let alloc_kv_meta = if plan.residency_mode == ResidencyMode::FullResident
+                && required_kv_meta > 0
+                && charge_optional_scratch(
+                    required_kv_meta as u64,
+                    &mut scratch_arena_slack,
+                    &mut mirror_room,
+                    &mut scratch_budget_room,
                 ) {
+                required_kv_meta
+            } else {
+                0
+            };
+            if cur_kv_meta > 0 || alloc_kv_meta > 0 {
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("prepare_cuda_kv_meta_scratch_sync", 0, e))?;
+                retire_graphs(&self.engine, state, true);
+                exec_layout_changed = true;
+                self.stats.captured_graph_count = 0;
+                state.kv_meta_scratch = None;
+                if alloc_kv_meta > 0
+                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
+                        Arc::clone(&driver),
+                        device,
+                        alloc_kv_meta,
+                        compute_stream,
+                    )
+                {
                     state.kv_meta_scratch = Some(buf);
                     self.stats.total_device_allocations =
                         self.stats.total_device_allocations.saturating_add(1);
                 }
             }
         }
+
         let (req_f32_res, req_f32_lin, req_f32_attn) = required_f32_dims;
-        let need_f32_realloc = if plan.residency_mode != ResidencyMode::FullResident {
-            state.f32_decode_scratch.is_some()
-        } else {
-            let need_any = req_f32_res > 0 || req_f32_lin > 0 || req_f32_attn > 0;
-            need_any
-                && state.f32_decode_scratch.as_ref().is_none_or(|f| {
-                    f.res_bytes < req_f32_res
-                        || f.lin_bytes < req_f32_lin
-                        || f.attn_bytes < req_f32_attn
-                })
-        };
-        if need_f32_realloc {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_f32_scratch_sync", 0, e))?;
-            retire_graphs(&self.engine, state, true);
-            exec_layout_changed = true;
-            self.stats.captured_graph_count = 0;
-            state.f32_decode_scratch = None;
-            let total_f32 = req_f32_res
-                .saturating_add(req_f32_lin)
-                .saturating_add(req_f32_attn);
-            if total_f32 > 0
-                && let Ok(total_usize) = usize::try_from(total_f32)
-                && let Ok(buf) = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    total_usize,
-                    compute_stream,
-                )
-            {
-                state.f32_decode_scratch = Some(F32DecodeScratch {
-                    buf,
-                    res_bytes: req_f32_res,
-                    lin_bytes: req_f32_lin,
-                    attn_bytes: req_f32_attn,
-                });
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
+        let total_f32_req = req_f32_res
+            .saturating_add(req_f32_lin)
+            .saturating_add(req_f32_attn);
+        let cur_f32_bytes = state
+            .f32_decode_scratch
+            .as_ref()
+            .map_or(0u64, |f| f.buf.bytes() as u64);
+        let cur_f32_covers = state.f32_decode_scratch.as_ref().is_some_and(|f| {
+            f.res_bytes >= req_f32_res
+                && f.lin_bytes >= req_f32_lin
+                && f.attn_bytes >= req_f32_attn
+        });
+        let keep_f32 = plan.residency_mode == ResidencyMode::FullResident
+            && cur_f32_covers
+            && cur_f32_bytes > 0
+            && charge_optional_scratch(
+                cur_f32_bytes,
+                &mut scratch_arena_slack,
+                &mut mirror_room,
+                &mut scratch_budget_room,
+            );
+        if !keep_f32 {
+            let alloc_f32 = if plan.residency_mode == ResidencyMode::FullResident
+                && total_f32_req > 0
+                && charge_optional_scratch(
+                    total_f32_req,
+                    &mut scratch_arena_slack,
+                    &mut mirror_room,
+                    &mut scratch_budget_room,
+                ) {
+                total_f32_req
+            } else {
+                0
+            };
+            if cur_f32_bytes > 0 || alloc_f32 > 0 {
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("prepare_cuda_f32_scratch_sync", 0, e))?;
+                retire_graphs(&self.engine, state, true);
+                exec_layout_changed = true;
+                self.stats.captured_graph_count = 0;
+                state.f32_decode_scratch = None;
+                if alloc_f32 > 0
+                    && let Ok(total_usize) = usize::try_from(alloc_f32)
+                    && let Ok(buf) = DeviceBuf::alloc_on_stream(
+                        Arc::clone(&driver),
+                        device,
+                        total_usize,
+                        compute_stream,
+                    )
+                {
+                    state.f32_decode_scratch = Some(F32DecodeScratch {
+                        buf,
+                        res_bytes: req_f32_res,
+                        lin_bytes: req_f32_lin,
+                        attn_bytes: req_f32_attn,
+                    });
+                    self.stats.total_device_allocations =
+                        self.stats.total_device_allocations.saturating_add(1);
+                }
             }
         }
 
@@ -22563,11 +22731,15 @@ impl LiveExecBackend {
                 })?;
                 let in_off = input_slices[0].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
-                let mut best_idx: i32 = i32::MAX;
+                let mut best_idx: i32 = -1;
                 let mut best_val = f32::NEG_INFINITY;
                 for i in 0..vocab {
                     let v = read_elem_f32(&self.cpu_arena, in_off, i, in_desc.dtype)?;
-                    if !v.is_nan() && (best_idx == i32::MAX || v > best_val) {
+                    if v.is_nan() {
+                        best_idx = -2;
+                        break;
+                    }
+                    if v.is_finite() && (best_idx < 0 || v > best_val) {
                         best_val = v;
                         best_idx = i as i32;
                     }
@@ -24211,8 +24383,9 @@ mod cr444_runtime_safety_tests {
         }
     }
 
-    /// `cr-445`: `OpKind::Argmax` CPU reference preserves lowest-index tie-break across F32/BF16
-    /// and returns `i32::MAX` sentinel when all logits are NaN.
+    /// `cr-445`: `OpKind::Argmax` CPU reference matches host `select_next_token` semantics:
+    /// mixed or all NaN -> `-2`, all non-finite (`±Inf`) -> `-1`, mixed `±Inf` + finite ignores
+    /// `±Inf` and breaks ties to the lowest finite index, and `-f32::MAX` is accepted as finite.
     #[test]
     fn argmax_cpu_ref_tie_break_and_all_nan_sentinel() {
         let store = Arc::new(CheckpointWeightStore::new());
@@ -24233,27 +24406,63 @@ mod cr444_runtime_safety_tests {
             .plans
             .remove(0);
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        // Tie between indices 2 and 4 (both 3.5) + NaN at index 0 -> lowest winning index 2.
-        let vals = [f32::NAN, -1.0_f32, 3.5, 2.0, 3.5, f32::NEG_INFINITY];
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let out = execute_plan(&g_f32, &p_f32, &mut be, &BTreeMap::from([(g_f32.inputs[0], bytes)]))
+        let run_f32 = |be: &mut LiveExecBackend, vals: [f32; 6]| -> i32 {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let out = execute_plan(
+                &g_f32,
+                &p_f32,
+                be,
+                &BTreeMap::from([(g_f32.inputs[0], bytes)]),
+            )
             .unwrap();
-        let idx = i32::from_le_bytes(out.outputs[&g_f32.outputs[0]].as_slice().try_into().unwrap());
-        assert_eq!(idx, 2);
+            i32::from_le_bytes(out.outputs[&g_f32.outputs[0]].as_slice().try_into().unwrap())
+        };
 
-        // All-NaN returns `i32::MAX` sentinel so `decode_fast_argmax_bytes` surfaces NaN error.
-        let nans = [f32::NAN; 6];
-        let nan_bytes: Vec<u8> = nans.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let out_nan = execute_plan(
-            &g_f32,
-            &p_f32,
-            &mut be,
-            &BTreeMap::from([(g_f32.inputs[0], nan_bytes)]),
-        )
-        .unwrap();
-        let nan_idx =
-            i32::from_le_bytes(out_nan.outputs[&g_f32.outputs[0]].as_slice().try_into().unwrap());
-        assert_eq!(nan_idx, i32::MAX);
+        // Mixed NaN anywhere -> `-2` (matching host `select_next_token` NaN refusal).
+        assert_eq!(
+            run_f32(&mut be, [f32::NAN, -1.0, 3.5, 2.0, 3.5, f32::NEG_INFINITY]),
+            -2
+        );
+        // All NaN -> `-2`.
+        assert_eq!(run_f32(&mut be, [f32::NAN; 6]), -2);
+        // All non-finite (±Inf) -> `-1` (no finite legal choice).
+        assert_eq!(
+            run_f32(
+                &mut be,
+                [
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ]
+            ),
+            -1
+        );
+        // Mixed +Inf/-Inf + finite tie -> ignores ±Inf, lowest-index finite tie-break (index 2).
+        assert_eq!(
+            run_f32(
+                &mut be,
+                [f32::INFINITY, -1.0, 3.5, 2.0, 3.5, f32::NEG_INFINITY]
+            ),
+            2
+        );
+        // `-f32::MAX` alone among `-Inf` -> valid finite winner (index 4).
+        assert_eq!(
+            run_f32(
+                &mut be,
+                [
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    -f32::MAX,
+                    f32::NEG_INFINITY,
+                ]
+            ),
+            4
+        );
 
         // BF16 lowest-index tie-break.
         let x_bf16_desc = TensorDesc::contiguous(vec![1, 1, 5], DType::Bf16);
@@ -24280,5 +24489,407 @@ mod cr444_runtime_safety_tests {
         let bf16_idx =
             i32::from_le_bytes(out_bf16.outputs[&g_bf16.outputs[0]].as_slice().try_into().unwrap());
         assert_eq!(bf16_idx, 1);
+    }
+
+    /// `cr-445` Codex review item #2: live CUDA `OpKind::Argmax` verification for mixed NaN,
+    /// all NaN, all `±Inf`, mixed `±Inf` + finite tie, `-f32::MAX`, and multi-block (`4096`)
+    /// `stage1 + stage2` reductions. When running against an older pre-fix sidecar, proves
+    /// `has_nan_safe_argmax_f32() == false` and refuses `OpKind::Argmax` cleanly.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr445_cuda_argmax_nonfinite_and_ties() {
+        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+            eprintln!("[skip] cr445_cuda_argmax_nonfinite_and_ties: no CUDA GPU");
+            return;
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let target = ExecTarget::cuda(engine.arch());
+        let run_cuda_argmax = |vals: &[f32]| -> Result<i32, ExecError> {
+            let desc = TensorDesc::contiguous(vec![1, 1, vals.len()], DType::F32);
+            let g = Net::record(&[("logits", desc)], store.as_ref(), |net, xs| {
+                net.argmax(xs[0])
+            })
+            .unwrap();
+            let p = compile_plan_ladder(&g, target, &budget)
+                .unwrap()
+                .plans
+                .remove(0);
+            let mut be = LiveExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveExecConfig {
+                    enable_cuda_graphs: true,
+                    ..LiveExecConfig::default()
+                },
+            );
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let out = be.execute_plan_with_graph_capture(
+                &g,
+                &p,
+                &BTreeMap::from([(g.inputs[0], bytes)]),
+            )?;
+            Ok(i32::from_le_bytes(
+                out.outputs[&g.outputs[0]].as_slice().try_into().unwrap(),
+            ))
+        };
+
+        if !engine.has_nan_safe_argmax_f32() {
+            // Pre-fix published sidecar: self-probe MUST reject it and refuse GPU Argmax!
+            let err = run_cuda_argmax(&[1.0, f32::NAN, 2.0, 0.0]).unwrap_err();
+            assert!(
+                matches!(err, ExecError::KernelRefused { .. }),
+                "pre-fix sidecar must refuse cuda_backend::argmax, got: {err:?}"
+            );
+            eprintln!("[pass] pre-fix sidecar auto-disabled GPU argmax and refused cleanly");
+            return;
+        }
+
+        // Fixed sidecar: verify EVERY non-finite, infinity, tie, and multi-block reduction case!
+        assert_eq!(run_cuda_argmax(&[1.0, f32::NAN, 2.0, 0.0]).unwrap(), -2);
+        assert_eq!(run_cuda_argmax(&[f32::NAN; 8]).unwrap(), -2);
+        assert_eq!(
+            run_cuda_argmax(&[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ])
+            .unwrap(),
+            -1
+        );
+        assert_eq!(
+            run_cuda_argmax(&[f32::INFINITY, 3.0, 3.0, f32::NEG_INFINITY]).unwrap(),
+            1
+        );
+        assert_eq!(
+            run_cuda_argmax(&[
+                f32::NEG_INFINITY,
+                -f32::MAX,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ])
+            .unwrap(),
+            1
+        );
+
+        let mut multi_nan = vec![0.0_f32; 4096];
+        multi_nan[10] = 5.0;
+        multi_nan[3000] = f32::NAN;
+        assert_eq!(run_cuda_argmax(&multi_nan).unwrap(), -2);
+
+        let mut multi_all_inf = vec![f32::NEG_INFINITY; 4096];
+        multi_all_inf[2500] = f32::INFINITY;
+        assert_eq!(run_cuda_argmax(&multi_all_inf).unwrap(), -1);
+
+        let mut multi_tie = vec![-1.0_f32; 4096];
+        multi_tie[0] = f32::INFINITY;
+        multi_tie[17] = 7.25;
+        multi_tie[3009] = 7.25;
+        assert_eq!(run_cuda_argmax(&multi_tie).unwrap(), 17);
+        eprintln!("[pass] fixed sidecar passed all 8 live CUDA argmax non-finite/tie/multi-block cases");
+    }
+
+    /// `cr-454` Codex review item #3: live CUDA warm `1.0 -> 2.1` F32 RMSNorm gamma replacement
+    /// proves that retiring the `1.0` F32 weight also retires its bit-exact BF16 mirror so the
+    /// warm backend matches a fresh cold backend initialized with `2.1` bit-for-bit.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_warm_f32_norm_replacement_matches_fresh() {
+        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_warm_f32_norm_replacement_matches_fresh: no CUDA GPU");
+            return;
+        };
+        const DIM: usize = 256;
+        let gamma_v1 = vec![1.0_f32; DIM];
+        let gamma_v2 = vec![2.1_f32; DIM];
+        let store_v1 = Arc::new(CheckpointWeightStore::new());
+        store_v1
+            .insert_f32("model", "norm.weight", [DIM], &gamma_v1)
+            .unwrap();
+        let store_v2 = Arc::new(CheckpointWeightStore::new());
+        store_v2
+            .insert_f32("model", "norm.weight", [DIM], &gamma_v2)
+            .unwrap();
+        let desc = TensorDesc::contiguous(vec![1, DIM], DType::Bf16);
+        let g = Net::record(
+            &[("res", desc.clone()), ("x", desc)],
+            store_v1.as_ref(),
+            |net, xs| {
+                let u = net.add(xs[0], xs[1])?;
+                let y = net.rms_norm_weighted("norm", u, 1e-6)?;
+                Ok(y)
+            },
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let target = ExecTarget::cuda(engine.arch());
+        let plan = compile_plan_ladder(&g, target, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+
+        let res_bytes: Vec<u8> = (0..DIM)
+            .flat_map(|i| f32_to_bf16_bits(((i % 13) as f32) * 0.25 - 1.5).to_le_bytes())
+            .collect();
+        let x_bytes: Vec<u8> = (0..DIM)
+            .flat_map(|i| f32_to_bf16_bits(((i % 7) as f32) * 0.5 - 1.0).to_le_bytes())
+            .collect();
+        let inputs = BTreeMap::from([(g.inputs[0], res_bytes), (g.inputs[1], x_bytes)]);
+        let norm_key: WeightKey = ("model".to_owned(), "norm.weight".to_owned());
+
+        // Warm backend: run with 1.0 (bit-exact BF16 mirror created & Pass F5 fires), then
+        // replace SAME key with 2.1 (non-BF16-exact!) and re-run on the SAME warm backend.
+        let mut warm_be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveExecConfig {
+                enable_cuda_graphs: true,
+                ..LiveExecConfig::default()
+            },
+        );
+        warm_be.bind_weight_source(Arc::clone(&store_v1));
+        let out_v1 = warm_be
+            .execute_plan_with_graph_capture(&g, &plan, &inputs)
+            .unwrap();
+        let bytes_v1 = out_v1.outputs[&g.outputs[0]].clone();
+        assert!(
+            warm_be
+                .cuda_state
+                .as_ref()
+                .and_then(|s| s.pinned.get(&norm_key))
+                .is_some_and(|b| b.bf16_norm.is_some()),
+            "expected bit-exact 1.0 F32 gamma to create bf16_norm mirror"
+        );
+
+        // Replace same key via both `bind_weight_source` and same-key `insert_weight_f32`.
+        warm_be.bind_weight_source(Arc::clone(&store_v2));
+        let out_v2_rebind = warm_be
+            .execute_plan_with_graph_capture(&g, &plan, &inputs)
+            .unwrap();
+        let bytes_v2_rebind = out_v2_rebind.outputs[&g.outputs[0]].clone();
+        assert!(
+            warm_be
+                .cuda_state
+                .as_ref()
+                .and_then(|s| s.pinned.get(&norm_key))
+                .is_some_and(|b| b.bf16_norm.is_none()),
+            "expected non-BF16-exact 2.1 F32 gamma to retire prior bf16_norm mirror"
+        );
+
+        // Also verify same-key `insert_weight_f32` path: 1.0 -> 2.1 directly.
+        warm_be.insert_weight_f32("model", "norm.weight", &gamma_v1);
+        let _ = warm_be
+            .execute_plan_with_graph_capture(&g, &plan, &inputs)
+            .unwrap();
+        warm_be.insert_weight_f32("model", "norm.weight", &gamma_v2);
+        let out_v2_override = warm_be
+            .execute_plan_with_graph_capture(&g, &plan, &inputs)
+            .unwrap();
+        let bytes_v2_override = out_v2_override.outputs[&g.outputs[0]].clone();
+
+        // Fresh cold backend directly initialized with 2.1.
+        let mut fresh_be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveExecConfig {
+                enable_cuda_graphs: true,
+                ..LiveExecConfig::default()
+            },
+        );
+        fresh_be.bind_weight_source(Arc::clone(&store_v2));
+        let out_v2_fresh = fresh_be
+            .execute_plan_with_graph_capture(&g, &plan, &inputs)
+            .unwrap();
+        let bytes_v2_fresh = out_v2_fresh.outputs[&g.outputs[0]].clone();
+
+        assert_ne!(
+            bytes_v1, bytes_v2_rebind,
+            "warm output did not change after 1.0 -> 2.1 gamma replacement (stale BF16 mirror!)"
+        );
+        assert_eq!(
+            bytes_v2_rebind, bytes_v2_fresh,
+            "warm 1.0 -> 2.1 rebind diverged from fresh 2.1 execution"
+        );
+        assert_eq!(
+            bytes_v2_override, bytes_v2_fresh,
+            "warm 1.0 -> 2.1 same-key insert_weight_f32 diverged from fresh 2.1 execution"
+        );
+        eprintln!("[pass] warm 1.0 -> 2.1 F32 gamma replacement matched fresh execution bit-for-bit");
+    }
+
+    /// `cr-454` Codex review item #4: live CUDA smaller-grant packed-slab eviction & reuse.
+    /// Packs `[Q, K, V]` into one contiguous slab under a large grant, then transitions the SAME
+    /// backend to a smaller grant requiring only `Q` + a distinct weight, proving all 3 slab keys
+    /// and captured graphs retire as a unit, physical slab bytes are credited accurately, `Q` is
+    /// restaged alone within the smaller grant, and output matches fresh execution bit-for-bit.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_smaller_grant_slab_eviction_and_reuse() {
+        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_smaller_grant_slab_eviction_and_reuse: no CUDA GPU");
+            return;
+        };
+        const K: usize = 512;
+        const N: usize = 512;
+        let mk_bf16_mat = |seed: usize| -> Vec<u8> {
+            (0..(N * K))
+                .flat_map(|i| {
+                    let v = ((((i.wrapping_mul(31) + seed * 17) % 29) as f32) - 14.0) * 0.02;
+                    f32_to_bf16_bits(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        for (name, seed) in [
+            ("q.weight", 1),
+            ("k.weight", 2),
+            ("v.weight", 3),
+            ("other.weight", 4),
+        ] {
+            store
+                .insert_bytes(
+                    "model",
+                    name,
+                    vec![N, K],
+                    WeightEncoding::Bf16,
+                    mk_bf16_mat(seed),
+                )
+                .unwrap();
+        }
+
+        let x_desc = TensorDesc::contiguous(vec![1, K], DType::Bf16);
+        let g_qkv = Net::record(&[("x", x_desc.clone())], store.as_ref(), |net, xs| {
+            let q = net.linear("q", xs[0], N)?;
+            let k = net.linear("k", xs[0], N)?;
+            let v = net.linear("v", xs[0], N)?;
+            let qk = net.add(q, k)?;
+            net.add(qk, v)
+        })
+        .unwrap();
+        let g_q_other = Net::record(&[("x", x_desc)], store.as_ref(), |net, xs| {
+            let q = net.linear("q", xs[0], N)?;
+            let o = net.linear("other", q, N)?;
+            Ok(o)
+        })
+        .unwrap();
+
+        let target = ExecTarget::cuda(engine.arch());
+        let large_budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let small_budget = HardwareBudget {
+            usable_vram_bytes: 16 * 1024 * 1024,
+            vram_cap_bytes: Some(16 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan_qkv = compile_plan_ladder(&g_qkv, target, &large_budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let plan_q_other = compile_plan_ladder(&g_q_other, target, &small_budget)
+            .unwrap()
+            .plans
+            .remove(0);
+
+        let x_bytes: Vec<u8> = (0..K)
+            .flat_map(|i| f32_to_bf16_bits(((i % 11) as f32) * 0.1 - 0.5).to_le_bytes())
+            .collect();
+        let inputs_qkv = BTreeMap::from([(g_qkv.inputs[0], x_bytes.clone())]);
+        let inputs_q_other = BTreeMap::from([(g_q_other.inputs[0], x_bytes)]);
+
+        // Step 1: Run QKV under large grant so [Q, K, V] pack into ONE slab and capture a graph.
+        let mut be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveExecConfig {
+                enable_cuda_graphs: true,
+                oom_limit_bytes: Some(512 * 1024 * 1024),
+                ..LiveExecConfig::default()
+            },
+        );
+        be.bind_weight_source(Arc::clone(&store));
+        let _ = be
+            .execute_plan_with_graph_capture(&g_qkv, &plan_qkv, &inputs_qkv)
+            .unwrap();
+        let one_mat_bytes = (N * K * 2) as u64;
+        assert_eq!(
+            be.stats().resident_pinned_bytes,
+            one_mat_bytes * 3,
+            "expected all 3 slab weights resident after QKV plan"
+        );
+        assert!(
+            be.stats().cuda_graph_captures >= 1,
+            "expected QKV plan to capture a CUDA graph"
+        );
+        let qk = ("model".to_owned(), "q.weight".to_owned());
+        let kk = ("model".to_owned(), "k.weight".to_owned());
+        let vk = ("model".to_owned(), "v.weight".to_owned());
+        {
+            let st = be.cuda_state.as_ref().unwrap();
+            let qb = st.pinned.get(&qk).unwrap();
+            let kb = st.pinned.get(&kk).unwrap();
+            let vb = st.pinned.get(&vk).unwrap();
+            assert!(
+                Arc::ptr_eq(&qb.buf, &kb.buf) && Arc::ptr_eq(&qb.buf, &vb.buf),
+                "expected [Q, K, V] to share one contiguous slab DeviceBuf"
+            );
+        }
+
+        // Step 2: Shrink grant and transition to (Q + other). Slab [Q, K, V] MUST evict all 3
+        // siblings together (including Q!) so K+V physical bytes are freed, then restage Q+other.
+        be.config.oom_limit_bytes = Some(16 * 1024 * 1024);
+        let out_small = be
+            .execute_plan_with_graph_capture(&g_q_other, &plan_q_other, &inputs_q_other)
+            .unwrap();
+        assert_eq!(
+            be.stats().pinned_weights_evicted_total,
+            3,
+            "expected all 3 slab siblings evicted as a unit"
+        );
+        assert_eq!(
+            be.stats().pinned_bytes_evicted_total,
+            one_mat_bytes * 3,
+            "expected full physical slab bytes credited upon eviction"
+        );
+        assert_eq!(
+            be.stats().resident_pinned_bytes,
+            one_mat_bytes * 2,
+            "expected exactly Q + other resident after smaller-grant transition"
+        );
+
+        // Verify numerical match against a fresh cold backend running (Q + other).
+        let mut fresh = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveExecConfig {
+                enable_cuda_graphs: true,
+                oom_limit_bytes: Some(16 * 1024 * 1024),
+                ..LiveExecConfig::default()
+            },
+        );
+        fresh.bind_weight_source(Arc::clone(&store));
+        let out_fresh = fresh
+            .execute_plan_with_graph_capture(&g_q_other, &plan_q_other, &inputs_q_other)
+            .unwrap();
+        assert_eq!(
+            out_small.outputs[&g_q_other.outputs[0]],
+            out_fresh.outputs[&g_q_other.outputs[0]],
+            "smaller-grant reused Q output diverged from fresh execution"
+        );
+        eprintln!("[pass] smaller-grant packed-slab eviction & reuse verified on live CUDA");
     }
 }

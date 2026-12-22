@@ -21,10 +21,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use strassen::author::{
-    AuthorSession, CheckpointWeightStore, GgufMetadata, GgufMountOptions, OperationId,
-    RequestSpec, SafetensorsMountOptions,
+    AuthorResult, AuthorSession, CheckpointWeightStore, GgufMetadata, GgufMountOptions,
+    OperationId, RequestSpec, SafetensorsMountOptions,
 };
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
@@ -81,23 +81,6 @@ mod user_pkg {
         Ok((out, wall_s))
     }
 
-    pub(super) async fn prefill_one_step_for_logits(
-        req: &mut Request<'_>,
-        arch: Arch,
-        ids: &[u32],
-    ) -> Result<()> {
-        let toks = Tokens::from_ids(ids);
-        let mut s = req.session("llm");
-        let opts = GenerateOptions {
-            sampling: Sampling::Greedy,
-            max_tokens: 0,
-            draft: DraftPolicy::Off,
-            ..GenerateOptions::default()
-        };
-        let _ = req.generate(&mut s, &toks, lm_for(arch), &opts).await?;
-        Ok(())
-    }
-
     pub(super) fn tokenize_prompt(req: &mut Request<'_>, prompt: &str) -> Result<Vec<u32>> {
         Ok(req
             .tokenize("llm", prompt, &TokenizeOpts::default())?
@@ -125,6 +108,56 @@ fn block_on<F: Future>(fut: F) -> F::Output {
             Poll::Pending => std::thread::yield_now(),
         }
     }
+}
+
+struct ForcedHistoryLogitCollector {
+    forced_continuation: Vec<u32>,
+    step: usize,
+    vocab_size: Arc<AtomicUsize>,
+    top1_ids: Arc<Mutex<Vec<u32>>>,
+    all_logits: Arc<Mutex<Vec<f32>>>,
+}
+
+impl LlmLogitFilter for ForcedHistoryLogitCollector {
+    fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+        self.vocab_size.store(logits.len(), Ordering::Relaxed);
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() && v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        self.top1_ids.lock().unwrap().push(best_i as u32);
+        self.all_logits.lock().unwrap().extend_from_slice(logits);
+        if let Some(&forced) = self.forced_continuation.get(self.step) {
+            let f = forced as usize;
+            if f < logits.len() {
+                for (i, v) in logits.iter_mut().enumerate() {
+                    if i != f {
+                        *v = f32::NEG_INFINITY;
+                    } else if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+            }
+        }
+        self.step += 1;
+        Ok(())
+    }
+
+    fn commit_token(&mut self, _token_id: u32) -> AuthorResult<()> {
+        Ok(())
+    }
+}
+
+fn write_f32_bin(path: &Path, data: &[f32]) {
+    let mut raw = Vec::with_capacity(data.len() * 4);
+    for &v in data {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, &raw).expect("write f32 logits binary");
 }
 
 const DEFAULT_PROMPTS: [&str; 3] = [
@@ -904,83 +937,103 @@ fn main() {
         });
     }
 
-    // Optional teacher-forced full-vocab F32 logits dump (for KL divergence & top-1 parity vs llama.cpp).
-    let teacher_forced_dump = if cli.teacher_forced_steps > 0 {
-        let dump_dir = cli
-            .dump_logits_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/tmp/cr445_teacher_forced"));
-        let _ = std::fs::create_dir_all(&dump_dir);
-        let base_prompt = &prompt_id_lists[0];
-        let gen_seq = &prompt_summaries[0].sample_generated_tokens;
-        let steps = cli.teacher_forced_steps.min(gen_seq.len() + 1);
-        let mut all_logits: Vec<f32> = Vec::new();
-        let mut vocab_size = 0usize;
-        let mut top1_ids = Vec::with_capacity(steps);
-        let mut seq_ids = base_prompt.clone();
-        for s_idx in 0..steps {
-            let mut host = attach_slot_config(
-                SessionRequestHost::new(&mut session)
-                    .with_resolver(store.as_ref())
-                    .with_tokenizer("llm", tok.clone())
-                    .with_capture_prefill_logits(true),
-                arch,
-                &cfg_bytes,
-                is_gguf,
-            )
-            .expect("attach config");
-            with_request(&mut host, |req| {
-                block_on(user_pkg::prefill_one_step_for_logits(req, arch, &seq_ids))
-            })
-            .expect("teacher-forced step failed");
-            let logits = host
-                .last_prefill_logits()
-                .expect("missing captured prefill logits");
-            vocab_size = logits.len();
-            let mut best_i = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best_i = i;
-                }
-            }
-            top1_ids.push(best_i as u32);
-            all_logits.extend_from_slice(logits);
-            if s_idx < gen_seq.len() {
-                seq_ids.push(gen_seq[s_idx]);
-            }
-        }
-        let bin_path = dump_dir.join("teacher_forced_logits_f32.bin");
-        let mut raw_bytes = Vec::with_capacity(all_logits.len() * 4);
-        for &v in &all_logits {
-            raw_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        std::fs::write(&bin_path, &raw_bytes).expect("write teacher_forced_logits_f32.bin");
-        Some(serde_json::json!({
-            "steps": steps,
-            "vocab_size": vocab_size,
-            "prompt_ids": base_prompt,
-            "continuation_ids": &gen_seq[..steps.saturating_sub(1).min(gen_seq.len())],
-            "top1_ids": top1_ids,
-            "logits_f32_path": bin_path.display().to_string(),
-        }))
-    } else {
-        None
-    };
-
     let total_captures = session.stats().cuda_graph_captures;
     let total_replays = session.stats().cuda_graph_replays;
     let total_fallbacks = session.stats().cuda_graph_fallbacks;
     let end_residency = sample_nvml_process_bytes(&engine);
 
-    // Optional eager vs CUDA-graphed bit-exact parity check (runs on a separate eager session).
+    // TRUE incremental teacher-forced full-vocab F32 logits dump (`cr-445` Codex review item #1):
+    // 1. Run incremental CUDA-graphed replay (`session`) on the forced continuation first while
+    //    `session` is warm, then drop `session` before allocating `eager_sess` so 4B models never
+    //    hold two copies of resident weights simultaneously.
+    let dump_dir = cli
+        .dump_logits_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/cr445_teacher_forced"));
+    let base_prompt = &prompt_id_lists[0];
+    let gen_seq = &prompt_summaries[0].sample_generated_tokens;
+    let target_steps = if cli.teacher_forced_steps > 0 {
+        cli.teacher_forced_steps.min(gen_seq.len())
+    } else {
+        0
+    };
+    let forced_cont = if target_steps > 0 {
+        gen_seq[..target_steps.saturating_sub(1)].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let replay_tf = if target_steps > 0 {
+        let _ = std::fs::create_dir_all(&dump_dir);
+        let cap_before = session.stats().cuda_graph_captures;
+        let rep_before = session.stats().cuda_graph_replays;
+        let fb_before = session.stats().cuda_graph_fallbacks;
+        let replay_vocab = Arc::new(AtomicUsize::new(0));
+        let replay_top1 = Arc::new(Mutex::new(Vec::<u32>::with_capacity(target_steps)));
+        let replay_logits = Arc::new(Mutex::new(Vec::<f32>::new()));
+        {
+            let collector = ForcedHistoryLogitCollector {
+                forced_continuation: forced_cont.clone(),
+                step: 0,
+                vocab_size: Arc::clone(&replay_vocab),
+                top1_ids: Arc::clone(&replay_top1),
+                all_logits: Arc::clone(&replay_logits),
+            };
+            let mut host = attach_slot_config(
+                SessionRequestHost::new(&mut session)
+                    .with_resolver(store.as_ref())
+                    .with_tokenizer("llm", tok.clone())
+                    .with_logit_filter(collector),
+                arch,
+                &cfg_bytes,
+                is_gguf,
+            )
+            .expect("attach config");
+            let _ = with_request(&mut host, |req| {
+                block_on(user_pkg::generate_from_ids(
+                    req,
+                    arch,
+                    base_prompt,
+                    target_steps as u32,
+                ))
+            })
+            .expect("incremental replay teacher-forced run failed");
+        }
+        let replay_cap_delta = session.stats().cuda_graph_captures - cap_before;
+        let replay_rep_delta = session.stats().cuda_graph_replays - rep_before;
+        let replay_fb_delta = session.stats().cuda_graph_fallbacks - fb_before;
+        let replay_bin = dump_dir.join("teacher_forced_logits_f32.bin");
+        write_f32_bin(&replay_bin, &replay_logits.lock().unwrap());
+        let replay_top1_vec = replay_top1.lock().unwrap().clone();
+        Some((
+            replay_vocab.load(Ordering::Relaxed),
+            replay_top1_vec,
+            replay_cap_delta,
+            replay_rep_delta,
+            replay_fb_delta,
+            replay_bin,
+        ))
+    } else {
+        None
+    };
+
+    drop(session);
+
+    // Optional eager vs CUDA-graphed free-running greedy parity + incremental eager forced-history
+    // logit dump on a fresh eager session (matched forced history, zero double weight residency).
+    let mut eager_sess_opt = if cli.verify_eager_parity || target_steps > 0 {
+        Some(
+            build_session(&engine, is_cuda, false, Arc::clone(&store), budget)
+                .expect("build eager session"),
+        )
+    } else {
+        None
+    };
+
     let eager_parity = if cli.verify_eager_parity {
-        drop(session);
-        let mut eager_sess = build_session(&engine, is_cuda, false, Arc::clone(&store), budget)
-            .expect("build eager session");
+        let eager_sess = eager_sess_opt.as_mut().unwrap();
         let mut host = attach_slot_config(
-            SessionRequestHost::new(&mut eager_sess)
+            SessionRequestHost::new(eager_sess)
                 .with_resolver(store.as_ref())
                 .with_tokenizer("llm", tok.clone()),
             arch,
@@ -1006,8 +1059,13 @@ fn main() {
         let graphed_tok_s = prompt_summaries[0].decode_tok_s_median;
         let graphed_tokens = prompt_summaries[0].sample_generated_tokens.clone();
         let bit_exact = eager_out.tokens == graphed_tokens;
+        let first_diff = eager_out
+            .tokens
+            .iter()
+            .zip(graphed_tokens.iter())
+            .position(|(a, b)| a != b);
         eprintln!(
-            "[parity] eager vs CUDA-graphed bit_exact={bit_exact} (eager={eager_tok_s:.2} tok/s vs graphed={graphed_tok_s:.2} tok/s, speedup={:.2}x)",
+            "[parity] eager vs CUDA-graphed bit_exact={bit_exact} first_diff={first_diff:?} (eager={eager_tok_s:.2} tok/s vs graphed={graphed_tok_s:.2} tok/s, speedup={:.2}x)",
             graphed_tok_s / eager_tok_s.max(1e-9)
         );
         Some(EagerParityReport {
@@ -1020,6 +1078,86 @@ fn main() {
             eager_tokens: eager_out.tokens,
             graphed_tokens,
         })
+    } else {
+        None
+    };
+
+    let teacher_forced_dump = if let Some((
+        replay_vocab_sz,
+        replay_top1_vec,
+        replay_cap_delta,
+        replay_rep_delta,
+        replay_fb_delta,
+        replay_bin,
+    )) = replay_tf
+    {
+        let eager_vocab = Arc::new(AtomicUsize::new(0));
+        let eager_top1 = Arc::new(Mutex::new(Vec::<u32>::with_capacity(target_steps)));
+        let eager_logits = Arc::new(Mutex::new(Vec::<f32>::new()));
+        {
+            let eager_sess = eager_sess_opt.as_mut().unwrap();
+            let collector = ForcedHistoryLogitCollector {
+                forced_continuation: forced_cont.clone(),
+                step: 0,
+                vocab_size: Arc::clone(&eager_vocab),
+                top1_ids: Arc::clone(&eager_top1),
+                all_logits: Arc::clone(&eager_logits),
+            };
+            let mut host = attach_slot_config(
+                SessionRequestHost::new(eager_sess)
+                    .with_resolver(store.as_ref())
+                    .with_tokenizer("llm", tok.clone())
+                    .with_logit_filter(collector),
+                arch,
+                &cfg_bytes,
+                is_gguf,
+            )
+            .expect("attach config");
+            let _ = with_request(&mut host, |req| {
+                block_on(user_pkg::generate_from_ids(
+                    req,
+                    arch,
+                    base_prompt,
+                    target_steps as u32,
+                ))
+            })
+            .expect("incremental eager teacher-forced run failed");
+        }
+        let eager_bin = dump_dir.join("eager_incremental_logits_f32.bin");
+        write_f32_bin(&eager_bin, &eager_logits.lock().unwrap());
+        let eager_top1_vec = eager_top1.lock().unwrap().clone();
+
+        let eager_first_diff = eager_parity.as_ref().and_then(|ep| {
+            ep.eager_tokens
+                .iter()
+                .zip(ep.graphed_tokens.iter())
+                .position(|(a, b)| a != b)
+        });
+        let timed_vs_replay_first_diff = gen_seq[..target_steps]
+            .iter()
+            .zip(replay_top1_vec.iter())
+            .position(|(a, b)| a != b);
+        eprintln!(
+            "[teacher-forced-incremental] steps={target_steps} replay_graph=(cap={replay_cap_delta},rep={replay_rep_delta},fb={replay_fb_delta}) timed_argmax_vs_replay_logits_first_diff={timed_vs_replay_first_diff:?} eager_free_first_diff={eager_first_diff:?}"
+        );
+
+        Some(serde_json::json!({
+            "mode": "incremental_forced_history",
+            "steps": target_steps,
+            "vocab_size": replay_vocab_sz,
+            "prompt_ids": base_prompt,
+            "continuation_ids": forced_cont,
+            "timed_graphed_tokens_prefix": &gen_seq[..target_steps],
+            "top1_ids": replay_top1_vec,
+            "eager_top1_ids": eager_top1_vec,
+            "timed_argmax_vs_replay_logits_first_diff": timed_vs_replay_first_diff,
+            "eager_free_running_first_diff": eager_first_diff,
+            "replay_cuda_graph_captures": replay_cap_delta,
+            "replay_cuda_graph_replays": replay_rep_delta,
+            "replay_cuda_graph_fallbacks": replay_fb_delta,
+            "logits_f32_path": replay_bin.display().to_string(),
+            "eager_logits_f32_path": eager_bin.display().to_string(),
+        }))
     } else {
         None
     };

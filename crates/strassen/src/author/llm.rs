@@ -6270,6 +6270,7 @@ fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool
         Sampling::Sample { temperature, .. } => temperature == 0.0,
     };
     greedy
+        && host.supports_device_argmax()
         && opts.grammar.is_none()
         && !host.has_logit_filter()
         && (opts.penalties.last_n == 0
@@ -6302,11 +6303,23 @@ fn decode_fast_argmax_bytes(bytes: &[u8], vocab_len: usize) -> AuthorResult<u32>
         });
     }
     let id = i32::from_le_bytes(bytes.try_into().unwrap());
+    if id == -2 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "NaN detected in unmasked logits".into(),
+        });
+    }
+    if id == -1 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "no finite legal token remains after masking".into(),
+        });
+    }
     if id < 0 || (id as usize) >= vocab_len {
         return Err(AuthorError::InvalidOp {
             op: "Request::generate".into(),
             detail: format!(
-                "NaN detected in unmasked logits (device argmax returned invalid token id {id}, vocab={vocab_len})"
+                "device argmax returned invalid token id {id} for vocab={vocab_len}"
             ),
         });
     }

@@ -1065,6 +1065,9 @@ pub trait RequestHost {
     fn is_cuda_host(&self) -> bool {
         false
     }
+    fn supports_device_argmax(&self) -> bool {
+        false
+    }
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
@@ -4766,6 +4769,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn is_cuda_host(&self) -> bool {
         self.session.target().is_cuda
+    }
+
+    fn supports_device_argmax(&self) -> bool {
+        self.session.backend().engine().has_nan_safe_argmax_f32()
     }
 
     fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
