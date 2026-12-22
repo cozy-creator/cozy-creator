@@ -56,10 +56,11 @@ pub mod native_te_adapter;
 pub use native_te_adapter::{
     LLM_TEXT_ENCODER_FAMILIES, NATIVE_TE_QUALIFIED_ARCHES, NativeTeAdapter, NativeTeCacheKey,
     NativeTeEligibility, NativeTeSourceKind, NativeTeUnavailableReason, ResolvedNativeTeSource,
-    SharedNativeTeCache, TeBinding, TeLayerParityMetrics, TeParityMetrics, TeParityQualification,
-    TeParityQualifyConfig, check_te_binding_servable, evaluate_native_te_eligibility,
-    evaluate_native_te_eligibility_with_qualified, is_native_te_arch_eligible,
-    is_native_te_candidate_arch, resolve_native_te_source, te_parity_diff, te_parity_qualify,
+    SharedNativeTeCache, StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
+    TeParityQualification, TeParityQualifyConfig, check_te_binding_servable,
+    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_qualified,
+    is_native_te_arch_eligible, is_native_te_candidate_arch, resolve_native_te_source,
+    te_parity_diff, te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -2003,6 +2004,7 @@ impl PluginHost {
                     &bound_te_checkpoints,
                     spec.title,
                 )
+                .with_vram_cap_bytes(load_ctx.vram_cap_bytes)
             });
             let vram_reliever = HostVramReliever {
                 native_te_cache: Some(&native_te_cache),

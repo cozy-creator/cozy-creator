@@ -32,6 +32,10 @@ use strassen::tokenizer::Tokenizer;
 
 use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};
+use crate::native_llm::{
+    MountedNativeLlm, find_sibling_mmproj_gguf, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
+    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
+};
 use crate::preview::PreviewFrame;
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
@@ -110,7 +114,7 @@ fn build_real_budget(
     let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
     let live_free = engine
         .mem_info()
-        .map(|(free, _total)| free)
+        .map(|(used, total)| total.saturating_sub(used))
         .filter(|&b| b > 0);
 
     let raw_usable = match ctx_grant.or(engine_budget).or(live_free) {
@@ -445,6 +449,7 @@ pub struct HostAuthorSession {
     default_slot: String,
     text_encoder_roles: BTreeSet<String>,
     custom_text_roles: BTreeMap<String, Arc<dyn TextEncoderRole>>,
+    native_text_encoders: BTreeMap<String, MountedNativeLlm>,
     slot_configs: BTreeMap<String, serde_json::Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
     declared_roles: BTreeSet<String>,
@@ -521,6 +526,7 @@ impl HostAuthorSession {
             default_slot: WeightSlot::DEFAULT.to_owned(),
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),
@@ -531,6 +537,10 @@ impl HostAuthorSession {
             text_backend_id: "run-ctx-text-encoder".to_owned(),
         };
         let _ = host.sync_ctx_loras(ctx)?;
+        // Automatically mount a bound qualified native `strassen-llm` text encoder (if present in
+        // `ctx.weights()`) so `Request::encode_text("text_encoder", ...)` runs 100% on-device
+        // inside `varena` with zero host D2H/H2D round-trips to downstream DiT compute.
+        let _ = host.try_mount_native_text_encoder_from_ctx(ctx, DEFAULT_TEXT_ROLE);
         Ok(host)
     }
 
@@ -575,6 +585,134 @@ impl HostAuthorSession {
         self.declared_roles.insert(role.clone());
         self.custom_text_roles.insert(role, Arc::new(encoder));
         self
+    }
+
+    /// Mount a TensorFS `.cozytensors` text-encoder checkpoint (`Qwen3`, `Qwen3-VL`, or `Qwen3.5`)
+    /// directly onto `role` inside this session's [`CheckpointWeightStore`] with HF↔GGUF aliases,
+    /// headless LM-head stripping, `config.json`, and `tokenizer.json` / `vocab.json`+`merges.txt`.
+    ///
+    /// Removes any legacy host [`TextEncoderRole`] bridge on `role` so
+    /// `req.encode_text(role, &TextEncode::chat(&qwen3_vl::MODEL, ...))` runs 100% on-device
+    /// inside `varena` with zero D2H/H2D copy to downstream DiT ops (`cr-445`).
+    pub fn mount_native_text_encoder_checkpoint(
+        &mut self,
+        role: impl Into<String>,
+        checkpoint: Arc<tensorfs::store::Checkpoint>,
+        component: Option<&str>,
+    ) -> Result<MountedNativeLlm> {
+        let role = role.into();
+        let mounted = mount_cozytensors_llm_into_store(
+            &self.store,
+            &role,
+            &checkpoint,
+            component,
+            true,
+        )?;
+        self.register_mounted_native_text_encoder(role, mounted.clone());
+        Ok(mounted)
+    }
+
+    /// Mount a standalone `.gguf` (+ optional `mmproj*.gguf`) text encoder directly onto `role`
+    /// inside this session's [`CheckpointWeightStore`] so `req.encode_text(role, ...)` runs
+    /// 100% on-device inside `varena` with zero D2H/H2D copy (`cr-445`).
+    pub fn mount_native_text_encoder_gguf(
+        &mut self,
+        role: impl Into<String>,
+        gguf_path: impl AsRef<std::path::Path>,
+        mmproj_path: Option<&std::path::Path>,
+    ) -> Result<MountedNativeLlm> {
+        let role = role.into();
+        let mounted = mount_gguf_llm_into_store(
+            &self.store,
+            &role,
+            gguf_path.as_ref(),
+            mmproj_path,
+            true,
+        )?;
+        self.register_mounted_native_text_encoder(role, mounted.clone());
+        Ok(mounted)
+    }
+
+    fn register_mounted_native_text_encoder(&mut self, role: String, mounted: MountedNativeLlm) {
+        self.declared_roles.insert(role.clone());
+        self.text_encoder_roles.remove(&role);
+        self.custom_text_roles.remove(&role);
+        self.slot_configs
+            .insert(role.clone(), mounted.config_json.clone());
+        self.tokenizers
+            .insert(role.clone(), mounted.tokenizer.clone());
+        self.native_text_encoders.insert(role, mounted);
+        self.text_backend_id = "strassen-llm".to_owned();
+        self.session.rebind_weights(Arc::clone(&self.store));
+    }
+
+    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
+    /// standalone `.gguf`) on `role` (or an embedded `"text_encoder"` component on any bound
+    /// checkpoint) and mount it natively when it uses a qualified `strassen-llm` architecture
+    /// (`Qwen3`, `Qwen3-VL`, or `Qwen3.5`).
+    ///
+    /// Returns `Ok(None)` cleanly when no text-encoder checkpoint is bound or its architecture is
+    /// not natively qualified (leaving the legacy host bridge untouched).
+    pub fn try_mount_native_text_encoder_from_ctx(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        role: &str,
+    ) -> Result<Option<MountedNativeLlm>> {
+        if let Some(ck) = ctx.weights().checkpoint(role) {
+            let comp = ctx.weights().component_name(role);
+            if inspect_cozytensors_te_arch(ck, comp)
+                .ok()
+                .and_then(|a| a.to_native_llm())
+                .is_some()
+            {
+                let mounted =
+                    self.mount_native_text_encoder_checkpoint(role, Arc::clone(ck), comp)?;
+                return Ok(Some(mounted));
+            }
+        }
+        if let Some(path) = ctx.weights().path(role)
+            && path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && inspect_gguf_te_arch(path)
+                .ok()
+                .and_then(|a| a.to_native_llm())
+                .is_some()
+        {
+            let mmproj = find_sibling_mmproj_gguf(path);
+            let mounted = self.mount_native_text_encoder_gguf(role, path, mmproj.as_deref())?;
+            return Ok(Some(mounted));
+        }
+        // Fallback: unified checkpoint (e.g. `anima`) carrying an embedded `text_encoder` component.
+        for (_, ck) in ctx.weights().checkpoints() {
+            if ck.header().component("text_encoder").is_some()
+                && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
+                    .ok()
+                    .and_then(|a| a.to_native_llm())
+                    .is_some()
+            {
+                let mounted = self.mount_native_text_encoder_checkpoint(
+                    role,
+                    Arc::clone(ck),
+                    Some("text_encoder"),
+                )?;
+                return Ok(Some(mounted));
+            }
+        }
+        Ok(None)
+    }
+
+    /// True if `role` is bound to a mounted native on-device `strassen-llm` text encoder.
+    #[inline]
+    pub fn has_native_text_encoder(&self, role: &str) -> bool {
+        self.native_text_encoders.contains_key(role)
+    }
+
+    /// Inspect metadata for a mounted native on-device `strassen-llm` text encoder on `role`.
+    #[inline]
+    pub fn native_text_encoder(&self, role: &str) -> Option<&MountedNativeLlm> {
+        self.native_text_encoders.get(role)
     }
 
     /// Set the canonical backend identity recorded in [`TextMeta::backend_id`] and conditioning
@@ -1451,5 +1589,148 @@ mod tests {
             run_once(&mut host, &mut ctx_empty).unwrap(),
             vec![1.0, 2.0, 3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_device() {
+        use tensorfs::format::{
+            ALIGN, Body, ClassRef, Component, Config, Dtype as CozyDtype, Header, Location,
+            Metadata, Tensor as CozyTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_fs = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+        // Build a tiny 1-layer HF-keyed Qwen3 checkpoint (vocab=16, hidden=8, heads=2, kv_heads=1,
+        // head_dim=4, intermediate=16) with `vocab.json` + `merges.txt` (exercising MiniMax-H3's
+        // non-tokenizer.json fallback too!).
+        let mut chunk_bytes: Vec<u8> = Vec::new();
+        let mut tensors = Vec::new();
+        let mut push_f32 = |key: &str, shape: Vec<u64>, val: f32| {
+            let aligned = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
+            chunk_bytes.resize(aligned as usize, 0);
+            let offset = chunk_bytes.len() as u64;
+            let numel: usize = shape.iter().map(|&d| d as usize).product();
+            for i in 0..numel {
+                let v = val + ((i % 7) as f32) * 0.01;
+                chunk_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let length = (numel * 4) as u64;
+            tensors.push(CozyTensor {
+                key: key.to_owned(),
+                dtype: CozyDtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length,
+                }),
+            });
+        };
+
+        push_f32("model.embed_tokens.weight", vec![16, 8], 0.1);
+        push_f32("model.layers.0.input_layernorm.weight", vec![8], 1.0);
+        push_f32("model.layers.0.self_attn.q_proj.weight", vec![8, 8], 0.05);
+        push_f32("model.layers.0.self_attn.k_proj.weight", vec![4, 8], 0.05);
+        push_f32("model.layers.0.self_attn.v_proj.weight", vec![4, 8], 0.05);
+        push_f32("model.layers.0.self_attn.q_norm.weight", vec![4], 1.0);
+        push_f32("model.layers.0.self_attn.k_norm.weight", vec![4], 1.0);
+        push_f32("model.layers.0.self_attn.o_proj.weight", vec![8, 8], 0.05);
+        push_f32("model.layers.0.post_attention_layernorm.weight", vec![8], 1.0);
+        push_f32("model.layers.0.mlp.gate_proj.weight", vec![16, 8], 0.05);
+        push_f32("model.layers.0.mlp.up_proj.weight", vec![16, 8], 0.05);
+        push_f32("model.layers.0.mlp.down_proj.weight", vec![8, 16], 0.05);
+        push_f32("model.norm.weight", vec![8], 1.0);
+        let final_len = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
+        chunk_bytes.resize(final_len as usize, 0);
+        let chunk_ref = store_fs.put_bytes(&chunk_bytes).unwrap();
+
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "architectures": ["Qwen3Model"],
+            "model_type": "qwen3",
+            "num_hidden_layers": 1,
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "intermediate_size": 16,
+            "vocab_size": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0
+        }))
+        .unwrap();
+        let vocab_bytes = serde_json::to_vec(&serde_json::json!({
+            "h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "ll": 5, "hello": 6, "Ġ": 7, "w": 8,
+            "r": 9, "d": 10, "a": 11, "b": 12, "c": 13, "x": 14, "y": 15
+        }))
+        .unwrap();
+        let merges_bytes = b"#version: 0.2\nh e\nl l\n".to_vec();
+
+        let mut assets = BTreeMap::new();
+        assets.insert("config.json".into(), store_fs.put_bytes(&cfg_bytes).unwrap());
+        assets.insert(
+            "processor/vocab.json".into(),
+            store_fs.put_bytes(&vocab_bytes).unwrap(),
+        );
+        assets.insert(
+            "processor/merges.txt".into(),
+            store_fs.put_bytes(&merges_bytes).unwrap(),
+        );
+
+        let te_comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.57.0", "Qwen3Model"),
+            config: Config::new(),
+            tensors,
+            assets,
+            config_file: None,
+        };
+        let hdr = Header::new(vec![chunk_ref], None, vec![te_comp], Metadata::new()).unwrap();
+        let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
+
+        let mut harness = LocalRunHarness::new();
+        harness
+            .weights
+            .insert_checkpoint("text_encoder", Arc::clone(&ckpt), Some("text_encoder".into()));
+
+        let ws = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 64];
+        for i in 0..8 {
+            eye[i * 8 + i] = 1.0;
+        }
+        ws.insert_f32("model", "dit_proj.weight", [8, 8], &eye)
+            .unwrap();
+
+        let mut ctx = harness.ctx().unwrap();
+        let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&ws), false).unwrap();
+        assert!(host.has_native_text_encoder("text_encoder"));
+        assert!(ws.contains("text_encoder", "token_embd.weight"));
+        assert!(ws.contains("text_encoder", "blk.0.attn_q.weight"));
+
+        let (backend_id, shape, vals) = host
+            .run_request(&mut ctx, 1, |req| {
+                Box::pin(async move {
+                    let enc = req
+                        .encode_text(
+                            "text_encoder",
+                            &TextEncode::raw(&strassen_llm::qwen3::MODEL, "he")
+                                .with_special(false, false),
+                        )
+                        .await?;
+                    // Consume encoded hidden state immediately on-device without readback!
+                    let y = req
+                        .compute(&enc.hidden, |ops, h| ops.linear("dit_proj", h, 8))
+                        .await?;
+                    let rb = req.readback(&y).await?;
+                    Ok((enc.meta.backend_id, rb.desc().shape.clone(), rb.to_f32()?))
+                })
+            })
+            .unwrap();
+
+        assert_eq!(backend_id, "strassen-llm");
+        assert_eq!(shape, vec![1, 1, 8]);
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v.abs() > 1e-4));
     }
 }
