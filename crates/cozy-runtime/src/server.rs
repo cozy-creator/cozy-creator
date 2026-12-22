@@ -6365,7 +6365,7 @@ impl ExecutorSession {
         }
         drop(nccl_guard);
         if let AppOutputs::FollowerCompleted { peak_vram_bytes } = app_out {
-            let peak_vram = peak_vram_bytes.max(verified_peak_vram);
+            let peak_vram = peak_vram_bytes;
             return Ok(attach_frame_adjustments(
                 Frame {
                     reply: "invoke".into(),
@@ -6390,7 +6390,9 @@ impl ExecutorSession {
                 &adjustments,
             ));
         }
-        let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
+        // Stored checkpoint bytes are a capacity estimate. Streamed weights
+        // need never reside simultaneously, so the estimate cannot lower-bound usage.
+        let peak_vram = app_out.peak_vram_bytes();
         Ok(attach_frame_adjustments(
             finalize_spool_result(
                 write_plugin_spool_outputs(

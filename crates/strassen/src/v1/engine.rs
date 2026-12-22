@@ -1735,6 +1735,7 @@ where
     F: Fn(usize) -> usize + Send + Sync + 'static,
 {
     name: String,
+    owner_id: u64,
     reclaimable_fn: R,
     reclaim_fn: F,
 }
@@ -1751,6 +1752,10 @@ where
 
     fn priority(&self) -> varena::HookPriority {
         varena::HookPriority::WarmCache
+    }
+
+    fn owner_id(&self) -> Option<u64> {
+        Some(self.owner_id)
     }
 
     fn reclaimable_bytes(&self) -> usize {
@@ -2215,6 +2220,9 @@ impl Engine {
         if let EngineBackend::Cuda(c) = &self.backend {
             let guard = c.varena_device.register_hook(Arc::new(CallbackWarmReclaimHook {
                 name: name.into(),
+                // Pre-invoke relief protects engines belonging to the incoming
+                // construction. Its idle session is about to be used again.
+                owner_id: c.varena_owner.id(),
                 reclaimable_fn,
                 reclaim_fn,
             }));
