@@ -2723,7 +2723,7 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
                             },
                             special: SpecialTokens::default(),
                             taps: Taps {
-                                ordered: vec![Tap::InputEmbed],
+                                ordered: vec![Tap::BlockOut(0)],
                                 pack: LayerPack::Concat,
                             },
                             drop_prefix: 0,
@@ -2955,7 +2955,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             .with_tokenizer("qwen35", tok.clone());
         for bad_schema in [
             r#"{"type":"string","pattern":"^[a-z]+$"}"#,
-            r#"{"$ref":"#/$defs/Foo"}"#,
+            r##"{"$ref":"#/$defs/Foo"}"##,
             r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#,
         ] {
             let err = with_request(&mut host, |req| {
@@ -3204,12 +3204,11 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             .with_slot_config("qwen35", &cfg)
             .unwrap()
             .with_tokenizer("qwen35", tok.clone())
-            .with_speculative_repair_fault_fn(|stage| {
+            .with_speculative_repair_fault(|stage| {
                 if stage == "kv_growth_oom" {
-                    Err(AuthorError::ResourceExhausted {
-                        resource: "kv_cache_vram".into(),
-                        detail: "simulated KV growth refusal at 256->512 boundary".into(),
-                    })
+                    Err(AuthorError::ResourceExhausted(
+                        "simulated KV growth refusal at 256->512 boundary".into(),
+                    ))
                 } else {
                     Ok(())
                 }
