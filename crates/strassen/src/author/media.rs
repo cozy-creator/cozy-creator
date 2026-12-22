@@ -287,6 +287,7 @@ impl From<&AuthorError> for ErrorInfo {
             AuthorError::Exec(_) => "exec_error",
             AuthorError::Cancelled => "cancelled",
             AuthorError::ChildCancelled { .. } => "child_cancelled",
+            AuthorError::ResourceExhausted(_) => "resource_exhausted",
             AuthorError::ChildQueueFull { .. } => "child_queue_full",
             AuthorError::ChildDispatch { code, .. } => code.as_str(),
             AuthorError::ChildSerialization(_) => "child_serialization",

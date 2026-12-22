@@ -3436,11 +3436,11 @@ impl LiveExecBackend {
                     let x_f32 = (x_numel as u64)
                         .checked_mul(4)
                         .and_then(|v| v.checked_next_multiple_of(256))
-                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))?;
+                        .ok_or_else(|| refuse("gate_residual workspace overflow".to_owned()))?;
                     let g_f32 = (g_numel as u64)
                         .checked_mul(4)
                         .and_then(|v| v.checked_next_multiple_of(256))
-                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))?;
+                        .ok_or_else(|| refuse("gate_residual workspace overflow".to_owned()))?;
                     x_f32
                         .checked_mul(2)
                         .and_then(|v| v.checked_add(g_f32))
@@ -3453,11 +3453,13 @@ impl LiveExecBackend {
                 let bq = esq.min(2048);
                 let hd = p.head_dim;
                 let eb = q.dtype.byte_size();
-                let align = |n: usize, mul: usize| -> Result<u64, Error> {
+                let align = |n: usize, mul: usize| -> Result<u64, PlanError> {
                     (n as u64)
                         .checked_mul(mul as u64)
                         .and_then(|v| v.checked_next_multiple_of(256))
-                        .ok_or_else(|| Error::Config("single_head_sdpa_tiled workspace overflow".into()))
+                        .ok_or_else(|| {
+                            refuse("single_head_sdpa_tiled workspace overflow".to_owned())
+                        })
                 };
                 let q_f32 = align(bq.saturating_mul(hd), 4)?;
                 let k_f32 = align(esk.saturating_mul(hd), 4)?;
@@ -7629,7 +7631,7 @@ fn launch_cuda_gate_residual_f32_path(
 #[allow(clippy::too_many_arguments)]
 fn launch_cuda_moe_expert_ffn(
     cuda: &CudaEngineInner,
-    cv: &crate::cuda_ffi::ConvVaeOps,
+    cv: &crate::cuda_ffi::StrassenConvVaeOps,
     state: &CudaExecState,
     node_name: &str,
     dtype: DType,

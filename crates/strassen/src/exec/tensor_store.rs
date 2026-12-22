@@ -884,6 +884,7 @@ impl DeviceTensorStore {
         let update_bytes = self.read_cpu_resident(update, &update.desc)?;
 
         let entry = self.entries.get_mut(&prior.current.id).expect("validated");
+        #[allow(irrefutable_let_patterns)]
         let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
             return Ok(None);
         };
@@ -916,6 +917,7 @@ impl DeviceTensorStore {
         };
         self.validate_handle(&undo.target, None, None, "restore_undo_region_cpu")?;
         let entry = self.entries.get_mut(&undo.target.id).expect("validated");
+        #[allow(irrefutable_let_patterns)]
         let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
             return Err(ExecError::Backend {
                 context: "restore_undo_region_cpu".to_owned(),

@@ -33,6 +33,7 @@ use crate::author::net::{
 use crate::author::noise::{NoiseSpec, NoiseStream, Rng, generate_noise_bytes};
 use crate::author::ops::{Ops, Seq, SeqLayout};
 use crate::author::pending::Pending;
+use crate::author::pipeline::ComputeHost;
 use crate::author::registry::OperationDescriptor;
 use crate::author::sampler::{
     Branches, DynamicStepInput, Guidance, Guided, Interval, Prediction, Preds, Sampler, Step,
@@ -291,9 +292,11 @@ pub mod __bindings_private {
 
     /// Type-level conditioning dispatch tag separating plain bindings (`Pred = Value`) from
     /// [`crate::author::sampler::Guided`] (`Pred = Preds`) with zero coherence overlap.
-    pub trait ConditioningKind {
+    pub trait ConditioningKind: 'static {
         type Pred<'g>;
-        fn into_preds<'g>(pred: Self::Pred<'g>) -> Preds<'g>;
+        fn into_preds<'g>(pred: Self::Pred<'g>) -> Preds<'g>
+        where
+            Self: 'g;
     }
 
     pub struct PlainKind;
@@ -302,7 +305,10 @@ pub mod __bindings_private {
     impl ConditioningKind for PlainKind {
         type Pred<'g> = Value<'g>;
         #[inline]
-        fn into_preds<'g>(pred: Value<'g>) -> Preds<'g> {
+        fn into_preds<'g>(pred: Value<'g>) -> Preds<'g>
+        where
+            Self: 'g,
+        {
             Preds::cond_only(pred)
         }
     }
@@ -310,7 +316,10 @@ pub mod __bindings_private {
     impl ConditioningKind for GuidedKind {
         type Pred<'g> = Preds<'g>;
         #[inline]
-        fn into_preds<'g>(pred: Preds<'g>) -> Preds<'g> {
+        fn into_preds<'g>(pred: Preds<'g>) -> Preds<'g>
+        where
+            Self: 'g,
+        {
             pred
         }
     }
@@ -324,16 +333,16 @@ pub mod __bindings_private {
 
     /// Cursor over recording-local input [`Value<'g>`]s during [`super::Bindings::bind_values`].
     pub struct BindContext<'g> {
-        pub(crate) values: &'g [Value<'g>],
+        pub(crate) values: Vec<Value<'g>>,
         pub(crate) cursor: usize,
         pub(crate) recorder: Option<InputRecorder<'g>>,
     }
 
     impl<'g> BindContext<'g> {
         #[inline]
-        pub(crate) fn new(values: &'g [Value<'g>], recorder: Option<InputRecorder<'g>>) -> Self {
+        pub(crate) fn new(values: &[Value<'g>], recorder: Option<InputRecorder<'g>>) -> Self {
             Self {
-                values,
+                values: values.to_vec(),
                 cursor: 0,
                 recorder,
             }
@@ -1095,17 +1104,25 @@ impl<'r> Request<'r> {
         &mut self,
         output: EncodedHostOutput,
     ) -> AuthorResult<Encoded<'r>> {
-        let hidden = self.wrap_tensor(self.host.import_host_tensor(output.hidden)?, true);
+        let hidden_rec = self.host.import_host_tensor(output.hidden)?;
+        let hidden = self.wrap_tensor(hidden_rec, true);
         let mut layers = Vec::with_capacity(output.layers.len());
         for layer in output.layers {
-            layers.push(self.wrap_tensor(self.host.import_host_tensor(layer)?, true));
+            let layer_rec = self.host.import_host_tensor(layer)?;
+            layers.push(self.wrap_tensor(layer_rec, true));
         }
         let mask = match output.mask {
-            Some(m) => Some(self.wrap_tensor(self.host.import_host_tensor(m)?, true)),
+            Some(m) => {
+                let rec = self.host.import_host_tensor(m)?;
+                Some(self.wrap_tensor(rec, true))
+            }
             None => None,
         };
         let pooled = match output.pooled {
-            Some(p) => Some(self.wrap_tensor(self.host.import_host_tensor(p)?, true)),
+            Some(p) => {
+                let rec = self.host.import_host_tensor(p)?;
+                Some(self.wrap_tensor(rec, true))
+            }
             None => None,
         };
         Ok(Encoded {

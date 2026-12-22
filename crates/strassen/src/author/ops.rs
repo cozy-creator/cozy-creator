@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
@@ -82,7 +83,7 @@ impl Buckets {
 /// One declared modality/attention segment inside a [`SeqLayout`] (`A13`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SeqSegSpec {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub len: usize,
     pub kind: SegKind,
 }
@@ -100,7 +101,11 @@ impl SeqLayout {
     }
 
     pub fn seg(mut self, name: &'static str, len: usize, kind: SegKind) -> Self {
-        self.segments.push(SeqSegSpec { name, len, kind });
+        self.segments.push(SeqSegSpec {
+            name: Cow::Borrowed(name),
+            len,
+            kind,
+        });
         self
     }
 

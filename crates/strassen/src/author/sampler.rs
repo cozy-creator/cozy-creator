@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::author::facade::{Request, Tensor};
 use crate::author::net::{AuthorError, AuthorResult, InputRecorder, Value};
-use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
+use crate::author::noise::NoiseStream;
 use crate::author::ops::Ops;
 use crate::exec::graph::{DType, TensorDesc, ValId};
 
