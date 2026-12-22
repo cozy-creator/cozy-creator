@@ -1714,17 +1714,16 @@ impl LiveExecBackend {
         let resolved_rank = self.resolve_ulysses_topology(graph)?;
         let has_distributed_ulysses = resolved_rank.is_distributed()
             && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
-        if !allow_graph_capture
-            || !self.config.enable_cuda_graphs
-            || !self.engine.is_cuda()
+        let has_tile_io = plan.schedule.iter().any(|op| {
+            matches!(
+                op,
+                ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. }
+            )
+        });
+        if !self.engine.is_cuda()
             || has_distributed_ulysses
             || matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. })
-            || plan.schedule.iter().any(|op| {
-                matches!(
-                    op,
-                    ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. }
-                )
-            })
+            || has_tile_io
         {
             return execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered);
         }
@@ -1735,27 +1734,35 @@ impl LiveExecBackend {
                 .schedule
                 .iter()
                 .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
+            let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
 
+            // Route FullResident capture-safe CUDA plans through the same fused compute
+            // schedule whether CUDA graph capture is enabled or disabled so eager and
+            // CUDA-graph replay execute under an identical precision/fusion policy.
             if plan.residency_mode == ResidencyMode::FullResident
                 && !has_weight_h2d
-                && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
+                && all_capture_safe
             {
+                let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
                 return self.execute_cuda_graphed_with_bindings(
                     graph,
                     plan,
                     inputs,
                     output_bindings,
                     build_ordered,
+                    capture_enabled,
                 );
             }
 
-            if has_weight_h2d
-                || matches!(
-                    plan.residency_mode,
-                    ResidencyMode::PartialResidentPin { .. }
-                        | ResidencyMode::FullDoubleBuffered { .. }
-                        | ResidencyMode::SingleSlot
-                )
+            if allow_graph_capture
+                && self.config.enable_cuda_graphs
+                && (has_weight_h2d
+                    || matches!(
+                        plan.residency_mode,
+                        ResidencyMode::PartialResidentPin { .. }
+                            | ResidencyMode::FullDoubleBuffered { .. }
+                            | ResidencyMode::SingleSlot
+                    ))
             {
                 return self.execute_cuda_streaming_graphlets_with_bindings(
                     graph,
@@ -2148,6 +2155,7 @@ impl LiveExecBackend {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
+        capture_enabled: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
         // prepared generation, pinned-weight epoch, arena VA, and direct-VA buffer pointers match
@@ -2155,7 +2163,7 @@ impl LiveExecBackend {
         // layout hashing + 300-entry pinned VA map reconstruction (supporting both LLM host I/O
         // and device-bound diffusion loops with stream-ordered DtoD I/O!).
         let mut fast_direct_va_hash: u64 = 0xcbf29ce484222325;
-        let mut fast_inputs_ok = !self.cost_tracker.is_enabled();
+        let mut fast_inputs_ok = capture_enabled && !self.cost_tracker.is_enabled();
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
                 match inputs.get(&inp_val) {
@@ -2311,226 +2319,242 @@ impl LiveExecBackend {
             }
         }
 
-        let (arena_va, exec_gen) = self
-            .cuda_state
-            .as_ref()
-            .map(|s| {
-                (
-                    s.arena.as_ref().map_or(0, DeviceBuf::ptr),
-                    s.prepared_exec_generation,
-                )
-            })
-            .unwrap_or((0, 0));
-        let plan_layout_digest = digest_plan_layout(plan, exec_gen);
-        let required_pinned_vas = self
-            .cuda_state
-            .as_ref()
-            .map(|s| collect_required_pinned_vas(graph, plan, s))
-            .unwrap_or_default();
-
-        let replay_slot = self.cuda_state.as_mut().and_then(|s| {
-            let engine = &self.engine;
-            s.captured_plans.replayable_slot(
-                plan.graph_fingerprint,
-                plan_layout_digest,
-                arena_va,
-                &required_pinned_vas,
-                |lease| engine.is_graph_slot_live(lease),
-            )
-        });
-        if replay_slot.is_none()
-            && let Some(stale_lease) = self
-                .cuda_state
-                .as_mut()
-                .and_then(|s| s.captured_plans.take_entry(plan.graph_fingerprint))
-        {
-            self.engine.destroy_graph_slots(&[stale_lease]);
-            if let Some(state) = self.cuda_state.as_ref() {
-                self.stats.captured_graph_count = state.captured_plans.len() as u64;
-            }
-        }
-
         let compute_t0 = self.cost_tracker.is_enabled().then(Instant::now);
-        if let Some(slot_idx) = replay_slot {
-            super::cancel::check()?;
-            let cuda = self
-                .engine
-                .cuda_inner()
-                .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-            cuda.launch_graph(slot_idx)
-                .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-            if compute_t0.is_some() {
-                cuda.sync_compute_stream()
-                    .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
-            }
-            if let Some(state) = self.cuda_state.as_mut() {
-                state.warm_graph_fast_path = Some(Self::build_warm_graph_fast_entry(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    state,
-                    exec_gen,
-                    arena_va,
-                    slot_idx,
-                    check_receipt.clone(),
-                ));
-            }
-            self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
-        } else if self.is_capture_declined(plan_layout_digest, None) {
-            // L1: This `(plan_layout_digest, whole-plan)` previously declined capture; execute
-            // directly in eager mode without re-recording and declining on every subsequent step!
+        if !capture_enabled {
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self
                 .engine
                 .cuda_inner()
-                .map_err(|e| map_strassen_err("cuda_eager_declined_sync", 0, e))?;
+                .map_err(|e| map_strassen_err("cuda_eager_sync", 0, e))?;
             cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("cuda_eager_declined_sync", 0, e))?;
+                .map_err(|e| map_strassen_err("cuda_eager_sync", 0, e))?;
         } else {
-            super::cancel::check()?;
-            // Attempt to capture the verified compute-only schedule; fall back to eager ONLY on
-            // clean RecoverableCapture declines, never on Fatal faults or cancellation (`cr-444` P0-5).
-            let (owner_weak, graph_ns) = self
+            let (arena_va, exec_gen) = self
                 .cuda_state
                 .as_ref()
-                .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns))
-                .ok_or_else(|| ExecError::Backend {
-                    context: "cuda_graph_capture".to_owned(),
-                    detail: "missing CUDA execution state".to_owned(),
-                })?;
-            let slot_res = {
+                .map(|s| {
+                    (
+                        s.arena.as_ref().map_or(0, DeviceBuf::ptr),
+                        s.prepared_exec_generation,
+                    )
+                })
+                .unwrap_or((0, 0));
+            let plan_layout_digest = digest_plan_layout(plan, exec_gen);
+            let required_pinned_vas = self
+                .cuda_state
+                .as_ref()
+                .map(|s| collect_required_pinned_vas(graph, plan, s))
+                .unwrap_or_default();
+
+            let replay_slot = self.cuda_state.as_mut().and_then(|s| {
+                let engine = &self.engine;
+                s.captured_plans.replayable_slot(
+                    plan.graph_fingerprint,
+                    plan_layout_digest,
+                    arena_va,
+                    &required_pinned_vas,
+                    |lease| engine.is_graph_slot_live(lease),
+                )
+            });
+            if replay_slot.is_none()
+                && let Some(stale_lease) = self
+                    .cuda_state
+                    .as_mut()
+                    .and_then(|s| s.captured_plans.take_entry(plan.graph_fingerprint))
+            {
+                self.engine.destroy_graph_slots(&[stale_lease]);
+                if let Some(state) = self.cuda_state.as_ref() {
+                    self.stats.captured_graph_count = state.captured_plans.len() as u64;
+                }
+            }
+
+            if let Some(slot_idx) = replay_slot {
+                super::cancel::check()?;
                 let cuda = self
                     .engine
                     .cuda_inner()
-                    .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?;
-                cuda.graph_slot_for(
-                    graph_slot_key(graph_ns, plan.graph_fingerprint),
-                    &owner_weak,
-                    &[],
-                    &[],
-                )
-            };
-            let begin_res = match slot_res {
-                Ok(slot_lease) => {
+                    .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
+                cuda.launch_graph(slot_idx)
+                    .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
+                if compute_t0.is_some() {
+                    cuda.sync_compute_stream()
+                        .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
+                }
+                if let Some(state) = self.cuda_state.as_mut() {
+                    state.warm_graph_fast_path = Some(Self::build_warm_graph_fast_entry(
+                        graph,
+                        plan,
+                        inputs,
+                        output_bindings,
+                        state,
+                        exec_gen,
+                        arena_va,
+                        slot_idx,
+                        check_receipt.clone(),
+                    ));
+                }
+                self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
+            } else if self.is_capture_declined(plan_layout_digest, None) {
+                // L1: This `(plan_layout_digest, whole-plan)` previously declined capture; execute
+                // directly in eager mode without re-recording and declining on every subsequent step!
+                super::cancel::check()?;
+                self.run_schedule_compute_only(graph, plan)?;
+                let cuda = self
+                    .engine
+                    .cuda_inner()
+                    .map_err(|e| map_strassen_err("cuda_eager_declined_sync", 0, e))?;
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("cuda_eager_declined_sync", 0, e))?;
+            } else {
+                super::cancel::check()?;
+                // Attempt to capture the verified compute-only schedule; fall back to eager ONLY on
+                // clean RecoverableCapture declines, never on Fatal faults or cancellation (`cr-444` P0-5).
+                let (owner_weak, graph_ns) = self
+                    .cuda_state
+                    .as_ref()
+                    .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns))
+                    .ok_or_else(|| ExecError::Backend {
+                        context: "cuda_graph_capture".to_owned(),
+                        detail: "missing CUDA execution state".to_owned(),
+                    })?;
+                let slot_res = {
                     let cuda = self
                         .engine
                         .cuda_inner()
-                        .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                    match cuda.begin_capture_segment(slot_lease.slot_idx) {
-                        Ok(guard) => Ok((slot_lease, guard)),
-                        Err(err) => {
-                            self.engine.destroy_graph_slots(&[slot_lease]);
-                            Err(err)
+                        .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?;
+                    cuda.graph_slot_for(
+                        graph_slot_key(graph_ns, plan.graph_fingerprint),
+                        &owner_weak,
+                        &[],
+                        &[],
+                    )
+                };
+                let begin_res = match slot_res {
+                    Ok(slot_lease) => {
+                        let cuda = self
+                            .engine
+                            .cuda_inner()
+                            .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
+                        match cuda.begin_capture_segment(slot_lease.slot_idx) {
+                            Ok(guard) => Ok((slot_lease, guard)),
+                            Err(err) => {
+                                self.engine.destroy_graph_slots(&[slot_lease]);
+                                Err(err)
+                            }
                         }
                     }
-                }
-                Err(err) => Err(err),
-            };
+                    Err(err) => Err(err),
+                };
 
-            match begin_res {
-                Ok((slot_lease, cap_guard)) => {
-                    let body_res = self.run_schedule_compute_only(graph, plan);
-                    match body_res {
-                        Ok(()) => {
-                            let end_res = {
-                                let cuda = self
-                                    .engine
-                                    .cuda_inner()
-                                    .map_err(|e| map_strassen_err("cuda_graph_end", 0, e))?;
-                                cuda.end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard)
-                            };
-                            match end_res {
-                                Ok(()) => {
+                match begin_res {
+                    Ok((slot_lease, cap_guard)) => {
+                        let body_res = self.run_schedule_compute_only(graph, plan);
+                        match body_res {
+                            Ok(()) => {
+                                let end_res = {
                                     let cuda = self
                                         .engine
                                         .cuda_inner()
-                                        .map_err(|e| map_strassen_err("cuda_graph_sync", 0, e))?;
-                                    cuda.sync_compute_stream()
-                                        .map_err(|e| map_strassen_err("cuda_graph_sync", 0, e))?;
-                                    if let Some(state) = self.cuda_state.as_mut() {
-                                        let captured_slot_idx = slot_lease.slot_idx;
-                                        let evicted =
-                                            state.captured_plans.insert(CapturedComputeGraph {
-                                                fingerprint: plan.graph_fingerprint,
-                                                plan_layout_digest,
-                                                arena_va,
-                                                pinned_vas: required_pinned_vas,
-                                                lease: slot_lease,
-                                                last_touch: 0,
-                                            });
-                                        if !evicted.is_empty() {
-                                            self.engine.destroy_graph_slots(&evicted);
+                                        .map_err(|e| map_strassen_err("cuda_graph_end", 0, e))?;
+                                    cuda.end_and_launch_capture_segment(
+                                        slot_lease.slot_idx,
+                                        cap_guard,
+                                    )
+                                };
+                                match end_res {
+                                    Ok(()) => {
+                                        let cuda = self.engine.cuda_inner().map_err(|e| {
+                                            map_strassen_err("cuda_graph_sync", 0, e)
+                                        })?;
+                                        cuda.sync_compute_stream().map_err(|e| {
+                                            map_strassen_err("cuda_graph_sync", 0, e)
+                                        })?;
+                                        if let Some(state) = self.cuda_state.as_mut() {
+                                            let captured_slot_idx = slot_lease.slot_idx;
+                                            let evicted = state.captured_plans.insert(
+                                                CapturedComputeGraph {
+                                                    fingerprint: plan.graph_fingerprint,
+                                                    plan_layout_digest,
+                                                    arena_va,
+                                                    pinned_vas: required_pinned_vas,
+                                                    lease: slot_lease,
+                                                    last_touch: 0,
+                                                },
+                                            );
+                                            if !evicted.is_empty() {
+                                                self.engine.destroy_graph_slots(&evicted);
+                                            }
+                                            state.warm_graph_fast_path =
+                                                Some(Self::build_warm_graph_fast_entry(
+                                                    graph,
+                                                    plan,
+                                                    inputs,
+                                                    output_bindings,
+                                                    state,
+                                                    exec_gen,
+                                                    arena_va,
+                                                    captured_slot_idx,
+                                                    check_receipt.clone(),
+                                                ));
+                                            self.stats.captured_graph_count =
+                                                state.captured_plans.len() as u64;
                                         }
-                                        state.warm_graph_fast_path =
-                                            Some(Self::build_warm_graph_fast_entry(
-                                                graph,
-                                                plan,
-                                                inputs,
-                                                output_bindings,
-                                                state,
-                                                exec_gen,
-                                                arena_va,
-                                                captured_slot_idx,
-                                                check_receipt.clone(),
-                                            ));
-                                        self.stats.captured_graph_count =
-                                            state.captured_plans.len() as u64;
+                                        self.stats.cuda_graph_captures =
+                                            self.stats.cuda_graph_captures.saturating_add(1);
                                     }
-                                    self.stats.cuda_graph_captures =
-                                        self.stats.cuda_graph_captures.saturating_add(1);
-                                }
-                                Err(CaptureSegmentError::RecoverableCapture(err)) => {
-                                    self.engine.destroy_graph_slots(&[slot_lease]);
-                                    if err.is_device_fault() || matches!(err, Error::Cancelled) {
+                                    Err(CaptureSegmentError::RecoverableCapture(err)) => {
+                                        self.engine.destroy_graph_slots(&[slot_lease]);
+                                        if err.is_device_fault() || matches!(err, Error::Cancelled)
+                                        {
+                                            return Err(map_strassen_err("cuda_graph_end", 0, err));
+                                        }
+                                        super::cancel::check()?;
+                                        self.mark_capture_declined(plan_layout_digest, None);
+                                        self.stats.cuda_graph_fallbacks =
+                                            self.stats.cuda_graph_fallbacks.saturating_add(1);
+                                        self.run_schedule_compute_only(graph, plan)?;
+                                        let cuda = self.engine.cuda_inner().map_err(|e| {
+                                            map_strassen_err("cuda_eager_fallback_sync", 0, e)
+                                        })?;
+                                        cuda.sync_compute_stream().map_err(|e| {
+                                            map_strassen_err("cuda_eager_fallback_sync", 0, e)
+                                        })?;
+                                    }
+                                    Err(CaptureSegmentError::Fatal(err)) => {
+                                        self.engine.destroy_graph_slots(&[slot_lease]);
                                         return Err(map_strassen_err("cuda_graph_end", 0, err));
                                     }
-                                    super::cancel::check()?;
-                                    self.mark_capture_declined(plan_layout_digest, None);
-                                    self.stats.cuda_graph_fallbacks =
-                                        self.stats.cuda_graph_fallbacks.saturating_add(1);
-                                    self.run_schedule_compute_only(graph, plan)?;
-                                    let cuda = self.engine.cuda_inner().map_err(|e| {
-                                        map_strassen_err("cuda_eager_fallback_sync", 0, e)
-                                    })?;
-                                    cuda.sync_compute_stream().map_err(|e| {
-                                        map_strassen_err("cuda_eager_fallback_sync", 0, e)
-                                    })?;
-                                }
-                                Err(CaptureSegmentError::Fatal(err)) => {
-                                    self.engine.destroy_graph_slots(&[slot_lease]);
-                                    return Err(map_strassen_err("cuda_graph_end", 0, err));
                                 }
                             }
-                        }
-                        Err(err) => {
-                            if let Ok(cuda) = self.engine.cuda_inner() {
-                                cuda.abort_capture_segment(cap_guard);
+                            Err(err) => {
+                                if let Ok(cuda) = self.engine.cuda_inner() {
+                                    cuda.abort_capture_segment(cap_guard);
+                                }
+                                self.engine.destroy_graph_slots(&[slot_lease]);
+                                return Err(err);
                             }
-                            self.engine.destroy_graph_slots(&[slot_lease]);
-                            return Err(err);
                         }
                     }
-                }
-                Err(CaptureSegmentError::RecoverableCapture(err)) => {
-                    if err.is_device_fault() || matches!(err, Error::Cancelled) {
+                    Err(CaptureSegmentError::RecoverableCapture(err)) => {
+                        if err.is_device_fault() || matches!(err, Error::Cancelled) {
+                            return Err(map_strassen_err("cuda_graph_begin", 0, err));
+                        }
+                        super::cancel::check()?;
+                        self.mark_capture_declined(plan_layout_digest, None);
+                        self.stats.cuda_graph_fallbacks =
+                            self.stats.cuda_graph_fallbacks.saturating_add(1);
+                        self.run_schedule_compute_only(graph, plan)?;
+                        let cuda = self
+                            .engine
+                            .cuda_inner()
+                            .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
+                        cuda.sync_compute_stream()
+                            .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
+                    }
+                    Err(CaptureSegmentError::Fatal(err)) => {
                         return Err(map_strassen_err("cuda_graph_begin", 0, err));
                     }
-                    super::cancel::check()?;
-                    self.mark_capture_declined(plan_layout_digest, None);
-                    self.stats.cuda_graph_fallbacks =
-                        self.stats.cuda_graph_fallbacks.saturating_add(1);
-                    self.run_schedule_compute_only(graph, plan)?;
-                    let cuda = self
-                        .engine
-                        .cuda_inner()
-                        .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
-                    cuda.sync_compute_stream()
-                        .map_err(|e| map_strassen_err("cuda_eager_fallback_sync", 0, e))?;
-                }
-                Err(CaptureSegmentError::Fatal(err)) => {
-                    return Err(map_strassen_err("cuda_graph_begin", 0, err));
                 }
             }
         }
@@ -24491,6 +24515,12 @@ mod cr444_runtime_safety_tests {
         assert_eq!(bf16_idx, 1);
     }
 
+    /// Serialize live-CUDA unit tests inside the `cargo test` process so concurrent
+    /// `Engine::cuda` initialization / synchronous transfers on sibling threads cannot
+    /// invalidate an active `cuStreamBeginCapture` graph capture on the shared GPU context.
+    #[cfg(feature = "cuda")]
+    static CUDA_LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// `cr-445` Codex review item #2: live CUDA `OpKind::Argmax` verification for mixed NaN,
     /// all NaN, all `±Inf`, mixed `±Inf` + finite tie, `-f32::MAX`, and multi-block (`4096`)
     /// `stage1 + stage2` reductions. When running against an older pre-fix sidecar, proves
@@ -24498,7 +24528,8 @@ mod cr444_runtime_safety_tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cr445_cuda_argmax_nonfinite_and_ties() {
-        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] cr445_cuda_argmax_nonfinite_and_ties: no CUDA GPU");
             return;
         };
@@ -24510,24 +24541,20 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let target = ExecTarget::cuda(engine.arch());
         let run_cuda_argmax = |vals: &[f32]| -> Result<i32, ExecError> {
             let desc = TensorDesc::contiguous(vec![1, 1, vals.len()], DType::F32);
             let g = Net::record(&[("logits", desc)], store.as_ref(), |net, xs| {
                 net.argmax(xs[0])
             })
             .unwrap();
-            let p = compile_plan_ladder(&g, target, &budget)
-                .unwrap()
-                .plans
-                .remove(0);
             let mut be = LiveExecBackend::with_config(
                 Arc::clone(&engine),
-                LiveExecConfig {
+                LiveBackendConfig {
                     enable_cuda_graphs: true,
-                    ..LiveExecConfig::default()
+                    ..LiveBackendConfig::default()
                 },
             );
+            let p = compile_plan_for(&g, &be, &budget).unwrap().plans.remove(0);
             let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             let out = be.execute_plan_with_graph_capture(
                 &g,
@@ -24601,7 +24628,8 @@ mod cr444_runtime_safety_tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cr454_cuda_warm_f32_norm_replacement_matches_fresh() {
-        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] cr454_cuda_warm_f32_norm_replacement_matches_fresh: no CUDA GPU");
             return;
         };
@@ -24634,12 +24662,6 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let target = ExecTarget::cuda(engine.arch());
-        let plan = compile_plan_ladder(&g, target, &budget)
-            .unwrap()
-            .plans
-            .remove(0);
-
         let res_bytes: Vec<u8> = (0..DIM)
             .flat_map(|i| f32_to_bf16_bits(((i % 13) as f32) * 0.25 - 1.5).to_le_bytes())
             .collect();
@@ -24653,12 +24675,13 @@ mod cr444_runtime_safety_tests {
         // replace SAME key with 2.1 (non-BF16-exact!) and re-run on the SAME warm backend.
         let mut warm_be = LiveExecBackend::with_config(
             Arc::clone(&engine),
-            LiveExecConfig {
+            LiveBackendConfig {
                 enable_cuda_graphs: true,
-                ..LiveExecConfig::default()
+                ..LiveBackendConfig::default()
             },
         );
-        warm_be.bind_weight_source(Arc::clone(&store_v1));
+        warm_be.bind_weight_source(Arc::clone(&store_v1) as Arc<dyn WeightByteSource>);
+        let plan = compile_plan_for(&g, &warm_be, &budget).unwrap().plans.remove(0);
         let out_v1 = warm_be
             .execute_plan_with_graph_capture(&g, &plan, &inputs)
             .unwrap();
@@ -24673,7 +24696,7 @@ mod cr444_runtime_safety_tests {
         );
 
         // Replace same key via both `bind_weight_source` and same-key `insert_weight_f32`.
-        warm_be.bind_weight_source(Arc::clone(&store_v2));
+        warm_be.bind_weight_source(Arc::clone(&store_v2) as Arc<dyn WeightByteSource>);
         let out_v2_rebind = warm_be
             .execute_plan_with_graph_capture(&g, &plan, &inputs)
             .unwrap();
@@ -24701,12 +24724,12 @@ mod cr444_runtime_safety_tests {
         // Fresh cold backend directly initialized with 2.1.
         let mut fresh_be = LiveExecBackend::with_config(
             Arc::clone(&engine),
-            LiveExecConfig {
+            LiveBackendConfig {
                 enable_cuda_graphs: true,
-                ..LiveExecConfig::default()
+                ..LiveBackendConfig::default()
             },
         );
-        fresh_be.bind_weight_source(Arc::clone(&store_v2));
+        fresh_be.bind_weight_source(Arc::clone(&store_v2) as Arc<dyn WeightByteSource>);
         let out_v2_fresh = fresh_be
             .execute_plan_with_graph_capture(&g, &plan, &inputs)
             .unwrap();
@@ -24735,7 +24758,8 @@ mod cr444_runtime_safety_tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cr454_cuda_smaller_grant_slab_eviction_and_reuse() {
-        let Ok(engine) = Engine::cuda(crate::v1::EngineConfig::default()) else {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] cr454_cuda_smaller_grant_slab_eviction_and_reuse: no CUDA GPU");
             return;
         };
@@ -24783,7 +24807,6 @@ mod cr444_runtime_safety_tests {
         })
         .unwrap();
 
-        let target = ExecTarget::cuda(engine.arch());
         let large_budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
@@ -24798,14 +24821,6 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let plan_qkv = compile_plan_ladder(&g_qkv, target, &large_budget)
-            .unwrap()
-            .plans
-            .remove(0);
-        let plan_q_other = compile_plan_ladder(&g_q_other, target, &small_budget)
-            .unwrap()
-            .plans
-            .remove(0);
 
         let x_bytes: Vec<u8> = (0..K)
             .flat_map(|i| f32_to_bf16_bits(((i % 11) as f32) * 0.1 - 0.5).to_le_bytes())
@@ -24816,13 +24831,21 @@ mod cr444_runtime_safety_tests {
         // Step 1: Run QKV under large grant so [Q, K, V] pack into ONE slab and capture a graph.
         let mut be = LiveExecBackend::with_config(
             Arc::clone(&engine),
-            LiveExecConfig {
+            LiveBackendConfig {
                 enable_cuda_graphs: true,
                 oom_limit_bytes: Some(512 * 1024 * 1024),
-                ..LiveExecConfig::default()
+                ..LiveBackendConfig::default()
             },
         );
-        be.bind_weight_source(Arc::clone(&store));
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let plan_qkv = compile_plan_for(&g_qkv, &be, &large_budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let plan_q_other = compile_plan_for(&g_q_other, &be, &small_budget)
+            .unwrap()
+            .plans
+            .remove(0);
         let _ = be
             .execute_plan_with_graph_capture(&g_qkv, &plan_qkv, &inputs_qkv)
             .unwrap();
@@ -24875,13 +24898,13 @@ mod cr444_runtime_safety_tests {
         // Verify numerical match against a fresh cold backend running (Q + other).
         let mut fresh = LiveExecBackend::with_config(
             Arc::clone(&engine),
-            LiveExecConfig {
+            LiveBackendConfig {
                 enable_cuda_graphs: true,
                 oom_limit_bytes: Some(16 * 1024 * 1024),
-                ..LiveExecConfig::default()
+                ..LiveBackendConfig::default()
             },
         );
-        fresh.bind_weight_source(Arc::clone(&store));
+        fresh.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
         let out_fresh = fresh
             .execute_plan_with_graph_capture(&g_q_other, &plan_q_other, &inputs_q_other)
             .unwrap();
