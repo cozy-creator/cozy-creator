@@ -1535,6 +1535,8 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
 }
 
 #[test]
+// The CLI returns identical tensors on a forbidden cache hit. Only the host can
+// distinguish a bypass from a lookup or count misses for an unmarked request.
 fn unmarked_encoder_calls_bypass_a_populated_entry() {
     let cfg = default_qwen3_config();
     let store = Arc::new(CheckpointWeightStore::new());

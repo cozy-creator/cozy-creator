@@ -14,7 +14,7 @@
 //!   - Constant O(1) live tensors across 1, 2, 30 advances + `#[derive(Bindings)]` + `slice_at` / `write_slice`
 //!   - `NoiseSpec`/`NoiseStream` (all 4 `Rng` + `draw_order`), role-scoped `TextEncode`/`Encoded`,
 //!     immutable artifact handles + `TensorSpace`, `TilePlan` + `req.tile_map`, `preview_available()`,
-//!     `Pending::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
+//!     `Request::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
 //!     single `CancelToken` ancestry on `RequestSpec::child()`, and `Child::events()` / `ChildCancelled`.
 
 #![forbid(unsafe_code)]
@@ -1642,7 +1642,7 @@ fn ops_slot_with_applies_only_requested_adapter_subset() {
 }
 
 #[test]
-fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
+fn request_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
     // A15 / cr-434 Q5: real bounded engine-owned `.reusable()` caching across requests,
     // invalidating on changed input OR changed adapter, while refusing unkeyed mutable state.
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
