@@ -2563,7 +2563,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let tfs = Store::open(dir.path()).unwrap();
+        let tfs = Store::shared(dir.path()).unwrap();
 
         let (n, k) = (4usize, 256usize);
         let q_bytes = vec![7u8; n * k];
