@@ -34,7 +34,7 @@ pub use layout::{
     resolve_flux3_klein_size, split_layout_table, valid_box, with_layout_table,
 };
 pub use model::{
-    derive_manifest_from_author_forward, flux3_klein_cached_step_forward,
+    KleinAttnPolicy, derive_manifest_from_author_forward, flux3_klein_cached_step_forward,
     flux3_klein_conditions_forward, flux3_klein_forward, flux3_rope_tables,
     timestep_sinusoidal_host_tensor,
 };

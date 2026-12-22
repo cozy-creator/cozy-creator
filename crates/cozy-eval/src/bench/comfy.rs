@@ -97,6 +97,7 @@ pub const COMFY_SUPPORTED_MODELS: &[&str] = &[
     "minimax-h3-image",
     "qwen-image-2",
     "flux-2",
+    "flux.3-klein",
     "moss-image",
     "relay-vsr",
     "sdxl",
@@ -107,7 +108,12 @@ pub const COMFY_SUPPORTED_MODELS: &[&str] = &[
 /// Returns `true` if `model_id` has a first-class ComfyUI workflow or direct-worker recipe.
 pub fn comfy_model_supported(model_id: &str) -> bool {
     let norm = model_id.trim().to_ascii_lowercase();
-    COMFY_SUPPORTED_MODELS.iter().any(|&m| m == norm)
+    let canonical = if norm == "flux-3-klein" {
+        "flux.3-klein"
+    } else {
+        norm.as_str()
+    };
+    COMFY_SUPPORTED_MODELS.iter().any(|&m| m == canonical)
 }
 
 /// One GPU compute process entry parsed from `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader`.
@@ -1418,11 +1424,31 @@ def dl_file(repo: str, path: str, folder: str, target_name: str | None = None) -
     dst = dst_dir / name
     if dst.exists() and dst.stat().st_size > 0:
         return dst
-    cached = hf_hub_download(repo_id=repo, filename=path, token=False)
+    hf_tok = os.environ.get("HF_TOKEN") or False
+    cached = hf_hub_download(repo_id=repo, filename=path, token=hf_tok)
     if dst.exists() or dst.is_symlink():
         dst.unlink()
     os.symlink(cached, dst)
     return dst
+
+
+def stage_comfy_input_images(ref_paths: list[str]) -> list[str]:
+    if not ref_paths:
+        return []
+    in_dir = COMFY_DIR / "input"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    names = []
+    for idx, raw in enumerate(ref_paths):
+        src = Path(raw)
+        if not src.is_file():
+            raise FileNotFoundError(f"ComfyUI reference image missing: {src}")
+        dst_name = f"cozy_ref_{idx}_{src.name}"
+        dst = in_dir / dst_name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.symlink(src.resolve(), dst)
+        names.append(dst_name)
+    return names
 
 
 def tail_file(path: Path, max_chars: int = 4000) -> str:
@@ -1661,11 +1687,23 @@ GRAPHS = {
         "2": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
         "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image", "device": "default"}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors"}},
-        "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["3", 0], "prompt": "$prompt", "negative_prompt": "", "resolution": 1024}},
+        "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["3", 0], "prompt": "$prompt", "negative_prompt": "", "resolution": "$resolution"}},
         "6": {"class_type": "EmptyLatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "seed": "$seed", "steps": "$steps", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["6", 0], "denoise": 1.0}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["4", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "$prefix"}},
+    },
+    "flux.3-klein": {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "$unet_name", "weight_dtype": "default"}},
+        "14": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["1", 0], "max_shift": 2.772588722239781, "base_shift": 2.772588722239781, "width": "$width", "height": "$height"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_4b_int8_convrot.safetensors", "type": "flux3", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "$prompt"}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
+        "11": {"class_type": "KSampler", "inputs": {"model": ["14", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "seed": "$seed", "steps": "$steps", "cfg": "$cfg", "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
+        "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}},
+        "13": {"class_type": "SaveImage", "inputs": {"images": ["12", 0], "filename_prefix": "$prefix"}},
     },
     "ideogram-4-6": {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ideogram_4.6_int8_convrot.safetensors", "weight_dtype": "default"}},
@@ -1715,12 +1753,49 @@ GRAPHS = {
 }
 
 
+def bind_server_graph_references(graph_key: str, graph: dict, staged_refs: list[str]) -> dict:
+    if not staged_refs:
+        return graph
+    if graph_key == "qwen-image-2":
+        # Verbatim `comfy_extras/nodes_qwen.py` `TextEncodeQwenImage21`:
+        # Autogrow `images` keys are `images.image_1` .. `images.image_16`, `vae` encodes refs,
+        # and output slot 2 (`["5", 2]`) yields the reference-matched empty latent.
+        graph["5"]["inputs"]["vae"] = ["4", 0]
+        for idx, ref_name in enumerate(staged_refs[:16], start=1):
+            lid = f"ref_load_{idx}"
+            graph[lid] = {"class_type": "LoadImage", "inputs": {"image": ref_name}}
+            graph["5"]["inputs"][f"images.image_{idx}"] = [lid, 0]
+        graph["7"]["inputs"]["latent_image"] = ["5", 2]
+        graph.pop("6", None)
+        return graph
+    if graph_key == "flux.3-klein":
+        pos_ref = ["4", 0]
+        neg_ref = ["5", 0]
+        for idx, ref_name in enumerate(staged_refs[:10], start=1):
+            lid = f"ref_load_{idx}"
+            eid = f"ref_enc_{idx}"
+            pid = f"ref_pos_{idx}"
+            nid = f"ref_neg_{idx}"
+            graph[lid] = {"class_type": "LoadImage", "inputs": {"image": ref_name}}
+            graph[eid] = {"class_type": "VAEEncode", "inputs": {"pixels": [lid, 0], "vae": ["3", 0]}}
+            graph[pid] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": pos_ref, "latent": [eid, 0]}}
+            graph[nid] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": neg_ref, "latent": [eid, 0]}}
+            pos_ref = [pid, 0]
+            neg_ref = [nid, 0]
+        graph["11"]["inputs"]["positive"] = pos_ref
+        graph["11"]["inputs"]["negative"] = neg_ref
+        return graph
+    raise ValueError(f"ComfyUI server recipe `{graph_key}` does not implement reference-image binding for {len(staged_refs)} ref(s)")
+
+
 def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: dict) -> dict:
     warm_runs = int(JOB.get("warm_runs", 2))
     total_iters = 1 + warm_runs
     case_id = JOB["case_id"]
     seed = int(JOB.get("seed", 42))
     prompt = JOB.get("prompt", "")
+    warm_prompts = list(JOB.get("warm_prompts") or [])
+    staged_refs = stage_comfy_input_images(list(JOB.get("ref_paths") or []))
     srv = ComfyServer(flags, OUT_DIR / f"comfy_{model}_{case_id}.log")
     cold_s = None
     warm_times_s = []
@@ -1733,8 +1808,10 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
         for it in range(total_iters):
             tier = "cold" if it == 0 else f"w{it}"
             prefix = f"comfy_{model}_{case_id}_{tier}"
-            vals = dict(base_vals, prompt=prompt, seed=seed + it, prefix=prefix)
+            iter_prompt = prompt if it == 0 else (warm_prompts[it - 1] if (it - 1) < len(warm_prompts) else prompt)
+            vals = dict(base_vals, prompt=iter_prompt, seed=seed + it, prefix=prefix)
             g = render_graph(GRAPHS[graph_key], vals)
+            g = bind_server_graph_references(graph_key, g, staged_refs)
             res = srv.run_graph(g, prefix)
             if it == 0:
                 cold_s = res["e2e_s"]
@@ -1742,7 +1819,9 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
                 warm_times_s.append(res["e2e_s"])
             peak_mib = max(peak_mib, float(res.get("peak_vram_mib") or 0.0))
             last_out = res["output_path"]
-            last_stages = res.get("stages_s") or {}
+            last_stages = dict(res.get("stages_s") or {})
+            save_s = float(last_stages.get("SaveImage") or 0.0)
+            last_stages["generation_only_s"] = round(max(0.0, float(res["e2e_s"]) - save_s), 3)
             last_steps = res.get("steps_ms") or []
     finally:
         srv.stop()
@@ -2166,7 +2245,23 @@ def main() -> None:
         dl_file("Comfy-Org/Qwen-Image-2.1", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "text_encoders")
         dl_file("Comfy-Org/Qwen-Image-2.1", "diffusion_models/qwen_image_2.1_int8_convrot.safetensors", "diffusion_models")
         dl_file("Comfy-Org/Qwen-Image-2.1", "vae/qwen_image_2.1_vae_bf16.safetensors", "vae")
-        res = run_server_model(model, "qwen-image-2", flags, {"width": w, "height": h, "steps": int(steps or 40)})
+        resolution = int(round((w * h) ** 0.5 / 32.0) * 32) or 1024
+        res = run_server_model(model, "qwen-image-2", flags, {"width": w, "height": h, "steps": int(steps or 40), "resolution": resolution})
+    elif model in ("flux.3-klein", "flux-3-klein"):
+        cfg_val = float(JOB.get("cfg") or 1.0)
+        is_base = cfg_val > 1.0 or str(JOB.get("variant") or "").lower() == "base"
+        unet_file = "flux3-image-klein-base-int8-convrot.safetensors" if is_base else "flux3-image-klein-int8-convrot.safetensors"
+        dl_file("black-forest-labs/flux-3-image-klein-comfy", f"diffusion_models/{unet_file}", "diffusion_models", unet_file)
+        dl_file("Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders")
+        dl_file("Comfy-Org/Flux-2-Dev", "split_files/vae/flux2-vae.safetensors", "vae")
+        default_klein_steps = 28 if is_base else 16
+        res = run_server_model(model, "flux.3-klein", flags, {
+            "unet_name": unet_file,
+            "width": w,
+            "height": h,
+            "steps": int(steps or default_klein_steps),
+            "cfg": cfg_val,
+        })
     elif model == "flux-2":
         dl_file("Comfy-Org/flux2-dev", "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors", "diffusion_models")
         dl_file("Comfy-Org/flux2-dev", "split_files/loras/Flux_2-Turbo-LoRA_comfyui.safetensors", "loras")
@@ -2480,16 +2575,26 @@ mod tests {
             "minimax-h3-image",
             "qwen-image-2",
             "flux-2",
+            "flux.3-klein",
+            "flux-3-klein",
             "moss-image",
             "relay-vsr",
             "sdxl",
             "minimax-h3",
+            "krea-2",
         ] {
             assert!(
                 comfy_model_supported(required),
                 "expected ComfyUI support for `{required}`"
             );
         }
+        assert!(
+            COMFY_REMOTE_DRIVER_SRC.contains("\"flux.3-klein\"")
+                && COMFY_REMOTE_DRIVER_SRC.contains("images.image_{idx}")
+                && COMFY_REMOTE_DRIVER_SRC.contains("ReferenceLatent")
+                && COMFY_REMOTE_DRIVER_SRC.contains("generation_only_s"),
+            "ComfyUI remote runner must wire flux.3-klein, Qwen/Klein reference bindings, and generation-only timing"
+        );
     }
 
     #[test]

@@ -1715,6 +1715,53 @@ impl Drop for DenoisePlanGuard {
     }
 }
 
+/// RAII guard unregistering a `HookPriority::WarmCache` reclaim hook registered via
+/// [`Engine::register_warm_cache_reclaim_hook`].
+pub struct WarmCacheReclaimGuard {
+    #[cfg(feature = "cuda")]
+    _guard: Option<varena::HookGuard>,
+}
+
+impl std::fmt::Debug for WarmCacheReclaimGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmCacheReclaimGuard").finish()
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct CallbackWarmReclaimHook<R, F>
+where
+    R: Fn() -> usize + Send + Sync + 'static,
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    name: String,
+    reclaimable_fn: R,
+    reclaim_fn: F,
+}
+
+#[cfg(feature = "cuda")]
+impl<R, F> varena::ReclaimHook for CallbackWarmReclaimHook<R, F>
+where
+    R: Fn() -> usize + Send + Sync + 'static,
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn priority(&self) -> varena::HookPriority {
+        varena::HookPriority::WarmCache
+    }
+
+    fn reclaimable_bytes(&self) -> usize {
+        (self.reclaimable_fn)()
+    }
+
+    fn reclaim(&self, target_bytes: usize) -> usize {
+        (self.reclaim_fn)(target_bytes)
+    }
+}
+
 /// RAII guard returned by [`Engine::idle_run_lease_guard`] that invokes
 /// [`Engine::release_all_idle_run_leases`] on drop (covering normal completion, early `?` error,
 /// cancellation, and panic/unwind).
@@ -2145,6 +2192,61 @@ impl Engine {
         DenoisePlanGuard {
             engine: Arc::clone(self),
         }
+    }
+
+    /// Register an unowned `HookPriority::WarmCache` reclaim hook on this engine's
+    /// `varena::GpuMemoryManager` (`None` / no-op guard on CPU or Metal).
+    ///
+    /// Used by `HostAuthorSession` so idle pinned DiT/VAE weights inside `varena::PersistentPool`
+    /// participate in the single 4-rung `varena::reclaim()` ladder under VRAM pressure without
+    /// duplicating memory logic per model crate. Callers MUST guard their own active execution
+    /// (e.g. via `Mutex::try_lock`) so a running request never self-evicts.
+    pub fn register_warm_cache_reclaim_hook<R, F>(
+        &self,
+        name: impl Into<String>,
+        reclaimable_fn: R,
+        reclaim_fn: F,
+    ) -> WarmCacheReclaimGuard
+    where
+        R: Fn() -> usize + Send + Sync + 'static,
+        F: Fn(usize) -> usize + Send + Sync + 'static,
+    {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            let guard = c.varena_device.register_hook(Arc::new(CallbackWarmReclaimHook {
+                name: name.into(),
+                reclaimable_fn,
+                reclaim_fn,
+            }));
+            return WarmCacheReclaimGuard {
+                _guard: Some(guard),
+            };
+        }
+        let _ = (name, reclaimable_fn, reclaim_fn);
+        WarmCacheReclaimGuard {
+            #[cfg(feature = "cuda")]
+            _guard: None,
+        }
+    }
+
+    /// Wait on any pending stream-fenced `varena::PersistentPool` retirements and run zero-sync
+    /// `trim_fast()` so freshly dropped `DeviceBuf` slabs are immediately returned to the CUDA
+    /// driver (`cuMemGetInfo` reflects reclaimed headroom immediately). Safe no-op on CPU/Metal.
+    pub fn flush_pending_persistent_vram(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            let mut freed = c.varena_device.trim_fast().unwrap_or(0) as u64;
+            if c.varena_device.persistent_stats().pending_fence_bytes > 0 {
+                freed = freed.saturating_add(
+                    c.varena_device
+                        .sync_pending_persistent_fences()
+                        .unwrap_or(0) as u64,
+                );
+                freed = freed.saturating_add(c.varena_device.trim_fast().unwrap_or(0) as u64);
+            }
+            return freed;
+        }
+        0
     }
 
     /// Query `(used_bytes, total_bytes)` of GPU device memory (`None` on CPU).

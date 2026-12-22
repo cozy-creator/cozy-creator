@@ -11,23 +11,26 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::Thread;
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
 use serde::Serialize;
 use strassen::Engine;
 use strassen::adapter::LoraSet;
+use strassen::engine::WarmCacheReclaimGuard;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
     AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
-    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
-    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
-    TextMeta, TokenKind, WeightSlot,
+    CheckpointWeightStore, EncodedHostOutput, HostTensor, LayerPack, Media, OperationId,
+    OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole, TextMeta,
+    TokenKind, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
@@ -49,6 +52,152 @@ const DEFAULT_TEXT_ROLE: &str = "text_encoder";
 const CPU_TEST_DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const UNMEASURED_PCIE_H2D_GBPS: f64 = 16.0;
 const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
+/// Default background high-water VRAM polling interval (`S5`, 50 ms).
+pub const DEFAULT_VRAM_SAMPLING_INTERVAL_MS: u64 = 50;
+
+/// High-water GPU VRAM & residency telemetry recorded across one request (`S5`).
+///
+/// Strictly separates true peak usage (`peak_used_bytes`), end-of-request device usage
+/// (`end_used_bytes`), end-of-request session pinned residency (`end_resident_pinned_bytes`),
+/// and effective VRAM cap (`vram_cap_bytes`), together with explicit sampling source & interval.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RequestVramTelemetry {
+    pub peak_used_bytes: u64,
+    pub end_used_bytes: u64,
+    pub total_vram_bytes: u64,
+    pub end_resident_pinned_bytes: u64,
+    pub vram_cap_bytes: Option<u64>,
+    pub sampling_source: &'static str,
+    pub sampling_interval_ms: u64,
+    pub sample_count: u64,
+}
+
+/// Lightweight lock-free high-water GPU VRAM monitor polling `Engine::mem_info()` (`(used, total)`)
+/// at `interval_ms` while a request executes (`S5`). Spawns no thread on CPU engines.
+pub struct VramHighWaterMonitor {
+    engine: Arc<Engine>,
+    sampling_source: &'static str,
+    interval_ms: u64,
+    peak_used: Arc<AtomicU64>,
+    total_vram: Arc<AtomicU64>,
+    samples: Arc<AtomicU64>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VramHighWaterMonitor {
+    /// Start monitoring GPU high-water usage on `engine` every `interval_ms` milliseconds.
+    pub fn start(engine: Arc<Engine>, interval_ms: u64) -> Self {
+        let interval_ms = interval_ms.max(10);
+        let initial = engine.mem_info();
+        let sampling_source = if initial.is_none() {
+            "none"
+        } else if engine.is_cuda() {
+            "cuMemGetInfo"
+        } else {
+            "metal_pool"
+        };
+        let (init_used, init_total) = initial.unwrap_or((0, 0));
+        let peak_used = Arc::new(AtomicU64::new(init_used));
+        let total_vram = Arc::new(AtomicU64::new(init_total));
+        let samples = Arc::new(AtomicU64::new(u64::from(initial.is_some())));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let thread = if initial.is_some() {
+            let eng = Arc::clone(&engine);
+            let peak = Arc::clone(&peak_used);
+            let total = Arc::clone(&total_vram);
+            let count = Arc::clone(&samples);
+            let stop_c = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("strassen-vram-hwm".into())
+                .spawn(move || {
+                    let dur = Duration::from_millis(interval_ms);
+                    let (lock, cvar) = &*stop_c;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        let (guard, _) = cvar
+                            .wait_timeout(done, dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        done = guard;
+                        if *done {
+                            break;
+                        }
+                        if let Some((u, t)) = eng.mem_info() {
+                            peak.fetch_max(u, Ordering::AcqRel);
+                            total.store(t, Ordering::Release);
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        Self {
+            engine,
+            sampling_source,
+            interval_ms,
+            peak_used,
+            total_vram,
+            samples,
+            stop,
+            thread,
+        }
+    }
+
+    /// Take an immediate synchronous sample (e.g. at a stage boundary).
+    pub fn sample_now(&self) {
+        if let Some((u, t)) = self.engine.mem_info() {
+            self.peak_used.fetch_max(u, Ordering::AcqRel);
+            self.total_vram.store(t, Ordering::Release);
+            self.samples.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Stop background sampling, take one final end-of-request sample, and return telemetry.
+    pub fn finish(
+        mut self,
+        end_resident_pinned_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    ) -> RequestVramTelemetry {
+        self.stop_worker();
+        let (end_used_bytes, end_total) = self.engine.mem_info().unwrap_or((0, 0));
+        if end_total > 0 {
+            self.peak_used.fetch_max(end_used_bytes, Ordering::AcqRel);
+            self.total_vram.store(end_total, Ordering::Release);
+            self.samples.fetch_add(1, Ordering::Relaxed);
+        }
+        RequestVramTelemetry {
+            peak_used_bytes: self.peak_used.load(Ordering::Acquire),
+            end_used_bytes,
+            total_vram_bytes: self.total_vram.load(Ordering::Acquire),
+            end_resident_pinned_bytes,
+            vram_cap_bytes,
+            sampling_source: self.sampling_source,
+            sampling_interval_ms: self.interval_ms,
+            sample_count: self.samples.load(Ordering::Acquire),
+        }
+    }
+
+    fn stop_worker(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VramHighWaterMonitor {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
 
 /// Parking waker replacing busy-spin polling in `block_on` (`review-5400-author.md` S4).
 struct ThreadWake(Thread);
@@ -388,6 +537,10 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
         &self.backend_id
     }
 
+    fn required_vram_bytes(&self) -> u64 {
+        self.service.estimated_vram_bytes()
+    }
+
     fn encode(
         &self,
         role: &str,
@@ -506,8 +659,18 @@ pub fn mount_hf_llm_checkpoint_slot(
 /// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], and [`ArtifactStore`]
 /// so models run end-to-end through [`Request<'r>`] with **zero** direct access to
 /// `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
+///
+/// Field declaration order is safety-critical: `_reclaim_guard` unregisters first, `session`
+/// drops next so all `DeviceBuf`s release while the CUDA context is live, and `engine` drops last.
 pub struct HostAuthorSession {
-    session: AuthorSession,
+    _reclaim_guard: WarmCacheReclaimGuard,
+    session: Arc<Mutex<AuthorSession>>,
+    engine: Arc<Engine>,
+    resident_pinned_bytes_atomic: Arc<AtomicU64>,
+    resident_arena_bytes_atomic: Arc<AtomicU64>,
+    last_executed_kernels: BTreeSet<String>,
+    last_request_spec: RequestSpec,
+    last_vram_telemetry: RequestVramTelemetry,
     store: Arc<CheckpointWeightStore>,
     artifacts: Arc<Mutex<ArtifactStore>>,
     baked_cache: Arc<BakedWeightCache>,
@@ -528,7 +691,60 @@ pub struct HostAuthorSession {
     text_backend_id: String,
 }
 
+fn register_host_session_reclaim_hook(
+    engine: &Engine,
+    session: &Arc<Mutex<AuthorSession>>,
+    pinned_atomic: &Arc<AtomicU64>,
+    arena_atomic: &Arc<AtomicU64>,
+) -> WarmCacheReclaimGuard {
+    let dev = engine.device_ordinal();
+    let weak_sess = Arc::downgrade(session);
+    let pinned_for_est = Arc::clone(pinned_atomic);
+    let arena_for_est = Arc::clone(arena_atomic);
+    let pinned_for_reclaim = Arc::clone(pinned_atomic);
+    let arena_for_reclaim = Arc::clone(arena_atomic);
+    engine.register_warm_cache_reclaim_hook(
+        format!("gpu{dev}:host_author_session"),
+        move || {
+            pinned_for_est
+                .load(Ordering::Acquire)
+                .saturating_add(arena_for_est.load(Ordering::Acquire)) as usize
+        },
+        move |_target_bytes| {
+            let Some(sess_arc) = weak_sess.upgrade() else {
+                return 0;
+            };
+            // `try_lock` guarantees an actively executing `HostAuthorSession` never deadlocks
+            // or self-evicts; an idle session in `ConstructionWarmCache` evicts immediately.
+            let Ok(mut sess) = sess_arc.try_lock() else {
+                return 0;
+            };
+            let pinned_before = sess.backend().resident_pinned_bytes() as usize;
+            let arena_before = sess.backend().allocated_arena_bytes();
+            let before = pinned_before.saturating_add(arena_before);
+            if before == 0 {
+                pinned_for_reclaim.store(0, Ordering::Release);
+                arena_for_reclaim.store(0, Ordering::Release);
+                return 0;
+            }
+            sess.drain_ephemeral();
+            pinned_for_reclaim.store(sess.backend().resident_pinned_bytes(), Ordering::Release);
+            arena_for_reclaim.store(sess.backend().allocated_arena_bytes() as u64, Ordering::Release);
+            before
+        },
+    )
+}
+
 impl HostAuthorSession {
+    fn sync_residency_atomics_locked(&self, sess: &AuthorSession) {
+        self.resident_pinned_bytes_atomic
+            .store(sess.backend().resident_pinned_bytes(), Ordering::Release);
+        self.resident_arena_bytes_atomic.store(
+            sess.backend().allocated_arena_bytes() as u64,
+            Ordering::Release,
+        );
+    }
+
     /// Open a live CUDA-backed [`HostAuthorSession`] from `ctx` and `store`.
     ///
     /// - Enforces `require_cuda = true` (loudly refusing non-CUDA engines per `MF10`).
@@ -567,7 +783,7 @@ impl HostAuthorSession {
             .or_else(|| {
                 engine
                     .mem_info()
-                    .map(|(free, _total)| free)
+                    .map(|(used, total)| total.saturating_sub(used))
                     .filter(|&b| b > 0)
             })
             .or(cap)
@@ -589,14 +805,30 @@ impl HostAuthorSession {
             block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
         };
         let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
-        let mut session = AuthorSession::with_backend(backend, spec);
+        let mut session = AuthorSession::with_backend(backend, spec.clone());
         session.rebind_weights(Arc::clone(&store));
+        let session = Arc::new(Mutex::new(session));
+        let resident_pinned_bytes_atomic = Arc::new(AtomicU64::new(0));
+        let resident_arena_bytes_atomic = Arc::new(AtomicU64::new(0));
+        let reclaim_guard = register_host_session_reclaim_hook(
+            &engine,
+            &session,
+            &resident_pinned_bytes_atomic,
+            &resident_arena_bytes_atomic,
+        );
 
         let mut text_encoder_roles = BTreeSet::new();
         text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
 
         Ok(Self {
+            _reclaim_guard: reclaim_guard,
             session,
+            engine,
+            resident_pinned_bytes_atomic,
+            resident_arena_bytes_atomic,
+            last_executed_kernels: BTreeSet::new(),
+            last_request_spec: spec,
+            last_vram_telemetry: RequestVramTelemetry::default(),
             store,
             artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             baked_cache,
@@ -632,14 +864,41 @@ impl HostAuthorSession {
     /// Borrow the owning [`Engine`] for [`crate::ModelSession::engines`].
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
-        self.session.backend().engine()
+        &self.engine
     }
 
-    /// Unique non-marker kernel IDs executed across plans in this session.
+    /// Unique non-marker kernel IDs executed across plans during the most recent request.
     #[inline]
     pub fn executed_kernels(&self) -> &BTreeSet<String> {
-        self.session.executed_kernels()
+        &self.last_executed_kernels
     }
+
+    /// High-water GPU VRAM & residency telemetry recorded on the most recent request (`S5`).
+    #[inline]
+    pub fn last_vram_telemetry(&self) -> RequestVramTelemetry {
+        self.last_vram_telemetry.clone()
+    }
+
+    /// Resident pinned GPU weight bytes currently held by this session (lock-free atomic view).
+    #[inline]
+    pub fn resident_pinned_bytes(&self) -> u64 {
+        self.resident_pinned_bytes_atomic.load(Ordering::Acquire)
+    }
+
+    /// True if this session currently holds resident pinned weights on the GPU.
+    #[inline]
+    pub fn has_resident_gpu_weights(&self) -> bool {
+        self.resident_pinned_bytes() > 0
+    }
+
+    /// Demote all resident GPU weights & ephemeral buffers to host RAM (releasing pinned
+    /// `DeviceBuf`s, CUDA arena, captured graphs, and flushing pending `PersistentPool` fences).
+    pub fn demote_to_host(&mut self) {
+        self.drain_all_for_release();
+        self.engine.release_ephemeral_buffers();
+        let _ = self.engine.flush_pending_persistent_vram();
+    }
+
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
@@ -677,14 +936,30 @@ impl HostAuthorSession {
         if let Some((pkg, op)) = operation_label_from_ctx(ctx) {
             spec = spec.with_operation_label(pkg, op);
         }
-        let mut session = AuthorSession::with_backend(backend, spec);
+        let mut session = AuthorSession::with_backend(backend, spec.clone());
         session.rebind_weights(Arc::clone(&store));
+        let session = Arc::new(Mutex::new(session));
+        let resident_pinned_bytes_atomic = Arc::new(AtomicU64::new(0));
+        let resident_arena_bytes_atomic = Arc::new(AtomicU64::new(0));
+        let reclaim_guard = register_host_session_reclaim_hook(
+            &engine,
+            &session,
+            &resident_pinned_bytes_atomic,
+            &resident_arena_bytes_atomic,
+        );
 
         let mut text_encoder_roles = BTreeSet::new();
         text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
 
         let mut host = Self {
+            _reclaim_guard: reclaim_guard,
             session,
+            engine,
+            resident_pinned_bytes_atomic,
+            resident_arena_bytes_atomic,
+            last_executed_kernels: BTreeSet::new(),
+            last_request_spec: spec,
+            last_vram_telemetry: RequestVramTelemetry::default(),
             store,
             artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             baked_cache,
@@ -815,7 +1090,9 @@ impl HostAuthorSession {
             .insert(role.clone(), mounted.tokenizer.clone());
         self.native_text_encoders.insert(role, mounted);
         self.text_backend_id = "strassen-llm".to_owned();
-        self.session.rebind_weights(Arc::clone(&self.store));
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.sync_residency_atomics_locked(&sess);
     }
 
     /// Inspect `ctx.weights()` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
@@ -948,7 +1225,10 @@ impl HostAuthorSession {
 
     /// Replace all active adapter overlays on this session's weight store.
     pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
-        self.session.set_adapters(overlay).map_err(map_author_error)
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.set_adapters(overlay).map_err(map_author_error);
+        self.sync_residency_atomics_locked(&sess);
+        res
     }
 
     /// Push or update a named adapter overlay on this session's weight store.
@@ -957,21 +1237,28 @@ impl HostAuthorSession {
         name: impl Into<String>,
         overlay: impl Into<AdapterOverlay>,
     ) -> Result<u64> {
-        self.session
-            .push_adapter(name, overlay)
-            .map_err(map_author_error)
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.push_adapter(name, overlay).map_err(map_author_error);
+        self.sync_residency_atomics_locked(&sess);
+        res
     }
 
     /// Remove a named adapter overlay from this session's weight store.
     pub fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
-        self.session.remove_adapter(name).map_err(map_author_error)
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.remove_adapter(name).map_err(map_author_error);
+        self.sync_residency_atomics_locked(&sess);
+        res
     }
 
     /// Clear all active adapter overlays, reset cached baked LoRA entries for this store, and
     /// invalidate backend weight bindings.
     pub fn clear_adapters(&mut self) -> u64 {
         let digest = self.store.clear_adapters();
-        self.session.rebind_weights(Arc::clone(&self.store));
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.sync_residency_atomics_locked(&sess);
+        drop(sess);
         self.active_adapter_fingerprint = None;
         digest
     }
@@ -1005,7 +1292,11 @@ impl HostAuthorSession {
         expected_schema_hash: Option<u64>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let token = self.session.dispatch_token();
+        let token = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispatch_token();
         self.run_request_with(
             ctx,
             1,
@@ -1040,7 +1331,9 @@ impl HostAuthorSession {
         ) -> Pin<Box<dyn Future<Output = AuthorResult<T>> + 'a>>,
     {
         if ctx.is_cancelled() {
-            self.session.drain_ephemeral_keep_pinned();
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.drain_ephemeral_keep_pinned();
+            self.sync_residency_atomics_locked(&sess);
             return Err(ModelError::Cancelled);
         }
 
@@ -1062,12 +1355,6 @@ impl HostAuthorSession {
             .map(str::to_owned)
             .collect();
 
-        {
-            let backend = self.session.backend_mut();
-            backend.config_mut().oom_limit_bytes = vram_cap_bytes;
-            backend.set_process_group(process_group);
-        }
-
         let budget = build_real_budget(ctx, &engine, vram_cap_bytes, steps_hint)?;
 
         let fallback_id = self.next_request_id;
@@ -1081,7 +1368,7 @@ impl HostAuthorSession {
         if let Some((pkg, op)) = op_label {
             spec = spec.with_operation_label(pkg, op);
         }
-        self.session.set_request_spec(spec);
+        self.last_request_spec = spec.clone();
 
         let default_slot = self.default_slot.clone();
         let text_template = self.text_encode_template.clone();
@@ -1094,12 +1381,24 @@ impl HostAuthorSession {
         let role_adapters = self.role_adapters.clone();
         let artifacts = Arc::clone(&self.artifacts);
 
+        let vram_monitor =
+            VramHighWaterMonitor::start(Arc::clone(&engine), DEFAULT_VRAM_SAMPLING_INTERVAL_MS);
+
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let backend = sess.backend_mut();
+            backend.config_mut().oom_limit_bytes = vram_cap_bytes;
+            backend.set_process_group(process_group);
+        }
+        sess.clear_executed_kernels();
+        sess.set_request_spec(spec);
+
         let res = {
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
             let sink_cell = RefCell::new((sink, 0usize, 0usize, String::new()));
 
-            let mut host = SessionRequestHost::new(&mut self.session)
+            let mut host = SessionRequestHost::new(&mut sess)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
                 .with_stage_cb(|stage| {
@@ -1179,48 +1478,72 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
+        vram_monitor.sample_now();
         // Settle request scratch unconditionally on error/cancellation; on healthy completion keep
         // pinned weights + high-water CUDA arena + captured CUDA Graphs warm when VRAM headroom
         // allows (still drains cleanly under tight VRAM caps and on `drain_for_yield()`).
         if res.is_ok() {
-            self.session.settle_request_keep_warm();
+            sess.settle_request_keep_warm();
         } else {
-            self.session.drain_ephemeral_keep_pinned();
+            sess.drain_ephemeral_keep_pinned();
         }
+        let executed_kernels = sess.executed_kernels().clone();
+        let end_resident_pinned = sess.backend().resident_pinned_bytes();
+        self.sync_residency_atomics_locked(&sess);
         // A8: if this request switched `ctx.loras()` and then failed (e.g. during pre-Ready adapter
         // baking), remove ONLY `CTX_LORA_ADAPTER_NAME` so model-managed overlays stay intact while
         // the next request ALWAYS reconciles `ctx.loras()` cleanly.
         if adapter_switched && res.is_err() {
             let _ = self.store.remove_adapter(CTX_LORA_ADAPTER_NAME);
-            self.session.rebind_weights(Arc::clone(&self.store));
+            sess.rebind_weights(Arc::clone(&self.store));
+            self.sync_residency_atomics_locked(&sess);
+            drop(sess);
             self.active_adapter_fingerprint = Some([0u8; 32]);
+        } else {
+            drop(sess);
         }
+        self.last_executed_kernels = executed_kernels;
+        self.last_vram_telemetry = vram_monitor.finish(end_resident_pinned, vram_cap_bytes);
         res.map_err(map_author_error)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
     #[inline]
     pub fn backend_stats(&self) -> strassen::exec::LiveBackendStats {
-        self.session.backend().stats().clone()
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .stats()
+            .clone()
     }
 
     /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving
     /// warm pinned weights (`cr-434` §6 rule 6).
     pub fn drain_for_yield(&mut self) {
-        self.session.drain_ephemeral_keep_pinned();
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.drain_ephemeral_keep_pinned();
+        self.sync_residency_atomics_locked(&sess);
     }
 
     /// Release all GPU backing (arena, staging slots, pinned weights) and clear the baked LoRA
     /// host cache on full session eviction / VRAM release.
     pub fn drain_all_for_release(&mut self) {
-        self.session.drain_ephemeral();
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.drain_ephemeral();
+        self.sync_residency_atomics_locked(&sess);
+        drop(sess);
         self.baked_cache.invalidate_source(self.store.source_id());
     }
 
     /// Number of pinned weights currently resident on device.
     #[inline]
     pub fn resident_pinned_weight_count(&self) -> usize {
-        self.session.backend().resident_pinned_weight_count()
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .resident_pinned_weight_count()
     }
 
     /// Snapshot of the host [`BakedWeightCache`] telemetry.
@@ -1231,7 +1554,7 @@ impl HostAuthorSession {
     /// Active request spec recorded on the underlying [`AuthorSession`] (host diagnostics only).
     #[inline]
     pub fn active_request_spec(&self) -> &RequestSpec {
-        self.session.request_spec()
+        &self.last_request_spec
     }
 
     /// Synchronize an explicit [`LoraSet`] onto `self.store` atomically (for `ModelSession::set_loras`).
@@ -1255,7 +1578,9 @@ impl HostAuthorSession {
         if self.active_adapter_fingerprint.is_none() {
             if is_empty {
                 self.store.clear_adapters();
-                self.session.rebind_weights(Arc::clone(&self.store));
+                let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                sess.rebind_weights(Arc::clone(&self.store));
+                self.sync_residency_atomics_locked(&sess);
             } else {
                 self.store.clear_adapters();
                 if let Err(err) = self.push_adapter(
@@ -1263,7 +1588,9 @@ impl HostAuthorSession {
                     AdapterOverlay::from_lora_set(Arc::clone(loras)),
                 ) {
                     self.active_adapter_fingerprint = None;
-                    self.session.rebind_weights(Arc::clone(&self.store));
+                    let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                    sess.rebind_weights(Arc::clone(&self.store));
+                    self.sync_residency_atomics_locked(&sess);
                     return Err(err);
                 }
             }
@@ -1277,7 +1604,9 @@ impl HostAuthorSession {
 
         let res = if is_empty {
             let r = self.remove_adapter(CTX_LORA_ADAPTER_NAME).map(|_| ());
-            self.session.rebind_weights(Arc::clone(&self.store));
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.rebind_weights(Arc::clone(&self.store));
+            self.sync_residency_atomics_locked(&sess);
             r
         } else {
             self.push_adapter(
@@ -1291,7 +1620,9 @@ impl HostAuthorSession {
             // and rebind weights so the next request ALWAYS re-applies cleanly and never silently
             // renders the failed adapter.
             self.active_adapter_fingerprint = None;
-            self.session.rebind_weights(Arc::clone(&self.store));
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.rebind_weights(Arc::clone(&self.store));
+            self.sync_residency_atomics_locked(&sess);
             return Err(err);
         }
         self.active_adapter_fingerprint = Some(incoming_fp);
@@ -1479,8 +1810,11 @@ mod tests {
         assert!(preview_ok);
         // Request scratch settled on success while pinned weight stays warm!
         assert_eq!(host.resident_pinned_weight_count(), 1);
-        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
-        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
+        {
+            let sess = host.session.lock().unwrap();
+            assert_eq!(sess.backend().allocated_arena_bytes(), 0);
+            assert_eq!(sess.tensor_store().live_tensor_count(), 0);
+        }
 
         // Request scratch also settles on ordinary error while keeping pinned weight warm.
         let err_res: Result<HostTensor> = host.run_request(&mut ctx, 4, |req| {
@@ -1495,8 +1829,17 @@ mod tests {
         });
         assert!(err_res.is_err());
         assert_eq!(host.resident_pinned_weight_count(), 1);
-        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
-        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
+        {
+            let sess = host.session.lock().unwrap();
+            assert_eq!(sess.backend().allocated_arena_bytes(), 0);
+            assert_eq!(sess.tensor_store().live_tensor_count(), 0);
+        }
+        // `drain_for_yield` preserves cached weights, while `demote_to_host` releases them cleanly.
+        host.drain_for_yield();
+        assert_eq!(host.resident_pinned_weight_count(), 1);
+        host.demote_to_host();
+        assert_eq!(host.resident_pinned_weight_count(), 0);
+        assert!(!host.has_resident_gpu_weights());
 
         // Real grant clamped by vram_cap_bytes (96 MiB < 128 MiB), NOT hardcoded 24 GiB!
         assert_eq!(
@@ -1806,7 +2149,7 @@ mod tests {
     #[test]
     fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_device() {
         use tensorfs::format::{
-            ALIGN, Body, ClassRef, Component, Config, Dtype as CozyDtype, Header, Location,
+            ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location,
             Metadata, Tensor as CozyTensor,
         };
 

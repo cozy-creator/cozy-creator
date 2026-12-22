@@ -34,7 +34,10 @@ pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, decode_checkpoint_tensor_f32,
     load_checkpoint_lora_component, load_composed_checkpoint_loras, load_peft_lora_from_checkpoint,
 };
-pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
+pub use crate::author_host::{
+    DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
+    VramHighWaterMonitor, mount_hf_llm_checkpoint_slot,
+};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::weights::{load_checkpoint_tokenizer, open_component_loader};
 
@@ -50,18 +53,19 @@ pub use crate::denoise::{
     DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool,
 };
 pub use crate::diffusion::{
-    DecodedImagePixels, DecodedRgbTapView, FloatTapView, ImageTaps, PreparedReferenceImage,
-    ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
-    STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps, SupportedPolicies,
-    TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS,
+    DecodedImagePixels, DecodedRgbTapView, DitAttentionDecision, FloatTapView, ImageTaps,
+    PreparedReferenceImage, ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING,
+    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps,
+    SupportedPolicies, TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS,
     check_step_yield_and_cancel, compute_aspect_snapped_size, detect_component_quant_lane,
-    emit_standard_diffusion_taps,
-    encode_image_artifact, encode_prompt_pair_with_stages, encode_prompt_with_stages,
-    enter_sampler_yield_scope, init_latent_noise_bf16_f32, init_latent_noise_f32,
-    planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8, planar_f32_zero_one_to_rgb8,
-    prepare_reference_image, prepare_reference_pixels, rgb_bytes_to_planar_f32_neg1_pos1,
-    rgb_bytes_to_planar_f32_zero_one, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
-    rgba_bytes_to_planar_f32_neg1_pos1, validate_author_request_policy, validate_quant_policy,
+    emit_standard_diffusion_taps, encode_image_artifact, encode_prompt_pair_with_stages,
+    encode_prompt_with_stages, enter_sampler_yield_scope, init_latent_noise_bf16_f32,
+    init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8,
+    planar_f32_zero_one_to_rgb8, prepare_reference_image, prepare_reference_pixels,
+    resolve_dit_attention_decision, resolve_dit_attention_policy,
+    rgb_bytes_to_planar_f32_neg1_pos1, rgb_bytes_to_planar_f32_zero_one,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba_bytes_to_planar_f32_neg1_pos1,
+    validate_author_request_policy, validate_quant_policy,
 };
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};

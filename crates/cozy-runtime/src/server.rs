@@ -5309,6 +5309,47 @@ impl ExecutorSession {
                 &varena_after,
                 t_obs.elapsed().as_secs_f64() * 1000.0,
             );
+            if let Some((vt, pinned_up)) = self
+                .constructions
+                .get(&construction)
+                .and_then(|c| {
+                    c.warm_runner
+                        .with_runner(|r| crate::warm_cache::WarmCacheValue::last_vram_telemetry(r))
+                })
+                .flatten()
+            {
+                let vram_obs = json!({
+                    "name": "kernel.vram",
+                    "value": format!(
+                        "peak_mib={:.1} end_mib={:.1} pinned_mib={:.1} uploaded_mib={:.1} cap_mib={} src={} interval_ms={}",
+                        vt.peak_used_bytes as f64 / (1024.0 * 1024.0),
+                        vt.end_used_bytes as f64 / (1024.0 * 1024.0),
+                        vt.end_resident_pinned_bytes as f64 / (1024.0 * 1024.0),
+                        pinned_up.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                        vt.vram_cap_bytes
+                            .map(|b| format!("{:.1}", b as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "uncapped".into()),
+                        vt.sampling_source,
+                        vt.sampling_interval_ms,
+                    ),
+                    "fields": {
+                        "component": family_label,
+                        "peak_used_bytes": vt.peak_used_bytes,
+                        "end_used_bytes": vt.end_used_bytes,
+                        "total_vram_bytes": vt.total_vram_bytes,
+                        "end_resident_pinned_bytes": vt.end_resident_pinned_bytes,
+                        "pinned_uploaded_last_run_bytes": pinned_up,
+                        "vram_cap_bytes": vt.vram_cap_bytes,
+                        "sampling_source": vt.sampling_source,
+                        "sampling_interval_ms": vt.sampling_interval_ms,
+                        "sample_count": vt.sample_count,
+                    }
+                });
+                match &mut frame.observations {
+                    Value::Array(arr) => arr.push(vram_obs),
+                    _ => frame.observations = Value::Array(vec![vram_obs]),
+                }
+            }
         }
         res
     }

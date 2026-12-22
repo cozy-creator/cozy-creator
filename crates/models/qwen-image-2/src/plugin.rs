@@ -976,8 +976,11 @@ impl ModelSession for QwenImage2Session {
     fn engines(&self) -> Vec<Arc<Engine>> {
         vec![Arc::clone(&self.engine)]
     }
-    fn supports_host_ram_demotion(&self) -> bool {
-        true
+    fn author_host(&self) -> Option<&HostAuthorSession> {
+        Some(&self.host)
+    }
+    fn author_host_mut(&mut self) -> Option<&mut HostAuthorSession> {
+        Some(&mut self.host)
     }
     fn handles_own_adapters(&self) -> bool {
         true
@@ -1144,8 +1147,8 @@ impl QwenImage2Plugin {
         let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
         let in_c = cfg.packed_in_channels() as usize;
 
-        let run_out = ctx
-            .with_session_split(|sess_dyn, ctx| -> Result<RequestRunOutput> {
+        let (run_out, vram_telemetry) = ctx
+            .with_session_split(|sess_dyn, ctx| -> Result<(RequestRunOutput, strassen_model::RequestVramTelemetry)> {
                 let sess = sess_dyn
                     .as_any_mut()
                     .downcast_mut::<QwenImage2Session>()
@@ -1193,9 +1196,16 @@ impl QwenImage2Plugin {
                         Box::pin(run_qwen2_request(r, e))
                     })?;
                 let st = sess.host.backend_stats();
+                let vram = sess.host.last_vram_telemetry();
                 tracing::info!(
                     lane = ?sess.dominant_lane,
                     steps = actual_steps,
+                    peak_vram_bytes = vram.peak_used_bytes,
+                    end_used_vram_bytes = vram.end_used_bytes,
+                    end_resident_pinned_bytes = vram.end_resident_pinned_bytes,
+                    vram_cap_bytes = ?vram.vram_cap_bytes,
+                    vram_sampling_source = vram.sampling_source,
+                    vram_sampling_interval_ms = vram.sampling_interval_ms,
                     cuda_graph_captures = st.cuda_graph_captures,
                     cuda_graph_replays = st.cuda_graph_replays,
                     cuda_graph_fallbacks = st.cuda_graph_fallbacks,
@@ -1204,7 +1214,7 @@ impl QwenImage2Plugin {
                     resident_pinned_bytes = st.resident_pinned_bytes,
                     "Qwen-Image 2.1 request complete"
                 );
-                Ok(out)
+                Ok((out, vram))
             })
             .ok_or_else(|| ModelError::Execution("missing QwenImage2Session".into()))??;
 
@@ -1212,7 +1222,7 @@ impl QwenImage2Plugin {
             ctx.tap_f32("text.hidden", None, run_out.text_shape.clone(), tf32);
         }
 
-        let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+        let peak_vram_bytes = vram_telemetry.peak_used_bytes;
         let total_images = run_out.images.len();
         let mut artifacts = Vec::with_capacity(total_images);
         for (img_idx, img) in run_out.images.into_iter().enumerate() {

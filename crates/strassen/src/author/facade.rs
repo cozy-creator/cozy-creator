@@ -4341,6 +4341,44 @@ impl<'a> SessionRequestHost<'a> {
         <Self as RequestHost>::reclaim_dropped_handles(self);
     }
 
+    fn relieve_vram_for_external_text_role(&mut self, required_vram_bytes: u64) {
+        let pinned = self.session.backend().resident_pinned_bytes();
+        let arena = self.session.backend().allocated_arena_bytes() as u64;
+        if pinned == 0 && arena == 0 {
+            return;
+        }
+        let engine = Arc::clone(self.session.backend().engine());
+        if !engine.is_cuda() {
+            return;
+        }
+        let Some((used, total)) = engine.mem_info() else {
+            return;
+        };
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const RESERVE: u64 = 1536 * 1024 * 1024;
+        let free = total.saturating_sub(used);
+        let desired_free = if required_vram_bytes > 0 {
+            required_vram_bytes
+                .saturating_add(RESERVE)
+                .min(total.saturating_sub(RESERVE))
+                .max(2 * GIB)
+        } else {
+            (total / 2).min(4 * GIB)
+        };
+        if free < desired_free {
+            self.session.drain_ephemeral();
+            engine.release_ephemeral_buffers();
+            let _ = engine.flush_pending_persistent_vram();
+            tracing::info!(
+                free_before_mib = free >> 20,
+                desired_free_mib = desired_free >> 20,
+                released_pinned_mib = pinned >> 20,
+                released_arena_mib = arena >> 20,
+                "SessionRequestHost reclaimed idle session weights before external text encoder"
+            );
+        }
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -4996,6 +5034,15 @@ impl RequestHost for SessionRequestHost<'_> {
         spec: &TextEncode<'_>,
     ) -> AuthorResult<EncodedHostOutput> {
         self.reclaim_dropped_handles();
+        let req_vram = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })?
+            .as_role()
+            .required_vram_bytes();
+        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)
@@ -5012,6 +5059,15 @@ impl RequestHost for SessionRequestHost<'_> {
         specs: &[TextEncode<'_>],
     ) -> AuthorResult<Vec<EncodedHostOutput>> {
         self.reclaim_dropped_handles();
+        let req_vram = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })?
+            .as_role()
+            .required_vram_bytes();
+        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)

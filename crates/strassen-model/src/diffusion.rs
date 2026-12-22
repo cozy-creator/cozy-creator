@@ -101,15 +101,17 @@ impl SupportedPolicies {
     /// Native checkpoint quantization lane policy for `CheckpointWeightStore`-backed models
     /// preserving pre-quantized `Int8ConvRot`, `Fp8Rowwise`, `Nvfp4`, `Bf16`, or `Fp16` weights
     /// with zero CPU dequantization (`#5355`, `#5365`, `#5367`).
+    ///
+    /// Advertises ONLY the attention backends that `strassen::exec::KERNEL_TABLE` can distinguish
+    /// and dispatch honestly (`Auto`, `FlashAttention`, `Int8Mma`); explicit requests for `Cudnn`
+    /// or `Fp16Accum` are refused before Ready instead of silently ignored.
     pub const fn for_native_checkpoint_lane(workload: ModelWorkload, lane: QuantLane) -> Self {
         let base = Self {
             workload,
             active_lane: lane,
             allowed_attention_backends: &[
                 AttentionBackend::Auto,
-                AttentionBackend::Cudnn,
                 AttentionBackend::FlashAttention,
-                AttentionBackend::Fp16Accum,
                 AttentionBackend::Int8Mma,
             ],
             allows_lossy_profile_attention: true,
@@ -211,37 +213,75 @@ pub fn validate_quant_policy(
     Ok(())
 }
 
-/// Validate request-level policies and resolve `(use_int8_attn, exact_attn_layers)` for a DiT step.
-pub fn resolve_dit_attention_policy(
+/// Resolved per-request DiT attention dispatch contract honored independently of weight precision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DitAttentionDecision {
+    /// Whether eligible attention blocks should select `attention_int8_mma` (`OperandQuantMask::INT8`).
+    pub use_int8: bool,
+    /// Minimum sequence length required before `attention_int8_mma` engages (`128` for explicit
+    /// `Int8Mma` requests; `AttentionTable`'s `min_seq_len` = `2048` for automatic `Quality`/`Fast`).
+    pub min_seq_len: usize,
+    /// Block indices that MUST remain exact 16-bit (`flash_attention_bf16`), empty when the caller
+    /// explicitly forced `Int8Mma`.
+    pub exact_layers: Vec<usize>,
+    /// True when the caller explicitly requested `AttentionBackend::Int8Mma` or `FlashAttention`.
+    pub explicit_backend: bool,
+}
+
+/// Validate request-level policies (`profile`, `attention_backend`, `quant_policy`) BEFORE Ready
+/// and resolve a [`DitAttentionDecision`] independently of weight quantization.
+///
+/// - `profile = Exact` with `attention_backend = Int8Mma` is refused before Ready.
+/// - `attention_backend = Cudnn` / `Fp16Accum` / unsupported backends are refused before Ready.
+/// - `attention_backend = FlashAttention` forces exact 16-bit `flash_attention_bf16` even on INT8 weights.
+/// - `attention_backend = Int8Mma` forces `attention_int8_mma` (`seq >= 128`) even on BF16 weights
+///   when `head_dim ∈ {64, 128, 256}` and the target SM supports `Int8Mma` (otherwise refused before Ready).
+/// - `profile = Exact` (with `Auto`/omitted backend) forces exact 16-bit attention on all layers even on INT8 weights.
+pub fn resolve_dit_attention_decision(
     ctx: &RunCtx<'_>,
     model_name: &str,
     dominant_lane: QuantLane,
     head_dim: usize,
     target_len: usize,
-) -> Result<(bool, Vec<usize>)> {
+) -> Result<DitAttentionDecision> {
+    let arch = ctx.engine().arch();
+    let profile = ctx.profile();
     let table = AttentionPolicy::from_table_for_lane(
         ModelWorkload::ImageDit,
-        ctx.profile(),
-        ctx.engine().arch(),
+        profile,
+        arch,
         dominant_lane,
     );
     let (allowed_prefs, allowed_lanes): (&'static [QuantPreference], &'static [QuantLane]) =
         match dominant_lane {
-            QuantLane::Int8ConvRot => (&[QuantPreference::ForceInt8], &[QuantLane::Int8ConvRot]),
-            QuantLane::Fp8Rowwise => (&[QuantPreference::ForceFp8], &[QuantLane::Fp8Rowwise]),
-            QuantLane::Nvfp4 => (&[QuantPreference::ForceNvfp4], &[QuantLane::Nvfp4]),
+            QuantLane::Int8ConvRot => (
+                &[QuantPreference::ForceInt8],
+                &[QuantLane::Int8ConvRot, QuantLane::Bf16],
+            ),
+            QuantLane::Fp8Rowwise => (
+                &[QuantPreference::ForceFp8],
+                &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
+            ),
+            QuantLane::Nvfp4 => (
+                &[QuantPreference::ForceNvfp4],
+                &[QuantLane::Nvfp4, QuantLane::Int8ConvRot, QuantLane::Bf16],
+            ),
             QuantLane::Fp16 => (&[QuantPreference::ForceFp16], &[QuantLane::Fp16]),
             _ => (&[QuantPreference::ForceBf16], &[QuantLane::Bf16]),
         };
-    let int8_ok = matches!(head_dim, 64 | 128 | 256);
+    let int8_ok = matches!(head_dim, 64 | 128 | 256)
+        && AttentionBackend::Int8Mma.validate_for_arch(arch).is_ok();
+    let flash_ok = head_dim == 128;
+    let allowed_attention_backends: &'static [AttentionBackend] = match (flash_ok, int8_ok) {
+        (true, true) => &[AttentionBackend::FlashAttention, AttentionBackend::Int8Mma],
+        (true, false) => &[AttentionBackend::FlashAttention],
+        (false, true) => &[AttentionBackend::Int8Mma],
+        (false, false) => &[],
+    };
     let supported = SupportedPolicies {
         workload: ModelWorkload::ImageDit,
         active_lane: dominant_lane,
-        allowed_attention_backends: if int8_ok {
-            &[AttentionBackend::FlashAttention, AttentionBackend::Int8Mma]
-        } else {
-            &[AttentionBackend::FlashAttention]
-        },
+        allowed_attention_backends,
         allows_lossy_profile_attention: int8_ok
             && table.backend == AttentionBackend::Int8Mma
             && table.dense_step_backend == AttentionBackend::Int8Mma,
@@ -250,19 +290,61 @@ pub fn resolve_dit_attention_policy(
         allowed_layer_override_lanes: allowed_lanes,
     };
     ctx.validate_author_policy(model_name, &supported)?;
-    let use_int8 = match ctx.attention_backend() {
-        Some(AttentionBackend::Int8Mma) => int8_ok,
-        Some(AttentionBackend::FlashAttention) => false,
+    if matches!(profile, InferenceProfile::Exact)
+        && matches!(ctx.attention_backend(), Some(AttentionBackend::Int8Mma))
+    {
+        return Err(unsupported_policy(
+            model_name,
+            "attention_backend",
+            "Int8Mma conflicts with lossless profile Exact",
+        ));
+    }
+    match ctx.attention_backend() {
+        Some(AttentionBackend::Int8Mma) => Ok(DitAttentionDecision {
+            use_int8: int8_ok,
+            min_seq_len: 128,
+            exact_layers: Vec::new(),
+            explicit_backend: true,
+        }),
+        Some(AttentionBackend::FlashAttention) => Ok(DitAttentionDecision {
+            use_int8: false,
+            min_seq_len: usize::MAX,
+            exact_layers: Vec::new(),
+            explicit_backend: true,
+        }),
         _ => {
-            int8_ok && table.backend == AttentionBackend::Int8Mma && target_len >= table.min_seq_len
+            let use_int8 = int8_ok
+                && table.backend == AttentionBackend::Int8Mma
+                && target_len >= table.min_seq_len;
+            Ok(DitAttentionDecision {
+                use_int8,
+                min_seq_len: if use_int8 {
+                    table.min_seq_len.max(128)
+                } else {
+                    usize::MAX
+                },
+                exact_layers: if use_int8 {
+                    table.outlier_layers
+                } else {
+                    Vec::new()
+                },
+                explicit_backend: false,
+            })
         }
-    };
-    let exact_layers = if matches!(ctx.attention_backend(), Some(AttentionBackend::Int8Mma)) {
-        Vec::new()
-    } else {
-        table.outlier_layers
-    };
-    Ok((use_int8, exact_layers))
+    }
+}
+
+/// Validate request-level policies and resolve `(use_int8_attn, exact_attn_layers)` for a DiT step.
+pub fn resolve_dit_attention_policy(
+    ctx: &RunCtx<'_>,
+    model_name: &str,
+    dominant_lane: QuantLane,
+    head_dim: usize,
+    target_len: usize,
+) -> Result<(bool, Vec<usize>)> {
+    let decision =
+        resolve_dit_attention_decision(ctx, model_name, dominant_lane, head_dim, target_len)?;
+    Ok((decision.use_int8, decision.exact_layers))
 }
 
 /// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against

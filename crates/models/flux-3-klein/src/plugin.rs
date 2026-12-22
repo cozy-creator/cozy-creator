@@ -20,7 +20,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
-use strassen::adapter::{LoraSet, ModelWorkload};
+use strassen::adapter::LoraSet;
 use strassen::author::{AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore};
 use strassen::engine::Engine;
 use strassen::kernels::QuantLane;
@@ -39,8 +39,9 @@ use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
-    SupportedPolicies, detect_component_quant_lane, planar_bf16_neg1_pos1_to_rgba8,
-    planar_f32_neg1_pos1_to_rgba8, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    detect_component_quant_lane, planar_bf16_neg1_pos1_to_rgba8,
+    planar_f32_neg1_pos1_to_rgba8, resolve_dit_attention_decision,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
 };
 use strassen_model::media::probe_staged_image_dims;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
@@ -64,7 +65,7 @@ use crate::layout::{
     resolve_flux3_klein_size,
 };
 use crate::model::{
-    flux3_klein_cached_step_forward, flux3_klein_conditions_forward,
+    KleinAttnPolicy, flux3_klein_cached_step_forward, flux3_klein_conditions_forward,
     flux3_klein_forward_preprojected, flux3_klein_project_text, flux3_rope_tables,
     timestep_sinusoidal_host_tensor,
 };
@@ -217,14 +218,16 @@ impl Flux3KleinSession { #[inline] pub fn host(&self) -> &HostAuthorSession { &s
 
 impl ModelSession for Flux3KleinSession {
     fn engines(&self) -> Vec<Arc<Engine>> { vec![Arc::clone(self.host.engine())] }
+    fn author_host(&self) -> Option<&HostAuthorSession> { Some(&self.host) }
+    fn author_host_mut(&mut self) -> Option<&mut HostAuthorSession> { Some(&mut self.host) }
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> { let _ = self.host.sync_loras(&loras)?; Ok(()) }
-    fn release_scratch(&mut self) { self.host.drain_all_for_release(); }
+    fn release_scratch(&mut self) { self.host.drain_for_yield(); }
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
 }
 
 struct RunEnv<'a> {
     req: &'a NormalizedFlux3Request, dit_cfg: &'a Flux3KleinConfig, vae_cfg: &'a AutoencoderKlConfig,
-    alpha: f64, use_int8_attn: bool, native_te_mounted: bool, effective_prompt: &'a str,
+    alpha: f64, attn_policy: KleinAttnPolicy, native_te_mounted: bool, effective_prompt: &'a str,
     effective_w: u32, effective_h: u32, rows: u32, cols: u32,
     decoded_refs: &'a [(u32, u32, Vec<u8>)], init_decoded: Option<&'a (u32, u32, Vec<u8>)>,
     single_ref_crop_box: Option<(u32, u32, u32, u32)>,
@@ -358,12 +361,12 @@ async fn execute_klein_request<'r>(
                 Some(r) => Some((r, ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?, ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?)),
                 None => None,
             };
-            flux3_klein_conditions_forward(ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, env.use_int8_attn)
+            flux3_klein_conditions_forward(ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, &env.attn_policy)
         }).reusable().await?;
         let ref_cached = (pos_cond.len() >= 4).then(|| (pos_cond[2].clone(), pos_cond[3].clone()));
         let neg_cached = if let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair.as_ref(), neg_rope.as_ref()) {
             let neg_outs = req.compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
-                flux3_klein_conditions_forward(ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, env.use_int8_attn)
+                flux3_klein_conditions_forward(ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, &env.attn_policy)
             }).reusable().await?;
             Some((neg_outs[0].clone(), neg_outs[1].clone()))
         } else { None };
@@ -405,7 +408,7 @@ async fn execute_klein_request<'r>(
                     |ops, x_f32, (st, t_sin, pth, pmt, cp, sp, rc, nb)| {
                         let x_bf16 = ops.cast(x_f32, DType::Bf16)?;
                         let neg_arg = nb.map(|(nh, nm, cn, sn)| (nh, nm, cn, sn, guidance));
-                        let vel = flux3_klein_cached_step_forward(ops, cfg, x_bf16, t_sin, pth, pmt, cp, sp, rc, neg_arg, env.use_int8_attn)?;
+                        let vel = flux3_klein_cached_step_forward(ops, cfg, x_bf16, t_sin, pth, pmt, cp, sp, rc, neg_arg, &env.attn_policy)?;
                         Ok(sampler.step_op(ops, &st, x_f32, Prediction::Velocity(vel), &[])?.0)
                     },
                 ).await?;
@@ -416,7 +419,7 @@ async fn execute_klein_request<'r>(
                     &mut latent_state,
                     &(step_info.clone(), &t_sins[step_idx], &t_zero, txt_in, &cos_pos, &sin_pos, &t_tgt, &ref_latents),
                     |ops, x_f32, (st, t_sin, tz, ti, cp, sp, tt, rl)| {
-                        let vel = flux3_klein_forward_preprojected(ops, cfg, ops.cast(x_f32, DType::Bf16)?, ti, t_sin, tz, cp, sp, tt, rl, env.use_int8_attn)?;
+                        let vel = flux3_klein_forward_preprojected(ops, cfg, ops.cast(x_f32, DType::Bf16)?, ti, t_sin, tz, cp, sp, tt, rl, &env.attn_policy)?;
                         Ok(sampler.step_op(ops, &st, x_f32, Prediction::Velocity(vel), &[])?.0)
                     },
                 ).await?;
@@ -473,7 +476,6 @@ impl Flux3KleinPlugin {
             let sess = ctx.ensure_session::<Flux3KleinSession>(self)?;
             (sess.config.clone(), sess.vae_config.clone(), sess.quant_lane, sess.native_te_mounted)
         };
-        ctx.validate_author_policy("flux-3-klein", &SupportedPolicies::for_native_checkpoint_lane(ModelWorkload::ImageDit, quant_lane))?;
 
         let patch_px = vae_cfg.patch_px();
         let (mut init_decoded, mut first_media_dims) = (None, None);
@@ -502,6 +504,17 @@ impl Flux3KleinPlugin {
             return Err(ModelError::InvalidInput(format!("FLUX.3 Klein canvas {effective_w}x{effective_h} must be multiples of {patch_px}")));
         }
 
+        let (rows, cols) = (effective_h / patch_px, effective_w / patch_px);
+        let target_len = (rows as usize) * (cols as usize);
+        let attn_decision = resolve_dit_attention_decision(
+            ctx, "flux-3-klein", quant_lane, dit_cfg.head_dim, target_len,
+        )?;
+        let attn_policy = KleinAttnPolicy {
+            use_int8: attn_decision.use_int8,
+            min_seq_len: attn_decision.min_seq_len,
+            exact_layers: attn_decision.exact_layers.clone(),
+        };
+
         let single_ref_crop_box = if req.references.len() == 1 && req.init_image.is_none() && req.has_edit_target
             && !req.explicit_dimensions && !req.has_placed_references() && !req.upscale && req.megapixels.is_none()
             && let Some((rw, rh)) = first_media_dims
@@ -513,30 +526,38 @@ impl Flux3KleinPlugin {
         };
 
         let effective_prompt = req.effective_prompt();
-        let (decoded_images, peak_vram_bytes) = ctx
+        let req_profile = ctx.profile();
+        let req_attn_backend = ctx.attention_backend();
+        let (decoded_images, vram_telemetry) = ctx
             .with_session_split(|sess_dyn, run_ctx| -> Result<_> {
                 let sess = sess_dyn.as_any_mut().downcast_mut::<Flux3KleinSession>()
                     .ok_or_else(|| ModelError::Execution("expected Flux3KleinSession".into()))?;
                 let env = RunEnv {
                     req: &req, dit_cfg: &dit_cfg, vae_cfg: &vae_cfg, alpha: self.alpha,
-                    use_int8_attn: quant_lane == QuantLane::Int8ConvRot, native_te_mounted,
+                    attn_policy: attn_policy.clone(), native_te_mounted,
                     effective_prompt: &effective_prompt, effective_w, effective_h,
-                    rows: effective_h / patch_px, cols: effective_w / patch_px,
+                    rows, cols,
                     decoded_refs: &decoded_refs, init_decoded: init_decoded.as_ref(),
                     single_ref_crop_box, rope_cache: &sess.rope_cache,
                 };
                 let imgs = sess.host.run_request_with(run_ctx, req.steps.max(1), &env, |r, e| Box::pin(execute_klein_request(r, e)))?;
-                let peak = run_ctx.engine().mem_info().map(|(free, total)| total.saturating_sub(free)).unwrap_or(0);
+                let vram = sess.host.last_vram_telemetry();
                 let stats = sess.host.backend_stats();
                 tracing::info!(
                     plugin = FLUX3_KLEIN_SPEC.id, quant_lane = ?sess.quant_lane, native_te = sess.native_te_mounted,
+                    profile = ?req_profile, attention_backend = ?req_attn_backend,
+                    attn_use_int8 = attn_policy.use_int8, attn_min_seq_len = attn_policy.min_seq_len,
+                    attn_exact_layers = ?attn_policy.exact_layers,
+                    peak_vram_bytes = vram.peak_used_bytes, end_used_vram_bytes = vram.end_used_bytes,
+                    end_resident_pinned_b = vram.end_resident_pinned_bytes, vram_cap_bytes = ?vram.vram_cap_bytes,
+                    vram_sampling_source = vram.sampling_source, vram_sampling_interval_ms = vram.sampling_interval_ms,
                     cuda_graph_captures = stats.cuda_graph_captures, cuda_graph_replays = stats.cuda_graph_replays,
                     pinned_uploaded_last_b = stats.pinned_bytes_uploaded_last_run,
                     pinned_evicted_total = stats.pinned_weights_evicted_total,
                     resident_pinned_b = stats.resident_pinned_bytes,
                     executed_kernels = ?sess.host.executed_kernels(), "FLUX.3 Klein request complete"
                 );
-                Ok((imgs, peak))
+                Ok((imgs, vram))
             })
             .ok_or_else(|| ModelError::Execution("Flux3KleinSession missing after ensure_session".into()))??;
 
@@ -557,7 +578,7 @@ impl Flux3KleinPlugin {
         meta.echo_input("steps", req.steps);
         meta.echo_input("guidance", req.guidance_scale);
         meta.references = bound_refs;
-        meta.peak_vram_bytes = peak_vram_bytes;
+        meta.peak_vram_bytes = vram_telemetry.peak_used_bytes;
         meta.adjustments = req.adjustments;
 
         if artifacts.len() == 1 {
@@ -687,6 +708,8 @@ impl ModelPlugin for Flux3KleinPlugin {
 #[cfg(test)]
 mod normalize_tests {
     use super::*;
+    use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
+    use strassen_model::LocalRunHarness;
 
     #[test]
     fn catalog_normalization_preserves_runtime_fields_and_rejects_unknown_fields() {
@@ -697,5 +720,103 @@ mod normalize_tests {
         assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
         assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
         assert!(plugin.prepare("generate", json!({"prompt": "a", "unknown": 0}), &meta).is_err());
+    }
+
+    #[test]
+    fn turbo_and_base_plan_selection_and_sigma_schedule_match_upstream() {
+        let plugin = Flux3KleinPlugin::new();
+        let meta = PrepareMeta::default();
+
+        let base = plugin.prepare("generate", json!({"prompt": "fox"}), &meta).unwrap();
+        assert!(!base.turbo);
+        let base_req = base.into_request::<NormalizedFlux3Request>().unwrap();
+        assert_eq!(base_req.steps, crate::config::FLUX3_BASE_DEFAULT_STEPS);
+        assert_eq!(base_req.guidance_scale, crate::config::FLUX3_BASE_DEFAULT_GUIDANCE);
+
+        let turbo = plugin.prepare("generate_turbo", json!({"prompt": "fox"}), &meta).unwrap();
+        assert!(turbo.turbo);
+        let turbo_req = turbo.into_request::<NormalizedFlux3Request>().unwrap();
+        assert_eq!(turbo_req.steps, crate::config::FLUX3_TURBO_DEFAULT_STEPS);
+        assert_eq!(turbo_req.guidance_scale, 1.0);
+
+        let img_turbo = plugin.prepare("image", json!({"prompt": "fox", "turbo": true}), &meta).unwrap();
+        assert!(img_turbo.turbo);
+        let img_base = plugin.prepare("image", json!({"prompt": "fox", "turbo": false}), &meta).unwrap();
+        assert!(!img_base.turbo);
+
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(16, FLUX3_ALPHA).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let sigmas = sampler.sigmas();
+        assert_eq!(sigmas.len(), 17);
+        assert_eq!(sigmas[0], 1.0);
+        assert_eq!(*sigmas.last().unwrap(), 0.0);
+        assert!((f64::from(sigmas[1]) - 0.995_850_6).abs() < 1e-5);
+        assert!((f64::from(sigmas[15]) - 0.516_129).abs() < 1e-5);
+
+        let trunc = sampler.truncated(Truncation::InsertSigma(0.6)).unwrap();
+        assert!((trunc.sigmas()[0] - 0.6).abs() < 1e-6);
+        assert_eq!(*trunc.sigmas().last().unwrap(), 0.0);
+        assert!(trunc.sigmas().windows(2).all(|w| w[0] > w[1]));
+    }
+
+    #[test]
+    fn prompt_wrapping_and_4081_to_4096_padding_match_klein_spec() {
+        assert_eq!(padded_text_token_len(0), 80);
+        assert_eq!(padded_text_token_len(1), 80);
+        assert_eq!(padded_text_token_len(80), 80);
+        assert_eq!(padded_text_token_len(81), 160);
+        assert_eq!(padded_text_token_len(4080), 4080);
+        assert_eq!(padded_text_token_len(4081), 4096);
+        assert_eq!(padded_text_token_len(4096), 4096);
+        assert_eq!(padded_text_token_len(5000), 4096);
+
+        let req = flux3_klein_text_encode_request("alpine sunrise", Some(20_480));
+        assert_eq!(req.prompt, "<|im_start|>user\nalpine sunrise<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(req.max_tokens, 4096);
+        assert_eq!(req.pad_multiple, Some(80));
+        assert_eq!(req.max_layer, Some(FLUX3_TEXT_MAX_LAYER));
+        assert_eq!(req.layer_indices, FLUX3_TEXT_LAYERS.iter().map(|&l| l as i32).collect::<Vec<_>>());
+        assert_eq!(req.expected_hidden_dim, Some(20_480));
+        assert!(req.hf_hidden_state_index && req.concat_layers && !req.add_special_tokens && req.parse_special);
+    }
+
+    #[test]
+    fn s4_attention_policy_honors_exact_flash_int8_and_refuses_cudnn_before_ready() {
+        let mut harness = LocalRunHarness::new();
+
+        // 1. Exact profile on INT8 weights disables INT8 attention.
+        let ctx_exact = harness.ctx().unwrap().with_policies(InferenceProfile::Exact, None, QuantPolicy::auto());
+        let d_exact = resolve_dit_attention_decision(&ctx_exact, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
+        assert!(!d_exact.use_int8);
+
+        // 2. Explicit FlashAttention on INT8 weights disables INT8 attention.
+        let ctx_flash = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::FlashAttention), QuantPolicy::auto());
+        let d_flash = resolve_dit_attention_decision(&ctx_flash, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
+        assert!(!d_flash.use_int8);
+
+        // 3. Explicit Int8Mma works independently of weight quantization (even on BF16 weights!).
+        let ctx_int8 = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::Int8Mma), QuantPolicy::auto());
+        let d_int8_bf16 = resolve_dit_attention_decision(&ctx_int8, "flux-3-klein", QuantLane::Bf16, 128, 512).unwrap();
+        assert!(d_int8_bf16.use_int8);
+        assert_eq!(d_int8_bf16.min_seq_len, 128);
+        assert!(d_int8_bf16.exact_layers.is_empty());
+
+        // 4. Default Quality auto on INT8 weights uses INT8 above 2048 tokens with block-0 exact protection.
+        let ctx_qual = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, None, QuantPolicy::auto());
+        let d_qual = resolve_dit_attention_decision(&ctx_qual, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
+        assert!(d_qual.use_int8);
+        assert_eq!(d_qual.exact_layers, vec![0]);
+
+        // 5. Explicit Cudnn is refused loudly BEFORE Ready (cannot be distinguished from FA2 on d=128 MHA).
+        let ctx_cudnn = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::Cudnn), QuantPolicy::auto());
+        assert!(resolve_dit_attention_decision(&ctx_cudnn, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).is_err());
+
+        // 6. Contradictory Exact + Int8Mma is refused loudly BEFORE Ready.
+        let ctx_conflict = harness.ctx().unwrap().with_policies(InferenceProfile::Exact, Some(AttentionBackend::Int8Mma), QuantPolicy::auto());
+        assert!(resolve_dit_attention_decision(&ctx_conflict, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).is_err());
     }
 }
