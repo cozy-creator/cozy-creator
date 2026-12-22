@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
-use tensorfs::ExecLayout;
 use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
 };
 use tensorfs::store::Checkpoint;
+use tensorfs::{ExecLayout, GgmlQuant};
 
+use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
@@ -836,13 +837,13 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
         } => {
             let mut file = File::open(path.as_ref()).map_err(|e| ExecError::Backend {
                 context: ctx.into(),
-                detail: format!("open safetensors shard '{}': {e}", path.display()),
+                detail: format!("open weight shard '{}': {e}", path.display()),
             })?;
             file.seek(SeekFrom::Start(*offset))
                 .map_err(|e| ExecError::Backend {
                     context: ctx.into(),
                     detail: format!(
-                        "seek safetensors shard '{}' to offset {offset}: {e}",
+                        "seek weight shard '{}' to offset {offset}: {e}",
                         path.display()
                     ),
                 })?;
@@ -1098,6 +1099,126 @@ impl CheckpointWeightStore {
             self.prebake_all_if_fit()?;
         }
         Ok(mounted_tensors)
+    }
+
+    /// Mount a standalone GGUF v2/v3 file lazily into `slot`, reading ONLY metadata KVs and the
+    /// tensor directory at mount time and loading exact `FileSlice` tensor payloads on demand.
+    ///
+    /// Supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_K` tensors (failing loudly with a typed
+    /// error on any unfiltered unsupported GGML tensor type) and returns the extracted
+    /// [`GgufMetadata`] (architecture parameters, tokenizer vocab/merges/chat_template).
+    pub fn mount_gguf_file(
+        &self,
+        slot: impl Into<String>,
+        path: impl AsRef<Path>,
+        opts: GgufMountOptions,
+    ) -> AuthorResult<GgufMetadata> {
+        let path = Arc::new(path.as_ref().to_path_buf());
+        let (meta, tensors) = parse_gguf_file(&path)?;
+        self.mount_gguf_parsed(slot.into(), path, meta, tensors, opts)
+    }
+
+    /// Mount a separate `mmproj*.gguf` multimodal vision projector file lazily into `slot`
+    /// (used alongside Qwen3-VL / Qwen3.5 GGUF text models), validating that the file carries
+    /// vision projector metadata (`general.architecture == "clip"` or `clip.*` keys) before
+    /// mutating the store.
+    pub fn mount_gguf_mmproj_file(
+        &self,
+        slot: impl Into<String>,
+        path: impl AsRef<Path>,
+        opts: GgufMountOptions,
+    ) -> AuthorResult<GgufMetadata> {
+        let path = Arc::new(path.as_ref().to_path_buf());
+        let (meta, tensors) = parse_gguf_file(&path)?;
+        let is_mmproj = meta.architecture.eq_ignore_ascii_case("clip")
+            || meta.kv.keys().any(|k| k.starts_with("clip."));
+        if !is_mmproj {
+            return Err(AuthorError::InvalidOp {
+                op: format!(
+                    "CheckpointWeightStore::mount_gguf_mmproj_file('{}')",
+                    path.display()
+                ),
+                detail: format!(
+                    "expected mmproj vision GGUF (general.architecture='clip' or clip.* metadata), got architecture='{}'",
+                    meta.architecture
+                ),
+            });
+        }
+        self.mount_gguf_parsed(slot.into(), path, meta, tensors, opts)
+    }
+
+    fn mount_gguf_parsed(
+        &self,
+        slot: String,
+        path: Arc<PathBuf>,
+        meta: GgufMetadata,
+        tensors: Vec<crate::author::gguf::ParsedGgufTensor>,
+        opts: GgufMountOptions,
+    ) -> AuthorResult<GgufMetadata> {
+        let mut prepared = Vec::with_capacity(tensors.len());
+
+        for t in tensors {
+            if let Some(ref filter) = opts.key_filter
+                && !filter(&t.name)
+            {
+                continue;
+            }
+            let mut logical_keys = vec![t.name.clone()];
+            if let Some(ref mapper) = opts.key_map
+                && let Some(mapped) = mapper(&t.name)
+                && !logical_keys.contains(&mapped)
+            {
+                logical_keys.push(mapped);
+            }
+            if let Some(ref filter) = opts.key_filter {
+                logical_keys.retain(|k| filter(k));
+                if logical_keys.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(ref prefix) = opts.key_prefix {
+                for key in &mut logical_keys {
+                    *key = format!("{prefix}{key}");
+                }
+            }
+            let encoding = t.encoding.ok_or_else(|| AuthorError::InvalidOp {
+                op: format!("CheckpointWeightStore::mount_gguf_file('{}')", path.display()),
+                detail: format!(
+                    "tensor '{}': unsupported GGML type {} ({}); supported GGUF encodings are F32, F16, BF16, Q8_0, and Q4_K",
+                    t.name, t.ggml_type_name, t.ggml_type
+                ),
+            })?;
+            let entry = WeightEntry {
+                meta: WeightMeta::new(t.byte_len as u64, encoding).with_shape(t.shape),
+                source: EntrySource::FileSlice {
+                    path: Arc::clone(&path),
+                    offset: t.file_offset,
+                    length: t.byte_len,
+                },
+                encoded_meta: None,
+            };
+            for (idx, logical) in logical_keys.into_iter().enumerate() {
+                prepared.push((logical, entry.clone(), idx == 0));
+            }
+        }
+
+        let (has_adapters, cache) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.slots.insert(slot.clone());
+            for (key, entry, overwrite) in prepared {
+                let k = (slot.clone(), key);
+                if overwrite || !st.entries.contains_key(&k) {
+                    st.entries.insert(k, entry);
+                }
+            }
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
+        };
+        cache.invalidate_source(self.source_id);
+        if has_adapters {
+            self.prebake_all_if_fit()?;
+        }
+        Ok(meta)
     }
 
     /// Return a histogram of registered [`WeightEncoding`]s for `slot` (host diagnostics only).
@@ -2001,7 +2122,11 @@ impl WeightByteSource for CheckpointWeightStore {
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
         matches!(
             encoding,
-            WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+            WeightEncoding::Int8
+                | WeightEncoding::Fp8
+                | WeightEncoding::NvFp4
+                | WeightEncoding::GgmlQ8_0
+                | WeightEncoding::GgmlQ4K
         )
     }
 
@@ -2522,40 +2647,77 @@ fn build_checkpoint_entry(
                 op: format!("CheckpointWeightStore::mount('{}')", t.key),
                 detail,
             };
-            let (w_enc, allowed): (_, &[&str]) =
-                match ExecLayout::validate_canonical(t).map_err(|e| refuse(e.to_string()))? {
-                    ExecLayout::Int8ConvRot => {
-                        if encoding
-                            .params
-                            .get("rotation_size")
-                            .and_then(CozyValue::as_u64)
-                            != Some(INT8_ROTATION)
-                        {
-                            return Err(refuse(format!(
-                                "int8.convrot requires rotation_size={INT8_ROTATION}"
-                            )));
-                        }
-                        (WeightEncoding::Int8, &["weight", "scale"])
-                    }
-                    ExecLayout::Fp8Rowwise => {
-                        if t.part("weight")
-                            .is_none_or(|p| p.dtype != CozyDtype::F8_E4M3)
-                        {
-                            return Err(refuse("fp8.rowwise requires F8_E4M3 weights".into()));
-                        }
-                        (WeightEncoding::Fp8, &["weight", "scale"])
-                    }
-                    ExecLayout::Nvfp4 => (
-                        WeightEncoding::NvFp4,
-                        &["weight", "scale", "scale_2", "input_scale"],
-                    ),
+            let layout = ExecLayout::validate_canonical(t).map_err(|e| refuse(e.to_string()))?;
+            if let ExecLayout::Ggml(quant) = layout {
+                let w_enc = match quant {
+                    GgmlQuant::Q8_0 => WeightEncoding::GgmlQ8_0,
+                    GgmlQuant::Q4K => WeightEncoding::GgmlQ4K,
                     other => {
                         return Err(refuse(format!(
-                            "encoded layout {other:?} ({}) has no native exec kernel",
+                            "encoded layout Ggml({other:?}) ({}) has no native exec kernel",
                             encoding.scheme
                         )));
                     }
                 };
+                let blocks = t
+                    .part("blocks")
+                    .ok_or_else(|| refuse(format!("{w_enc} missing required 'blocks' part")))?;
+                let encoded_meta = EncodedWeightMeta {
+                    scheme: encoding.scheme.clone(),
+                    params: encoding.params.clone(),
+                    parts: parts
+                        .iter()
+                        .map(|p| EncodedWeightPart {
+                            role: p.role.clone(),
+                            dtype: p.dtype.to_string(),
+                            shape: p.shape.clone(),
+                            length: p.length,
+                        })
+                        .collect(),
+                };
+                let main = WeightEntry {
+                    meta: WeightMeta::new(blocks.length, w_enc).with_shape(shape),
+                    source: EntrySource::RawLocation {
+                        checkpoint: Arc::clone(ck),
+                        location: blocks.at(),
+                    },
+                    encoded_meta: Some(encoded_meta),
+                };
+                return Ok(Some((main, Vec::new())));
+            }
+            let (w_enc, allowed): (_, &[&str]) = match layout {
+                ExecLayout::Int8ConvRot => {
+                    if encoding
+                        .params
+                        .get("rotation_size")
+                        .and_then(CozyValue::as_u64)
+                        != Some(INT8_ROTATION)
+                    {
+                        return Err(refuse(format!(
+                            "int8.convrot requires rotation_size={INT8_ROTATION}"
+                        )));
+                    }
+                    (WeightEncoding::Int8, &["weight", "scale"])
+                }
+                ExecLayout::Fp8Rowwise => {
+                    if t.part("weight")
+                        .is_none_or(|p| p.dtype != CozyDtype::F8_E4M3)
+                    {
+                        return Err(refuse("fp8.rowwise requires F8_E4M3 weights".into()));
+                    }
+                    (WeightEncoding::Fp8, &["weight", "scale"])
+                }
+                ExecLayout::Nvfp4 => (
+                    WeightEncoding::NvFp4,
+                    &["weight", "scale", "scale_2", "input_scale"],
+                ),
+                other => {
+                    return Err(refuse(format!(
+                        "encoded layout {other:?} ({}) has no native exec kernel",
+                        encoding.scheme
+                    )));
+                }
+            };
             if let Some(extra) = parts.iter().find(|p| !allowed.contains(&p.role.as_str())) {
                 return Err(refuse(format!("{w_enc} part '{}' unsupported", extra.role)));
             }
@@ -3785,5 +3947,99 @@ mod tests {
         assert!(store_headless.contains("text_encoder", "output_norm.weight"));
         assert!(!store_headless.contains("text_encoder", "output.weight"));
         assert!(!store_headless.contains("text_encoder", "lm_head.weight"));
+    }
+
+    #[test]
+    fn checkpoint_mount_accepts_tensorfs_ggml_q8_0_and_q4_k_with_hf_aliases() {
+        use tensorfs::format::{
+            ALIGN, Body as TBody, Component, Encoding, Header, Part, Tensor as TTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let mut raw_chunk = vec![0u8; 64 * 1024];
+        // Q8_0 [4, 32] => 4 * 34 = 136 bytes at offset 0.
+        for (i, b) in raw_chunk[..136].iter_mut().enumerate() {
+            *b = ((i * 5 + 1) % 251) as u8;
+        }
+        // Q4_K [2, 256] => 2 * 144 = 288 bytes at offset ALIGN.
+        for (i, b) in raw_chunk[ALIGN as usize..ALIGN as usize + 288]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = ((i * 11 + 7) % 251) as u8;
+        }
+        let chunk_ref = store.put_bytes(&raw_chunk).unwrap();
+
+        let comp = Component {
+            name: "text_encoder".into(),
+            tensors: vec![
+                TTensor {
+                    key: "model.embed_tokens.weight".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![4, 32],
+                    body: TBody::Encoded {
+                        encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: CozyDtype::U8,
+                            shape: vec![4, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 136,
+                        }],
+                    },
+                },
+                TTensor {
+                    key: "model.layers.0.mlp.gate_proj.weight".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![2, 256],
+                    body: TBody::Encoded {
+                        encoding: Encoding::ggml(GgmlQuant::Q4K),
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: CozyDtype::U8,
+                            shape: vec![2, 1, 144],
+                            chunk: 0,
+                            offset: ALIGN,
+                            length: 288,
+                        }],
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint(&href).unwrap());
+
+        let ws = CheckpointWeightStore::new();
+        ws.mount(
+            CheckpointMount::new("te", ck, "text_encoder")
+                .with_hf_llm_aliases()
+                .without_lm_head(),
+        )
+        .unwrap();
+
+        assert!(ws.serves_packed_encoding(WeightEncoding::GgmlQ8_0));
+        assert!(ws.serves_packed_encoding(WeightEncoding::GgmlQ4K));
+
+        let emb = ws.resolve("te", "token_embd.weight").unwrap();
+        assert_eq!(emb.encoding, WeightEncoding::GgmlQ8_0);
+        assert_eq!(emb.shape.as_deref(), Some(&[4, 32][..]));
+        assert_eq!(emb.bytes, 136);
+        assert_eq!(
+            ws.load_weight_bytes("te", "token_embd.weight").unwrap(),
+            raw_chunk[..136]
+        );
+
+        let gate = ws.resolve("te", "blk.0.ffn_gate.weight").unwrap();
+        assert_eq!(gate.encoding, WeightEncoding::GgmlQ4K);
+        assert_eq!(gate.shape.as_deref(), Some(&[2, 256][..]));
+        assert_eq!(gate.bytes, 288);
+        assert_eq!(
+            ws.load_weight_bytes("te", "blk.0.ffn_gate.weight").unwrap(),
+            raw_chunk[ALIGN as usize..ALIGN as usize + 288]
+        );
     }
 }

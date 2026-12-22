@@ -315,6 +315,12 @@ impl WeightEncoding {
         matches!(self, Self::Bf16 | Self::F16 | Self::F32)
     }
 
+    /// Native GGML block-quantized encoding (`ggml_q8_0` or `ggml_q4k`).
+    #[inline]
+    pub const fn is_ggml(self) -> bool {
+        matches!(self, Self::GgmlQ8_0 | Self::GgmlQ4K)
+    }
+
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
     /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
@@ -369,6 +375,11 @@ impl WeightEncoding {
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.
 pub const QUANT_PART_ALIGN: u64 = 256;
 
+/// Zeroed trailing byte padding reserved after GGML block-quantized weight buffers on CUDA so
+/// `ggml-cuda` `mmq` / `mmvq` kernels (`MATRIX_ROW_PADDING = 512`) never read unmapped pages or
+/// uninitialized NaNs past rows whose width is not divisible by 512.
+pub const GGML_WEIGHT_TAIL_BYTES: u64 = 512;
+
 /// One part of a quantized weight in its device buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuantPart {
@@ -406,6 +417,9 @@ pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
     for w in weights {
         cursor = cursor.checked_next_multiple_of(QUANT_PART_ALIGN)?;
         cursor = cursor.checked_add(w.bytes)?;
+        if w.encoding.is_ggml() {
+            cursor = cursor.checked_add(GGML_WEIGHT_TAIL_BYTES)?;
+        }
     }
     Some(cursor)
 }
