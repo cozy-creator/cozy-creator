@@ -506,34 +506,6 @@ pub fn evaluate_native_te_eligibility_with_qualified(
             "CUDA ggml-cuda kernel ops unavailable in active Strassen sidecar".into(),
         );
     }
-    // Standalone `.gguf` execution awaits `cr-445` GGUF-Native-Exec merge into `rc/0.30.0`.
-    if source.kind() == NativeTeSourceKind::GgufFile {
-        return match source.inspect_arch() {
-            Ok(arch) if !is_native_te_candidate_arch(arch) => unavailable(
-                R::UnsupportedArchitecture,
-                format!(
-                    "architecture `{}` is not supported as a native text encoder",
-                    arch.as_str()
-                ),
-            ),
-            Ok(arch) if !qualified_arches.contains(&arch) => unavailable(
-                R::ParityUnverified,
-                format!(
-                    "architecture `{}` native TE gated off pending real-GPU per-layer parity verification (cr-445)",
-                    arch.as_str()
-                ),
-            ),
-            Ok(arch) => unavailable(
-                R::UnsupportedCheckpointFormat,
-                format!(
-                    "standalone GGUF (`{}`) awaits cr-445 GGUF-Native-Exec merge",
-                    arch.as_str()
-                ),
-            ),
-            Err(Error::Unsupported(detail)) => unavailable(R::UnsupportedCheckpointFormat, detail),
-            Err(err) => unavailable(R::NativeLoadUnsupported, err.to_string()),
-        };
-    }
     match source.inspect_arch() {
         Ok(arch) if is_native_te_candidate_arch(arch) && qualified_arches.contains(&arch) => {
             NativeTeEligibility::Eligible {
@@ -2761,7 +2733,32 @@ mod tests {
         assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen4Exp));
         assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen35Moe));
 
-        // 5. GGUF header inspection cleanly detects qualified vs unsupported architectures.
+        // 5. Standalone GGUF files: qualified Qwen3/Qwen3-VL/Qwen3.5 are Eligible when CUDA ggml
+        //    ops are available, refused when ggml ops are absent, and unqualified Gemma4 stays refused.
+        let gguf_qwen3 = dir.path().join("qwen3.gguf");
+        write_minimal_gguf_header(&gguf_qwen3, "qwen3");
+        let gguf_qwen3_src = ResolvedNativeTeSource::GgufFile {
+            path: gguf_qwen3,
+            fingerprint: "fp-gguf-q3".into(),
+        };
+        assert_eq!(
+            evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_qwen3_src)),
+            NativeTeEligibility::Eligible {
+                arch: DetectedTeArch::Qwen3,
+                source: NativeTeSourceKind::GgufFile,
+            }
+        );
+        assert_eq!(
+            reason(evaluate_native_te_eligibility_with_env(
+                true,
+                false,
+                true,
+                false,
+                Some(&gguf_qwen3_src),
+            )),
+            Some(R::CudaGgmlOpsUnavailable)
+        );
+
         let gguf_gemma4 = dir.path().join("gemma4.gguf");
         write_minimal_gguf_header(&gguf_gemma4, "gemma4");
         let gguf_src = ResolvedNativeTeSource::GgufFile {
@@ -2770,8 +2767,8 @@ mod tests {
         };
         assert_eq!(gguf_src.inspect_arch().unwrap(), DetectedTeArch::Gemma4);
         assert_eq!(
-            reason(evaluate_native_te_eligibility_with_env(true, false, true, false, Some(&gguf_src))),
-            Some(R::CudaGgmlOpsUnavailable)
+            reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_src))),
+            Some(R::ParityUnverified)
         );
         let binding = TeBinding {
             snapshot: gguf_gemma4,

@@ -8,26 +8,26 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::File;
-use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value as Json;
-use strassen::author::{CheckpointMount, CheckpointWeightStore, is_lm_head_key};
+use strassen::author::{
+    CheckpointMount, CheckpointWeightStore, GgufMetadata, GgufMountOptions, GgufValue,
+    WeightResolver, is_lm_head_key,
+};
 use strassen::prelude::Lm;
 use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
 use strassen::{Error, Result};
 use strassen_llm::qwen3::{self, Qwen3Config};
 use strassen_llm::qwen3_5::{self, Qwen35Config};
-use strassen_llm::qwen3_vl::{self, Qwen3VlConfig, Qwen3VlVisionConfig};
-use tensorfs::ExecLayout;
+use strassen_llm::qwen3_vl::{
+    self, DEFAULT_IMAGE_PAD_ID, DEFAULT_VIDEO_PAD_ID, DEFAULT_VIDEO_SAMPLE_FPS,
+    DEFAULT_VISION_END_ID, DEFAULT_VISION_START_ID, Qwen3VlConfig, Qwen3VlVisionConfig,
+};
 use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype, config_json};
 use tensorfs::store::Checkpoint;
-
-const GGUF_MAGIC: &[u8; 4] = b"GGUF";
-const GGUF_MAX_STR_BYTES: usize = 16 * 1024 * 1024;
-const GGUF_MAX_ARRAY_LEN: u64 = 4 << 20;
+use tensorfs::{ExecLayout, GgmlQuant};
 
 /// Real-GPU-qualified native `strassen-llm` text-encoder architectures (`cr-445`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,10 +332,13 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent) -> Result<()> 
                     ))
                 })?;
                 match layout {
-                    ExecLayout::Int8ConvRot | ExecLayout::Fp8Rowwise | ExecLayout::Nvfp4 => {}
+                    ExecLayout::Int8ConvRot
+                    | ExecLayout::Fp8Rowwise
+                    | ExecLayout::Nvfp4
+                    | ExecLayout::Ggml(GgmlQuant::Q8_0 | GgmlQuant::Q4K) => {}
                     other => {
                         return Err(Error::Unsupported(format!(
-                            "cozytensors tensor '{}' uses encoded layout {:?} ({}) which has no native strassen-llm exec kernel yet",
+                            "cozytensors tensor '{}' uses encoded layout {:?} ({}) which has no native strassen-llm exec kernel",
                             t.key, other, encoding.scheme
                         )));
                     }
@@ -422,10 +425,18 @@ pub fn inspect_cozytensors_te_arch(
 
 /// Metadata-only architecture probe for a standalone `.gguf` file (zero tensor I/O / zero GPU).
 pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<DetectedTeArch> {
-    let arch_str = read_gguf_architecture_kv(gguf_path)?;
-    DetectedTeArch::from_tag(&arch_str).ok_or_else(|| {
+    let meta = GgufMetadata::from_file(gguf_path)
+        .map_err(|e| Error::Unsupported(format!("inspect GGUF '{}': {e}", gguf_path.display())))?;
+    if meta.architecture.trim().is_empty() {
+        return Err(Error::Unsupported(format!(
+            "GGUF '{}' metadata missing `general.architecture`",
+            gguf_path.display()
+        )));
+    }
+    DetectedTeArch::from_tag(&meta.architecture).ok_or_else(|| {
         Error::Unsupported(format!(
-            "GGUF architecture {arch_str:?} is not supported by native strassen-llm text encoder"
+            "GGUF architecture {:?} is not supported by native strassen-llm text encoder",
+            meta.architecture
         ))
     })
 }
@@ -984,157 +995,302 @@ pub fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<std::path::PathBuf> 
     candidates.into_iter().next()
 }
 
-/// Mount a standalone `.gguf` (+ optional `mmproj*.gguf`) text-encoder file into `store`.
-///
-/// Native `.gguf` lazy mounting + CUDA `Q8_0`/`Q4_K` kernel dispatch lands via `cr-445`
-/// GGUF-Native-Exec; until merged on this branch, standalone `.gguf` mounts refuse honestly
-/// with [`Error::Unsupported`].
+fn build_qwen3vl_vision_config_from_mmproj(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    mm_meta: &GgufMetadata,
+    text_hidden_size: usize,
+) -> Result<Qwen3VlVisionConfig> {
+    let req_usize = |key: &str| -> Result<usize> {
+        mm_meta
+            .get(key)
+            .and_then(GgufValue::as_usize)
+            .ok_or_else(|| Error::Weights(format!("mmproj GGUF missing `{key}`")))
+    };
+    let depth = req_usize("clip.vision.block_count")?;
+    let hidden_size = req_usize("clip.vision.embedding_length")?;
+    let out_hidden_size = mm_meta
+        .get("clip.vision.projection_dim")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(text_hidden_size);
+    let num_heads = req_usize("clip.vision.attention.head_count")?;
+    let intermediate_size = req_usize("clip.vision.feed_forward_length")?;
+    let patch_size = mm_meta
+        .get("clip.vision.patch_size")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(16);
+    let spatial_merge_size = mm_meta
+        .get("clip.vision.spatial_merge_size")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(2);
+    let layer_norm_eps = mm_meta
+        .get("clip.vision.attention.layer_norm_epsilon")
+        .and_then(GgufValue::as_f32)
+        .unwrap_or(1e-6);
+
+    let num_position_embeddings = store
+        .resolve(slot, "v.position_embd.weight")
+        .ok()
+        .and_then(|m| m.shape.as_deref().and_then(|s| s.first().copied()))
+        .unwrap_or(2304);
+
+    let mut deepstack_visual_indexes: Vec<usize> = Vec::new();
+    for i in 0..depth {
+        if store.contains(slot, &format!("v.deepstack.{i}.fc1.weight"))
+            || store.contains(slot, &format!("v.deepstack.{i}.norm.weight"))
+        {
+            deepstack_visual_indexes.push(i);
+        }
+    }
+
+    let parse_rgb3 = |key: &str, fallback: [f32; 3]| -> [f32; 3] {
+        mm_meta
+            .get(key)
+            .and_then(GgufValue::as_f32_slice)
+            .filter(|s| s.len() == 3)
+            .map(|s| [s[0], s[1], s[2]])
+            .unwrap_or(fallback)
+    };
+    let image_mean = parse_rgb3("clip.vision.image_mean", [0.5, 0.5, 0.5]);
+    let image_std = parse_rgb3("clip.vision.image_std", [0.5, 0.5, 0.5]);
+    let min_pixels = mm_meta
+        .get("clip.vision.image_min_pixels")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(65_536);
+    let max_pixels = mm_meta
+        .get("clip.vision.image_max_pixels")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(16_777_216)
+        .max(min_pixels);
+    let use_gelu_erf = mm_meta
+        .get("clip.use_gelu")
+        .and_then(GgufValue::as_bool)
+        .unwrap_or(false);
+
+    let cfg = Qwen3VlVisionConfig {
+        in_channels: 3,
+        patch_size,
+        temporal_patch_size: 2,
+        spatial_merge_size,
+        hidden_size,
+        out_hidden_size,
+        depth,
+        num_heads,
+        intermediate_size,
+        num_position_embeddings,
+        layer_norm_eps,
+        rope_theta: 10_000.0,
+        rope_sections: None,
+        deepstack_visual_indexes,
+        min_pixels,
+        max_pixels,
+        image_mean,
+        image_std,
+        vision_start_token_id: DEFAULT_VISION_START_ID,
+        vision_end_token_id: DEFAULT_VISION_END_ID,
+        image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
+        video_pad_token_id: DEFAULT_VIDEO_PAD_ID,
+        video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+        use_gelu_erf,
+        has_pre_ln: store.contains(slot, "v.pre_ln.weight"),
+        has_post_ln: store.contains(slot, "v.post_ln.weight"),
+    };
+    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
+    Ok(cfg)
+}
+
+/// Mount a standalone `.gguf` (+ optional sibling `mmproj*.gguf`) text-encoder file lazily into
+/// `store` under `slot` (`F32`/`F16`/`BF16`/`Q8_0`/`Q4_K`), resolving typed `strassen-llm` slot
+/// config and tokenizer (`tokenizer.json` or embedded GGUF metadata) (`cr-445`).
 pub fn mount_gguf_llm_into_store(
-    _store: &CheckpointWeightStore,
-    _slot: &str,
+    store: &CheckpointWeightStore,
+    slot: &str,
     gguf_path: &Path,
-    _mmproj_path: Option<&Path>,
-    _headless: bool,
+    mmproj_path: Option<&Path>,
+    headless: bool,
 ) -> Result<MountedNativeLlm> {
-    let arch = inspect_gguf_te_arch(gguf_path)?;
-    Err(Error::Unsupported(format!(
-        "standalone GGUF '{}' (arch={}) requires native GGUF weight mounting from cr-445 GGUF-Native-Exec",
-        gguf_path.display(),
-        arch.as_str()
-    )))
-}
+    let mut opts = GgufMountOptions::new().with_hf_llm_aliases();
+    if headless {
+        opts = opts.without_lm_head();
+    }
+    let meta = store
+        .mount_gguf_file(slot, gguf_path, opts)
+        .map_err(|e| Error::Unsupported(format!("mount GGUF '{}': {e}", gguf_path.display())))?;
 
-// ============================================================================
-// Lightweight Metadata-Only GGUF Architecture Header Probe (Zero Tensor I/O)
-// ============================================================================
-
-fn read_u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_u64_le<R: Read>(r: &mut R) -> io::Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_gguf_string<R: Read>(r: &mut R) -> io::Result<String> {
-    let len = usize::try_from(read_u64_le(r)?).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "GGUF string length overflows usize")
+    let detected = DetectedTeArch::from_tag(&meta.architecture).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "GGUF architecture {:?} is not supported by native strassen-llm text encoder",
+            meta.architecture
+        ))
     })?;
-    if len > GGUF_MAX_STR_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("GGUF string length {len} exceeds cap"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
+    let arch = detected.to_native_llm().ok_or_else(|| {
+        Error::Unsupported(format!(
+            "architecture `{}` is not natively supported by strassen-llm",
+            detected.as_str()
+        ))
+    })?;
 
-fn skip_gguf_bytes<R: Read>(r: &mut R, n: u64) -> io::Result<()> {
-    let mut limited = r.take(n);
-    let copied = io::copy(&mut limited, &mut io::sink())?;
-    if copied != n {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected EOF while skipping GGUF metadata value",
-        ));
-    }
-    Ok(())
-}
+    // Optional sibling `mmproj*.gguf` vision projector for multimodal Qwen3-VL.
+    let mm_meta = if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
+        Some(
+            store
+                .mount_gguf_mmproj_file(slot, mp, GgufMountOptions::new())
+                .map_err(|e| {
+                    Error::Weights(format!("mount mmproj GGUF '{}': {e}", mp.display()))
+                })?,
+        )
+    } else {
+        None
+    };
 
-fn skip_gguf_val<R: Read>(r: &mut R, vtype: u32, depth: u32) -> io::Result<()> {
-    if depth > 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GGUF metadata nesting depth exceeded",
-        ));
-    }
-    match vtype {
-        0 | 1 | 7 => skip_gguf_bytes(r, 1),
-        2 | 3 => skip_gguf_bytes(r, 2),
-        4 | 5 | 6 => skip_gguf_bytes(r, 4),
-        10 | 11 | 12 => skip_gguf_bytes(r, 8),
-        8 => {
-            let len = read_u64_le(r)?;
-            if len > GGUF_MAX_STR_BYTES as u64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "GGUF string value exceeds cap",
-                ));
-            }
-            skip_gguf_bytes(r, len)
-        }
-        9 => {
-            let elem_type = read_u32_le(r)?;
-            let count = read_u64_le(r)?;
-            if count > GGUF_MAX_ARRAY_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "GGUF array length exceeds cap",
-                ));
-            }
-            let fixed = match elem_type {
-                0 | 1 | 7 => Some(1u64),
-                2 | 3 => Some(2u64),
-                4 | 5 | 6 => Some(4u64),
-                10 | 11 | 12 => Some(8u64),
-                _ => None,
-            };
-            if let Some(sz) = fixed {
-                let bytes = count.checked_mul(sz).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "GGUF array byte size overflow")
-                })?;
-                skip_gguf_bytes(r, bytes)
-            } else {
-                for _ in 0..count {
-                    skip_gguf_val(r, elem_type, depth + 1)?;
+    // Synthesize HF-compatible config JSON from GGUF metadata (plus sibling config.json if present).
+    let sibling_cfg_bytes = gguf_path
+        .parent()
+        .map(|p| p.join("config.json"))
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(&p).ok());
+    let hf_cfg_bytes = match sibling_cfg_bytes {
+        Some(b) => b,
+        None => {
+            let mut val: Json = serde_json::from_slice(
+                &meta
+                    .to_hf_config_json()
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(format!("parse synthesized GGUF config json: {e}")))?;
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(sections) = meta.rope_dimension_sections() {
+                    obj.insert(
+                        "rope_scaling".into(),
+                        serde_json::json!({ "mrope_section": sections }),
+                    );
                 }
-                Ok(())
+                if let Some(v) = meta.arch_get("full_attention_interval").and_then(GgufValue::as_u64) {
+                    obj.insert("full_attention_interval".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.conv_kernel").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_conv_kernel_dim".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.group_count").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_num_key_heads".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.time_step_rank").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_num_value_heads".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.state_size").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_key_head_dim".into(), Json::from(v));
+                }
+                if let Some(rot_dim) = meta.arch_get("rope.dimension_count").and_then(GgufValue::as_u64)
+                    && let Some(hd) = meta.key_length
+                    && hd > 0
+                {
+                    obj.insert(
+                        "partial_rotary_factor".into(),
+                        Json::from((rot_dim as f64) / (hd as f64)),
+                    );
+                }
             }
+            serde_json::to_vec(&val)
+                .map_err(|e| Error::Config(format!("serialize GGUF config json: {e}")))?
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unknown GGUF value type {other}"),
-        )),
-    }
-}
+    };
 
-fn read_gguf_architecture_kv(path: &Path) -> Result<String> {
-    let file = File::open(path).map_err(Error::Io)?;
-    let mut r = BufReader::new(file);
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(Error::Io)?;
-    if &magic != GGUF_MAGIC {
-        return Err(Error::Unsupported(format!(
-            "file '{}' is not a valid GGUF file (bad magic)",
-            path.display()
-        )));
-    }
-    let version = read_u32_le(&mut r).map_err(Error::Io)?;
-    if !(2..=3).contains(&version) {
-        return Err(Error::Unsupported(format!(
-            "unsupported GGUF version {version} in '{}'",
-            path.display()
-        )));
-    }
-    let _tensor_count = read_u64_le(&mut r).map_err(Error::Io)?;
-    let kv_count = read_u64_le(&mut r).map_err(Error::Io)?;
-    for _ in 0..kv_count {
-        let key = read_gguf_string(&mut r).map_err(Error::Io)?;
-        let vtype = read_u32_le(&mut r).map_err(Error::Io)?;
-        if key == "general.architecture" && vtype == 8 {
-            let val = read_gguf_string(&mut r).map_err(Error::Io)?;
-            return Ok(val);
+    let (config_json, declared_layers, retained_layers, hidden_size, has_vision) = match arch {
+        NativeLlmArch::Qwen3 => {
+            let mut cfg = Qwen3Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.layers = retained;
+            if store.contains(slot, "blk.0.attn_qkv.weight")
+                && !store.contains(slot, "blk.0.attn_q.weight")
+            {
+                cfg.fused_qkv = true;
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3Config: {e}")))?;
+            (json, declared, retained, hidden, false)
         }
-        skip_gguf_val(&mut r, vtype, 0).map_err(Error::Io)?;
+        NativeLlmArch::Qwen3Vl => {
+            let mut cfg = Qwen3VlConfig::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.layers = retained;
+            if let Some(sections) = meta.rope_dimension_sections() {
+                let mut arr = [0i32; 4];
+                for (i, &s) in sections.iter().take(4).enumerate() {
+                    arr[i] = s;
+                }
+                cfg.mrope_sections = arr;
+            }
+            if cfg.vision.is_none()
+                && let Some(ref mm) = mm_meta
+            {
+                let vcfg = build_qwen3vl_vision_config_from_mmproj(
+                    store,
+                    slot,
+                    mm,
+                    cfg.hidden_size,
+                )?;
+                cfg.deepstack_layers = vcfg.deepstack_visual_indexes.len();
+                cfg.vision = Some(vcfg);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3VlConfig: {e}")))?;
+            (json, declared, retained, hidden, has_vis)
+        }
+        NativeLlmArch::Qwen35 => {
+            let mut cfg = Qwen35Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            // GGUF Qwen3.5 RMSNorm weights already fold `+1.0`.
+            cfg.zero_centered_rmsnorm = false;
+            let declared = cfg.trunk_layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.trunk_layers = retained;
+            if cfg.layer_is_recurrent.len() > retained {
+                cfg.layer_is_recurrent.truncate(retained);
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
+            (json, declared, retained, hidden, false)
+        }
+    };
+
+    // Load tokenizer: prefer sibling `tokenizer.json` (+ `tokenizer_config.json`), fallback to
+    // embedded GGUF vocabulary & merges via `GgufMetadata::build_tokenizer()`.
+    let tokenizer = if let Some(parent) = gguf_path.parent()
+        && parent.join("tokenizer.json").is_file()
+    {
+        Tokenizer::from_hf_dir(parent)?
+    } else {
+        meta.build_tokenizer()
+            .map_err(|e| Error::Unsupported(format!("GGUF tokenizer load: {e}")))?
+    };
+
+    let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
+        approx_weight_bytes = approx_weight_bytes
+            .saturating_add(std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0));
     }
-    Err(Error::Unsupported(format!(
-        "GGUF '{}' metadata missing `general.architecture`",
-        path.display()
-    )))
+
+    Ok(MountedNativeLlm {
+        arch,
+        model: arch.model(),
+        config_json,
+        tokenizer,
+        declared_layers,
+        retained_layers,
+        hidden_size,
+        has_vision,
+        has_output_norm: store.contains(slot, "output_norm.weight"),
+        uses_gguf_keys: true,
+        approx_weight_bytes,
+    })
 }
