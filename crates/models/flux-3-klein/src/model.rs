@@ -167,15 +167,33 @@ fn run_joint_blocks_and_head<'g>(
     ops.linear("proj_out", ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?, cfg.out_channels)
 }
 
+/// Pre-project `[S, joint_attention_dim]` text encoder hidden states once via `context_embedder`
+/// (`[S, dim]`) so multi-step distilled (`flow_map`) denoising does not re-read 126 MB of
+/// `context_embedder` weights on every step.
+pub fn flux3_klein_project_text<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, text_embeds: Value<'g>,
+) -> Result<Value<'g>> {
+    ops.linear("context_embedder", normalize_text_2d(ops, text_embeds)?, cfg.dim)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn flux3_klein_forward<'g>(
     ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, text_embeds: Value<'g>,
     t_sin: Value<'g>, t_zero_sin: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
     t_target_sin: Option<Value<'g>>, ref_latents: Option<Value<'g>>, use_int8_attn: bool,
 ) -> Result<Value<'g>> {
+    let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
+    flux3_klein_forward_preprojected(ops, cfg, latent, txt_in, t_sin, t_zero_sin, cos_joint, sin_joint, t_target_sin, ref_latents, use_int8_attn)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_forward_preprojected<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, txt_in: Value<'g>,
+    t_sin: Value<'g>, t_zero_sin: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
+    t_target_sin: Option<Value<'g>>, ref_latents: Option<Value<'g>>, use_int8_attn: bool,
+) -> Result<Value<'g>> {
     let d = cfg.dim;
-    let text_embeds = normalize_text_2d(ops, text_embeds)?;
-    let (img_tokens, txt_tokens) = (ops.shape(latent)?[0], ops.shape(text_embeds)?[0]);
+    let (img_tokens, txt_tokens) = (ops.shape(latent)?[0], ops.shape(txt_in)?[0]);
 
     let img_act = embed_timestep(ops, t_sin, t_target_sin, d)?;
     let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
@@ -186,7 +204,6 @@ pub fn flux3_klein_forward<'g>(
     let cond_act = embed_timestep(ops, t_zero_sin, t_target_sin, d)?;
     let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
     let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let txt_in = ops.linear("context_embedder", text_embeds, d)?;
 
     let ref_pre = match ref_latents {
         Some(rl) => Some((

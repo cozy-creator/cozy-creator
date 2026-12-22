@@ -552,6 +552,10 @@ struct CudaExecState {
     /// graph inputs before CUDA Graph replay (`cr-445`).
     scalar_staging: Option<PinnedHostBuf>,
     scalar_staging_cursor: usize,
+    /// Persistent 64 KiB pinned host staging buffer for zero-sync async H2D of small `<= 4 KiB`
+    /// imported tensors (e.g. per-step timestep embeddings), reset only after `sync_compute()`.
+    import_staging: Option<PinnedHostBuf>,
+    import_staging_cursor: usize,
     /// Per-run direct CUDA VAs for `ExecInput::DeviceDirect` inputs (unaliased persistent KV).
     direct_device_input_ptrs: BTreeMap<ValId, CuDevicePtr>,
     /// Dedicated non-arena scratch buffer for quantized INT8/FP8 activations (`q`, `scales`),
@@ -587,6 +591,8 @@ impl CudaExecState {
             pending_act_prologue: std::sync::Mutex::new(None),
             scalar_staging: None,
             scalar_staging_cursor: 0,
+            import_staging: None,
+            import_staging_cursor: 0,
             direct_device_input_ptrs: BTreeMap::new(),
             quant_act_scratch: None,
             cached_quant_act: None,
@@ -853,6 +859,7 @@ impl LiveExecBackend {
                     state.prepared_outputs.clear();
                     state.direct_device_input_ptrs.clear();
                     state.scalar_staging_cursor = 0;
+                    state.import_staging_cursor = 0;
                     state.cached_quant_act = None;
                     state.alloc_witness = None;
                 }
@@ -1077,6 +1084,9 @@ impl LiveExecBackend {
         if self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
+            if let Some(state) = self.cuda_state.as_mut() {
+                state.import_staging_cursor = 0;
+            }
         }
         let next_gen = self.tensor_store.invalidate_generation();
         self.sync_tensor_store_stats();
@@ -2780,11 +2790,15 @@ impl LiveExecBackend {
                             if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
                             if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
                         }
+                        let shift_segs = opt.segmented_broadcast.get(&node.inputs[1]).map(Vec::as_slice);
+                        let scale_segs = opt.segmented_broadcast.get(&node.inputs[2]).map(Vec::as_slice);
                         self.exec_fused_modulate_int8_quant(
                             node,
                             target_val,
                             &input_descs,
                             &resolved_inputs,
+                            shift_segs,
+                            scale_segs,
                         )?;
                         fused_prologues += 1;
                         continue;
@@ -2838,6 +2852,29 @@ impl LiveExecBackend {
                             if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
                         }
                         fused_prologues += 1;
+                        continue;
+                    }
+
+                    // Fused path 4b: Segmented `GateResidual(Linear)` reading `[1, D]` per-segment
+                    // gates directly from L1 cache without materializing `[S, D]` Expand+Concat.
+                    if matches!(node.op, OpKind::GateResidual { mode: GateMode::Linear })
+                        && input_descs.len() >= 3
+                        && input_descs[0].dtype == DType::Bf16
+                        && input_descs[2].dtype == DType::Bf16
+                        && let Some(gate_segs) = opt.segmented_broadcast.get(&node.inputs[2])
+                    {
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        self.exec_segmented_gate_residual(
+                            node,
+                            &input_descs,
+                            &resolved_inputs,
+                            &resolved_outputs,
+                            gate_segs,
+                        )?;
                         continue;
                     }
 
@@ -2997,12 +3034,15 @@ impl LiveExecBackend {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn exec_fused_modulate_int8_quant(
         &mut self,
         node: &OpNode,
         target_val: ValId,
         input_descs: &[&TensorDesc],
         input_slices: &[(ValId, ArenaSlice)],
+        shift_segs: Option<&[(ArenaSlice, usize)]>,
+        scale_segs: Option<&[(ArenaSlice, usize)]>,
     ) -> Result<(), ExecError> {
         let OpKind::Modulate { eps, norm_kind, .. } = &node.op else {
             unreachable!();
@@ -3059,29 +3099,72 @@ impl LiveExecBackend {
             NormKind::LayerNorm => CozyInt8Prologue::NORM_LAYER,
             NormKind::RmsNorm => CozyInt8Prologue::NORM_RMS,
         };
-        let prologue = CozyInt8Prologue {
-            scale: scale_ptr as *const std::ffi::c_void,
-            shift: shift_ptr as *const std::ffi::c_void,
-            scale_stride: stride,
-            shift_stride: stride,
-            rows_per_entry,
-            norm: norm_code,
-            eps: eps.to_f32(),
-            activation: CozyInt8Prologue::ACT_NONE,
-            up: std::ptr::null(),
-        };
-        cuda.ops()
-            .rotate_quantize_prologue(
-                x_ptr,
-                false,
-                q_ptr,
-                s_ptr,
-                rows as i32,
-                dim as i32,
-                &prologue,
-                stream,
-            )
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        if let (Some(shs), Some(scs)) = (shift_segs, scale_segs)
+            && shs.len() == scs.len()
+            && shs.iter().zip(scs.iter()).all(|(a, b)| a.1 == b.1)
+            && shs.iter().map(|s| s.1).sum::<usize>() == rows
+        {
+            let mut row_off = 0usize;
+            for (&(sh_sl, seg_rows), &(sc_sl, _)) in shs.iter().zip(scs.iter()) {
+                if seg_rows == 0 {
+                    continue;
+                }
+                let sh_p = arena
+                    .ptr_at(sh_sl.offset as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let sc_p = arena
+                    .ptr_at(sc_sl.offset as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let prologue = CozyInt8Prologue {
+                    scale: sc_p as *const std::ffi::c_void,
+                    shift: sh_p as *const std::ffi::c_void,
+                    scale_stride: 0,
+                    shift_stride: 0,
+                    rows_per_entry: seg_rows as i32,
+                    norm: norm_code,
+                    eps: eps.to_f32(),
+                    activation: CozyInt8Prologue::ACT_NONE,
+                    up: std::ptr::null(),
+                };
+                cuda.ops()
+                    .rotate_quantize_prologue(
+                        x_ptr + (row_off * dim * 2) as u64,
+                        false,
+                        q_ptr + (row_off * dim) as u64,
+                        s_ptr + (row_off * 4) as u64,
+                        seg_rows as i32,
+                        dim as i32,
+                        &prologue,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                row_off += seg_rows;
+            }
+        } else {
+            let prologue = CozyInt8Prologue {
+                scale: scale_ptr as *const std::ffi::c_void,
+                shift: shift_ptr as *const std::ffi::c_void,
+                scale_stride: stride,
+                shift_stride: stride,
+                rows_per_entry,
+                norm: norm_code,
+                eps: eps.to_f32(),
+                activation: CozyInt8Prologue::ACT_NONE,
+                up: std::ptr::null(),
+            };
+            cuda.ops()
+                .rotate_quantize_prologue(
+                    x_ptr,
+                    false,
+                    q_ptr,
+                    s_ptr,
+                    rows as i32,
+                    dim as i32,
+                    &prologue,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        }
         state.cached_quant_act = Some(CachedQuantAct {
             is_int8: true,
             x_val: target_val,
@@ -3092,6 +3175,65 @@ impl LiveExecBackend {
             ws_ptr: q_ptr,
             ws_need: need,
         });
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn exec_segmented_gate_residual(
+        &mut self,
+        node: &OpNode,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        output_slices: &[(ValId, ArenaSlice)],
+        gate_segs: &[(ArenaSlice, usize)],
+    ) -> Result<(), ExecError> {
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let x_desc = input_descs[0];
+        let dim = *x_desc.shape.last().unwrap_or(&1);
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let y_ptr = arena
+            .ptr_at(input_slices[1].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_ptr = arena
+            .ptr_at(output_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let mut row_off = 0usize;
+        for &(g_sl, seg_rows) in gate_segs {
+            if seg_rows == 0 {
+                continue;
+            }
+            let byte_off = (row_off * dim * 2) as u64;
+            let g_ptr = arena
+                .ptr_at(g_sl.offset as usize)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            cuda.ops()
+                .fused_gate_residual_bf16(
+                    out_ptr + byte_off,
+                    x_ptr + byte_off,
+                    y_ptr + byte_off,
+                    Some(g_ptr),
+                    seg_rows as i64,
+                    dim as i32,
+                    seg_rows as i64,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            row_off += seg_rows;
+        }
         Ok(())
     }
 
@@ -3371,6 +3513,7 @@ struct ScheduleOptPlan {
     fused_gn_silu: BTreeMap<usize, ArenaSlice>,
     split_linear_in: BTreeMap<usize, usize>,
     swiglu_linear_out: BTreeMap<usize, (ArenaSlice, usize, usize)>,
+    segmented_broadcast: BTreeMap<ValId, Vec<(ArenaSlice, usize)>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3709,6 +3852,183 @@ fn analyze_cuda_schedule_range(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Pass E: Segmented row-broadcast elimination for `Concat(axis=0)` of `Expand([1, D] -> [N, D])`
+    // (including nested `Concat` for B=2 CFG). Skips materializing `[S, D]` modulation buffers and
+    // streams `[1, D]` segment parameters directly from L1 cache in fused Modulate & GateResidual.
+    struct SegCand {
+        op_idx: usize,
+        dim: usize,
+        segs: Vec<(usize, ArenaSlice, usize)>, // (src_producer_op, src_slice_1xD, seg_rows)
+        is_concat: bool,
+    }
+    let mut seg_cands: BTreeMap<ValId, SegCand> = BTreeMap::new();
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx) {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else { continue };
+        match &node.op {
+            OpKind::Expand { target_shape: shape }
+                if shape.len() == 2 && ins.len() == 1 && outs.len() == 1 =>
+            {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) {
+                    continue;
+                }
+                let Some(in_d) = graph.value_desc(in_val) else { continue };
+                if in_d.dtype != DType::Bf16
+                    || in_d.shape.len() != 2
+                    || in_d.shape[0] != 1
+                    || in_d.shape[1] != shape[1]
+                    || shape[0] == 0
+                {
+                    continue;
+                }
+                let src_sl = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let src_prod = producer.get(&in_val).copied().unwrap_or(0);
+                seg_cands.insert(
+                    out_val,
+                    SegCand {
+                        op_idx: idx,
+                        dim: shape[1],
+                        segs: vec![(src_prod, src_sl, shape[0])],
+                        is_concat: false,
+                    },
+                );
+            }
+            OpKind::Concat { axis: 0 } if !ins.is_empty() && outs.len() == 1 => {
+                let out_val = outs[0].0;
+                if graph_outputs.contains(&out_val) {
+                    continue;
+                }
+                let Some(out_d) = graph.value_desc(out_val) else { continue };
+                if out_d.dtype != DType::Bf16 || out_d.shape.len() != 2 {
+                    continue;
+                }
+                let dim = out_d.shape[1];
+                let mut flat = Vec::new();
+                let mut all_ok = true;
+                for &(in_val, _) in ins {
+                    let Some(c) = seg_cands.get(&in_val) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if c.dim != dim {
+                        all_ok = false;
+                        break;
+                    }
+                    flat.extend_from_slice(&c.segs);
+                }
+                let total_rows: usize = flat.iter().map(|s| s.2).sum();
+                if all_ok && total_rows == out_d.shape[0] {
+                    seg_cands.insert(
+                        out_val,
+                        SegCand {
+                            op_idx: idx,
+                            dim,
+                            segs: flat,
+                            is_concat: true,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seg_cands.is_empty() {
+        let mut valid_seg: BTreeSet<ValId> = seg_cands
+            .iter()
+            .filter_map(|(&v, c)| c.is_concat.then_some(v))
+            .collect();
+        // Also check base slice non-clobbering up to each candidate's last use.
+        valid_seg.retain(|&v| {
+            let c = &seg_cands[&v];
+            let lu = last_use.get(&v).copied().unwrap_or(c.op_idx);
+            if lu >= end_op {
+                return false;
+            }
+            let all_cons_in_range = consumers
+                .get(&v)
+                .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|&op| in_range(op)));
+            if !all_cons_in_range {
+                return false;
+            }
+            c.segs.iter().all(|&(src_prod, src_sl, _)| {
+                !((src_prod + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src_sl,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                    )
+                })
+            })
+        });
+        // Fixpoint: keep only candidates whose EVERY consumer supports segmented broadcast.
+        loop {
+            let prev_len = valid_seg.len();
+            let snapshot = valid_seg.clone();
+            valid_seg.retain(|&v| {
+                let my_segs = &seg_cands[&v].segs;
+                let Some(cs) = consumers.get(&v) else { return false };
+                cs.iter().all(|&op_c| {
+                    if opt.skip_ops.contains(&op_c) {
+                        return true;
+                    }
+                    let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else { return false };
+                    if opt.fused_mod_quant.contains_key(&op_c) && cn.inputs.len() == 3 {
+                        if cn.inputs[1] != v && cn.inputs[2] != v {
+                            return false;
+                        }
+                        let other = if cn.inputs[1] == v { cn.inputs[2] } else { cn.inputs[1] };
+                        snapshot.contains(&other)
+                            && seg_cands[&other].segs.len() == my_segs.len()
+                            && seg_cands[&other]
+                                .segs
+                                .iter()
+                                .zip(my_segs.iter())
+                                .all(|(a, b)| a.2 == b.2)
+                    } else if matches!(cn.op, OpKind::GateResidual { mode: GateMode::Linear })
+                        && cn.inputs.len() >= 3
+                        && cn.inputs[2] == v
+                        && graph.value_desc(cn.inputs[0]).is_some_and(|d| d.dtype == DType::Bf16)
+                    {
+                        true
+                    } else if matches!(cn.op, OpKind::Concat { axis: 0 })
+                        && c_outs.first().is_some_and(|(ov, _)| snapshot.contains(ov))
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+            if valid_seg.len() == prev_len {
+                break;
+            }
+        }
+        // Commit validated segmented broadcasts & skip their Concat + dead Expand producers.
+        for &v in &valid_seg {
+            let c = &seg_cands[&v];
+            opt.segmented_broadcast.insert(
+                v,
+                c.segs.iter().map(|&(_, sl, rows)| (sl, rows)).collect(),
+            );
+            opt.skip_ops.insert(c.op_idx);
+        }
+        for (&v, c) in &seg_cands {
+            if !c.is_concat
+                && !graph_outputs.contains(&v)
+                && consumers
+                    .get(&v)
+                    .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|op| opt.skip_ops.contains(op)))
+            {
+                opt.skip_ops.insert(c.op_idx);
+            }
         }
     }
 
@@ -5433,8 +5753,51 @@ impl ExecBackend for LiveExecBackend {
             ) {
                 Ok(buf) => {
                     if !bytes.is_empty() {
-                        buf.upload_sync(bytes, cuda.compute_stream())
-                            .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                        const IMPORT_STAGING_CAP: usize = 64 * 1024;
+                        let mut uploaded_async = false;
+                        if bytes.len() <= 4096 {
+                            let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+                            if state.import_staging.is_none()
+                                && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(
+                                    cuda.driver_arc(),
+                                    IMPORT_STAGING_CAP,
+                                )
+                            {
+                                state.import_staging = Some(pinned);
+                            }
+                            if state
+                                .import_staging
+                                .as_ref()
+                                .is_some_and(|p| state.import_staging_cursor + bytes.len() > p.len())
+                                && cuda.sync_compute_stream().is_ok()
+                            {
+                                state.import_staging_cursor = 0;
+                            }
+                            let cursor = state.import_staging_cursor;
+                            if let Some(pinned) = state.import_staging.as_mut()
+                                && cursor.saturating_add(bytes.len()) <= pinned.len()
+                            {
+                                pinned.as_mut_slice()[cursor..cursor + bytes.len()]
+                                    .copy_from_slice(bytes);
+                                buf.upload_at_from_pinned_async(
+                                    0,
+                                    pinned,
+                                    cursor,
+                                    bytes.len(),
+                                    cuda.compute_stream(),
+                                )
+                                .map_err(|e| {
+                                    map_strassen_err("import_tensor_h2d_async", declared, e)
+                                })?;
+                                state.import_staging_cursor =
+                                    cursor.saturating_add(bytes.len()).next_multiple_of(16);
+                                uploaded_async = true;
+                            }
+                        }
+                        if !uploaded_async {
+                            buf.upload_sync(bytes, cuda.compute_stream())
+                                .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                        }
                     }
                     let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
                     self.stats.total_device_allocations =
@@ -5598,6 +5961,9 @@ impl LiveExecBackend {
             }
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
+            if let Some(state) = self.cuda_state.as_mut() {
+                state.import_staging_cursor = 0;
+            }
             if let Some(state) = self.cuda_state.as_mut() {
                 retire_graphs(&self.engine, state, true);
                 state.prepared_exec_generation =

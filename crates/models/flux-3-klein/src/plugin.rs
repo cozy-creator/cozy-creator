@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cozy_model_catalog::models::flux_3_klein::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
@@ -64,8 +64,9 @@ use crate::layout::{
     resolve_flux3_klein_size,
 };
 use crate::model::{
-    flux3_klein_cached_step_forward, flux3_klein_conditions_forward, flux3_klein_forward,
-    flux3_rope_tables, timestep_sinusoidal_host_tensor,
+    flux3_klein_cached_step_forward, flux3_klein_conditions_forward,
+    flux3_klein_forward_preprojected, flux3_klein_project_text, flux3_rope_tables,
+    timestep_sinusoidal_host_tensor,
 };
 
 pub type Flux3GenerateInputs = GenerateInput;
@@ -203,10 +204,13 @@ fn build_prepared_invocation(req: NormalizedFlux3Request, meta: &PrepareMeta) ->
     }
 }
 
+type RopeCacheKey = (u32, u32, usize, Vec<(u32, u32)>);
+
 /// Resident warm session for FLUX.3 Klein backed directly by [`HostAuthorSession`] and [`CheckpointWeightStore`].
 pub struct Flux3KleinSession {
     pub config: Flux3KleinConfig, pub vae_config: AutoencoderKlConfig,
     pub quant_lane: QuantLane, pub native_te_mounted: bool, pub host: HostAuthorSession,
+    rope_cache: Mutex<Option<(RopeCacheKey, HostTensor, HostTensor)>>,
 }
 
 impl Flux3KleinSession { #[inline] pub fn host(&self) -> &HostAuthorSession { &self.host } }
@@ -224,6 +228,7 @@ struct RunEnv<'a> {
     effective_w: u32, effective_h: u32, rows: u32, cols: u32,
     decoded_refs: &'a [(u32, u32, Vec<u8>)], init_decoded: Option<&'a (u32, u32, Vec<u8>)>,
     single_ref_crop_box: Option<(u32, u32, u32, u32)>,
+    rope_cache: &'a Mutex<Option<(RopeCacheKey, HostTensor, HostTensor)>>,
 }
 
 async fn encode_klein_prompt<'r>(
@@ -313,12 +318,27 @@ async fn execute_klein_request<'r>(
     if start_latent.is_some() { sampler = sampler.truncated(Truncation::InsertSigma(env.req.denoise as f32))?; }
     let steps: Vec<_> = sampler.steps().collect();
 
-    let pos_rope = flux3_rope_tables(env.rows, env.cols, pos_seq, &ref_grids, cfg)?;
-    let (cos_pos, sin_pos) = (req.import(pos_rope.cos_host_tensor(DType::F32)?).await?, req.import(pos_rope.sin_host_tensor(DType::F32)?).await?);
+    let get_rope_host = |seq: usize| -> AuthorResult<(HostTensor, HostTensor)> {
+        let key: RopeCacheKey = (env.rows, env.cols, seq, ref_grids.clone());
+        if let Ok(guard) = env.rope_cache.lock()
+            && let Some((ref k, ref c, ref s)) = *guard
+            && *k == key
+        {
+            return Ok((c.clone(), s.clone()));
+        }
+        let tbl = flux3_rope_tables(env.rows, env.cols, seq, &ref_grids, cfg)?;
+        let (c, s) = (tbl.cos_host_tensor(DType::F32)?, tbl.sin_host_tensor(DType::F32)?);
+        if let Ok(mut guard) = env.rope_cache.lock() {
+            *guard = Some((key, c.clone(), s.clone()));
+        }
+        Ok((c, s))
+    };
+    let (cos_pos_ht, sin_pos_ht) = get_rope_host(pos_seq)?;
+    let (cos_pos, sin_pos) = (req.import(cos_pos_ht).await?, req.import(sin_pos_ht).await?);
     let neg_rope = match neg_pair.as_ref() {
         Some((_, n_seq)) if *n_seq != pos_seq => {
-            let nr = flux3_rope_tables(env.rows, env.cols, *n_seq, &ref_grids, cfg)?;
-            Some((req.import(nr.cos_host_tensor(DType::F32)?).await?, req.import(nr.sin_host_tensor(DType::F32)?).await?))
+            let (cn_ht, sn_ht) = get_rope_host(*n_seq)?;
+            Some((req.import(cn_ht).await?, req.import(sn_ht).await?))
         }
         Some(_) => Some((cos_pos.clone(), sin_pos.clone())),
         None => None,
@@ -350,6 +370,10 @@ async fn execute_klein_request<'r>(
         Some((pos_cond[0].clone(), pos_cond[1].clone(), ref_cached, neg_cached))
     } else { None };
 
+    let turbo_txt_in = if cfg.flow_map {
+        Some(req.compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, cfg, pe)).reusable().await?)
+    } else { None };
+
     // 5. On-device FP32 denoising loop (1 compile, 1 CUDA Graph capture, N-1 fast-path replays!).
     let num_images = env.req.num_images.max(1);
     let mut decoded_images = Vec::with_capacity(num_images as usize);
@@ -358,12 +382,14 @@ async fn execute_klein_request<'r>(
     for img_idx in 0..num_images {
         req.check_cancelled()?;
         let img_seed = env.req.seed.wrapping_add(u64::from(img_idx));
-        let noise_bf16 = req.noise(&NoiseSpec::torch_cpu(img_seed, [img_tokens, cfg.in_channels], DType::Bf16))?;
         let init_f32 = match start_latent.as_ref() {
-            Some(start) => req.compute(&(&noise_bf16, start), |ops, (n, s)| {
-                ops.add(ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?, ops.scale(ops.cast(n, DType::F32)?, s0)?)
-            }).await?,
-            None => req.compute(&noise_bf16, |ops, n| ops.cast(n, DType::F32)).await?,
+            Some(start) => {
+                let noise_bf16 = req.noise(&NoiseSpec::torch_cpu(img_seed, [img_tokens, cfg.in_channels], DType::Bf16))?;
+                req.compute(&(&noise_bf16, start), |ops, (n, s)| {
+                    ops.add(ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?, ops.scale(ops.cast(n, DType::F32)?, s0)?)
+                }).await?
+            }
+            None => req.noise(&NoiseSpec::torch_cpu(img_seed, [img_tokens, cfg.in_channels], DType::F32))?,
         };
         let mut latent_state = req.state(init_f32).await?;
 
@@ -385,11 +411,12 @@ async fn execute_klein_request<'r>(
                 ).await?;
             } else {
                 let t_tgt = t_target_sins.get(step_idx).cloned();
+                let txt_in = turbo_txt_in.as_ref().expect("flow_map pre-projected text");
                 req.advance(
                     &mut latent_state,
-                    &(step_info.clone(), &t_sins[step_idx], &t_zero, &pos_embeds, &cos_pos, &sin_pos, &t_tgt, &ref_latents),
-                    |ops, x_f32, (st, t_sin, tz, pe, cp, sp, tt, rl)| {
-                        let vel = flux3_klein_forward(ops, cfg, ops.cast(x_f32, DType::Bf16)?, pe, t_sin, tz, cp, sp, tt, rl, env.use_int8_attn)?;
+                    &(step_info.clone(), &t_sins[step_idx], &t_zero, txt_in, &cos_pos, &sin_pos, &t_tgt, &ref_latents),
+                    |ops, x_f32, (st, t_sin, tz, ti, cp, sp, tt, rl)| {
+                        let vel = flux3_klein_forward_preprojected(ops, cfg, ops.cast(x_f32, DType::Bf16)?, ti, t_sin, tz, cp, sp, tt, rl, env.use_int8_attn)?;
                         Ok(sampler.step_op(ops, &st, x_f32, Prediction::Velocity(vel), &[])?.0)
                     },
                 ).await?;
@@ -486,18 +513,18 @@ impl Flux3KleinPlugin {
         };
 
         let effective_prompt = req.effective_prompt();
-        let env = RunEnv {
-            req: &req, dit_cfg: &dit_cfg, vae_cfg: &vae_cfg, alpha: self.alpha,
-            use_int8_attn: quant_lane == QuantLane::Int8ConvRot, native_te_mounted,
-            effective_prompt: &effective_prompt, effective_w, effective_h,
-            rows: effective_h / patch_px, cols: effective_w / patch_px,
-            decoded_refs: &decoded_refs, init_decoded: init_decoded.as_ref(), single_ref_crop_box,
-        };
-
         let (decoded_images, peak_vram_bytes) = ctx
             .with_session_split(|sess_dyn, run_ctx| -> Result<_> {
                 let sess = sess_dyn.as_any_mut().downcast_mut::<Flux3KleinSession>()
                     .ok_or_else(|| ModelError::Execution("expected Flux3KleinSession".into()))?;
+                let env = RunEnv {
+                    req: &req, dit_cfg: &dit_cfg, vae_cfg: &vae_cfg, alpha: self.alpha,
+                    use_int8_attn: quant_lane == QuantLane::Int8ConvRot, native_te_mounted,
+                    effective_prompt: &effective_prompt, effective_w, effective_h,
+                    rows: effective_h / patch_px, cols: effective_w / patch_px,
+                    decoded_refs: &decoded_refs, init_decoded: init_decoded.as_ref(),
+                    single_ref_crop_box, rope_cache: &sess.rope_cache,
+                };
                 let imgs = sess.host.run_request_with(run_ctx, req.steps.max(1), &env, |r, e| Box::pin(execute_klein_request(r, e)))?;
                 let peak = run_ctx.engine().mem_info().map(|(free, total)| total.saturating_sub(free)).unwrap_or(0);
                 let stats = sess.host.backend_stats();
@@ -583,7 +610,9 @@ impl ModelPlugin for Flux3KleinPlugin {
             false
         };
 
-        Ok(Box::new(Flux3KleinSession { config, vae_config, quant_lane, native_te_mounted, host }))
+        Ok(Box::new(Flux3KleinSession {
+            config, vae_config, quant_lane, native_te_mounted, host, rope_cache: Mutex::new(None),
+        }))
     }
 
     fn prepare(&self, entrypoint: &str, payload: Value, meta: &PrepareMeta) -> Result<PreparedInvocation> {

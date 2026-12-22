@@ -245,6 +245,54 @@ fn allocate_arena_from_byte_lens(
                 _ => {}
             }
         }
+        // Preserve tiny `[1, D]` source slices feeding `Expand -> Concat(axis=0)` segmented
+        // modulation broadcasts so the CUDA backend can skip materializing `[S, D]` copies and
+        // stream segment modulations directly from L1 cache.
+        let mut tiny_expand_srcs: std::collections::BTreeMap<ValId, Vec<ValId>> =
+            std::collections::BTreeMap::new();
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::Expand { target_shape: shape }
+                    if shape.len() == 2
+                        && node.inputs.len() == 1
+                        && node.outputs.len() == 1
+                        && !graph_outputs.contains(&node.outputs[0]) =>
+                {
+                    let (inp, out) = (node.inputs[0], node.outputs[0]);
+                    if let Some(d) = graph.value_desc(inp)
+                        && d.dtype == crate::exec::graph::DType::Bf16
+                        && d.shape.len() == 2
+                        && d.shape[0] == 1
+                        && d.shape[1] == shape[1]
+                    {
+                        tiny_expand_srcs.insert(out, vec![inp]);
+                    }
+                }
+                OpKind::Concat { axis: 0 }
+                    if !node.inputs.is_empty()
+                        && node.outputs.len() == 1
+                        && !graph_outputs.contains(&node.outputs[0]) =>
+                {
+                    if node.inputs.iter().all(|v| tiny_expand_srcs.contains_key(v)) {
+                        let mut srcs = Vec::new();
+                        for v in &node.inputs {
+                            srcs.extend_from_slice(&tiny_expand_srcs[v]);
+                        }
+                        tiny_expand_srcs.insert(node.outputs[0], srcs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (val, srcs) in tiny_expand_srcs {
+            if let Some(&(_, end)) = intervals.get(&val) {
+                for src in srcs {
+                    if let Some(iv) = intervals.get_mut(&src) {
+                        iv.1 = iv.1.max(end);
+                    }
+                }
+            }
+        }
     }
 
     // 2. Collect all allocation requests (values + non-zero per-op workspaces).
