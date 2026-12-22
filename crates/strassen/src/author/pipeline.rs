@@ -37,16 +37,20 @@ use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Plan `graph` for `backend`, asking the backend to prepare each kernel whose workspace only
 /// preparation can measure (cuDNN / cuBLASLt plans, D18) instead of planning on a guess.
+///
+/// Validates that bound weight sources declare packed-layout support for encoded weights
+/// (`review-5400-ulysses-kernels` S4) and uses `hw_budget` directly without implicit `cr-431`
+/// cost-profile feedback (`cr-444` Standards #3).
 pub fn compile_plan_for<B: ExecBackend>(
     graph: &OpGraph,
     backend: &B,
     hw_budget: &HardwareBudget,
 ) -> Result<PlanLadder, PlanError> {
-    let calibrated = backend.calibrate_budget(Some(graph.fingerprint), *hw_budget);
+    backend.validate_weight_sources(graph)?;
     compile_plan_ladder_prepared(
         graph,
         backend.target(),
-        &calibrated,
+        hw_budget,
         |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
     )
 }

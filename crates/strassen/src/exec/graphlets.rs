@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, SlotId};
-use crate::exec::planner::{CompiledPlan, ScheduleOp};
+use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
 use crate::v1::engine::{GraphSlotKey, GraphSlotLease};
 
@@ -37,10 +37,11 @@ pub enum ScheduleSegment {
     },
 }
 
-/// Deterministic identity for one captured streaming CUDA graphlet.
+/// Deterministic identity for one captured streaming CUDA graphlet (`cr-444` P0-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphletKey {
     pub fingerprint: GraphFingerprint,
+    pub plan_layout_digest: [u8; 32],
     pub seg_idx: usize,
     pub arena_va: u64,
     pub ring_slot_vas_digest: u64,
@@ -176,6 +177,155 @@ fn finalize_digest(h: u64) -> u64 {
 
 fn seed_digest(domain: u64, len: usize) -> u64 {
     mix_u64(mix_u64(0xcbf2_9ce4_8422_2325, domain), len as u64)
+}
+
+/// Deterministic 256-bit digest covering a [`CompiledPlan`]'s execution layout
+/// (`arena.value_slices`, `arena.workspace_slices`, kernel IDs & workspace bytes, residency mode,
+/// schedule compute bindings, and `exec_generation`).
+///
+/// Changing any live activation slice offset, workspace slice, kernel ID, or prepared executable
+/// generation changes this digest even when base VAs stay fixed (`cr-444` P0-5, `review-5400-exec` S7).
+pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32] {
+    const SEEDS: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x517c_c1b7_2722_0a95,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+    ];
+    const PRIMES: [u64; 4] = [
+        0x0000_0100_0000_01b3,
+        0x0000_0100_0000_01c9,
+        0x0000_0100_0000_01df,
+        0x0000_0100_0000_01f3,
+    ];
+    let mut state = SEEDS;
+    let mix_u64 = |st: &mut [u64; 4], v: u64| {
+        for (lane, slot) in st.iter_mut().enumerate() {
+            *slot ^= v.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            *slot = slot
+                .wrapping_mul(PRIMES[lane])
+                .rotate_left(13 + (lane as u32) * 5);
+        }
+    };
+    let mix_str = |st: &mut [u64; 4], s: &str| {
+        mix_u64(st, s.len() as u64);
+        let mut chunks = s.as_bytes().chunks_exact(8);
+        for c in chunks.by_ref() {
+            mix_u64(
+                st,
+                u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            );
+        }
+        if !chunks.remainder().is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+            mix_u64(st, u64::from_le_bytes(tail));
+        }
+    };
+
+    mix_u64(&mut state, exec_generation);
+    for &w in &plan.graph_fingerprint.0 {
+        mix_u64(&mut state, w);
+    }
+    match plan.residency_mode {
+        ResidencyMode::FullResident => mix_u64(&mut state, 1),
+        ResidencyMode::PartialResidentPin {
+            pinned_prefix_blocks,
+            tail_ring_slots,
+        } => {
+            mix_u64(&mut state, 2);
+            mix_u64(&mut state, pinned_prefix_blocks as u64);
+            mix_u64(&mut state, tail_ring_slots as u64);
+        }
+        ResidencyMode::FullDoubleBuffered { ring_slots } => {
+            mix_u64(&mut state, 3);
+            mix_u64(&mut state, ring_slots as u64);
+        }
+        ResidencyMode::SingleSlot => mix_u64(&mut state, 4),
+        ResidencyMode::ActivationStriped { stripes } => {
+            mix_u64(&mut state, 5);
+            mix_u64(&mut state, stripes as u64);
+        }
+    }
+    mix_u64(&mut state, plan.arena.base_va);
+    mix_u64(&mut state, plan.arena.align_bytes);
+    mix_u64(&mut state, plan.arena.total_arena_bytes);
+    mix_u64(&mut state, plan.arena.vmm_window_bytes);
+
+    mix_u64(&mut state, plan.arena.value_slices.len() as u64);
+    for (val_id, slice) in &plan.arena.value_slices {
+        mix_u64(&mut state, u64::from(val_id.0));
+        mix_u64(&mut state, slice.offset);
+        mix_u64(&mut state, slice.len);
+        mix_u64(&mut state, slice.align);
+    }
+
+    mix_u64(&mut state, plan.arena.workspace_slices.len() as u64);
+    for (node_id, slice) in &plan.arena.workspace_slices {
+        mix_u64(&mut state, u64::from(node_id.0));
+        mix_u64(&mut state, slice.offset);
+        mix_u64(&mut state, slice.len);
+        mix_u64(&mut state, slice.align);
+    }
+
+    mix_u64(&mut state, plan.arena.kernel_choices.len() as u64);
+    for choice in &plan.arena.kernel_choices {
+        mix_u64(&mut state, u64::from(choice.node_id.0));
+        mix_str(&mut state, &choice.kernel_id);
+        mix_u64(&mut state, choice.workspace_bytes.unwrap_or(u64::MAX));
+        mix_u64(&mut state, u64::from(choice.capture_safe));
+    }
+
+    mix_u64(&mut state, plan.schedule.len() as u64);
+    for op in &plan.schedule {
+        if let ScheduleOp::ComputeNode {
+            node_id,
+            kernel_id,
+            input_slices,
+            output_slices,
+            workspace_slice,
+            weight_slot,
+            ..
+        } = op
+        {
+            mix_u64(&mut state, u64::from(node_id.0));
+            mix_str(&mut state, kernel_id);
+            mix_u64(&mut state, input_slices.len() as u64);
+            for (vid, s) in input_slices {
+                mix_u64(&mut state, u64::from(vid.0));
+                mix_u64(&mut state, s.offset);
+                mix_u64(&mut state, s.len);
+            }
+            mix_u64(&mut state, output_slices.len() as u64);
+            for (vid, s) in output_slices {
+                mix_u64(&mut state, u64::from(vid.0));
+                mix_u64(&mut state, s.offset);
+                mix_u64(&mut state, s.len);
+            }
+            match workspace_slice {
+                Some(ws) => {
+                    mix_u64(&mut state, 1);
+                    mix_u64(&mut state, ws.offset);
+                    mix_u64(&mut state, ws.len);
+                }
+                None => mix_u64(&mut state, 0),
+            }
+            match weight_slot {
+                Some(sr) => {
+                    mix_u64(&mut state, 1);
+                    mix_u64(&mut state, u64::from(sr.slot.0));
+                    mix_u64(&mut state, sr.generation);
+                }
+                None => mix_u64(&mut state, 0),
+            }
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (i, &lane) in state.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&finalize_digest(lane).to_le_bytes());
+    }
+    out
 }
 
 /// Deterministic 64-bit digest of the device base VAs of ring slots read by a `ComputeRun`.
@@ -489,8 +639,11 @@ mod tests {
         let pin = vec![("model".to_owned(), "head.weight".to_owned())];
         let off_a = BTreeMap::from([(("model".to_owned(), "b2.w".to_owned()), (0, 4096))]);
         let off_b = BTreeMap::from([(("model".to_owned(), "b2.w".to_owned()), (256, 4096))]);
+        let layout_a = [0x11u8; 32];
+        let layout_b = [0x22u8; 32];
         let key = GraphletKey {
             fingerprint: fp,
+            plan_layout_digest: layout_a,
             seg_idx: 1,
             arena_va: 0x1000_0000,
             ring_slot_vas_digest: digest_ring_slot_vas(&slots, |_| 0x2000_0000),
@@ -509,11 +662,12 @@ mod tests {
             Some(lease.slot_idx)
         );
 
-        let mut bads = [key; 4];
+        let mut bads = [key; 5];
         bads[0].arena_va = 0x1000_2000;
         bads[1].ring_slot_vas_digest = digest_ring_slot_vas(&slots, |_| 0x2000_4000);
         bads[2].staged_offsets_digest = digest_staged_offsets(&slots, |_| Some(off_b.iter()));
         bads[3].pinned_vas_digest = digest_pinned_vas(&pin, |_| 0x3000_8000);
+        bads[4].plan_layout_digest = layout_b;
         for bad in bads {
             assert!(bad != key && cache.resolve_live(&bad, |l| t1.is_lease_live(l)).is_none());
         }
@@ -543,5 +697,38 @@ mod tests {
         let drained = lru.invalidate_all();
         assert_eq!(drained.len(), 2);
         assert!(drained.contains(&g0.lease) && drained.contains(&g2.lease) && lru.len() == 0);
+    }
+
+    #[test]
+    fn plan_layout_digest_invalidates_when_activation_slice_offset_changes_at_fixed_vas() {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_f32("model", "p.weight", [4, 4]).unwrap();
+        let g = Net::record(
+            &[("x", TensorDesc::contiguous([1, 4], DType::F32))],
+            &r,
+            |net, xs| net.linear("p", xs[0], 4),
+        )
+        .unwrap();
+        let b = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan_a = compile_plan_ladder(&g, ExecTarget::CpuRef, &b)
+            .unwrap()
+            .plans
+            .remove(0);
+        let mut plan_b = plan_a.clone();
+        // Shift a live activation slice offset while keeping fingerprint and base VAs identical.
+        let out_val = g.outputs[0];
+        plan_b.arena.value_slices.get_mut(&out_val).unwrap().offset += 256;
+
+        let da = digest_plan_layout(&plan_a, 1);
+        let db = digest_plan_layout(&plan_b, 1);
+        let dc = digest_plan_layout(&plan_a, 2);
+        assert_ne!(da, db, "changing an activation slice offset must change plan_layout_digest");
+        assert_ne!(da, dc, "changing exec_generation must change plan_layout_digest");
     }
 }

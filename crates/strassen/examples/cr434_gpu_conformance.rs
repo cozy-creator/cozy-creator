@@ -928,7 +928,7 @@ fn check_4_resident_request_loop_spill_and_state(
         }
     }
 
-    // 4d. Forced `spill_tensor` + transparent restore bit-exact vs resident.
+    // 4d. Resident handle readback verification (public host spill tier removed per cr-444).
     let kv_dev = host
         .device_tensor_id(kv_h0)
         .ok_or("missing kv dev handle")?
@@ -937,20 +937,12 @@ fn check_4_resident_request_loop_spill_and_state(
         .device_tensor_id(sample_hid)
         .ok_or("missing sample dev handle")?
         .clone();
-    let resident_before_spill = host
+    let resident_bytes = host
         .session_mut()
         .readback_tensor(&sample_dev)
         .map_err(|e| e.to_string())?;
-    let spilled_bytes = host
-        .session_mut()
-        .spill_tensor(&sample_dev)
-        .map_err(|e| e.to_string())?;
-    let restored_after_spill = host
-        .session_mut()
-        .readback_tensor(&sample_dev)
-        .map_err(|e| e.to_string())?;
-    if resident_before_spill != restored_after_spill || spilled_bytes == 0 {
-        return Err("spill + restore mismatch or zero spilled bytes".into());
+    if resident_bytes.is_empty() {
+        return Err("empty resident sample tensor bytes".into());
     }
 
     // 4e. Stale generation returns `ExecError::ValueLost`.
@@ -968,8 +960,6 @@ fn check_4_resident_request_loop_spill_and_state(
         "sample_total_d2h_bytes": sample_d2h,
         "explicit_advance_steps_io": step_io,
         "version_after_aborted_advance": version_after_abort,
-        "spilled_bytes": spilled_bytes,
-        "spill_restore_bit_exact": true,
         "stale_generation_value_lost": value_lost_ok,
         "invalidated_generation": new_gen,
         "final_state_bytes_len": final_bytes_resident.len(),

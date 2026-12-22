@@ -88,6 +88,8 @@ pub enum ExecError {
     },
     #[error("invalid tensor binding at {context}: {detail}")]
     InvalidTensorBinding { context: String, detail: String },
+    #[error("unsupported execution configuration at {context}: {detail}")]
+    Unsupported { context: String, detail: String },
 }
 
 /// Output bytes and execution receipt returned by [`execute_plan`].
@@ -121,9 +123,27 @@ pub trait ExecBackend {
         })
     }
 
+    /// Verify that bound weight sources support all encoded weight layouts (`Int8`, `Fp8`,
+    /// `NvFp4`) referenced by `graph` before planning completes (`review-5400-ulysses-kernels` S4).
+    fn validate_weight_sources(&self, _graph: &OpGraph) -> Result<(), PlanError> {
+        Ok(())
+    }
+
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
+
+    /// Pre-allocate or reserve surviving device output buffers BEFORE `Ready` (before
+    /// `allocations_since_ready` / `StreamAllocWitness` snapshots) so `retain_device_output`
+    /// performs zero allocations after `Ready` (`cr-444` Standards #2/#4, `review-5400-exec` S4).
+    fn prepare_device_outputs(
+        &mut self,
+        _graph: &OpGraph,
+        _plan: &CompiledPlan,
+        _output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(), ExecError> {
+        Ok(())
+    }
 
     /// Count of device/arena allocations performed since the `Ready` boundary.
     fn allocations_since_ready(&self) -> u64;
@@ -213,6 +233,7 @@ pub trait ExecBackend {
 
     fn retain_device_output(
         &mut self,
+        _val_id: ValId,
         _slice: &ArenaSlice,
         _desc: &TensorDesc,
     ) -> Result<DeviceTensorId, ExecError> {
@@ -237,6 +258,25 @@ pub trait ExecBackend {
         _bytes: &[u8],
     ) -> Result<DeviceTensorId, ExecError> {
         unsupported_device_tensors("import_device_tensor")
+    }
+
+    /// Execute one verified [`CompiledPlan`] with mixed host/device bindings.
+    ///
+    /// Defaults to the canonical eager walker [`execute_plan_inner`]; backends with CUDA Graph or
+    /// streaming graphlet capture override this so [`OomStepDownRunner`] is the single recovery
+    /// loop for both eager and captured runs (`cr-444` Standards #4, `review-5400-exec` S9).
+    fn execute_bound_plan(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+    ) -> Result<BoundExecOutput, ExecError>
+    where
+        Self: Sized,
+    {
+        execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
     }
 }
 
@@ -282,7 +322,7 @@ pub fn execute_plan_with_bindings<B: ExecBackend>(
     execute_plan_inner(graph, plan, backend, inputs, output_bindings, true)
 }
 
-fn execute_plan_inner<B: ExecBackend>(
+pub(crate) fn execute_plan_inner<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
     backend: &mut B,
@@ -294,7 +334,8 @@ fn execute_plan_inner<B: ExecBackend>(
     let check_receipt = verify_schedule(graph, plan)?;
 
     // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
-    //    before prepare() mutates warm backend state.
+    //    before prepare() mutates warm backend state. Refuse device bindings on tiled tiers
+    //    rather than silently round-tripping through host RAM (`review-5400-exec` S6).
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
         let Some(input) = inputs.get(&inp_val) else {
@@ -333,24 +374,37 @@ fn execute_plan_inner<B: ExecBackend>(
                 }
             }
             ExecInput::Device(handle) => {
+                if is_tiled {
+                    return Err(ExecError::Unsupported {
+                        context: format!("ActivationStriped input {inp_val}"),
+                        detail: "device-resident inputs are unsupported on ActivationStriped tiers (refusing silent host readback)".to_owned(),
+                    });
+                }
                 backend.validate_device_input(desc, expected_u64, handle)?;
             }
         }
     }
-
-    // 3. Reset per-run transfer counters and provision physical backing (`Preparing -> Ready`).
-    backend.begin_run_telemetry();
-    backend.prepare(graph, plan)?;
-
-    // 4. Bind external inputs (untiled: direct H2D or DtoD) OR prepare tiled host views.
-    let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
-    let mut tiled_device_inputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
-        for &inp_val in &graph.inputs {
-            if let ExecInput::Device(handle) = &inputs[&inp_val] {
-                tiled_device_inputs.insert(inp_val, backend.readback_device_tensor(handle)?);
+        for out_val in graph.unique_outputs() {
+            if output_bindings.get(&out_val).copied() == Some(ExecOutputBinding::Device) {
+                return Err(ExecError::Unsupported {
+                    context: format!("ActivationStriped output {out_val}"),
+                    detail: "device-resident outputs are unsupported on ActivationStriped tiers (refusing silent host round-trip)".to_owned(),
+                });
             }
         }
+    }
+
+    // 3. Reset per-run transfer counters, provision physical backing, and pre-reserve surviving
+    //    device output buffers (`Preparing -> Ready`).
+    backend.begin_run_telemetry();
+    backend.prepare(graph, plan)?;
+    backend.prepare_device_outputs(graph, plan, output_bindings)?;
+
+    // 4. Sample Ready baseline BEFORE any input copy (`review-5400-exec` S4) and bind inputs.
+    let allocs_before = backend.allocations_since_ready();
+    let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
+    if is_tiled {
         for out_val in graph.unique_outputs() {
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
@@ -383,7 +437,6 @@ fn execute_plan_inner<B: ExecBackend>(
     }
 
     // 5. Run the exact checked schedule with zero unplanned allocations permitted.
-    let allocs_before = backend.allocations_since_ready();
     let mut active_tile: Option<RowTile> = None;
 
     for op in &plan.schedule {
@@ -412,10 +465,12 @@ fn execute_plan_inner<B: ExecBackend>(
                 active_tile = Some(*tile);
                 let host: &[u8] = match inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))? {
                     ExecInput::Host(bytes) => bytes,
-                    ExecInput::Device(_) => tiled_device_inputs
-                        .get(val_id)
-                        .map(Vec::as_slice)
-                        .ok_or(ExecError::MissingInput(*val_id))?,
+                    ExecInput::Device(_) => {
+                        return Err(ExecError::Unsupported {
+                            context: format!("TileInputRead({val_id})"),
+                            detail: "device-resident inputs are unsupported on ActivationStriped tiers".to_owned(),
+                        });
+                    }
                 };
                 let start = usize::try_from(*host_byte_offset).map_err(|_| ExecError::Backend {
                     context: format!("TileInputRead({val_id})"),
@@ -557,13 +612,7 @@ fn execute_plan_inner<B: ExecBackend>(
         }
     }
 
-    let allocs_after = backend.allocations_since_ready();
-    let unplanned = allocs_after.saturating_sub(allocs_before);
-    if unplanned > 0 {
-        return Err(ExecError::UnplannedAllocation { count: unplanned });
-    }
-
-    // 6. Export declared graph outputs into host buffers and/or backend-owned device storage.
+    // 6. Export declared graph outputs into host buffers and/or pre-allocated device buffers.
     let (host_outputs, device_outputs, ordered_outputs) = export_bound_outputs(
         graph,
         plan,
@@ -573,6 +622,14 @@ fn execute_plan_inner<B: ExecBackend>(
         build_ordered,
     )?;
 
+    // 7. Enforce zero unplanned allocations across the ENTIRE Ready -> output-export window!
+    let allocs_after = backend.allocations_since_ready();
+    let unplanned = allocs_after.saturating_sub(allocs_before);
+    if unplanned > 0 {
+        release_exported_device_outputs(backend, &device_outputs, &ordered_outputs);
+        return Err(ExecError::UnplannedAllocation { count: unplanned });
+    }
+
     Ok(BoundExecOutput {
         ordered_outputs,
         host_outputs,
@@ -581,6 +638,25 @@ fn execute_plan_inner<B: ExecBackend>(
         allocations_during_run: unplanned,
         check_receipt,
     })
+}
+
+pub(crate) fn release_exported_device_outputs<B: ExecBackend>(
+    backend: &mut B,
+    device_outputs: &BTreeMap<ValId, DeviceTensorId>,
+    ordered_outputs: &[BoundOutputValue],
+) {
+    let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for item in ordered_outputs {
+        if let BoundOutputValue::Device(h) = item {
+            *counts.entry(h.id()).or_insert(0) += 1;
+        }
+    }
+    for handle in device_outputs.values() {
+        let n = counts.get(&handle.id()).copied().unwrap_or(1);
+        for _ in 0..n {
+            let _ = backend.release_device_tensor(handle);
+        }
+    }
 }
 
 pub(crate) fn export_bound_outputs<B: ExecBackend>(
@@ -650,7 +726,7 @@ pub(crate) fn export_bound_outputs<B: ExecBackend>(
                                 detail: "missing planned arena slice".to_owned(),
                             }
                         })?;
-                        backend.retain_device_output(slice, desc)?
+                        backend.retain_device_output(out_val, slice, desc)?
                     };
                     device_outputs.insert(out_val, handle);
                 }
@@ -679,18 +755,7 @@ pub(crate) fn export_bound_outputs<B: ExecBackend>(
     })();
 
     if let Err(err) = res {
-        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-        for item in &ordered_outputs {
-            if let BoundOutputValue::Device(h) = item {
-                *counts.entry(h.id()).or_insert(0) += 1;
-            }
-        }
-        for handle in device_outputs.values() {
-            let n = counts.get(&handle.id()).copied().unwrap_or(1);
-            for _ in 0..n {
-                let _ = backend.release_device_tensor(handle);
-            }
-        }
+        release_exported_device_outputs(backend, &device_outputs, &ordered_outputs);
         return Err(err);
     }
 
@@ -779,7 +844,7 @@ impl OomStepDownRunner {
         let mut last_oom = String::from("empty plan ladder");
 
         for (tier_index, plan) in ladder.plans.iter().enumerate() {
-            match execute_plan_inner(graph, plan, backend, inputs, output_bindings, build_ordered) {
+            match backend.execute_bound_plan(graph, plan, inputs, output_bindings, build_ordered) {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,

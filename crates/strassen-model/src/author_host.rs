@@ -8,20 +8,18 @@
 
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use strassen::Engine;
-use strassen::adapter::LoraEpochDigest;
 use strassen::author::facade::{SessionRequestHost, make_request};
 use strassen::author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore, HostTensor,
-    OperationId, RequestSpec, WeightResolver, WeightSlot,
+    OperationId, RequestSpec, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, CostProfileStore, ExecError, GpuSkuKey, HardwareBudget, LiveBackendConfig,
-    LiveExecBackend, PinnedDmaConfig, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue,
-    StagePrefetchReport,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, Prompt, Request, TensorDesc};
 
@@ -57,15 +55,6 @@ fn map_author_error(err: AuthorError) -> ModelError {
         AuthorError::Strassen(e) => ModelError::from(e),
         other => ModelError::Execution(other.to_string()),
     }
-}
-
-fn sku_key_for_engine(engine: &Engine) -> GpuSkuKey {
-    let raw = if engine.is_cuda() {
-        format!("cuda-{:?}-sm{}", engine.arch(), engine.sm_count())
-    } else {
-        format!("host-{:?}-sm{}", engine.arch(), engine.sm_count())
-    };
-    GpuSkuKey::new(&raw, engine.arch()).with_current_sidecar_schema()
 }
 
 fn build_base_budget(
@@ -105,21 +94,20 @@ fn text_output_to_host_tensor(out: TextEncodeOutput) -> AuthorResult<HostTensor>
 
 /// Host-owned execution session stored inside a model's [`crate::ModelSession`] (`cr-434`).
 ///
-/// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], and
-/// [`CostProfileStore`] so models run end-to-end through [`Request<'r>`] with **zero** direct
-/// access to `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
+/// Wraps [`AuthorSession`], [`CheckpointWeightStore`], and [`BakedWeightCache`] so models run
+/// end-to-end through [`Request<'r>`] with **zero** direct access to `CudaExecBackend`,
+/// `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
 pub struct HostAuthorSession {
     session: AuthorSession,
     store: Arc<CheckpointWeightStore>,
     baked_cache: Arc<BakedWeightCache>,
-    cost_store: Arc<Mutex<CostProfileStore>>,
-    sku_key: GpuSkuKey,
     default_slot: String,
     next_request_id: u64,
-    last_ctx_lora_epoch: LoraEpochDigest,
+    /// Explicit active `ctx.loras()` fingerprint (`None` before initial open sync so reopening a
+    /// new session with no adapters on a reused store ALWAYS clears prior overlays & invalidates
+    /// backend bindings; `cr-444` P0-1).
+    active_adapter_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
-    pending_prefetch: StagePrefetchQueue,
-    prefetch_policy: StagePrefetchPolicy,
 }
 
 impl HostAuthorSession {
@@ -127,18 +115,16 @@ impl HostAuthorSession {
     ///
     /// - Enforces `require_cuda = true` (loudly refusing non-CUDA engines per `MF10`).
     /// - Attaches `ctx.process_group()` when running under distributed Ulysses SP.
-    /// - Loads persistent per-GPU measured cost profiles via [`CostProfileStore::load_default`].
     /// - Enables CUDA Graphs, per-block Streaming Graphlets, and [`PinnedDmaConfig::default`].
-    /// - Wires a bounded [`BakedWeightCache`] (with GPU LoRA baking on CUDA) onto `store`.
+    /// - Wires a bounded [`BakedWeightCache`] (with pre-Ready GPU LoRA baking on CUDA) onto `store`.
     pub fn open(ctx: &RunCtx<'_>, store: Arc<CheckpointWeightStore>) -> Result<Self> {
-        Self::open_inner(ctx, store, true, CostProfileStore::load_default())
+        Self::open_inner(ctx, store, true)
     }
 
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
         require_cuda: bool,
-        cost_profile_store: CostProfileStore,
     ) -> Result<Self> {
         let engine = Arc::clone(ctx.engine());
         let config = LiveBackendConfig {
@@ -156,16 +142,11 @@ impl HostAuthorSession {
             backend.set_process_group(Some(Arc::clone(pg)));
         }
 
-        let sku_key = sku_key_for_engine(&engine);
-        let cost_store = Arc::new(Mutex::new(cost_profile_store));
-        backend.apply_cost_profile(sku_key.clone(), Arc::clone(&cost_store));
-
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
 
-        let base_budget = build_base_budget(&engine, ctx.invoke_meta().vram_cap_bytes, 1);
-        let calibrated = backend.calibrate_budget(None, base_budget);
-        let spec = RequestSpec::new(1, OperationId::new("host", "open"), calibrated)
+        let budget = build_base_budget(&engine, ctx.invoke_meta().vram_cap_bytes, 1);
+        let spec = RequestSpec::new(1, OperationId::new("host", "open"), budget)
             .with_cancel(Arc::clone(ctx.cancellation()));
         let mut session = AuthorSession::with_backend(backend, spec);
         session.rebind_weights(Arc::clone(&store));
@@ -174,14 +155,10 @@ impl HostAuthorSession {
             session,
             store,
             baked_cache,
-            cost_store,
-            sku_key,
             default_slot: WeightSlot::DEFAULT.to_owned(),
             next_request_id: 1,
-            last_ctx_lora_epoch: LoraEpochDigest::ZERO,
+            active_adapter_fingerprint: None,
             text_encode_template: None,
-            pending_prefetch: StagePrefetchQueue::new(),
-            prefetch_policy: StagePrefetchPolicy::default(),
         };
         host.sync_ctx_loras(ctx)?;
         Ok(host)
@@ -219,9 +196,7 @@ impl HostAuthorSession {
 
     /// Replace all active adapter overlays on this session's weight store.
     pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
-        self.session
-            .set_adapters(overlay)
-            .map_err(map_author_error)
+        self.session.set_adapters(overlay).map_err(map_author_error)
     }
 
     /// Push or update a named adapter overlay on this session's weight store.
@@ -237,92 +212,28 @@ impl HostAuthorSession {
 
     /// Remove a named adapter overlay from this session's weight store.
     pub fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
-        self.session
-            .remove_adapter(name)
-            .map_err(map_author_error)
+        self.session.remove_adapter(name).map_err(map_author_error)
     }
 
-    /// Clear all active adapter overlays and reset cached baked LoRA entries.
+    /// Clear all active adapter overlays, reset cached baked LoRA entries for this store, and
+    /// invalidate backend weight bindings.
     pub fn clear_adapters(&mut self) -> u64 {
         let digest = self.store.clear_adapters();
         self.session.rebind_weights(Arc::clone(&self.store));
-        self.last_ctx_lora_epoch = LoraEpochDigest::ZERO;
+        self.active_adapter_fingerprint = None;
         digest
-    }
-
-    /// Set the headroom policy used when draining queued stage prefetches during text encoding.
-    pub fn set_stage_prefetch_policy(&mut self, policy: StagePrefetchPolicy) {
-        self.prefetch_policy = policy;
-    }
-
-    /// Queue upcoming stage weights (e.g., DiT pinned prefix blocks) to be prefetched onto
-    /// `copy_stream` via [`StagePrefetchQueue`] when [`Request::encode_text`] runs.
-    pub fn queue_stage_prefetch(&mut self, items: impl IntoIterator<Item = StagePrefetchItem>) {
-        for item in items {
-            self.pending_prefetch.enqueue(item);
-        }
-    }
-
-    /// Clear any pending queued stage prefetch items.
-    pub fn clear_stage_prefetch(&mut self) {
-        self.pending_prefetch.clear();
-    }
-
-    /// Speculatively prefetch DiT prefix weights onto `copy_stream` via [`StagePrefetchQueue`]
-    /// during prompt encoding, honoring VRAM headroom and `ctx.cancellation()` (`cr-429`).
-    pub fn prefetch_di_t_prefix_during_encode(
-        &mut self,
-        ctx: &RunCtx<'_>,
-        items: impl IntoIterator<Item = StagePrefetchItem>,
-        policy: StagePrefetchPolicy,
-    ) -> StagePrefetchReport {
-        let mut queue = StagePrefetchQueue::new();
-        for item in items {
-            queue.enqueue(item);
-        }
-        self.session.backend_mut().prefetch_pinned_weights(
-            &mut queue,
-            policy,
-            Some(ctx.cancellation().as_ref()),
-        )
-    }
-
-    /// Resolve weight sizes from `self.store()` for `(slot, key)` and speculatively prefetch them
-    /// during prompt encoding via [`Self::prefetch_di_t_prefix_during_encode`].
-    pub fn prefetch_di_t_prefix_keys<S: AsRef<str>>(
-        &mut self,
-        ctx: &RunCtx<'_>,
-        slot: &str,
-        keys: &[S],
-        policy: StagePrefetchPolicy,
-    ) -> StagePrefetchReport {
-        let items: Vec<StagePrefetchItem> = keys
-            .iter()
-            .filter_map(|k| {
-                let key = k.as_ref();
-                let meta = self.store.resolve(slot, key).ok()?;
-                Some(StagePrefetchItem::new(slot, key, meta.bytes))
-            })
-            .collect();
-        self.prefetch_di_t_prefix_during_encode(ctx, items, policy)
     }
 
     /// Execute an async `cr-434` model body through a fresh lifetime-branded [`Request<'r>`].
     ///
     /// Automatically:
-    /// - Builds a calibrated `HardwareBudget` from `ctx.engine()`, `ctx.invoke_meta().vram_cap_bytes`,
-    ///   and the bound [`CostProfileStore`].
+    /// - Builds a `HardwareBudget` from `ctx.engine()` and `ctx.invoke_meta().vram_cap_bytes`.
     /// - Syncs `ctx.process_group()` (Ulysses SP), `ctx.loras()`, `ctx.cancellation()`,
-    ///   `ctx.child_dispatcher()`, `ctx.wait_permit()`, `ctx.text_encoder()`, progress callbacks,
-    ///   and queued [`StagePrefetchQueue`] DiT prefix prefetching during `req.encode_text`.
-    /// - Keeps pinned weights warm on cancellation and atomically flushes measured cost profiles
-    ///   after execution.
-    pub fn run_request<T, F>(
-        &mut self,
-        ctx: &mut RunCtx<'_>,
-        steps_hint: usize,
-        f: F,
-    ) -> Result<T>
+    ///   `ctx.child_dispatcher()`, `ctx.wait_permit()`, `ctx.text_encoder()`, and progress callbacks.
+    /// - Settles request scratch (releasing ephemeral arena/staging buffers and request tensors)
+    ///   on success, ordinary error, AND cancellation while keeping reusable pinned weights warm
+    ///   (`cr-444` Standards #2).
+    pub fn run_request<T, F>(&mut self, ctx: &mut RunCtx<'_>, steps_hint: usize, f: F) -> Result<T>
     where
         F: for<'a, 'r> FnOnce(
             &'a mut Request<'r>,
@@ -348,6 +259,7 @@ impl HostAuthorSession {
         ) -> Pin<Box<dyn Future<Output = AuthorResult<T>> + 'a>>,
     {
         if ctx.is_cancelled() {
+            self.session.drain_ephemeral_keep_pinned();
             return Err(ModelError::Cancelled);
         }
 
@@ -366,19 +278,16 @@ impl HostAuthorSession {
             backend.set_process_group(process_group);
         }
 
-        let base_budget = build_base_budget(&engine, vram_cap_bytes, steps_hint);
-        let calibrated = self.session.backend().calibrate_budget(None, base_budget);
+        let budget = build_base_budget(&engine, vram_cap_bytes, steps_hint);
 
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        let spec = RequestSpec::new(request_id, OperationId::new("host", "run"), calibrated)
+        let spec = RequestSpec::new(request_id, OperationId::new("host", "run"), budget)
             .with_cancel(cancel);
         self.session.set_request_spec(spec);
 
         let default_slot = self.default_slot.clone();
         let text_template = self.text_encode_template.clone();
-        let prefetch_queue = std::mem::take(&mut self.pending_prefetch);
-        let prefetch_policy = self.prefetch_policy;
 
         let res = {
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
@@ -401,9 +310,6 @@ impl HostAuthorSession {
                 .with_progress_cb(move |step, total, _msg| {
                     sink.on_progress(step, total, None);
                 });
-            if !prefetch_queue.is_empty() {
-                host = host.with_prefetch_on_encode(prefetch_queue, prefetch_policy);
-            }
             if let Some(dispatcher) = child_dispatcher {
                 host = host.with_child_dispatcher(dispatcher);
             }
@@ -416,50 +322,29 @@ impl HostAuthorSession {
             out
         };
 
-        if matches!(
-            &res,
-            Err(AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled))
-        ) {
-            self.session.drain_ephemeral_keep_pinned();
-        }
-        let _ = self.flush_cost_profile();
+        // Settle request scratch (arena, staging, request handles) unconditionally on success,
+        // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
+        self.session.drain_ephemeral_keep_pinned();
         res.map_err(map_author_error)
     }
 
-    /// Drain in-flight work and ephemeral arena/staging/prefetch buffers on Tier-2 yield while
-    /// preserving warm pinned weights (`cr-434` §6 rule 6).
+    /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving
+    /// warm pinned weights (`cr-434` §6 rule 6).
     pub fn drain_for_yield(&mut self) {
         self.session.drain_ephemeral_keep_pinned();
     }
 
-    /// Release all GPU backing (arena, staging slots, prefetched weights, pinned weights) and
-    /// clear the baked LoRA host cache on full session eviction / VRAM release.
+    /// Release all GPU backing (arena, staging slots, pinned weights) and clear the baked LoRA
+    /// host cache on full session eviction / VRAM release.
     pub fn drain_all_for_release(&mut self) {
         self.session.drain_ephemeral();
-        self.baked_cache.clear();
-    }
-
-    /// Atomically persist measured GPU H2D and per-block compute timings to [`CostProfileStore`].
-    pub fn flush_cost_profile(&self) -> std::io::Result<()> {
-        self.session.backend().flush_cost_profile()
-    }
-
-    /// Active canonical GPU SKU key used for persistent cost profile lookups.
-    #[inline]
-    pub fn gpu_sku_key(&self) -> &GpuSkuKey {
-        &self.sku_key
+        self.baked_cache.invalidate_source(self.store.source_id());
     }
 
     /// Number of pinned weights currently resident on device.
     #[inline]
     pub fn resident_pinned_weight_count(&self) -> usize {
         self.session.backend().resident_pinned_weight_count()
-    }
-
-    /// Number of speculatively prefetched weights currently staged on device.
-    #[inline]
-    pub fn prefetched_weight_count(&self) -> usize {
-        self.session.backend().prefetched_weight_count()
     }
 
     /// Snapshot of the host [`BakedWeightCache`] telemetry.
@@ -469,21 +354,40 @@ impl HostAuthorSession {
 
     fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<()> {
         let loras = ctx.loras();
-        let epoch = loras.epoch_digest();
-        if epoch == self.last_ctx_lora_epoch {
+        let incoming_fp = compute_lora_set_digest(loras);
+        let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
+
+        // On initial session open (`None`), always reset any leftover overlays on a reused store
+        // even when both initial and incoming epochs are zero (`cr-444` P0-1).
+        if self.active_adapter_fingerprint.is_none() {
+            if is_empty {
+                self.store.clear_adapters();
+                self.session.rebind_weights(Arc::clone(&self.store));
+            } else {
+                self.store.clear_adapters();
+                let _ = self.push_adapter(
+                    CTX_LORA_ADAPTER_NAME,
+                    AdapterOverlay::from_lora_set(Arc::clone(loras)),
+                )?;
+            }
+            self.active_adapter_fingerprint = Some(incoming_fp);
             return Ok(());
         }
-        if loras.is_empty() {
+
+        if self.active_adapter_fingerprint == Some(incoming_fp) {
+            return Ok(());
+        }
+
+        if is_empty {
             let _ = self.remove_adapter(CTX_LORA_ADAPTER_NAME)?;
+            self.session.rebind_weights(Arc::clone(&self.store));
         } else {
             let _ = self.push_adapter(
                 CTX_LORA_ADAPTER_NAME,
                 AdapterOverlay::from_lora_set(Arc::clone(loras)),
             )?;
         }
-        self.last_ctx_lora_epoch = epoch;
-        // Touch cost store handle to keep field actively tracked on all targets.
-        let _ = &self.cost_store;
+        self.active_adapter_fingerprint = Some(incoming_fp);
         Ok(())
     }
 }
@@ -538,33 +442,19 @@ mod tests {
     }
 
     #[test]
-    fn host_author_session_bridges_request_encode_prefetch_adapters_yield_and_cost_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile_path = dir.path().join("gpu_cost_profiles.json");
-
+    fn host_author_session_bridges_request_clears_reopened_overlays_and_settles_scratch() {
         let mut harness = LocalRunHarness::new().with_text_encoder(FixedTextEncoder);
         let store = Arc::new(CheckpointWeightStore::new());
-        // Identity 4x4 projection weight + prefetched DiT prefix weight.
         let mut eye = vec![0.0_f32; 16];
         for i in 0..4 {
             eye[i * 4 + i] = 1.0;
         }
-        store.insert_f32("model", "proj.weight", [4, 4], &eye).unwrap();
         store
-            .insert_f32("model", "dit.block0.weight", [4, 4], &eye)
+            .insert_f32("model", "proj.weight", [4, 4], &eye)
             .unwrap();
 
         let mut ctx = harness.ctx().unwrap();
-        let mut host = HostAuthorSession::open_inner(
-            &ctx,
-            Arc::clone(&store),
-            false,
-            CostProfileStore::load(&profile_path),
-        )
-        .unwrap();
-
-        // Queue DiT prefix prefetch to overlap with req.encode_text.
-        host.queue_stage_prefetch([StagePrefetchItem::new("model", "dit.block0.weight", 64)]);
+        let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
 
         let prompt = Prompt::from_text("a crisp lake");
         let out = host
@@ -573,14 +463,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.to_f32().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(host.prefetched_weight_count(), 1);
+        // Request scratch settled on success while pinned weight stays warm!
         assert_eq!(host.resident_pinned_weight_count(), 1);
-        assert!(profile_path.is_file(), "CostProfileStore must flush atomically");
+        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
+        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
 
-        // drain_for_yield releases ephemera/prefetch while keeping pinned weights warm!
-        host.drain_for_yield();
+        // Request scratch also settles on ordinary error while keeping pinned weight warm.
+        let err_res: Result<HostTensor> = host.run_request(&mut ctx, 4, |req| {
+            Box::pin(async move {
+                let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let _ = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                Err(AuthorError::InvalidOp {
+                    op: "test_fail".into(),
+                    detail: "intentional error".into(),
+                })
+            })
+        });
+        assert!(err_res.is_err());
         assert_eq!(host.resident_pinned_weight_count(), 1);
-        assert_eq!(host.prefetched_weight_count(), 0);
+        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
+        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
 
         // Adapter push uses BakedWeightCache and updates output deterministically.
         let layer = LoraLayerDelta::new(
@@ -617,5 +519,21 @@ mod tests {
             .unwrap();
         assert_eq!(boosted.to_f32().unwrap(), vec![2.0, 2.0, 3.0, 4.0]);
         assert!(host.baked_cache_stats().bakes >= 1);
+        drop(host);
+
+        // Reopen Session B on the SAME store with empty ctx.loras() (both initial & incoming epochs 0):
+        // MUST clear Session A's overlay and produce unadapted base output [1, 2, 3, 4]!
+        let mut host_b = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
+        let prompt3 = Prompt::from_text("clean session b");
+        let clean = host_b
+            .run_request(&mut ctx, 4, move |req| {
+                Box::pin(run_linear_pipeline(req, prompt3))
+            })
+            .unwrap();
+        assert_eq!(
+            clean.to_f32().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            "reopening session B with no adapters must clear prior session A overlay"
+        );
     }
 }

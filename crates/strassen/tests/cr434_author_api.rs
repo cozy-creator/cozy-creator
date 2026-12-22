@@ -5,7 +5,7 @@
 //!   eager concurrent `spawn` on `#5390` `ChildDispatcher`, `state`, `advance_with_output`).
 //! - Exact `signatures.rs` `explicit_av` coupled `(video, audio)` transactional `State<'r, (Tensor, Tensor)>`.
 //! - Resident `DeviceTensorStore` verification: `host_to_device_input_bytes_last_run == 0`,
-//!   `device_to_host_output_bytes_last_run == 0`, forced `spill_tensor` + restore, stale generation
+//!   `device_to_host_output_bytes_last_run == 0`, resident readback, stale generation
 //!   `ValueLost`, and Heun dual-slope sequential CFG.
 
 #![forbid(unsafe_code)]
@@ -377,10 +377,8 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         "resident step_op advance must transfer 0 B H2D"
     );
 
-    // 3. Forced spill + transparent restore matches resident bytes bit-for-bit.
+    // 3. Resident readback matches expected bytes bit-for-bit without host spill.
     let dev_id = host.device_tensor_id(last_hid).unwrap().clone();
-    let spilled = host.session_mut().spill_tensor(&dev_id).unwrap();
-    assert_eq!(spilled, 16);
     let restored = host.session_mut().readback_tensor(&dev_id).unwrap();
     assert_eq!(
         restored,

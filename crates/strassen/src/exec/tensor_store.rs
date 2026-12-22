@@ -1,11 +1,22 @@
 //! Runtime-owned device-resident tensor store (`DeviceTensorStore`) backing immutable
 //! `Tensor<'r>` and mutable versioned `State<'r>` across separate [`CompiledPlan`] executions
-//! with zero per-step host D2H/H2D round-trips (`cr-434` §6 & §7).
+//! with zero per-step host D2H/H2D round-trips (`cr-434` §6 & §7, `cr-444` P0-2).
+//!
+//! Security & safety invariants:
+//! - Every [`DeviceTensorStore`] owns a process-global monotonic `store_id` and optional
+//!   `device_ordinal`. Both [`DeviceTensorId`] and [`StateSlotId`] embed `(store_id, device_ordinal)`
+//!   and intentionally do NOT implement `Serialize` or `Deserialize`, preventing handle forgery
+//!   and cross-store aliasing.
+//! - Every [`StateSlot`] mutation requires the consumed `expected_version`, and multi-slot
+//!   updates publish atomically through [`DeviceTensorStore::commit_state_group`].
+//! - No public host spill tier exists; missing or invalidated backing fails loudly with
+//!   [`ExecError::ValueLost`].
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +30,17 @@ use crate::cuda_ffi::{CuDevicePtr, DeviceBuf};
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
 
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_store_id() -> u64 {
+    NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg(feature = "cuda")]
 fn map_cuda_store_err(location: &str, requested_bytes: u64, err: crate::Error) -> ExecError {
     match err {
+        crate::Error::Cancelled => ExecError::Cancelled,
         crate::Error::OutOfMemory(msg) => ExecError::OutOfMemory {
             location: format!("{location}: {msg}"),
             requested_bytes,
@@ -43,9 +62,11 @@ fn map_cuda_store_err(location: &str, requested_bytes: u64, err: crate::Error) -
     }
 }
 
-/// Opaque handle `(id, generation, desc, byte_len)` to a tensor owned by [`DeviceTensorStore`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Opaque, non-serializable handle to a tensor owned by one [`DeviceTensorStore`] instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeviceTensorId {
+    pub(crate) store_id: u64,
+    pub(crate) device_ordinal: Option<usize>,
     id: u64,
     generation: u64,
     desc: TensorDesc,
@@ -53,10 +74,30 @@ pub struct DeviceTensorId {
 }
 
 impl DeviceTensorId {
-    #[inline] pub fn id(&self) -> u64 { self.id }
-    #[inline] pub fn generation(&self) -> u64 { self.generation }
-    #[inline] pub fn desc(&self) -> &TensorDesc { &self.desc }
-    #[inline] pub fn byte_len(&self) -> u64 { self.byte_len }
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+    #[inline]
+    pub fn device_ordinal(&self) -> Option<usize> {
+        self.device_ordinal
+    }
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    #[inline]
+    pub fn desc(&self) -> &TensorDesc {
+        &self.desc
+    }
+    #[inline]
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
 }
 
 /// Graph input supplied to [`crate::exec::execute_plan_with_bindings`] or
@@ -65,19 +106,24 @@ impl DeviceTensorId {
 pub enum ExecInput<'a> {
     /// Borrowed host bytes uploaded via H2D into the planned arena slice.
     Host(&'a [u8]),
-    /// Backend-owned device tensor copied directly DtoD on `compute_stream` (zero host transfer;
-    /// transparently restored if previously spilled).
+    /// Backend-owned device tensor copied directly DtoD on `compute_stream` (zero host transfer).
     Device(DeviceTensorId),
 }
 
 impl<'a> From<&'a [u8]> for ExecInput<'a> {
-    fn from(bytes: &'a [u8]) -> Self { Self::Host(bytes) }
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Host(bytes)
+    }
 }
 impl<'a> From<&'a Vec<u8>> for ExecInput<'a> {
-    fn from(bytes: &'a Vec<u8>) -> Self { Self::Host(bytes.as_slice()) }
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Host(bytes.as_slice())
+    }
 }
 impl From<DeviceTensorId> for ExecInput<'_> {
-    fn from(handle: DeviceTensorId) -> Self { Self::Device(handle) }
+    fn from(handle: DeviceTensorId) -> Self {
+        Self::Device(handle)
+    }
 }
 
 /// Destination storage class for one declared graph output after `TerminalJoin`.
@@ -109,12 +155,32 @@ pub struct BoundExecOutput {
     pub check_receipt: CheckReceipt,
 }
 
-/// Opaque identifier for a transactional versioned state slot inside [`DeviceTensorStore`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct StateSlotId(pub u64);
+/// Opaque, non-serializable identifier for a transactional versioned state slot inside one
+/// [`DeviceTensorStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateSlotId {
+    pub(crate) store_id: u64,
+    pub(crate) device_ordinal: Option<usize>,
+    id: u64,
+}
+
+impl StateSlotId {
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+    #[inline]
+    pub fn device_ordinal(&self) -> Option<usize> {
+        self.device_ordinal
+    }
+}
 
 /// Committed snapshot of a versioned state slot (`cr-434` §6 & §7).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSlot {
     pub current: DeviceTensorId,
     pub version: u64,
@@ -124,14 +190,6 @@ enum TensorBacking {
     #[cfg(feature = "cuda")]
     CudaDevice(DeviceBuf),
     CpuResident(Arc<Vec<u8>>),
-    SpilledHost(Arc<Vec<u8>>),
-}
-
-impl TensorBacking {
-    #[inline]
-    fn is_spilled(&self) -> bool {
-        matches!(self, Self::SpilledHost(_))
-    }
 }
 
 struct TensorEntry {
@@ -142,16 +200,17 @@ struct TensorEntry {
     backing: TensorBacking,
 }
 
-/// Runtime-owned store for device-resident immutable tensors, spill/restore, generation fencing
-/// (`ExecError::ValueLost`), alias refcounting, and transactional `StateSlot` versioning.
+/// Runtime-owned store for device-resident immutable tensors, generation fencing
+/// (`ExecError::ValueLost`), alias refcounting, and atomic versioned `StateSlot` commits.
 pub struct DeviceTensorStore {
+    store_id: u64,
+    device_ordinal: Option<usize>,
     generation: u64,
     next_tensor_id: u64,
     next_state_id: u64,
     entries: BTreeMap<u64, TensorEntry>,
     states: BTreeMap<StateSlotId, StateSlot>,
     resident_tensor_bytes: u64,
-    spilled_tensor_bytes: u64,
 }
 
 impl Default for DeviceTensorStore {
@@ -162,21 +221,42 @@ impl Default for DeviceTensorStore {
 
 impl DeviceTensorStore {
     pub fn new() -> Self {
+        Self::with_device_ordinal(None)
+    }
+
+    pub fn with_device_ordinal(device_ordinal: Option<usize>) -> Self {
         Self {
+            store_id: next_store_id(),
+            device_ordinal,
             generation: 1,
             next_tensor_id: 1,
             next_state_id: 1,
             entries: BTreeMap::new(),
             states: BTreeMap::new(),
             resident_tensor_bytes: 0,
-            spilled_tensor_bytes: 0,
         }
     }
 
-    #[inline] pub fn generation(&self) -> u64 { self.generation }
-    #[inline] pub fn live_tensor_count(&self) -> usize { self.entries.len() }
-    #[inline] pub fn resident_tensor_bytes(&self) -> u64 { self.resident_tensor_bytes }
-    #[inline] pub fn spilled_tensor_bytes(&self) -> u64 { self.spilled_tensor_bytes }
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+    #[inline]
+    pub fn device_ordinal(&self) -> Option<usize> {
+        self.device_ordinal
+    }
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    #[inline]
+    pub fn live_tensor_count(&self) -> usize {
+        self.entries.len()
+    }
+    #[inline]
+    pub fn resident_tensor_bytes(&self) -> u64 {
+        self.resident_tensor_bytes
+    }
 
     fn value_lost(&self, tensor_id: u64, handle_generation: u64, reason: String) -> ExecError {
         ExecError::ValueLost {
@@ -194,10 +274,12 @@ impl DeviceTensorStore {
         backing: TensorBacking,
         context: &str,
     ) -> Result<DeviceTensorId, ExecError> {
-        let declared = desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
-            context: context.to_owned(),
-            detail: e.to_string(),
-        })?;
+        let declared = desc
+            .byte_len()
+            .map_err(|e| ExecError::InvalidTensorBinding {
+                context: context.to_owned(),
+                detail: e.to_string(),
+            })?;
         if byte_len != declared {
             return Err(ExecError::ByteLengthMismatch {
                 context: context.to_owned(),
@@ -207,35 +289,116 @@ impl DeviceTensorStore {
         }
         let id = self.next_tensor_id;
         self.next_tensor_id = self.next_tensor_id.saturating_add(1);
-        let handle = DeviceTensorId { id, generation: self.generation, desc: desc.clone(), byte_len: declared };
+        let handle = DeviceTensorId {
+            store_id: self.store_id,
+            device_ordinal: self.device_ordinal,
+            id,
+            generation: self.generation,
+            desc: desc.clone(),
+            byte_len: declared,
+        };
         self.entries.insert(
             id,
-            TensorEntry { generation: self.generation, desc, byte_len: declared, refcount: 1, backing },
+            TensorEntry {
+                generation: self.generation,
+                desc,
+                byte_len: declared,
+                refcount: 1,
+                backing,
+            },
         );
         self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(declared);
         Ok(handle)
     }
 
     fn lookup_entry(&self, handle: &DeviceTensorId, ctx: &str) -> Result<&TensorEntry, ExecError> {
+        if handle.store_id != self.store_id {
+            return Err(ExecError::InvalidTensorBinding {
+                context: ctx.to_owned(),
+                detail: format!(
+                    "foreign tensor handle {} belongs to store {} (live store is {})",
+                    handle.id, handle.store_id, self.store_id
+                ),
+            });
+        }
+        if handle.device_ordinal != self.device_ordinal {
+            return Err(ExecError::InvalidTensorBinding {
+                context: ctx.to_owned(),
+                detail: format!(
+                    "tensor handle {} device ordinal {:?} != store device ordinal {:?}",
+                    handle.id, handle.device_ordinal, self.device_ordinal
+                ),
+            });
+        }
         if handle.generation != self.generation {
-            return Err(self.value_lost(handle.id, handle.generation, format!("{ctx}: stale generation")));
+            return Err(self.value_lost(
+                handle.id,
+                handle.generation,
+                format!("{ctx}: stale generation"),
+            ));
         }
         let Some(entry) = self.entries.get(&handle.id) else {
-            return Err(self.value_lost(handle.id, handle.generation, format!("{ctx}: backing released")));
+            return Err(self.value_lost(
+                handle.id,
+                handle.generation,
+                format!("{ctx}: backing released"),
+            ));
         };
         if entry.generation != handle.generation {
-            return Err(self.value_lost(handle.id, handle.generation, format!("{ctx}: generation mismatch")));
+            return Err(self.value_lost(
+                handle.id,
+                handle.generation,
+                format!("{ctx}: generation mismatch"),
+            ));
         }
         if entry.desc != handle.desc || entry.byte_len != handle.byte_len {
             return Err(ExecError::InvalidTensorBinding {
                 context: ctx.to_owned(),
-                detail: format!("handle {:?} ({} B) != entry {:?} ({} B)", handle.desc, handle.byte_len, entry.desc, entry.byte_len),
+                detail: format!(
+                    "handle {:?} ({} B) != entry {:?} ({} B)",
+                    handle.desc, handle.byte_len, entry.desc, entry.byte_len
+                ),
             });
         }
         Ok(entry)
     }
 
-    /// Validate that `handle` is live, current-generation, and matches `expected_desc` / `expected_bytes`.
+    fn validate_state_slot_id(
+        &self,
+        slot_id: StateSlotId,
+        ctx: &str,
+    ) -> Result<&StateSlot, ExecError> {
+        if slot_id.store_id != self.store_id {
+            return Err(ExecError::InvalidTensorBinding {
+                context: ctx.to_owned(),
+                detail: format!(
+                    "foreign state slot {} belongs to store {} (live store is {})",
+                    slot_id.id, slot_id.store_id, self.store_id
+                ),
+            });
+        }
+        if slot_id.device_ordinal != self.device_ordinal {
+            return Err(ExecError::InvalidTensorBinding {
+                context: ctx.to_owned(),
+                detail: format!(
+                    "state slot {} device ordinal {:?} != store device ordinal {:?}",
+                    slot_id.id, slot_id.device_ordinal, self.device_ordinal
+                ),
+            });
+        }
+        let Some(slot) = self.states.get(&slot_id) else {
+            return Err(self.value_lost(
+                slot_id.id,
+                0,
+                format!("{ctx}: state slot does not exist or was invalidated"),
+            ));
+        };
+        self.validate_handle(&slot.current, None, None, ctx)?;
+        Ok(slot)
+    }
+
+    /// Validate that `handle` belongs to this store/device, is live and current-generation, and
+    /// matches `expected_desc` / `expected_bytes`.
     pub fn validate_handle(
         &self,
         handle: &DeviceTensorId,
@@ -244,13 +407,17 @@ impl DeviceTensorStore {
         context: &str,
     ) -> Result<(), ExecError> {
         let entry = self.lookup_entry(handle, context)?;
-        if let Some(desc) = expected_desc && entry.desc != *desc {
+        if let Some(desc) = expected_desc
+            && entry.desc != *desc
+        {
             return Err(ExecError::InvalidTensorBinding {
                 context: context.to_owned(),
                 detail: format!("expected descriptor {:?}, got {:?}", desc, entry.desc),
             });
         }
-        if let Some(exp) = expected_bytes && entry.byte_len != exp {
+        if let Some(exp) = expected_bytes
+            && entry.byte_len != exp
+        {
             return Err(ExecError::ByteLengthMismatch {
                 context: context.to_owned(),
                 expected: usize::try_from(exp).unwrap_or(usize::MAX),
@@ -264,13 +431,18 @@ impl DeviceTensorStore {
         Ok(self.lookup_entry(handle, "refcount")?.refcount)
     }
 
-    pub fn is_spilled(&self, handle: &DeviceTensorId) -> Result<bool, ExecError> {
-        Ok(self.lookup_entry(handle, "is_spilled")?.backing.is_spilled())
-    }
-
-    pub fn insert_cpu_resident(&mut self, desc: TensorDesc, bytes: Vec<u8>) -> Result<DeviceTensorId, ExecError> {
+    pub fn insert_cpu_resident(
+        &mut self,
+        desc: TensorDesc,
+        bytes: Vec<u8>,
+    ) -> Result<DeviceTensorId, ExecError> {
         let len = bytes.len() as u64;
-        self.insert_resident(desc, len, TensorBacking::CpuResident(Arc::new(bytes)), "insert_cpu_resident")
+        self.insert_resident(
+            desc,
+            len,
+            TensorBacking::CpuResident(Arc::new(bytes)),
+            "insert_cpu_resident",
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -286,128 +458,77 @@ impl DeviceTensorStore {
                 detail: format!("DeviceBuf {} B < tensor {} B", buf.bytes(), byte_len),
             });
         }
-        self.insert_resident(desc, byte_len, TensorBacking::CudaDevice(buf), "insert_cuda_device")
+        self.insert_resident(
+            desc,
+            byte_len,
+            TensorBacking::CudaDevice(buf),
+            "insert_cuda_device",
+        )
     }
 
-    /// Borrow resident CPU bytes, transparently restoring from `SpilledHost`. Returns `(bytes, restored_h2d_bytes)`.
-    pub fn read_cpu_or_restore(
-        &mut self,
+    /// Borrow resident CPU bytes directly (zero host spill restore).
+    pub fn read_cpu_resident(
+        &self,
         handle: &DeviceTensorId,
         expected_desc: &TensorDesc,
-    ) -> Result<(Arc<Vec<u8>>, u64), ExecError> {
-        let exp = expected_desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
-            context: "read_cpu_or_restore".to_owned(),
-            detail: e.to_string(),
-        })?;
-        self.validate_handle(handle, Some(expected_desc), Some(exp), "read_cpu_or_restore")?;
-        let entry = self.entries.get_mut(&handle.id).expect("validated");
+    ) -> Result<Arc<Vec<u8>>, ExecError> {
+        let exp = expected_desc
+            .byte_len()
+            .map_err(|e| ExecError::InvalidTensorBinding {
+                context: "read_cpu_resident".to_owned(),
+                detail: e.to_string(),
+            })?;
+        self.validate_handle(handle, Some(expected_desc), Some(exp), "read_cpu_resident")?;
+        let entry = self.entries.get(&handle.id).expect("validated");
         match &entry.backing {
-            TensorBacking::CpuResident(arc) => Ok((Arc::clone(arc), 0)),
-            TensorBacking::SpilledHost(arc) => {
-                let bytes = Arc::clone(arc);
-                entry.backing = TensorBacking::CpuResident(Arc::clone(&bytes));
-                self.spilled_tensor_bytes = self.spilled_tensor_bytes.saturating_sub(entry.byte_len);
-                self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(entry.byte_len);
-                Ok((bytes, entry.byte_len))
-            }
+            TensorBacking::CpuResident(arc) => Ok(Arc::clone(arc)),
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
-                context: "read_cpu_or_restore".to_owned(),
+                context: "read_cpu_resident".to_owned(),
                 detail: "CUDA device tensor cannot be consumed on CPU path".to_owned(),
             }),
         }
     }
 
-    /// Copy `handle` DtoD on `compute_stream` into `dst_ptr`, transparently restoring from spill
-    /// if needed. Returns `(restored_h2d_bytes, dtod_bytes)`.
+    /// Copy resident CUDA `handle` DtoD on `compute_stream` into `dst_ptr` with zero allocations.
     #[cfg(feature = "cuda")]
     pub(crate) fn copy_to_cuda_arena(
-        &mut self,
+        &self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
         expected_desc: &TensorDesc,
         dst_ptr: CuDevicePtr,
         expected_len: usize,
-    ) -> Result<(u64, u64), ExecError> {
-        self.validate_handle(handle, Some(expected_desc), Some(expected_len as u64), "copy_to_cuda_arena")?;
-        let entry = self.entries.get_mut(&handle.id).expect("validated");
-        let mut restored_h2d = 0u64;
-        let need_upload = match &entry.backing {
-            TensorBacking::CudaDevice(_) => None,
-            TensorBacking::SpilledHost(arc) => Some((Arc::clone(arc), true)),
-            TensorBacking::CpuResident(arc) => Some((Arc::clone(arc), false)),
-        };
-        if let Some((host, was_spilled)) = need_upload {
-            let alloc_len = if expected_len == 0 { 0 } else { expected_len.max(256) };
-            let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
-                .map_err(|e| map_cuda_store_err("restore_device_tensor", alloc_len as u64, e))?;
-            if !host.is_empty() {
-                buf.upload_sync(&host, cuda.compute_stream())
-                    .map_err(|e| map_cuda_store_err("restore_device_tensor_h2d", host.len() as u64, e))?;
-            }
-            entry.backing = TensorBacking::CudaDevice(buf);
-            if was_spilled {
-                self.spilled_tensor_bytes = self.spilled_tensor_bytes.saturating_sub(entry.byte_len);
-                self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(entry.byte_len);
-            }
-            restored_h2d = entry.byte_len;
-        }
-        let TensorBacking::CudaDevice(ref buf) = entry.backing else { unreachable!() };
-        cuda.dtod_async(dst_ptr, buf.ptr(), expected_len)
-            .map_err(|e| map_cuda_store_err("copy_device_input_dtod", expected_len as u64, e))?;
-        Ok((restored_h2d, expected_len as u64))
-    }
-
-    pub fn spill_cpu(&mut self, handle: &DeviceTensorId) -> Result<u64, ExecError> {
-        self.validate_handle(handle, None, None, "spill_tensor")?;
-        let entry = self.entries.get_mut(&handle.id).expect("validated");
+    ) -> Result<u64, ExecError> {
+        self.validate_handle(
+            handle,
+            Some(expected_desc),
+            Some(expected_len as u64),
+            "copy_to_cuda_arena",
+        )?;
+        let entry = self.entries.get(&handle.id).expect("validated");
         match &entry.backing {
-            TensorBacking::SpilledHost(_) => Ok(0),
-            TensorBacking::CpuResident(arc) => {
-                entry.backing = TensorBacking::SpilledHost(Arc::clone(arc));
-                self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
-                self.spilled_tensor_bytes = self.spilled_tensor_bytes.saturating_add(entry.byte_len);
-                Ok(entry.byte_len)
+            TensorBacking::CudaDevice(buf) => {
+                if expected_len > 0 {
+                    cuda.dtod_async(dst_ptr, buf.ptr(), expected_len)
+                        .map_err(|e| {
+                            map_cuda_store_err("copy_device_input_dtod", expected_len as u64, e)
+                        })?;
+                }
+                Ok(expected_len as u64)
             }
-            #[cfg(feature = "cuda")]
-            TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
-                context: "spill_cpu".to_owned(),
-                detail: "CUDA device tensor requires spill_cuda".to_owned(),
+            TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
+                context: "copy_to_cuda_arena".to_owned(),
+                detail: "CPU-resident tensor cannot be consumed on CUDA path without host import"
+                    .to_owned(),
             }),
         }
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(crate) fn spill_cuda(&mut self, cuda: &CudaEngineInner, handle: &DeviceTensorId) -> Result<u64, ExecError> {
-        self.validate_handle(handle, None, None, "spill_tensor")?;
-        let entry = self.entries.get_mut(&handle.id).expect("validated");
-        let host = match &entry.backing {
-            TensorBacking::SpilledHost(_) => return Ok(0),
-            TensorBacking::CpuResident(arc) => Arc::clone(arc),
-            TensorBacking::CudaDevice(buf) => {
-                let len = usize::try_from(entry.byte_len).map_err(|_| ExecError::Backend {
-                    context: "spill_cuda".to_owned(),
-                    detail: "tensor length exceeds usize".to_owned(),
-                })?;
-                let mut dst = vec![0u8; len];
-                if !dst.is_empty() {
-                    buf.download_sync(&mut dst, cuda.compute_stream())
-                        .map_err(|e| map_cuda_store_err("spill_cuda_dtoh", entry.byte_len, e))?;
-                }
-                Arc::new(dst)
-            }
-        };
-        entry.backing = TensorBacking::SpilledHost(host);
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
-        self.spilled_tensor_bytes = self.spilled_tensor_bytes.saturating_add(entry.byte_len);
-        Ok(entry.byte_len)
     }
 
     pub fn readback_cpu(&self, handle: &DeviceTensorId) -> Result<(Vec<u8>, bool), ExecError> {
         let entry = self.lookup_entry(handle, "readback_tensor")?;
         match &entry.backing {
             TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
-            TensorBacking::SpilledHost(arc) => Ok((arc.as_ref().clone(), false)),
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "readback_cpu".to_owned(),
@@ -417,7 +538,11 @@ impl DeviceTensorStore {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn readback_cuda(&self, cuda: &CudaEngineInner, handle: &DeviceTensorId) -> Result<(Vec<u8>, bool), ExecError> {
+    pub(crate) fn readback_cuda(
+        &self,
+        cuda: &CudaEngineInner,
+        handle: &DeviceTensorId,
+    ) -> Result<(Vec<u8>, bool), ExecError> {
         let entry = self.lookup_entry(handle, "readback_tensor")?;
         match &entry.backing {
             TensorBacking::CudaDevice(buf) => {
@@ -433,17 +558,19 @@ impl DeviceTensorStore {
                 Ok((out, true))
             }
             TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
-            TensorBacking::SpilledHost(arc) => Ok((arc.as_ref().clone(), false)),
         }
     }
 
     pub fn retain_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
         self.validate_handle(handle, None, None, "retain_tensor")?;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
-        entry.refcount = entry.refcount.checked_add(1).ok_or_else(|| ExecError::Backend {
-            context: "retain_tensor".to_owned(),
-            detail: "refcount overflow".to_owned(),
-        })?;
+        entry.refcount = entry
+            .refcount
+            .checked_add(1)
+            .ok_or_else(|| ExecError::Backend {
+                context: "retain_tensor".to_owned(),
+                detail: "refcount overflow".to_owned(),
+            })?;
         Ok(entry.refcount)
     }
 
@@ -454,12 +581,11 @@ impl DeviceTensorStore {
             entry.refcount = entry.refcount.saturating_sub(1);
             entry.refcount
         };
-        if remaining == 0 && let Some(removed) = self.entries.remove(&handle.id) {
-            if removed.backing.is_spilled() {
-                self.spilled_tensor_bytes = self.spilled_tensor_bytes.saturating_sub(removed.byte_len);
-            } else {
-                self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(removed.byte_len);
-            }
+        if remaining == 0
+            && let Some(removed) = self.entries.remove(&handle.id)
+        {
+            self.resident_tensor_bytes =
+                self.resident_tensor_bytes.saturating_sub(removed.byte_len);
         }
         Ok(remaining)
     }
@@ -469,43 +595,162 @@ impl DeviceTensorStore {
         self.entries.clear();
         self.states.clear();
         self.resident_tensor_bytes = 0;
-        self.spilled_tensor_bytes = 0;
         self.generation
     }
 
     pub fn create_state(&mut self, initial: DeviceTensorId) -> Result<StateSlotId, ExecError> {
         self.validate_handle(&initial, None, None, "create_state")?;
-        let slot_id = StateSlotId(self.next_state_id);
+        let slot_id = StateSlotId {
+            store_id: self.store_id,
+            device_ordinal: self.device_ordinal,
+            id: self.next_state_id,
+        };
         self.next_state_id = self.next_state_id.saturating_add(1);
-        self.states.insert(slot_id, StateSlot { current: initial, version: 0 });
+        self.states.insert(
+            slot_id,
+            StateSlot {
+                current: initial,
+                version: 0,
+            },
+        );
         Ok(slot_id)
     }
 
     pub fn state_slot(&self, slot_id: StateSlotId) -> Result<StateSlot, ExecError> {
-        let Some(slot) = self.states.get(&slot_id) else {
-            return Err(self.value_lost(slot_id.0, 0, "state slot does not exist or was invalidated".to_owned()));
-        };
-        self.validate_handle(&slot.current, None, None, "state_slot")?;
-        Ok(slot.clone())
+        Ok(self.validate_state_slot_id(slot_id, "state_slot")?.clone())
     }
 
-    pub fn commit_state(&mut self, slot_id: StateSlotId, next: DeviceTensorId) -> Result<StateSlot, ExecError> {
-        let prior = self.state_slot(slot_id)?;
-        self.validate_handle(&next, Some(&prior.current.desc), Some(prior.current.byte_len), "commit_state")?;
-        let (old, updated) = {
-            let slot = self.states.get_mut(&slot_id).expect("validated");
-            let old = std::mem::replace(&mut slot.current, next);
-            slot.version = slot.version.saturating_add(1);
-            (old, slot.clone())
-        };
-        if old.id != updated.current.id || self.refcount(&old).unwrap_or(0) > 1 {
-            let _ = self.release_tensor(&old);
+    /// Version-checked single-slot commit requiring the consumed `expected_version`.
+    /// A failed or stale commit leaves the prior version, bytes, and refcounts untouched.
+    pub fn commit_state(
+        &mut self,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        next: DeviceTensorId,
+    ) -> Result<StateSlot, ExecError> {
+        let (mut committed, _) =
+            self.commit_state_group(&[(slot_id, expected_version, next)], None)?;
+        Ok(committed.pop().expect("single update produces single slot"))
+    }
+
+    /// Atomically commit one or more `(slot_id, expected_version, next_handle)` state transitions
+    /// (plus an optional co-published output handle).
+    ///
+    /// Phase 1 prevalidates EVERY slot (`store_id`, `device_ordinal`, existence, no duplicate
+    /// slots, `expected_version == current.version`), EVERY `next_handle` (`store_id`,
+    /// `device_ordinal`, live generation, descriptor and byte-length match, refcount sufficiency),
+    /// and `optional_output` BEFORE mutating any state.
+    ///
+    /// Phase 2 infallibly publishes all new handles & versions and releases superseded old handles
+    /// whose refcount reaches 0.
+    pub fn commit_state_group(
+        &mut self,
+        updates: &[(StateSlotId, u64, DeviceTensorId)],
+        optional_output: Option<DeviceTensorId>,
+    ) -> Result<(Vec<StateSlot>, Option<DeviceTensorId>), ExecError> {
+        // Phase 1: complete read-only prevalidation (zero mutations on any error).
+        let mut seen_slots = BTreeSet::new();
+        let mut updating_slots = BTreeSet::new();
+        for (slot_id, expected_version, next_handle) in updates {
+            if !seen_slots.insert(*slot_id) {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "commit_state_group".to_owned(),
+                    detail: format!("duplicate state slot {} in atomic group commit", slot_id.id),
+                });
+            }
+            let prior = self.validate_state_slot_id(*slot_id, "commit_state_group")?;
+            if prior.version != *expected_version {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "commit_state_group".to_owned(),
+                    detail: format!(
+                        "stale state commit for slot {}: expected version {}, live version is {}",
+                        slot_id.id, expected_version, prior.version
+                    ),
+                });
+            }
+            self.validate_handle(
+                next_handle,
+                Some(&prior.current.desc),
+                Some(prior.current.byte_len),
+                "commit_state_group",
+            )?;
+            updating_slots.insert(*slot_id);
         }
-        Ok(updated)
+        if let Some(ref out_handle) = optional_output {
+            self.validate_handle(out_handle, None, None, "commit_state_group_output")?;
+        }
+
+        // Verify every handle referenced by resulting live slots has sufficient refcount to back
+        // all slots referencing it after the atomic swap.
+        let mut required_slot_refs: BTreeMap<u64, usize> = BTreeMap::new();
+        for (sid, slot) in &self.states {
+            if !updating_slots.contains(sid) {
+                *required_slot_refs.entry(slot.current.id).or_insert(0) += 1;
+            }
+        }
+        for (_, _, next_handle) in updates {
+            *required_slot_refs.entry(next_handle.id).or_insert(0) += 1;
+        }
+        for (&hid, &needed) in &required_slot_refs {
+            let live_rc = self.entries.get(&hid).map_or(0, |e| e.refcount);
+            if live_rc < needed {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "commit_state_group".to_owned(),
+                    detail: format!(
+                        "tensor handle {hid} refcount {live_rc} is insufficient for {needed} owning state slot(s)"
+                    ),
+                });
+            }
+        }
+
+        // Phase 2: infallible atomic publication.
+        let mut committed = Vec::with_capacity(updates.len());
+        let mut old_handles = Vec::with_capacity(updates.len());
+        for (slot_id, _, next_handle) in updates {
+            let slot = self.states.get_mut(slot_id).expect("prevalidated");
+            let old = std::mem::replace(&mut slot.current, next_handle.clone());
+            slot.version = slot.version.saturating_add(1);
+            committed.push(slot.clone());
+            old_handles.push(old);
+        }
+
+        // Release each superseded reference while never dropping a handle below the number of live
+        // state slots that still point to it (e.g., self-commit or two-slot swap).
+        for old in old_handles {
+            let min_keep = required_slot_refs.get(&old.id).copied().unwrap_or(0);
+            if let Some(entry) = self.entries.get(&old.id)
+                && entry.refcount > min_keep
+            {
+                let _ = self.release_tensor(&old);
+            }
+        }
+
+        Ok((committed, optional_output))
     }
 
-    pub fn abort_state(&mut self, slot_id: StateSlotId, tentative_outputs: &[DeviceTensorId]) -> Result<StateSlot, ExecError> {
-        let prior = self.state_slot(slot_id)?;
+    pub fn abort_state(
+        &mut self,
+        slot_id: StateSlotId,
+        tentative_outputs: &[DeviceTensorId],
+    ) -> Result<StateSlot, ExecError> {
+        let prior = self.validate_state_slot_id(slot_id, "abort_state")?.clone();
+        for tentative in tentative_outputs {
+            if tentative.store_id != self.store_id
+                || tentative.device_ordinal != self.device_ordinal
+            {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "abort_state".to_owned(),
+                    detail: format!(
+                        "foreign tentative handle {} belongs to store {} (device {:?}), live store is {} (device {:?})",
+                        tentative.id,
+                        tentative.store_id,
+                        tentative.device_ordinal,
+                        self.store_id,
+                        self.device_ordinal
+                    ),
+                });
+            }
+        }
         for tentative in tentative_outputs {
             if tentative.id == prior.current.id && self.refcount(tentative).unwrap_or(0) <= 1 {
                 continue;
@@ -516,9 +761,8 @@ impl DeviceTensorStore {
     }
 
     pub fn drop_state(&mut self, slot_id: StateSlotId) -> Result<(), ExecError> {
-        let Some(slot) = self.states.remove(&slot_id) else {
-            return Err(self.value_lost(slot_id.0, 0, "state slot does not exist or was invalidated".to_owned()));
-        };
+        let _ = self.validate_state_slot_id(slot_id, "drop_state")?;
+        let slot = self.states.remove(&slot_id).expect("validated");
         let _ = self.release_tensor(&slot.current);
         Ok(())
     }
@@ -539,10 +783,162 @@ mod tests {
     }
 
     #[test]
-    fn device_residency_alias_refcount_spill_restore_transactional_state_and_value_lost() {
+    fn foreign_handles_rejected_without_mutation_and_stale_commits_preserve_state() {
+        let desc = TensorDesc::contiguous([1], DType::F32);
+        let mut a = DeviceTensorStore::new();
+        let mut b = DeviceTensorStore::new();
+        assert_ne!(a.store_id(), b.store_id());
+
+        let ah = a
+            .insert_cpu_resident(desc.clone(), 11f32.to_le_bytes().to_vec())
+            .unwrap();
+        let bh = b
+            .insert_cpu_resident(desc.clone(), 22f32.to_le_bytes().to_vec())
+            .unwrap();
+        assert_ne!(ah, bh);
+        assert_eq!(a.readback_cpu(&ah).unwrap().0, 11f32.to_le_bytes());
+        assert_eq!(b.readback_cpu(&bh).unwrap().0, 22f32.to_le_bytes());
+
+        // Foreign handle from A must fail on B across EVERY operation without mutating either store!
+        assert!(matches!(
+            b.readback_cpu(&ah),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        assert!(matches!(
+            b.retain_tensor(&ah),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        assert!(matches!(
+            b.release_tensor(&ah),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        assert!(matches!(
+            b.create_state(ah.clone()),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        let slot_a = a.create_state(ah.clone()).unwrap();
+        assert!(matches!(
+            b.state_slot(slot_a),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        assert!(matches!(
+            b.commit_state(slot_a, 0, bh.clone()),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        assert!(matches!(
+            b.abort_state(slot_a, &[bh.clone()]),
+            Err(ExecError::InvalidTensorBinding { .. })
+        ));
+        // Neither store was mutated by any rejected foreign call.
+        assert_eq!(a.readback_cpu(&ah).unwrap().0, 11f32.to_le_bytes());
+        assert_eq!(b.readback_cpu(&bh).unwrap().0, 22f32.to_le_bytes());
+        assert_eq!((a.refcount(&ah).unwrap(), b.refcount(&bh).unwrap()), (1, 1));
+
+        // Version-checked commit rejects stale writer and preserves v1, its bytes, and refs.
+        let mut s = DeviceTensorStore::new();
+        let mut put = |n: f32| {
+            s.insert_cpu_resident(desc.clone(), n.to_le_bytes().to_vec())
+                .unwrap()
+        };
+        let initial = put(0.0);
+        let first = put(1.0);
+        let stale = put(2.0);
+        let slot = s.create_state(initial).unwrap();
+        let start = s.state_slot(slot).unwrap().version;
+        assert_eq!(start, 0);
+        let committed = s.commit_state(slot, start, first.clone()).unwrap();
+        assert_eq!(committed.version, 1);
+
+        let late = s.commit_state(slot, start, stale.clone());
+        assert!(matches!(late, Err(ExecError::InvalidTensorBinding { .. })));
+        let kept = s.state_slot(slot).unwrap();
+        assert_eq!(kept.version, 1);
+        assert_eq!(kept.current, first);
+        assert_eq!(s.readback_cpu(&kept.current).unwrap().0, 1f32.to_le_bytes());
+        assert_eq!(s.refcount(&kept.current).unwrap(), 1);
+        assert_eq!(s.refcount(&stale).unwrap(), 1);
+    }
+
+    #[test]
+    fn commit_state_group_is_all_or_nothing_across_coupled_slots() {
+        let desc = TensorDesc::contiguous([1], DType::F32);
+        let wrong_desc = TensorDesc::contiguous([2], DType::F32);
+        let mut s = DeviceTensorStore::new();
+        let v0 = s
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[10.0]))
+            .unwrap();
+        let a0 = s
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[20.0]))
+            .unwrap();
+        let sv = s.create_state(v0.clone()).unwrap();
+        let sa = s.create_state(a0.clone()).unwrap();
+
+        // Inject failure on slot 2 (wrong shape): slot 1 MUST remain completely untouched!
+        let v1 = s
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[11.0]))
+            .unwrap();
+        let bad_a1 = s
+            .insert_cpu_resident(wrong_desc, f32_bytes(&[21.0, 22.0]))
+            .unwrap();
+        assert!(
+            s.commit_state_group(&[(sv, 0, v1.clone()), (sa, 0, bad_a1)], None)
+                .is_err()
+        );
+        assert_eq!(
+            (
+                s.state_slot(sv).unwrap().version,
+                s.state_slot(sa).unwrap().version
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            s.readback_cpu(&s.state_slot(sv).unwrap().current)
+                .unwrap()
+                .0,
+            f32_bytes(&[10.0])
+        );
+        assert_eq!(
+            s.readback_cpu(&s.state_slot(sa).unwrap().current)
+                .unwrap()
+                .0,
+            f32_bytes(&[20.0])
+        );
+
+        // Valid coupled group commit + optional output publishes atomically and frees old handles.
+        let a1 = s
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[21.0]))
+            .unwrap();
+        let extra = s.insert_cpu_resident(desc, f32_bytes(&[99.0])).unwrap();
+        let (slots, out) = s
+            .commit_state_group(
+                &[(sv, 0, v1.clone()), (sa, 0, a1.clone())],
+                Some(extra.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            (slots[0].version, slots[1].version, out),
+            (1, 1, Some(extra))
+        );
+        assert!(matches!(
+            s.readback_cpu(&v0),
+            Err(ExecError::ValueLost { .. })
+        ));
+        assert!(matches!(
+            s.readback_cpu(&a0),
+            Err(ExecError::ValueLost { .. })
+        ));
+        assert_eq!(s.readback_cpu(&v1).unwrap().0, f32_bytes(&[11.0]));
+        assert_eq!(s.readback_cpu(&a1).unwrap().0, f32_bytes(&[21.0]));
+    }
+
+    #[test]
+    fn device_residency_alias_refcount_transactional_state_and_value_lost() {
         let desc = TensorDesc::contiguous([1, 4], DType::F32);
         let mut gb = GraphBuilder::new();
-        let (x_id, ref_id) = (gb.input("x", desc.clone()), gb.input("ref_kv", desc.clone()));
+        let (x_id, ref_id) = (
+            gb.input("x", desc.clone()),
+            gb.input("ref_kv", desc.clone()),
+        );
         let y_id = gb.push_op(
             "step_add",
             OpKind::Elementwise(ElementwiseOp::Add),
@@ -571,15 +967,24 @@ mod tests {
         .remove(0);
 
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        let ref_kv = backend.import_tensor(desc.clone(), &f32_bytes(&[1.0, 2.0, 3.0, 4.0])).unwrap();
-        let init_lat = backend.import_tensor(desc.clone(), &f32_bytes(&[10.0, 20.0, 30.0, 40.0])).unwrap();
+        let ref_kv = backend
+            .import_tensor(desc.clone(), &f32_bytes(&[1.0, 2.0, 3.0, 4.0]))
+            .unwrap();
+        let init_lat = backend
+            .import_tensor(desc.clone(), &f32_bytes(&[10.0, 20.0, 30.0, 40.0]))
+            .unwrap();
         let state_id = backend.create_state(init_lat).unwrap();
         let dev_out = BTreeMap::from([(y_id, ExecOutputBinding::Device)]);
 
         for step in 0..2 {
             let cur = backend.state_slot(state_id).unwrap().current;
-            let ins = BTreeMap::from([(x_id, ExecInput::Device(cur)), (ref_id, ExecInput::Device(ref_kv.clone()))]);
-            let out = backend.execute_plan_with_bindings(&graph, &plan, &ins, &dev_out).unwrap();
+            let ins = BTreeMap::from([
+                (x_id, ExecInput::Device(cur)),
+                (ref_id, ExecInput::Device(ref_kv.clone())),
+            ]);
+            let out = backend
+                .execute_plan_with_bindings(&graph, &plan, &ins, &dev_out)
+                .unwrap();
             assert_eq!(out.allocations_during_run, 0);
             assert_eq!(
                 (
@@ -595,34 +1000,54 @@ mod tests {
                 panic!("expected repeated Device outputs");
             };
             assert_eq!(h0, h1);
-            assert_eq!((backend.tensor_store().refcount(h0).unwrap(), backend.stats().resident_tensor_bytes), (2, 48));
+            assert_eq!(
+                (
+                    backend.tensor_store().refcount(h0).unwrap(),
+                    backend.stats().resident_tensor_bytes
+                ),
+                (2, 48)
+            );
             assert_eq!(backend.release_tensor(h1).unwrap(), 1);
-            let committed = backend.commit_state(state_id, h0.clone()).unwrap();
-            assert_eq!((committed.version, backend.stats().resident_tensor_bytes), ((step + 1) as u64, 32));
+            let committed = backend
+                .commit_state(state_id, step as u64, h0.clone())
+                .unwrap();
+            assert_eq!(
+                (committed.version, backend.stats().resident_tensor_bytes),
+                ((step + 1) as u64, 32)
+            );
         }
 
-        // Spill ref_kv -> transparent restore on next step -> abort tentative outputs keeps v2.
-        assert_eq!(backend.spill_tensor(&ref_kv).unwrap(), 16);
-        assert_eq!((backend.stats().spilled_tensor_bytes, backend.tensor_store().is_spilled(&ref_kv).unwrap()), (16, true));
+        // Abort tentative outputs keeps version 2 intact.
         let cur = backend.state_slot(state_id).unwrap().current;
         let out3 = backend
             .execute_plan_with_bindings(
                 &graph,
                 &plan,
-                &BTreeMap::from([(x_id, ExecInput::Device(cur)), (ref_id, ExecInput::Device(ref_kv.clone()))]),
+                &BTreeMap::from([
+                    (x_id, ExecInput::Device(cur)),
+                    (ref_id, ExecInput::Device(ref_kv.clone())),
+                ]),
                 &dev_out,
             )
             .unwrap();
-        assert_eq!((backend.stats().host_to_device_input_bytes_last_run, backend.stats().spilled_tensor_bytes), (16, 0));
+        assert_eq!(backend.stats().host_to_device_input_bytes_last_run, 0);
         let (BoundOutputValue::Device(t0), BoundOutputValue::Device(t1)) =
             (&out3.ordered_outputs[0], &out3.ordered_outputs[1])
         else {
             panic!("expected Device");
         };
-        let kept = backend.abort_state(state_id, &[t0.clone(), t1.clone()]).unwrap();
+        let kept = backend
+            .abort_state(state_id, &[t0.clone(), t1.clone()])
+            .unwrap();
         assert_eq!(kept.version, 2);
-        assert!(matches!(backend.readback_tensor(t0), Err(ExecError::ValueLost { .. })));
-        assert_eq!(backend.readback_tensor(&kept.current).unwrap(), f32_bytes(&[12.0, 24.0, 36.0, 48.0]));
+        assert!(matches!(
+            backend.readback_tensor(t0),
+            Err(ExecError::ValueLost { .. })
+        ));
+        assert_eq!(
+            backend.readback_tensor(&kept.current).unwrap(),
+            f32_bytes(&[12.0, 24.0, 36.0, 48.0])
+        );
 
         // Generation fence rejects stale handles before prepare().
         assert_eq!(backend.invalidate_tensor_generation(), 2);
@@ -630,10 +1055,20 @@ mod tests {
             .execute_plan_with_bindings(
                 &graph,
                 &plan,
-                &BTreeMap::from([(x_id, ExecInput::Device(kept.current)), (ref_id, ExecInput::Device(ref_kv))]),
+                &BTreeMap::from([
+                    (x_id, ExecInput::Device(kept.current)),
+                    (ref_id, ExecInput::Device(ref_kv)),
+                ]),
                 &dev_out,
             )
             .expect_err("stale generation must return ValueLost");
-        assert!(matches!(err, ExecError::ValueLost { handle_generation: 1, live_generation: 2, .. }));
+        assert!(matches!(
+            err,
+            ExecError::ValueLost {
+                handle_generation: 1,
+                live_generation: 2,
+                ..
+            }
+        ));
     }
 }

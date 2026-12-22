@@ -22,9 +22,9 @@ pub mod tensor_store;
 pub mod ulysses;
 
 pub use adapter_cache::{
-    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, CachedLoraWeightSource,
-    DEFAULT_BAKED_WEIGHT_CACHE_BYTES, DenseLoraGpuBakeHook, DenseWeightSpec,
-    EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,
+    DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
+    compute_adapter_stack_digest, compute_lora_set_digest, next_source_instance_id,
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
@@ -39,10 +39,9 @@ pub use cuda_backend::{
 };
 pub use cuda_bind::bind_cuda_plan;
 pub use dma_stage::{
-    DEFAULT_PINNED_DMA_SLOT_BYTES, DEFAULT_PREFETCH_VRAM_RESERVE_BYTES, DmaUploadKind,
-    DmaUploadOutcome, DmaUploadTelemetry, HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES,
-    PINNED_DMA_RING_SLOTS, PinnedDmaConfig, PinnedDmaRing, PrefetchStepOutcome, StagePrefetchItem,
-    StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
+    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
+    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
+    PinnedDmaRing,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
@@ -63,7 +62,8 @@ pub use graph::{
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
-    digest_ring_slot_vas, digest_staged_offsets, partition_schedule_into_segments,
+    digest_plan_layout, digest_ring_slot_vas, digest_staged_offsets,
+    partition_schedule_into_segments,
 };
 pub use kernels::{
     CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,

@@ -28,7 +28,6 @@ use crate::author::sampler::{
     apply_guidance_f32,
 };
 use crate::author::session::AuthorSession;
-use crate::exec::dma_stage::{StagePrefetchPolicy, StagePrefetchQueue};
 use crate::exec::graph::{DType, Layout, OpGraph, TensorDesc, ValId};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
@@ -1514,7 +1513,6 @@ pub struct SessionRequestHost<'a> {
     image_encoder: Option<ImageEncoderFn<'a>>,
     image_decoder: Option<ImageDecoderFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
-    encode_prefetch: Option<(StagePrefetchQueue, StagePrefetchPolicy)>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -1536,7 +1534,6 @@ impl<'a> SessionRequestHost<'a> {
             image_encoder: None,
             image_decoder: None,
             progress_cb: None,
-            encode_prefetch: None,
         }
     }
 
@@ -1589,17 +1586,6 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.progress_cb = Some(Box::new(f));
-        self
-    }
-
-    /// Attach a [`StagePrefetchQueue`] drained onto `copy_stream` via `PinnedDmaRing` when
-    /// `Request::encode_text` runs so upcoming DiT prefix weights overlap prompt encoding.
-    pub fn with_prefetch_on_encode(
-        mut self,
-        queue: StagePrefetchQueue,
-        policy: StagePrefetchPolicy,
-    ) -> Self {
-        self.encode_prefetch = Some((queue, policy));
         self
     }
 
@@ -1879,7 +1865,10 @@ impl RequestHost for SessionRequestHost<'_> {
             });
         }
         self.session.retain_tensor(&next_dev)?;
-        let updated = match self.session.commit_state(slot_id, next_dev.clone()) {
+        let updated = match self
+            .session
+            .commit_state(slot_id, expected_version, next_dev.clone())
+        {
             Ok(slot) => slot,
             Err(err) => {
                 let _ = self.session.abort_state(slot_id, &[next_dev]);
@@ -1909,22 +1898,13 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn encode_text_hook(&mut self, prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        if self.text_encoder.is_none() {
-            return Err(AuthorError::InvalidOp {
+        let f = self
+            .text_encoder
+            .as_mut()
+            .ok_or_else(|| AuthorError::InvalidOp {
                 op: "Request::encode_text".into(),
                 detail: "no text encoder slot bound on SessionRequestHost".into(),
-            });
-        }
-        if let Some((ref mut queue, policy)) = self.encode_prefetch
-            && !queue.is_empty()
-        {
-            let cancel = Arc::clone(&self.session.request_spec().cancel);
-            let _ = self
-                .session
-                .backend_mut()
-                .prefetch_pinned_weights(queue, policy, Some(cancel.as_ref()));
-        }
-        let f = self.text_encoder.as_mut().expect("checked above");
+            })?;
         let tensor = f(prompt)?;
         self.import_host_tensor(tensor)
     }

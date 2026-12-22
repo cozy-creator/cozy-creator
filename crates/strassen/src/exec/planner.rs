@@ -555,6 +555,40 @@ pub struct CompiledPlan {
     pub schedule: Vec<ScheduleOp>,
 }
 
+impl CompiledPlan {
+    /// Total device bytes needed to retain the requested unique `device_outputs` outside the
+    /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B).
+    pub fn surviving_output_bytes(
+        graph: &OpGraph,
+        device_outputs: impl IntoIterator<Item = ValId>,
+    ) -> u64 {
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for val_id in device_outputs {
+            if !seen.insert(val_id) {
+                continue;
+            }
+            if let Some(desc) = graph.value_desc(val_id)
+                && let Ok(len) = desc.byte_len()
+                && len > 0
+            {
+                total = total.saturating_add(len.max(DEFAULT_TENSOR_ALIGN_BYTES));
+            }
+        }
+        total
+    }
+
+    /// Peak total VRAM required by this plan plus surviving device outputs retained after the run.
+    pub fn peak_vram_with_surviving_outputs(
+        &self,
+        graph: &OpGraph,
+        device_outputs: impl IntoIterator<Item = ValId>,
+    ) -> u64 {
+        self.peak_total_vram_bytes
+            .saturating_add(Self::surviving_output_bytes(graph, device_outputs))
+    }
+}
+
 /// Ordered ladder of feasible [`CompiledPlan`]s ranked fastest/lowest-movement first, with
 /// lower-VRAM step-down rungs for hybrid runtime OOM recovery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

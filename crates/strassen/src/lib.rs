@@ -46,14 +46,12 @@ pub use author::{
 #[doc(hidden)]
 pub use cozy_plugin_spec;
 pub use exec::{
-    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BlockCostEntry, BoundExecOutput,
-    BoundOutputValue, CachedLoraWeightSource, CompiledPlan, CostProfileSource, CostProfileStore,
-    CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, DeviceTensorId, DeviceTensorStore,
-    EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding, ExecTarget, GpuCostProfile, GpuSkuKey,
-    GraphBuilder, H2dTransferKind, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder,
-    ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
-    StateSlot, StateSlotId, default_cost_profile_path, execute_plan_with_bindings,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
+    CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, DeviceTensorId,
+    DeviceTensorStore, EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding, ExecTarget,
+    GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
+    OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder, ResidencyMode,
+    StateSlot, StateSlotId, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

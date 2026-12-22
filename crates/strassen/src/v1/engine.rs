@@ -6648,19 +6648,36 @@ impl CudaEngineInner {
     /// Assign or retrieve a bounded-LRU `CUgraphExec` slot lease for
     /// `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`, tearing down any
     /// dead-owner or LRU-evicted `CUgraphExec` handles cleanly on GPU before reuse.
+    ///
+    /// Classifies clean pre-launch slot-table exhaustion as `RecoverableCapture`, while slot
+    /// collisions, `sync_compute_stream()` failures, sticky device faults, and cancellation are
+    /// always `Fatal` (`cr-444` P0-5, `review-5400-exec` S7).
     pub(crate) fn graph_slot_for(
         &self,
         key: GraphSlotKey,
         caller_owner: &Weak<()>,
         hard_protected: &[usize],
         preferred_protected: &[usize],
-    ) -> Result<GraphSlotLease> {
+    ) -> std::result::Result<GraphSlotLease, CaptureSegmentError> {
         let (lease, evicted) = {
             let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.resolve_with_evictions(key, caller_owner, hard_protected, preferred_protected)?
+            slots
+                .resolve_with_evictions(key, caller_owner, hard_protected, preferred_protected)
+                .map_err(|err| {
+                    let recoverable = matches!(
+                        &err,
+                        Error::Schedule(msg) if msg.contains("exceeded Engine max_graph_slots")
+                    );
+                    if recoverable {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    }
+                })?
         };
         if !evicted.is_empty() {
-            self.sync_compute_stream()?;
+            self.sync_compute_stream()
+                .map_err(CaptureSegmentError::Fatal)?;
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.destroy_block_graph_slots(&evicted);
         }
@@ -6703,11 +6720,13 @@ impl CudaEngineInner {
         };
         if let Err((err, recoverable)) = res {
             drop(cap_guard);
-            return Err(if recoverable {
-                CaptureSegmentError::RecoverableCapture(err)
-            } else {
-                CaptureSegmentError::Fatal(err)
-            });
+            return Err(
+                if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                    CaptureSegmentError::RecoverableCapture(err)
+                } else {
+                    CaptureSegmentError::Fatal(err)
+                },
+            );
         }
         self.capturing.store(true, Ordering::Release);
         Ok(cap_guard)
@@ -6735,21 +6754,25 @@ impl CudaEngineInner {
         let graph = match graph_res {
             Ok(g) => g,
             Err((err, recoverable)) => {
-                return Err(if recoverable {
-                    CaptureSegmentError::RecoverableCapture(err)
-                } else {
-                    CaptureSegmentError::Fatal(err)
-                });
+                return Err(
+                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    },
+                );
             }
         };
         let exec = match graph.instantiate_with_reclaim() {
             Ok(e) => e,
             Err((err, recoverable)) => {
-                return Err(if recoverable {
-                    CaptureSegmentError::RecoverableCapture(err)
-                } else {
-                    CaptureSegmentError::Fatal(err)
-                });
+                return Err(
+                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    },
+                );
             }
         };
         {
