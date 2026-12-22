@@ -116,9 +116,9 @@ impl SeqLayout {
         Self::default()
     }
 
-    pub fn seg(mut self, name: &'static str, len: usize, kind: SegKind) -> Self {
+    pub fn seg(mut self, name: impl Into<Cow<'static, str>>, len: usize, kind: SegKind) -> Self {
         self.segments.push(SeqSegSpec {
-            name: Cow::Borrowed(name),
+            name: name.into(),
             len,
             kind,
         });

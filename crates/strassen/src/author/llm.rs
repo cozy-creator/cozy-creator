@@ -6282,6 +6282,8 @@ struct WarmDecodeBindCache {
     fingerprint: GraphFingerprint,
     kv_cap: usize,
     kv_handles: Vec<u64>,
+    recurrent_in_handles: Vec<u64>,
+    recurrent_out_handles: Vec<u64>,
     logits_dtype: DType,
     logits_vocab_len: usize,
     argmax: bool,
@@ -6348,12 +6350,22 @@ where
     let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
     let pos_slice: &[u8] = if mrope_4d { &pos_4d } else { &pos_1d };
 
-    // Ultra-fast warm replay for pure-KV models: zero HashMap/BTreeMap/OpGraph/String/KV-check!
-    if session.conv_histories.is_empty()
-        && session.gdn_states.is_empty()
+    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent models: zero
+    // HashMap/BTreeMap/OpGraph/String rebuilds and zero per-token recurrent DeviceBuf churn!
+    let recurrent_unaliased = session
+        .conv_histories
+        .values()
+        .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1))
+        && session
+            .gdn_states
+            .values()
+            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1));
+    if recurrent_unaliased
         && let Some(cache) = warm_cache.as_ref()
         && cache.argmax == use_argmax
         && cursor + 1 <= cache.kv_cap
+        && cache.recurrent_out_handles.len()
+            == session.conv_histories.len() + session.gdn_states.len()
     {
         let host_inputs: [&[u8]; 7] = [
             &tok_bytes,
@@ -6368,6 +6380,8 @@ where
             cache.fingerprint,
             &host_inputs,
             &cache.kv_handles,
+            &cache.recurrent_in_handles,
+            &cache.recurrent_out_handles,
         )? {
             host.record_llm_stat(LlmStatEvent::GraphReused);
             host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
@@ -6451,7 +6465,12 @@ where
     fast_inputs.push(FastGraphInput::Host(&vq_bytes));
     fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
 
+    enum RecurrentInputKey {
+        Conv(usize, &'static str),
+        Gdn(usize),
+    }
     let mut kv_handles = Vec::with_capacity(recorded.graph.inputs.len().saturating_sub(7));
+    let mut rec_in_keys = Vec::new();
     for &vid in &recorded.graph.inputs[7..] {
         let name = recorded
             .graph
@@ -6501,15 +6520,15 @@ where
                 op: "try_run_lm_decode_fast".into(),
                 detail: format!("malformed conv history layer '{name}'"),
             })?;
-            let t = session
+            let (&(_, static_name), t) = session
                 .conv_histories
                 .iter()
                 .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
-                .map(|(_, t)| t)
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
                 })?;
+            rec_in_keys.push(RecurrentInputKey::Conv(layer_idx, static_name));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else if let Some(rest) = name.strip_prefix("gdn_state_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
@@ -6522,6 +6541,7 @@ where
                     detail: format!("missing GDN state for layer {layer_idx}"),
                 }
             })?;
+            rec_in_keys.push(RecurrentInputKey::Gdn(layer_idx));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else {
             *warm_cache = None;
@@ -6544,30 +6564,51 @@ where
             ),
         });
     }
+    let mut recurrent_out_handles = Vec::with_capacity(expected_recurrent);
     let mut dev_iter = dev_outs.into_iter();
     for hspec in &recorded.history_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .conv_histories
-                .insert((hspec.layer, hspec.name), wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.conv_histories.insert((hspec.layer, hspec.name), t);
         }
     }
     for gspec in &recorded.gdn_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .gdn_states
-                .insert(gspec.layer, wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.gdn_states.insert(gspec.layer, t);
         }
     }
     if expected_recurrent > 0 {
         host.reclaim_dropped_handles();
     }
+    let mut recurrent_in_handles = Vec::with_capacity(rec_in_keys.len());
+    let mut rec_resolved = rec_in_keys.len() == recurrent_out_handles.len();
+    if rec_resolved {
+        for key in &rec_in_keys {
+            let hid = match key {
+                RecurrentInputKey::Conv(layer, name) => {
+                    session.conv_histories.get(&(*layer, *name)).map(Tensor::handle_id)
+                }
+                RecurrentInputKey::Gdn(layer) => session.gdn_states.get(layer).map(Tensor::handle_id),
+            };
+            if let Some(h) = hid {
+                recurrent_in_handles.push(h);
+            } else {
+                rec_resolved = false;
+                break;
+            }
+        }
+    }
     let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
-    if expected_recurrent == 0 {
+    if rec_resolved {
         *warm_cache = Some(WarmDecodeBindCache {
             fingerprint: recorded.graph.fingerprint,
             kv_cap: target_cap,
             kv_handles,
+            recurrent_in_handles,
+            recurrent_out_handles,
             logits_dtype: logits_dt,
             logits_vocab_len: recorded.logits_vocab_len,
             argmax: use_argmax,

@@ -24,6 +24,7 @@ use crate::author::child::{
     CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, SharedChildWaitPermit,
     spawn_via_dispatcher,
 };
+use crate::exec::GraphFingerprint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
     CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
@@ -1100,12 +1101,15 @@ pub trait RequestHost {
             detail: "fast mixed-output execution not supported on this RequestHost".into(),
         })
     }
-    /// Zero-allocation warm CUDA Graph single-token decode fast path for pure-KV models (`cr-445`).
+    /// Zero-allocation warm CUDA Graph single-token decode fast path for both pure-KV and
+    /// unaliased hybrid recurrent models (`cr-445`).
     fn try_replay_warm_decode_graph(
         &mut self,
         _fingerprint: GraphFingerprint,
         _host_inputs: &[&[u8]],
         _direct_handles: &[u64],
+        _recurrent_in_handles: &[u64],
+        _recurrent_out_handles: &[u64],
     ) -> AuthorResult<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -4940,6 +4944,8 @@ impl RequestHost for SessionRequestHost<'_> {
         fingerprint: GraphFingerprint,
         host_inputs: &[&[u8]],
         direct_handles: &[u64],
+        recurrent_in_handles: &[u64],
+        recurrent_out_handles: &[u64],
     ) -> AuthorResult<Option<Vec<u8>>> {
         if let Some(err) = self.wait_permit_error() {
             return Err(err);
@@ -4951,9 +4957,27 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             dev_refs.push(dev);
         }
-        let out = self
-            .session
-            .try_replay_warm_decode_graph(fingerprint, host_inputs, &dev_refs)?;
+        let mut rec_in_refs = Vec::with_capacity(recurrent_in_handles.len());
+        for &hid in recurrent_in_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_in_refs.push(dev);
+        }
+        let mut rec_out_refs = Vec::with_capacity(recurrent_out_handles.len());
+        for &hid in recurrent_out_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_out_refs.push(dev);
+        }
+        let out = self.session.try_replay_warm_decode_graph(
+            fingerprint,
+            host_inputs,
+            &dev_refs,
+            &rec_in_refs,
+            &rec_out_refs,
+        )?;
         if out.is_some() {
             let st = self.session.stats();
             let h2d = st.host_to_device_input_bytes_last_run;
