@@ -48,7 +48,7 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
     let mut run_once = |harness: &mut LocalRunHarness| -> Result<()> {
         let ctx = harness.ctx()?;
         let mut backend = LiveExecBackend::new(Arc::clone(ctx.engine()));
-        backend.bind_weight_source(Arc::clone(&source));
+        backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
         let mut weights = MemoryWeightResolver::new();
         weights.insert_f32("model", "proj.weight", [1, 1]).unwrap();
         weights.insert_f32("model", "proj.bias", [1]).unwrap();

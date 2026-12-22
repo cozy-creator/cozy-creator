@@ -186,7 +186,10 @@ fn p0_4_sample_rejects_nested_guided_conditioning() {
         let u = make_f32_tensor(req, vec![1, 2], &[0.0, 0.0]);
         let sampler = Sampler::new(
             SamplerKind::Euler,
-            Grid::Sigmas(vec![1.0, 0.0], SigmaSpace::Flow),
+            Grid::Sigmas {
+                sigmas: vec![1.0, 0.0],
+                space: SigmaSpace::Flow,
+            },
             PredictionKind::Velocity,
         )
         .unwrap();
@@ -208,7 +211,10 @@ fn p0_4_sample_rejects_nested_guided_conditioning() {
 fn p1_5_flow_epsilon_rejects_singular_sigma_one() {
     let err = Sampler::new(
         SamplerKind::Euler,
-        Grid::Sigmas(vec![1.0, 0.5, 0.0], SigmaSpace::Flow),
+        Grid::Sigmas {
+            sigmas: vec![1.0, 0.5, 0.0],
+            space: SigmaSpace::Flow,
+        },
         PredictionKind::Epsilon,
     )
     .expect_err("Flow Epsilon at sigma == 1.0 (alpha == 0) must refuse");
@@ -226,7 +232,10 @@ fn p1_5_flow_epsilon_rejects_singular_sigma_one() {
 fn p1_6_sampler_table_rejects_reserved_double_underscore_prefix() {
     let sampler = Sampler::new(
         SamplerKind::Euler,
-        Grid::Sigmas(vec![1.0, 0.5, 0.0], SigmaSpace::Flow),
+        Grid::Sigmas {
+            sigmas: vec![1.0, 0.5, 0.0],
+            space: SigmaSpace::Flow,
+        },
         PredictionKind::Velocity,
     )
     .unwrap();
@@ -312,7 +321,10 @@ fn p2_9_sample_reports_completed_intervals_one_to_total() {
         let x = make_f32_tensor(req, vec![1, 2], &[1.0, 1.0]);
         let sampler = Sampler::new(
             SamplerKind::Euler,
-            Grid::Sigmas(vec![1.0, 0.5, 0.25, 0.0], SigmaSpace::Flow),
+            Grid::Sigmas {
+                sigmas: vec![1.0, 0.5, 0.25, 0.0],
+                space: SigmaSpace::Flow,
+            },
             PredictionKind::Velocity,
         )
         .unwrap();

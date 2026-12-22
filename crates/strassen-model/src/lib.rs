@@ -100,7 +100,9 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
+    use cozy_plugin_spec::{
+        ModelInputs as _, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec,
+    };
     use serde_json::json;
     use strassen::author::CheckpointWeightStore;
     use strassen::prelude::{
@@ -136,7 +138,10 @@ mod tests {
             .collect();
         let sampler = Sampler::new(
             SamplerKind::Euler,
-            Grid::Sigmas(sigmas, SigmaSpace::Flow),
+            Grid::Sigmas {
+                sigmas,
+                space: SigmaSpace::Flow,
+            },
             PredictionKind::Velocity,
         )?;
         let _out = req
@@ -210,7 +215,7 @@ mod tests {
             companion_specs: &[],
             companion_slots: &[],
             entrypoints: &[&GENERATE_REGISTRATION],
-            supported_policies: SupportedPolicies::all(),
+            workload: None,
             resolve_alias: None,
             wire_fields: None,
             prepare: |_ep, payload, _meta, _staged| {
