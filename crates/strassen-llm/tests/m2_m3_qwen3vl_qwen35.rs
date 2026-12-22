@@ -3290,11 +3290,26 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
 
         // Mid-decode physical KV cache growth refusal at 256-cell boundary returns StopReason::Capacity
         // with ALL committed partial tokens preserved!
+        struct SuppressEosFilter;
+        impl LlmLogitFilter for SuppressEosFilter {
+            fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+                for eos_id in [2usize, 3usize] {
+                    if let Some(slot) = logits.get_mut(eos_id) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+                Ok(())
+            }
+            fn commit_token(&mut self, _token_id: u32) -> AuthorResult<()> {
+                Ok(())
+            }
+        }
         let mut sess_kv = make_cpu_session(Arc::clone(&store));
         let mut host_kv = SessionRequestHost::new(&mut sess_kv)
             .with_slot_config("qwen35", &cfg)
             .unwrap()
             .with_tokenizer("qwen35", tok.clone())
+            .with_logit_filter(SuppressEosFilter)
             .with_speculative_repair_fault("kv_growth_oom");
         // 253 prompt tokens -> commits 3 tokens inside bucket 256, then step 4 attempts 256->512 growth!
         let long_prompt = vec!["hello"; 253].join(" ");
