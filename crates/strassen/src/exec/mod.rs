@@ -17,6 +17,7 @@ pub mod executor;
 pub mod graph;
 pub mod graphlets;
 pub mod kernels;
+pub mod metric;
 pub mod planner;
 pub mod tensor_store;
 pub mod ulysses;
@@ -39,9 +40,9 @@ pub use cuda_backend::{
 };
 pub use cuda_bind::bind_cuda_plan;
 pub use dma_stage::{
-    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
-    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
-    PinnedDmaRing,
+    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaFenceRetentionProof, DmaUploadKind, DmaUploadOutcome,
+    DmaUploadTelemetry, HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS,
+    PinnedDmaConfig, PinnedDmaRing, verify_dma_ring_fence_retention_on_second_slot_failure,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
@@ -67,6 +68,7 @@ pub use kernels::{
     resolve_workspaces, select_kernel, select_kernel_from_table, select_kernels_for_graph,
     select_kernels_for_graph_with_table,
 };
+pub use metric::{NumericDiff, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32};
 pub use planner::{
     ArenaLayout, ArenaSlice, CompiledPlan, DEFAULT_TENSOR_ALIGN_BYTES, EventId, HardwareBudget,
     PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind, VMM_PAGE_GRANULARITY_BYTES,
