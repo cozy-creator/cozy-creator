@@ -48,7 +48,7 @@ use strassen::engine::EngineConfig;
 use strassen::engine::ProcessGroup;
 use strassen::exec::graph::{
     AccumulationMask, CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq,
-    WeightEncoding,
+    WeightEncoding, WeightRef,
 };
 use strassen::exec::{
     BakedWeightCache, BakedWeightKey, CompiledPlan, DenseWeightSpec, EngineDenseLoraGpuBaker,
@@ -8519,7 +8519,7 @@ fn case_16_fp8_nvfp4_lora(
                     vec![d],
                 )),
             ))
-            .for_slot("model"))
+            .with_slot("model"))
         };
         let ov_pos = make_named_ov("pos", down_pos)?;
         let ov_neg = make_named_ov("neg", down_neg)?;
@@ -8596,9 +8596,10 @@ fn case_16_fp8_nvfp4_lora(
                 return Err(format!("{enc_name} disjoint slot 'aux' was unexpectedly mutated"));
             }
             // Subset ("pos" only) applies +1.0 on col 1 on GPU.
-            let subset = vec!["pos".to_owned()];
+            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len(), enc)
+                .with_adapter_subset(Some(vec!["pos".to_owned()]));
             let pos_only_bytes = store_op
-                .load_weight_bytes_for_subset("model", "proj.weight", Some(&subset))
+                .load_weight_bytes_for_ref(&pos_ref)
                 .map_err(|e| e.to_string())?;
             let pos_dec = match enc {
                 WeightEncoding::Fp8 => {
@@ -8865,7 +8866,7 @@ fn case_16_fp8_nvfp4_lora(
                 AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
                     LoraAdapter::from_layers("stream_pos", LoraFormat::StandardLora, 1.0, pos_deltas),
                 )))
-                .for_slot("model"),
+                .with_slot("model"),
             )
             .map_err(|e| format!("streamed push pos: {e}"))?;
         store_st
@@ -8874,7 +8875,7 @@ fn case_16_fp8_nvfp4_lora(
                 AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
                     LoraAdapter::from_layers("stream_neg", LoraFormat::StandardLora, 1.0, neg_deltas),
                 )))
-                .for_slot("model"),
+                .with_slot("model"),
             )
             .map_err(|e| format!("streamed push neg: {e}"))?;
         // Evict opportunistic pre-bake so cold streaming prepare MUST run GPU baking!

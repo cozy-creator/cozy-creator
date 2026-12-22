@@ -4297,7 +4297,7 @@ mod tests {
             AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
                 LoraAdapter::from_layers(name, LoraFormat::StandardLora, 1.0, vec![d]),
             )))
-            .for_slot("model")
+            .with_slot("model")
         };
 
         let dora_delta = LoraLayerDelta::new(
@@ -4315,7 +4315,7 @@ mod tests {
         let dora_overlay = AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
             LoraAdapter::from_layers("dora_bad", LoraFormat::Dora, 1.0, vec![dora_delta]),
         )))
-        .for_slot("model");
+        .with_slot("model");
 
         for enc in [WeightEncoding::Fp8, WeightEncoding::NvFp4] {
             let base_bytes = match enc {
@@ -4367,10 +4367,9 @@ mod tests {
             );
 
             // 3. Subset selection ("pos" only) applies +1.0 on col 1 cleanly.
-            let subset = vec!["pos".to_owned()];
-            let pos_bytes = store
-                .load_weight_bytes_for_subset("model", "proj.weight", Some(&subset))
-                .unwrap();
+            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len(), enc)
+                .with_adapter_subset(Some(vec!["pos".to_owned()]));
+            let pos_bytes = store.load_weight_bytes_for_ref(&pos_ref).unwrap();
             let pos_dec = match enc {
                 WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&pos_bytes, n, k).unwrap(),
                 WeightEncoding::NvFp4 => decode_nvfp4_packed(&pos_bytes, n, k).unwrap(),
