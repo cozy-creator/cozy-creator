@@ -914,7 +914,7 @@ fn emit_parse_wire_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStre
                 let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                     ::core::marker::PhantomData,
                 );
-                (&__probe).parse_wire(#name, __cozy_raw)?
+                (&&__probe).parse_wire(#name, __cozy_raw)?
             }
         },
     }
@@ -973,12 +973,12 @@ fn emit_runtime_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenSt
                 name: #name,
                 aliases: &[ #( #aliases ),* ],
                 doc: #doc,
-                type_json: #type_json_override.unwrap_or_else(|| (&__probe).field_type_json()),
+                type_json: #type_json_override.unwrap_or_else(|| (&&__probe).field_type_json()),
                 required: #required,
                 default: __default_opt.map(|d| d.to_json()),
-                media_kind: #explicit_media.or_else(|| (&__probe).media_kind()),
-                is_prompt: (&__probe).is_prompt(),
-                is_list: (&__probe).is_list(),
+                media_kind: #explicit_media.or_else(|| (&&__probe).media_kind()),
+                is_prompt: (&&__probe).is_prompt(),
+                is_list: (&&__probe).is_list(),
                 advanced: #advanced,
                 hidden: #hidden,
             });
@@ -1231,7 +1231,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
                 let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                     ::core::marker::PhantomData,
                 );
-                (&__probe).validate_wire(#name, &self.#ident)?;
+                (&&__probe).validate_wire(#name, &self.#ident)?;
             }
         });
         if let Some(RangeSpec { min, max, .. }) = f.args.range {
@@ -1246,7 +1246,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
                         let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                             ::core::marker::PhantomData,
                         );
-                        (&__probe).check_range_i64_wire(#name, &self.#ident, #min_i, #max_i)?;
+                        (&&__probe).check_range_i64_wire(#name, &self.#ident, #min_i, #max_i)?;
                     }
                 });
             } else {
@@ -1262,7 +1262,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
                         let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                             ::core::marker::PhantomData,
                         );
-                        (&__probe).check_range_f64_wire(#name, &self.#ident, #min_f, #max_f)?;
+                        (&&__probe).check_range_f64_wire(#name, &self.#ident, #min_f, #max_f)?;
                     }
                 });
             }
@@ -1278,7 +1278,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
                     let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                         ::core::marker::PhantomData,
                     );
-                    (&__probe).check_max_items_wire(#name, &self.#ident, #max_items)?;
+                    (&&__probe).check_max_items_wire(#name, &self.#ident, #max_items)?;
                 }
             });
         }
@@ -1435,7 +1435,7 @@ fn emit_resolve_staged_field(f: &ParsedField, crate_path: &TokenStream) -> Token
                 let __probe = #crate_path::__private::SchemaProbe::<#ty>(
                     ::core::marker::PhantomData,
                 );
-                (&__probe).resolve_staged_wire(
+                (&&__probe).resolve_staged_wire(
                     #name,
                     &mut self.#ident,
                     &[ #( #kinds_tokens ),* ],
