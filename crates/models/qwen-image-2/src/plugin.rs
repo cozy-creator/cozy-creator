@@ -1099,19 +1099,17 @@ impl ModelSession for QwenImage2Session {
     fn engines(&self) -> Vec<Arc<Engine>> {
         vec![Arc::clone(&self.engine)]
     }
-    fn supports_host_ram_demotion(&self) -> bool {
-        true
+    fn author_host(&self) -> Option<&HostAuthorSession> {
+        Some(&self.host)
+    }
+    fn author_host_mut(&mut self) -> Option<&mut HostAuthorSession> {
+        Some(&mut self.host)
     }
     fn handles_own_adapters(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.host.drain_for_yield();
-    }
-    fn demote(&mut self) {
-        self.host.drain_all_for_release();
-        self.engine.release_ephemeral_buffers();
-        let _ = self.engine.reclaim_own_vmm_weights();
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self

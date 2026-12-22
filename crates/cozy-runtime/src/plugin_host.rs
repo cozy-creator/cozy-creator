@@ -840,6 +840,8 @@ pub struct WarmPluginRunner {
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_loras: Arc<LoraSet>,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    last_vram_telemetry: Option<(String, strassen_model::RequestVramTelemetry, Option<u64>)>,
 }
 
 impl WarmPluginRunner {
@@ -850,6 +852,7 @@ impl WarmPluginRunner {
             session,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
+            last_vram_telemetry: None,
         }
     }
 
@@ -865,6 +868,21 @@ impl WarmPluginRunner {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         self.session.supports_host_ram_demotion()
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        self.session.has_mapped_gpu_weights()
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn take_vram_telemetry(
+        &mut self,
+        request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        // A typed refusal can return before dispatch. Never attach a previous run’s peak.
+        let (owner, telemetry, uploaded) = self.last_vram_telemetry.take()?;
+        (owner == request_id).then_some((telemetry, uploaded))
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -2060,6 +2078,10 @@ impl PluginHost {
                 let empty_staged = PluginStagedInputs::new();
                 let tap_recorder = strassen_model::TapRecorder::disabled();
                 let active_loras = Arc::clone(&lease.active_loras);
+                let vram_monitor = strassen_model::VramHighWaterMonitor::start(
+                    Arc::clone(&primary_engine),
+                    strassen_model::DEFAULT_VRAM_SAMPLING_INTERVAL_MS,
+                );
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),
                     step_ctx,
@@ -2072,6 +2094,7 @@ impl PluginHost {
                     Arc::clone(&cancel_token),
                 )
                 .with_session(&mut *lease.session)
+                .with_vram_monitor(&vram_monitor)
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone())
@@ -2089,6 +2112,7 @@ impl PluginHost {
                 }
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
+                vram_monitor.sample_now();
                 let mut meta = plugin_ctx.run_meta().clone();
                 let emitted_images = plugin_ctx.take_emitted_images();
                 let emitted_videos = plugin_ctx.take_emitted_videos();
@@ -2158,10 +2182,33 @@ impl PluginHost {
                     }
                 }
 
-                let mut peak_vram_bytes = meta.peak_vram_bytes;
-                if let Some((used, _)) = primary_engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
+                let author_stats = lease
+                    .session
+                    .author_host()
+                    .map(strassen_model::HostAuthorSession::backend_stats);
+                let end_pinned_bytes = lease
+                    .session
+                    .author_host()
+                    .map_or(0, strassen_model::HostAuthorSession::resident_pinned_bytes);
+                let vram_telemetry =
+                    vram_monitor.finish(end_pinned_bytes, load_ctx.vram_cap_bytes);
+                let peak_vram_bytes = meta.peak_vram_bytes.max(vram_telemetry.peak_vram_bytes);
+                let pinned_uploaded_last_run =
+                    author_stats.map(|s| s.pinned_bytes_uploaded_last_run);
+                lease.last_vram_telemetry =
+                    Some((request_id, vram_telemetry, pinned_uploaded_last_run));
+                tracing::info!(
+                    plugin = spec.id,
+                    peak_vram_bytes,
+                    end_used_vram_bytes = vram_telemetry.end_residency_bytes,
+                    end_resident_pinned_bytes = vram_telemetry.end_resident_pinned_bytes,
+                    pinned_uploaded_last_run_bytes = ?pinned_uploaded_last_run,
+                    vram_cap_bytes = ?vram_telemetry.vram_cap_bytes,
+                    vram_sampling_source = vram_telemetry.sample_source,
+                    vram_sampling_interval_ms = vram_telemetry.sampling_interval_ms,
+                    vram_sample_count = vram_telemetry.sample_count,
+                    "ModelPlugin request VRAM telemetry"
+                );
 
                 if let Some(io_err) = io_err {
                     Err(Error::Io(io_err))

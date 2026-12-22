@@ -345,6 +345,7 @@ pub struct RunCtx<'a> {
     emitted_sidecars: Vec<EmittedSidecar>,
     work_dir: Option<PathBuf>,
     vram_reliever: Option<&'a dyn VramReliever>,
+    vram_monitor: Option<&'a crate::VramHighWaterMonitor>,
     ulysses: Option<UlyssesContext>,
     lora_loader: Option<&'a dyn LoraLoader>,
     invoke_meta: InvokeMeta,
@@ -393,6 +394,7 @@ impl<'a> RunCtx<'a> {
             emitted_sidecars: Vec::new(),
             work_dir: None,
             vram_reliever: None,
+            vram_monitor: None,
             ulysses: None,
             lora_loader: None,
             invoke_meta: InvokeMeta::default(),
@@ -680,6 +682,16 @@ impl<'a> RunCtx<'a> {
         } else {
             None
         }
+    }
+
+    /// Share a single request monitor across the outer runner and its host session.
+    pub fn with_vram_monitor(mut self, monitor: &'a crate::VramHighWaterMonitor) -> Self {
+        self.vram_monitor = Some(monitor);
+        self
+    }
+
+    pub(crate) fn vram_monitor(&self) -> Option<&'a crate::VramHighWaterMonitor> {
+        self.vram_monitor
     }
 
     /// Named weight slots & shared sub-model resources bound for this invocation.

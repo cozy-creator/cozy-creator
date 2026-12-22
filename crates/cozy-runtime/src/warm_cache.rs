@@ -93,6 +93,13 @@ pub trait WarmCacheValue {
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
         None
     }
+
+    fn take_vram_telemetry(
+        &mut self,
+        _request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        None
+    }
 }
 
 impl WarmCacheValue for () {}
@@ -1230,6 +1237,9 @@ impl WarmCacheValue for WarmRunner {
     }
 
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        if let Some(mapped) = self.0.has_mapped_gpu_weights() {
+            return Some(mapped);
+        }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             let engines = self.engines();
@@ -1247,6 +1257,13 @@ impl WarmCacheValue for WarmRunner {
         {
             None
         }
+    }
+
+    fn take_vram_telemetry(
+        &mut self,
+        request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        self.0.take_vram_telemetry(request_id)
     }
 }
 

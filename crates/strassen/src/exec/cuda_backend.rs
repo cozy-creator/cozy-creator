@@ -8273,13 +8273,21 @@ impl LiveExecBackend {
                             },
                         ),
                         "flash_attention_bf16" => {
-                            let use_fp16acc = matches!(
-                                self.engine.arch(),
-                                crate::kernels::SmArch::Sm86
-                                    | crate::kernels::SmArch::Sm89
-                                    | crate::kernels::SmArch::Sm120
-                                    | crate::kernels::SmArch::Sm121
-                            ) && cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                            // Honor explicit exact-F32 accumulation (`PrecisionReq::exact_dense()`
+                            // sets `AccumulationMask::F32` only): only dispatch `fp16acc` when
+                            // `Accumulation::F16` is permitted by the node's precision contract.
+                            let use_fp16acc = node
+                                .precision
+                                .allowed_accumulation
+                                .contains(crate::exec::graph::Accumulation::F16)
+                                && matches!(
+                                    self.engine.arch(),
+                                    crate::kernels::SmArch::Sm86
+                                        | crate::kernels::SmArch::Sm89
+                                        | crate::kernels::SmArch::Sm120
+                                        | crate::kernels::SmArch::Sm121
+                                )
+                                && cuda.ops().has_flash_sdpa_bf16_fp16acc();
                             run_batches_impl(
                                 padded_multi_batch,
                                 b,

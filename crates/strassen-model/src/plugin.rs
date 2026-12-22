@@ -24,9 +24,27 @@ pub trait ModelSession: Any + Send + 'static {
     /// Every [`Engine`] owned by this session (for VRAM accounting & host-RAM demotion).
     fn engines(&self) -> Vec<Arc<Engine>>;
 
-    /// Whether this session's weights are VMM-backed and can be demoted to host RAM.
+    /// Optional shared [`crate::HostAuthorSession`] backing this model so host demotion,
+    /// scratch release, and live GPU weight residency reporting stay centralized in one place.
+    fn author_host(&self) -> Option<&crate::HostAuthorSession> {
+        None
+    }
+
+    /// Optional mutable handle to this session's [`crate::HostAuthorSession`].
+    fn author_host_mut(&mut self) -> Option<&mut crate::HostAuthorSession> {
+        None
+    }
+
+    /// Whether this session's weights can be demoted to host RAM cleanly.
     fn supports_host_ram_demotion(&self) -> bool {
-        self.engines().iter().any(|e| e.use_vmm_streaming())
+        self.author_host().is_some() || self.engines().iter().any(|e| e.use_vmm_streaming())
+    }
+
+    /// Live GPU weight residency reported directly by the session (`Some(true)` = resident GPU
+    /// weights, `Some(false)` = demoted/empty on GPU, `None` = defer to legacy VMM inspection).
+    fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        self.author_host()
+            .map(crate::HostAuthorSession::has_resident_gpu_weights)
     }
 
     /// Hot-swap runtime LoRAs in-place without reloading base weights.
@@ -63,11 +81,15 @@ pub trait ModelSession: Any + Send + 'static {
     }
 
     /// Release ephemeral GPU scratch buffers, cached contexts, and detached shared resources
-    /// without unmapping resident VMM weights.
+    /// without unmapping resident VMM or pinned cached weights.
     fn release_scratch(&mut self);
 
-    /// Demote resident VMM weight pages to host RAM.
+    /// Demote resident GPU weight pages (both `HostAuthorSession` pinned weights and legacy VMM
+    /// weight regions) to host RAM.
     fn demote(&mut self) {
+        if let Some(host) = self.author_host_mut() {
+            host.demote_to_host();
+        }
         let engines = self.engines();
         self.release_scratch();
         for engine in engines {
