@@ -151,9 +151,8 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     const shotJudgeImages = [...(shotSheet ? [shotSheet] : []), ...shotFrames.keyframes.map((kf) => kf.pngPath)]
     const cutJudgeImages = [...(cutSheet ? [cutSheet] : []), ...cutFrames.keyframes.map((kf) => kf.pngPath)]
     const vlmVisualJudge = await runVlmVisualJudge({
-      machine: GPU_MACHINE, projectDir: proj.projectDir, evidenceDir, targetPrompt: SHOT_PROMPT,
-      shotImagePaths: shotJudgeImages, cutImagePaths: cutJudgeImages,
-      runCozyCli: (args, cwd) => runCozy(args, cwd), config: { seed },
+      evidenceDir, targetPrompt: SHOT_PROMPT,
+      shotImagePaths: shotJudgeImages, cutImagePaths: cutJudgeImages, config: { seed },
     })
     await testInfo.attach("vlm_negative_control", { path: vlmVisualJudge.negative_control.negative_image_path, contentType: "image/png" })
 

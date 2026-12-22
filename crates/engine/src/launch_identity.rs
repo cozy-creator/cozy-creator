@@ -29,7 +29,7 @@ pub(crate) fn egid() -> u32 {
     0
 }
 
-/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llama` / `cozy-llm`):
+/// Direct launch command for a native Rust executor (`cozy-runtime`):
 /// clean inherited handle set, and its own process group on Unix so `pgid == pid` and teardown
 /// kills only the executor's group.
 pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
@@ -189,7 +189,7 @@ pub(crate) struct Seal {
     /// this seal inherits it, so no sweep deletes a kernel while it lives.
     pub kernel_hold: Option<Arc<File>>,
     /// Ephemeral `tmp` root for zero-trace mode: overrides `TMPDIR`, `TEMP`, and `TMP` for
-    /// child `cozy-runtime` / `cozy-llama` processes.
+    /// child `cozy-runtime` processes.
     pub ephemeral_tmp: Option<PathBuf>,
     pub generation: String,
 }

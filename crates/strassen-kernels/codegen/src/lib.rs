@@ -1768,7 +1768,15 @@ pub struct RequiredKernelPin {
     pub local_name: &'static str,
 }
 
-/// Canonical ordered table of all shipped `(target, sm)` sidecars across every platform.
+/// `sm` key of each CUDA target's pinned CUDA runtime, cuBLAS, NVRTC and cuDNN library bundle
+/// (`scripts/bundle_cuda_runtime.sh`), which the sidecars load at run time.
+pub const CUDA_RUNTIME_PIN_SM: &str = "cuda-runtime";
+
+/// `local_name` of the [`CUDA_RUNTIME_PIN_SM`] bundle (a flat `.tar.gz` of shared libraries).
+pub const CUDA_RUNTIME_PIN_LOCAL_NAME: &str = "cuda-runtime.tar.gz";
+
+/// Canonical ordered table of all shipped `(target, sm)` blobs across every platform: per-SM
+/// sidecars, each CUDA target's [`CUDA_RUNTIME_PIN_SM`] bundle, and the Apple Metal library.
 ///
 /// Cross-checked by unit tests in `crates/strassen-kernels/src/pins.rs` against `ARCH_SPECS`
 /// (`ship_linux_x86_64`, `ship_linux_aarch64`, `ship_windows_x86_64`) + Apple Metal so the two
@@ -1831,6 +1839,13 @@ pub const REQUIRED_KERNEL_PINS_ALL: &[RequiredKernelPin] = &[
         sm: "sm121",
         local_name: "libstrassen_kernels_sm121.so",
     },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: CUDA_RUNTIME_PIN_SM,
+        local_name: CUDA_RUNTIME_PIN_LOCAL_NAME,
+    },
     // Linux aarch64 CUDA (`ARCH_SPECS.ship_linux_aarch64`)
     RequiredKernelPin {
         target: "aarch64-unknown-linux-gnu",
@@ -1888,6 +1903,13 @@ pub const REQUIRED_KERNEL_PINS_ALL: &[RequiredKernelPin] = &[
         sm: "sm121",
         local_name: "libstrassen_kernels_sm121.so",
     },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: CUDA_RUNTIME_PIN_SM,
+        local_name: CUDA_RUNTIME_PIN_LOCAL_NAME,
+    },
     // Windows x86_64 CUDA (`ARCH_SPECS.ship_windows_x86_64`)
     RequiredKernelPin {
         target: "x86_64-pc-windows-msvc",
@@ -1909,6 +1931,13 @@ pub const REQUIRED_KERNEL_PINS_ALL: &[RequiredKernelPin] = &[
         arch: "x86_64",
         sm: "sm120",
         local_name: "strassen_kernels_sm120.dll",
+    },
+    RequiredKernelPin {
+        target: "x86_64-pc-windows-msvc",
+        os: "windows",
+        arch: "x86_64",
+        sm: CUDA_RUNTIME_PIN_SM,
+        local_name: CUDA_RUNTIME_PIN_LOCAL_NAME,
     },
     // macOS aarch64 Apple Silicon Metal
     RequiredKernelPin {
@@ -3202,7 +3231,7 @@ STRASSEN_BUNDLE_END()
             .collect();
 
         let merged_linux = merge_kernel_pins(None, &linux_pins, &spec, input_hash).unwrap();
-        assert_eq!(merged_linux.pins.len(), 8);
+        assert_eq!(merged_linux.pins.len(), 9); // 8 SMs + cuda-runtime
         assert!(
             validate_kernel_pins(
                 &merged_linux,
@@ -3226,7 +3255,7 @@ STRASSEN_BUNDLE_END()
 
         let missing_for_all =
             missing_pins_for_platform_set(Some(&merged_linux), &spec, PlatformSet::All, input_hash);
-        assert_eq!(missing_for_all.len(), 12); // 8 linux-aarch64 + 3 windows + 1 macos
+        assert_eq!(missing_for_all.len(), 14); // 8+1 linux-aarch64, 3+1 windows, 1 macos
 
         let toml_text = format_kernel_pins_toml(&merged_linux);
         let reparsed = parse_kernel_pins(&toml_text).unwrap();

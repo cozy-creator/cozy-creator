@@ -625,7 +625,12 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        ModelPlugin::run_prepared(self, ctx, prepared)
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        strassen::exec::with_request_cancellation(Arc::clone(ctx.cancellation()), || {
+            ModelPlugin::run_prepared(self, ctx, prepared)
+        })
     }
 
     fn run_wire(
@@ -637,6 +642,6 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         let meta = PrepareMeta::default();
         let mut prepared = self.prepare_wire(entrypoint, payload, &meta)?;
         self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
-        self.run_prepared(ctx, prepared)
+        ErasedModelPlugin::run_prepared(self, ctx, prepared)
     }
 }

@@ -451,6 +451,11 @@ pub fn resolve_native_rewriter_config(
         .then(|| NativeRewriterConfig::from(nr))
 }
 
+/// The callable that runs a native rewriter; tools that only declare an expander slot use Qwen-3.5.
+pub fn native_rewriter_target(config: Option<&NativeRewriterConfig>) -> &str {
+    config.map_or("qwen3.5/ask", |cfg| cfg.target.as_str())
+}
+
 /// Format a native rewriter's user prompt declaratively according to [`NativeUserFormatConfig`].
 pub fn format_native_user_prompt(
     fmt: &NativeUserFormatConfig,
@@ -674,7 +679,7 @@ pub fn compile_native_plan(
         return Ok(NativeRewriterPlan {
             rewriter_id: inputs.native_meta.id.clone(),
             rewriter_label: inputs.native_meta.label.clone(),
-            target: "qwen3.5/ask".to_owned(),
+            target: native_rewriter_target(None).to_owned(),
             checkpoint,
             loras: Vec::new(),
             t2i_brief: None,
@@ -791,7 +796,7 @@ pub fn compile_native_plan(
     Ok(NativeRewriterPlan {
         rewriter_id: inputs.native_meta.id.clone(),
         rewriter_label: inputs.native_meta.label.clone(),
-        target: cfg.target.clone(),
+        target: native_rewriter_target(Some(cfg)).to_owned(),
         checkpoint,
         loras,
         t2i_brief,

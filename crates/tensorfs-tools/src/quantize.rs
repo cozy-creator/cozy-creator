@@ -53,7 +53,7 @@ pub struct SchemeSpec {
 }
 
 impl SchemeSpec {
-    /// Returns `true` when this scheme targets a `ggml.*` encoding (`cozy-llama` native format).
+    /// Returns `true` when this scheme targets a `ggml.*` block-quantized encoding.
     pub fn is_ggml(&self) -> bool {
         self.encoding.scheme.starts_with("ggml.")
     }

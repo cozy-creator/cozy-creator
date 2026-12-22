@@ -107,8 +107,8 @@ fn pending_pin_bytes() -> u64 {
 
 /// RAII reservation of `bytes` of in-flight pinned host RAM against the shared host ledger (`RS-10`).
 ///
-/// Held across `cuMemHostAlloc` so concurrent threads and sibling processes (`cozy-runtime` +
-/// `cozy-llama`) observe each other's in-flight pin commitments before the OS kernel updates
+/// Held across `cuMemHostAlloc` so concurrent threads and sibling `cozy-runtime` processes
+/// observe each other's in-flight pin commitments before the OS kernel updates
 /// `MemAvailable` / cgroup `memory.current`. Released automatically on `Drop` (and reaped
 /// automatically via OFD lock release if the owning process crashes).
 #[must_use]
@@ -155,7 +155,7 @@ impl Drop for HostPinReservation {
 /// host ledger before returning (`RS-10`).
 ///
 /// Serialized across threads in this process via `HOST_RESERVE_LOCK` and across sibling processes
-/// (`cozy-runtime`, `cozy-llama`, etc.) via an OFD lock on the shared host ledger file. Dead PIDs'
+/// (`cozy-runtime` workers) via an OFD lock on the shared host ledger file. Dead PIDs'
 /// stale reservations are reaped before checking admission.
 pub fn try_reserve_pin(bytes: u64, safety_floor: u64) -> Option<HostPinReservation> {
     if bytes == 0 {
@@ -266,28 +266,71 @@ impl Budget {
     }
 }
 
-/// The number now, for this process. Unreadable: no room at all. Uncontained, the memory in play is
-/// what the host has available plus what cozy's executors hold (the host's ledger page).
-pub fn budget() -> Budget {
-    let memory = host_memory::read();
+fn budget_from_memory(
+    memory: host_memory::HostMemory,
+    computer: Option<u64>,
+    held_by_cozy: u64,
+) -> Budget {
     if memory.available < 0 || memory.bound <= 0 {
         return Budget::default();
     }
-    let in_play = u64::try_from(memory.available + memory.active).unwrap_or(0) + cozy_held();
+    let in_play = u64::try_from(memory.available + memory.active).unwrap_or(0) + held_by_cozy;
     let reserve = i64::try_from(reserve(in_play)).unwrap_or(i64::MAX);
-    let held = (memory.bound - memory.available - memory.active).max(0);
-    let computer = host_memory::computer().and_then(|computer| i64::try_from(computer).ok()).unwrap_or(memory.bound);
-    let (total, headroom) = if memory.bound < computer {
-        (memory.bound, (memory.bound / 16).max(LEAST_HEADROOM as i64))
+    let computer = computer
+        .and_then(|c| i64::try_from(c).ok())
+        .unwrap_or(memory.bound);
+    let (total, headroom, bound) = if memory.bound < computer {
+        (
+            memory.bound,
+            (memory.bound / 16).max(LEAST_HEADROOM as i64),
+            memory.bound,
+        )
     } else {
-        (computer - reserve, 0)
+        (computer - reserve, 0, computer)
     };
-    Budget { total, held, charged: memory.charged, headroom, reserve }
+    // Keep `held` and `charged` on the same coordinate basis as `total` (`bound`): inside a
+    // container whose `memory.max < MemTotal`, host `MemAvailable` can be tighter than container
+    // room (`memory.bound == MemTotal > computer`), and subtracting host-basis `held` from
+    // container-basis `total` would falsely subtract `(MemTotal - container_max)` from admission.
+    let held = (bound - memory.available - memory.active).max(0);
+    let charged = if memory.bound > bound {
+        let free = (memory.bound - memory.charged).max(0);
+        (bound - free).max(0)
+    } else {
+        memory.charged
+    };
+    Budget { total, held, charged, headroom, reserve }
+}
+
+/// The number now, for this process. Unreadable: no room at all. Uncontained, the memory in play is
+/// what the host has available plus what cozy's executors hold (the host's ledger page).
+pub fn budget() -> Budget {
+    budget_from_memory(host_memory::read(), host_memory::computer(), cozy_held())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_multitenant_container_preserves_available_room_and_cache() {
+        // Multi-tenant container: host MemTotal 504 GiB, MemAvailable 231 GiB, MemFree 122 GiB,
+        // container memory.max 242 GiB (room 240 GiB > MemAvailable so `read()` picks host).
+        let mem = host_memory::HostMemory {
+            available: 231 * GIB as i64,
+            shmem: 0,
+            mem_available: 231 * GIB as i64,
+            bound: 504 * GIB as i64,
+            active: 0,
+            charged: (504 - 122) * GIB as i64,
+        };
+        let b = budget_from_memory(mem, Some(242 * GIB), 0);
+        assert_eq!(b.total, 242 * GIB as i64 - b.reserve);
+        assert_eq!(b.room(), 231 * GIB as i64 - b.reserve);
+        assert_eq!(b.cache(), 122 * GIB as i64 - b.reserve);
+        assert!(b.room() > 200 * GIB as i64);
+        assert!(admission(&b) > 200 * GIB as i64);
+    }
 
     #[test]
     fn budget_room_and_cache() {

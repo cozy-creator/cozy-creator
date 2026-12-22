@@ -145,7 +145,7 @@ pub struct Cli {
     #[arg(long)]
     pub candidate_engine: Option<String>,
 
-    /// Optional candidate Strassen sidecar (`.so`/archive/dir/tag) to install on `--on <machine>` via
+    /// Optional candidate Strassen sidecar (`.so`/archive/dir path) to install on `--on <machine>` via
     /// `cozy machine update --strassen` BEFORE running GPU journeys (`xs-277`).
     #[arg(long)]
     pub candidate_sidecar: Option<String>,

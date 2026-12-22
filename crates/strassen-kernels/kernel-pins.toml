@@ -13,7 +13,7 @@ schema_version = 1
 abi_version = 4
 kernel_input_hash = ""
 
-# Linux x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_x86_64`)
+# Linux x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_x86_64`) and CUDA runtime bundle
 
 [[pin]]
 target = "x86_64-unknown-linux-gnu"
@@ -95,7 +95,17 @@ asset_name = ""
 sha256 = ""
 url = ""
 
-# Linux aarch64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_aarch64`)
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "cuda-runtime"
+local_name = "cuda-runtime.tar.gz"
+asset_name = ""
+sha256 = ""
+url = ""
+
+# Linux aarch64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_aarch64`) and CUDA runtime bundle
 
 [[pin]]
 target = "aarch64-unknown-linux-gnu"
@@ -177,7 +187,17 @@ asset_name = ""
 sha256 = ""
 url = ""
 
-# Windows x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_windows_x86_64`)
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "cuda-runtime"
+local_name = "cuda-runtime.tar.gz"
+asset_name = ""
+sha256 = ""
+url = ""
+
+# Windows x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_windows_x86_64`) and CUDA runtime bundle
 
 [[pin]]
 target = "x86_64-pc-windows-msvc"
@@ -205,6 +225,16 @@ os = "windows"
 arch = "x86_64"
 sm = "sm120"
 local_name = "strassen_kernels_sm120.dll"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-pc-windows-msvc"
+os = "windows"
+arch = "x86_64"
+sm = "cuda-runtime"
+local_name = "cuda-runtime.tar.gz"
 asset_name = ""
 sha256 = ""
 url = ""

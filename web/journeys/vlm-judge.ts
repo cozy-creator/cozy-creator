@@ -2,7 +2,6 @@ import fs from "node:fs"
 import path from "node:path"
 import { deflateSync } from "node:zlib"
 
-export const DEFAULT_UI4_VLM_TOOL = "qwen4/ask"
 export const DEFAULT_UI4_VLM_MIN_SCORE = 6
 export const DEFAULT_UI4_VLM_MAX_NEG_SCORE = 3
 export const DEFAULT_NEGATIVE_CONTROL_PROMPT =
@@ -12,23 +11,12 @@ export const VLM_JUDGE_SYSTEM_PROMPT =
   "Judge ONLY what is visibly depicted in the supplied image(s). Never assume unseen elements. " +
   "Return ONLY a JSON object with keys: matches_subject (boolean), score_0_10 (number 0-10), " +
   "observed_subject (concise plain description of what is visibly shown), and rationale (1-2 sentences)."
-export const VLM_VERDICT_JSON_SCHEMA = {
-  type: "object",
-  properties: { matches_subject: { type: "boolean" }, score_0_10: { type: "number" }, observed_subject: { type: "string" }, rationale: { type: "string" } },
-  required: ["matches_subject", "score_0_10", "observed_subject", "rationale"],
-  additionalProperties: false,
-} as const
 
-export interface VlmPromptTurn { text: string; images: string[]; videos?: string[] }
-export interface CozyRunVlmAskPayload {
-  prompts: Array<{ text: string; images: string[]; videos: string[] }>
-  system: string; thinking: false; max_tokens: number; temperature: number; seed: number
-  schema: typeof VLM_VERDICT_JSON_SCHEMA
-}
+export interface VlmPromptTurn { text: string; images: string[] }
 export interface VlmVerdict { matches_subject: boolean; score_0_10: number; observed_subject: string; rationale: string }
-export interface VlmPositiveVerdictRecord extends VlmVerdict { vlm_tool: string; images_sent: string[] }
+export interface VlmPositiveVerdictRecord extends VlmVerdict { vlm_model: string | null; images_sent: string[] }
 export interface VlmVisualContentReceipt {
-  backend: "cozy_run" | "openai_http"; vlm_tool: string; machine: string | null; vlm_url: string | null
+  vlm_model: string | null; vlm_url: string
   min_positive_score: number; max_negative_score: number; target_prompt: string
   positive_shot: VlmPositiveVerdictRecord; positive_cut: VlmPositiveVerdictRecord
   negative_control: {
@@ -37,14 +25,14 @@ export interface VlmVisualContentReceipt {
   }
 }
 export interface VlmJudgeConfig {
-  vlmTool?: string; vlmUrl?: string | null; vlmModel?: string | null; vlmApiKey?: string | null
+  vlmUrl?: string | null; vlmModel?: string | null; vlmApiKey?: string | null
   minPositiveScore?: number; maxNegativeScore?: number; negativePrompt?: string; seed?: number; maxTokens?: number
 }
 export type VlmFetchFn = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 export interface RunVlmVisualJudgeParams {
-  machine: string; projectDir: string; evidenceDir: string; targetPrompt: string
+  evidenceDir: string; targetPrompt: string
   shotImagePaths: string[]; cutImagePaths: string[]
-  runCozyCli: (args: string[], cwd: string) => string; fetchFn?: VlmFetchFn; config?: VlmJudgeConfig
+  fetchFn?: VlmFetchFn; config?: VlmJudgeConfig
 }
 
 const CRC32_TABLE = (() => {
@@ -83,48 +71,6 @@ export function generateNegativeControlPng(width = 256, height = 256): Buffer {
   return Buffer.concat([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))])
 }
 
-export function validateCozyCliToken(label: string, value: string): string {
-  const s = value.trim()
-  if (!s) throw new Error(`${label} must not be empty`)
-  if (s.startsWith("-")) throw new Error(`${label} must not start with "-": ${JSON.stringify(s)}`)
-  if (/[\s\x00-\x1f\x7f]/.test(s)) throw new Error(`${label} must not contain whitespace or control chars: ${JSON.stringify(s)}`)
-  return s
-}
-
-/** Build the verified `qwen4/ask` & `qwen3.6/ask` batched JSON payload (`AskInput` in cozy-model-catalog). */
-export function buildCozyRunVlmAskPayload(
-  turns: VlmPromptTurn[],
-  opts?: { system?: string; maxTokens?: number; temperature?: number; seed?: number },
-): CozyRunVlmAskPayload {
-  if (!turns.length || turns.length > 64) throw new Error(`qwen4/ask batched prompts must contain 1..=64 items (got ${turns.length})`)
-  const prompts = turns.map((turn, idx) => {
-    const text = turn.text.trim()
-    if (!text) throw new Error(`VLM prompt[${idx}].text must not be empty`)
-    if (!turn.images.length || turn.images.length > 16) throw new Error(`VLM prompt[${idx}].images must contain 1..=16 paths (got ${turn.images.length})`)
-    const videos = turn.videos ?? []
-    if (videos.length > 16) throw new Error(`VLM prompt[${idx}].videos exceeds max 16 (got ${videos.length})`)
-    return { text, images: turn.images, videos }
-  })
-  const maxTokens = typeof opts?.maxTokens === "number" && Number.isFinite(opts.maxTokens) ? opts.maxTokens : 384
-  const temp = typeof opts?.temperature === "number" && Number.isFinite(opts.temperature) ? opts.temperature : 0
-  const seed = typeof opts?.seed === "number" && Number.isFinite(opts.seed) ? opts.seed : 0
-  return {
-    prompts, system: opts?.system ?? VLM_JUDGE_SYSTEM_PROMPT, thinking: false,
-    max_tokens: Math.max(1, Math.min(32768, Math.trunc(maxTokens))),
-    temperature: Math.max(0, Math.min(2, temp)),
-    seed: Math.max(0, Math.min(9_007_199_254_740_991, Math.trunc(seed))),
-    schema: VLM_VERDICT_JSON_SCHEMA,
-  }
-}
-
-export function buildCozyRunVlmArgs(vlmTool: string, requestPath: string, machine: string): string[] {
-  const req = requestPath.trim()
-  if (!req) throw new Error("VLM requestPath must not be empty")
-  const args = ["run", validateCozyCliToken("COZY_UI4_VLM_TOOL", vlmTool), "--input", req, "--json", "-y"]
-  if (machine.trim()) args.push("--on", validateCozyCliToken("machine", machine))
-  return args
-}
-
 export function buildVlmSubjectJudgePrompt(expectedPrompt: string, imageCount: number, clipLabel: string): string {
   return (
     `You are given ${imageCount} image(s) extracted from "${clipLabel}" (contact sheet and/or ordered video frames).\n` +
@@ -134,51 +80,6 @@ export function buildVlmSubjectJudgePrompt(expectedPrompt: string, imageCount: n
     "- Set matches_subject=false and score_0_10 <= 3 if the images show an unrelated subject/scene, an abstract or geometric pattern, blank/corrupted frames, or omit the core subject.\n" +
     'Respond ONLY with valid JSON: {"matches_subject": <boolean>, "score_0_10": <0-10>, "observed_subject": "<what is visibly shown>", "rationale": "<1-2 sentences>"}'
   )
-}
-
-/** Parse `texts` from `cozy run <vlm-tool> --json` NDJSON (or standalone JSON), enforcing exact count parity. */
-export function parseCozyRunAskTexts(stdout: string, expectedCount: number): string[] {
-  const asStrings = (v: unknown): string[] | null => (Array.isArray(v) && v.every((x) => typeof x === "string") ? (v as string[]) : null)
-  const pickTexts = (...objs: Array<Record<string, unknown> | undefined>): string[] | null => {
-    for (const o of objs) { const list = asStrings(o?.texts); if (list) return list }
-    if (expectedCount === 1) for (const o of objs) if (typeof o?.text === "string") return [o.text]
-    return null
-  }
-  const inspect = (raw: string): { kind: "texts"; texts: string[] } | { kind: "error"; message: string } | null => {
-    let parsed: unknown
-    try { parsed = JSON.parse(raw) } catch { return null }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-    const val = parsed as Record<string, unknown>, run = val.run as Record<string, unknown> | undefined
-    const runRes = run?.result as Record<string, unknown> | undefined, runOut = run?.output as Record<string, unknown> | undefined
-    if (typeof val.type === "string") {
-      if (val.type === "run.failed" || val.type === "run.canceled") {
-        const r = run?.reason as Record<string, unknown> | undefined
-        return { kind: "error", message: (typeof r?.message === "string" && r.message) || (typeof r?.code === "string" && r.code) || `cozy run ended with ${val.type}` }
-      }
-      if (val.type === "run.completed") {
-        const found = pickTexts(runRes, runOut)
-        if (found) return { kind: "texts", texts: found }
-      }
-      return null
-    }
-    const errObj = val.error as Record<string, unknown> | undefined
-    if (typeof errObj?.message === "string") return { kind: "error", message: errObj.message }
-    const found = pickTexts(runRes, val.result as Record<string, unknown> | undefined, val.output as Record<string, unknown> | undefined, val)
-    return found ? { kind: "texts", texts: found } : null
-  }
-  let texts: string[] | null = null, failureReason: string | null = null
-  for (const raw of stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith("{"))) {
-    const res = inspect(raw)
-    if (res?.kind === "error") { texts = null; failureReason = res.message } else if (res) texts = res.texts
-  }
-  if (texts === null && failureReason === null) {
-    const res = inspect(stdout.trim())
-    if (res?.kind === "error") failureReason = res.message; else if (res) texts = res.texts
-  }
-  if (failureReason !== null) throw new Error(`cozy run VLM failed: ${failureReason}`)
-  if (texts === null) throw new Error(`cozy run VLM output missing result.texts (expected ${expectedCount}): ${stdout.trim().slice(0, 300)}`)
-  if (texts.length !== expectedCount) throw new Error(`cozy run VLM returned ${texts.length} text(s), expected ${expectedCount}`)
-  return texts
 }
 
 export function stripReasoningAndPreamble(raw: string): string {
@@ -260,7 +161,7 @@ function parseScoreBound(envName: string, fallback: number): number {
 
 async function completeViaOpenAiHttp(
   turns: VlmPromptTurn[],
-  opts: { baseUrl: string; model: string; apiKey: string | null; seed: number; maxTokens: number; fetchFn: VlmFetchFn },
+  opts: { baseUrl: string; model: string | null; apiKey: string | null; seed: number; maxTokens: number; fetchFn: VlmFetchFn },
 ): Promise<string[]> {
   const clean = opts.baseUrl.replace(/\/+$/, ""), endpoint = clean.endsWith("/chat/completions") ? clean : `${clean}/chat/completions`
   const out: string[] = []
@@ -274,7 +175,7 @@ async function completeViaOpenAiHttp(
     const headers: Record<string, string> = { "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }
     const resp = await opts.fetchFn(endpoint, {
       method: "POST", headers,
-      body: JSON.stringify({ model: opts.model, temperature: 0, max_tokens: opts.maxTokens, seed: opts.seed, messages: [{ role: "system", content: VLM_JUDGE_SYSTEM_PROMPT }, { role: "user", content }] }),
+      body: JSON.stringify({ ...(opts.model ? { model: opts.model } : {}), temperature: 0, max_tokens: opts.maxTokens, seed: opts.seed, messages: [{ role: "system", content: VLM_JUDGE_SYSTEM_PROMPT }, { role: "user", content }] }),
     })
     const bodyText = await resp.text()
     if (!resp.ok) throw new Error(`HTTP VLM judge returned ${resp.status} from ${endpoint}: ${bodyText.slice(0, 300)}`)
@@ -292,12 +193,16 @@ function assertExistingImages(label: string, paths: string[]): string[] {
   return resolved
 }
 
-/** Run mandatory positive (`shot.1`, `cut.1`) + negative-control VLM checks and assert verdicts. */
+/** Run mandatory positive (`shot.1`, `cut.1`) + negative-control VLM checks against an external
+ * OpenAI-compatible VLM server (`COZY_UI4_VLM_URL`, e.g. stock `llama-server`) and assert verdicts.
+ * cozy-llama was deleted (2026-12-22) and the native judge is pending (cr-445), so there is no in-cozy judge. */
 export async function runVlmVisualJudge(params: RunVlmVisualJudgeParams): Promise<VlmVisualContentReceipt> {
   const cfg = params.config ?? {}
-  const vlmTool = (cfg.vlmTool ?? process.env.COZY_UI4_VLM_TOOL?.trim() ?? DEFAULT_UI4_VLM_TOOL) || DEFAULT_UI4_VLM_TOOL
   const vlmUrl = cfg.vlmUrl !== undefined ? cfg.vlmUrl : (process.env.COZY_UI4_VLM_URL?.trim() || null)
-  const vlmModel = (cfg.vlmModel ?? process.env.COZY_UI4_VLM_MODEL?.trim() ?? vlmTool) || vlmTool
+  if (!vlmUrl) {
+    throw new Error("VLM judge unavailable: cozy-llama removed; native judge pending (cr-445). Set COZY_UI4_VLM_URL to an OpenAI-compatible VLM server (e.g. stock llama-server).")
+  }
+  const vlmModel = (cfg.vlmModel !== undefined ? cfg.vlmModel : process.env.COZY_UI4_VLM_MODEL?.trim()) || null
   const vlmApiKey = cfg.vlmApiKey !== undefined ? cfg.vlmApiKey : (process.env.COZY_UI4_VLM_API_KEY?.trim() || null)
   const minPositiveScore = cfg.minPositiveScore ?? parseScoreBound("COZY_UI4_VLM_MIN_SCORE", DEFAULT_UI4_VLM_MIN_SCORE)
   const maxNegativeScore = cfg.maxNegativeScore ?? parseScoreBound("COZY_UI4_VLM_MAX_NEG_SCORE", DEFAULT_UI4_VLM_MAX_NEG_SCORE)
@@ -315,22 +220,14 @@ export async function runVlmVisualJudge(params: RunVlmVisualJudgeParams): Promis
     { text: buildVlmSubjectJudgePrompt(negativePrompt, shotImages.length, "shot.1 (negative-prompt control)"), images: shotImages },
     { text: buildVlmSubjectJudgePrompt(params.targetPrompt, 1, "negative-control synthetic pattern"), images: [negativeImagePath] },
   ]
-  const backend: "cozy_run" | "openai_http" = vlmUrl ? "openai_http" : "cozy_run"
-  const rawTexts = vlmUrl
-    ? await completeViaOpenAiHttp(turns, { baseUrl: vlmUrl, model: vlmModel, apiKey: vlmApiKey, seed, maxTokens, fetchFn: params.fetchFn ?? fetch })
-    : (() => {
-        const reqPath = path.resolve(path.join(params.evidenceDir, "vlm_judge_request.json"))
-        fs.writeFileSync(reqPath, JSON.stringify(buildCozyRunVlmAskPayload(turns, { seed, maxTokens, temperature: 0 }), null, 2) + "\n")
-        return parseCozyRunAskTexts(params.runCozyCli(buildCozyRunVlmArgs(vlmTool, reqPath, params.machine), params.projectDir), turns.length)
-      })()
+  const rawTexts = await completeViaOpenAiHttp(turns, { baseUrl: vlmUrl, model: vlmModel, apiKey: vlmApiKey, seed, maxTokens, fetchFn: params.fetchFn ?? fetch })
 
   const [positiveShot, positiveCut, negativePromptVerdict, negativeImageVerdict] = rawTexts.map(parseVlmJudgeVerdict)
-  const toolLabel = backend === "openai_http" ? vlmModel : vlmTool
   const receipt: VlmVisualContentReceipt = {
-    backend, vlm_tool: toolLabel, machine: backend === "cozy_run" ? params.machine : null, vlm_url: backend === "openai_http" ? vlmUrl : null,
+    vlm_model: vlmModel, vlm_url: vlmUrl,
     min_positive_score: minPositiveScore, max_negative_score: maxNegativeScore, target_prompt: params.targetPrompt,
-    positive_shot: { ...positiveShot, vlm_tool: toolLabel, images_sent: shotImages },
-    positive_cut: { ...positiveCut, vlm_tool: toolLabel, images_sent: cutImages },
+    positive_shot: { ...positiveShot, vlm_model: vlmModel, images_sent: shotImages },
+    positive_cut: { ...positiveCut, vlm_model: vlmModel, images_sent: cutImages },
     negative_control: {
       negative_prompt: negativePrompt, negative_image_path: negativeImagePath, negative_prompt_images_sent: shotImages,
       negative_image_verdict: negativeImageVerdict, negative_prompt_verdict: negativePromptVerdict,

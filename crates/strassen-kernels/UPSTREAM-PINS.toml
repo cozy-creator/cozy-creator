@@ -44,8 +44,6 @@ used_by = [
     "csrc/shims/cudnn_fe.cpp",
 ]
 
-# MUST stay bit-for-bit identical to `crates/llm/llama.pin` (enforced by CMakeLists.txt,
-# `scripts/build_metallib.sh`, `_build-kernels.yaml`, and `strassen-kernels` unit tests; `cr-401`).
 [pins.llama_cpp]
 repo = "https://github.com/ggml-org/llama.cpp"
 tag = "b13235"

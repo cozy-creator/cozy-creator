@@ -1,0 +1,759 @@
+//! Shared diffusion `PluginAdapter` helpers (`cr-432`, aligned with `cr-434` §2/§4/§9):
+//! request policy refusal (`#5355`), cold/warm text-encoder stage attribution, `#5301`/`#5302`
+//! reference image preparation & planar conversions, artifact encoding, deterministic
+//! `TorchCpuRng` noise, `StepYieldGate` checks, standardized 4-tap oracle emission, and `RunCtx`
+//! host conveniences (`req.encode_text` / `req.decode_image` / `req.noise` adapters).
+//!
+//! Hardware budgets, residency, graph capture, and OOM recovery belong strictly to the runtime
+//! host — never to model-author code (`cr-434` §2/§9).
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedMedia};
+use strassen::adapter::{
+    AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy,
+    QuantPreference,
+};
+use strassen::diffusion::f32_to_bf16_bits;
+use strassen::noise::Noise;
+use strassen::{DType, QuantLane, StepYieldLoopGuard};
+use strassen_media::image::{
+    composite_rgba8_over_white, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8, nchw_f32_to_rgb8,
+    rgb8_to_nchw_f32, rgb8_to_nchw_neg1_1, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
+};
+use strassen_media::resize::{
+    PadMode, RoundingMode, pad_rgb8, resize_cover_crop_rgb8, resize_cover_crop_rgba8,
+    resize_lanczos_rgba8_premultiplied, resize_lanczos3_rgb8,
+};
+
+use crate::ctx::RunCtx;
+use crate::error::{ModelError, Result};
+use crate::media::{decode_staged_image_rgb, decode_staged_image_rgba};
+pub use crate::output::ImageTaps;
+use crate::output::{emit_rgb8_image_with_taps, emit_rgba8_image_with_taps};
+use crate::text_encoder::{TextEncodeOutput, TextEncodeRequest};
+
+pub const STAGE_LOADING_TEXT_ENCODER: &str = "loading text encoder";
+pub const STAGE_ENCODING_PROMPT: &str = "encoding prompt";
+pub const STAGE_DENOISING: &str = "denoising";
+pub const STAGE_DECODING: &str = "decoding";
+
+pub const TAP_PROMPT_EMBEDS: &str = "prompt_embeds";
+pub const TAP_INIT_NOISE: &str = "init_noise";
+pub const TAP_FINAL_LATENT: &str = "final_latent";
+pub const TAP_DECODED_RGB: &str = "decoded_rgb";
+
+// ---- 1. Request Policy Validation (#5355) ----
+
+/// Declares the exact attention, quantization, and profile policies a `strassen::author`
+/// diffusion execution path can faithfully honor (`#5355`, `cr-432`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportedPolicies {
+    pub workload: ModelWorkload,
+    pub active_lane: QuantLane,
+    pub allowed_attention_backends: &'static [AttentionBackend],
+    pub allows_lossy_profile_attention: bool,
+    pub strict_lossless_profiles_only: bool,
+    pub allowed_quant_preferences: &'static [QuantPreference],
+    pub allowed_layer_override_lanes: &'static [QuantLane],
+}
+
+impl Default for SupportedPolicies {
+    fn default() -> Self {
+        Self::exact_dense_bf16()
+    }
+}
+
+impl SupportedPolicies {
+    /// Exact dense 16-bit attention over BF16 weights on `strassen::author`.
+    pub const fn exact_dense_bf16() -> Self {
+        Self {
+            workload: ModelWorkload::ImageDit,
+            active_lane: QuantLane::Bf16,
+            allowed_attention_backends: &[],
+            allows_lossy_profile_attention: false,
+            strict_lossless_profiles_only: false,
+            allowed_quant_preferences: &[QuantPreference::ForceBf16],
+            allowed_layer_override_lanes: &[QuantLane::Bf16],
+        }
+    }
+
+    /// Exact dense `strassen::author` policy matching execution `dtype`.
+    pub const fn exact_dense_for_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::Bf16 => Self::exact_dense_bf16(),
+            DType::Fp16 => Self {
+                active_lane: QuantLane::Fp16,
+                allowed_quant_preferences: &[QuantPreference::ForceFp16],
+                allowed_layer_override_lanes: &[QuantLane::Fp16],
+                ..Self::exact_dense_bf16()
+            },
+            _ => Self { allowed_quant_preferences: &[], allowed_layer_override_lanes: &[], ..Self::exact_dense_bf16() },
+        }
+    }
+}
+
+fn unsupported_policy(model: &str, setting: &str, detail: impl std::fmt::Display) -> ModelError {
+    ModelError::Strassen(strassen::Error::Unsupported(format!(
+        "{model}: {setting} {detail} (cannot be honored by this strassen::author path)"
+    )))
+}
+
+/// Validate a standalone [`QuantPolicy`] against `supported` (usable inside `load_session`).
+pub fn validate_quant_policy(policy: &QuantPolicy, model_name: &str, supported: &SupportedPolicies) -> Result<()> {
+    if policy.preference != QuantPreference::Auto
+        && !supported.allowed_quant_preferences.contains(&policy.preference)
+    {
+        return Err(unsupported_policy(model_name, "quant_policy", format!("{:?} is not supported", policy.preference)));
+    }
+    if let Some((key, lane)) = policy.layer_overrides.iter().find(|(_, l)| !supported.allowed_layer_override_lanes.contains(l)) {
+        return Err(unsupported_policy(model_name, "quant_policy", format!("override {key:?} -> {lane:?} is not supported")));
+    }
+    Ok(())
+}
+
+/// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against
+/// `supported`, loudly refusing any explicit policy the `strassen::author` path cannot honor (`#5355`).
+pub fn validate_author_request_policy(ctx: &RunCtx<'_>, model_name: &str, supported: &SupportedPolicies) -> Result<()> {
+    if let Some(backend) = ctx.attention_backend().filter(|&b| b != AttentionBackend::Auto)
+        && !supported.allowed_attention_backends.contains(&backend)
+    {
+        return Err(unsupported_policy(model_name, "attention_backend", format!("{backend:?} cannot be selected")));
+    }
+    let profile = ctx.profile();
+    if supported.strict_lossless_profiles_only
+        && !matches!(profile, InferenceProfile::Exact | InferenceProfile::Quality)
+    {
+        return Err(unsupported_policy(model_name, "profile", format!("{profile:?} is not supported")));
+    }
+    if !supported.allows_lossy_profile_attention {
+        let arch = ctx.engine().arch();
+        let attn = AttentionPolicy::from_table_for_lane(supported.workload, profile, arch, supported.active_lane);
+        if attn.backend.is_lossy() || attn.dense_step_backend.is_lossy() {
+            return Err(unsupported_policy(
+                model_name, "profile", format!("{profile:?} selects lossy {:?} attention on {arch:?}", attn.backend),
+            ));
+        }
+    }
+    validate_quant_policy(ctx.quant_policy(), model_name, supported)
+}
+
+// ---- 2. Text Encoder Stage Attribution ----
+
+#[derive(Debug, Clone)]
+pub struct StagedPromptEncoding {
+    pub output: TextEncodeOutput,
+    pub token_tags: Vec<u8>,
+}
+
+/// Invoke `ctx.text_encoder()` with uniform cold/warm stage progression
+/// (`"loading text encoder"` on cold load -> `"encoding prompt"`) and cooperative cancellation.
+pub fn encode_prompt_with_stages(
+    ctx: &mut RunCtx<'_>,
+    req: &TextEncodeRequest,
+    text_encoder_warmed: &mut bool,
+) -> Result<StagedPromptEncoding> {
+    if ctx.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+    let was_warmed = *text_encoder_warmed;
+    let (output, token_tags) = {
+        let (mut saw_loading, mut saw_encoding) = (false, false);
+        let (te, sink) = ctx.text_encoder_and_sink_mut();
+        if !was_warmed {
+            sink.on_stage(STAGE_LOADING_TEXT_ENCODER);
+            saw_loading = true;
+        }
+        let res = te.encode_with_tags_and_stage(req, &mut |stage| {
+            if stage.starts_with(STAGE_LOADING_TEXT_ENCODER) {
+                if saw_loading && stage == STAGE_LOADING_TEXT_ENCODER { return; }
+                saw_loading = true;
+            }
+            if stage == STAGE_ENCODING_PROMPT { saw_encoding = true; }
+            sink.on_stage(stage);
+        })?;
+        if !saw_encoding { sink.on_stage(STAGE_ENCODING_PROMPT); }
+        res
+    };
+    if ctx.is_cancelled() {
+        return Err(ModelError::Cancelled);
+    }
+    *text_encoder_warmed = true;
+    Ok(StagedPromptEncoding { output, token_tags })
+}
+
+/// Encode positive + optional CFG negative prompts with uniform cold/warm stage attribution,
+/// using a single `encode_batch` window when both prompts differ.
+pub fn encode_prompt_pair_with_stages(
+    ctx: &mut RunCtx<'_>,
+    pos_req: &TextEncodeRequest,
+    neg_req: Option<&TextEncodeRequest>,
+    text_encoder_warmed: &mut bool,
+) -> Result<(TextEncodeOutput, Option<TextEncodeOutput>)> {
+    let Some(neg) = neg_req else {
+        return Ok((encode_prompt_with_stages(ctx, pos_req, text_encoder_warmed)?.output, None));
+    };
+    if pos_req == neg {
+        let pos = encode_prompt_with_stages(ctx, pos_req, text_encoder_warmed)?.output;
+        return Ok((pos.clone(), Some(pos)));
+    }
+    if ctx.is_cancelled() { return Err(ModelError::Cancelled); }
+    if !*text_encoder_warmed { ctx.set_stage(STAGE_LOADING_TEXT_ENCODER); }
+    ctx.set_stage(STAGE_ENCODING_PROMPT);
+    let mut batch = ctx.text_encoder().encode_batch(&[pos_req.clone(), neg.clone()])?;
+    if ctx.is_cancelled() { return Err(ModelError::Cancelled); }
+    if batch.len() != 2 {
+        return Err(ModelError::TextEncoder(format!("encode_batch returned {} outputs (expected 2)", batch.len())));
+    }
+    *text_encoder_warmed = true;
+    let neg_out = batch.pop().expect("len == 2");
+    let pos_out = batch.pop().expect("len == 2");
+    Ok((pos_out, Some(neg_out)))
+}
+
+// ---- 3. Reference Image Preparation, Planar Conversions & Artifact Encoding ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceFitMode {
+    AspectSnap { align: u32, min_side: u32, max_side: u32, target_area_pixels: Option<u64>, max_edge: Option<u32> },
+    CoverCrop { width: u32, height: u32 },
+    ContainPad { width: u32, height: u32, pad_mode: PadMode },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencePrepSpec {
+    pub fit: ReferenceFitMode,
+    pub rounding: RoundingMode,
+    /// Preserve straight RGBA8 in `rgba8` alongside white-composited RGB8 (`#5301`/`#5302`).
+    pub preserve_alpha: bool,
+}
+
+impl ReferencePrepSpec {
+    pub const fn new(fit: ReferenceFitMode) -> Self {
+        Self { fit, rounding: RoundingMode::HalfAwayFromZero, preserve_alpha: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedReferenceImage {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgb8: Vec<u8>,
+    pub rgba8: Option<Vec<u8>>,
+    pub pad_crop_box: Option<(u32, u32, u32, u32)>,
+    pub digest: Option<String>,
+}
+
+fn require_dims(label: &str, w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(ModelError::InvalidInput(format!("{label} requires positive dims, got {w}x{h}")));
+    }
+    Ok(())
+}
+
+/// Compute aspect-preserving `(width, height)` snapped to `align` within `[min_side, max_side]`.
+pub fn compute_aspect_snapped_size(
+    src_w: u32, src_h: u32, align: u32, min_side: u32, max_side: u32,
+    target_area_pixels: Option<u64>, max_edge: Option<u32>,
+) -> Result<(u32, u32)> {
+    require_dims("reference image", src_w, src_h)?;
+    if align == 0 || min_side == 0 || max_side < min_side || target_area_pixels == Some(0) || max_edge == Some(0) {
+        return Err(ModelError::InvalidInput(format!("invalid aspect-snap bounds: align={align}, min={min_side}, max={max_side}")));
+    }
+    let lo = min_side.div_ceil(align).checked_mul(align)
+        .ok_or_else(|| ModelError::InvalidInput("aligned min_side overflows u32".into()))?;
+    let hi = (max_side / align) * align;
+    if lo > hi {
+        return Err(ModelError::InvalidInput(format!("no multiple of {align} in [{min_side}, {max_side}]")));
+    }
+    let (mut raw_w, mut raw_h) = (f64::from(src_w), f64::from(src_h));
+    if let Some(area) = target_area_pixels {
+        let ratio = raw_w / raw_h;
+        raw_w = ((area as f64) * ratio).sqrt();
+        raw_h = raw_w / ratio;
+    }
+    for cap in [max_edge.map(f64::from), Some(f64::from(hi))].into_iter().flatten() {
+        let longest = raw_w.max(raw_h);
+        if longest > cap {
+            let s = cap / longest;
+            raw_w *= s;
+            raw_h *= s;
+        }
+    }
+    let snap = |v: f64| ((v / f64::from(align)).round() as u32).saturating_mul(align).clamp(lo, hi);
+    Ok((snap(raw_w), snap(raw_h)))
+}
+
+#[inline]
+fn composite_channel_over_white(c: u8, a: u8) -> u8 {
+    match a {
+        255 => c,
+        0 => 255,
+        _ => ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a)) + 127) / 255) as u8,
+    }
+}
+
+fn pad_rgba8(rgba: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), (left, top): (u32, u32), mode: PadMode) -> Result<Vec<u8>> {
+    let map = |mut idx: i64, n: i64| -> usize {
+        if n <= 1 { return 0; }
+        while idx < 0 || idx >= n {
+            idx = match mode {
+                PadMode::Reflect => if idx < 0 { -idx } else { 2 * (n - 1) - idx },
+                PadMode::Symmetric => if idx < 0 { -idx - 1 } else { 2 * n - 1 - idx },
+            };
+        }
+        idx as usize
+    };
+    let expected = (sw as usize).checked_mul(sh as usize).and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| ModelError::InvalidInput("RGBA pad src overflow".into()))?;
+    let out_len = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| ModelError::InvalidInput("RGBA pad dst overflow".into()))?;
+    if rgba.len() != expected {
+        return Err(ModelError::InvalidInput(format!("RGBA pad len {} != {expected}", rgba.len())));
+    }
+    let mut out = vec![0u8; out_len];
+    for dy in 0..(dh as usize) {
+        let (sy, dst_row) = (map(dy as i64 - i64::from(top), i64::from(sh)), dy * (dw as usize) * 4);
+        let src_row = sy * (sw as usize) * 4;
+        for dx in 0..(dw as usize) {
+            let sx = map(dx as i64 - i64::from(left), i64::from(sw));
+            out[dst_row + dx * 4..dst_row + dx * 4 + 4].copy_from_slice(&rgba[src_row + sx * 4..src_row + sx * 4 + 4]);
+        }
+    }
+    Ok(out)
+}
+
+fn resize_pair(
+    src_rgb: &[u8], src_rgba: Option<&[u8]>, (sw, sh): (u32, u32), (dw, dh): (u32, u32), cover: bool, rounding: RoundingMode,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let (swu, shu, dwu, dhu) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let rgb = match ((sw, sh) == (dw, dh), cover) {
+        (true, _) => src_rgb.to_vec(),
+        (false, true) => resize_cover_crop_rgb8(src_rgb, swu, shu, dwu, dhu, rounding)?,
+        (false, false) => resize_lanczos3_rgb8(src_rgb, swu, shu, dwu, dhu, rounding)?,
+    };
+    let rgba = match src_rgba {
+        None => None,
+        Some(r) if (sw, sh) == (dw, dh) => Some(r.to_vec()),
+        Some(r) if cover => Some(resize_cover_crop_rgba8(r, swu, shu, dwu, dhu, rounding)?),
+        Some(r) => Some(resize_lanczos_rgba8_premultiplied(r, swu, shu, dwu, dhu, rounding)?),
+    };
+    Ok((rgb, rgba))
+}
+
+/// Prepare in-memory RGB8 (`3`) or straight RGBA8 (`4`) reference pixels without allocating
+/// unused 4-channel buffers (`#5301`/`#5302`).
+pub fn prepare_reference_pixels(
+    pixels: &[u8], src_channels: usize, src_w: u32, src_h: u32, spec: &ReferencePrepSpec,
+) -> Result<PreparedReferenceImage> {
+    require_dims("reference image", src_w, src_h)?;
+    if !matches!(src_channels, 3 | 4) {
+        return Err(ModelError::InvalidInput(format!("reference expects 3 or 4 channels, got {src_channels}")));
+    }
+    let expected = (src_w as usize).checked_mul(src_h as usize).and_then(|n| n.checked_mul(src_channels))
+        .ok_or_else(|| ModelError::InvalidInput("reference pixel dimensions overflow".into()))?;
+    if pixels.len() != expected {
+        return Err(ModelError::InvalidInput(format!("reference {src_w}x{src_h}x{src_channels} expects {expected} bytes, got {}", pixels.len())));
+    }
+    let src_rgb_buf = (src_channels == 4).then(|| composite_rgba8_over_white(pixels));
+    let src_rgb = src_rgb_buf.as_deref().unwrap_or(pixels);
+    let src_rgba_buf = (spec.preserve_alpha && src_channels == 3).then(|| rgb8_to_rgba8(pixels));
+    let src_rgba = spec.preserve_alpha.then(|| src_rgba_buf.as_deref().unwrap_or(pixels));
+
+    let (width, height, rgb8, rgba8, pad_crop_box) = match spec.fit {
+        ReferenceFitMode::AspectSnap { align, min_side, max_side, target_area_pixels, max_edge } => {
+            let (tw, th) = compute_aspect_snapped_size(src_w, src_h, align, min_side, max_side, target_area_pixels, max_edge)?;
+            let (rgb, rgba) = resize_pair(src_rgb, src_rgba, (src_w, src_h), (tw, th), false, spec.rounding)?;
+            (tw, th, rgb, rgba, None)
+        }
+        ReferenceFitMode::CoverCrop { width, height } => {
+            require_dims("CoverCrop target", width, height)?;
+            let (rgb, rgba) = resize_pair(src_rgb, src_rgba, (src_w, src_h), (width, height), true, spec.rounding)?;
+            (width, height, rgb, rgba, None)
+        }
+        ReferenceFitMode::ContainPad { width, height, pad_mode } => {
+            require_dims("ContainPad target", width, height)?;
+            let scale = (f64::from(width) / f64::from(src_w)).min(f64::from(height) / f64::from(src_h));
+            let fit_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, width);
+            let fit_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, height);
+            let (rgb, rgba) = resize_pair(src_rgb, src_rgba, (src_w, src_h), (fit_w, fit_h), false, spec.rounding)?;
+            if (fit_w, fit_h) == (width, height) {
+                (width, height, rgb, rgba, None)
+            } else {
+                let (left, top) = ((width - fit_w) / 2, (height - fit_h) / 2);
+                let padded_rgb = pad_rgb8(&rgb, (fit_w, fit_h), (width, height), (left, top), pad_mode)?;
+                let padded_rgba = rgba.map(|r| pad_rgba8(&r, (fit_w, fit_h), (width, height), (left, top), pad_mode)).transpose()?;
+                (width, height, padded_rgb, padded_rgba, Some((left, top, left + fit_w, top + fit_h)))
+            }
+        }
+    };
+    Ok(PreparedReferenceImage { source_width: src_w, source_height: src_h, width, height, rgb8, rgba8, pad_crop_box, digest: None })
+}
+
+/// Decode ONE staged reference image from disk, prepare it per `spec`, attach its `"sha256:..."`
+/// digest, and immediately drop the raw source buffer (`#5302`).
+pub fn prepare_reference_image(media: &StagedMedia, spec: &ReferencePrepSpec) -> Result<PreparedReferenceImage> {
+    let (w, h, pixels, ch, digest) = if spec.preserve_alpha {
+        let (w, h, rgba, digest) = decode_staged_image_rgba(media)?;
+        (w, h, rgba, 4usize, digest)
+    } else {
+        let (w, h, rgb, digest) = decode_staged_image_rgb(media)?;
+        (w, h, rgb, 3usize, digest)
+    };
+    let mut prepared = prepare_reference_pixels(&pixels, ch, w, h, spec)?;
+    prepared.digest = Some(digest);
+    Ok(prepared)
+}
+
+/// Convert interleaved RGB8 `[H, W, 3]` to planar `[3, H, W]` FP32 in `[-1, 1]`.
+pub fn rgb_bytes_to_planar_f32_neg1_pos1(rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>> {
+    require_dims("rgb_bytes_to_planar_f32_neg1_pos1", width, height)?;
+    Ok(rgb8_to_nchw_neg1_1(rgb, width, height)?)
+}
+
+/// Convert interleaved RGB8 `[H, W, 3]` to planar `[3, H, W]` FP32 in `[0, 1]`.
+pub fn rgb_bytes_to_planar_f32_zero_one(rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>> {
+    require_dims("rgb_bytes_to_planar_f32_zero_one", width, height)?;
+    Ok(rgb8_to_nchw_f32(rgb, width as usize, height as usize)?)
+}
+
+/// Convert interleaved RGBA8 `[H, W, 4]` directly to planar `[out_channels, H, W]` FP32 in `[-1, 1]`.
+pub fn rgba_bytes_to_planar_f32_neg1_pos1(rgba: &[u8], width: u32, height: u32, out_channels: usize) -> Result<Vec<f32>> {
+    require_dims("rgba_bytes_to_planar_f32_neg1_pos1", width, height)?;
+    Ok(rgba8_to_nchw_neg1_1(rgba, out_channels, width, height)?)
+}
+
+/// Convert RGB8 (`3`) or straight RGBA8 (`4`) directly to planar `[dst_channels, H, W]` BF16
+/// little-endian bytes in `[-1, 1]`, preserving FP32 normalization before BF16 rounding with ZERO
+/// intermediate RGBA or FP32 full-image allocations (`#5301`).
+pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
+    pixels: &[u8], src_channels: usize, dst_channels: usize, width: u32, height: u32,
+) -> Result<Vec<u8>> {
+    require_dims("rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1", width, height)?;
+    if !matches!(src_channels, 3 | 4) || !matches!(dst_channels, 3 | 4) {
+        return Err(ModelError::InvalidInput(format!("planar BF16 expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}")));
+    }
+    let hw = (width as usize).checked_mul(height as usize)
+        .ok_or_else(|| ModelError::InvalidInput("planar BF16 pixel overflow".into()))?;
+    let expected_in = hw.checked_mul(src_channels)
+        .ok_or_else(|| ModelError::InvalidInput("planar BF16 input byte overflow".into()))?;
+    let out_bytes = hw.checked_mul(dst_channels).and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| ModelError::InvalidInput("planar BF16 output byte overflow".into()))?;
+    if pixels.len() != expected_in {
+        return Err(ModelError::InvalidInput(format!("planar BF16 {width}x{height}x{src_channels} expects {expected_in} bytes, got {}", pixels.len())));
+    }
+    let (mut out, plane) = (vec![0u8; out_bytes], hw * 2);
+    let to_bf16 = |b: u8| f32_to_bf16_bits(f32::from(b) / 127.5 - 1.0).to_le_bytes();
+    let one = f32_to_bf16_bits(1.0).to_le_bytes();
+    for i in 0..hw {
+        let p = &pixels[i * src_channels..i * src_channels + src_channels];
+        let (r, g, b) = if src_channels == 4 && dst_channels == 3 {
+            (composite_channel_over_white(p[0], p[3]), composite_channel_over_white(p[1], p[3]), composite_channel_over_white(p[2], p[3]))
+        } else {
+            (p[0], p[1], p[2])
+        };
+        let o = i * 2;
+        out[o..o + 2].copy_from_slice(&to_bf16(r));
+        out[plane + o..plane + o + 2].copy_from_slice(&to_bf16(g));
+        out[2 * plane + o..2 * plane + o + 2].copy_from_slice(&to_bf16(b));
+        if dst_channels == 4 {
+            let a_bytes = if src_channels == 4 { to_bf16(p[3]) } else { one };
+            out[3 * plane + o..3 * plane + o + 2].copy_from_slice(&a_bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// Convert planar `[3, H, W]` FP32 in `[-1, 1]` to interleaved RGB8 `[H, W, 3]` (rejects NaN/Inf).
+pub fn planar_f32_neg1_pos1_to_rgb8(planar: &[f32], width: u32, height: u32) -> Result<Vec<u8>> {
+    require_dims("planar_f32_neg1_pos1_to_rgb8", width, height)?;
+    let (rgb, stats) = f32_chw_to_rgb_u8(planar, width, height)?;
+    if stats.non_finite > 0 {
+        return Err(ModelError::Execution(format!("decoded RGB has {}/{} non-finite values", stats.non_finite, stats.elements)));
+    }
+    Ok(rgb)
+}
+
+/// Convert planar `[3, H, W]` FP32 in `[0, 1]` to interleaved RGB8 `[H, W, 3]` (rejects NaN/Inf).
+pub fn planar_f32_zero_one_to_rgb8(planar: &[f32], width: u32, height: u32) -> Result<Vec<u8>> {
+    require_dims("planar_f32_zero_one_to_rgb8", width, height)?;
+    if let Some((idx, &val)) = planar.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(ModelError::Execution(format!("decoded [0, 1] RGB has non-finite value at {idx}: {val}")));
+    }
+    Ok(nchw_f32_to_rgb8(planar, width as usize, height as usize)?)
+}
+
+/// Convert planar `[channels, H, W]` (`channels` in `{3, 4}`) FP32 in `[-1, 1]` to RGBA8.
+pub fn planar_f32_neg1_pos1_to_rgba8(planar: &[f32], channels: usize, width: u32, height: u32) -> Result<Vec<u8>> {
+    require_dims("planar_f32_neg1_pos1_to_rgba8", width, height)?;
+    let (rgba, stats) = f32_chw_to_rgba_u8(planar, channels, width, height)?;
+    if stats.non_finite > 0 {
+        return Err(ModelError::Execution(format!("decoded RGBA has {}/{} non-finite values", stats.non_finite, stats.elements)));
+    }
+    Ok(rgba)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DecodedImagePixels<'a> {
+    Rgb8(&'a [u8]),
+    Rgba8 { bytes: &'a [u8], keep_alpha: bool },
+    PlanarF32Neg1Pos1 { data: &'a [f32], channels: usize, keep_alpha: bool },
+}
+
+/// Encode decoded VAE pixels into PNG or lossless WebP (loudly refusing `jpeg`), emit into `ctx`
+/// with byte-limit and cancellation enforcement, and record image taps per `taps`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_image_artifact(
+    ctx: &mut RunCtx<'_>,
+    pixels: DecodedImagePixels<'_>,
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    seed: Option<u64>,
+    prompt: Option<String>,
+    taps: ImageTaps,
+) -> Result<ImageArtifact> {
+    require_dims("encode_image_artifact", width, height)?;
+    match pixels {
+        DecodedImagePixels::Rgb8(rgb) => {
+            emit_rgb8_image_with_taps(ctx, rgb, width, height, format, seed, prompt, taps)
+        }
+        DecodedImagePixels::Rgba8 { bytes, keep_alpha } => {
+            emit_rgba8_image_with_taps(ctx, bytes, width, height, format, seed, prompt, keep_alpha, taps)
+        }
+        DecodedImagePixels::PlanarF32Neg1Pos1 { data, channels: 3, keep_alpha: false } => {
+            let rgb = planar_f32_neg1_pos1_to_rgb8(data, width, height)?;
+            emit_rgb8_image_with_taps(ctx, &rgb, width, height, format, seed, prompt, taps)
+        }
+        DecodedImagePixels::PlanarF32Neg1Pos1 { data, channels, keep_alpha } => {
+            let rgba = planar_f32_neg1_pos1_to_rgba8(data, channels, width, height)?;
+            emit_rgba8_image_with_taps(ctx, &rgba, width, height, format, seed, prompt, keep_alpha, taps)
+        }
+    }
+}
+
+// ---- 4. Deterministic Noise Init, StepYieldGate & Oracle Taps ----
+
+/// Generate deterministic `N(0, 1)` Gaussian latent noise for `[batch, c, h, w]` via `Noise::torch_cpu(seed)`.
+pub fn init_latent_noise_f32(seed: u64, shape: [usize; 4]) -> Result<Vec<f32>> {
+    if shape.contains(&0) {
+        return Err(ModelError::InvalidInput(format!("latent noise shape {shape:?} must be strictly positive")));
+    }
+    let count = shape.into_iter().try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| ModelError::InvalidInput(format!("latent noise shape {shape:?} overflows usize")))?;
+    Ok(Noise::torch_cpu(seed).randn_f32(count))
+}
+
+/// Same as [`init_latent_noise_f32`], rounded to BF16 precision (`torch.randn(..., bfloat16)`).
+pub fn init_latent_noise_bf16_f32(seed: u64, shape: [usize; 4]) -> Result<Vec<f32>> {
+    Ok(init_latent_noise_f32(seed, shape)?.into_iter().map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16)).collect())
+}
+
+/// Enter `ctx`'s [`strassen::StepYieldGate`] sampler loop scope if attached.
+#[inline]
+pub fn enter_sampler_yield_scope(ctx: &RunCtx<'_>) -> Option<StepYieldLoopGuard> {
+    ctx.yield_gate().map(|gate| gate.enter_loop())
+}
+
+/// Cooperative cancellation + Tier-2 [`strassen::StepYieldGate`] boundary check between diffusion
+/// sampler steps. Returns `Ok(true)` if a preemption yield occurred.
+pub fn check_step_yield_and_cancel(
+    ctx: &mut RunCtx<'_>,
+    step_idx: usize,
+    total_steps: usize,
+    on_suspend: impl FnOnce(&mut RunCtx<'_>) -> strassen::Result<u64>,
+    on_resume: impl FnOnce(&mut RunCtx<'_>) -> strassen::Result<()>,
+) -> Result<bool> {
+    if ctx.is_cancelled() { return Err(ModelError::Cancelled); }
+    if step_idx.saturating_add(1) >= total_steps { return Ok(false); }
+    let Some(gate) = ctx.yield_gate().cloned() else { return Ok(false); };
+    let cancel = Arc::clone(ctx.cancellation());
+    let yielded = gate.maybe_yield_at_step_boundary_with(step_idx, Some(cancel.as_ref()), ctx, on_suspend, on_resume)?;
+    if ctx.is_cancelled() { return Err(ModelError::Cancelled); }
+    Ok(yielded)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FloatTapView<'a> { pub shape: &'a [usize], pub values: &'a [f32], pub step: Option<usize> }
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedRgbTapView<'a> { pub width: u32, pub height: u32, pub rgb8: &'a [u8] }
+
+/// Standardized 4-tap diffusion oracle bundle (`prompt_embeds`, `init_noise`, `final_latent`, `decoded_rgb`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandardDiffusionTaps<'a> {
+    pub prompt_embeds: Option<FloatTapView<'a>>,
+    pub init_noise: Option<FloatTapView<'a>>,
+    pub final_latent: Option<FloatTapView<'a>>,
+    pub decoded_rgb: Option<DecodedRgbTapView<'a>>,
+}
+
+/// Emit the standardized 4-tap diffusion oracle bundle (`prompt_embeds`, `init_noise`,
+/// `final_latent`, `decoded_rgb`). Zero-cost atomic no-op when `!ctx.tap_enabled()`.
+pub fn emit_standard_diffusion_taps(ctx: &mut RunCtx<'_>, taps: &StandardDiffusionTaps<'_>) -> Result<()> {
+    if !ctx.tap_enabled() { return Ok(()); }
+    for (name, opt_view) in [
+        (TAP_PROMPT_EMBEDS, taps.prompt_embeds),
+        (TAP_INIT_NOISE, taps.init_noise),
+        (TAP_FINAL_LATENT, taps.final_latent),
+    ] {
+        if let Some(view) = opt_view {
+            let expected = (!view.shape.is_empty())
+                .then(|| view.shape.iter().copied().try_fold(1usize, usize::checked_mul))
+                .flatten().filter(|&n| n > 0)
+                .ok_or_else(|| ModelError::InvalidInput(format!("oracle tap `{name}` invalid shape {:?}", view.shape)))?;
+            if view.values.len() != expected {
+                return Err(ModelError::InvalidInput(format!("oracle tap `{name}` expects {expected} values, got {}", view.values.len())));
+            }
+            ctx.tap_f32(name, view.step, view.shape.to_vec(), view.values);
+        }
+    }
+    if let Some(rgb) = taps.decoded_rgb {
+        require_dims("decoded_rgb oracle tap", rgb.width, rgb.height)?;
+        let expected = (rgb.width as usize).checked_mul(rgb.height as usize).and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| ModelError::InvalidInput("decoded_rgb oracle tap overflow".into()))?;
+        if rgb.rgb8.len() != expected {
+            return Err(ModelError::InvalidInput(format!("decoded_rgb tap expects {expected} bytes, got {}", rgb.rgb8.len())));
+        }
+        let values: Vec<f32> = rgb.rgb8.iter().map(|&b| f32::from(b) / 255.0).collect();
+        ctx.tap_f32(TAP_DECODED_RGB, None, vec![rgb.height as usize, rgb.width as usize, 3], &values);
+        ctx.tap_recorder_mut().set_dimensions(rgb.width, rgb.height);
+        ctx.tap_recorder_mut().set_decoded_rgb(rgb.rgb8.to_vec());
+    }
+    Ok(())
+}
+
+// ---- 5. RunCtx Host Conveniences (cr-434 Request Adapter Layer) ----
+
+impl RunCtx<'_> {
+    /// Host-side validation of requested attention, profile, and quantization policies (`#5355`).
+    pub fn validate_author_policy(&self, model_name: &str, supported: &SupportedPolicies) -> Result<()> {
+        validate_author_request_policy(self, model_name, supported)
+    }
+
+    /// Host convenience behind `cr-434`'s `req.encode_text`: encodes `req` with cold/warm stages
+    /// and cancellation checks.
+    pub fn encode_prompt_staged(
+        &mut self,
+        req: &TextEncodeRequest,
+        text_encoder_warmed: &mut bool,
+    ) -> Result<StagedPromptEncoding> {
+        encode_prompt_with_stages(self, req, text_encoder_warmed)
+    }
+
+    /// Host convenience behind `cr-434`'s `req.noise`: checks cancellation and draws deterministic
+    /// `N(0, 1)` Gaussian latent noise for `[batch, c, h, w]`.
+    pub fn init_latent_noise_f32(&self, seed: u64, shape: [usize; 4]) -> Result<Vec<f32>> {
+        if self.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        init_latent_noise_f32(seed, shape)
+    }
+
+    /// Host convenience behind `cr-434`'s `req.decode_image` publication step: encodes and emits
+    /// a decoded image artifact with byte-limit, cancellation, and tap handling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_image_artifact(
+        &mut self,
+        pixels: DecodedImagePixels<'_>,
+        width: u32,
+        height: u32,
+        format: ImageFormat,
+        seed: Option<u64>,
+        prompt: Option<String>,
+        taps: ImageTaps,
+    ) -> Result<ImageArtifact> {
+        encode_image_artifact(self, pixels, width, height, format, seed, prompt, taps)
+    }
+
+    /// Host convenience emitting the standardized 4-tap diffusion oracle bundle when taps are on.
+    pub fn emit_standard_diffusion_taps(&mut self, taps: &StandardDiffusionTaps<'_>) -> Result<()> {
+        emit_standard_diffusion_taps(self, taps)
+    }
+}
+
+// ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
+
+#[cfg(test)]
+mod tests {
+    use strassen::{Engine, SmArch};
+    use super::*;
+    use crate::LocalRunHarness;
+
+    #[test]
+    fn author_request_policy_refuses_unsupported_attention_quant_and_lossy_profiles() {
+        let supported = SupportedPolicies::exact_dense_bf16();
+        let refused = |r: Result<()>, needle: &str| {
+            matches!(r, Err(ModelError::Strassen(strassen::Error::Unsupported(ref m))) if m.contains(needle))
+        };
+        let mut h = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        for profile in [InferenceProfile::Exact, InferenceProfile::Quality] {
+            h.profile = profile;
+            let ctx = h.ctx().unwrap();
+            validate_author_request_policy(&ctx, "test-dit", &supported).unwrap();
+            let ctx = ctx.with_policies(profile, Some(AttentionBackend::Auto), QuantPolicy::force_bf16());
+            validate_author_request_policy(&ctx, "test-dit", &supported).unwrap();
+        }
+        for backend in [AttentionBackend::Int8Mma, AttentionBackend::Cudnn] {
+            h.profile = InferenceProfile::Quality;
+            h.attention_backend = Some(backend);
+            assert!(refused(validate_author_request_policy(&h.ctx().unwrap(), "test-dit", &supported), "attention_backend"));
+        }
+        h.attention_backend = None;
+        for quant in [
+            QuantPolicy::force_int8(),
+            QuantPolicy::force_fp8(),
+            QuantPolicy::auto().with_layer_override("blocks.0.attn.qkv", QuantLane::Int8ConvRot),
+        ] {
+            let ctx = h.ctx().unwrap().with_policies(InferenceProfile::Quality, None, quant);
+            assert!(refused(validate_author_request_policy(&ctx, "test-dit", &supported), "quant_policy"));
+        }
+        for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
+            h.profile = profile;
+            assert!(refused(validate_author_request_policy(&h.ctx().unwrap(), "test-dit", &supported), "profile"));
+        }
+        let mut dc = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm90));
+        dc.profile = InferenceProfile::Fast;
+        let dc_ctx = dc.ctx().unwrap();
+        validate_author_request_policy(&dc_ctx, "test-dit", &supported).unwrap();
+        let strict = SupportedPolicies { strict_lossless_profiles_only: true, ..supported };
+        assert!(refused(validate_author_request_policy(&dc_ctx, "test-dit", &strict), "profile"));
+    }
+
+    #[test]
+    fn planar_rgb_roundtrip_direct_bf16_and_aspect_resize_boundaries() {
+        let mut rgb = Vec::with_capacity(256 * 3);
+        for v in 0..=255u8 { rgb.extend_from_slice(&[v, 255 - v, v.wrapping_mul(3)]); }
+        let neg1_pos1 = rgb_bytes_to_planar_f32_neg1_pos1(&rgb, 16, 16).unwrap();
+        assert_eq!(planar_f32_neg1_pos1_to_rgb8(&neg1_pos1, 16, 16).unwrap(), rgb);
+        let zero_one = rgb_bytes_to_planar_f32_zero_one(&rgb, 16, 16).unwrap();
+        assert_eq!(planar_f32_zero_one_to_rgb8(&zero_one, 16, 16).unwrap(), rgb);
+        let mut with_nan = neg1_pos1;
+        with_nan[7] = f32::NAN;
+        assert!(planar_f32_neg1_pos1_to_rgb8(&with_nan, 16, 16).is_err());
+
+        // Direct RGBA -> planar BF16 matches FP32 normalization then BF16 bit-for-bit (`#5301`).
+        let rgba = [0u8, 128, 255, 0, 10, 200, 50, 128, 255, 0, 127, 255];
+        for dst_ch in [3usize, 4usize] {
+            let direct = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgba, 4, dst_ch, 3, 1).unwrap();
+            let expected: Vec<u8> = rgba_bytes_to_planar_f32_neg1_pos1(&rgba, 3, 1, dst_ch).unwrap()
+                .into_iter().flat_map(|v| f32_to_bf16_bits(v).to_le_bytes()).collect();
+            assert_eq!(direct, expected);
+        }
+
+        // Aspect-preserving snap & contain-pad boundaries.
+        assert_eq!(compute_aspect_snapped_size(1500, 2000, 32, 32, 8192, Some(1024 * 1024), None).unwrap(), (896, 1184));
+        assert_eq!(compute_aspect_snapped_size(2048, 1024, 16, 16, 4096, None, Some(1024)).unwrap(), (1024, 512));
+        assert_eq!(compute_aspect_snapped_size(10_000, 10, 16, 64, 1024, None, None).unwrap(), (1024, 64));
+        assert!(compute_aspect_snapped_size(0, 64, 16, 16, 1024, None, None).is_err());
+        let prep = prepare_reference_pixels(
+            &[120u8; 24 * 12 * 3], 3, 24, 12,
+            &ReferencePrepSpec::new(ReferenceFitMode::ContainPad { width: 32, height: 32, pad_mode: PadMode::Reflect }),
+        ).unwrap();
+        assert_eq!((prep.width, prep.height, prep.pad_crop_box, prep.rgba8.is_none()), (32, 32, Some((0, 8, 32, 24)), true));
+    }
+}

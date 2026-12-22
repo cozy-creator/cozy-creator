@@ -44,7 +44,7 @@ use crate::metrics::video::{
     VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome,
     compute_video_face_id_report_multi_ref, extract_video_data,
 };
-use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
+use crate::metrics::vlm_judge::{VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
 use crate::{EvalError, Result};
 
@@ -52,12 +52,12 @@ use crate::{EvalError, Result};
 /// [`BenchEvalScore`] entries via `cozy-eval`'s own scoring pipeline.
 #[derive(Default)]
 pub struct BenchScorers {
-    vlm_judge: Option<VieScoreJudge<CozyLlamaJudge>>,
+    vlm_judge: Option<VieScoreJudge<Box<dyn VlmJudgeBackend>>>,
     face_id: Option<NativeFaceIdScorer>,
     clip: Option<NativeClipScorer>,
     dinov2: Option<NativeDinov2Scorer>,
     native_inputs: Vec<String>,
-    // A machine + target or HTTP endpoint does not establish immutable model weights.
+    // A judge backend name does not establish immutable model weights.
     // Reuse VLM results for this invocation's sweep and report only.
     judged: RefCell<BTreeMap<String, BenchEvalScore>>,
 }
@@ -67,7 +67,7 @@ impl BenchScorers {
         Self::default()
     }
 
-    pub fn new(vlm_judge: Option<VieScoreJudge<CozyLlamaJudge>>) -> Self {
+    pub fn new(vlm_judge: Option<VieScoreJudge<Box<dyn VlmJudgeBackend>>>) -> Self {
         Self {
             vlm_judge,
             ..Self::default()
@@ -97,7 +97,7 @@ impl BenchScorers {
         json!({
             "judge": self.vlm_judge.as_ref().map(|j| (
                 j.backend_name(), j.preset().as_str(), j.max_side(), j.max_tokens(),
-                j.supports_native_video(), j.backend().batch_size(),
+                j.supports_native_video(),
             )),
             "face": self.face_id.is_some(),
             "clip": self.clip.as_ref().map(|c| c.backend_label()),
@@ -2124,7 +2124,7 @@ function renderArmCard(label, rec) {
   --gpu rtx-5090 \\
   --models qwen-image-2,flux-2 \\
   --warm-repeats 2 \\
-  --vlm-machine &lt;vlm-pod&gt; \\
+  --vlm-url &lt;openai-compatible-url&gt; \\
   --cache-dir &lt;cache-dir&gt; \\
   --out &lt;reports-dir&gt;/kernel-matrix</pre>
       <p class="sub">Default runs in Tabs 2–4 are isolated from kernel-sweep cache entries. Quality floors for Data-Driven Winner badges: Exact drift check <code>SSIM &ge; 0.995</code>; Lossy quality floor <code>SSIM &ge; 0.85</code> and <code>VIEScore &Delta; &ge; -0.3</code>.</p>

@@ -1284,7 +1284,7 @@ pub fn num_frames_from_audio_duration(duration_secs: f64, fps: f64) -> u32 {
 pub const LTX25_GEMMA4_ENHANCE_MAX_TOKENS: u32 = 600;
 /// Verbatim reference image long side (`helpers.py:575`).
 pub const LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE: u32 = 896;
-/// Media placeholder consumed by `cozy-llama`'s `mtmd` tokenizer.
+/// Media placeholder (llama.cpp `mtmd` convention).
 pub const LTX25_GEMMA4_MEDIA_MARKER: &str = "<__media__>";
 /// Gemma-4 stop tokens (`chat_template.jinja` + Gemma-3 fallback).
 pub const LTX25_GEMMA4_ENHANCE_STOP_TOKENS: [&str; 3] = ["<turn|>", "<end_of_turn>", "<eos>"];

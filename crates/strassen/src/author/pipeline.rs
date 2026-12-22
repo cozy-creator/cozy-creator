@@ -1,5 +1,5 @@
 //! Reusable platform execution pipelines (`run_tiled_2d`, `run_diffusion_loop`, and the
-//! single-machine-first `Request` / `ComputeHost` `compute` + `spawn_child` seam) deleting ~80%
+//! single-machine-first `Request` / `ComputeHost` `compute` + async `spawn` seam) deleting ~80%
 //! of duplicated `plugin.rs`, `runner.rs`, and `tiling.rs` boilerplate across model crates
 //! (`strassen::author::pipeline`).
 //!
@@ -11,8 +11,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::author::child::{
+    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, SharedChildWaitPermit,
+    spawn_via_dispatcher,
+};
 use crate::author::net::{AuthorError, AuthorResult, Net, Value, WeightResolver, WeightSlot};
 use crate::author::tiling::{
     TileGrid2d, accumulate_tile_nchw_f32, extract_tile_nchw_f32, feather_weights_2d,
@@ -33,11 +38,16 @@ use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Plan `graph` for `backend`, asking the backend to prepare each kernel whose workspace only
 /// preparation can measure (cuDNN / cuBLASLt plans, D18) instead of planning on a guess.
+///
+/// Validates that bound weight sources declare packed-layout support for encoded weights
+/// (`review-5400-ulysses-kernels` S4) and uses `hw_budget` directly without implicit `cr-431`
+/// cost-profile feedback (`cr-444` Standards #3).
 pub fn compile_plan_for<B: ExecBackend>(
     graph: &OpGraph,
     backend: &B,
     hw_budget: &HardwareBudget,
 ) -> Result<PlanLadder, PlanError> {
+    backend.validate_weight_sources(graph)?;
     compile_plan_ladder_prepared(
         graph,
         backend.target(),
@@ -192,7 +202,8 @@ where
         config.tile_width,
         config.overlap_y,
         config.overlap_x,
-    )?;
+    )
+    .map_err(|e| AuthorError::Strassen(crate::Error::Config(e.to_string())))?;
     let mut tile_halvings = 0usize;
 
     'grid_attempt: loop {
@@ -239,12 +250,14 @@ where
             }
 
             let (graph, ladder) = &plan_cache[&geom_key];
-            let tile_f32 = extract_tile_nchw_f32(image_nchw, in_channels, in_height, in_width, rect);
+            let tile_f32 =
+                extract_tile_nchw_f32(image_nchw, in_channels, in_height, in_width, rect);
             let tile_bytes = encode_f32_slice(&tile_f32, config.dtype)?;
             let mut inputs = BTreeMap::new();
             inputs.insert(graph.inputs[0], tile_bytes);
 
-            let (exec_out, receipt) = match OomStepDownRunner::run(graph, ladder, backend, &inputs) {
+            let (exec_out, receipt) = match OomStepDownRunner::run(graph, ladder, backend, &inputs)
+            {
                 Ok(pair) => pair,
                 Err(ExecError::LadderExhausted { .. }) => {
                     backend.drain_and_release_ephemeral();
@@ -268,10 +281,12 @@ where
             receipts.push(receipt);
 
             let out_val = graph.outputs[0];
-            let out_desc = graph.value_desc(out_val).ok_or_else(|| AuthorError::InvalidOp {
-                op: "run_tiled_2d".to_owned(),
-                detail: "missing output tensor descriptor".to_owned(),
-            })?;
+            let out_desc = graph
+                .value_desc(out_val)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "run_tiled_2d".to_owned(),
+                    detail: "missing output tensor descriptor".to_owned(),
+                })?;
             let out_tile_f32 = decode_f32_slice(&exec_out.outputs[&out_val], out_desc.dtype)?;
             let out_rect = rect.scale(scale);
             let expected_tile_out = out_channels * out_rect.height * out_rect.width;
@@ -470,11 +485,7 @@ impl DiffusionRunConfig {
         self
     }
 
-    pub fn with_adapter_slot(
-        mut self,
-        target: impl Into<String>,
-        slot: impl Into<String>,
-    ) -> Self {
+    pub fn with_adapter_slot(mut self, target: impl Into<String>, slot: impl Into<String>) -> Self {
         self.adapter_slots.insert(target.into(), slot.into());
         self
     }
@@ -531,10 +542,12 @@ where
     // Reject incompatible vector fields before allocating or evaluating any step.
     // Matching byte counts alone would also accept, for example, [2, 1] for [1, 2].
     let out_val = graph.outputs[0];
-    let velocity_desc = graph.value_desc(out_val).ok_or_else(|| AuthorError::InvalidOp {
-        op: "run_diffusion_loop".to_owned(),
-        detail: "missing velocity descriptor".to_owned(),
-    })?;
+    let velocity_desc = graph
+        .value_desc(out_val)
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "run_diffusion_loop".to_owned(),
+            detail: "missing velocity descriptor".to_owned(),
+        })?;
     if velocity_desc.shape != config.latent_shape {
         return Err(AuthorError::InvalidShape {
             op: "run_diffusion_loop".to_owned(),
@@ -583,7 +596,10 @@ where
             if cancel.load(Ordering::Acquire) {
                 return Err(AuthorError::Cancelled);
             }
-            let pass = StepInput { is_uncond_pass, ..step };
+            let pass = StepInput {
+                is_uncond_pass,
+                ..step
+            };
             let mut inputs = build_extra_inputs(&pass, extra_val_ids)?;
             inputs.insert(latent_val, encode_f32_slice(latent, config.dtype)?);
             if cancel.load(Ordering::Acquire) {
@@ -593,14 +609,20 @@ where
             residency_modes.push(receipt.winning_mode);
             step_downs_total = step_downs_total.saturating_add(receipt.step_downs);
             total_allocs = total_allocs.saturating_add(out.allocations_during_run);
-            let bytes = out.outputs.get(&out_val).ok_or_else(|| AuthorError::InvalidOp {
-                op: "run_diffusion_loop".to_owned(),
-                detail: "missing velocity output".to_owned(),
-            })?;
+            let bytes = out
+                .outputs
+                .get(&out_val)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "run_diffusion_loop".to_owned(),
+                    detail: "missing velocity output".to_owned(),
+                })?;
             if bytes.len() as u64 != velocity_bytes {
                 return Err(AuthorError::InvalidShape {
                     op: "run_diffusion_loop".to_owned(),
-                    detail: format!("expected {velocity_bytes} velocity bytes, got {}", bytes.len()),
+                    detail: format!(
+                        "expected {velocity_bytes} velocity bytes, got {}",
+                        bytes.len()
+                    ),
                 });
             }
             decode_f32_slice(bytes, velocity_desc.dtype)
@@ -727,7 +749,9 @@ mod diffusion_tests {
                 schedule: TimestepSchedule::from_sigmas(vec![1.0, 0.75, 0.0]).unwrap(),
                 integrator: DenoiseIntegrator::Heun,
             })
-            .with_cfg(CfgMode::Sequential { guidance_scale: 2.0 })
+            .with_cfg(CfgMode::Sequential {
+                guidance_scale: 2.0,
+            })
             .with_initial_latent(vec![5.0])
     }
 
@@ -773,10 +797,18 @@ mod diffusion_tests {
         let cfg = config().with_cfg(CfgMode::Disabled);
         let result = scalar(&cfg, &mut Progress::default(), |s| {
             points.push((s.step_index, s.sigma, s.sigma_next, s.dt));
-        }).unwrap();
+        })
+        .unwrap();
         // Without guidance the first step gives 3.6875 and the final slope is 4.6875.
         assert_eq!(result.latent_f32, [0.171875]);
-        assert_eq!(points, [(0, 1.0, 0.75, -0.25), (1, 0.75, 0.0, -0.75), (1, 0.75, 0.0, -0.75)]);
+        assert_eq!(
+            points,
+            [
+                (0, 1.0, 0.75, -0.25),
+                (1, 0.75, 0.0, -0.75),
+                (1, 0.75, 0.0, -0.75)
+            ]
+        );
     }
 
     #[test]
@@ -829,20 +861,29 @@ mod diffusion_tests {
                 &MemoryWeightResolver::new(),
                 &mut LiveExecBackend::new(Engine::cpu(SmArch::Sm120)),
                 &mut Progress::default(),
-                |net, x| if shorter { net.slice(x[0], 1, 0, 1) } else { net.reshape(x[0], [2, 1]) },
+                |net, x| {
+                    if shorter {
+                        net.slice(x[0], 1, 0, 1)
+                    } else {
+                        net.reshape(x[0], [2, 1])
+                    }
+                },
                 |_, _| {
                     evaluations += 1;
                     Ok(BTreeMap::new())
                 },
             );
-            assert!(matches!(result, Err(AuthorError::InvalidShape { .. })), "{result:?}");
+            assert!(
+                matches!(result, Err(AuthorError::InvalidShape { .. })),
+                "{result:?}"
+            );
             assert_eq!(evaluations, 0);
         }
     }
 }
 
 // ============================================================================
-// Single-Machine-First `Request` / `ComputeHost` Seam (`compute` + `spawn_child`)
+// Single-Machine-First `Request` / `ComputeHost` Seam (`compute` + async `spawn`)
 // ============================================================================
 
 /// Strongly-typed public operation identifier (e.g. `OperationId::new("klein", "generate")`).
@@ -859,12 +900,17 @@ impl OperationId {
 }
 
 /// Immutable request metadata governing scheduling, cancellation, and memory budgets.
+///
+/// Cancellation is owned by ONE single [`CancelToken`] authority (`review-5400-author.md` S14):
+/// child specs inherit the parent token downward while never mutating the parent on child cancel.
 #[derive(Debug, Clone)]
 pub struct RequestSpec {
     pub request_id: u64,
     pub operation: OperationId,
     pub hw_budget: HardwareBudget,
-    pub cancel: Arc<AtomicBool>,
+    pub engine_request_id: Option<String>,
+    pub operation_label: Option<(String, String)>,
+    cancel_token: CancelToken,
 }
 
 impl RequestSpec {
@@ -873,22 +919,74 @@ impl RequestSpec {
             request_id,
             operation,
             hw_budget,
-            cancel: Arc::new(AtomicBool::new(false)),
+            engine_request_id: None,
+            operation_label: None,
+            cancel_token: CancelToken::new(),
         }
     }
 
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
-        self.cancel = cancel;
+        self.cancel_token = CancelToken::from_flag(cancel);
         self
     }
 
-    /// Derive a child [`RequestSpec`] sharing the root cancellation token and budget ceiling.
+    pub fn with_cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
+    /// Attach the host Engine's canonical string request ID (`review-5400-author.md` S10).
+    pub fn with_engine_request_id(mut self, id: impl Into<String>) -> Self {
+        self.engine_request_id = Some(id.into());
+        self
+    }
+
+    /// Attach a dynamic `(package, operation)` label when invoked from a runtime package manifest.
+    pub fn with_operation_label(
+        mut self,
+        package: impl Into<String>,
+        operation: impl Into<String>,
+    ) -> Self {
+        self.operation_label = Some((package.into(), operation.into()));
+        self
+    }
+
+    /// Derive a child [`RequestSpec`] with a child-derived cancellation token (downward only:
+    /// child sees `parent.is_cancelled() || self.is_cancelled()`, never mutating parent).
     pub fn child(&self, child_request_id: u64, operation: OperationId) -> Self {
         Self {
             request_id: child_request_id,
             operation,
             hw_budget: self.hw_budget,
-            cancel: Arc::clone(&self.cancel),
+            engine_request_id: self.engine_request_id.clone(),
+            operation_label: None,
+            cancel_token: self.cancel_token.child(),
+        }
+    }
+
+    /// Hierarchical cancellation token for this request.
+    #[inline]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
+    }
+
+    /// Cooperatively cancel this request (propagates downward to derived child specs, never upward).
+    #[inline]
+    pub fn cancel(&self) {
+        self.cancel_token.cancel();
+    }
+
+    /// Returns `true` if this request or any ancestor has been cancelled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    /// Canonical `package.operation` label, preferring dynamic [`Self::operation_label`] when set.
+    pub fn operation_display(&self) -> String {
+        match &self.operation_label {
+            Some((pkg, op)) => format!("{pkg}.{op}"),
+            None => format!("{}.{}", self.operation.package, self.operation.operation),
         }
     }
 }
@@ -900,63 +998,6 @@ pub struct ComputeOutcome {
     pub step_down: StepDownReceipt,
     pub graph_fingerprint: GraphFingerprint,
     pub cache_hit: bool,
-}
-
-/// Must-use eager handle returned synchronously by [`Request::spawn_child`] (`07-authoring-contract.md`).
-///
-/// Dropping an unjoined `ChildHandle` cancels its child token cleanly so no orphan work detaches.
-#[must_use = "ChildHandle must be joined (or explicitly cancelled) so child work cannot orphan"]
-pub struct ChildHandle<O> {
-    child_request_id: u64,
-    operation: OperationId,
-    cancel: Arc<AtomicBool>,
-    outcome: Option<AuthorResult<O>>,
-}
-
-impl<O> ChildHandle<O> {
-    /// Construct a handle holding an already-resolved eager single-machine child outcome.
-    pub fn resolved(
-        child_request_id: u64,
-        operation: OperationId,
-        cancel: Arc<AtomicBool>,
-        outcome: AuthorResult<O>,
-    ) -> Self {
-        Self {
-            child_request_id,
-            operation,
-            cancel,
-            outcome: Some(outcome),
-        }
-    }
-
-    #[inline]
-    pub const fn request_id(&self) -> u64 {
-        self.child_request_id
-    }
-
-    #[inline]
-    pub const fn operation(&self) -> OperationId {
-        self.operation
-    }
-
-    /// Propagate cancellation to this child request.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-
-    /// Consume the handle and return the child's typed result.
-    pub fn join(mut self) -> AuthorResult<O> {
-        self.outcome.take().unwrap_or(Err(AuthorError::Cancelled))
-    }
-}
-
-impl<O> Drop for ChildHandle<O> {
-    fn drop(&mut self) {
-        if self.outcome.is_some() {
-            // Unjoined handle dropped: mark child cancelled to guarantee zero orphaned work.
-            self.cancel.store(true, Ordering::Release);
-        }
-    }
 }
 
 /// Host execution boundary isolating models from `cozy-runtime`, `varena`, `StepGraph`, and
@@ -975,9 +1016,18 @@ pub trait ComputeHost {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<ComputeOutcome>;
+
+    /// Optional nonblocking child-operation dispatcher wired to `Engine::calls`.
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> {
+        None
+    }
+    /// Optional parent wait-permit hook released while awaiting pending children.
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        None
+    }
 }
 
-/// Ergonomic request handle passed into thin-model entrypoints (`r.compute(...)` & `r.spawn_child(...)`).
+/// Ergonomic request handle passed into thin-model entrypoints (`r.compute(...)` & `r.spawn(...)`).
 pub struct Request<'a, H: ComputeHost> {
     host: &'a mut H,
 }
@@ -996,7 +1046,7 @@ impl<'a, H: ComputeHost> Request<'a, H> {
 
     /// Check cooperative cancellation.
     pub fn check_cancelled(&self) -> AuthorResult<()> {
-        if self.host.request_spec().cancel.load(Ordering::Acquire) {
+        if self.host.request_spec().is_cancelled() {
             Err(AuthorError::Cancelled)
         } else {
             Ok(())
@@ -1037,26 +1087,26 @@ impl<'a, H: ComputeHost> Request<'a, H> {
         self.host.run_graph(&graph, &map)
     }
 
-    /// Eagerly spawn a typed child operation under the current request tree (`r.spawn_child(...)`),
-    /// returning a must-use [`ChildHandle`] without leaking internal runtime or GPU handles.
-    pub fn spawn_child<I, O, F>(
+    /// Eagerly enqueue a typed child operation (`cr-434` §8), returning immediately without running inline.
+    pub fn spawn<I: Serialize, O: DeserializeOwned + 'a>(
         &mut self,
-        operation: OperationId,
+        op: Operation<I, O>,
         args: I,
-        entrypoint: F,
-    ) -> ChildHandle<O>
-    where
-        F: FnOnce(&RequestSpec, I) -> AuthorResult<O>,
-    {
-        let child_id = self.host.next_child_id();
-        let child_spec = self.host.request_spec().child(child_id, operation);
-        let cancel = Arc::clone(&child_spec.cancel);
-        let outcome = if cancel.load(Ordering::Acquire) {
-            Err(AuthorError::Cancelled)
-        } else {
-            entrypoint(&child_spec, args)
-        };
-        ChildHandle::resolved(child_id, operation, cancel, outcome)
+    ) -> Child<'a, O> {
+        let id = self
+            .host
+            .child_dispatcher()
+            .and_then(|d| d.next_call_index())
+            .unwrap_or_else(|| self.host.next_child_id());
+        let cancel = self.host.request_spec().cancel_token();
+        spawn_via_dispatcher(
+            id,
+            op,
+            args,
+            &cancel,
+            self.host.child_dispatcher(),
+            self.host.wait_permit(),
+        )
     }
 }
 
@@ -1067,6 +1117,8 @@ pub struct LocalComputeHost<B: ExecBackend> {
     backend: B,
     plan_cache: BTreeMap<GraphFingerprint, PlanLadder>,
     next_child_seq: u64,
+    dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
 }
 
 impl<B: ExecBackend> LocalComputeHost<B> {
@@ -1076,8 +1128,19 @@ impl<B: ExecBackend> LocalComputeHost<B> {
             spec,
             backend,
             plan_cache: BTreeMap::new(),
-            next_child_seq: 1,
+            next_child_seq: 0,
+            dispatcher: None,
+            wait_permit: None,
         }
+    }
+
+    pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self {
+        self.dispatcher = Some(d);
+        self
+    }
+    pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self {
+        self.wait_permit = Some(Arc::new(SharedChildWaitPermit::new(p)));
+        self
     }
 
     /// Borrow the underlying backend (e.g., to inspect [`crate::exec::LiveBackendStats`]).
@@ -1105,11 +1168,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
     }
 
     fn next_child_id(&mut self) -> u64 {
-        let id = self
-            .spec
-            .request_id
-            .saturating_mul(1000)
-            .saturating_add(self.next_child_seq);
+        let id = self.next_child_seq;
         self.next_child_seq = self.next_child_seq.saturating_add(1);
         id
     }
@@ -1119,7 +1178,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<ComputeOutcome> {
-        if self.spec.cancel.load(Ordering::Acquire) {
+        if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
@@ -1135,6 +1194,13 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
             graph_fingerprint: graph.fingerprint,
             cache_hit,
         })
+    }
+
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> {
+        self.dispatcher.as_deref()
+    }
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        self.wait_permit.clone()
     }
 }
 

@@ -2401,6 +2401,31 @@ impl LoraAdapter {
     }
 }
 
+/// Deterministic 256-bit content digest of an ordered active [`LoraSet`] epoch (`cr-430`).
+/// [`Self::ZERO`] is reserved strictly for an empty or all-zero-strength LoRA set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LoraEpochDigest(pub [u64; 4]);
+
+impl LoraEpochDigest {
+    pub const ZERO: Self = Self([0; 4]);
+
+    #[inline]
+    pub const fn from_u64(v: u64) -> Self {
+        Self([v, 0, 0, 0])
+    }
+
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+}
+
+impl std::fmt::Display for LoraEpochDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}{:016x}{:016x}{:016x}", self.0[0], self.0[1], self.0[2], self.0[3])
+    }
+}
+
 /// Ordered collection of active [`LoraAdapter`]s attached to a [`crate::v1::ctx::StepCtx`].
 ///
 /// Supports both:
@@ -2549,6 +2574,94 @@ impl LoraSet {
             }
         }
         h
+    }
+
+    /// Deterministic 256-bit content digest of all active (non-zero strength) adapters in this
+    /// [`LoraSet`], keyed over ordered adapter names, strengths, and layer factor/DoRA contents.
+    pub fn epoch_digest(&self) -> LoraEpochDigest {
+        let active_count = self.adapters.iter().filter(|ad| ad.strength != 0.0).count();
+        if active_count == 0 {
+            return LoraEpochDigest::ZERO;
+        }
+        const SEEDS: [u64; 4] = [
+            0xcbf2_9ce4_8422_2325,
+            0x8422_2325_cbf2_9ce4,
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+        ];
+        const PRIMES: [u64; 4] = [
+            0x0000_0100_0000_01b3,
+            0x0000_0100_0000_01c9,
+            0x0000_0100_0000_01df,
+            0x0000_0100_0000_01f3,
+        ];
+        let mut state = SEEDS;
+        let mix_u64 = |st: &mut [u64; 4], v: u64| {
+            for (lane, slot) in st.iter_mut().enumerate() {
+                *slot ^= v.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                *slot = slot.wrapping_mul(PRIMES[lane]).rotate_left(11 + (lane as u32) * 5);
+            }
+        };
+        let mix_bytes = |st: &mut [u64; 4], bytes: &[u8]| {
+            mix_u64(st, bytes.len() as u64);
+            let mut chunks = bytes.chunks_exact(8);
+            for c in chunks.by_ref() {
+                mix_u64(st, u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+            }
+            if !chunks.remainder().is_empty() {
+                let mut tail = [0u8; 8];
+                tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+                mix_u64(st, u64::from_le_bytes(tail));
+            }
+        };
+        let mix_f32s = |st: &mut [u64; 4], vals: &[f32]| {
+            mix_u64(st, vals.len() as u64);
+            let mut pairs = vals.chunks_exact(2);
+            for p in pairs.by_ref() {
+                mix_u64(st, u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32));
+            }
+            if let Some(&last) = pairs.remainder().first() {
+                mix_u64(st, u64::from(last.to_bits()));
+            }
+        };
+
+        mix_u64(&mut state, active_count as u64);
+        for ad in self.adapters.iter().filter(|a| a.strength != 0.0) {
+            mix_bytes(&mut state, ad.name.as_bytes());
+            mix_u64(&mut state, u64::from(ad.strength.to_bits()));
+            mix_u64(&mut state, ad.layers.len() as u64);
+            for (k, layer) in &ad.layers {
+                mix_bytes(&mut state, k.as_bytes());
+                mix_u64(&mut state, layer.in_features as u64);
+                mix_u64(&mut state, layer.out_features as u64);
+                mix_u64(&mut state, layer.rank as u64);
+                mix_u64(&mut state, u64::from(layer.alpha.to_bits()));
+                let fmt_code = match layer.format {
+                    LoraFormat::StandardLora => 1u64,
+                    LoraFormat::DiffusersLora => 2,
+                    LoraFormat::LycorisLoha => 3,
+                    LoraFormat::LycorisLokr => 4,
+                    LoraFormat::Dora => 5,
+                    LoraFormat::MiniMaxPlate => 6,
+                };
+                mix_u64(&mut state, fmt_code);
+                mix_f32s(&mut state, &layer.down);
+                mix_f32s(&mut state, &layer.up);
+                if let Some(mag) = &layer.dora_magnitude {
+                    mix_u64(&mut state, 1);
+                    mix_f32s(&mut state, mag);
+                } else {
+                    mix_u64(&mut state, 0);
+                }
+            }
+        }
+        for lane in &mut state {
+            let mut z = (*lane ^ (*lane >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *lane = z ^ (z >> 31);
+        }
+        let digest = LoraEpochDigest(state);
+        if digest.is_zero() { LoraEpochDigest([1, 0, 0, 0]) } else { digest }
     }
 
     /// Returns `true` if any active (non-zero strength) adapter in this set contains a DoRA

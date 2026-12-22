@@ -106,7 +106,7 @@ pub use plugin::{
 };
 pub use rope::{build_layer_rope_table, build_mrope_positions};
 pub use selector::{
-    D3QualificationProof, GpuVramClass, LlmBackendChoice, LlmModelFamily, NativeLlmSelector,
+    D3QualificationProof, GpuVramClass, LlmModelFamily, NativeLlmSelector,
     QualificationCell, QualificationKey, SelectionDecision, TargetPlatform,
 };
 pub use state_machine::{

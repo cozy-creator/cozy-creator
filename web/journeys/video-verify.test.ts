@@ -10,8 +10,7 @@ import {
   extractBoundPromptText, toolMatches, type InspectReport, type RunRecord, type TakeRecord,
 } from "./video-verify.ts"
 import {
-  assertVlmVisualContent, buildCozyRunVlmArgs, buildCozyRunVlmAskPayload, generateNegativeControlPng,
-  parseCozyRunAskTexts, parseVlmJudgeVerdict, runVlmVisualJudge, VLM_VERDICT_JSON_SCHEMA, type VlmVerdict,
+  assertVlmVisualContent, generateNegativeControlPng, parseVlmJudgeVerdict, runVlmVisualJudge, type VlmVerdict,
 } from "./vlm-judge.ts"
 
 const PROMPT =
@@ -142,26 +141,6 @@ describe("UI-4 VLM visual-content judge & mandatory negative control", () => {
     assert.throws(() => parseVlmJudgeVerdict('{"matches_subject":true,"score_0_10":8,"observed_subject":"x"}'), /rationale/)
   })
 
-  it("constructs exact qwen4/ask catalog payload and CLI args with zero retired keys", () => {
-    const payload = buildCozyRunVlmAskPayload([
-      { text: "Judge shot.1", images: ["/tmp/shot_start.png", "/tmp/shot_end.png"] },
-      { text: "Judge neg", images: ["/tmp/neg.png"] },
-    ], { seed: 4242, maxTokens: 384, temperature: 0 })
-    assert.equal(payload.thinking, false); assert.equal(payload.temperature, 0); assert.equal(payload.max_tokens, 384); assert.equal(payload.seed, 4242)
-    assert.deepEqual(payload.schema, VLM_VERDICT_JSON_SCHEMA)
-    assert.deepEqual(payload.prompts[0], { text: "Judge shot.1", images: ["/tmp/shot_start.png", "/tmp/shot_end.png"], videos: [] })
-    assert.equal("instructions" in payload || "prompt" in payload || "images" in payload, false)
-    assert.deepEqual(buildCozyRunVlmArgs("qwen4/ask", "/tmp/req.json", "pod-5090"), ["run", "qwen4/ask", "--input", "/tmp/req.json", "--json", "-y", "--on", "pod-5090"])
-    assert.throws(() => buildCozyRunVlmArgs("--evil", "/tmp/req.json", "pod-5090"), /must not start with "-"/)
-  })
-
-  it("parses cozy run NDJSON texts while ignoring run.log and surfacing run.failed", () => {
-    const ndjson = '{"type":"run.created","run":{"status":"queued"}}\n{"type":"run.log","text":"loading..."}\n{"type":"run.completed","run":{"status":"completed","result":{"texts":["a","b"]}}}\n'
-    assert.deepEqual(parseCozyRunAskTexts(ndjson, 2), ["a", "b"])
-    assert.throws(() => parseCozyRunAskTexts(ndjson, 4), /returned 2 text\(s\), expected 4/)
-    assert.throws(() => parseCozyRunAskTexts('{"type":"run.failed","run":{"reason":{"code":"oom","message":"VRAM exhausted"}}}', 1), /VRAM exhausted/)
-  })
-
   it("enforces positive match AND fails loudly on wrong-subject video or rubber-stamp negative controls", () => {
     const ok = { positiveShot: POS_VERDICT, positiveCut: POS_VERDICT, negativePromptVerdict: NEG_REJECTED, negativeImageVerdict: NEG_REJECTED }
     assert.doesNotThrow(() => assertVlmVisualContent(ok))
@@ -171,7 +150,7 @@ describe("UI-4 VLM visual-content judge & mandatory negative control", () => {
     assert.throws(() => assertVlmVisualContent({ ...ok, negativeImageVerdict: { ...NEG_REJECTED, score_0_10: 5 } }), /negative control FAILED.*synthetic PNG/)
   })
 
-  it("generates a valid decodable negative-control PNG and runs end-to-end via stubbed CLI + OpenAI HTTP", async () => {
+  it("generates a valid decodable negative-control PNG and runs end-to-end via stubbed OpenAI HTTP", async () => {
     const png = generateNegativeControlPng(64, 64)
     assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
     assert.equal(png.subarray(12, 16).toString("ascii"), "IHDR")
@@ -184,42 +163,34 @@ describe("UI-4 VLM visual-content judge & mandatory negative control", () => {
     try {
       const shotPng = path.join(tmp, "shot.png"), cutPng = path.join(tmp, "cut.png")
       fs.writeFileSync(shotPng, png); fs.writeFileSync(cutPng, png)
-      const cliOut = JSON.stringify({ type: "run.completed", run: { status: "completed", result: { texts: [POS_VERDICT, POS_VERDICT, NEG_REJECTED, NEG_REJECTED].map((v) => JSON.stringify(v)) } } }) + "\n"
-      let capturedArgs: string[] = []
-      const receipt = await runVlmVisualJudge({
-        machine: "pod-5090", projectDir: tmp, evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
-        config: { vlmTool: "qwen4/ask", vlmUrl: null, seed: 77 },
-        runCozyCli: (args) => {
-          capturedArgs = args
-          const req = JSON.parse(fs.readFileSync(args[args.indexOf("--input") + 1], "utf8")) as { prompts: unknown[]; thinking: boolean }
-          assert.equal(req.prompts.length, 4); assert.equal(req.thinking, false)
-          return cliOut
-        },
-      })
-      assert.equal(capturedArgs[1], "qwen4/ask"); assert.equal(receipt.backend, "cozy_run")
-      assert.equal(receipt.positive_shot.matches_subject, true); assert.equal(receipt.negative_control.control_rejected, true)
-      assert.ok(fs.existsSync(receipt.negative_control.negative_image_path))
-
-      // Rubber-stamp CLI response must fail runVlmVisualJudge loudly.
+      // No in-cozy judge: without a VLM URL the judge refuses loudly.
       await assert.rejects(() => runVlmVisualJudge({
-        machine: "pod-5090", projectDir: tmp, evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
-        config: { vlmTool: "qwen4/ask", vlmUrl: null, seed: 77 },
-        runCozyCli: () => JSON.stringify({ type: "run.completed", run: { status: "completed", result: { texts: [POS_VERDICT, POS_VERDICT, POS_VERDICT, POS_VERDICT].map((v) => JSON.stringify(v)) } } }) + "\n",
+        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
+        config: { vlmUrl: null, seed: 77 },
+      }), /VLM judge unavailable/)
+
+      // Rubber-stamp HTTP responses must fail runVlmVisualJudge loudly.
+      const stamp = JSON.stringify({ choices: [{ message: { content: JSON.stringify(POS_VERDICT) } }] })
+      await assert.rejects(() => runVlmVisualJudge({
+        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
+        config: { vlmUrl: "http://127.0.0.1:8080/v1", seed: 77 },
+        fetchFn: async () => ({ ok: true, status: 200, text: async () => stamp }),
       }), /negative control FAILED/)
 
       let httpCalls = 0
       const httpReceipt = await runVlmVisualJudge({
-        machine: "pod-5090", projectDir: tmp, evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
+        evidenceDir: tmp, targetPrompt: PROMPT, shotImagePaths: [shotPng], cutImagePaths: [cutPng],
         config: { vlmUrl: "http://127.0.0.1:8080/v1", vlmModel: "qwen4-35b", seed: 77 },
-        runCozyCli: () => { throw new Error("CLI must not run when vlmUrl is set") },
         fetchFn: async (url, init) => {
           assert.equal(url, "http://127.0.0.1:8080/v1/chat/completions")
-          assert.equal((JSON.parse(init.body) as { messages: unknown[] }).messages.length, 2)
+          const body = JSON.parse(init.body) as { model?: string; messages: unknown[] }
+          assert.equal(body.model, "qwen4-35b"); assert.equal(body.messages.length, 2)
           const verdict = httpCalls++ < 2 ? POS_VERDICT : NEG_REJECTED
           return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }) }
         },
       })
-      assert.equal(httpCalls, 4); assert.equal(httpReceipt.backend, "openai_http"); assert.equal(httpReceipt.negative_control.control_rejected, true)
+      assert.equal(httpCalls, 4); assert.equal(httpReceipt.vlm_url, "http://127.0.0.1:8080/v1"); assert.equal(httpReceipt.negative_control.control_rejected, true)
+      assert.equal(httpReceipt.positive_shot.matches_subject, true); assert.ok(fs.existsSync(httpReceipt.negative_control.negative_image_path))
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

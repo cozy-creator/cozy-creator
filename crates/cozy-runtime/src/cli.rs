@@ -12,7 +12,6 @@ use strassen::internal::kernels::{
 use strassen::DenoiseGeometry;
 
 use crate::plugin_host::inspect_checkpoint;
-use crate::llm_client::LlmClientConfig;
 use crate::server::{DEFAULT_VRAM_BUDGET_BYTES, ServerConfig, serve_connect, serve_listen};
 
 /// Hidden multi-call subcommand intercepted by `cozy` before normal CLI parsing (`#4429`).
@@ -21,7 +20,7 @@ pub const MULTI_CALL_SUBCOMMAND: &str = "__cozy_runtime";
 /// Hidden multi-call subcommand for process-isolated `.wasm` custom-GPU-kernel workers (`#4591`).
 ///
 /// Runs a single isolated child OS process with its own dedicated CUDA/Metal context, zero shared
-/// VRAM address space with `cozy-runtime` or `cozy-llama`, communicating over `executor-api` IPC.
+/// VRAM address space with `cozy-runtime`, communicating over `executor-api` IPC.
 pub const WASM_GPU_WORKER_SUBCOMMAND: &str = "__cozy_wasm_gpu_worker";
 
 #[derive(Debug, Parser)]
@@ -55,7 +54,7 @@ struct Cli {
     devices: Option<String>,
 
     /// Run as a process-isolated `.wasm` custom-GPU-kernel worker with a dedicated CUDA/Metal
-    /// context and zero shared daemon / LLM sidecar state (`#4591`).
+    /// context and zero shared state (`#4591`).
     #[arg(long = "isolated-custom-gpu-worker", hide = true)]
     isolated_custom_gpu_worker: bool,
 
@@ -71,10 +70,6 @@ struct Cli {
     /// (`strassen_kernels_apple.metallib`, replaces `STRASSEN_METALLIB_PATH`, `cl-1379`).
     #[arg(long = "metallib", value_name = "PATH")]
     metallib: Option<PathBuf>,
-
-    /// Optional explicit `cozy-llama` binary path resolved by Engine (replaces `COZY_NATIVE_LLM_BIN`, `cl-1379`).
-    #[arg(long = "llm-bin", value_name = "PATH")]
-    llm_bin: Option<PathBuf>,
 
     /// Optional executor home directory passed by Engine (replaces `COZY_HOME`, `cl-1380`).
     #[arg(long = "home", value_name = "DIR")]
@@ -92,15 +87,6 @@ struct Cli {
     /// (replaces `TENSORFS_LOCAL_ORIGINS`, `cl-1379`).
     #[arg(long = "local-origins", value_name = "ORIGINS")]
     local_origins: Option<String>,
-
-    /// Optional `cozy-llama` IPC endpoint (Unix domain socket or Windows Named Pipe) for Qwen3-VL /
-    /// Mistral / Qwen3 hidden-state extraction (`minimax-h3`, `flux-2`).
-    #[arg(long = "llm-socket", value_name = "ENDPOINT")]
-    llm_socket: Option<PathBuf>,
-
-    /// Optional precomputed hidden-state `.safetensors` override for deterministic offline parity.
-    #[arg(long = "precomputed-hidden-states", value_name = "PATH")]
-    precomputed_hidden_states: Option<PathBuf>,
 
     /// Optional `.wasm` package component path to host inside `wasmtime`.
     #[arg(long = "wasm", value_name = "PATH")]
@@ -449,35 +435,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             })?;
         }
     }
-    let _ = &cli.tensorfs_store;
-
-    let env_llm = LlmClientConfig::from_env();
-    let llm_client = if cli.isolated_custom_gpu_worker {
-        // Isolated custom-GPU-kernel workers own a dedicated GPU context and never spawn or share
-        // a companion `cozy-llama` daemon.
-        LlmClientConfig {
-            endpoint: None,
-            precomputed_safetensors: None,
-            allow_synthetic_fallback: false,
-            auto_spawn: false,
-            shared_daemon: false,
-            companion_bin: None,
-            companion_root: None,
-            ..LlmClientConfig::default()
-        }
-    } else {
-        LlmClientConfig {
-            endpoint: cli.llm_socket.or(env_llm.endpoint),
-            precomputed_safetensors: cli
-                .precomputed_hidden_states
-                .or(env_llm.precomputed_safetensors),
-            allow_synthetic_fallback: false,
-            auto_spawn: env_llm.auto_spawn,
-            companion_bin: cli.llm_bin.or(env_llm.companion_bin),
-            companion_root: cli.root.clone().or(cli.home.clone()).or(env_llm.companion_root),
-            ..env_llm
-        }
-    };
+    let _ = (&cli.tensorfs_store, &cli.home);
 
     let sidecar_override = cli.sidecar.or(cli.metallib);
 
@@ -493,7 +451,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
             kernel_cache: cli.kernel_cache,
             sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
-            llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
@@ -515,7 +472,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
             kernel_cache: cli.kernel_cache,
             sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
-            llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,

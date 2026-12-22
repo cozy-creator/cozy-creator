@@ -1,5 +1,6 @@
-//! Evidence-driven D3 lookup. Family and capacity labels are descriptive only.
-//! No native route ships by default. Selection rechecks the evidence on every read.
+//! Evidence-driven D3 lookup: a key qualifies only with proof that native `qwen-lm` beats stock
+//! llama.cpp. Family and capacity labels are descriptive only. Nothing qualifies by default.
+//! Selection rechecks the evidence on every read.
 
 #![forbid(unsafe_code)]
 
@@ -10,16 +11,6 @@ use strassen::{Error, Result};
 
 use crate::config::QwenArch;
 use crate::moe_stream::MemoryRegime;
-
-/// Selected LLM execution backend for an exact qualification key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmBackendChoice {
-    /// Pure-Rust Strassen `crates/models/qwen-lm` over unmodified MIT `ggml-cuda`.
-    NativeStrassen,
-    /// Isolated OS-process `crates/llm` (`cozy-llama`) retained per Owner Decision D3.
-    CozyLlamaFallback,
-}
 
 /// Coarse LLM / VLM architecture family axis in the D3 qualification matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -197,6 +188,15 @@ impl PartialOrd for QualificationKey {
     }
 }
 
+/// Stock llama.cpp commit baselines must be measured at: the pinned `ggml-cuda` source.
+fn pinned_llama_cpp_commit() -> Option<&'static str> {
+    include_str!("../../../strassen-kernels/UPSTREAM-PINS.toml")
+        .split("\n[")
+        .find(|section| section.starts_with("pins.llama_cpp]"))?
+        .lines()
+        .find_map(|line| line.strip_prefix("commit = \"")?.strip_suffix('"'))
+}
+
 /// Stock llama.cpp using MTP whenever the checkpoint has a draft head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -296,9 +296,7 @@ impl D3QualificationProof {
                 && self.verify_width == 1
         };
         stock.key.supported()
-            && include_str!("../../../llm/llama.pin")
-                .lines()
-                .any(|line| line.strip_prefix("commit=") == Some(stock.llama_commit.as_str()))
+            && pinned_llama_cpp_commit() == Some(stock.llama_commit.as_str())
             && mtp_matches && self.verify_width == implementation.mode.draft_len() + 1
             && self
                 .ctx_1k
@@ -323,7 +321,6 @@ pub type QualificationCell = D3QualificationProof;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectionDecision {
     pub key: QualificationKey,
-    pub backend: LlmBackendChoice,
     pub memory_regime: MemoryRegime,
     pub mtp_allowed: bool,
     pub meets_d3_gate: bool,
@@ -348,11 +345,6 @@ impl NativeLlmSelector {
         let meets_d3_gate = proof.is_some();
         SelectionDecision {
             key: key.clone(),
-            backend: if meets_d3_gate {
-                LlmBackendChoice::NativeStrassen
-            } else {
-                LlmBackendChoice::CozyLlamaFallback
-            },
             memory_regime: key.memory_regime,
             mtp_allowed: key.execution_impl.checkpoint_has_mtp && key.memory_regime.allows_mtp(),
             meets_d3_gate,
@@ -367,21 +359,20 @@ impl NativeLlmSelector {
         &mut self,
         key: &QualificationKey,
         proof: D3QualificationProof,
-    ) -> Result<LlmBackendChoice> {
+    ) -> Result<()> {
         if proof.baseline.key != *key || !proof.meets_d3_cutover_gate() {
             return Err(Error::Config(format!(
                 "D3 evidence missing, failed or mismatched for {key:?}"
             )));
         }
         self.cells.insert(key.clone(), proof);
-        Ok(self.select(key).backend)
+        Ok(())
     }
 
-    /// Select backend while gating [`TargetPlatform::MacOsMetal`] on `has_ggml_ops(ctx)`.
+    /// Select while gating [`TargetPlatform::MacOsMetal`] on `has_ggml_ops(ctx)`.
     pub fn select_for_ctx(&self, ctx: &strassen::ctx::StepCtx, key: &QualificationKey) -> SelectionDecision {
         let mut d = self.select(key);
         if key.os == TargetPlatform::MacOsMetal && !strassen::nn::has_ggml_ops(ctx) {
-            d.backend = LlmBackendChoice::CozyLlamaFallback;
             d.meets_d3_gate = false;
             d.rationale = "MacOsMetal requires active Metal GGML kernels (has_ggml_ops == false)".to_owned();
         }

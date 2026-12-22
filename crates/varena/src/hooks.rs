@@ -24,7 +24,7 @@ pub enum HookPriority {
     /// Rung 3 (only after cold weight eviction): e.g. cuDNN scratch, LoRA cache, engine ephemera,
     /// `GraphCache`, shared VAE caches.
     WarmCache = 1,
-    /// Rung 4 (last resort, after individual pending-fence waits): e.g. idle LLM sidecar offload.
+    /// Rung 4 (last resort, after individual pending-fence waits).
     LastResort = 2,
 }
 

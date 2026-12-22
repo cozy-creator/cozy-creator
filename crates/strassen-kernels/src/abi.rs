@@ -2882,59 +2882,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[test]
-    fn llama_cpp_upstream_pin_matches_crates_llm_llama_pin() {
-        let mut in_llama = false;
-        let mut upstream_commit = None::<String>;
-        let mut upstream_tag = None::<String>;
-        for raw_line in crate::UPSTREAM_PINS_TOML.lines() {
-            let line = raw_line.trim();
-            if line.starts_with('[') {
-                in_llama = line == "[pins.llama_cpp]";
-                continue;
-            }
-            if !in_llama {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("commit")
-                && let Some((_, rhs)) = rest.split_once('=')
-            {
-                upstream_commit = Some(rhs.trim().trim_matches('"').to_ascii_lowercase());
-            } else if let Some(rest) = line.strip_prefix("tag")
-                && let Some((_, rhs)) = rest.split_once('=')
-            {
-                upstream_tag = Some(rhs.trim().trim_matches('"').to_owned());
-            }
-        }
-        let upstream_commit = upstream_commit.expect("[pins.llama_cpp].commit missing");
-        let upstream_tag = upstream_tag.expect("[pins.llama_cpp].tag missing");
-        assert_eq!(upstream_commit.len(), 40);
-
-        let pin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../llm/llama.pin");
-        let pin_text = std::fs::read_to_string(&pin_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", pin_path.display()));
-        let mut pin_commit = None::<String>;
-        let mut pin_tag = None::<String>;
-        for raw_line in pin_text.lines() {
-            let line = raw_line.trim();
-            if let Some(val) = line.strip_prefix("commit=") {
-                pin_commit = Some(val.trim().to_ascii_lowercase());
-            } else if let Some(val) = line.strip_prefix("tag=") {
-                pin_tag = Some(val.trim().to_owned());
-            }
-        }
-        assert_eq!(
-            upstream_commit,
-            pin_commit.expect("commit= missing from crates/llm/llama.pin"),
-            "UPSTREAM-PINS.toml [pins.llama_cpp].commit must stay locked to crates/llm/llama.pin"
-        );
-        assert_eq!(
-            upstream_tag,
-            pin_tag.expect("tag= missing from crates/llm/llama.pin"),
-            "UPSTREAM-PINS.toml [pins.llama_cpp].tag must stay locked to crates/llm/llama.pin"
-        );
-    }
-
-    #[test]
     fn tma_gemm_kernels_have_zero_device_param_rings_or_host_sync() {
         let csrc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
         let files = [
@@ -3113,30 +3060,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(trampoline_src.contains("readlink(") && trampoline_src.contains("/proc/self/fd/"));
         assert!(trampoline_src.contains("nvrtc-builtins64_*.dll") && trampoline_src.contains("nvrtc64_*.dll"));
 
-        // 5. Workflow bundle guards (`P1.7`): ship cuDNN runtime-compiled engines + CUDA 13.2
-        //    NVRTC in runtime archives while keeping per-SM sidecars free of NVRTC linkage.
-        let build_llama = std::fs::read_to_string(repo_root.join(".github/workflows/_build-llama.yaml"))
-            .expect("failed to read .github/workflows/_build-llama.yaml");
-        assert!(
-            build_llama.contains("libcudnn_engines_precompiled.so.9")
-                && build_llama.contains("cudnn_engines_precompiled64_9.dll")
-                && build_llama.contains("libcudnn_engines_runtime_compiled.so.9")
-                && build_llama.contains("cudnn_engines_runtime_compiled64_9.dll"),
-            "_build-llama.yaml must ship precompiled & runtime-compiled cuDNN 9 engine libraries"
-        );
-        assert!(
-            build_llama.contains("libnvrtc.so.13")
-                && build_llama.contains("libnvrtc-builtins.so.13.2")
-                && build_llama.contains("nvrtc64_130_0.dll")
-                && build_llama.contains("nvrtc-builtins64_132.dll"),
-            "_build-llama.yaml must bundle CUDA NVRTC runtime libraries alongside cuDNN"
-        );
-        assert!(
-            !build_llama.contains("unexpected NVRTC library bundled")
-                && !build_llama.contains("Unexpected NVRTC DLL bundled"),
-            "_build-llama.yaml must not contain the obsolete NVRTC exclusion guard"
-        );
-
+        // 5. Bundle guards (`P1.7`): the `cuda-runtime` pin ships cuDNN's precompiled and
+        //    runtime-compiled engines plus CUDA NVRTC, while per-SM sidecars stay free of NVRTC.
+        let bundle = std::fs::read_to_string(manifest_dir.join("scripts/bundle_cuda_runtime.sh"))
+            .expect("failed to read scripts/bundle_cuda_runtime.sh");
+        for lib in [
+            "libcudnn_engines_precompiled.so.9",
+            "cudnn_engines_precompiled64_9.dll",
+            "libcudnn_engines_runtime_compiled.so.9",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "libnvrtc.so.13",
+            "libnvrtc-builtins.so.13.2",
+            "nvrtc64_130_0.dll",
+            "nvrtc-builtins64_132.dll",
+        ] {
+            assert!(bundle.contains(lib), "bundle_cuda_runtime.sh must ship {lib}");
+        }
         let build_kernels = std::fs::read_to_string(repo_root.join(".github/workflows/_build-kernels.yaml"))
             .expect("failed to read .github/workflows/_build-kernels.yaml");
         assert!(build_kernels.contains("nvrtc"), "_build-kernels.yaml must keep sidecars free of NVRTC");

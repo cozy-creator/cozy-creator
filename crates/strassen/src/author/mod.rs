@@ -6,7 +6,9 @@
 //!   with named weight derivation, eager shape validation, explicit D17 composites, state
 //!   versioning, and multi-slot composition (`net.slot("control")?`).
 //! - [`pipeline`]: Reusable platform execution loops ([`run_tiled_2d`], [`run_diffusion_loop`])
-//!   and the single-machine-first [`Request`] / [`ComputeHost`] (`compute` + `spawn_child`) seam.
+//!   and the single-machine-first [`Request`] / [`ComputeHost`] (`compute` + async `spawn`) seam.
+//! - [`child`]: Typed [`Operation`], downward [`CancelToken`], nonblocking [`ChildDispatcher`],
+//!   [`Child`], [`Children`], and [`PermitReleaseGuard`].
 //! - [`tiling`]: Pure 2D/3D overlapping tile grid geometry, linear feather seam masks, and
 //!   OOM-step-down tile halving.
 //!
@@ -14,25 +16,93 @@
 
 #![forbid(unsafe_code)]
 
+pub mod child;
+pub mod contract;
+pub mod facade;
+pub mod host_tensor;
+pub mod media;
+pub mod needs;
 pub mod net;
+pub mod noise;
+pub mod ops;
+pub mod pending;
 pub mod pipeline;
+pub mod registry;
+pub mod rope;
+pub mod sampler;
+pub mod session;
+pub mod text;
+pub mod tile;
 pub mod tiling;
+pub mod weights;
 
-pub use net::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
-    WeightResolver, WeightSlot,
+pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore};
+pub use child::{
+    CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
+    ChildFuture, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted,
+    Operation, PendingChild, PermitReleaseGuard, SharedChildWaitPermit, spawn_via_dispatcher,
 };
+pub use contract::{
+    ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
+    WeightContract, check_header_fit, check_lora_fit, default_quantizable,
+    derive_weight_contract_from_graphs,
+};
+pub use host_tensor::{
+    HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
+    validate_graph_inputs, validate_graph_inputs_map,
+};
+pub use media::{
+    AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
+    CallId, Canvas, Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels,
+    ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps,
+    TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+};
+pub use needs::{
+    AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
+};
+pub use net::{
+    AuthorError, AuthorResult, BiasMode, Index, MemoryWeightResolver, Net, State, Value,
+    WeightMeta, WeightResolver, WeightSlot,
+};
+pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
+pub use ops::{
+    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
+    SeqSegSpec, TimeEmbed, TimeEmbedOrder,
+};
+pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
-    CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule,
-    DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec,
-    StepInput, Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice,
-    run_diffusion_loop, run_tiled_2d,
+    CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
+    DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec, StepInput,
+    Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop,
+    run_tiled_2d,
 };
+pub use registry::{
+    DispatchToken, EntrypointInvokeFn, EntrypointNeedsFn, MediaRoleSpec, OperationDescriptor,
+    OperationOutputKind, OperationRegistration, OperationRegistry,
+};
+pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
+pub use sampler::{
+    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, Prediction, PredictionKind,
+    Preds, Sampler, SamplerKind, SigmaSpace, Step, StepInfo, Truncation, UniPcState,
+    apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
+    step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
+};
+pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
+pub use text::{
+    Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template,
+    TextEncode, TextEncoderRole, TextMeta, TokenKind,
+};
+pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
     extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
     normalize_accumulated_nchw_f32, tile_spans_1d,
+};
+pub use weights::{
+    AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
+    ProbeWeightResolver, apply_adapter_overlay_bytes, derive_manifest_from_graph,
+    derive_manifest_from_graphs,
 };
 
 #[cfg(test)]
@@ -43,9 +113,7 @@ mod tests {
     use crate::exec::check::verify_schedule;
     use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend};
     use crate::exec::executor::ExecBackend;
-    use crate::exec::graph::{
-        AttentionMask, AttentionParams, DType, TensorDesc, WeightEncoding,
-    };
+    use crate::exec::graph::{AttentionMask, AttentionParams, DType, TensorDesc, WeightEncoding};
     use crate::exec::planner::{
         HardwareBudget, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, compile_plan_ladder,
     };
@@ -204,14 +272,70 @@ mod tests {
         let w_out = deterministic_weights(7, 3 * 4, 0.02);
         let b_out = deterministic_weights(8, 3, 0.01);
 
-        register_f32_weight(&mut resolver, &mut backend, "model", "conv_in.weight", &[4, 3, 1, 1], &w_in);
-        register_f32_weight(&mut resolver, &mut backend, "model", "conv_in.bias", &[4], &b_in);
-        register_f32_weight(&mut resolver, &mut backend, "model", "res_blocks.0.conv1.weight", &[4, 4, 1, 1], &w_c1);
-        register_f32_weight(&mut resolver, &mut backend, "model", "res_blocks.0.conv1.bias", &[4], &b_c1);
-        register_f32_weight(&mut resolver, &mut backend, "model", "res_blocks.0.conv2.weight", &[4, 4, 1, 1], &w_c2);
-        register_f32_weight(&mut resolver, &mut backend, "model", "res_blocks.0.conv2.bias", &[4], &b_c2);
-        register_f32_weight(&mut resolver, &mut backend, "model", "conv_out.weight", &[3, 4, 1, 1], &w_out);
-        register_f32_weight(&mut resolver, &mut backend, "model", "conv_out.bias", &[3], &b_out);
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "conv_in.weight",
+            &[4, 3, 1, 1],
+            &w_in,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "conv_in.bias",
+            &[4],
+            &b_in,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "res_blocks.0.conv1.weight",
+            &[4, 4, 1, 1],
+            &w_c1,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "res_blocks.0.conv1.bias",
+            &[4],
+            &b_c1,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "res_blocks.0.conv2.weight",
+            &[4, 4, 1, 1],
+            &w_c2,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "res_blocks.0.conv2.bias",
+            &[4],
+            &b_c2,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "conv_out.weight",
+            &[3, 4, 1, 1],
+            &w_out,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "model",
+            "conv_out.bias",
+            &[3],
+            &b_out,
+        );
 
         let (c_in, h, w) = (3usize, 10usize, 10usize);
         let image: Vec<f32> = (0..(c_in * h * w))
@@ -221,7 +345,19 @@ mod tests {
         // Direct full-image eager reference (pixel-local 1x1 convs guarantee exact parity across
         // overlapping feather-blended tiles!).
         let e_h0 = eager_conv2d_nchw(&image, &w_in, Some(&b_in), 3, h, w, 4, 1, 1, 0, 0);
-        let e_h1 = eager_silu(&eager_conv2d_nchw(&e_h0, &w_c1, Some(&b_c1), 4, h, w, 4, 1, 1, 0, 0));
+        let e_h1 = eager_silu(&eager_conv2d_nchw(
+            &e_h0,
+            &w_c1,
+            Some(&b_c1),
+            4,
+            h,
+            w,
+            4,
+            1,
+            1,
+            0,
+            0,
+        ));
         let e_h2 = eager_conv2d_nchw(&e_h1, &w_c2, Some(&b_c2), 4, h, w, 4, 1, 1, 0, 0);
         let e_res = eager_add(&e_h0, &e_h2);
         let eager_out = eager_conv2d_nchw(&e_res, &w_out, Some(&b_out), 4, h, w, 3, 1, 1, 0, 0);
@@ -252,7 +388,10 @@ mod tests {
 
         assert_eq!(outcome.out_height, h);
         assert_eq!(outcome.out_width, w);
-        assert_eq!(outcome.tiles_processed, 4, "10x10 with 6x6 overlap-2 produces 2x2=4 tiles");
+        assert_eq!(
+            outcome.tiles_processed, 4,
+            "10x10 with 6x6 overlap-2 produces 2x2=4 tiles"
+        );
         assert_eq!(outcome.total_allocations_during_run, 0);
         assert_eq!(cb.calls.len(), 4);
         assert_eq!(cb.calls.last().copied(), Some((4, 4)));
@@ -383,17 +522,94 @@ mod tests {
         for idx in 0..num_blocks {
             let p = format!("blocks.{idx}");
             let s = idx + 1;
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.norm1.weight"), &[dim], &vec![1.0_f32; dim]);
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.to_q.weight"), &[dim, dim], &deterministic_weights(s * 11, dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.to_k.weight"), &[dim, dim], &deterministic_weights(s * 13, dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.to_v.weight"), &[dim, dim], &deterministic_weights(s * 17, dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.norm_q.weight"), &[head_dim], &vec![1.0_f32; head_dim]);
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.norm_k.weight"), &[head_dim], &vec![1.0_f32; head_dim]);
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.to_out.weight"), &[dim, dim], &deterministic_weights(s * 19, dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.norm2.weight"), &[dim], &vec![1.0_f32; dim]);
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.mlp_gate.weight"), &[mlp_dim, dim], &deterministic_weights(s * 23, mlp_dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.mlp_up.weight"), &[mlp_dim, dim], &deterministic_weights(s * 29, mlp_dim * dim, 0.01));
-            register_f32_weight(&mut resolver, &mut backend, "model", &format!("{p}.mlp_down.weight"), &[dim, mlp_dim], &deterministic_weights(s * 31, dim * mlp_dim, 0.01));
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.norm1.weight"),
+                &[dim],
+                &vec![1.0_f32; dim],
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.to_q.weight"),
+                &[dim, dim],
+                &deterministic_weights(s * 11, dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.to_k.weight"),
+                &[dim, dim],
+                &deterministic_weights(s * 13, dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.to_v.weight"),
+                &[dim, dim],
+                &deterministic_weights(s * 17, dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.norm_q.weight"),
+                &[head_dim],
+                &vec![1.0_f32; head_dim],
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.norm_k.weight"),
+                &[head_dim],
+                &vec![1.0_f32; head_dim],
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.to_out.weight"),
+                &[dim, dim],
+                &deterministic_weights(s * 19, dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.norm2.weight"),
+                &[dim],
+                &vec![1.0_f32; dim],
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.mlp_gate.weight"),
+                &[mlp_dim, dim],
+                &deterministic_weights(s * 23, mlp_dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.mlp_up.weight"),
+                &[mlp_dim, dim],
+                &deterministic_weights(s * 29, mlp_dim * dim, 0.01),
+            );
+            register_f32_weight(
+                &mut resolver,
+                &mut backend,
+                "model",
+                &format!("{p}.mlp_down.weight"),
+                &[dim, mlp_dim],
+                &deterministic_weights(s * 31, dim * mlp_dim, 0.01),
+            );
         }
         register_f32_weight(
             &mut resolver,
@@ -430,8 +646,14 @@ mod tests {
         let dim = heads * head_dim;
         let (cos_bytes, sin_bytes) = rope_tables_bytes(seq, head_dim);
         let extra_descs = [
-            ("cos", TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32)),
-            ("sin", TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32)),
+            (
+                "cos",
+                TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32),
+            ),
+            (
+                "sin",
+                TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32),
+            ),
         ];
 
         // Part A: 5-block MiniDit under 12 MiB cap:
@@ -510,7 +732,10 @@ mod tests {
         )
         .expect("warm 4-step PartialResidentPin MiniDit run");
 
-        assert_eq!(run2.latent_bytes, run1.latent_bytes, "warm run must be bit-identical");
+        assert_eq!(
+            run2.latent_bytes, run1.latent_bytes,
+            "warm run must be bit-identical"
+        );
         assert_eq!(run2.total_allocations_during_run, 0);
         assert_eq!(
             backend_5.stats().pinned_bytes_uploaded_total,
@@ -580,7 +805,10 @@ mod tests {
         )
         .expect("4-block OOM step-down run");
 
-        assert!(out_oom.step_downs_total >= 4, "each step should step down from FullResident");
+        assert!(
+            out_oom.step_downs_total >= 4,
+            "each step should step down from FullResident"
+        );
         assert!(backend_oom.stats().drain_count >= 1);
         assert_eq!(out_oom.total_allocations_during_run, 0);
         assert!(
@@ -639,15 +867,71 @@ mod tests {
         let u_wu = deterministic_weights(9, 64, 0.03);
         let u_bu = deterministic_weights(10, 8, 0.01);
 
-        register_f32_weight(&mut resolver, &mut backend, "control", "enc0.weight", &[8, 8], &c_w0);
-        register_f32_weight(&mut resolver, &mut backend, "control", "enc0.bias", &[8], &c_b0);
-        register_f32_weight(&mut resolver, &mut backend, "control", "enc1.weight", &[8, 8], &c_w1);
-        register_f32_weight(&mut resolver, &mut backend, "control", "enc1.bias", &[8], &c_b1);
-        register_f32_weight(&mut resolver, &mut backend, "base", "down0.weight", &[8, 8], &u_wd);
-        register_f32_weight(&mut resolver, &mut backend, "base", "down0.bias", &[8], &u_bd);
-        register_f32_weight(&mut resolver, &mut backend, "base", "mid.weight", &[8, 8], &u_wm);
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "control",
+            "enc0.weight",
+            &[8, 8],
+            &c_w0,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "control",
+            "enc0.bias",
+            &[8],
+            &c_b0,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "control",
+            "enc1.weight",
+            &[8, 8],
+            &c_w1,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "control",
+            "enc1.bias",
+            &[8],
+            &c_b1,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "base",
+            "down0.weight",
+            &[8, 8],
+            &u_wd,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "base",
+            "down0.bias",
+            &[8],
+            &u_bd,
+        );
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "base",
+            "mid.weight",
+            &[8, 8],
+            &u_wm,
+        );
         register_f32_weight(&mut resolver, &mut backend, "base", "mid.bias", &[8], &u_bm);
-        register_f32_weight(&mut resolver, &mut backend, "base", "up0.weight", &[8, 8], &u_wu);
+        register_f32_weight(
+            &mut resolver,
+            &mut backend,
+            "base",
+            "up0.weight",
+            &[8, 8],
+            &u_wu,
+        );
         register_f32_weight(&mut resolver, &mut backend, "base", "up0.bias", &[8], &u_bu);
 
         let rows = 3usize;
@@ -693,45 +977,75 @@ mod tests {
         );
 
         // Execute through the single-machine `Request` / `LocalComputeHost` seam (`r.compute` +
-        // `r.spawn_child`) and verify exact numerical parity against eager reference!
+        // async `r.spawn`) and verify exact numerical parity against eager reference!
         let x_vals: Vec<f32> = (0..(rows * 8)).map(|i| (i as f32) * 0.1 - 1.0).collect();
         let cond_vals: Vec<f32> = (0..(rows * 8)).map(|i| ((i as f32) * 0.2).cos()).collect();
         let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
         let cond_bytes = encode_f32_slice(&cond_vals, DType::F32).unwrap();
 
+        struct AsyncNormDispatcher;
+        impl ChildDispatcher for AsyncNormDispatcher {
+            fn submit(
+                &self,
+                id: u64,
+                _: &str,
+                _: &str,
+                payload: String,
+                cancel: CancelToken,
+            ) -> AuthorResult<PendingChild> {
+                let (pending, completer) = PendingChild::channel(id, cancel, || {});
+                std::thread::spawn(move || {
+                    let raw: Vec<u8> = serde_json::from_str(&payload).unwrap();
+                    let norm = decode_f32_slice(&raw, DType::F32)
+                        .unwrap()
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f32>()
+                        .sqrt();
+                    completer.complete(Ok(serde_json::to_string(&norm).unwrap()));
+                });
+                Ok(pending)
+            }
+        }
+
+        const L2_NORM: Operation<Vec<u8>, f32> = Operation::new("post", "l2_norm");
         let spec = RequestSpec::new(1, OperationId::new("guided", "step"), budget);
-        let mut host = LocalComputeHost::new(spec, backend);
+        let mut host = LocalComputeHost::new(spec, backend)
+            .with_child_dispatcher(std::sync::Arc::new(AsyncNormDispatcher));
         let mut req = Request::new(&mut host);
 
         let out1 = req
-            .compute(&input_descs, &[x_bytes.clone(), cond_bytes.clone()], &resolver, |net, ins| {
-                let skips = control_forward(&net.slot("control")?, ins[1])?;
-                unet_forward(&net.slot("base")?, ins[0], &skips)
-            })
+            .compute(
+                &input_descs,
+                &[x_bytes.clone(), cond_bytes.clone()],
+                &resolver,
+                |net, ins| {
+                    let skips = control_forward(&net.slot("control")?, ins[1])?;
+                    unet_forward(&net.slot("base")?, ins[0], &skips)
+                },
+            )
             .expect("first Request::compute run");
         assert!(!out1.cache_hit);
         assert_eq!(out1.exec.allocations_during_run, 0);
 
         // Second call hits the plan cache by GraphFingerprint and moves 0 B for pinned weights!
         let out2 = req
-            .compute(&input_descs, &[x_bytes, cond_bytes], &resolver, |net, ins| {
-                let skips = control_forward(&net.slot("control")?, ins[1])?;
-                unet_forward(&net.slot("base")?, ins[0], &skips)
-            })
+            .compute(
+                &input_descs,
+                &[x_bytes, cond_bytes],
+                &resolver,
+                |net, ins| {
+                    let skips = control_forward(&net.slot("control")?, ins[1])?;
+                    unet_forward(&net.slot("base")?, ins[0], &skips)
+                },
+            )
             .expect("warm cached Request::compute run");
         assert!(out2.cache_hit);
         assert_eq!(out2.graph_fingerprint, out1.graph_fingerprint);
 
-        // Exercise eager must-use `r.spawn_child` seam for independent post-processing.
-        let child = req.spawn_child(
-            OperationId::new("post", "l2_norm"),
-            out2.exec.outputs[&graph.outputs[0]].clone(),
-            |_child_spec, raw| {
-                let vals = decode_f32_slice(&raw, DType::F32)?;
-                Ok(vals.iter().map(|v| v * v).sum::<f32>().sqrt())
-            },
-        );
-        let child_norm = child.join().expect("child join");
+        // Exercise eager nonblocking `r.spawn` seam for independent post-processing.
+        let child = req.spawn(L2_NORM, out2.exec.outputs[&graph.outputs[0]].clone());
+        let child_norm = child::block_on(child).expect("async child join");
         assert!(child_norm > 0.0);
 
         // Exact eager ControlNet + UNet parity check.
@@ -742,8 +1056,14 @@ mod tests {
         let e_h2 = eager_silu(&eager_linear(&e_h1, &u_wm, Some(&u_bm), rows, 8, 8));
         let e_h3 = eager_add(&e_h2, &e_s1);
         let e_out = eager_linear(&e_h3, &u_wu, Some(&u_bu), rows, 8, 8);
-        assert_eq!(out1.exec.outputs[&graph.outputs[0]], encode_f32_slice(&e_out, DType::F32).unwrap());
-        assert_eq!(out2.exec.outputs[&graph.outputs[0]], encode_f32_slice(&e_out, DType::F32).unwrap());
+        assert_eq!(
+            out1.exec.outputs[&graph.outputs[0]],
+            encode_f32_slice(&e_out, DType::F32).unwrap()
+        );
+        assert_eq!(
+            out2.exec.outputs[&graph.outputs[0]],
+            encode_f32_slice(&e_out, DType::F32).unwrap()
+        );
     }
 
     /// Verify `07-authoring-contract.md` invariant: a changed projection shape must refuse loudly
@@ -809,13 +1129,22 @@ mod tests {
         };
         let plan = |g: &crate::exec::OpGraph| {
             compile_plan_ladder(g, crate::exec::ExecTarget::CpuRef, &budget)
-                .unwrap().plans.remove(0)
+                .unwrap()
+                .plans
+                .remove(0)
         };
         let (a, b) = (plan(&one), plan(&two));
-        assert!(matches!(b.residency_mode, ResidencyMode::ActivationStriped { .. }));
+        assert!(matches!(
+            b.residency_mode,
+            ResidencyMode::ActivationStriped { .. }
+        ));
         assert_eq!(a.bytes_moved_per_step, b.bytes_moved_per_step);
-        let writes = |p: &crate::exec::CompiledPlan| p.schedule.iter()
-            .filter(|op| matches!(op, ScheduleOp::TileOutputWrite { .. })).count();
+        let writes = |p: &crate::exec::CompiledPlan| {
+            p.schedule
+                .iter()
+                .filter(|op| matches!(op, ScheduleOp::TileOutputWrite { .. }))
+                .count()
+        };
         assert!(writes(&b) > 0);
         assert_eq!(writes(&a), writes(&b));
         verify_schedule(&two, &b).expect("one write per unique output and tile");

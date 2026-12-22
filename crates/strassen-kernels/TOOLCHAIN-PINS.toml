@@ -8,10 +8,6 @@ schema_version = 1
 cuda_version = "13.2.0"
 cuda_container_image = "nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a"
 cudnn_version = "9.29.0.40"
-cudnn_headers_x86_64_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
-cudnn_headers_x86_64_sha256 = "2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
-cudnn_headers_aarch64_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz"
-cudnn_headers_aarch64_sha256 = "1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518"
 
 [windows]
 runner = "windows-2025"
@@ -32,9 +28,41 @@ libnvvm_sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e3
 libnvfatbin_path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"
 libnvfatbin_sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a"
 cudnn_version = "9.29.0.40"
-cudnn_headers_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
-cudnn_headers_sha256 = "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a"
 
 [macos]
 runner = "macos-15"
 msl_std = "metal3.1"
+
+# CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries the kernel sidecars load at run time. `scripts/bundle_cuda_runtime.sh`
+# packs them into each CUDA target's `cuda-runtime` KERNEL_PINS blob so driver-only hosts need no CUDA Toolkit or cuDNN;
+# NVRTC serves cuDNN runtime-compiled engines. The cuDNN archive also supplies the sidecar build's headers.
+
+[cuda_runtime.linux-x86_64]
+cudart_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.51-archive.tar.xz"
+cudart_sha256 = "539edc1056e44d319f2112e9971c6415d78d4dde04b3f6ffbd20ec808e718526"
+cublas_url = "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-13.3.0.5-archive.tar.xz"
+cublas_sha256 = "9f3c23d55b098d9159c435db59f228df79493152a778d4d367e7d60470d8c64b"
+nvrtc_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/linux-x86_64/cuda_nvrtc-linux-x86_64-13.2.51-archive.tar.xz"
+nvrtc_sha256 = "5a1897196b0276a82969db61ff4b3cd8d91fcf354f616945ed927f7224485083"
+cudnn_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
+cudnn_sha256 = "2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
+
+[cuda_runtime.linux-aarch64]
+cudart_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.2.51-archive.tar.xz"
+cudart_sha256 = "379363621c59c8d6faeea2f7a527eae91fc7db8cb2121cb42fe7972a48462f67"
+cublas_url = "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-sbsa/libcublas-linux-sbsa-13.3.0.5-archive.tar.xz"
+cublas_sha256 = "edadce2ec8d997ffb08f5a1c4ee6b1d14a2c883f2aa11e1d3208b4f077d9225f"
+nvrtc_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/linux-sbsa/cuda_nvrtc-linux-sbsa-13.2.51-archive.tar.xz"
+nvrtc_sha256 = "fae41bccac873951144119e94ab2ebd50d188d382129110eecb382c8fdefbabf"
+cudnn_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz"
+cudnn_sha256 = "1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518"
+
+[cuda_runtime.windows-x86_64]
+cudart_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"
+cudart_sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6"
+cublas_url = "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip"
+cublas_sha256 = "438a88f07af3721eda15ed1f4d2b957ea810e29061b2a6292837f35520dbd212"
+nvrtc_url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.2.51-archive.zip"
+nvrtc_sha256 = "e85d74221e685fd12040b129eb0f91055b34f9149651cf5259079e21ba690897"
+cudnn_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+cudnn_sha256 = "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a"

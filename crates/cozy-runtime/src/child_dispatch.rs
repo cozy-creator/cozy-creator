@@ -1,0 +1,1081 @@
+//! Nonblocking `executor-api` IPC [`strassen::author::ChildDispatcher`] (`cr-434` §8, `cl-1449`),
+//! sharing `Engine::calls::Calls::seam` with Wasm packages.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use executor_api::{Answer, ByteGrant};
+use serde_json::{Value, json};
+use strassen::author::{
+    AuthorError, AuthorResult, CancelToken, ChildByteGrant, ChildDispatcher, ChildEvent,
+    ChildWaitPermit, PendingChild, PermitReleaseGuard,
+};
+
+use crate::model_need::{AnswerDemux, FrameSink};
+
+/// Default bounded in-flight child call ceiling per `cozy-runtime` IPC session.
+pub const DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN: usize = 64;
+/// Explicit internal envelope marker distinguishing pre-wrapped serving envelopes from arbitrary
+/// typed operation inputs that happen to contain a `"payload"` field (`review-5400-author` S9).
+pub const SERVING_ENVELOPE_MARKER: &str = "__cozy_serving_envelope__";
+const CHILD_POLL_SLEEP: Duration = Duration::from_millis(20);
+
+/// Parsed engine acknowledgment of `Request::GpuRelease` (`cr-444` Spec #5 / `review-5400-author` S4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuReleaseResponse {
+    /// Engine released the parent's GPU lane/grant; pass `grant_token` back on `gpu_reacquire`.
+    Released { grant_token: String },
+    /// Engine explicitly confirmed this parent holds no GPU grant (deviceless / workflow-only).
+    NoGrantHeld,
+    /// Engine refused GPU release or returned an error/unrecognized state.
+    Refused { reason: String },
+}
+
+/// Parse an engine [`Answer`] to `kind = "gpu_release"` without ever discarding failures.
+pub fn parse_gpu_release_answer(ans: Answer) -> GpuReleaseResponse {
+    if !ans.ok {
+        let reason = if ans.detail.is_empty() {
+            if ans.code.is_empty() {
+                "gpu_release_refused".to_owned()
+            } else {
+                ans.code
+            }
+        } else if ans.code.is_empty() {
+            ans.detail
+        } else {
+            format!("{}: {}", ans.code, ans.detail)
+        };
+        return GpuReleaseResponse::Refused { reason };
+    }
+    match ans.state.as_str() {
+        "released" => {
+            if ans.result.is_empty() {
+                GpuReleaseResponse::Refused {
+                    reason: "engine replied state=released without grant_token".to_owned(),
+                }
+            } else {
+                GpuReleaseResponse::Released {
+                    grant_token: ans.result,
+                }
+            }
+        }
+        "no_grant_held" => GpuReleaseResponse::NoGrantHeld,
+        other => GpuReleaseResponse::Refused {
+            reason: format!("unexpected gpu_release state '{other}'"),
+        },
+    }
+}
+
+/// Parse an engine [`Answer`] to `kind = "gpu_reacquire"` without discarding refusals
+/// (`review-5400-delta` A15).
+pub fn parse_gpu_reacquire_answer(ans: Answer) -> Result<(), String> {
+    if !ans.ok {
+        let reason = if ans.detail.is_empty() {
+            if ans.code.is_empty() {
+                "gpu_reacquire_refused".to_owned()
+            } else {
+                ans.code
+            }
+        } else if ans.code.is_empty() {
+            ans.detail
+        } else {
+            format!("{}: {}", ans.code, ans.detail)
+        };
+        return Err(reason);
+    }
+    match ans.state.as_str() {
+        "reacquired" | "no_grant_held" => Ok(()),
+        other => Err(format!("unexpected gpu_reacquire state '{other}'")),
+    }
+}
+
+#[derive(Default)]
+struct ActiveSuspension {
+    waiters: usize,
+    grant_token: Option<String>,
+}
+
+/// Parent wait-permit hook forwarding `Request::GpuRelease` to `Engine::calls` while suspended,
+/// reference-counting concurrent child waiters (`review-5400-delta` A2), refusing loudly if the
+/// engine refuses or IPC fails, sending `Request::GpuReacquire` ONLY when the last waiter drops,
+/// and poisoning the permit if `gpu_reacquire` fails (`review-5400-delta` A15).
+pub struct IpcGpuReleasePermit {
+    sink: Arc<dyn FrameSink>,
+    demux: Arc<AnswerDemux>,
+    request_seq: Arc<AtomicU64>,
+    active: Arc<Mutex<ActiveSuspension>>,
+    reacquire_error: Arc<Mutex<Option<String>>>,
+}
+
+impl IpcGpuReleasePermit {
+    pub(crate) fn new(
+        sink: Arc<dyn FrameSink>,
+        demux: Arc<AnswerDemux>,
+        request_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            sink,
+            demux,
+            request_seq,
+            active: Arc::new(Mutex::new(ActiveSuspension::default())),
+            reacquire_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_reacquire_failure(slot: &Mutex<Option<String>>, reason: String) {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(reason);
+        }
+    }
+}
+
+impl ChildWaitPermit for IpcGpuReleasePermit {
+    fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        if active.waiters == 0 {
+            let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+            let rx = self.demux.register(seq).ok_or_else(|| {
+                AuthorError::ResourceExhausted(
+                    "cannot suspend GPU parent for child wait: IPC demux closed".to_owned(),
+                )
+            })?;
+            if let Err(err) = self
+                .sink
+                .send_frame(&json!({ "event": "request", "seq": seq, "kind": "gpu_release" }))
+            {
+                self.demux.cancel_waiter(seq);
+                return Err(AuthorError::ResourceExhausted(format!(
+                    "gpu_release IPC send failed: {err}"
+                )));
+            }
+            let ans = rx.recv().map_err(|_| {
+                AuthorError::ResourceExhausted(
+                    "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
+                )
+            })?;
+            match parse_gpu_release_answer(ans) {
+                GpuReleaseResponse::NoGrantHeld => {
+                    active.grant_token = None;
+                }
+                GpuReleaseResponse::Released { grant_token } => {
+                    active.grant_token = Some(grant_token);
+                }
+                GpuReleaseResponse::Refused { reason } => {
+                    if reason.contains("multi-GPU")
+                        || reason.contains("unsupported")
+                        || reason.contains("not yet supported")
+                    {
+                        return Err(AuthorError::Unsupported {
+                            op: "gpu_release".into(),
+                            detail: reason,
+                        });
+                    }
+                    return Err(AuthorError::ResourceExhausted(reason));
+                }
+            }
+        }
+        active.waiters = active.waiters.saturating_add(1);
+        drop(active);
+
+        let sink = Arc::clone(&self.sink);
+        let demux = Arc::clone(&self.demux);
+        let request_seq = Arc::clone(&self.request_seq);
+        let active_arc = Arc::clone(&self.active);
+        let reacquire_error = Arc::clone(&self.reacquire_error);
+        Ok(PermitReleaseGuard::new(move || {
+            let mut g = active_arc.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiters = g.waiters.saturating_sub(1);
+            if g.waiters > 0 {
+                return;
+            }
+            let Some(grant_token) = g.grant_token.take() else {
+                return;
+            };
+            let rseq = request_seq.fetch_add(1, Ordering::Relaxed);
+            let Some(rx) = demux.register(rseq) else {
+                Self::record_reacquire_failure(
+                    &reacquire_error,
+                    "gpu_reacquire IPC demux closed".to_owned(),
+                );
+                return;
+            };
+            if let Err(err) = sink.send_frame(&json!({
+                "event": "request",
+                "seq": rseq,
+                "kind": "gpu_reacquire",
+                "grant_token": grant_token,
+            })) {
+                demux.cancel_waiter(rseq);
+                Self::record_reacquire_failure(
+                    &reacquire_error,
+                    format!("gpu_reacquire IPC send failed: {err}"),
+                );
+                return;
+            }
+            match rx.recv() {
+                Ok(ans) => {
+                    if let Err(reason) = parse_gpu_reacquire_answer(ans) {
+                        Self::record_reacquire_failure(&reacquire_error, reason);
+                    }
+                }
+                Err(_) => {
+                    Self::record_reacquire_failure(
+                        &reacquire_error,
+                        "gpu_reacquire IPC channel closed before engine acknowledged reacquire"
+                            .to_owned(),
+                    );
+                }
+            }
+        }))
+    }
+
+    fn reacquire_error(&self) -> Option<AuthorError> {
+        self.reacquire_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|reason| {
+                AuthorError::ResourceExhausted(format!(
+                    "gpu_reacquire failed (parent grant poisoned): {reason}"
+                ))
+            })
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Asynchronous [`ChildDispatcher`] bridging `cozy-runtime` to `Engine::calls` over split IPC.
+pub struct IpcChildDispatcher {
+    sink: Arc<dyn FrameSink>,
+    demux: Arc<AnswerDemux>,
+    request_seq: Arc<AtomicU64>,
+    next_call_index: Arc<AtomicU64>,
+    max_in_flight: usize,
+    in_flight: Arc<AtomicUsize>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+}
+
+impl IpcChildDispatcher {
+    pub(crate) fn new(
+        sink: Arc<dyn FrameSink>,
+        demux: Arc<AnswerDemux>,
+        request_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            sink,
+            demux,
+            request_seq,
+            next_call_index: Arc::new(AtomicU64::new(0)),
+            max_in_flight: DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            wait_permit: None,
+        }
+    }
+
+    pub fn with_max_in_flight(mut self, max: usize) -> Self {
+        self.max_in_flight = max.max(1);
+        self
+    }
+
+    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self {
+        self.wait_permit = Some(permit);
+        self
+    }
+
+    fn try_reserve_slot(&self) -> AuthorResult<InFlightGuard> {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_in_flight {
+                return Err(AuthorError::ChildQueueFull {
+                    capacity: self.max_in_flight,
+                });
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(InFlightGuard(Arc::clone(&self.in_flight))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+fn dispatch_err(code: impl Into<String>, detail: impl Into<String>) -> AuthorError {
+    AuthorError::ChildDispatch {
+        code: code.into(),
+        detail: detail.into(),
+    }
+}
+
+fn cancel_err_for(call_index: u64, child_cancel: &CancelToken) -> AuthorError {
+    if child_cancel.is_parent_cancelled() {
+        AuthorError::Cancelled
+    } else {
+        AuthorError::ChildCancelled { call_index }
+    }
+}
+
+fn send_cancel_once(
+    sent: &AtomicBool,
+    sink: &dyn FrameSink,
+    demux: &AnswerDemux,
+    seq: &AtomicU64,
+    call_index: u64,
+) {
+    if sent.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cseq = seq.fetch_add(1, Ordering::Relaxed);
+    let _discard = demux.register(cseq);
+    let _ = sink.send_frame(&json!({
+        "event": "request",
+        "seq": cseq,
+        "kind": "child_cancel",
+        "call_index": call_index
+    }));
+}
+
+fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
+    let parsed: Value = serde_json::from_str(payload_json)
+        .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    let env = match parsed {
+        Value::Object(mut m)
+            if m.get(SERVING_ENVELOPE_MARKER)
+                .and_then(Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            m.remove(SERVING_ENVELOPE_MARKER);
+            Value::Object(m)
+        }
+        Value::Object(_) => json!({ "payload": parsed, "models": {} }),
+        other => json!({ "payload": { "input": other }, "models": {} }),
+    };
+    serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))
+}
+
+fn map_byte_grants(grants: Vec<ByteGrant>) -> Vec<ChildByteGrant> {
+    grants
+        .into_iter()
+        .map(|g| ChildByteGrant {
+            output_id: g.output_id,
+            kind: g.kind,
+            digest: g.digest,
+            local: g.local.to_string_lossy().into_owned(),
+            length: g.length,
+            content_bytes: g.content_bytes,
+            media_type: g.media_type,
+        })
+        .collect()
+}
+
+fn normalize_hex_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Preserve and hydrate typed artifact handle wire fields (`artifact_id`, `media_type`, `width`,
+/// `height`, lowercase 64-hex `content_digest`, `byte_len`, `byte_grant`) across `Engine::calls`
+/// child results (`review-5400-delta` A14).
+fn hydrate_artifact_handles(result_json: &str, grants: &[ChildByteGrant]) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(result_json) else {
+        return result_json.to_owned();
+    };
+    fn walk(value: &mut Value, path: &mut Vec<String>, grants: &[ChildByteGrant]) {
+        match value {
+            Value::Object(map) => {
+                let cur_path = path.join(".");
+                let is_artifact_leaf = map.contains_key("artifact_id")
+                    || map.contains_key("asset_ref")
+                    || map
+                        .get("content_digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .is_some()
+                    || map
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .is_some();
+                if is_artifact_leaf {
+                    let existing_hex = map
+                        .get("content_digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .or_else(|| {
+                            map.get("digest")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_hex_sha256)
+                        })
+                        .or_else(|| {
+                            map.get("asset_ref")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_hex_sha256)
+                        });
+                    let matched_grant = grants.iter().find(|g| {
+                        g.output_id == cur_path
+                            || existing_hex.as_deref().is_some_and(|hex| {
+                                normalize_hex_sha256(&g.digest).as_deref() == Some(hex)
+                            })
+                    });
+                    let final_hex = existing_hex.or_else(|| {
+                        matched_grant.and_then(|g| normalize_hex_sha256(&g.digest))
+                    });
+                    if let Some(ref hex) = final_hex {
+                        map.insert("content_digest".into(), Value::String(hex.clone()));
+                    }
+                    if !map.contains_key("artifact_id")
+                        && let Some(ref hex) = final_hex
+                    {
+                        map.insert(
+                            "artifact_id".into(),
+                            Value::String(format!("art-{}", &hex[..16])),
+                        );
+                    }
+                    if !map.contains_key("media_type")
+                        && let Some(g) = matched_grant
+                        && !g.media_type.is_empty()
+                    {
+                        map.insert("media_type".into(), Value::String(g.media_type.clone()));
+                    }
+                    if !map.contains_key("byte_len") {
+                        if let Some(sz) = map.get("size_bytes").and_then(Value::as_u64) {
+                            map.insert("byte_len".into(), json!(sz));
+                        } else if let Some(g) = matched_grant {
+                            map.insert("byte_len".into(), json!(g.length));
+                        }
+                    }
+                    if !map.contains_key("byte_grant")
+                        && let Some(g) = matched_grant
+                        && !g.digest.is_empty()
+                    {
+                        map.insert("byte_grant".into(), Value::String(g.digest.clone()));
+                    }
+                    return;
+                }
+                for (k, v) in map.iter_mut() {
+                    path.push(k.clone());
+                    walk(v, path, grants);
+                    path.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter_mut().enumerate() {
+                    path.push(i.to_string());
+                    walk(item, path, grants);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut root, &mut Vec::new(), grants);
+    serde_json::to_string(&root).unwrap_or_else(|_| result_json.to_owned())
+}
+
+fn classify_answer(
+    ans: Answer,
+    call_index: u64,
+    child_cancel: &CancelToken,
+) -> Option<(AuthorResult<String>, Vec<ChildByteGrant>)> {
+    let grants = map_byte_grants(ans.byte_grants);
+    if !ans.ok {
+        let err = if ans.code == "child_canceled" {
+            cancel_err_for(call_index, child_cancel)
+        } else {
+            dispatch_err(
+                if ans.code.is_empty() {
+                    "child_call_failed".into()
+                } else {
+                    ans.code
+                },
+                ans.detail,
+            )
+        };
+        return Some((Err(err), grants));
+    }
+    match ans.state.as_str() {
+        "completed" | "succeeded" => {
+            let hydrated = if ans.result.is_empty() {
+                "null".into()
+            } else {
+                hydrate_artifact_handles(&ans.result, &grants)
+            };
+            Some((Ok(hydrated), grants))
+        }
+        "canceled" | "cancelled" => Some((Err(cancel_err_for(call_index, child_cancel)), grants)),
+        "failed" | "refused" => Some((
+            Err(dispatch_err(
+                if ans.code.is_empty() {
+                    ans.state
+                } else {
+                    ans.code
+                },
+                ans.detail,
+            )),
+            grants,
+        )),
+        _ => None,
+    }
+}
+
+impl ChildDispatcher for IpcChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        if child_cancel.is_cancelled() {
+            return Err(cancel_err_for(call_index, &child_cancel));
+        }
+        let slot_guard = self.try_reserve_slot()?;
+        let serving_payload = wrap_serving_payload(&payload_json)?;
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        let first_rx = self
+            .demux
+            .register(seq)
+            .ok_or_else(|| dispatch_err("ipc_closed", "IPC demux closed"))?;
+        let frame = json!({
+            "event": "request",
+            "seq": seq,
+            "kind": "child_call",
+            "call_index": call_index,
+            "module": op_module,
+            "export": op_export,
+            "payload": serving_payload,
+            "progress_label": format!("{op_module}:{op_export}")
+        });
+        if let Err(err) = self.sink.send_frame(&frame) {
+            self.demux.cancel_waiter(seq);
+            return Err(dispatch_err("ipc_write_failed", err.to_string()));
+        }
+
+        let (active_seq, cancel_sent) = (
+            Arc::new(AtomicU64::new(seq)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (cs, cd, cr, ca, cf) = (
+            Arc::clone(&self.sink),
+            Arc::clone(&self.demux),
+            Arc::clone(&self.request_seq),
+            Arc::clone(&active_seq),
+            Arc::clone(&cancel_sent),
+        );
+        let (pending, completer) = PendingChild::channel(call_index, child_cancel.clone(), move || {
+            send_cancel_once(&cf, &*cs, &cd, &cr, call_index);
+            cd.cancel_waiter(ca.load(Ordering::Acquire));
+        });
+
+        let (sink, demux, request_seq, cancel_sent_w) = (
+            Arc::clone(&self.sink),
+            Arc::clone(&self.demux),
+            Arc::clone(&self.request_seq),
+            Arc::clone(&cancel_sent),
+        );
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("child-ipc-{call_index}"))
+            .spawn(move || {
+                let _guard = slot_guard;
+                let mut rx = first_rx;
+                let mut last_progress_seq = 0u64;
+                loop {
+                    let Ok(ans) = rx.recv() else {
+                        let err = if child_cancel.is_cancelled() {
+                            cancel_err_for(call_index, &child_cancel)
+                        } else {
+                            dispatch_err("ipc_closed", "IPC channel closed")
+                        };
+                        completer.complete(Err(err));
+                        return;
+                    };
+                    if let Some(ref prog) = ans.progress
+                        && prog.sequence > last_progress_seq
+                    {
+                        last_progress_seq = prog.sequence;
+                        let payload = &prog.payload.0;
+                        let step = payload
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let total = payload
+                            .get("total")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let message = payload
+                            .get("stage")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        completer.push_event(ChildEvent::Progress {
+                            step,
+                            total,
+                            message,
+                        });
+                    }
+                    if let Some((outcome, grants)) =
+                        classify_answer(ans, call_index, &child_cancel)
+                    {
+                        completer.complete_with_grants(outcome, grants);
+                        return;
+                    }
+                    for step in 0..2 {
+                        if child_cancel.is_cancelled() {
+                            send_cancel_once(
+                                &cancel_sent_w,
+                                &*sink,
+                                &demux,
+                                &request_seq,
+                                call_index,
+                            );
+                            completer.complete(Err(cancel_err_for(call_index, &child_cancel)));
+                            return;
+                        }
+                        if step == 0 {
+                            std::thread::sleep(CHILD_POLL_SLEEP);
+                        }
+                    }
+                    let pseq = request_seq.fetch_add(1, Ordering::Relaxed);
+                    let Some(next_rx) = demux.register(pseq) else {
+                        completer.complete(Err(dispatch_err("ipc_closed", "IPC demux closed")));
+                        return;
+                    };
+                    active_seq.store(pseq, Ordering::Release);
+                    if let Err(err) = sink.send_frame(&json!({
+                        "event": "request",
+                        "seq": pseq,
+                        "kind": "child_poll",
+                        "call_index": call_index
+                    })) {
+                        demux.cancel_waiter(pseq);
+                        completer.complete(Err(dispatch_err("ipc_write_failed", err.to_string())));
+                        return;
+                    }
+                    rx = next_rx;
+                }
+            });
+        if let Err(e) = spawn_res {
+            // `child_call` was already transmitted; cancel it cleanly so no orphan child remains.
+            send_cancel_once(
+                &cancel_sent,
+                &*self.sink,
+                &self.demux,
+                &self.request_seq,
+                call_index,
+            );
+            self.demux.cancel_waiter(seq);
+            return Err(dispatch_err("child_watcher_spawn_failed", e.to_string()));
+        }
+        Ok(pending)
+    }
+
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        self.wait_permit.clone()
+    }
+
+    fn next_call_index(&self) -> Option<u64> {
+        Some(self.next_call_index.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct MockSink {
+        frames: Mutex<Vec<Value>>,
+        demux: Arc<AnswerDemux>,
+        responder: Mutex<Box<dyn FnMut(&Value) -> Option<Answer> + Send>>,
+        fail_send: AtomicBool,
+    }
+
+    impl MockSink {
+        fn new(
+            demux: Arc<AnswerDemux>,
+            responder: impl FnMut(&Value) -> Option<Answer> + Send + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                frames: Mutex::new(Vec::new()),
+                demux,
+                responder: Mutex::new(Box::new(responder)),
+                fail_send: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl FrameSink for MockSink {
+        fn send_frame(&self, frame: &Value) -> std::io::Result<()> {
+            if self.fail_send.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mock send failed",
+                ));
+            }
+            self.frames.lock().unwrap().push(frame.clone());
+            if let Some(ans) = (self.responder.lock().unwrap())(frame) {
+                self.demux.deliver(ans);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gpu_release_permit_handles_released_reacquire_no_grant_held_refused_and_ipc_error() {
+        // 1. Released -> guard drops -> sends gpu_reacquire with grant_token.
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-42".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => {
+                    assert_eq!(frame["grant_token"].as_str(), Some("gpu-grant-42"));
+                    let mut a = Answer::ok(s);
+                    a.state = "reacquired".into();
+                    a.result = "gpu-grant-42".into();
+                    Some(a)
+                }
+                _ => None,
+            }
+        });
+        let permit = IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let guard = permit
+            .suspend_for_child_wait()
+            .expect("released grant must return guard");
+        assert_eq!(sink.frames.lock().unwrap().len(), 1);
+        drop(guard);
+        let sent = sink.frames.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["kind"], "gpu_release");
+        assert_eq!(sent[1]["kind"], "gpu_reacquire");
+        assert_eq!(sent[1]["grant_token"], "gpu-grant-42");
+
+        // 2. NoGrantHeld -> explicitly acknowledged Ok(noop), zero reacquire frame on drop.
+        let demux2 = Arc::new(AnswerDemux::new(None));
+        let sink2 = MockSink::new(Arc::clone(&demux2), |frame| {
+            let mut a = Answer::ok(frame["seq"].as_u64().unwrap());
+            a.state = "no_grant_held".into();
+            Some(a)
+        });
+        let permit2 = IpcGpuReleasePermit::new(
+            Arc::clone(&sink2) as Arc<dyn FrameSink>,
+            Arc::clone(&demux2),
+            Arc::new(AtomicU64::new(1)),
+        );
+        let g2 = permit2
+            .suspend_for_child_wait()
+            .expect("no_grant_held must succeed");
+        drop(g2);
+        assert_eq!(sink2.frames.lock().unwrap().len(), 1);
+
+        // 3. Refused -> typed error (NEVER silent noop!).
+        let demux3 = Arc::new(AnswerDemux::new(None));
+        let sink3 = MockSink::new(Arc::clone(&demux3), |frame| {
+            Some(Answer::refused(
+                frame["seq"].as_u64().unwrap(),
+                "gpu_release_refused",
+                "multi-GPU gang parent cannot release a single rank",
+            ))
+        });
+        let permit3 = IpcGpuReleasePermit::new(
+            Arc::clone(&sink3) as Arc<dyn FrameSink>,
+            Arc::clone(&demux3),
+            Arc::new(AtomicU64::new(1)),
+        );
+        let err3 = permit3
+            .suspend_for_child_wait()
+            .expect_err("refused release must error loudly");
+        assert!(
+            matches!(err3, AuthorError::Unsupported { .. }),
+            "got {err3:?}"
+        );
+
+        // 4. IPC send error -> typed ResourceExhausted error.
+        sink3.fail_send.store(true, Ordering::Release);
+        let err4 = permit3
+            .suspend_for_child_wait()
+            .expect_err("send failure must error loudly");
+        assert!(
+            matches!(err4, AuthorError::ResourceExhausted(_)),
+            "got {err4:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_serving_payload_preserves_sibling_fields_next_to_payload() {
+        // An ordinary typed Operation input containing a "payload" object AND sibling fields MUST
+        // be wrapped rather than mistaken for a pre-wrapped serving envelope!
+        let input = r#"{"payload":{"x":1},"seed":42,"steps":8}"#;
+        let wrapped = wrap_serving_payload(input).unwrap();
+        let v: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(v["payload"]["seed"], 42);
+        assert_eq!(v["payload"]["steps"], 8);
+        assert_eq!(v["payload"]["payload"]["x"], 1);
+
+        // Explicit internal marker unwraps once cleanly.
+        let pre = format!(
+            r#"{{"{SERVING_ENVELOPE_MARKER}":true,"payload":{{"a":2}},"models":{{}}}}"#
+        );
+        let unwrapped = wrap_serving_payload(&pre).unwrap();
+        let v2: Value = serde_json::from_str(&unwrapped).unwrap();
+        assert_eq!(v2["payload"]["a"], 2);
+        assert!(v2.get(SERVING_ENVELOPE_MARKER).is_none());
+    }
+
+    #[test]
+    fn classify_answer_preserves_byte_grants_and_distinguishes_child_cancel() {
+        let parent = CancelToken::new();
+        let child = parent.child();
+        let mut ans = Answer::ok(1);
+        ans.state = "completed".into();
+        ans.result = r#"{"ok":true}"#.into();
+        ans.byte_grants.push(ByteGrant {
+            output_id: "img-0".into(),
+            kind: "artifact".into(),
+            digest: "sha256:abc".into(),
+            local: PathBuf::from("/tmp/img.png"),
+            length: 4096,
+            content_bytes: 4096,
+            media_type: "image/png".into(),
+        });
+        let (res, grants) = classify_answer(ans, 7, &child).unwrap();
+        assert_eq!(res.unwrap(), r#"{"ok":true}"#);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].output_id, "img-0");
+        assert_eq!(grants[0].media_type, "image/png");
+
+        // Child-only cancel -> ChildCancelled { call_index: 7 }, NOT parent Cancelled.
+        let mut canceled_ans = Answer::ok(2);
+        canceled_ans.state = "canceled".into();
+        let (cres, _) = classify_answer(canceled_ans, 7, &child).unwrap();
+        assert!(matches!(cres, Err(AuthorError::ChildCancelled { call_index: 7 })));
+
+        // Parent cancel -> AuthorError::Cancelled.
+        parent.cancel();
+        let mut pcanceled = Answer::ok(3);
+        pcanceled.state = "canceled".into();
+        let (pres, _) = classify_answer(pcanceled, 7, &child).unwrap();
+        assert!(matches!(pres, Err(AuthorError::Cancelled)));
+    }
+
+    #[test]
+    fn ipc_gpu_release_permit_refcounts_concurrent_waiters_and_poisons_on_failed_reacquire() {
+        // 1. Two concurrent waiters share ONE gpu_release and ONE gpu_reacquire on last drop!
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-shared".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "reacquired".into();
+                    a.result = "gpu-grant-shared".into();
+                    Some(a)
+                }
+                _ => None,
+            }
+        });
+        let permit = IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let g1 = permit.suspend_for_child_wait().expect("waiter 1 succeeds");
+        let g2 = permit
+            .suspend_for_child_wait()
+            .expect("waiter 2 shares active suspension without double-release refusal");
+        assert_eq!(sink.frames.lock().unwrap().len(), 1);
+        drop(g1);
+        assert_eq!(
+            sink.frames.lock().unwrap().len(),
+            1,
+            "dropping 1st of 2 concurrent waiters must NOT reacquire yet"
+        );
+        drop(g2);
+        let sent = sink.frames.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["kind"], "gpu_release");
+        assert_eq!(sent[1]["kind"], "gpu_reacquire");
+        assert!(permit.reacquire_error().is_none());
+
+        // 2. Refused `gpu_reacquire` poisons the permit loudly (NEVER silent continuation!).
+        let demux_fail = Arc::new(AnswerDemux::new(None));
+        let sink_fail = MockSink::new(Arc::clone(&demux_fail), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-99".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => Some(Answer::refused(
+                    s,
+                    "gpu_reacquire_refused",
+                    "parent run was canceled",
+                )),
+                _ => None,
+            }
+        });
+        let permit_fail = IpcGpuReleasePermit::new(
+            Arc::clone(&sink_fail) as Arc<dyn FrameSink>,
+            Arc::clone(&demux_fail),
+            Arc::new(AtomicU64::new(1)),
+        );
+        let gf = permit_fail.suspend_for_child_wait().unwrap();
+        assert!(permit_fail.reacquire_error().is_none());
+        drop(gf);
+        let poison = permit_fail
+            .reacquire_error()
+            .expect("failed gpu_reacquire must poison permit");
+        assert!(
+            matches!(poison, AuthorError::ResourceExhausted(ref msg) if msg.contains("parent run was canceled")),
+            "got {poison:?}"
+        );
+        let next_try = permit_fail
+            .suspend_for_child_wait()
+            .expect_err("poisoned permit must refuse further waits");
+        assert!(matches!(next_try, AuthorError::ResourceExhausted(_)));
+    }
+
+    #[test]
+    fn image_artifact_handle_roundtrips_child_call_with_hex_digest_and_metadata_intact() {
+        let digest = [0xab_u8; 32];
+        let expected_hex = "ab".repeat(32);
+        let img = strassen::author::Image::from_handle(
+            "img-7-abababababababab",
+            "image/png",
+            128,
+            64,
+            digest,
+            4096,
+            Some("grant:img:7:abababababababab".into()),
+        )
+        .unwrap();
+
+        // Outgoing child call payload serializes `content_digest` as 64 lowercase hex chars!
+        let raw_payload = serde_json::to_string(&json!({ "image": img })).unwrap();
+        let wrapped = wrap_serving_payload(&raw_payload).unwrap();
+        let wire: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(wire["payload"]["image"]["artifact_id"], "img-7-abababababababab");
+        assert_eq!(wire["payload"]["image"]["media_type"], "image/png");
+        assert_eq!(wire["payload"]["image"]["width"], 128);
+        assert_eq!(wire["payload"]["image"]["height"], 64);
+        assert_eq!(wire["payload"]["image"]["content_digest"], expected_hex);
+        assert_eq!(
+            wire["payload"]["image"]["byte_grant"],
+            "grant:img:7:abababababababab"
+        );
+
+        // Incoming Engine::calls answer preserving Image handle + engine asset_ref/digest fields.
+        let parent = CancelToken::new();
+        let child = parent.child();
+        let mut ans = Answer::ok(10);
+        ans.state = "succeeded".into();
+        ans.result = json!({
+            "artifact_id": "img-7-abababababababab",
+            "media_type": "image/png",
+            "width": 128,
+            "height": 64,
+            "content_digest": expected_hex,
+            "byte_len": 4096,
+            "byte_grant": "grant:img:7:abababababababab",
+            "asset_ref": format!("sha256:{expected_hex}"),
+            "digest": format!("sha256:{expected_hex}"),
+            "size_bytes": 4096
+        })
+        .to_string();
+        ans.byte_grants.push(ByteGrant {
+            output_id: String::new(),
+            kind: "image".into(),
+            digest: format!("sha256:{expected_hex}"),
+            local: PathBuf::from("/tmp/img.png"),
+            length: 4096,
+            content_bytes: 4096,
+            media_type: "image/png".into(),
+        });
+        let (res, grants) = classify_answer(ans, 0, &child).unwrap();
+        assert_eq!(grants.len(), 1);
+        let decoded: strassen::author::Image =
+            serde_json::from_str(&res.unwrap()).expect("Image must deserialize cleanly");
+        assert_eq!(decoded.artifact_id(), "img-7-abababababababab");
+        assert_eq!(decoded.media_type(), "image/png");
+        assert_eq!(decoded.width(), 128);
+        assert_eq!(decoded.height(), 64);
+        assert_eq!(decoded.content_digest(), digest);
+        assert_eq!(decoded.byte_grant(), Some("grant:img:7:abababababababab"));
+
+        // Also verify engine-rewritten leaf (with `asset_ref`/`digest`/`width`/`height` only)
+        // hydrates cleanly into a valid `Image` handle!
+        let mut ans_rewritten = Answer::ok(11);
+        ans_rewritten.state = "succeeded".into();
+        ans_rewritten.result = json!({
+            "asset_ref": format!("sha256:{expected_hex}"),
+            "digest": format!("sha256:{expected_hex}"),
+            "media_type": "image/webp",
+            "width": 256,
+            "height": 256,
+            "size_bytes": 8192
+        })
+        .to_string();
+        ans_rewritten.byte_grants.push(ByteGrant {
+            output_id: String::new(),
+            kind: "image".into(),
+            digest: format!("sha256:{expected_hex}"),
+            local: PathBuf::from("/tmp/img.webp"),
+            length: 8192,
+            content_bytes: 8192,
+            media_type: "image/webp".into(),
+        });
+        let (res2, _) = classify_answer(ans_rewritten, 1, &child).unwrap();
+        let decoded2: strassen::author::Image = serde_json::from_str(&res2.unwrap())
+            .expect("hydrated engine leaf must deserialize as Image");
+        assert_eq!(decoded2.width(), 256);
+        assert_eq!(decoded2.height(), 256);
+        assert_eq!(decoded2.media_type(), "image/webp");
+        assert_eq!(decoded2.content_digest(), digest);
+        assert!(decoded2.byte_grant().is_some());
+    }
+}
