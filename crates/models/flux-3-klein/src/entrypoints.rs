@@ -972,7 +972,7 @@ mod tests {
         }
         assert_eq!(GENERATE.schema_hash(), GENERATE_REGISTRATION.schema_hash());
         assert_eq!(GENERATE_TURBO.schema_hash(), GENERATE_TURBO_REGISTRATION.schema_hash());
-        assert!(reg.descriptor("_/flux.3-klein", "generate_turbo").is_some());
+        assert!(reg.describe("_/flux.3-klein", "generate_turbo").is_some());
     }
 
     #[test]
