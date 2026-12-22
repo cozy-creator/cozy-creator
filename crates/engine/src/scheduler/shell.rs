@@ -702,6 +702,11 @@ enum InboxMsg {
     EvictIdle {
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
+    RefreshIdleResidency {
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        residency: GpuResidency,
+    },
     RetireIdleWorkers {
         reply: mpsc::Sender<()>,
     },
@@ -967,6 +972,19 @@ impl NodeScheduler {
             }));
     }
 
+    pub(crate) fn refresh_idle_residency(
+        &self,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        residency: GpuResidency,
+    ) {
+        let _ = self.inbox.send(InboxMsg::RefreshIdleResidency {
+            gpu,
+            worker_incarnation,
+            residency,
+        });
+    }
+
     pub(crate) fn update_warm_models(&self, gpu: PhysicalGpuId, worker_incarnation: u64, warm_models: Vec<String>) {
         let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::WarmModelsUpdated { gpu, worker_incarnation, warm_models }));
     }
@@ -981,8 +999,12 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
     }
 
-    fn confirm_unloads_with_liveness(&self, pending: Vec<PendingUnloadConfirm>, liveness: &RpcLivenessCtx<'_>) -> BTreeSet<PhysicalGpuId> {
-        let mut confirmed = BTreeSet::new();
+    fn confirm_unloads_with_liveness(
+        &self,
+        pending: Vec<PendingUnloadConfirm>,
+        liveness: &RpcLivenessCtx<'_>,
+    ) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+        let mut confirmed: BTreeMap<PhysicalGpuId, Vec<String>> = BTreeMap::new();
         for item in pending {
             let Some((rx, wake)) = item.waiter else { continue; };
             let ok = match item.client.wait_rpc_observed("hello", false, &rx, wake.as_deref(), liveness, &self.inbox) {
@@ -992,12 +1014,14 @@ impl NodeScheduler {
                 }
                 _ => false,
             };
-            if ok { confirmed.insert(item.gpu); }
+            if ok {
+                confirmed.entry(item.gpu).or_default().extend(item.constructions);
+            }
         }
         confirmed
     }
 
-    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeSet<PhysicalGpuId> {
+    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             preempt_paused: None,
@@ -1061,10 +1085,10 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeSet<PhysicalGpuId> {
+    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeSet::new(); }
-        rx.recv().map_or_else(|_| BTreeSet::new(), |pending| self.confirm_unloads(pending))
+        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeMap::new(); }
+        rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
     pub(crate) fn evict_idle_workers(&self) -> u32 {
@@ -1528,6 +1552,19 @@ impl Reactor {
                         }
                     }
                     let _ = reply.send(pending);
+                }
+                InboxMsg::RefreshIdleResidency {
+                    gpu,
+                    worker_incarnation,
+                    residency,
+                } => {
+                    if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
+                        self.apply_event(CoreEvent::ResidencyReport {
+                            gpu,
+                            worker_incarnation,
+                            residency,
+                        });
+                    }
                 }
                 InboxMsg::KillAllNonblocking { reply } => {
                     let mut killed = 0usize;

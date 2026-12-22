@@ -1240,8 +1240,9 @@ pub(crate) fn try_reclaim_device_shortfall(
 /// Fallible bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a
 /// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
 /// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
-/// 2. If unpinned resident weight bytes remain, runs shortfall-bounded `reclaim(unpinned_weights)`
-///    so Rung 2 evicts only idle unpinned weights without needlessly reaching Rung 3's cuDNN hook.
+/// 2. If unpinned resident weight bytes or pending `PersistentPool` stream-fenced frees remain,
+///    runs shortfall-bounded `reclaim(...)` so idle weights and just-dropped `LiveExecBackend`
+///    `DeviceBuf` slabs are unmapped before reporting post-release residency.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
@@ -1255,8 +1256,10 @@ pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
         let mut freed = mgr.trim_fast()? as u64;
         let st = mgr.stats();
         let unpinned_weights = st.weight_resident_bytes.saturating_sub(st.pinned_bytes);
-        if unpinned_weights > 0 {
-            let report = mgr.reclaim(unpinned_weights)?;
+        let pending_persistent = mgr.persistent_stats().pending_fence_bytes;
+        let reclaim_target = unpinned_weights.saturating_add(pending_persistent);
+        if reclaim_target > 0 {
+            let report = mgr.reclaim(reclaim_target)?;
             freed = freed.saturating_add(report.reclaimed_bytes as u64);
         }
         Ok(freed)

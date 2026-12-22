@@ -378,6 +378,8 @@ impl LoadedConstruction {
         if let Some(device) = self.warm_runner.clear() {
             if reclaim_device_idle {
                 reclaim_gpu_idle(device);
+            } else {
+                let _ = crate::gpu_residency::reclaim_after_eviction(device);
             }
         }
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -3171,6 +3173,7 @@ impl ExecutorSession {
             }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
+                self.emit_residency_report(writer)?;
                 Ok(None)
             }
             Command::Prewarm(prewarm) => {
@@ -10576,24 +10579,34 @@ fn plan_on_release_llm_cleanup(
 /// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
 /// `Engine::NodeScheduler` (`cl-1443`).
 ///
-/// - When `quiescent == true` (between invokes), `Command::Release` drops both streamed and
-///   pinned model weights plus the idle `cozy-llama` TE sidecar, so all of `weight_resident_bytes`
-///   plus `idle_llm_sidecar_bytes` are reported as reclaimable and `varena_pinned_bytes` is `0`
-///   (keeping the two buckets strictly disjoint for `vram_shortfall_on_gpu` under `--vram-cap`).
+/// - When `quiescent == true` (between invokes), `Command::Release` drops all loaded runners
+///   (v1 `WeightRegion`s — both streamed and pinned — plus `strassen::exec::LiveExecBackend`
+///   `PersistentPool` / `ScratchArena` VMM allocations) and the idle `cozy-llama` TE sidecar,
+///   so all live `varena` resident bytes (`weight_resident_bytes + persistent_and_scratch_bytes`,
+///   excluding quarantined slabs) plus `idle_llm_sidecar_bytes` are reported as reclaimable and
+///   `varena_pinned_bytes` is `0` (keeping the two buckets strictly disjoint for
+///   `vram_shortfall_on_gpu` under `--vram-cap`).
 /// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `idle_llm_sidecar_bytes`
 ///   is NEVER added because standalone borrowers cannot trigger `Command::Release` on an active
-///   permanent worker, and `pinned_bytes` remains excluded from reclaimable VRAM.
+///   permanent worker, and `pinned_bytes` plus active `persistent_and_scratch_bytes` remain
+///   excluded from reclaimable VRAM (reported in `varena_pinned_bytes` so `--vram-cap` accounts
+///   full worker VMM residency).
 #[cfg(any(test, feature = "cuda"))]
 fn compute_reported_reclaimable_and_pinned_vram(
     weight_resident_bytes: u64,
     pinned_bytes: u64,
+    persistent_and_scratch_bytes: u64,
     idle_llm_sidecar_bytes: u64,
     quiescent: bool,
 ) -> (u64, u64) {
     if quiescent {
-        (weight_resident_bytes.saturating_add(idle_llm_sidecar_bytes), 0)
+        let total_varena = weight_resident_bytes.saturating_add(persistent_and_scratch_bytes);
+        (total_varena.saturating_add(idle_llm_sidecar_bytes), 0)
     } else {
-        (weight_resident_bytes.saturating_sub(pinned_bytes), pinned_bytes)
+        (
+            weight_resident_bytes.saturating_sub(pinned_bytes),
+            pinned_bytes.saturating_add(persistent_and_scratch_bytes),
+        )
     }
 }
 
@@ -10609,18 +10622,33 @@ fn build_residency_report_frame(
         let free = varena::query_nvml_free_bytes(primary_dev)
             .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
             .unwrap_or(0);
-        let (weight_res, pin) = stats.map_or((0, 0), |st| {
-            (st.weight_resident_bytes as u64, st.pinned_bytes as u64)
-        });
-        let llm_idle = if quiescent {
+        let poisoned = stats.is_some_and(|st| st.poisoned);
+        let quarantined = varena::GpuMemoryManager::get(primary_dev)
+            .map_or(0u64, |mgr| mgr.persistent_stats().quarantined_bytes as u64);
+        let (weight_res, pin, persistent_and_scratch) = match stats {
+            Some(st) if !st.poisoned => (
+                st.weight_resident_bytes as u64,
+                st.pinned_bytes as u64,
+                (st.persistent_mapped_bytes as u64)
+                    .saturating_sub(quarantined)
+                    .saturating_add(st.scratch_mapped_bytes as u64),
+            ),
+            _ => (0, 0, 0),
+        };
+        let llm_idle = if quiescent && !poisoned {
             worker_state
                 .llm_client_for_gpu(primary_dev)
                 .idle_reclaimable_vram_bytes(|pid| varena::nvml_process_used_bytes(primary_dev, pid))
         } else {
             0
         };
-        let (rec, rep_pin) =
-            compute_reported_reclaimable_and_pinned_vram(weight_res, pin, llm_idle, quiescent);
+        let (rec, rep_pin) = compute_reported_reclaimable_and_pinned_vram(
+            weight_res,
+            pin,
+            persistent_and_scratch,
+            llm_idle,
+            quiescent,
+        );
         (free, rec, rep_pin)
     };
     #[cfg(not(feature = "cuda"))]
@@ -12335,10 +12363,18 @@ mod tests {
         ];
 
         let all_frames = round_trip_commands(commands, ServerConfig::default());
-        // Load, Map, and Invoke each emit an authoritative Event::ResidencyReport before replying.
-        assert_eq!(
-            all_frames.iter().filter(|f| f.event == Some(Event::ResidencyReport)).count(),
-            3
+        // Load, Map, Invoke, and Release each emit an authoritative Event::ResidencyReport.
+        let residency_reports: Vec<&Frame> = all_frames
+            .iter()
+            .filter(|f| f.event == Some(Event::ResidencyReport))
+            .collect();
+        assert_eq!(residency_reports.len(), 4);
+        assert!(
+            residency_reports[3]
+                .gpu_residency
+                .first()
+                .is_some_and(|g| g.resident_models.is_empty()),
+            "Release ResidencyReport must reflect cleared resident_models"
         );
         let replies: Vec<Frame> = all_frames.into_iter().filter(|f| f.event.is_none()).collect();
         // Hello, Start, Load, Map, PrepareRequest, Invoke reply (Cancel, Preview, Release are OOB).
@@ -19182,11 +19218,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         *cache.shared_daemon.lock().unwrap() = Some((sock_path.clone(), 42_424));
 
         // 1. Bare-metal NVML probe returns 14 GiB idle TE; quiescent report folds pinned weights
-        //    + idle TE into reclaimable and sets reported pinned = 0 (disjoint for `--vram-cap`).
+        //    + persistent/scratch VMM + idle TE into reclaimable and sets reported pinned = 0
+        //    (disjoint for `--vram-cap`).
         let llm_idle = cache.idle_reclaimable_vram_bytes(|pid| (pid == 42_424).then_some(14 * GIB_U64));
         assert_eq!(llm_idle, 14 * GIB_U64);
         let (rec_quiescent, pin_quiescent) =
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, true);
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, llm_idle, true);
         assert_eq!((rec_quiescent, pin_quiescent), (16 * GIB_U64, 0));
         let avail_for_scheduler = (15 * GIB_U64 + rec_quiescent).min(32 * GIB_U64);
         assert!(
@@ -19194,10 +19231,37 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "quiescent GPU with idle 14 GiB TE must report >= 22 GiB available to NodeScheduler (got {avail_for_scheduler})"
         );
 
+        // 1b. LiveExecBackend PersistentPool residency (e.g. flux.3-klein bf16: 160 MiB v1
+        //     weights + 10,110 MiB persistent VMM on a 12 GiB GPU with 1.7 GiB NVML free):
+        //     quiescent reports all 10,270 MiB reclaimable so warm GPU reuse and eviction work;
+        //     mid-invoke keeps persistent VMM non-reclaimable in pinned_bytes.
+        const MIB_U64: u64 = 1024 * 1024;
+        assert_eq!(
+            compute_reported_reclaimable_and_pinned_vram(
+                160 * MIB_U64,
+                0,
+                10_110 * MIB_U64,
+                0,
+                true,
+            ),
+            (10_270 * MIB_U64, 0)
+        );
+        assert_eq!(
+            compute_reported_reclaimable_and_pinned_vram(
+                160 * MIB_U64,
+                0,
+                10_110 * MIB_U64,
+                0,
+                false,
+            ),
+            (160 * MIB_U64, 10_110 * MIB_U64)
+        );
+
         // 2. Mid-invoke (`quiescent == false`): MUST exclude `idle_llm_sidecar_bytes` and keep
-        //    pinned bytes separate so Tier-2 borrowing and Tier-1 co-residency never overcount.
+        //    pinned + persistent/scratch bytes separate so Tier-2 borrowing and Tier-1 co-residency
+        //    never overcount.
         let (rec_active, pin_active) =
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, false);
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, llm_idle, false);
         assert_eq!((rec_active, pin_active), (2 * GIB_U64 - (512 << 20), 512 << 20));
 
         // 3. Docker PID namespace: NVML `probe(pid)` returns `Some(0)` while authoritative RPC

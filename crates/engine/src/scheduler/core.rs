@@ -1336,4 +1336,56 @@ mod tests {
             "2nd 22 GiB standalone LLM turn must dispatch immediately after 1st finishes without a permanent ResidencyReport"
         );
     }
+
+    #[test]
+    fn live_exec_reclaimable_vmm_reuses_warm_gpu_and_post_evict_residency_unblocks_queue() {
+        const MIB: u64 = 1 << 20;
+        let rep = |n: u32, free: u64, rec: u64, warm: Option<&str>| Event::ResidencyReport {
+            gpu: gpu(n),
+            worker_incarnation: 1,
+            residency: GpuResidency {
+                gpu: gpu(n),
+                local_ordinal: n,
+                worker_incarnation: 1,
+                nvml_free_bytes: free,
+                varena_reclaimable_bytes: rec,
+                resident_models: warm.into_iter().map(|m| ResidentModel {
+                    construction: m.into(),
+                    gpu: n,
+                    tier: ResidencyTier::Gpu,
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            },
+        };
+
+        // 1. 2x 12 GiB GPUs: GPU 0 holds flux3-klein LiveExecBackend (1.7 GiB free + 10.03 GiB
+        //    reclaimable VMM). Run #2 (same model, 10.5 GiB) must reuse warm GPU 0 instead of
+        //    spilling cold onto GPU 1, and Run #3 (different 10.5 GiB model) must admit cleanly
+        //    even when both idle GPUs hold warm 10.03 GiB models.
+        let mut c = boot(2, PairwiseTopology::PcieOnly, 12, 64);
+        let _ = c.apply(Tick(5), rep(0, 1760 * MIB, 10_270 * MIB, Some("flux3-klein")));
+        let _ = c.apply(Tick(5), rep(1, 11_800 * MIB, 0, None));
+        let mut run2 = job(2, JobPriority::Normal, "flux3-klein", vec![1]);
+        run2.per_rank_vram_bytes = 10_500 * MIB;
+        let d2 = c.apply(Tick(10), Event::SubmitJob(run2));
+        assert!(d2.iter().any(|cmd| matches!(cmd, Command::DispatchGangRank { job_id: JobId(2), gpu: g, .. } if *g == gpu(0))), "warm GPU 0 with reclaimable LiveExecBackend VMM must be reused: {d2:?}");
+        let _ = c.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        let _ = c.apply(Tick(21), rep(1, 1760 * MIB, 10_066 * MIB, Some("flux3-klein")));
+        let mut run3 = job(3, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        run3.per_rank_vram_bytes = 10_500 * MIB;
+        assert_eq!(dispatched(&c.apply(Tick(22), Event::SubmitJob(run3))), vec![JobId(3)], "other model must not deadlock when idle GPUs report LiveExecBackend VMM reclaimable");
+
+        // 2. Post-evict ResidencyReport wakes queued runs stuck behind stale low free VRAM.
+        let mut q = boot(2, PairwiseTopology::PcieOnly, 12, 64);
+        let _ = q.apply(Tick(5), rep(0, 1760 * MIB, 160 * MIB, Some("flux3-klein")));
+        let _ = q.apply(Tick(5), rep(1, 1760 * MIB, 160 * MIB, Some("flux3-klein")));
+        let mut j6 = job(6, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        let mut j7 = job(7, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        (j6.per_rank_vram_bytes, j7.per_rank_vram_bytes) = (10_500 * MIB, 10_500 * MIB);
+        assert!(q.apply(Tick(10), Event::SubmitJob(j6)).is_empty());
+        assert!(q.apply(Tick(11), Event::SubmitJob(j7)).is_empty());
+        assert_eq!(dispatched(&q.apply(Tick(12), rep(0, 11_800 * MIB, 0, None))), vec![JobId(6)]);
+        assert_eq!(dispatched(&q.apply(Tick(13), rep(1, 11_800 * MIB, 0, None))), vec![JobId(7)]);
+    }
 }
