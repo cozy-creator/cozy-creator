@@ -8,11 +8,12 @@
 
 use std::future::Future;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use strassen::Engine;
-use strassen::adapter::LoraEpochDigest;
+use strassen::adapter::{LoraEpochDigest, LoraSet};
 use strassen::author::facade::{SessionRequestHost, make_request};
 use strassen::author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore, HostTensor,
@@ -26,8 +27,10 @@ use strassen::exec::{
 use strassen::prelude::{DType, Prompt, Request, TensorDesc};
 
 use crate::ctx::RunCtx;
+use crate::diffusion::{STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER};
 use crate::error::{ModelError, Result};
 use crate::text_encoder::{TextEncodeOutput, TextEncodeRequest};
+use crate::weights::{VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
 const CTX_LORA_ADAPTER_NAME: &str = "__ctx_loras__";
 const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 24 * 1024 * 1024 * 1024;
@@ -118,6 +121,7 @@ pub struct HostAuthorSession {
     next_request_id: u64,
     last_ctx_lora_epoch: LoraEpochDigest,
     text_encode_template: Option<TextEncodeRequest>,
+    text_encoder_warmed: bool,
     pending_prefetch: StagePrefetchQueue,
     prefetch_policy: StagePrefetchPolicy,
 }
@@ -134,16 +138,66 @@ impl HostAuthorSession {
         Self::open_inner(ctx, store, true, CostProfileStore::load_default())
     }
 
+    /// Open a live CUDA-backed [`HostAuthorSession`] from an [`Engine`], [`WeightSlots`], and
+    /// [`CheckpointWeightStore`] inside [`crate::ModelPlugin::load_session`].
+    ///
+    /// Enforces `require_cuda = true` per `MF10`, configures CUDA Graphs, Streaming Graphlets,
+    /// `PinnedDmaConfig::default()`, `CostProfileStore::load_default()`, and `BakedWeightCache`.
+    pub fn open_for_session(
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let vram_cap_bytes = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        Self::open_from_parts(
+            engine,
+            vram_cap_bytes,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            store,
+            true,
+            CostProfileStore::load_default(),
+        )
+    }
+
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
         require_cuda: bool,
         cost_profile_store: CostProfileStore,
     ) -> Result<Self> {
-        let engine = Arc::clone(ctx.engine());
+        let vram_cap_bytes = ctx.invoke_meta().vram_cap_bytes.or_else(|| {
+            ctx.weights()
+                .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v)
+        });
+        let mut host = Self::open_from_parts(
+            Arc::clone(ctx.engine()),
+            vram_cap_bytes,
+            ctx.process_group().cloned(),
+            Arc::clone(ctx.cancellation()),
+            store,
+            require_cuda,
+            cost_profile_store,
+        )?;
+        host.sync_ctx_loras(ctx)?;
+        Ok(host)
+    }
+
+    fn open_from_parts(
+        engine: Arc<Engine>,
+        vram_cap_bytes: Option<u64>,
+        process_group: Option<Arc<strassen::engine::ProcessGroup>>,
+        cancel: Arc<AtomicBool>,
+        store: Arc<CheckpointWeightStore>,
+        require_cuda: bool,
+        cost_profile_store: CostProfileStore,
+    ) -> Result<Self> {
         let config = LiveBackendConfig {
             enable_cuda_graphs: true,
-            oom_limit_bytes: ctx.invoke_meta().vram_cap_bytes,
+            oom_limit_bytes: vram_cap_bytes,
         };
         let mut backend = if require_cuda {
             LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
@@ -152,8 +206,8 @@ impl HostAuthorSession {
             LiveExecBackend::with_config(Arc::clone(&engine), config)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
-        if let Some(pg) = ctx.process_group() {
-            backend.set_process_group(Some(Arc::clone(pg)));
+        if let Some(pg) = process_group {
+            backend.set_process_group(Some(pg));
         }
 
         let sku_key = sku_key_for_engine(&engine);
@@ -163,14 +217,14 @@ impl HostAuthorSession {
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
 
-        let base_budget = build_base_budget(&engine, ctx.invoke_meta().vram_cap_bytes, 1);
+        let base_budget = build_base_budget(&engine, vram_cap_bytes, 1);
         let calibrated = backend.calibrate_budget(None, base_budget);
         let spec = RequestSpec::new(1, OperationId::new("host", "open"), calibrated)
-            .with_cancel(Arc::clone(ctx.cancellation()));
+            .with_cancel(cancel);
         let mut session = AuthorSession::with_backend(backend, spec);
         session.rebind_weights(Arc::clone(&store));
 
-        let mut host = Self {
+        Ok(Self {
             session,
             store,
             baked_cache,
@@ -180,11 +234,16 @@ impl HostAuthorSession {
             next_request_id: 1,
             last_ctx_lora_epoch: LoraEpochDigest::ZERO,
             text_encode_template: None,
+            text_encoder_warmed: false,
             pending_prefetch: StagePrefetchQueue::new(),
             prefetch_policy: StagePrefetchPolicy::default(),
-        };
-        host.sync_ctx_loras(ctx)?;
-        Ok(host)
+        })
+    }
+
+    /// Borrow the owning Strassen [`Engine`] (for [`crate::ModelSession::engines`]).
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        self.session.backend().engine()
     }
 
     /// Borrow the underlying [`CheckpointWeightStore`] (for mounting checkpoints, overrides,
@@ -354,11 +413,16 @@ impl HostAuthorSession {
         self.sync_ctx_loras(ctx)?;
 
         let engine = Arc::clone(ctx.engine());
-        let vram_cap_bytes = ctx.invoke_meta().vram_cap_bytes;
+        let vram_cap_bytes = ctx.invoke_meta().vram_cap_bytes.or_else(|| {
+            ctx.weights()
+                .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v)
+        });
         let cancel = Arc::clone(ctx.cancellation());
         let child_dispatcher = ctx.child_dispatcher().cloned();
         let wait_permit = ctx.wait_permit().cloned();
         let process_group = ctx.process_group().cloned();
+        let yield_gate = ctx.yield_gate().cloned();
 
         {
             let backend = self.session.backend_mut();
@@ -379,9 +443,14 @@ impl HostAuthorSession {
         let text_template = self.text_encode_template.clone();
         let prefetch_queue = std::mem::take(&mut self.pending_prefetch);
         let prefetch_policy = self.prefetch_policy;
+        let te_warmed = AtomicBool::new(self.text_encoder_warmed);
 
         let res = {
+            let _yield_guard = yield_gate.as_ref().map(|g| g.enter_loop());
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
+            let sink_mutex = Mutex::new(sink);
+            let sink_ref = &sink_mutex;
+            let warmed_ref = &te_warmed;
             let mut host = SessionRequestHost::new(&mut self.session)
                 .with_default_slot(default_slot)
                 .with_text_encoder(move |prompt: &Prompt| {
@@ -389,17 +458,58 @@ impl HostAuthorSession {
                         .clone()
                         .unwrap_or_else(|| TextEncodeRequest::new("", DEFAULT_TEXT_MAX_TOKENS));
                     enc_req.prompt = prompt.text.clone();
-                    let out = text_encoder.encode(&enc_req).map_err(|e| match e {
-                        ModelError::Cancelled => AuthorError::Cancelled,
-                        other => AuthorError::InvalidOp {
-                            op: "Request::encode_text".into(),
-                            detail: other.to_string(),
-                        },
-                    })?;
+                    let was_warmed = warmed_ref.load(Ordering::Relaxed);
+                    let (mut saw_loading, mut saw_encoding) = (false, false);
+                    if !was_warmed {
+                        sink_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_stage(STAGE_LOADING_TEXT_ENCODER);
+                        saw_loading = true;
+                    }
+                    let (out, _) = text_encoder
+                        .encode_with_tags_and_stage(&enc_req, &mut |stage| {
+                            if stage.starts_with(STAGE_LOADING_TEXT_ENCODER) {
+                                if saw_loading && stage == STAGE_LOADING_TEXT_ENCODER {
+                                    return;
+                                }
+                                saw_loading = true;
+                            }
+                            if stage == STAGE_ENCODING_PROMPT {
+                                saw_encoding = true;
+                            }
+                            sink_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_stage(stage);
+                        })
+                        .map_err(|e| match e {
+                            ModelError::Cancelled => AuthorError::Cancelled,
+                            other => AuthorError::InvalidOp {
+                                op: "Request::encode_text".into(),
+                                detail: other.to_string(),
+                            },
+                        })?;
+                    if !saw_encoding {
+                        sink_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_stage(STAGE_ENCODING_PROMPT);
+                    }
+                    warmed_ref.store(true, Ordering::Relaxed);
                     text_output_to_host_tensor(out)
                 })
+                .with_stage_cb(move |stage: &str| {
+                    sink_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_stage(stage);
+                })
                 .with_progress_cb(move |step, total, _msg| {
-                    sink.on_progress(step, total, None);
+                    sink_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_progress(step, total, None);
                 });
             if !prefetch_queue.is_empty() {
                 host = host.with_prefetch_on_encode(prefetch_queue, prefetch_policy);
@@ -410,11 +520,16 @@ impl HostAuthorSession {
             if let Some(permit) = wait_permit {
                 host = host.with_wait_permit(permit);
             }
+            if let Some(gate) = yield_gate {
+                host = host.with_yield_gate(gate);
+            }
             let mut req = make_request(&mut host);
             let out = block_on(f(&mut req, env));
             drop(req);
+            drop(host);
             out
         };
+        self.text_encoder_warmed = te_warmed.load(Ordering::Relaxed);
 
         if matches!(
             &res,
@@ -467,8 +582,9 @@ impl HostAuthorSession {
         self.baked_cache.stats()
     }
 
-    fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<()> {
-        let loras = ctx.loras();
+    /// Synchronize the canonical host LoRA overlay (`__ctx_loras__`), deduplicating by epoch so
+    /// [`crate::ModelSession::set_loras`] and [`Self::run_request_with`] never double-apply deltas.
+    pub fn sync_loras(&mut self, loras: &Arc<LoraSet>) -> Result<()> {
         let epoch = loras.epoch_digest();
         if epoch == self.last_ctx_lora_epoch {
             return Ok(());
@@ -485,6 +601,10 @@ impl HostAuthorSession {
         // Touch cost store handle to keep field actively tracked on all targets.
         let _ = &self.cost_store;
         Ok(())
+    }
+
+    fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<()> {
+        self.sync_loras(ctx.loras())
     }
 }
 

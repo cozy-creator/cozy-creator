@@ -34,6 +34,7 @@ use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
 };
 use crate::toolkit::noise::TorchCpuRng;
+use crate::StepYieldGate;
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
@@ -288,6 +289,12 @@ impl<'r, S> State<'r, S> {
         self.version
     }
 
+    /// Borrow the latest committed handle(s) for read-only inspection or [`Request::compute`] inputs.
+    #[inline]
+    pub fn current(&self) -> &S {
+        &self.current
+    }
+
     /// Relinquish exclusive writer access and return the latest committed handles with zero copy.
     #[inline]
     pub fn finish(self) -> S {
@@ -487,6 +494,10 @@ macro_rules! impl_bindings_tuple {
 impl_bindings_tuple!((0, A), (1, B));
 impl_bindings_tuple!((0, A), (1, B), (2, C));
 impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F), (6, G));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F), (6, G), (7, H));
 
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 pub trait RequestHost {
@@ -541,9 +552,13 @@ pub trait RequestHost {
             detail: "no image decoder slot bound on host".into(),
         })
     }
+    fn on_stage(&mut self, _stage: &str) {}
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
     fn on_preview(&mut self, _label: &str, _bytes: &[u8]) -> AuthorResult<()> {
         Ok(())
+    }
+    fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
+        Ok(false)
     }
 }
 
@@ -610,6 +625,10 @@ impl<'r> Request<'r> {
         }
     }
 
+    pub fn stage(&mut self, stage: &str) {
+        self.host.on_stage(stage);
+    }
+
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
         self.host.on_progress(step, total, message);
     }
@@ -617,6 +636,19 @@ impl<'r> Request<'r> {
     pub fn preview(&mut self, label: &str, bytes: &[u8]) -> AuthorResult<()> {
         self.check_cancelled()?;
         self.host.on_preview(label, bytes)
+    }
+
+    /// Cooperative cancellation + optional Tier-2 [`StepYieldGate`] boundary check between steps.
+    pub fn maybe_yield(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
+        self.check_cancelled()?;
+        self.host.maybe_yield_step(step_idx, total_steps)
+    }
+
+    /// Eagerly release an ephemeral device-resident [`Tensor<'r>`] back to the runtime store.
+    pub fn release(&mut self, tensor: Tensor<'r>) {
+        if tensor.request_id == self.request_id {
+            self.host.release_handle(tensor.handle_id);
+        }
     }
 
     pub fn noise<S: IntoNoiseSpec>(&mut self, seed: Seed, extent: S) -> AuthorResult<Tensor<'r>> {
@@ -1488,6 +1520,7 @@ impl<'r> Request<'r> {
 type TextEncoderFn<'a> = Box<dyn FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a>;
 type ImageEncoderFn<'a> = Box<dyn FnMut(&Image) -> AuthorResult<HostTensor> + 'a>;
 type ImageDecoderFn<'a> = Box<dyn FnMut(&HostTensor) -> AuthorResult<Image> + 'a>;
+type StageFn<'a> = Box<dyn FnMut(&str) + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
 
 struct StateBinding {
@@ -1506,6 +1539,7 @@ pub struct SessionRequestHost<'a> {
     cancel_token: CancelToken,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     next_id: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
@@ -1513,6 +1547,7 @@ pub struct SessionRequestHost<'a> {
     text_encoder: Option<TextEncoderFn<'a>>,
     image_encoder: Option<ImageEncoderFn<'a>>,
     image_decoder: Option<ImageDecoderFn<'a>>,
+    stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     encode_prefetch: Option<(StagePrefetchQueue, StagePrefetchPolicy)>,
 }
@@ -1528,6 +1563,7 @@ impl<'a> SessionRequestHost<'a> {
             cancel_token,
             child_dispatcher: None,
             wait_permit: None,
+            yield_gate: None,
             next_id: 1,
             handles: HashMap::new(),
             states: HashMap::new(),
@@ -1535,6 +1571,7 @@ impl<'a> SessionRequestHost<'a> {
             text_encoder: None,
             image_encoder: None,
             image_decoder: None,
+            stage_cb: None,
             progress_cb: None,
             encode_prefetch: None,
         }
@@ -1584,11 +1621,24 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
+    pub fn with_stage_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&str) + 'a,
+    {
+        self.stage_cb = Some(Box::new(f));
+        self
+    }
+
     pub fn with_progress_cb<F>(mut self, f: F) -> Self
     where
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.progress_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
         self
     }
 
@@ -1953,9 +2003,42 @@ impl RequestHost for SessionRequestHost<'_> {
         f(&tensor)
     }
 
+    fn on_stage(&mut self, stage: &str) {
+        if let Some(cb) = self.stage_cb.as_mut() {
+            cb(stage);
+        }
+    }
+
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(step, total, message);
         }
+    }
+
+    fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
+        if self.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        if step_idx.saturating_add(1) >= total_steps {
+            return Ok(false);
+        }
+        let Some(gate) = self.yield_gate.as_ref().cloned() else {
+            return Ok(false);
+        };
+        let cancel = Arc::clone(&self.session.request_spec().cancel);
+        let yielded = gate.maybe_yield_at_step_boundary_with(
+            step_idx,
+            Some(cancel.as_ref()),
+            self.session,
+            |sess| {
+                sess.drain_ephemeral_keep_pinned();
+                Ok(0)
+            },
+            |_| Ok(()),
+        )?;
+        if self.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        Ok(yielded)
     }
 }

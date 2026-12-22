@@ -2302,6 +2302,7 @@ impl PluginHost {
                     .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
                     .is_some_and(|cfg| cfg.variant == strassen_components::vae::VaeVariant::Flux2);
                 if is_flux2_vae
+                    && plugin.uses_legacy_shared_flux2_vae()
                     && let Some(shared_flux2_vae) = run_ctx.shared_flux2_vae()
                 {
                     let policies = run_ctx.policies();

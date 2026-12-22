@@ -102,8 +102,14 @@ pub fn prepare_single_reference_rgb(
     } else {
         PadMode::Symmetric
     };
-    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode)
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    let padded = pad_rgb8(
+        &fitted,
+        (fit_w, fit_h),
+        (canvas_w, canvas_h),
+        (left, top),
+        mode,
+    )
+    .map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok(PreparedSingleReference {
         rgb8: padded,
         width: canvas_w,
@@ -133,7 +139,8 @@ pub fn prepare_multi_reference_rgb(
     let mut h = height;
     let mut buf = rgb8.to_vec();
     if u64::from(w) * u64::from(h) > FLUX3_MULTI_REFERENCE_MAX_PIXELS {
-        let scale = (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
+        let scale =
+            (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
         let nw = ((f64::from(w) * scale) as u32).max(FLUX3_PATCH_PX);
         let nh = ((f64::from(h) * scale) as u32).max(FLUX3_PATCH_PX);
         buf = resize_lanczos3_rgb8(
@@ -340,11 +347,19 @@ fn valid_added_row(row: &Value, caption: &str) -> Option<Map<String, Value>> {
     out.insert("from".into(), Value::String(origin.to_owned()));
     out.insert(
         "src_bbox".into(),
-        if src_box.is_some() { src_val.clone() } else { Value::Null },
+        if src_box.is_some() {
+            src_val.clone()
+        } else {
+            Value::Null
+        },
     );
     out.insert(
         "tgt_bbox".into(),
-        if tgt_box.is_some() { tgt_val.clone() } else { Value::Null },
+        if tgt_box.is_some() {
+            tgt_val.clone()
+        } else {
+            Value::Null
+        },
     );
     out.insert("desc".into(), Value::String(desc.to_owned()));
     Some(out)
@@ -535,9 +550,9 @@ pub fn parse_flux3_normalized_box_json(
                 "FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]"
             ));
         }
-        nums[i] = item.as_f64().ok_or_else(|| {
-            format!("FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]")
-        })?;
+        nums[i] = item
+            .as_f64()
+            .ok_or_else(|| format!("FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]"))?;
     }
     parse_flux3_normalized_box_slice(&nums, field)
 }
@@ -600,7 +615,10 @@ pub fn build_flux3_layout_rows(
         if let Some(box_xyxy) = maybe_box {
             let grid = canvas_box(*box_xyxy);
             let mut row = Map::new();
-            row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+            row.insert(
+                "id".into(),
+                Value::String(format!("obj_{}", rows.len() + 1)),
+            );
             row.insert("from".into(), Value::String(format!("ref_image_{i}")));
             row.insert("src_bbox".into(), Value::Null);
             row.insert(
@@ -618,7 +636,10 @@ pub fn build_flux3_layout_rows(
             _ => region.prompt.trim().to_owned(),
         };
         let mut row = Map::new();
-        row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+        row.insert(
+            "id".into(),
+            Value::String(format!("obj_{}", rows.len() + 1)),
+        );
         if has_pictures {
             row.insert("from".into(), Value::String("target".to_owned()));
             row.insert("src_bbox".into(), Value::Null);
@@ -683,8 +704,7 @@ pub fn resolve_flux3_klein_size(
     let ratio = f64::from(aspect_w) / f64::from(aspect_h);
     let snap = |v: f64| -> u32 {
         let clamped = v.clamp(f64::from(FLUX3_MIN_SIDE), f64::from(FLUX3_MAX_SIDE));
-        (((clamped / f64::from(GRID)).round() as u32) * GRID)
-            .clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE)
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE)
     };
     let mut w = snap((area * ratio).sqrt());
     let mut h = snap((area / ratio).sqrt());
@@ -749,4 +769,62 @@ pub fn crop_rgba8(
         out.extend_from_slice(&rgba[row_start..row_start + cw * 4]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn layout_box_parser_reconciler_and_canvas_bounds() {
+        assert_eq!(canvas_box([0.1, 0.2, 0.5, 0.8]), [200, 100, 800, 500]);
+        assert_eq!(canvas_box([0.0005, 0.0015, 0.5, 0.5]), [2, 0, 500, 500]);
+        assert_eq!(
+            parse_flux3_normalized_box_slice(&[0.5, 0.8, 0.1, 0.2], "box").unwrap(),
+            [0.1, 0.2, 0.5, 0.8]
+        );
+        assert!(parse_flux3_normalized_box_slice(&[0.5, 0.2, 0.5, 0.8], "box").is_err());
+        assert!(parse_flux3_normalized_box_slice(&[0.0, 0.0, 1.2, 0.5], "box").is_err());
+
+        let regions = parse_flux3_regions(&[
+            json!({"box": [0.5, 0.1, 0.9, 0.3], "prompt": "neon sign", "text": "CAFE"}),
+        ])
+        .unwrap();
+        let rows = build_flux3_layout_rows(&[Some([0.1, 0.3, 0.4, 0.8])], true, &regions);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["from"], "ref_image_0");
+        assert_eq!(rows[0]["tgt_bbox"], json!([300, 100, 800, 400]));
+        assert_eq!(rows[1]["desc"], "neon sign \"CAFE\"");
+
+        let finished =
+            r#"A red <obj_1> on a table [{"id":"obj_1","bbox":[100,200,400,500],"desc":"cup"}]"#;
+        assert!(is_finished_layout_caption(finished));
+        let (cap, det) = detect_layout_table(finished).unwrap();
+        assert_eq!((cap.as_str(), det.len()), ("A red <obj_1> on a table", 1));
+
+        let locked: Vec<Map<String, Value>> =
+            serde_json::from_str(r#"[{"id":"obj_1","bbox":[100,200,400,500],"desc":"orig"}]"#)
+                .unwrap();
+        let upsampler = concat!(
+            r#"A glossy <item_a> beside <obj_2> "#,
+            r#"[{"id":"item_a","bbox":[102,202,400,500],"desc":"ceramic mug"},"#,
+            r#"{"id":"obj_2","bbox":[500,600,800,900],"desc":"wooden spoon"},"#,
+            r#"{"id":"uncited","bbox":[10,10,50,50],"desc":"drop"}]"#,
+        );
+        let rec = reconcile_layout_table(upsampler, &locked);
+        assert!(rec.contains("<obj_1>") && !rec.contains("<item_a>") && rec.contains("<obj_2>"));
+        let (_, rec_rows) = detect_layout_table(&rec).unwrap();
+        assert_eq!(rec_rows.len(), 2);
+        assert_eq!(rec_rows[0]["id"], "obj_1");
+        assert_eq!(rec_rows[0]["bbox"], json!([100, 200, 400, 500]));
+        assert_eq!(rec_rows[0]["desc"], "ceramic mug");
+
+        assert_eq!(
+            reference_canvas(500, 300).unwrap(),
+            ((500, 300), (512, 304))
+        );
+        assert_eq!(resolve_flux3_klein_size(1, 1, 4.0).unwrap(), (2048, 2048));
+    }
 }

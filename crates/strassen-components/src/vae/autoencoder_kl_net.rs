@@ -8,11 +8,31 @@
 
 #![forbid(unsafe_code)]
 
-use serde::{Deserialize, Serialize};
-use strassen::author::{AuthorError, AuthorResult, Net, Value};
-use strassen::exec::{AttentionMask, AttentionParams};
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+use strassen::author::{
+    AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Net, Value,
+};
+use strassen::exec::{AttentionMask, AttentionParams, ExecError, PlanError};
+use strassen::prelude::{DType, Layout, Request, Tensor};
+use strassen_media::tiling::{
+    TileGrid2d, accumulate_tile_nchw_f32, extract_tile_nchw_f32, feather_weights_2d,
+    normalize_accumulated_nchw_f32,
+};
+use tensorfs::format::Component;
+use tensorfs::store::Checkpoint;
+
+use crate::fixture::convert_bytes_to_f32;
 use crate::vae::autoencoder_kl::VaeConfig;
+
+fn default_bn_eps() -> f32 {
+    1e-4
+}
+
+fn default_patch_size() -> usize {
+    1
+}
 
 /// Structural hyperparameters for stateless [`Net`] `AutoencoderKL` encode / decode graphs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +54,15 @@ pub struct AutoencoderKlConfig {
     /// When `true`, encode applies `(mean - shift_factor) * scaling_factor` and decode applies
     /// `latent / scaling_factor + shift_factor` (no-op when `scaling_factor == 1.0 && shift_factor == 0.0`).
     pub apply_scaling: bool,
+    /// Whether this VAE normalizes patchified latents via `bn.running_{mean,var}` (`AutoencoderKLFlux2`).
+    #[serde(default)]
+    pub has_batch_norm: bool,
+    /// Epsilon used with `bn.running_var` (`1e-4` for `AutoencoderKLFlux2`).
+    #[serde(default = "default_bn_eps")]
+    pub batch_norm_eps: f32,
+    /// Spatial patchification factor (`2` for `AutoencoderKLFlux2`, `1` for SDXL / FLUX.1).
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
 }
 
 impl AutoencoderKlConfig {
@@ -53,6 +82,9 @@ impl AutoencoderKlConfig {
             has_quant_conv: true,
             has_post_quant_conv: true,
             apply_scaling: true,
+            has_batch_norm: false,
+            batch_norm_eps: 1e-4,
+            patch_size: 1,
         }
     }
 
@@ -69,7 +101,7 @@ impl AutoencoderKlConfig {
         }
     }
 
-    /// FLUX.2 / FLUX.3 Klein / FIBO-2 / Ideogram 4.6 `AutoencoderKLFlux2` (`z = 32`, identity scale).
+    /// FLUX.2 / FLUX.3 Klein / FIBO-2 / Ideogram 4.6 `AutoencoderKLFlux2` (`z = 32`, 2×2 patch + BN).
     pub fn flux2() -> Self {
         Self {
             latent_channels: 32,
@@ -77,8 +109,33 @@ impl AutoencoderKlConfig {
             shift_factor: 0.0,
             has_quant_conv: true,
             has_post_quant_conv: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
             ..Self::sdxl()
         }
+    }
+
+    /// Infer [`AutoencoderKlConfig`] directly from a `cozytensors/1` `"vae"` [`Component`].
+    pub fn from_component(component: &Component) -> AuthorResult<Self> {
+        let vae_cfg = VaeConfig::from_component(component).map_err(|e| AuthorError::InvalidOp {
+            op: "AutoencoderKlConfig::from_component".into(),
+            detail: e.to_string(),
+        })?;
+        Ok(Self::from(&vae_cfg))
+    }
+
+    #[inline]
+    pub fn packed_latent_channels(&self) -> usize {
+        self.latent_channels
+            .saturating_mul(self.patch_size)
+            .saturating_mul(self.patch_size)
+    }
+
+    /// Pixels per packed latent token (`spatial_scale_factor * patch_size`; `16` for FLUX.2/FLUX.3).
+    #[inline]
+    pub fn patch_px(&self) -> u32 {
+        (self.spatial_scale_factor().saturating_mul(self.patch_size)) as u32
     }
 
     pub fn flux_3_klein() -> Self {
@@ -130,6 +187,9 @@ impl AutoencoderKlConfig {
             || self.out_channels == 0
             || self.layers_per_block == 0
             || self.norm_num_groups == 0
+            || self.patch_size == 0
+            || !self.batch_norm_eps.is_finite()
+            || self.batch_norm_eps < 0.0
             || self.block_out_channels.is_empty()
             || dec_ch.is_empty()
             || !self.scaling_factor.is_finite()
@@ -169,8 +229,80 @@ impl From<&VaeConfig> for AutoencoderKlConfig {
             has_quant_conv: v.has_quant_conv,
             has_post_quant_conv: v.has_post_quant_conv,
             apply_scaling: true,
+            has_batch_norm: v.has_batch_norm,
+            batch_norm_eps: v.batch_norm_eps,
+            patch_size: v.patch_size.max(1),
         }
     }
+}
+
+/// Mount a `cozytensors/1` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
+/// `store` under `slot` in BF16, plus F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm
+/// parameters when `bn.running_mean` & `bn.running_var` are present.
+pub fn mount_autoencoder_kl_slot(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+) -> AuthorResult<AutoencoderKlConfig> {
+    let comp = checkpoint
+        .component(component)
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "mount_autoencoder_kl_slot".into(),
+            detail: format!("checkpoint missing '{component}' component: {e}"),
+        })?;
+    let cfg = AutoencoderKlConfig::from_component(comp)?;
+    store.mount(
+        CheckpointMount::new(slot, Arc::clone(&checkpoint), component)
+            .with_target_dtype(DType::Bf16),
+    )?;
+    if cfg.has_batch_norm {
+        let packed = cfg.packed_latent_channels();
+        let read_bn = |key: &str| -> AuthorResult<Option<Vec<f32>>> {
+            let Some(t) = comp.tensors.iter().find(|t| t.key == key) else {
+                return Ok(None);
+            };
+            let raw = checkpoint
+                .read(component, key)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("read {component}.{key}: {e}"),
+                })?;
+            let vals = convert_bytes_to_f32(t.dtype.name(), &raw).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("decode {component}.{key}: {e}"),
+                }
+            })?;
+            if vals.len() != packed {
+                return Err(AuthorError::InvalidShape {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("{component}.{key} len {} != packed {packed}", vals.len()),
+                });
+            }
+            Ok(Some(vals))
+        };
+        if let (Some(mean), Some(var)) = (
+            read_bn("bn.running_mean")?,
+            read_bn("bn.running_var")?,
+        ) {
+            let ones = vec![1.0_f32; packed];
+            let zeros = vec![0.0_f32; packed];
+            let stds: Vec<f32> = var
+                .iter()
+                .map(|&v| (v + cfg.batch_norm_eps).sqrt())
+                .collect();
+            store.insert_f32(slot, "bn.weight", [packed], &ones)?;
+            store.insert_f32(slot, "bn.bias", [packed], &zeros)?;
+            store.insert_f32(slot, "bn.running_mean", [packed], &mean)?;
+            store.insert_f32(slot, "bn.running_var", [packed], &var)?;
+            store.insert_f32(slot, "bn.inv.weight", [packed], &stds)?;
+            store.insert_f32(slot, "bn.inv.bias", [packed], &mean)?;
+            store.insert_f32(slot, "bn.inv.running_mean", [packed], &zeros)?;
+            store.insert_f32(slot, "bn.inv.running_var", [packed], &ones)?;
+        }
+    }
+    Ok(cfg)
 }
 
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
@@ -321,7 +453,7 @@ pub fn autoencoder_kl_decode<'g>(
                 h_s = resnet_block(&up.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
             }
             if has_up {
-                let up2x = upsample_nearest_2x(up, h_s)?;
+                let up2x = up.upsample_nearest_2x(h_s)?;
                 h_s = up
                     .sub("upsamplers.0")
                     .conv2d("conv", up2x, out_c, [3, 3], [1, 1], [1, 1])?;
@@ -333,6 +465,354 @@ pub fn autoencoder_kl_decode<'g>(
 
     cur = dec.silu(dec.group_norm("conv_norm_out", cur, cfg.norm_num_groups, cfg.norm_eps)?)?;
     dec.conv2d("conv_out", cur, cfg.out_channels, [3, 3], [1, 1], [1, 1])
+}
+
+/// Patchify `[1, z_c, rows*p, cols*p]` NCHW posterior mode latent into `[rows*cols, z_c*p*p]`
+/// tokens and apply exact F32 `AutoencoderKLFlux2` `bn` normalization when mounted.
+pub fn flux2_latent_nchw_to_tokens<'g>(
+    net: &Net<'g>,
+    latent: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let [n, z_c, h_lat, w_lat] = shape_nchw(net, latent, "flux2_latent_nchw_to_tokens")?;
+    let p = cfg.patch_size;
+    if n != 1 || z_c != cfg.latent_channels || !h_lat.is_multiple_of(p) || !w_lat.is_multiple_of(p) {
+        return Err(AuthorError::InvalidShape {
+            op: "flux2_latent_nchw_to_tokens".into(),
+            detail: format!(
+                "expected [1, {}, H_lat, W_lat] divisible by patch_size {p}, got [{n}, {z_c}, {h_lat}, {w_lat}]",
+                cfg.latent_channels
+            ),
+        });
+    }
+    let (rows, cols, packed_c) = (h_lat / p, w_lat / p, cfg.packed_latent_channels());
+    let mut grid = if p == 1 {
+        latent
+    } else {
+        let r6 = net.reshape(latent, [1, z_c, rows, p, cols, p])?;
+        let p6 = net.permute(r6, &[0, 1, 3, 5, 2, 4])?;
+        net.reshape(p6, [1, packed_c, rows, cols])?
+    };
+    if cfg.has_batch_norm
+        && net.has_weight("bn.weight")
+        && net.has_weight("bn.bias")
+        && net.has_weight("bn.running_mean")
+        && net.has_weight("bn.running_var")
+    {
+        grid = net.batch_norm_2d("bn", grid, cfg.batch_norm_eps, false)?;
+    }
+    let nhwc = net.permute(grid, &[0, 2, 3, 1])?;
+    net.reshape(nhwc, [rows * cols, packed_c])
+}
+
+/// Denormalize `[rows*cols, z_c*p*p]` FLUX.2/FLUX.3 tokens via `bn.inv` (when mounted) and
+/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW in `DType::Bf16`.
+pub fn flux2_tokens_to_latent_nchw<'g>(
+    net: &Net<'g>,
+    tokens: Value<'g>,
+    rows: usize,
+    cols: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let shape = net.shape(tokens)?;
+    let packed_c = cfg.packed_latent_channels();
+    if shape.as_slice() != [rows * cols, packed_c] || rows == 0 || cols == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "flux2_tokens_to_latent_nchw".into(),
+            detail: format!(
+                "expected [{}, {packed_c}], got {shape:?} (rows={rows}, cols={cols})",
+                rows * cols
+            ),
+        });
+    }
+    let mut grid = net.permute(net.reshape(tokens, [1, rows, cols, packed_c])?, &[0, 3, 1, 2])?;
+    if cfg.has_batch_norm
+        && net.has_weight("bn.inv.weight")
+        && net.has_weight("bn.inv.bias")
+        && net.has_weight("bn.inv.running_mean")
+        && net.has_weight("bn.inv.running_var")
+    {
+        grid = net.batch_norm_2d("bn.inv", grid, 0.0, false)?;
+    }
+    if net.dtype(grid)? != DType::Bf16 {
+        grid = net.cast(grid, DType::Bf16)?;
+    }
+    let p = cfg.patch_size;
+    if p == 1 {
+        Ok(grid)
+    } else {
+        let r6 = net.reshape(grid, [1, cfg.latent_channels, p, p, rows, cols])?;
+        let p6 = net.permute(r6, &[0, 1, 4, 2, 5, 3])?;
+        net.reshape(p6, [1, cfg.latent_channels, rows * p, cols * p])
+    }
+}
+
+/// Complete on-device `AutoencoderKLFlux2` encode (`[1, C, H, W]` -> `[rows*cols, packed_c]` tokens).
+pub fn flux2_vae_encode_tokens<'g>(
+    net: &Net<'g>,
+    rgb: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let mean = autoencoder_kl_encode(net, rgb, cfg)?;
+    flux2_latent_nchw_to_tokens(net, mean, cfg)
+}
+
+/// Complete on-device `AutoencoderKLFlux2` decode (`[rows*cols, packed_c]` tokens -> `[1, out_c, H, W]`).
+pub fn flux2_vae_decode_tokens<'g>(
+    net: &Net<'g>,
+    tokens: Value<'g>,
+    rows: usize,
+    cols: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let latent = flux2_tokens_to_latent_nchw(net, tokens, rows, cols, cfg)?;
+    autoencoder_kl_decode(net, latent, cfg)
+}
+
+fn is_oom_or_infeasible(err: &AuthorError) -> bool {
+    matches!(
+        err,
+        AuthorError::Exec(ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. })
+            | AuthorError::Plan(PlanError::InfeasibleFloor { .. })
+    )
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
+/// to feathered overlapping tiles ONLY if an extreme VRAM cap triggers OOM / infeasible floor.
+pub async fn encode_flux2_rgb_adaptive<'r>(
+    req: &mut Request<'r>,
+    rgb_nchw: HostTensor,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    cfg.validate()?;
+    let rgb_dev = req.import(rgb_nchw.clone()).await?;
+    match req
+        .compute(&rgb_dev, |ops, x| {
+            flux2_vae_encode_tokens(&ops.slot(vae_slot)?, x, cfg)
+        })
+        .await
+    {
+        Ok(tokens) => {
+            req.release(rgb_dev);
+            return Ok(tokens);
+        }
+        Err(err) if !is_oom_or_infeasible(&err) => {
+            req.release(rgb_dev);
+            return Err(err);
+        }
+        Err(_) => {
+            req.release(rgb_dev);
+        }
+    }
+
+    let shape = rgb_nchw.shape();
+    if shape.len() != 4 || shape[0] != 1 {
+        return Err(AuthorError::InvalidShape {
+            op: "encode_flux2_rgb_adaptive".into(),
+            detail: format!("expected [1, C, H, W], got {shape:?}"),
+        });
+    }
+    let (in_c, in_h, in_w) = (shape[1], shape[2], shape[3]);
+    let scale = cfg.spatial_scale_factor();
+    let (h_lat, w_lat) = (in_h / scale, in_w / scale);
+    let rgb_f32 = rgb_nchw.to_f32()?;
+    let max_lat = h_lat.max(w_lat);
+
+    let mut last_err = None;
+    for tile_lat in [128usize, 64, 32] {
+        if tile_lat >= max_lat && tile_lat > 32 {
+            continue;
+        }
+        let ov_lat = (tile_lat / 4).min(16);
+        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
+            |e| AuthorError::InvalidShape {
+                op: "encode_flux2_rgb_adaptive".into(),
+                detail: e.to_string(),
+            },
+        )?;
+        let mut acc = vec![0.0_f32; cfg.latent_channels * h_lat * w_lat];
+        let mut wsum = vec![0.0_f32; h_lat * w_lat];
+        let mut oom = false;
+        for &lat_rect in grid.tiles() {
+            let px_rect = lat_rect.scale(scale);
+            let tile_rgb = extract_tile_nchw_f32(&rgb_f32, in_c, in_h, in_w, px_rect);
+            let tile_host = HostTensor::from_f32_as(
+                &tile_rgb,
+                [1, in_c, px_rect.height, px_rect.width],
+                DType::Bf16,
+            )?
+            .with_layout(Layout::Nchw);
+            let tile_dev = req.import(tile_host).await?;
+            let enc_res = req
+                .compute(&tile_dev, |ops, x| {
+                    autoencoder_kl_encode(&ops.slot(vae_slot)?, x, cfg)
+                })
+                .await;
+            req.release(tile_dev);
+            let tile_lat_dev = match enc_res {
+                Ok(t) => t,
+                Err(err) if is_oom_or_infeasible(&err) => {
+                    last_err = Some(err);
+                    oom = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let tile_lat_f32 = req.readback(&tile_lat_dev).await?.to_f32()?;
+            req.release(tile_lat_dev);
+            let feather = feather_weights_2d(lat_rect, h_lat, w_lat, grid.overlap_y, grid.overlap_x);
+            accumulate_tile_nchw_f32(
+                &mut acc,
+                &mut wsum,
+                &tile_lat_f32,
+                cfg.latent_channels,
+                h_lat,
+                w_lat,
+                lat_rect,
+                &feather,
+            );
+        }
+        if !oom {
+            normalize_accumulated_nchw_f32(&mut acc, &wsum, cfg.latent_channels, h_lat, w_lat);
+            let lat_host =
+                HostTensor::from_f32_as(&acc, [1, cfg.latent_channels, h_lat, w_lat], DType::Bf16)?
+                    .with_layout(Layout::Nchw);
+            let lat_dev = req.import(lat_host).await?;
+            let tokens = req
+                .compute(&lat_dev, |ops, z| {
+                    flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)
+                })
+                .await;
+            req.release(lat_dev);
+            return tokens;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
+        op: "encode_flux2_rgb_adaptive".into(),
+        detail: "exhausted adaptive VAE encode tile sizes".into(),
+    }))
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`], stepping down
+/// to feathered overlapping tiles ONLY if an extreme VRAM cap triggers OOM / infeasible floor.
+pub async fn decode_flux2_tokens_adaptive<'r>(
+    req: &mut Request<'r>,
+    tokens: &Tensor<'r>,
+    rows: usize,
+    cols: usize,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<HostTensor> {
+    cfg.validate()?;
+    match req
+        .compute(tokens, |ops, z| {
+            flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+        })
+        .await
+    {
+        Ok(rgb_dev) => {
+            let host = req.readback(&rgb_dev).await;
+            req.release(rgb_dev);
+            return host;
+        }
+        Err(err) if !is_oom_or_infeasible(&err) => return Err(err),
+        Err(_) => {}
+    }
+
+    let unpatched_dev = req
+        .compute(tokens, |ops, z| {
+            flux2_tokens_to_latent_nchw(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+        })
+        .await?;
+    let unpatched_f32 = req.readback(&unpatched_dev).await?.to_f32()?;
+    req.release(unpatched_dev);
+
+    let (h_lat, w_lat) = (rows * cfg.patch_size, cols * cfg.patch_size);
+    let scale = cfg.decoder_spatial_scale_factor();
+    let (out_h, out_w) = (h_lat * scale, w_lat * scale);
+    let max_lat = h_lat.max(w_lat);
+
+    let mut last_err = None;
+    for tile_lat in [128usize, 64, 32] {
+        if tile_lat >= max_lat && tile_lat > 32 {
+            continue;
+        }
+        let ov_lat = (tile_lat / 4).min(16);
+        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
+            |e| AuthorError::InvalidShape {
+                op: "decode_flux2_tokens_adaptive".into(),
+                detail: e.to_string(),
+            },
+        )?;
+        let mut acc = vec![0.0_f32; cfg.out_channels * out_h * out_w];
+        let mut wsum = vec![0.0_f32; out_h * out_w];
+        let mut oom = false;
+        for &lat_rect in grid.tiles() {
+            let tile_z = extract_tile_nchw_f32(
+                &unpatched_f32,
+                cfg.latent_channels,
+                h_lat,
+                w_lat,
+                lat_rect,
+            );
+            let tile_host = HostTensor::from_f32_as(
+                &tile_z,
+                [1, cfg.latent_channels, lat_rect.height, lat_rect.width],
+                DType::Bf16,
+            )?
+            .with_layout(Layout::Nchw);
+            let tile_dev = req.import(tile_host).await?;
+            let dec_res = req
+                .compute(&tile_dev, |ops, z| {
+                    autoencoder_kl_decode(&ops.slot(vae_slot)?, z, cfg)
+                })
+                .await;
+            req.release(tile_dev);
+            let tile_rgb_dev = match dec_res {
+                Ok(t) => t,
+                Err(err) if is_oom_or_infeasible(&err) => {
+                    last_err = Some(err);
+                    oom = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let tile_rgb_f32 = req.readback(&tile_rgb_dev).await?.to_f32()?;
+            req.release(tile_rgb_dev);
+            let out_rect = lat_rect.scale(scale);
+            let feather = feather_weights_2d(
+                out_rect,
+                out_h,
+                out_w,
+                grid.overlap_y * scale,
+                grid.overlap_x * scale,
+            );
+            accumulate_tile_nchw_f32(
+                &mut acc,
+                &mut wsum,
+                &tile_rgb_f32,
+                cfg.out_channels,
+                out_h,
+                out_w,
+                out_rect,
+                &feather,
+            );
+        }
+        if !oom {
+            normalize_accumulated_nchw_f32(&mut acc, &wsum, cfg.out_channels, out_h, out_w);
+            return Ok(
+                HostTensor::from_f32(&acc, [1, cfg.out_channels, out_h, out_w])?
+                    .with_layout(Layout::Nchw),
+            );
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
+        op: "decode_flux2_tokens_adaptive".into(),
+        detail: "exhausted adaptive VAE decode tile sizes".into(),
+    }))
 }
 
 fn shape_nchw<'g>(net: &Net<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
@@ -350,17 +830,6 @@ fn shape_nchw<'g>(net: &Net<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize;
 fn add_scalar<'g>(net: &Net<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value<'g>> {
     let ones = net.two_sigmoid(net.scale(x, 0.0)?)?;
     net.add(x, net.scale(ones, delta)?)
-}
-
-/// Bit-exact 2× nearest-neighbor spatial upsampling on NCHW `[N, C, H, W] -> [N, C, 2*H, 2*W]`
-/// expressed purely via bindable `reshape` + `concat`.
-fn upsample_nearest_2x<'g>(net: &Net<'g>, x: Value<'g>) -> AuthorResult<Value<'g>> {
-    let [n, c, h, w] = shape_nchw(net, x, "upsample_nearest_2x")?;
-    let x_w = net.reshape(x, [n, c, h, w, 1])?;
-    let x_w2 = net.concat(&[x_w, x_w], 4)?;
-    let x_h = net.reshape(x_w2, [n, c, h, 1, w * 2])?;
-    let x_h2 = net.concat(&[x_h, x_h], 3)?;
-    net.reshape(x_h2, [n, c, h * 2, w * 2])
 }
 
 fn mid_block<'g>(
@@ -430,7 +899,6 @@ mod tests {
     use strassen::exec::{
         ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
     };
-    use strassen::{DType, Layout};
 
     fn add_wb(r: &mut MemoryWeightResolver, key: &str, w_shape: Vec<usize>, b_dim: usize) {
         r.insert_bf16("model", format!("{key}.weight"), w_shape)
@@ -522,6 +990,9 @@ mod tests {
             has_quant_conv: true,
             has_post_quant_conv: true,
             apply_scaling: true,
+            has_batch_norm: false,
+            batch_norm_eps: 1e-4,
+            patch_size: 1,
         };
         let resolver = populate_tiny_vae(&cfg);
         let budget = HardwareBudget {
