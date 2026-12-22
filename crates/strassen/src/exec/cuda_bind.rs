@@ -39,6 +39,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
+        "cublaslt_matmul_fp8" => (OpTag::Linear, BF16),
         "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
         "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear" => {
             (OpTag::Linear, DENSE)
@@ -397,7 +398,7 @@ fn check_ggml_weight(
 fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
     match kernel_id {
         "gemm_int8_mma" => Some(WeightEncoding::Int8),
-        "gemm_fp8_tma" => Some(WeightEncoding::Fp8),
+        "gemm_fp8_tma" | "cublaslt_matmul_fp8" => Some(WeightEncoding::Fp8),
         "gemm_nvfp4" => Some(WeightEncoding::NvFp4),
         _ => None,
     }
@@ -2730,6 +2731,20 @@ mod tests {
         let int8 = linear_graph(&quant_resolver(WeightEncoding::Int8, n, k), n, k);
         assert!(matches!(
             ladder_on(&int8, ExecTarget::Sm103),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+        // sm_89 (Ada RTX 4090) plans FP8 onto `cublaslt_matmul_fp8` and binds cleanly;
+        // sm_86 (Ampere, no FP8 tensor cores) refuses pre-Ready.
+        let fp8 = linear_graph(&quant_resolver(WeightEncoding::Fp8, n, k), n, k);
+        let sm89_plan = ladder_on(&fp8, ExecTarget::Sm89)
+            .expect("fp8 plans on sm_89")
+            .primary()
+            .expect("tier 0")
+            .clone();
+        assert_eq!(compute_kernel(&sm89_plan), "cublaslt_matmul_fp8");
+        bind_cuda_plan(&fp8, &sm89_plan).expect("fp8 binds on sm_89");
+        assert!(matches!(
+            ladder_on(&fp8, ExecTarget::Sm86),
             Err(PlanError::KernelSelectionRefused { .. })
         ));
     }

@@ -55,9 +55,11 @@ use strassen::exec::{
     ExecBackend, ExecError, ExecInput, ExecOutputBinding, ExecTarget, LiveBackendConfig,
     LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES, NumericDiff, OomStepDownRunner, PinnedDmaConfig,
     PlanError, ResidencyMode, ScheduleOp, SmMask, StepDownOutcome, UlyssesRankConfig,
-    VmmHandleRole, WeightByteSource, bake_int8_convrot_weight_bytes, bake_weight_bytes,
-    bind_cuda_plan, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32,
-    compile_plan_ladder_prepared, compute_lora_set_digest, digest_plan_layout,
+    VmmHandleRole, WeightByteSource, bake_fp8_rowwise_weight_bytes,
+    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, bake_weight_bytes, bind_cuda_plan,
+    checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32,
+    compile_plan_ladder_prepared, compute_lora_set_digest, decode_fp8_rowwise_packed,
+    decode_nvfp4_packed, digest_plan_layout, encode_fp8_rowwise_packed, encode_nvfp4_packed,
     partition_schedule_into_segments, with_request_cancellation,
 };
 #[cfg(feature = "cuda")]
@@ -91,6 +93,7 @@ const ALL_CASE_NAMES: &[&str] = &[
     "host_author_session_qwen_int8",
     "int8_convrot_lora_and_dora_refusal",
     "cr434_spec_matrix_1p_1q_options_tiling_transition_llm",
+    "fp8_nvfp4_lora",
 ];
 
 // ============================================================================
@@ -1449,20 +1452,53 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         )
         .map_err(|e| e.to_string())?;
 
-        // Always verify sm_89 explicitly refuses `fp8` pre-Ready (never silently skipped).
-        let sm89_refusal = compile_plan_ladder_prepared(
+        // Always verify sm_86 (Ampere, no FP8 Tensor Cores) explicitly refuses `fp8` pre-Ready,
+        // and sm_89 (Ada RTX 4090) plans onto native `cublaslt_matmul_fp8`.
+        let sm86_refusal = compile_plan_ladder_prepared(
+            &graph,
+            ExecTarget::Sm86,
+            &default_budget(256 << 20),
+            |_, _| Ok(1 << 20),
+        );
+        if !matches!(sm86_refusal, Err(PlanError::KernelSelectionRefused { .. })) {
+            return Err(format!(
+                "fp8 on sm_86 must refuse pre-Ready with KernelSelectionRefused, got {sm86_refusal:?}"
+            ));
+        }
+        let sm89_plan = compile_plan_ladder_prepared(
             &graph,
             ExecTarget::Sm89,
             &default_budget(256 << 20),
             |_, _| Ok(1 << 20),
-        );
-        if !matches!(sm89_refusal, Err(PlanError::KernelSelectionRefused { .. })) {
+        )
+        .map_err(|e| format!("fp8 on sm_89 must plan onto cublaslt_matmul_fp8: {e}"))?
+        .primary()
+        .ok_or("fp8 sm_89 empty plan")?
+        .clone();
+        let sm89_chosen = sm89_plan
+            .schedule
+            .iter()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.as_str()),
+                _ => None,
+            })
+            .ok_or("fp8 sm_89 missing compute node")?;
+        if sm89_chosen != "cublaslt_matmul_fp8" {
             return Err(format!(
-                "fp8 on sm_89 must refuse pre-Ready with KernelSelectionRefused, got {sm89_refusal:?}"
+                "fp8 on sm_89 expected cublaslt_matmul_fp8, got {sm89_chosen}"
             ));
         }
+        bind_cuda_plan(&graph, &sm89_plan).map_err(|e| format!("fp8 sm_89 bind: {e}"))?;
 
-        if is_cuda && SmMask::FP8_TMA.contains(actual_target) {
+        let fp8_supported_on_target =
+            actual_target == ExecTarget::Sm89 || SmMask::FP8_TMA.contains(actual_target);
+        let expected_fp8_kernel = if actual_target == ExecTarget::Sm89 {
+            "cublaslt_matmul_fp8"
+        } else {
+            "gemm_fp8_tma"
+        };
+
+        if is_cuda && fp8_supported_on_target {
             let mut backend = LiveExecBackend::with_config_cuda(
                 Arc::clone(engine),
                 LiveBackendConfig {
@@ -1485,8 +1521,10 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                     _ => None,
                 })
                 .ok_or("fp8 missing compute node")?;
-            if chosen != "gemm_fp8_tma" {
-                return Err(format!("fp8 expected gemm_fp8_tma, got {chosen}"));
+            if chosen != expected_fp8_kernel {
+                return Err(format!(
+                    "fp8 on {actual_target} expected {expected_fp8_kernel}, got {chosen}"
+                ));
             }
             bind_cuda_plan(&graph, &plan).map_err(|e| format!("fp8 bind: {e}"))?;
             kernels_used.insert(chosen.clone());
@@ -1576,7 +1614,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                 max_abs_diff: Some(d_cap.max_abs_diff.max(d_rep.max_abs_diff)),
                 rel_l2_error: Some(d_cap.rel_l2_error.max(d_rep.rel_l2_error)),
                 detail: format!(
-                    "cap_diff={:.5}, rep_diff={:.5}, sm89_pre_ready_refusal=verified",
+                    "cap_diff={:.5}, rep_diff={:.5}, sm86_pre_ready_refusal=verified",
                     d_cap.max_abs_diff, d_rep.max_abs_diff
                 ),
             });
@@ -1604,7 +1642,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                         max_abs_diff: None,
                         rel_l2_error: None,
                         detail: format!(
-                            "explicit pre-Ready refusal on live {actual_target} (gemm_fp8_tma requires sm90+)"
+                            "explicit pre-Ready refusal on live {actual_target} (FP8 requires sm89+)"
                         ),
                     });
                 }
@@ -1632,7 +1670,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                 expected_packed_bytes: Some(layout.bytes),
                 max_abs_diff: None,
                 rel_l2_error: None,
-                detail: "sm89_pre_ready_refusal=verified; live gemm_fp8_tma requires CUDA sm90+"
+                detail: "sm86_pre_ready_refusal=verified, sm89_cublaslt_plan=verified; live FP8 requires CUDA sm89+"
                     .to_owned(),
             });
         }
@@ -8009,6 +8047,465 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
 }
 
 // ============================================================================
+// Case 16: `fp8_nvfp4_lora` (`GEMINI-NEXT-9` §3.5)
+//   - Native on-device GPU LoRA baking for `fp8` (`lora_bake_fp8_rowwise`) AND
+//     `nvfp4` (`lora_bake_nvfp4`) via `CheckpointWeightStore::set_adapters` +
+//     `BakedWeightCache` (`gpu_bakes > 0`, `cpu_bakes == 0`, `alpha != rank`).
+//   - Live FP8 GEMM (`cublaslt_matmul_fp8` on `sm_89`, `gemm_fp8_tma` on `sm_90+`)
+//     and NVFP4 GEMM (`gemm_nvfp4` on Blackwell `sm_100+`; on-device GPU bake +
+//     explicit pre-Ready GEMM refusal verified on `sm_89`).
+//   - Independent F64 oracle parity + negative control vs unadapted base +
+//     pre-Ready GPU DoRA refusal on both `fp8` and `nvfp4`.
+// ============================================================================
+
+fn case_16_fp8_nvfp4_lora(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    let (m, n, k, rank) = (16usize, 128usize, 256usize, 4usize);
+    let alpha = 12.0_f32;
+    let strength = 0.5_f32;
+    let effective_scale = (alpha / (rank as f32)) * strength; // 1.5 (!= 1.0!)
+
+    let actual_target = if is_cuda {
+        ExecTarget::from(engine.arch())
+    } else {
+        ExecTarget::CpuRef
+    };
+
+    let w_logical = det_f32(n * k, 1601, 0.25);
+    let fp8_base = encode_fp8_rowwise_packed(&w_logical, n, k)
+        .map_err(|e| format!("encode_fp8_rowwise_packed: {e}"))?;
+    let nvfp4_base = encode_nvfp4_packed(&w_logical, n, k)
+        .map_err(|e| format!("encode_nvfp4_packed: {e}"))?;
+    let fp8_base_deq = decode_fp8_rowwise_packed(&fp8_base, n, k)
+        .map_err(|e| format!("decode_fp8_rowwise_packed: {e}"))?;
+    let nvfp4_base_deq = decode_nvfp4_packed(&nvfp4_base, n, k)
+        .map_err(|e| format!("decode_nvfp4_packed: {e}"))?;
+
+    let down = det_f32(rank * k, 1602, 0.18);
+    let up = det_f32(n * rank, 1603, 0.18);
+    let x_cap_vals = bf16_roundtrip(&det_f32(m * k, 1604, 0.45));
+    let x_rep_vals = bf16_roundtrip(&det_f32(m * k, 1605, 0.45));
+
+    // Independent F64 merged weights: dequant(base) + effective_scale * (up @ down).
+    let mut fp8_oracle_w = vec![0.0_f32; n * k];
+    let mut nvfp4_oracle_w = vec![0.0_f32; n * k];
+    for r in 0..n {
+        for c in 0..k {
+            let mut delta = 0.0_f64;
+            for ri in 0..rank {
+                delta += f64::from(up[r * rank + ri])
+                    * f64::from(effective_scale)
+                    * f64::from(down[ri * k + c]);
+            }
+            fp8_oracle_w[r * k + c] = (f64::from(fp8_base_deq[r * k + c]) + delta) as f32;
+            nvfp4_oracle_w[r * k + c] = (f64::from(nvfp4_base_deq[r * k + c]) + delta) as f32;
+        }
+    }
+
+    let delta_lora = LoraLayerDelta::new(
+        "proj",
+        n,
+        k,
+        rank,
+        alpha,
+        down.clone(),
+        up.clone(),
+        None,
+        LoraFormat::StandardLora,
+    )
+    .map_err(|e| e.to_string())?;
+    let lora_set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "quant_lora",
+        LoraFormat::StandardLora,
+        strength,
+        vec![delta_lora],
+    )));
+
+    let dora_mag: Vec<f32> = (0..n).map(|r| 1.2 + 0.01 * ((r % 13) as f32)).collect();
+    let delta_dora = LoraLayerDelta::new(
+        "proj",
+        n,
+        k,
+        rank,
+        alpha,
+        down,
+        up,
+        Some(dora_mag),
+        LoraFormat::Dora,
+    )
+    .map_err(|e| e.to_string())?;
+    let dora_set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+        "quant_dora",
+        LoraFormat::Dora,
+        strength,
+        vec![delta_dora],
+    )));
+
+    if !is_cuda {
+        let (fp8_cpu, _) =
+            bake_fp8_rowwise_weight_bytes(&lora_set, "proj", &fp8_base, n, k, None, None)
+                .map_err(|e| format!("cpu fp8 bake: {e}"))?;
+        let (nvfp4_cpu, _) =
+            bake_nvfp4_weight_bytes(&lora_set, "proj", &nvfp4_base, n, k, None, None)
+                .map_err(|e| format!("cpu nvfp4 bake: {e}"))?;
+        let d_fp8 = checked_diff_f32(
+            &decode_fp8_rowwise_packed(&fp8_cpu, n, k).map_err(|e| e.to_string())?,
+            &fp8_oracle_w,
+        )?;
+        let d_nvfp4 = checked_diff_f32(
+            &decode_nvfp4_packed(&nvfp4_cpu, n, k).map_err(|e| e.to_string())?,
+            &nvfp4_oracle_w,
+        )?;
+        return Ok(CaseReceipt {
+            name: "fp8_nvfp4_lora",
+            status: CaseStatus::Unqualified,
+            actual_dispatched_lane: "cpu_smoke_fp8_nvfp4_lora".to_owned(),
+            kernels_used: Vec::new(),
+            reference: "independent F64 dequant + (alpha/rank)*strength*B@A oracle".to_owned(),
+            result: serde_json::json!({
+                "cpu_smoke_fp8_weight_diff": diff_json(d_fp8),
+                "cpu_smoke_nvfp4_weight_diff": diff_json(d_nvfp4),
+            }),
+            peak_vram_plan_bytes: 0,
+            peak_vram_nvml_bytes: None,
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: 0,
+            allocations_since_ready: 0,
+            open_refusals: vec!["CUDA GPU required for lora_bake_fp8_rowwise / lora_bake_nvfp4".into()],
+            detail: serde_json::json!({}),
+            error: None,
+        });
+    }
+
+    let mut kernels_used = BTreeSet::new();
+    let mut peak_plan_vram = 0u64;
+    let mut total_h2d = 0u64;
+    let mut total_d2h = 0u64;
+    let mut total_captures = 0u64;
+    let mut total_replays = 0u64;
+    let mut total_compiles_after_ready = 0u64;
+    let mut max_allocs_after_ready = 0u64;
+    let mut open_refusals: Vec<String> = Vec::new();
+
+    // 16a. FP8 native GPU LoRA bake (`lora_bake_fp8_rowwise`) + live FP8 GEMM (`cublaslt_matmul_fp8` on sm_89 or `gemm_fp8_tma` on sm_90+).
+    let fp8_cache = Arc::new(BakedWeightCache::new(64 << 20));
+    let fp8_store = Arc::new(CheckpointWeightStore::new());
+    fp8_store.attach_baked_cache(Arc::clone(&fp8_cache), Some(Arc::clone(engine)));
+    fp8_store
+        .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::Fp8, fp8_base.clone())
+        .map_err(|e| e.to_string())?;
+    let fp8_digest = fp8_store
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
+        .map_err(|e| format!("fp8 set_adapters failed: {e}"))?;
+    let fp8_baked_bytes = fp8_store
+        .load_weight_bytes("model", "proj.weight")
+        .map_err(|e| format!("fp8 load baked bytes: {e}"))?;
+    let fp8_baked_deq =
+        decode_fp8_rowwise_packed(&fp8_baked_bytes, n, k).map_err(|e| e.to_string())?;
+    let fp8_weight_diff = checked_diff_f32(&fp8_baked_deq, &fp8_oracle_w)?;
+    if fp8_weight_diff.rel_l2_error > 0.06 {
+        return Err(format!(
+            "fp8 GPU LoRA baked weight mismatch vs F64 oracle: {fp8_weight_diff:?}"
+        ));
+    }
+    let fp8_stats = fp8_cache.stats();
+    if fp8_stats.gpu_bakes == 0 || fp8_stats.cpu_bakes != 0 {
+        return Err(format!(
+            "fp8 LoRA must GPU-bake via lora_bake_fp8_rowwise with 0 CPU fallbacks, got {fp8_stats:?}"
+        ));
+    }
+    kernels_used.insert("lora_bake_fp8_rowwise".to_owned());
+
+    // Verify GPU DoRA refusal + A8 state preservation on FP8.
+    let fp8_dora_refused = matches!(
+        fp8_store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set))),
+        Err(AuthorError::Exec(ExecError::Unsupported { .. }))
+    );
+    if !fp8_dora_refused || fp8_store.adapter_digest() != fp8_digest {
+        return Err(format!(
+            "fp8 GPU DoRA must refuse with ExecError::Unsupported and preserve digest (refused={fp8_dora_refused})"
+        ));
+    }
+
+    let fp8_gemm_json = if actual_target == ExecTarget::Sm89 || SmMask::FP8_TMA.contains(actual_target) {
+        let expected_kid = if actual_target == ExecTarget::Sm89 {
+            "cublaslt_matmul_fp8"
+        } else {
+            "gemm_fp8_tma"
+        };
+        let mut sess = build_author_session(
+            engine,
+            true,
+            true,
+            default_budget(256 << 20),
+            "fp8_lora",
+            160,
+            Arc::clone(&fp8_store),
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess);
+        let x_cap_ht = HostTensor::from_f32_as(&x_cap_vals, [m, k], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let x_rep_ht = HostTensor::from_f32_as(&x_rep_vals, [m, k], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let got_cap = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_single_linear_request(req, x_cap_ht, n))
+        })
+        .map_err(|e| format!("fp8 LoRA capture failed: {e}"))?;
+        let misses_at_ready = host.session().plan_cache_misses();
+        let got_rep = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_single_linear_request(req, x_rep_ht, n))
+        })
+        .map_err(|e| format!("fp8 LoRA replay failed: {e}"))?;
+        let allocs = host.session().backend().allocations_since_ready();
+        let compiles = host
+            .session()
+            .plan_cache_misses()
+            .saturating_sub(misses_at_ready);
+        let st = host.session().stats().clone();
+        if !host.executed_kernels().iter().any(|kid| kid == expected_kid) {
+            return Err(format!(
+                "fp8 LoRA on {actual_target} expected {expected_kid}, got {:?}",
+                host.executed_kernels()
+            ));
+        }
+        if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 || allocs != 0 || compiles != 0 {
+            return Err(format!(
+                "fp8 LoRA graph/post-Ready check failed: captures={} replays={} allocs={allocs} compiles={compiles}",
+                st.cuda_graph_captures, st.cuda_graph_replays
+            ));
+        }
+        for kid in host.executed_kernels() {
+            kernels_used.insert(kid.clone());
+        }
+        peak_plan_vram = peak_plan_vram.max(host.peak_plan_vram_bytes());
+        total_h2d += st.pinned_bytes_uploaded_total;
+        total_d2h += st.device_to_host_output_bytes_last_run;
+        total_captures += st.cuda_graph_captures;
+        total_replays += st.cuda_graph_replays;
+        total_compiles_after_ready += compiles;
+        max_allocs_after_ready = max_allocs_after_ready.max(allocs);
+
+        let ref_cap = linear_f64_ref(&x_cap_vals, &fp8_oracle_w, m, n, k);
+        let ref_rep = linear_f64_ref(&x_rep_vals, &fp8_oracle_w, m, n, k);
+        let ref_base = linear_f64_ref(&x_cap_vals, &fp8_base_deq, m, n, k);
+        let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+        let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+        let d_vs_base = checked_diff_f32(&got_cap, &ref_base)?;
+        if d_cap.rel_l2_error > 0.06 || d_rep.rel_l2_error > 0.06 || d_vs_base.max_abs_diff < 0.5 {
+            return Err(format!(
+                "fp8 LoRA GEMM parity failed: cap={d_cap:?} rep={d_rep:?} vs_base={d_vs_base:?}"
+            ));
+        }
+        serde_json::json!({
+            "kernel": expected_kid,
+            "gpu_bakes": fp8_stats.gpu_bakes,
+            "cpu_bakes": fp8_stats.cpu_bakes,
+            "weight_diff": diff_json(fp8_weight_diff),
+            "gemm_cap_diff": diff_json(d_cap),
+            "gemm_rep_diff": diff_json(d_rep),
+            "delta_vs_unadapted_base_max_abs": d_vs_base.max_abs_diff,
+            "dora_refused": true,
+        })
+    } else {
+        open_refusals.push(format!("FP8 GEMM unavailable on {actual_target} (bake verified on GPU)"));
+        serde_json::json!({
+            "kernel": "refused_pre_ready",
+            "gpu_bakes": fp8_stats.gpu_bakes,
+            "cpu_bakes": fp8_stats.cpu_bakes,
+            "weight_diff": diff_json(fp8_weight_diff),
+            "dora_refused": true,
+        })
+    };
+
+    // 16b. NVFP4 native GPU LoRA bake (`lora_bake_nvfp4`) + live `gemm_nvfp4` on Blackwell (`sm_100+`)
+    //      or explicit pre-Ready `gemm_nvfp4` refusal on `sm_89` (while still verifying GPU bake!).
+    let nvfp4_cache = Arc::new(BakedWeightCache::new(64 << 20));
+    let nvfp4_store = Arc::new(CheckpointWeightStore::new());
+    nvfp4_store.attach_baked_cache(Arc::clone(&nvfp4_cache), Some(Arc::clone(engine)));
+    nvfp4_store
+        .insert_bytes(
+            "model",
+            "proj.weight",
+            [n, k],
+            WeightEncoding::NvFp4,
+            nvfp4_base.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+    let nvfp4_digest = nvfp4_store
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
+        .map_err(|e| format!("nvfp4 set_adapters failed: {e}"))?;
+    let nvfp4_baked_bytes = nvfp4_store
+        .load_weight_bytes("model", "proj.weight")
+        .map_err(|e| format!("nvfp4 load baked bytes: {e}"))?;
+    let nvfp4_baked_deq =
+        decode_nvfp4_packed(&nvfp4_baked_bytes, n, k).map_err(|e| e.to_string())?;
+    let nvfp4_weight_diff = checked_diff_f32(&nvfp4_baked_deq, &nvfp4_oracle_w)?;
+    let nvfp4_base_diff = checked_diff_f32(&nvfp4_baked_deq, &nvfp4_base_deq)?;
+    if nvfp4_weight_diff.rel_l2_error > 0.25 || nvfp4_base_diff.max_abs_diff < 0.05 {
+        return Err(format!(
+            "nvfp4 GPU LoRA baked weight mismatch vs F64 oracle: diff={nvfp4_weight_diff:?} vs_base={nvfp4_base_diff:?}"
+        ));
+    }
+    let nvfp4_stats = nvfp4_cache.stats();
+    if nvfp4_stats.gpu_bakes == 0 || nvfp4_stats.cpu_bakes != 0 {
+        return Err(format!(
+            "nvfp4 LoRA must GPU-bake via lora_bake_nvfp4 with 0 CPU fallbacks, got {nvfp4_stats:?}"
+        ));
+    }
+    kernels_used.insert("lora_bake_nvfp4".to_owned());
+
+    let nvfp4_dora_refused = matches!(
+        nvfp4_store.set_adapters(AdapterOverlay::from_lora_set(dora_set)),
+        Err(AuthorError::Exec(ExecError::Unsupported { .. }))
+    );
+    if !nvfp4_dora_refused || nvfp4_store.adapter_digest() != nvfp4_digest {
+        return Err(format!(
+            "nvfp4 GPU DoRA must refuse with ExecError::Unsupported and preserve digest (refused={nvfp4_dora_refused})"
+        ));
+    }
+
+    let nvfp4_gemm_json = if SmMask::NVFP4.contains(actual_target) {
+        let mut sess = build_author_session(
+            engine,
+            true,
+            true,
+            default_budget(256 << 20),
+            "nvfp4_lora",
+            161,
+            Arc::clone(&nvfp4_store),
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess);
+        let x_cap_ht = HostTensor::from_f32_as(&x_cap_vals, [m, k], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let x_rep_ht = HostTensor::from_f32_as(&x_rep_vals, [m, k], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let got_cap = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_single_linear_request(req, x_cap_ht, n))
+        })
+        .map_err(|e| format!("nvfp4 LoRA capture failed: {e}"))?;
+        let misses_at_ready = host.session().plan_cache_misses();
+        let got_rep = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_single_linear_request(req, x_rep_ht, n))
+        })
+        .map_err(|e| format!("nvfp4 LoRA replay failed: {e}"))?;
+        let allocs = host.session().backend().allocations_since_ready();
+        let compiles = host
+            .session()
+            .plan_cache_misses()
+            .saturating_sub(misses_at_ready);
+        let st = host.session().stats().clone();
+        if !host.executed_kernels().iter().any(|kid| kid == "gemm_nvfp4") {
+            return Err(format!(
+                "nvfp4 LoRA on {actual_target} expected gemm_nvfp4, got {:?}",
+                host.executed_kernels()
+            ));
+        }
+        if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 || allocs != 0 || compiles != 0 {
+            return Err(format!(
+                "nvfp4 LoRA graph/post-Ready check failed: captures={} replays={} allocs={allocs} compiles={compiles}",
+                st.cuda_graph_captures, st.cuda_graph_replays
+            ));
+        }
+        for kid in host.executed_kernels() {
+            kernels_used.insert(kid.clone());
+        }
+        peak_plan_vram = peak_plan_vram.max(host.peak_plan_vram_bytes());
+        total_h2d += st.pinned_bytes_uploaded_total;
+        total_d2h += st.device_to_host_output_bytes_last_run;
+        total_captures += st.cuda_graph_captures;
+        total_replays += st.cuda_graph_replays;
+        total_compiles_after_ready += compiles;
+        max_allocs_after_ready = max_allocs_after_ready.max(allocs);
+
+        let ref_cap = linear_f64_ref(&x_cap_vals, &nvfp4_baked_deq, m, n, k);
+        let ref_rep = linear_f64_ref(&x_rep_vals, &nvfp4_baked_deq, m, n, k);
+        let ref_log = linear_f64_ref(&x_cap_vals, &nvfp4_oracle_w, m, n, k);
+        let ref_base = linear_f64_ref(&x_cap_vals, &nvfp4_base_deq, m, n, k);
+        let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+        let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+        let d_log = checked_diff_f32(&got_cap, &ref_log)?;
+        let d_vs_base = checked_diff_f32(&got_cap, &ref_base)?;
+        if d_cap.rel_l2_error > 0.20 || d_rep.rel_l2_error > 0.20 || d_vs_base.max_abs_diff < 0.5 {
+            return Err(format!(
+                "nvfp4 LoRA GEMM parity failed: cap={d_cap:?} rep={d_rep:?} log={d_log:?} vs_base={d_vs_base:?}"
+            ));
+        }
+        serde_json::json!({
+            "kernel": "gemm_nvfp4",
+            "gpu_bakes": nvfp4_stats.gpu_bakes,
+            "cpu_bakes": nvfp4_stats.cpu_bakes,
+            "weight_diff": diff_json(nvfp4_weight_diff),
+            "gemm_cap_diff_vs_baked_deq": diff_json(d_cap),
+            "gemm_rep_diff_vs_baked_deq": diff_json(d_rep),
+            "gemm_cap_diff_vs_logical_f64": diff_json(d_log),
+            "delta_vs_unadapted_base_max_abs": d_vs_base.max_abs_diff,
+            "dora_refused": true,
+        })
+    } else {
+        // Pre-Blackwell GPU: verify `gemm_nvfp4` refuses honestly pre-Ready while `lora_bake_nvfp4` ran on GPU!
+        let nvfp4_graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            nvfp4_store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut backend = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+        backend.bind_weight_source(Arc::clone(&nvfp4_store));
+        if !matches!(
+            compile_plan_for(&nvfp4_graph, &backend, &default_budget(256 << 20)),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ) {
+            return Err(format!(
+                "nvfp4 GEMM must refuse pre-Ready on non-Blackwell target {actual_target}"
+            ));
+        }
+        open_refusals.push(format!(
+            "gemm_nvfp4 explicitly refused pre-Ready on {actual_target} (requires Blackwell sm_100+); lora_bake_nvfp4 GPU bake verified"
+        ));
+        serde_json::json!({
+            "kernel": "refused_pre_ready",
+            "gpu_bakes": nvfp4_stats.gpu_bakes,
+            "cpu_bakes": nvfp4_stats.cpu_bakes,
+            "weight_diff": diff_json(nvfp4_weight_diff),
+            "delta_vs_base_weight_max_abs": nvfp4_base_diff.max_abs_diff,
+            "dora_refused": true,
+        })
+    };
+
+    Ok(CaseReceipt {
+        name: "fp8_nvfp4_lora",
+        status: CaseStatus::Passed,
+        actual_dispatched_lane: format!("gpu_fp8_nvfp4_lora_{actual_target}"),
+        kernels_used: kernels_used.into_iter().collect(),
+        reference: "independent F64 dequant + (alpha/rank)*strength*B@A oracle + ExecError::Unsupported GPU DoRA refusal".to_owned(),
+        result: serde_json::json!({
+            "alpha": alpha,
+            "rank": rank,
+            "strength": strength,
+            "effective_scale": effective_scale,
+            "fp8": fp8_gemm_json,
+            "nvfp4": nvfp4_gemm_json,
+        }),
+        peak_vram_plan_bytes: peak_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: total_h2d,
+        transfers_d2h_bytes: total_d2h,
+        captures: total_captures,
+        replays: total_replays,
+        compiles_after_ready: total_compiles_after_ready,
+        allocations_since_ready: max_allocs_after_ready,
+        open_refusals,
+        detail: serde_json::json!({}),
+        error: None,
+    })
+}
+
+// ============================================================================
 // Case 15: `cr434_spec_matrix_1p_1q_options_tiling_transition_llm` (`GEMINI-NEXT-8` §7.8)
 //   - `1p`: RMSNorm + linear weight H2D bit-equal eager vs replay
 //   - `options`: Request / GenerateOptions / Attn / Sampler dynamic options
@@ -9694,6 +10191,12 @@ fn main() {
         is_cuda,
         || case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(&engine, is_cuda),
     );
+    let case_16 = run_selected(
+        "fp8_nvfp4_lora",
+        &cli.selected_cases,
+        is_cuda,
+        || case_16_fp8_nvfp4_lora(&engine, is_cuda),
+    );
 
     // Drop the sole primary Arc<Engine> BEFORE Case 11 (`#5369` clean teardown & reopen) and
     // Case 12 (2-GPU NCCL clique opening fresh GPU 0 and GPU 1 contexts).
@@ -9714,6 +10217,7 @@ fn main() {
     cases.push(case_13);
     cases.push(case_14);
     cases.push(case_15);
+    cases.push(case_16);
 
     let mut summary = ReceiptSummary {
         total: cases.len(),

@@ -4121,4 +4121,95 @@ mod tests {
             raw_chunk[ALIGN as usize..ALIGN as usize + 288]
         );
     }
+
+    #[test]
+    fn checkpoint_weight_store_bakes_fp8_and_nvfp4_lora_with_cache_and_still_refuses_ggml() {
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::exec::adapter_cache::{
+            BakedWeightCache, decode_fp8_rowwise_packed, decode_nvfp4_packed,
+            encode_fp8_rowwise_packed, encode_nvfp4_packed,
+        };
+
+        let (n, k, rank) = (16usize, 64usize, 4usize);
+        let base_w: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) * 0.01)
+            .collect();
+        let down: Vec<f32> = (0..rank * k)
+            .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.015)
+            .collect();
+        let up: Vec<f32> = (0..n * rank)
+            .map(|i| (((i * 23 + 7) % 43) as f32 - 21.0) * 0.015)
+            .collect();
+
+        let fp8_base = encode_fp8_rowwise_packed(&base_w, n, k).unwrap();
+        let nvfp4_base = encode_nvfp4_packed(&base_w, n, k).unwrap();
+
+        let delta = LoraLayerDelta::new(
+            "proj",
+            n,
+            k,
+            rank,
+            8.0,
+            down,
+            up,
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let lora = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "quant_lora",
+            LoraFormat::StandardLora,
+            0.5,
+            vec![delta],
+        )));
+
+        for (enc, base_bytes) in [
+            (WeightEncoding::Fp8, fp8_base),
+            (WeightEncoding::NvFp4, nvfp4_base),
+        ] {
+            let store = CheckpointWeightStore::new();
+            let cache = Arc::new(BakedWeightCache::new(16 << 20));
+            store.attach_baked_cache(Arc::clone(&cache), None);
+            store
+                .insert_bytes("model", "proj.weight", [n, k], enc, base_bytes.clone())
+                .unwrap();
+
+            let digest = store
+                .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora)))
+                .unwrap_or_else(|e| panic!("{enc} set_adapters should succeed: {e}"));
+            assert_ne!(digest, 0);
+
+            let baked = store.load_weight_bytes("model", "proj.weight").unwrap();
+            assert_eq!(baked.len(), base_bytes.len());
+            assert_ne!(baked, base_bytes, "{enc} baked weight must differ from base");
+
+            // Decode and ensure all values remain finite.
+            let decoded = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&baked, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&baked, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(decoded.iter().all(|v| v.is_finite()));
+
+            // Clearing adapters restores exact base bytes.
+            store.clear_adapters();
+            assert_eq!(
+                store.load_weight_bytes("model", "proj.weight").unwrap(),
+                base_bytes
+            );
+        }
+
+        // GGML remains honestly refused before Ready when targeted by a LoRA.
+        let ggml_store = CheckpointWeightStore::new();
+        ggml_store
+            .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::GgmlQ8_0, vec![0u8; n * (k / 32) * 34])
+            .unwrap();
+        let err = ggml_store
+            .set_adapters(AdapterOverlay::from_lora_set(lora))
+            .expect_err("GGML LoRA must still be refused");
+        assert!(
+            err.to_string().contains("ggml_q8_0"),
+            "expected ggml refusal, got {err}"
+        );
+    }
 }

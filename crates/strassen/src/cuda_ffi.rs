@@ -4842,6 +4842,105 @@ impl CublasLt {
         )
     }
 
+    /// Pre-warm and validate the cuBLASLt FP8 (`E4M3 x E4M3 -> F32`, `TN` layout, unscaled)
+    /// matmul plan for `Y_f32[M, N] = X_fp8[M, K] @ W_fp8[N, K]^T` on Ada `sm_89+`, returning
+    /// the workspace bytes required by the chosen heuristic algorithm.
+    pub fn linear_fp8_e4m3_to_f32_plan_workspace_bytes(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        max_workspace_bytes: usize,
+    ) -> Result<u64> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(0);
+        }
+        // cuBLASLt FP8 E4M3 requires 16-byte aligned leading dimensions (`K % 16 == 0` for 1-byte
+        // E4M3 matrices, `N % 4 == 0` for 4-byte F32 output).
+        if !k.is_multiple_of(16) || !n.is_multiple_of(4) {
+            return Err(Error::Unsupported(format!(
+                "cuBLASLt FP8 E4M3->F32 requires k % 16 == 0 and n % 4 == 0 (got m={m}, n={n}, k={k})"
+            )));
+        }
+        let key = CublasLtPlanKey {
+            a_type: CublasDataType::Fp8E4M3,
+            b_type: CublasDataType::Fp8E4M3,
+            out_type: CublasDataType::F32,
+            compute_type: CublasComputeType::F32,
+            scale_type: CublasDataType::F32,
+            trans_w: true,
+            has_bias: false,
+            scale_mode: CublasLtScaleMode::None,
+            m,
+            n,
+            k,
+            x_stride: k,
+            w_stride: k,
+            y_stride: n,
+            max_workspace_bytes,
+        };
+        let plan = self.get_or_build_plan(key, None, None, None)?;
+        if !plan.supported || plan.workspace_size > max_workspace_bytes {
+            return Err(Error::Unsupported(format!(
+                "cuBLASLt has no FP8 E4M3->F32 plan for {m}x{n}x{k}"
+            )));
+        }
+        Ok(plan.workspace_size as u64)
+    }
+
+    /// Native on-device FP8 (`E4M3 x E4M3 -> F32`) row-major linear projection using cuBLASLt
+    /// FP8 Tensor Cores (`CUDA_R_8F_E4M3`, `CUBLAS_COMPUTE_32F`, unscaled):
+    /// `Y_f32[M, N] = X_fp8[M, K] @ W_fp8[N, K]^T`.
+    ///
+    /// Runs natively on Ada `sm_89` without TMA or `OUTER_VEC_32F`; callers apply per-row
+    /// `x_scale[M]` and per-column `w_scale[N]` on-device in F32 before casting to BF16/FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_e4m3_to_f32(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y_f32: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(16) || !n.is_multiple_of(4) {
+            return Err(Error::Unsupported(format!(
+                "cuBLASLt FP8 E4M3->F32 requires k % 16 == 0 and n % 4 == 0 (got m={m}, n={n}, k={k})"
+            )));
+        }
+        if !x.is_multiple_of(16) || !w.is_multiple_of(16) || !y_f32.is_multiple_of(16) {
+            return Err(Error::Kernel(
+                "cuBLASLt FP8 E4M3->F32 requires 16-byte aligned device pointers".into(),
+            ));
+        }
+        self.linear_row_major(
+            CublasDataType::Fp8E4M3,
+            CublasDataType::Fp8E4M3,
+            CublasDataType::F32,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y_f32,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
     /// Attempt row-major rowwise FP8 (`E4M3`) linear projection using cuBLASLt `OUTER_VEC_32F`
     /// scaling (`CUDA 12.9+` / `13.x`, matching PyTorch `torch._scaled_mm(..., use_fast_accum=True)`):
     /// `Y[M, N] = (X_fp8[M, K] @ W_fp8[N, K]^T) * x_scale[M] * w_scale[N] (+ bias[N])`.
@@ -5601,6 +5700,11 @@ impl CublasLt {
             max_workspace_bytes: workspace.bytes(),
         };
         let plan = self.get_or_build_plan(key, None, a_scale_ptr, b_scale_ptr)?;
+        if !plan.supported {
+            return Err(Error::Unsupported(format!(
+                "cuBLASLt has no supported plan for {m}x{n}x{k} ({a_type:?}x{b_type:?}->{out_type:?})"
+            )));
+        }
         if workspace.bytes() < plan.workspace_size {
             return Err(Error::Kernel(format!(
                 "cuBLASLt workspace too small ({} < {} bytes)",
@@ -5708,6 +5812,8 @@ impl CublasLt {
         sample_b_scale_ptr: Option<CuDevicePtr>,
     ) -> Result<CachedCublasLtPlan> {
         let is_outer_vec = matches!(key.scale_mode, CublasLtScaleMode::OuterVec32F { .. });
+        let is_fp8 = matches!(key.a_type, CublasDataType::Fp8E4M3)
+            || matches!(key.b_type, CublasDataType::Fp8E4M3);
         let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
         // SAFETY: Valid out-pointer and ABI enum codes.
         check_cublas("cublasLtMatmulDescCreate", unsafe {
@@ -5964,7 +6070,7 @@ impl CublasLt {
                     &mut returned_count,
                 )
             };
-            if (is_outer_vec && is_cublas_unsupported(status))
+            if ((is_outer_vec || is_fp8) && is_cublas_unsupported(status))
                 || (key.has_bias && status == CUBLAS_STATUS_NOT_SUPPORTED)
             {
                 plan_unsupported = true;
@@ -5993,7 +6099,7 @@ impl CublasLt {
         } else {
             None
         };
-        let requires_algo = key.has_bias || is_outer_vec;
+        let requires_algo = key.has_bias || is_outer_vec || is_fp8;
         if plan_unsupported || (requires_algo && algo.is_none()) {
             cleanup_layout(c_layout);
             cleanup_layout(b_layout);
@@ -16007,6 +16113,10 @@ impl StrassenConvVaeOps {
 
     pub fn has_mul_spatial_gate_bf16(&self) -> bool {
         self.cv().mul_spatial_gate_nchw_bf16.is_some()
+    }
+
+    pub fn has_mul_spatial_gate_f32(&self) -> bool {
+        self.cv().mul_spatial_gate_nchw_f32.is_some()
     }
 
     pub fn has_adaptive_avg_pool2d_1x1_bf16(&self) -> bool {

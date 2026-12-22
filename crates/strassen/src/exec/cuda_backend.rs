@@ -2622,7 +2622,11 @@ impl LiveExecBackend {
             let OpKind::Linear { in_features, .. } = &next_node.op else {
                 return None;
             };
-            if !matches!(next_kid.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") || *in_features != k {
+            if !matches!(
+                next_kid.as_str(),
+                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+            ) || *in_features != k
+            {
                 return None;
             }
             if let Some(ck) = common_kernel {
@@ -2937,11 +2941,15 @@ impl LiveExecBackend {
                             (&node.op, kernel_id.as_str()),
                             (
                                 OpKind::Linear { .. },
-                                "gemm_int8_mma" | "gemm_fp8_tma"
+                                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
                             )
                         );
                         if is_quant_cacheable
-                            && let OpKind::Linear { in_features, .. } = &node.op
+                            && let OpKind::Linear {
+                                in_features,
+                                out_features,
+                                ..
+                            } = &node.op
                             && let Some((x_ptr, x_len)) = slice_range(&resolved_inputs[0].1)
                             && let Some((out_ptr, out_len)) = slice_range(&resolved_outputs[0].1)
                             && let Ok(numel) = input_descs[0].numel()
@@ -2951,12 +2959,31 @@ impl LiveExecBackend {
                             let x_val = resolved_inputs[0].0;
                             let rows = numel / (*in_features).max(1);
                             let is_int8 = kernel_id == "gemm_int8_mma";
+                            let y_f32_range = if kernel_id == "cublaslt_matmul_fp8" {
+                                workspace_slice
+                                    .as_ref()
+                                    .and_then(|s| slice_range(s))
+                                    .and_then(|(ws_ptr, ws_len)| {
+                                        let l = cublaslt_fp8_ws_layout(
+                                            rows,
+                                            *out_features,
+                                            *in_features,
+                                        )?;
+                                        (ws_len >= l.total_bytes)
+                                            .then_some((ws_ptr + l.y_f32_off, l.y_f32_bytes))
+                                    })
+                            } else {
+                                None
+                            };
                             let hit = state.cached_quant_act.is_some_and(|c| {
                                 c.is_int8 == is_int8
                                     && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
                                     && c.m == rows
                                     && c.k == *in_features
                                     && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+                                    && y_f32_range.is_none_or(|(yp, yl)| {
+                                        !ranges_overlap(yp, yl, c.ws_ptr, c.ws_need)
+                                    })
                             });
                             if !hit {
                                 let chosen_ws = state
@@ -2982,12 +3009,18 @@ impl LiveExecBackend {
                                 });
                             }
                             if let Some(c) = state.cached_quant_act {
-                                let clobbered = resolved_outputs.iter().any(|(_, os)| {
-                                    slice_range(os).is_none_or(|(op, ol)| {
-                                        (c.x_ptr != 0 && ranges_overlap(op, ol, c.x_ptr, c.x_len))
-                                            || ranges_overlap(op, ol, c.ws_ptr, c.ws_need)
-                                    })
+                                let y_clobbered = y_f32_range.is_some_and(|(yp, yl)| {
+                                    (c.x_ptr != 0 && ranges_overlap(yp, yl, c.x_ptr, c.x_len))
+                                        || ranges_overlap(yp, yl, c.ws_ptr, c.ws_need)
                                 });
+                                let clobbered = y_clobbered
+                                    || resolved_outputs.iter().any(|(_, os)| {
+                                        slice_range(os).is_none_or(|(op, ol)| {
+                                            (c.x_ptr != 0
+                                                && ranges_overlap(op, ol, c.x_ptr, c.x_len))
+                                                || ranges_overlap(op, ol, c.ws_ptr, c.ws_need)
+                                        })
+                                    });
                                 if clobbered {
                                     state.cached_quant_act = None;
                                 }
@@ -3707,7 +3740,7 @@ fn analyze_cuda_schedule_range(
                     break;
                 }
                 if let Some((_, ck, _, _, _)) = get_compute(mid)
-                    && matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma")
+                    && matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8")
                 {
                     scratch_clean = false;
                     break;
@@ -6161,18 +6194,42 @@ impl LiveExecBackend {
                 OpKind::Linear {
                     in_features,
                     out_features,
+                    weight,
                     ..
                 },
             ) => {
                 let x = input(0, 1)?;
                 let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
-                cuda.cublas().linear_plan_workspace_bytes(
-                    x.dtype,
-                    rows,
-                    *out_features,
-                    *in_features,
-                    cuda.cublas_workspace().bytes(),
-                )
+                if weight.encoding == WeightEncoding::Fp8 {
+                    if x.dtype != DType::Bf16 {
+                        return Err(refuse(format!(
+                            "cublaslt_matmul_fp8 requires BF16 activations, got {}",
+                            x.dtype
+                        )));
+                    }
+                    cuda.cublas()
+                        .linear_fp8_e4m3_to_f32_plan_workspace_bytes(
+                            rows,
+                            *out_features,
+                            *in_features,
+                            cuda.cublas_workspace().bytes(),
+                        )
+                        .and_then(|_| {
+                            cublaslt_fp8_ws_layout(rows, *out_features, *in_features)
+                                .map(|l| l.total_bytes)
+                                .ok_or_else(|| {
+                                    Error::Config("cublaslt_matmul_fp8 workspace overflow".into())
+                                })
+                        })
+                } else {
+                    cuda.cublas().linear_plan_workspace_bytes(
+                        x.dtype,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        cuda.cublas_workspace().bytes(),
+                    )
+                }
             }
             // The arm writes the modulated input into the planned slice, then runs the cuBLASLt
             // GEMM (plan built here) with the engine workspace.
@@ -6879,6 +6936,11 @@ impl LiveExecBackend {
             let built = match kernel_id.as_str() {
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
+                "cublaslt_matmul_fp8" => {
+                    cuda.ops().has_fp8_quantize()
+                        && cuda.ops().has_mul_spatial_gate_f32()
+                        && cuda.ops().has_cast_dtype()
+                }
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
                 "cuda_backend::ggml_q8_0_linear"
                 | "cuda_backend::ggml_q4k_linear"
@@ -7023,7 +7085,10 @@ impl LiveExecBackend {
                     kernel_id,
                     ..
                 } = op
-                    && matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma")
+                    && matches!(
+                        kernel_id.as_str(),
+                        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+                    )
                     && let Some(node) = graph.node(*node_id)
                     && let OpKind::Linear { in_features, .. } = &node.op
                     && let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
@@ -7292,7 +7357,10 @@ impl LiveExecBackend {
         // Maintain activation quantization dedup cache: only `Linear`, `Reshape`, `Slice`
         // (with non-overlapping output/workspace ranges) can preserve a cached `(q, scales)` slice.
         let is_quant_act_linear = matches!(&node.op, OpKind::Linear { .. })
-            && matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma");
+            && matches!(
+                kernel_id,
+                "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+            );
         if !is_quant_act_linear {
             let preserve_kind = matches!(
                 &node.op,
@@ -7619,10 +7687,30 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e));
                 }
-                if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4") {
+                if matches!(
+                    kernel_id,
+                    "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4"
+                ) {
                     let x_val = input_slices[0].0;
                     let out_len = output_slices[0].1.len;
-                    let cached_hit = if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma") {
+                    let arena_ws = match workspace_slice {
+                        Some(s) => Some((ptr_of(s)?, s.len)),
+                        None => None,
+                    };
+                    let y_f32_range = if kernel_id == "cublaslt_matmul_fp8" {
+                        arena_ws.and_then(|(ws_ptr, ws_len)| {
+                            let l = cublaslt_fp8_ws_layout(rows, *out_features, *in_features)?;
+                            (ws_len >= l.total_bytes)
+                                .then_some((ws_ptr + l.y_f32_off, l.y_f32_bytes))
+                        })
+                    } else {
+                        None
+                    };
+                    let uses_act_quant = matches!(
+                        kernel_id,
+                        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
+                    );
+                    let cached_hit = if uses_act_quant {
                         let is_int8 = kernel_id == "gemm_int8_mma";
                         state.cached_quant_act.filter(|c| {
                             c.is_int8 == is_int8
@@ -7630,11 +7718,14 @@ impl LiveExecBackend {
                                 && c.m == rows
                                 && c.k == *in_features
                                 && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+                                && y_f32_range.is_none_or(|(yp, yl)| {
+                                    !ranges_overlap(yp, yl, c.ws_ptr, c.ws_need)
+                                })
                         })
                     } else {
                         None
                     };
-                    let scratch_ws = if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma") {
+                    let scratch_ws = if uses_act_quant {
                         act_quant_layout(rows, *in_features).and_then(|(_, need)| {
                             state
                                 .quant_act_scratch
@@ -7647,18 +7738,9 @@ impl LiveExecBackend {
                     };
                     let (ws, skip_quantize) = match cached_hit {
                         Some(c) => (Some((c.ws_ptr, c.ws_need)), true),
-                        None => (
-                            match scratch_ws {
-                                Some(s) => Some(s),
-                                None => match workspace_slice {
-                                    Some(s) => Some((ptr_of(s)?, s.len)),
-                                    None => None,
-                                },
-                            },
-                            false,
-                        ),
+                        None => (scratch_ws.or(arena_ws), false),
                     };
-                    let is_fp8 = kernel_id == "gemm_fp8_tma";
+                    let is_fp8 = matches!(kernel_id, "gemm_fp8_tma" | "cublaslt_matmul_fp8");
                     let x_end = x_ptr.saturating_add(input_slices[0].1.len);
                     let out_end = out_ptr.saturating_add(output_slices[0].1.len);
                     let mut prequantized: Option<(CuDevicePtr, CuDevicePtr)> = if skip_quantize {
@@ -7674,7 +7756,13 @@ impl LiveExecBackend {
                         && let Ok(mut guard) = state.last_act_quant.lock()
                         && let Some(cached) = *guard
                     {
-                        if cached.is_fp8 == is_fp8
+                        let y_clobbers = y_f32_range.is_some_and(|(yp, yl)| {
+                            let ye = yp.saturating_add(yl);
+                            cuda_ranges_overlap(yp, ye, cached.x_ptr, cached.x_end)
+                                || cuda_ranges_overlap(yp, ye, cached.q_ptr, cached.ws_end)
+                        });
+                        if !y_clobbers
+                            && cached.is_fp8 == is_fp8
                             && cached.x_ptr == x_ptr
                             && cached.m == rows
                             && cached.k == *in_features
@@ -7682,7 +7770,8 @@ impl LiveExecBackend {
                             && !cuda_ranges_overlap(out_ptr, out_end, cached.q_ptr, cached.ws_end)
                         {
                             prequantized = Some((cached.q_ptr, cached.scales_ptr));
-                        } else if cuda_ranges_overlap(out_ptr, out_end, cached.x_ptr, cached.x_end)
+                        } else if y_clobbers
+                            || cuda_ranges_overlap(out_ptr, out_end, cached.x_ptr, cached.x_end)
                             || cuda_ranges_overlap(out_ptr, out_end, cached.q_ptr, cached.ws_end)
                         {
                             *guard = None;
@@ -7713,6 +7802,7 @@ impl LiveExecBackend {
                         b_ptr,
                         [rows, *out_features, *in_features],
                         ws,
+                        arena_ws,
                         prequantized,
                         c_prologue.as_ref().map(|(ptr, p)| (*ptr, p)),
                         self.engine.sm_count(),
@@ -7728,7 +7818,13 @@ impl LiveExecBackend {
                         && let Ok(mut guard) = state.last_act_quant.lock()
                     {
                         let ws_end = ws_ptr.saturating_add(need);
-                        if !cuda_ranges_overlap(out_ptr, out_end, x_ptr, x_end)
+                        let y_clobbers = y_f32_range.is_some_and(|(yp, yl)| {
+                            let ye = yp.saturating_add(yl);
+                            cuda_ranges_overlap(yp, ye, x_ptr, x_end)
+                                || cuda_ranges_overlap(yp, ye, ws_ptr, ws_end)
+                        });
+                        if !y_clobbers
+                            && !cuda_ranges_overlap(out_ptr, out_end, x_ptr, x_end)
                             && !cuda_ranges_overlap(out_ptr, out_end, ws_ptr, ws_end)
                         {
                             *guard = Some(CachedActQuant {
@@ -13499,6 +13595,31 @@ fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
     Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
 }
 
+/// Workspace layout for Ada `sm_89` native `cublaslt_matmul_fp8`:
+/// `[0 .. act_end)`: quantized activation `q[m, k]` + `x_scale[m]` (`act_quant_layout`)
+/// `[y_f32_off .. total_bytes)`: F32 GEMM output `y_f32[m, n]` (256-byte aligned).
+#[cfg(feature = "cuda")]
+struct CublasLtFp8WsLayout {
+    y_f32_off: u64,
+    y_f32_bytes: u64,
+    total_bytes: u64,
+}
+
+#[cfg(feature = "cuda")]
+fn cublaslt_fp8_ws_layout(m: usize, n: usize, k: usize) -> Option<CublasLtFp8WsLayout> {
+    let (_, act_end) = act_quant_layout(m, k)?;
+    let y_f32_off = act_end.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+    let y_f32_bytes = (m as u64).checked_mul(n as u64)?.checked_mul(4)?;
+    let total_bytes = y_f32_off
+        .checked_add(y_f32_bytes)?
+        .checked_next_multiple_of(QUANT_PART_ALIGN)?;
+    Some(CublasLtFp8WsLayout {
+        y_f32_off,
+        y_f32_bytes,
+        total_bytes,
+    })
+}
+
 #[cfg(feature = "cuda")]
 struct GgmlLinearWsLayout {
     x_f32_off: u64,
@@ -13958,7 +14079,7 @@ fn dequantize_ggml_row_f32(
     }
 }
 
-/// `gemm_int8_mma`, `gemm_fp8_tma` or `gemm_nvfp4` over a weight packed per
+/// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `gemm_nvfp4` over a weight packed per
 /// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`, as the
 /// v1 `linear_int8_best` / `linear_fp8` did; the GEMM's own scratch is the engine's workspace.
 #[cfg(feature = "cuda")]
@@ -13972,6 +14093,7 @@ fn dispatch_cuda_quant_linear(
     bias: Option<CuDevicePtr>,
     [m, n, k]: [usize; 3],
     ws: Option<(CuDevicePtr, u64)>,
+    arena_ws: Option<(CuDevicePtr, u64)>,
     prequantized: Option<(CuDevicePtr, CuDevicePtr)>,
     fused_prologue: Option<(CuDevicePtr, &crate::kernels::abi::CozyInt8Prologue)>,
     sms: i32,
@@ -14068,6 +14190,47 @@ fn dispatch_cuda_quant_linear(
                 gemm_ws,
                 stream,
             )
+        }
+        "cublaslt_matmul_fp8" => {
+            if prequantized.is_none() {
+                let (qx, pro) = match fused_prologue {
+                    Some((orig_x, p)) => (orig_x, Some(p)),
+                    None => (x, None),
+                };
+                ops.fp8_quantize(qx, half, q, scales, mi, ki, pro, stream)?;
+            }
+            let ws_layout = cublaslt_fp8_ws_layout(m, n, k)
+                .ok_or_else(|| fail("cublaslt_matmul_fp8 workspace size overflows".into()))?;
+            let (arena_ptr, arena_len) = arena_ws.ok_or_else(|| {
+                fail(format!(
+                    "needs a {} B arena workspace slice, got None",
+                    ws_layout.total_bytes
+                ))
+            })?;
+            if arena_len < ws_layout.total_bytes {
+                return Err(fail(format!(
+                    "needs a {} B arena workspace slice, got {arena_len}",
+                    ws_layout.total_bytes
+                )));
+            }
+            let y_f32 = arena_ptr + ws_layout.y_f32_off;
+            // Native Ada `sm_89` FP8 Tensor Core GEMM -> F32, then exact on-device outer-vector
+            // row (`x_scale[M]`) and column (`w_scale[N]`) scaling, cast F32 -> BF16, optional bias.
+            cuda.cublas()
+                .linear_fp8_e4m3_to_f32(q, w, y_f32, m, n, k, gemm_ws, stream)?;
+            ops.mul_spatial_gate_nchw(DType::F32, y_f32, scales, y_f32, m, n, 1, stream)?;
+            ops.mul_spatial_gate_nchw(DType::F32, y_f32, w_scale, y_f32, 1, m, n, stream)?;
+            let mn = i64::try_from(
+                m.checked_mul(n)
+                    .ok_or_else(|| fail("m * n overflow in cublaslt_matmul_fp8".into()))?,
+            )
+            .map_err(|_| fail("m * n exceeds i64 in cublaslt_matmul_fp8".into()))?;
+            // src_dtype = 0 (F32), dst_dtype = 1 (BF16).
+            ops.cast_dtype(y_f32, out, mn, 0, 1, stream)?;
+            if let Some(b) = bias {
+                ops.add_bias_bf16(out, b, m as i64, ni, stream)?;
+            }
+            Ok(())
         }
         other => Err(Error::Unsupported(format!(
             "{other} is not a quantized linear kernel"
