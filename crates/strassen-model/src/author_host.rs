@@ -1693,6 +1693,7 @@ impl HostAuthorSession {
         let engine = Arc::clone(ctx.engine());
         let vram_telemetry = Arc::new(RequestVramTelemetry::new(Arc::clone(&engine)));
         let vram_cap_bytes = resolve_vram_cap(ctx);
+        let cancel_flag = Arc::clone(ctx.cancellation());
         let cancel_token = ctx.cancel_token();
         let child_dispatcher = ctx.child_dispatcher().cloned();
         let wait_permit = ctx.wait_permit().cloned();
@@ -1832,7 +1833,6 @@ impl HostAuthorSession {
                 host = host.with_wait_permit(permit);
             }
 
-            let cancel_flag = Arc::clone(ctx.cancellation());
             let out = strassen::exec::with_request_cancellation(cancel_flag, || {
                 with_request(&mut host, |req| block_on(f(req, env)))
             });
