@@ -214,6 +214,15 @@ pub enum SidecarError {
         manifest_os: u32,
     },
     #[error(
+        "sidecar manifest kernel_count mismatch for {}: expected {expected}, got {actual} (sidecar_abi_mismatch)",
+        path.display()
+    )]
+    ManifestKernelCountMismatch {
+        path: PathBuf,
+        expected: u32,
+        actual: u32,
+    },
+    #[error(
         "sidecar {} has invalid kernel manifest: {detail} (sidecar_abi_mismatch)",
         path.display()
     )]
@@ -247,6 +256,8 @@ const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
 const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 253);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 253);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
 /// [`StrassenKernelManifestEntry`] (`cr-440`, `cr-444` §9).
@@ -507,8 +518,6 @@ unsafe fn read_and_validate_manifest(
     built_os: u32,
     path: &Path,
 ) -> std::result::Result<SidecarManifest, SidecarError> {
-    const MAX_MANIFEST_KERNELS: u32 = 16_384;
-
     if ptr.is_null() {
         return Err(SidecarError::MissingManifest {
             path: path.to_path_buf(),
@@ -554,13 +563,11 @@ unsafe fn read_and_validate_manifest(
             manifest_os: raw.built_os,
         });
     }
-    if raw.kernel_count > MAX_MANIFEST_KERNELS {
-        return Err(SidecarError::InvalidManifest {
+    if raw.kernel_count != EXPECTED_MANIFEST_KERNEL_COUNT {
+        return Err(SidecarError::ManifestKernelCountMismatch {
             path: path.to_path_buf(),
-            detail: format!(
-                "kernel_count ({}) exceeds maximum supported manifest size ({MAX_MANIFEST_KERNELS})",
-                raw.kernel_count
-            ),
+            expected: EXPECTED_MANIFEST_KERNEL_COUNT,
+            actual: raw.kernel_count,
         });
     }
     if raw.active_kernel_count > raw.kernel_count {
@@ -626,7 +633,39 @@ unsafe fn read_and_validate_manifest(
             flags: entry.flags,
             max_spill_bytes: entry.max_spill_bytes,
         };
+        let Some(spec) = kernel_slot_spec(&cap.name) else {
+            return Err(SidecarError::InvalidManifest {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "manifest entry `{}` does not correspond to any declared RawKernelTable slot",
+                    cap.name
+                ),
+            });
+        };
         if cap.is_active() {
+            if !cap.supports_sm(actual_arch) {
+                return Err(SidecarError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "manifest marks `{}` active on {}, but its declared SM list ({sm_raw}) excludes {}",
+                        cap.name,
+                        actual_arch.as_str(),
+                        actual_arch.as_str()
+                    ),
+                });
+            }
+            if !spec.supports_sm(actual_arch) || !spec.supports_os_code(built_os) {
+                return Err(SidecarError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "manifest marks `{}` active on ({}, os={built_os}), outside ABI spec (sm={}, os={})",
+                        cap.name,
+                        actual_arch.as_str(),
+                        spec.sm_csv,
+                        spec.os_csv
+                    ),
+                });
+            }
             observed_active += 1;
         }
         if let Some(slot_non_null) = table.slot_is_present(&cap.name)
@@ -1476,6 +1515,46 @@ mod tests {
     static LOADED_IDENTITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn build_mock_manifest_and_slots_c(built_sm: u32, populate_slots: bool) -> (String, String, u32) {
+        let sm_str = crate::SmArch::from_sm_code(built_sm).map(crate::SmArch::as_str);
+        let mut entries = String::with_capacity(KERNEL_TABLE_SPECS.len() * 128);
+        let mut slot_inits = String::with_capacity(KERNEL_TABLE_SPECS.len() * 48);
+        let mut active_count = 0u32;
+        for (idx, spec) in KERNEL_TABLE_SPECS.iter().enumerate() {
+            let active = populate_slots
+                && sm_str.is_some_and(|sm| spec.supports_sm_str(sm))
+                && spec.supports_os_str("linux");
+            let mut flags = 0u32;
+            if active {
+                flags |= STRASSEN_MANIFEST_FLAG_ACTIVE;
+                active_count += 1;
+                slot_inits.push_str(&format!(
+                    "    kTable.slots[{idx}] = (void*)&dummy_fn;\n"
+                ));
+            } else {
+                slot_inits.push_str(&format!("    kTable.slots[{idx}] = NULL;\n"));
+            }
+            if spec.optional {
+                flags |= STRASSEN_MANIFEST_FLAG_OPTIONAL;
+            }
+            if spec.required_symbol {
+                flags |= STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL;
+            }
+            entries.push_str(&format!(
+                "    {{ {:?}, {:?}, {:?}, {:?}, {:?}, {:?}, {flags}u, {}u }},\n",
+                spec.name,
+                spec.group,
+                spec.precision,
+                spec.sm_csv,
+                spec.domain_csv,
+                spec.head_dims_csv,
+                spec.max_spill_bytes
+            ));
+        }
+        (entries, slot_inits, active_count)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     fn compile_mock_sidecar_so_ex(
         dir: &Path,
@@ -1488,23 +1567,13 @@ mod tests {
         populate_slots: bool,
         null_manifest: bool,
         manifest_schema_hash: u64,
+        manifest_kernel_count: u32,
     ) -> PathBuf {
         let src = dir.join(format!("{stem}.c"));
         let out = dir.join(filename);
         let slot_count = KERNEL_TABLE_SLOT_COUNT;
-        let fill = if populate_slots {
-            format!(
-                "for (unsigned i = 0; i < {slot_count}u; ++i) kTable.slots[i] = (void*)&dummy_fn;"
-            )
-        } else {
-            String::new()
-        };
-        let active_flag = if populate_slots {
-            STRASSEN_MANIFEST_FLAG_ACTIVE
-        } else {
-            0u32
-        };
-        let active_count = if populate_slots { 2u32 } else { 0u32 };
+        let (entries_c, fill, active_count) =
+            build_mock_manifest_and_slots_c(built_sm, populate_slots);
         let manifest_init = if null_manifest {
             "NULL"
         } else {
@@ -1544,8 +1613,7 @@ typedef struct {{\n\
     void* slots[{slot_count}];\n\
 }} FakeKernelTable;\n\
 static const FakeManifestEntry kEntries[] = {{\n\
-    {{ \"rms_norm_bf16\", \"elementwise\", \"ieee\", \"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121\", \"bf16\", \"\", {req_flags}u, 0u }},\n\
-    {{ \"attention_forward\", \"attn_sol\", \"ieee\", \"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121\", \"\", \"64,128,256\", {active_flag}u, 0u }},\n\
+{entries_c}\
 }};\n\
 static const FakeManifest kManifest = {{\n\
     {abi_version}u,\n\
@@ -1553,7 +1621,7 @@ static const FakeManifest kManifest = {{\n\
     0x{manifest_schema_hash:016x}ULL,\n\
     {built_sm}u,\n\
     {os_code}u,\n\
-    2u,\n\
+    {manifest_kernel_count}u,\n\
     {active_count}u,\n\
     kEntries,\n\
 }};\n\
@@ -1563,10 +1631,9 @@ __attribute__((constructor)) static void init_table(void) {{\n\
     kTable.abi_version = {abi_version}u; kTable.struct_size = {struct_size}u;\n\
     kTable.schema_hash = 0x{schema_hash:016x}ULL; kTable.built_sm = {built_sm}u; kTable.built_os = {os_code}u;\n\
     kTable.manifest = {manifest_init};\n\
-    {fill}\n\
+{fill}\
 }}\n\
 __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
-            req_flags = active_flag | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
             os_code = SIDECAR_TARGET_OS_LINUX,
         );
         std::fs::write(&src, code).expect("write mock sidecar C source");
@@ -1603,6 +1670,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             populate_slots,
             false,
             schema_hash,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         )
     }
 
@@ -1716,6 +1784,27 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(missing_sm103.contains(&"rms_norm_adaln_quantize_int8"));
         assert!(!missing_sm103.contains(&"ck_block_sparse_attention_int8_mma"));
         assert!(!missing_sm103.contains(&"ck_block_sparse_attention_workspace_bytes"));
+        assert!(!missing_sm103.contains(&"attention_int8_mma"));
+        assert!(missing_sm103.contains(&"gemm_nvfp4"));
+        assert!(missing_sm103.contains(&"gemm_nvfp4_tcgen05"));
+
+        let missing_sm89 = empty
+            .validate_required_slots(Some(crate::SmArch::Sm89), false)
+            .unwrap_err();
+        assert!(!missing_sm89.contains(&"gemm_nvfp4"));
+        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05"));
+        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_available"));
+        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_swizzle_scales"));
+        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_swizzled_scale_bytes"));
+        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_workspace_bytes"));
+
+        let missing_sm100 = empty
+            .validate_required_slots(Some(crate::SmArch::Sm100), false)
+            .unwrap_err();
+        assert!(missing_sm100.contains(&"gemm_nvfp4"));
+        assert!(missing_sm100.contains(&"gemm_nvfp4_tcgen05"));
+        assert!(!missing_slots.contains(&"gemm_nvfp4_tcgen05"));
+        assert!(missing_slots.contains(&"gemm_nvfp4"));
 
         assert_eq!(
             expected_arch_from_sidecar_filename(Path::new("/opt/libstrassen_kernels_sm89.so")),
@@ -1745,12 +1834,12 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn validate_and_load_kernel_table_discovers_capabilities_and_rejects_mismatches() {
         unsafe extern "C" fn mock_slot() {}
 
-        let make_populated_table = |built_sm: u32,
-                                    built_os: u32,
-                                    manifest: *const StrassenKernelManifest|
+        let make_table_for_arch = |arch: crate::SmArch,
+                                   built_os: u32,
+                                   manifest: *const StrassenKernelManifest|
          -> RawKernelTable {
             let mut table = RawKernelTable::empty();
-            table.built_sm = built_sm;
+            table.built_sm = arch.sm_code();
             table.built_os = built_os;
             table.manifest = manifest;
             let header_bytes = 24 + size_of::<*const StrassenKernelManifest>();
@@ -1760,53 +1849,65 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             );
             let dummy = mock_slot as *const c_void;
             // SAFETY: `RawKernelTable` is `#[repr(C)]` and every field after `manifest`
-            // (`header_bytes`) is an `Option<unsafe extern "C" fn(...)>` with pointer layout;
-            // these sentinel pointers are strictly inspected for nullness and never invoked.
+            // (`header_bytes`) is an `Option<unsafe extern "C" fn(...)>` with pointer layout in
+            // exact `KERNEL_TABLE_SPECS` slot order; sentinel pointers are strictly inspected
+            // for nullness and never invoked.
             unsafe {
                 let slots = std::ptr::addr_of_mut!(table)
                     .cast::<u8>()
                     .add(header_bytes)
                     .cast::<*const c_void>();
-                for i in 0..KERNEL_TABLE_SLOT_COUNT {
-                    slots.add(i).write(dummy);
+                for (i, spec) in KERNEL_TABLE_SPECS.iter().enumerate() {
+                    let active = spec.supports_sm(arch) && spec.supports_os_code(built_os);
+                    slots
+                        .add(i)
+                        .write(if active { dummy } else { std::ptr::null() });
                 }
             }
             table
         };
 
         let path = Path::new("/mock/libstrassen_kernels_sm89.so");
-        let entries = [
-            StrassenKernelManifestEntry {
-                name: c"rms_norm_bf16".as_ptr(),
-                group: c"elementwise".as_ptr(),
-                precision: c"ieee".as_ptr(),
-                sm: c"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121".as_ptr(),
-                domain: c"bf16".as_ptr(),
-                head_dims: c"".as_ptr(),
-                flags: STRASSEN_MANIFEST_FLAG_ACTIVE | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
-                max_spill_bytes: 0,
-            },
-            StrassenKernelManifestEntry {
-                name: c"attention_forward".as_ptr(),
-                group: c"attn_sol".as_ptr(),
-                precision: c"ieee".as_ptr(),
-                sm: c"sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121".as_ptr(),
-                domain: c"".as_ptr(),
-                head_dims: c"64,128,256".as_ptr(),
-                flags: STRASSEN_MANIFEST_FLAG_ACTIVE,
-                max_spill_bytes: 0,
-            },
-            StrassenKernelManifestEntry {
-                name: c"gemm_int8_tma".as_ptr(),
-                group: c"quant".as_ptr(),
-                precision: c"cutlass".as_ptr(),
-                sm: c"sm90,sm100".as_ptr(),
-                domain: c"int8".as_ptr(),
-                head_dims: c"".as_ptr(),
-                flags: STRASSEN_MANIFEST_FLAG_OPTIONAL | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
-                max_spill_bytes: 0,
-            },
-        ];
+        let mut strings: Vec<std::ffi::CString> =
+            Vec::with_capacity(KERNEL_TABLE_SPECS.len() * 6);
+        for spec in KERNEL_TABLE_SPECS {
+            strings.push(std::ffi::CString::new(spec.name).unwrap());
+            strings.push(std::ffi::CString::new(spec.group).unwrap());
+            strings.push(std::ffi::CString::new(spec.precision).unwrap());
+            strings.push(std::ffi::CString::new(spec.sm_csv).unwrap());
+            strings.push(std::ffi::CString::new(spec.domain_csv).unwrap());
+            strings.push(std::ffi::CString::new(spec.head_dims_csv).unwrap());
+        }
+        let mut entries = Vec::with_capacity(KERNEL_TABLE_SPECS.len());
+        let mut active_count = 0u32;
+        for (idx, spec) in KERNEL_TABLE_SPECS.iter().enumerate() {
+            let active = spec.supports_sm(crate::SmArch::Sm89)
+                && spec.supports_os_code(SIDECAR_TARGET_OS_LINUX);
+            let mut flags = 0u32;
+            if active {
+                flags |= STRASSEN_MANIFEST_FLAG_ACTIVE;
+                active_count += 1;
+            }
+            if spec.optional {
+                flags |= STRASSEN_MANIFEST_FLAG_OPTIONAL;
+            }
+            if spec.required_symbol {
+                flags |= STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL;
+            }
+            let base = idx * 6;
+            entries.push(StrassenKernelManifestEntry {
+                name: strings[base].as_ptr(),
+                group: strings[base + 1].as_ptr(),
+                precision: strings[base + 2].as_ptr(),
+                sm: strings[base + 3].as_ptr(),
+                domain: strings[base + 4].as_ptr(),
+                head_dims: strings[base + 5].as_ptr(),
+                flags,
+                max_spill_bytes: spec.max_spill_bytes,
+            });
+        }
+        assert_eq!(entries.len(), EXPECTED_MANIFEST_KERNEL_COUNT as usize);
+
         let manifest = StrassenKernelManifest {
             abi_version: SIDECAR_ABI_VERSION,
             struct_size: size_of::<StrassenKernelManifest>() as u32,
@@ -1814,14 +1915,14 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             built_sm: 89,
             built_os: SIDECAR_TARGET_OS_LINUX,
             kernel_count: entries.len() as u32,
-            active_kernel_count: 2,
+            active_kernel_count: active_count,
             kernels: entries.as_ptr(),
         };
 
-        // 1. Valid in-memory versioned table with optional `gemm_int8_tma` absent on sm89:
-        let mut valid_table = make_populated_table(89, SIDECAR_TARGET_OS_LINUX, &manifest);
-        valid_table.gemm_int8_tma = None;
-        // SAFETY: `valid_table`, `manifest`, and `entries` live on the stack for this call.
+        // 1. Valid in-memory sm89 table with all 253 manifest entries and sm100+ NVFP4 inactive:
+        let valid_table =
+            make_table_for_arch(crate::SmArch::Sm89, SIDECAR_TARGET_OS_LINUX, &manifest);
+        // SAFETY: `valid_table`, `manifest`, `entries`, and `strings` stay alive for this call.
         let (_loaded_table, arch, discovered) = unsafe {
             validate_and_load_kernel_table(&valid_table, path, Some(crate::SmArch::Sm89), false)
         }
@@ -1831,12 +1932,30 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert_eq!(discovered.schema_hash, SIDECAR_SCHEMA_HASH);
         assert_eq!(discovered.built_sm, crate::SmArch::Sm89);
         assert_eq!(discovered.built_os, SIDECAR_TARGET_OS_LINUX);
-        assert_eq!(discovered.kernel_count, 3);
-        assert_eq!(discovered.active_kernel_count, 2);
-        assert_eq!(discovered.active_kernels().count(), 2);
+        assert_eq!(discovered.kernel_count, EXPECTED_MANIFEST_KERNEL_COUNT);
+        assert_eq!(discovered.active_kernel_count, active_count);
+        assert_eq!(discovered.active_kernels().count(), active_count as usize);
         assert!(discovered.is_kernel_active("rms_norm_bf16"));
         assert!(discovered.is_kernel_active("attention_forward"));
         assert!(!discovered.is_kernel_active("gemm_int8_tma"));
+        for nvfp4_sym in [
+            "gemm_nvfp4",
+            "gemm_nvfp4_tcgen05",
+            "gemm_nvfp4_tcgen05_available",
+            "gemm_nvfp4_tcgen05_swizzle_scales",
+            "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
+            "gemm_nvfp4_tcgen05_workspace_bytes",
+        ] {
+            let cap = discovered
+                .kernel(nvfp4_sym)
+                .unwrap_or_else(|| panic!("{nvfp4_sym} must appear in manifest"));
+            assert!(
+                !cap.is_active(),
+                "sm89 manifest must mark sm100+ NVFP4 kernel `{nvfp4_sym}` inactive"
+            );
+            assert!(!cap.supports_sm(crate::SmArch::Sm89));
+            assert!(cap.supports_sm(crate::SmArch::Sm100));
+        }
         let attn = discovered
             .kernel("attention_forward")
             .expect("attention_forward manifest entry");
@@ -1938,7 +2057,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             }
         );
 
-        // 7. Mismatched manifest schema_hash / abi_version / struct_size / target
+        // 7. Mismatched manifest schema_hash / abi_version / struct_size / target / kernel_count
         let mut bad_manifest = manifest;
         bad_manifest.schema_hash ^= 0xdead;
         let mut bad_manifest_table = valid_table;
@@ -2034,8 +2153,44 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             }
         );
 
+        for wrong_count in [0u32, 3u32, EXPECTED_MANIFEST_KERNEL_COUNT - 1, EXPECTED_MANIFEST_KERNEL_COUNT + 1] {
+            let mut bad_manifest_count = manifest;
+            bad_manifest_count.kernel_count = wrong_count;
+            bad_manifest_table.manifest = &bad_manifest_count;
+            // SAFETY: `bad_manifest_table` and `bad_manifest_count` live on the stack;
+            // `read_and_validate_manifest` rejects `kernel_count != 253` before reading `kernels`.
+            let err = unsafe {
+                validate_and_load_kernel_table(
+                    &bad_manifest_table,
+                    path,
+                    Some(crate::SmArch::Sm89),
+                    false,
+                )
+            }
+            .err()
+            .expect("wrong manifest kernel_count must be rejected");
+            assert_eq!(
+                err,
+                SidecarError::ManifestKernelCountMismatch {
+                    path: path.to_path_buf(),
+                    expected: EXPECTED_MANIFEST_KERNEL_COUNT,
+                    actual: wrong_count,
+                }
+            );
+        }
+
         // 8. Manifest/slot disagreement (`gemm_int8_tma` slot non-null while manifest marks inactive)
-        let slot_disagree = make_populated_table(89, SIDECAR_TARGET_OS_LINUX, &manifest);
+        let mut slot_disagree = valid_table;
+        let tma_offset = std::mem::offset_of!(RawKernelTable, gemm_int8_tma);
+        // SAFETY: Writing a sentinel function pointer into `RawKernelTable::gemm_int8_tma`
+        // strictly to test nullness disagreement (never invoked).
+        unsafe {
+            std::ptr::addr_of_mut!(slot_disagree)
+                .cast::<u8>()
+                .add(tma_offset)
+                .cast::<*const c_void>()
+                .write(mock_slot as *const c_void);
+        }
         // SAFETY: `slot_disagree` and `manifest` live on the stack.
         let err = unsafe {
             validate_and_load_kernel_table(&slot_disagree, path, Some(crate::SmArch::Sm89), false)
@@ -2045,6 +2200,47 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(
             matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_int8_tma")),
             "expected InvalidManifest mentioning gemm_int8_tma, got: {err:?}"
+        );
+
+        // 9. sm89 sidecar marking sm100+ NVFP4 kernel (`gemm_nvfp4`) as active MUST be rejected
+        //    even if its RawKernelTable slot is also non-null.
+        let mut nvfp4_bad_entries = entries.clone();
+        let nvfp4_idx = KERNEL_TABLE_SPECS
+            .iter()
+            .position(|s| s.name == "gemm_nvfp4")
+            .expect("gemm_nvfp4 slot index");
+        nvfp4_bad_entries[nvfp4_idx].flags |= STRASSEN_MANIFEST_FLAG_ACTIVE;
+        let nvfp4_bad_manifest = StrassenKernelManifest {
+            active_kernel_count: active_count + 1,
+            kernels: nvfp4_bad_entries.as_ptr(),
+            ..manifest
+        };
+        let mut nvfp4_bad_table = valid_table;
+        nvfp4_bad_table.manifest = &nvfp4_bad_manifest;
+        let nvfp4_offset = std::mem::offset_of!(RawKernelTable, gemm_nvfp4);
+        // SAFETY: Writing a sentinel function pointer into `RawKernelTable::gemm_nvfp4`
+        // strictly to test sm89/NVFP4 active rejection (never invoked).
+        unsafe {
+            std::ptr::addr_of_mut!(nvfp4_bad_table)
+                .cast::<u8>()
+                .add(nvfp4_offset)
+                .cast::<*const c_void>()
+                .write(mock_slot as *const c_void);
+        }
+        // SAFETY: `nvfp4_bad_table`, `nvfp4_bad_manifest`, and `nvfp4_bad_entries` stay alive.
+        let err = unsafe {
+            validate_and_load_kernel_table(
+                &nvfp4_bad_table,
+                path,
+                Some(crate::SmArch::Sm89),
+                false,
+            )
+        }
+        .err()
+        .expect("sm89 manifest reporting sm100+ gemm_nvfp4 active must be rejected");
+        assert!(
+            matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_nvfp4") && detail.contains("sm89")),
+            "expected InvalidManifest rejecting active gemm_nvfp4 on sm89, got: {err:?}"
         );
     }
 
@@ -2085,15 +2281,29 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             .expect("probe_sidecar_abi must discover runtime manifest");
         assert_eq!(probed.manifest.built_sm, crate::SmArch::Sm89);
         assert_eq!(probed.manifest.schema_hash, SIDECAR_SCHEMA_HASH);
-        assert_eq!(probed.manifest.kernel_count, 2);
-        assert_eq!(probed.manifest.active_kernel_count, 2);
+        assert_eq!(probed.manifest.kernel_count, EXPECTED_MANIFEST_KERNEL_COUNT);
+        assert!(probed.manifest.active_kernel_count < EXPECTED_MANIFEST_KERNEL_COUNT);
         assert!(probed.manifest.is_kernel_active("rms_norm_bf16"));
         assert!(probed.manifest.is_kernel_active("attention_forward"));
+        for nvfp4_sym in [
+            "gemm_nvfp4",
+            "gemm_nvfp4_tcgen05",
+            "gemm_nvfp4_tcgen05_available",
+            "gemm_nvfp4_tcgen05_swizzle_scales",
+            "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
+            "gemm_nvfp4_tcgen05_workspace_bytes",
+        ] {
+            assert!(
+                !probed.manifest.is_kernel_active(nvfp4_sym),
+                "sm89 dlopen manifest must report {nvfp4_sym} inactive"
+            );
+        }
 
         let bundle = KernelSidecarBundle::load_for_arch(&valid_so, Some(crate::SmArch::Sm89))
             .expect("KernelSidecarBundle::load_for_arch must succeed");
         assert_eq!(bundle.manifest(), &probed.manifest);
         assert!(bundle.manifest_has_active_kernel("rms_norm_bf16"));
+        assert!(!bundle.manifest_has_active_kernel("gemm_nvfp4"));
         assert_eq!(
             bundle
                 .manifest()
@@ -2104,8 +2314,8 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         );
         drop(bundle);
 
-        // 2. Mismatched schema_hash, abi_version, struct_size, null manifest, and manifest hash
-        //    all fail closed with exact typed `SidecarError` variants through `load_raw_kernel_table`.
+        // 2. Mismatched schema_hash, abi_version, struct_size, null manifest, manifest hash, and
+        //    wrong kernel_count all fail closed with exact typed `SidecarError` variants.
         let bad_hash_so = compile_mock_sidecar_so_ex(
             dir.path(),
             "manifest_bad_hash",
@@ -2117,6 +2327,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             true,
             false,
             SIDECAR_SCHEMA_HASH ^ 0x55,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         // SAFETY: Opening compiled test shared object.
         let lib = unsafe { Library::new(&bad_hash_so) }.expect("dlopen bad_hash.so");
@@ -2144,6 +2355,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             true,
             false,
             SIDECAR_SCHEMA_HASH,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         // SAFETY: Opening compiled test shared object.
         let lib = unsafe { Library::new(&bad_ver_so) }.expect("dlopen bad_ver.so");
@@ -2171,6 +2383,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             true,
             false,
             SIDECAR_SCHEMA_HASH,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         // SAFETY: Opening compiled test shared object.
         let lib = unsafe { Library::new(&bad_size_so) }.expect("dlopen bad_size.so");
@@ -2198,6 +2411,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             true,
             true,
             SIDECAR_SCHEMA_HASH,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         // SAFETY: Opening compiled test shared object.
         let lib = unsafe { Library::new(&null_manifest_so) }.expect("dlopen null_manifest.so");
@@ -2223,6 +2437,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             true,
             false,
             SIDECAR_SCHEMA_HASH ^ 0xaa,
+            EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         // SAFETY: Opening compiled test shared object.
         let lib = unsafe { Library::new(&bad_manifest_hash_so) }.expect("dlopen bad_mhash.so");
@@ -2235,6 +2450,34 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
                 path: bad_manifest_hash_so,
                 expected: SIDECAR_SCHEMA_HASH,
                 actual: SIDECAR_SCHEMA_HASH ^ 0xaa,
+            }
+        );
+        drop(lib);
+
+        let bad_count_so = compile_mock_sidecar_so_ex(
+            dir.path(),
+            "manifest_bad_count",
+            "bad_count.so",
+            SIDECAR_ABI_VERSION,
+            size_of::<RawKernelTable>(),
+            89,
+            SIDECAR_SCHEMA_HASH,
+            true,
+            false,
+            SIDECAR_SCHEMA_HASH,
+            EXPECTED_MANIFEST_KERNEL_COUNT - 1,
+        );
+        // SAFETY: Opening compiled test shared object.
+        let lib = unsafe { Library::new(&bad_count_so) }.expect("dlopen bad_count.so");
+        let err = load_raw_kernel_table(&lib, &bad_count_so, Some(crate::SmArch::Sm89))
+            .err()
+            .expect("wrong manifest kernel_count .so must fail");
+        assert_eq!(
+            err,
+            SidecarError::ManifestKernelCountMismatch {
+                path: bad_count_so,
+                expected: EXPECTED_MANIFEST_KERNEL_COUNT,
+                actual: EXPECTED_MANIFEST_KERNEL_COUNT - 1,
             }
         );
     }
@@ -2527,8 +2770,10 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         let slot_count = KERNEL_TABLE_SLOT_COUNT;
         let struct_size = size_of::<RawKernelTable>();
         let canary_c = canary.to_str().expect("utf-8 canary path");
+        let (entries_c, slot_inits_c, active_count) = build_mock_manifest_and_slots_c(89, true);
         let code = format!(
             r#"
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 static int dummy_fn(void) {{ return 0; }}
@@ -2563,10 +2808,10 @@ typedef struct {{
 }} FakeKernelTable;
 
 static const FakeManifestEntry kEntries[] = {{
-    {{ "rms_norm_bf16", "elementwise", "ieee", "sm80,sm86,sm89,sm90,sm100,sm103,sm120,sm121", "bf16", "", {req_flags}u, 0u }},
+{entries_c}
 }};
 static const FakeManifest kManifest = {{
-    {abi}u, (uint32_t)sizeof(FakeManifest), 0x{hash:016x}ULL, 89u, {os_code}u, 1u, 1u, kEntries
+    {abi}u, (uint32_t)sizeof(FakeManifest), 0x{hash:016x}ULL, 89u, {os_code}u, {expected_count}u, {active_count}u, kEntries
 }};
 static FakeKernelTable kTable;
 __attribute__((constructor)) static void init_table(void) {{
@@ -2578,16 +2823,14 @@ __attribute__((constructor)) static void init_table(void) {{
     kTable.built_sm = 89u;
     kTable.built_os = {os_code}u;
     kTable.manifest = &kManifest;
-    for (unsigned i = 0; i < {slot_count}u; ++i) {{
-        kTable.slots[i] = (void*)&dummy_fn;
-    }}
+{slot_inits_c}
 }}
 const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 "#,
             abi = SIDECAR_ABI_VERSION,
             hash = SIDECAR_SCHEMA_HASH,
             os_code = SIDECAR_TARGET_OS_LINUX,
-            req_flags = STRASSEN_MANIFEST_FLAG_ACTIVE | STRASSEN_MANIFEST_FLAG_REQUIRED_SYMBOL,
+            expected_count = EXPECTED_MANIFEST_KERNEL_COUNT,
         );
         std::fs::write(&src, code).expect("write canary sidecar source");
         let status = std::process::Command::new("cc")

@@ -297,8 +297,15 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
     let spec = strassen_kernels_codegen::load_spec_from_path(&spec_path)
         .expect("parse strassen_kernels_abi.h");
     let hpp = strassen_kernels_codegen::generate_cpp_header(&spec).expect("generate kernel_table.hpp");
-    let cu = strassen_kernels_codegen::generate_cpp_source(&spec, "sm90", "linux")
-        .expect("generate kernel_table.cu");
+
+    let sig_assert_count = hpp
+        .lines()
+        .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
+        .count();
+    assert_eq!(
+        sig_assert_count, 253,
+        "generated kernel_table.hpp must emit 253 per-kernel signature static_asserts"
+    );
 
     let mock_cuda = concat!(
         "#pragma once\n#include <stddef.h>\n",
@@ -317,11 +324,8 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
     );
     let check_c = dir.path().join("check_abi.c");
     let kt_hpp = dir.path().join("kernel_table.hpp");
-    let kt_cu = dir.path().join("kernel_table.cu");
-    let kt_obj = dir.path().join("kernel_table.o");
     std::fs::write(&check_c, "#include \"strassen_kernels_abi.h\"\n").expect("write check_abi.c");
     std::fs::write(&kt_hpp, hpp).expect("write kernel_table.hpp");
-    std::fs::write(&kt_cu, cu).expect("write kernel_table.cu");
 
     // 1. Pure C11 pedantic check of `strassen_kernels_abi.h` (using non-CUDA cudaStream_t fallback).
     let cc = std::process::Command::new("cc")
@@ -337,21 +341,106 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
     );
 
     // 2. C++20 compile of generated `kernel_table.cu` + `kernel_table.hpp` + `strassen_kernels_abi.h`
-    //    verifying every struct `static_assert`, `KernelTable` layout, and `strassen_kernel_manifest()`.
+    //    across representative SM targets (sm89, sm90, sm100, sm120), evaluating all 12 struct layout
+    //    `static_assert`s, all 253 per-kernel signature `static_assert`s, and `strassen_kernel_manifest()`.
     std::fs::write(dir.path().join("cuda_runtime.h"), mock_cuda).expect("write mock cuda_runtime.h");
-    let cxx = std::process::Command::new("c++")
-        .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-DSTRASSEN_BUILT_SM=90", "-x", "c++", "-c", "-I"])
-        .arg(dir.path())
-        .arg("-I")
-        .arg(csrc_root().join("include"))
-        .arg(&kt_cu)
-        .arg("-o")
-        .arg(&kt_obj)
-        .output()
-        .expect("run c++");
-    assert!(
-        cxx.status.success(),
-        "C++20 compile of generated kernel_table.cu failed:\n{}",
-        String::from_utf8_lossy(&cxx.stderr)
-    );
+    for (sm_label, sm_num) in [("sm89", 89u32), ("sm90", 90u32), ("sm100", 100u32), ("sm120", 120u32)] {
+        let cu = strassen_kernels_codegen::generate_cpp_source(&spec, sm_label, "linux")
+            .expect("generate kernel_table.cu");
+        let kt_cu = dir.path().join(format!("kernel_table_{sm_label}.cu"));
+        let kt_obj = dir.path().join(format!("kernel_table_{sm_label}.o"));
+        std::fs::write(&kt_cu, cu).expect("write kernel_table.cu");
+        let cxx = std::process::Command::new("c++")
+            .args([
+                "-std=c++20",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                &format!("-DSTRASSEN_BUILT_SM={sm_num}"),
+                "-x",
+                "c++",
+                "-c",
+                "-I",
+            ])
+            .arg(dir.path())
+            .arg("-I")
+            .arg(csrc_root().join("include"))
+            .arg(&kt_cu)
+            .arg("-o")
+            .arg(&kt_obj)
+            .output()
+            .expect("run c++");
+        assert!(
+            cxx.status.success(),
+            "C++20 compile of generated kernel_table.cu ({sm_label}) failed:\n{}",
+            String::from_utf8_lossy(&cxx.stderr)
+        );
+    }
+
+    // 3. Preprocess `sm89` and `sm100` `kernel_table.cu` and confirm all 6 sm100+ NVFP4 kernels
+    //    expand to `nullptr` + inactive manifest entries on `sm89`, and to `&fn` + active on `sm100`.
+    let preprocess_cu = |cu_path: &Path, sm_num: u32| -> String {
+        let pp = std::process::Command::new("c++")
+            .args([
+                "-std=c++20",
+                &format!("-DSTRASSEN_BUILT_SM={sm_num}"),
+                "-x",
+                "c++",
+                "-E",
+                "-P",
+                "-I",
+            ])
+            .arg(dir.path())
+            .arg("-I")
+            .arg(csrc_root().join("include"))
+            .arg(cu_path)
+            .output()
+            .expect("run c++ -E on kernel_table.cu");
+        assert!(
+            pp.status.success(),
+            "c++ -E failed on sm{sm_num} kernel_table.cu:\n{}",
+            String::from_utf8_lossy(&pp.stderr)
+        );
+        String::from_utf8_lossy(&pp.stdout).into_owned()
+    };
+    let pp_sm89 = preprocess_cu(&dir.path().join("kernel_table_sm89.cu"), 89);
+    let pp_sm100 = preprocess_cu(&dir.path().join("kernel_table_sm100.cu"), 100);
+    for nvfp4_sym in [
+        "gemm_nvfp4",
+        "gemm_nvfp4_tcgen05",
+        "gemm_nvfp4_tcgen05_available",
+        "gemm_nvfp4_tcgen05_swizzle_scales",
+        "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
+        "gemm_nvfp4_tcgen05_workspace_bytes",
+    ] {
+        assert!(
+            pp_sm89.contains(&format!(".{nvfp4_sym} = nullptr,")),
+            "preprocessed sm89 kernel_table.cu must set .{nvfp4_sym} = nullptr"
+        );
+        assert!(
+            !pp_sm89.contains(&format!(".{nvfp4_sym} = &{nvfp4_sym},")),
+            "preprocessed sm89 kernel_table.cu must NOT bind &{nvfp4_sym}"
+        );
+        let entry_sm89 = pp_sm89
+            .lines()
+            .find(|l| l.contains(&format!("\"{nvfp4_sym}\",")))
+            .unwrap_or_else(|| panic!("sm89 manifest entry missing for {nvfp4_sym}"));
+        assert!(
+            !entry_sm89.contains("(1u << 0)"),
+            "preprocessed sm89 manifest entry for {nvfp4_sym} must NOT set STRASSEN_MANIFEST_FLAG_ACTIVE: {entry_sm89}"
+        );
+
+        assert!(
+            pp_sm100.contains(&format!(".{nvfp4_sym} = &{nvfp4_sym},")),
+            "preprocessed sm100 kernel_table.cu must bind &{nvfp4_sym}"
+        );
+        let entry_sm100 = pp_sm100
+            .lines()
+            .find(|l| l.contains(&format!("\"{nvfp4_sym}\",")))
+            .unwrap_or_else(|| panic!("sm100 manifest entry missing for {nvfp4_sym}"));
+        assert!(
+            entry_sm100.contains("(1u << 0)"),
+            "preprocessed sm100 manifest entry for {nvfp4_sym} must set STRASSEN_MANIFEST_FLAG_ACTIVE: {entry_sm100}"
+        );
+    }
 }

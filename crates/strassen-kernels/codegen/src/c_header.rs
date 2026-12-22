@@ -900,19 +900,17 @@ pub fn parse_c_header_spec(src: &str) -> Result<KernelSpec, String> {
                 let group = attrs.req_str("group", &ctx)?;
                 let precision = attrs.req_str("precision", &ctx)?;
 
-                let sm = match attrs.opt_str("sm", &ctx)? {
-                    None => VALID_SM_ARCHES.iter().map(|s| (*s).to_string()).collect(),
-                    Some(raw) if raw.trim() == "all" => {
-                        VALID_SM_ARCHES.iter().map(|s| (*s).to_string()).collect()
-                    }
-                    Some(raw) => parse_csv_strings(&raw),
+                let sm_raw = attrs.req_str("sm", &ctx)?;
+                let sm = if sm_raw.trim() == "all" {
+                    VALID_SM_ARCHES.iter().map(|s| (*s).to_string()).collect()
+                } else {
+                    parse_csv_strings(&sm_raw)
                 };
-                let os = match attrs.opt_str("os", &ctx)? {
-                    None => VALID_OSES.iter().map(|s| (*s).to_string()).collect(),
-                    Some(raw) if raw.trim() == "all" => {
-                        VALID_OSES.iter().map(|s| (*s).to_string()).collect()
-                    }
-                    Some(raw) => parse_csv_strings(&raw),
+                let os_raw = attrs.req_str("os", &ctx)?;
+                let os = if os_raw.trim() == "all" {
+                    VALID_OSES.iter().map(|s| (*s).to_string()).collect()
+                } else {
+                    parse_csv_strings(&os_raw)
                 };
                 let domain = match attrs.opt_str("domain", &ctx)? {
                     Some(raw) => parse_csv_strings(&raw),

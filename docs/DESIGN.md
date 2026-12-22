@@ -308,7 +308,7 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 
 [`crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`](../crates/strassen-kernels/csrc/include/strassen_kernels_abi.h) is the single real C/C++20 ABI header for all **253** exported GPU kernel operations (`cr-440`), directly `#include`d by `kernel_table.hpp`, `kernel_table.cu`, and every `.cu`/`.cpp` unit so `nvcc`/`clang`/`msvc` enforce signature parity at compile time. `crates/strassen-kernels/codegen` executes automatically during both CMake (`sk_codegen`) and Cargo (`build.rs`) builds to emit:
 
-- **`kernel_table.hpp` & `kernel_table.cu`:** Packed C++ dispatch struct (`KernelTable`, ABI v4, sole public export `kernel_table`) with fixed 32-byte validation header and internal/hidden `strassen_kernel_manifest()` exposed strictly via `KernelTable::manifest`:
+- **`kernel_table.hpp` & `kernel_table.cu`:** Packed C++ dispatch struct (`KernelTable`, ABI v4, sole public export `kernel_table`) with fixed 32-byte validation header, explicit `extern "C"` function-pointer typedefs + 253 per-kernel `static_assert(std::is_same_v<decltype(&::<fn>), decltype(KernelTable::<fn>)>)` signature checks, and internal/hidden `strassen_kernel_manifest()` gated identically by `(STRASSEN_BUILT_SM, _WIN32, HAVE_*)` and exposed strictly via `KernelTable::manifest`:
   ```text
   offset 0..4   abi_version : u32   (checked against SIDECAR_ABI_VERSION)
   offset 4..8   struct_size : u32   (exact sizeof(KernelTable))
@@ -318,8 +318,8 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
   offset 24..32 manifest    : *const StrassenKernelManifest (self-reporting capability manifest)
   offset 32..   fn_ptrs[]   : *const c_void (253 typed function slots)
   ```
-- **`required_symbols.cmake`:** Link-time verification ensuring no compiled sidecar omits a required symbol.
-- **`crates/strassen-kernels/src/abi.rs`:** Generated typed FFI bindings and fail-closed loader validation verifying `abi_version`, `struct_size`, exact 64-bit `SIDECAR_SCHEMA_HASH`, `(built_sm, built_os)` matching the active GPU and OS, non-null pointers for every required SM symbol, and full `StrassenKernelManifest` header & slot-activity consistency (returning typed `SidecarError` on mismatch).
+- **`required_symbols.cmake`:** Link-time verification ensuring no compiled sidecar omits a required symbol (every `STRASSEN_KERNEL` requires explicit `sm` and `os` constraints, with `"all"` permitted).
+- **`crates/strassen-kernels/src/abi.rs`:** Generated typed FFI bindings and fail-closed loader validation verifying `abi_version`, `struct_size`, exact 64-bit `SIDECAR_SCHEMA_HASH`, `(built_sm, built_os)` matching the active GPU and OS, non-null pointers for every required SM symbol, and full `StrassenKernelManifest` header (`kernel_count == 253`), SM-eligibility, and slot-activity consistency (returning typed `SidecarError` on mismatch).
 
 ### 3.3 Five Precision- & Standard-Isolated CMake/Ninja OBJECT Targets
 
