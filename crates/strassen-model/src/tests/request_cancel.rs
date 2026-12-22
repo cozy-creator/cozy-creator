@@ -1,12 +1,15 @@
-//! The same object-safe dispatch as the worker, down to a real live backend.
-use std::collections::BTreeMap;
+//! Cancellation during pinned weight reads via pure `#[entrypoint]` + `HostAuthorSession`
+//! dispatch (`Owner decision 2026-12-22`: zero `ModelPlugin` / `ModelSession`).
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::*;
-use strassen::author::{MemoryWeightResolver, Net, compile_plan_for};
+use strassen::author::{CheckpointWeightStore, MemoryWeightResolver, Net, OperationRegistry, compile_plan_for};
 use strassen::exec::{
     ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc, WeightByteSource,
 };
+use strassen::prelude::{DType, ModelInputs, Request, entrypoint};
+
+use super::*;
 
 struct CancelOnRead {
     cancel: Arc<AtomicBool>,
@@ -16,7 +19,6 @@ struct CancelOnRead {
 impl WeightByteSource for CancelOnRead {
     fn load_weight_bytes(&self, _: &str, _: &str) -> std::result::Result<Vec<u8>, ExecError> {
         if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
-            // Simulate the IPC reader receiving Cancel while the first payload is in flight.
             thread::scope(|s| {
                 s.spawn(|| self.cancel.store(true, Ordering::Release));
             });
@@ -25,18 +27,28 @@ impl WeightByteSource for CancelOnRead {
     }
 }
 
-struct WeightedPlugin(Arc<CancelOnRead>);
+#[test]
+fn entrypoint_cancellation_stops_pinned_reads_and_next_request_runs() {
+    exercise_cancellation(LocalRunHarness::new());
+}
 
-impl ModelPlugin for WeightedPlugin {
-    type Inputs = DummyInputs;
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an isolated CUDA worker and matching kernel bundle"]
+fn entrypoint_cancellation_during_live_cuda_preparation() {
+    let engine = strassen::Engine::cuda(strassen::EngineConfig::new()).unwrap();
+    exercise_cancellation(LocalRunHarness::new().with_engine(engine));
+}
 
-    fn spec(&self) -> &'static ModelSpec {
-        &DUMMY_SPEC
-    }
-
-    fn run(&self, ctx: &mut RunCtx<'_>, _: Self::Inputs) -> Result<ModelOutput> {
+fn exercise_cancellation(mut harness: LocalRunHarness) {
+    let source = Arc::new(CancelOnRead {
+        cancel: Arc::clone(&harness.cancel),
+        reads: AtomicUsize::new(0),
+    });
+    let mut run_once = |harness: &mut LocalRunHarness| -> Result<()> {
+        let ctx = harness.ctx()?;
         let mut backend = LiveExecBackend::new(Arc::clone(ctx.engine()));
-        backend.bind_weight_source(self.0.clone());
+        backend.bind_weight_source(Arc::clone(&source));
         let mut weights = MemoryWeightResolver::new();
         weights.insert_f32("model", "proj.weight", [1, 1]).unwrap();
         weights.insert_f32("model", "proj.bias", [1]).unwrap();
@@ -54,11 +66,11 @@ impl ModelPlugin for WeightedPlugin {
             block_compute_ms_hint: 0.1,
         };
         let plan = compile_plan_for(&graph, &backend, &budget).unwrap();
-        let inputs = BTreeMap::from([(graph.inputs[0], 3f32.to_le_bytes().to_vec())]);
+        let inputs = std::collections::BTreeMap::from([(graph.inputs[0], 3f32.to_le_bytes().to_vec())]);
         let result = OomStepDownRunner::run(&graph, &plan, &mut backend, &inputs);
         if ctx.is_cancelled() {
             assert_eq!(
-                self.0.reads.load(Ordering::Relaxed),
+                source.reads.load(Ordering::Relaxed),
                 1,
                 "read past cancellation"
             );
@@ -68,44 +80,56 @@ impl ModelPlugin for WeightedPlugin {
         }
         let out = result.unwrap().0;
         assert_eq!(out.outputs[&graph.outputs[0]], 4f32.to_le_bytes());
-        Ok(ModelOutput::Image(ImageArtifact {
-            id: "control".into(),
-            format: ImageFormat::Png,
-            width: 1,
-            height: 1,
-            seed: None,
-            prompt: None,
-            byte_len: 0,
-            sha256: None,
-        }))
-    }
-}
+        Ok(())
+    };
 
-#[test]
-fn erased_worker_cancellation_stops_pinned_reads_and_next_request_runs() {
-    exercise_cancellation(LocalRunHarness::new());
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires an isolated CUDA worker and matching kernel bundle"]
-fn erased_worker_cancellation_during_live_cuda_preparation() {
-    let engine = strassen::Engine::cuda(strassen::EngineConfig::new()).unwrap();
-    exercise_cancellation(LocalRunHarness::new().with_engine(engine));
-}
-
-fn exercise_cancellation(mut harness: LocalRunHarness) {
-    let source = Arc::new(CancelOnRead {
-        cancel: Arc::clone(&harness.cancel),
-        reads: AtomicUsize::new(0),
-    });
-    let plugin: &dyn ErasedModelPlugin = &WeightedPlugin(Arc::clone(&source));
-    let input = json!({"prompt":"test", "seed":42, "steps":1});
-    let result = plugin.run_wire(&mut harness.ctx().unwrap(), "generate", input.clone());
-    assert!(matches!(result, Err(ModelError::Cancelled)));
+    assert!(matches!(run_once(&mut harness), Err(ModelError::Cancelled)));
     harness.cancel = Arc::new(AtomicBool::new(false));
-    plugin
-        .run_wire(&mut harness.ctx().unwrap(), "generate", input)
-        .unwrap();
+    run_once(&mut harness).unwrap();
     assert_eq!(source.reads.load(Ordering::Relaxed), 3);
+
+    // Also verify HostAuthorSession::run_entrypoint respects ctx cancellation cleanly.
+    #[derive(ModelInputs)]
+    struct CancelProbe {
+        steps: u32,
+    }
+    #[entrypoint(package = "_/cancel-probe")]
+    async fn probe(req: &mut Request<'_>, input: CancelProbe) -> strassen::prelude::Result<u32> {
+        req.check_cancelled()?;
+        Ok(input.steps)
+    }
+
+    let mut reg = OperationRegistry::new();
+    reg.register(&PROBE_REGISTRATION).unwrap();
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
+    harness.cancel.store(true, Ordering::Release);
+    let mut ctx = harness.ctx().unwrap();
+    let hints = EntrypointPrepareHints::new("probe", json!({ "steps": 2 }));
+    let res = host.run_entrypoint(
+        &mut ctx,
+        &reg,
+        "_/cancel-probe",
+        "probe",
+        Some(PROBE.schema_hash()),
+        &hints,
+        false,
+    );
+    assert!(matches!(res, Err(ModelError::Cancelled)));
+    drop(ctx);
+
+    harness.cancel.store(false, Ordering::Release);
+    let mut ctx2 = harness.ctx().unwrap();
+    let (out, _peak) = host
+        .run_entrypoint(
+            &mut ctx2,
+            &reg,
+            "_/cancel-probe",
+            "probe",
+            Some(PROBE.schema_hash()),
+            &hints,
+            false,
+        )
+        .unwrap();
+    assert_eq!(out, json!(2));
 }

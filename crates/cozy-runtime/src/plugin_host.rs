@@ -1,34 +1,36 @@
-//! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-406`,
-//! `cr-410` Wave 5, `cr-419`).
+//! Pure `#[entrypoint]` `cozy-runtime` package host (`Owner decision 2026-12-22`, `cr-434`, `cr-444`).
 //!
-//! 100% of built-in models resolve and execute exclusively through [`PluginRegistry`] and
-//! Strassen v1 [`ModelPlugin`] (zero legacy `ModelApp`, `AppRegistry`, or `ModelFamily` layers).
+//! Legacy `ModelPlugin` and `ModelSession` are hard-cut deleted. Every built-in model package
+//! registers an [`EntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
+//! exclusively through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use cozy_plugin_spec::{
-    ImageFormat as PluginImageFormat, MediaKind, ModelOutput, ModelSpec, ResolvedStagedMedia,
-    SchemaError, StagedInputs as PluginStagedInputs,
+    ImageFormat as PluginImageFormat, MediaKind, ModelSpec, ResolvedStagedMedia, SchemaError,
+    StagedInputs as PluginStagedInputs,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, ModelWorkload};
+use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
+use strassen::internal::kernels::QuantLane;
 use strassen::{
     DenoiseGeometry, DitArchitecture, Error, InspectPlanReport, Result, SmArch,
     inspect_header_with_architecture,
 };
 use strassen_model::{
-    EmittedSidecar, EmittedVideo, ErasedModelPlugin, ModelError, ModelPlugin, ModelSession,
-    PrepareMeta as PluginPrepareMeta, PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink,
-    TextEncoderService, UlyssesContext,
-    VramReliever,
+    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPackage, EntrypointPrepareHints,
+    HostAuthorSession, ModelError, PrepareMeta as PluginPrepareMeta, RunCtx as PluginRunCtx,
+    RunProgressSink, SupportedPolicies, TextEncoderService, UlyssesContext, VramReliever,
+    detect_component_quant_lane, validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{Component, Header};
 use thiserror::Error;
@@ -66,17 +68,17 @@ pub use native_te_adapter::{
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
 #[derive(Debug, Error)]
 pub enum PluginHostError {
-    #[error("plugin `{id}` is already registered in PluginRegistry")]
+    #[error("package `{id}` is already registered in PluginRegistry")]
     DuplicatePlugin { id: String },
-    #[error("plugin `{id}` alias `{alias}` collides with already-registered plugin `{existing}`")]
+    #[error("package `{id}` alias `{alias}` collides with already-registered package `{existing}`")]
     AliasCollision {
         id: String,
         alias: String,
         existing: String,
     },
-    #[error("no ModelPlugin registered for `{query}`")]
+    #[error("model_unmigrated: no #[entrypoint] package registered for `{query}`")]
     UnknownPlugin { query: String },
-    #[error("plugin `{id}` does not declare entrypoint `{entrypoint}`")]
+    #[error("package `{id}` does not declare entrypoint `{entrypoint}`")]
     UnsupportedEntrypoint { id: String, entrypoint: String },
     #[error(transparent)]
     Model(#[from] ModelError),
@@ -88,11 +90,11 @@ fn normalize_lookup_key(raw: &str) -> String {
 }
 
 /// Registry mapping canonical [`ModelSpec::id`], `spec.family`, short family slugs, and aliases
-/// to [`ErasedModelPlugin`] instances (`cr-402` S6, `cr-406`) alongside `#[entrypoint]`
-/// [`strassen::author::OperationRegistry`] registrations (`cr-444` Spec #1).
+/// to declarative [`EntrypointPackage`]s alongside the single [`strassen::author::OperationRegistry`]
+/// (`Owner decision 2026-12-22`, `cr-444` Spec #1).
 #[derive(Default)]
 pub struct PluginRegistry {
-    by_canonical_id: BTreeMap<&'static str, Arc<dyn ErasedModelPlugin>>,
+    by_canonical_id: BTreeMap<&'static str, Arc<EntrypointPackage>>,
     lookup: BTreeMap<String, &'static str>,
     operations: strassen::author::OperationRegistry,
 }
@@ -112,84 +114,36 @@ impl PluginRegistry {
         Self::default()
     }
 
-    /// Construct the default built-in registry of migrated [`ModelPlugin`]s.
-    ///
-    /// Waves 1–4 add one `reg.register(...)` line per migrated model crate while deleting its
-    /// `*_app.rs` wrapper in the same PR series (`cr-406`, `cr-407`, `cr-419` Option (a)).
+    /// Construct the default built-in registry of migrated `#[entrypoint]` packages.
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
-        reg.register(flux_3_klein::Flux3KleinPlugin::new())
-            .expect("built-in Flux3KleinPlugin registration must never collide");
-        reg.register(flux_2::Flux2Plugin::new())
-            .expect("built-in Flux2Plugin registration must never collide");
-        reg.register(moss_image::MossImagePlugin::new())
-            .expect("built-in MossImagePlugin registration must never collide");
-        reg.register(ltx_2_5::Ltx25Plugin::new())
-            .expect("built-in Ltx25Plugin registration must never collide");
-        reg.register(kandinsky_6::Kandinsky6Plugin::new())
-            .expect("built-in Kandinsky6Plugin registration must never collide");
-        reg.register(hunyuan_image_3::HunyuanImage3Plugin::new())
-            .expect("built-in HunyuanImage3Plugin registration must never collide");
-        reg.register(hy_nomas::HyNomasPlugin::new())
-            .expect("built-in HyNomasPlugin registration must never collide");
-        reg.register(hidream_o1::HiDreamO1Plugin::new())
-            .expect("built-in HiDreamO1Plugin registration must never collide");
-        reg.register(anima::AnimaPlugin::new())
-            .expect("built-in AnimaPlugin registration must never collide");
-        reg.register(qwen_image_2::QwenImage2Plugin::new())
-            .expect("built-in QwenImage2Plugin registration must never collide");
-        reg.register(ideogram_4_6::Ideogram46Plugin::new())
-            .expect("built-in Ideogram46Plugin registration must never collide");
-        reg.register(fibo_2::Fibo2Plugin::new())
-            .expect("built-in Fibo2Plugin registration must never collide");
-        reg.register(krea_2::Krea2Plugin::new())
-            .expect("built-in Krea2Plugin registration must never collide");
-        reg.register(sdxl::SdxlPlugin::new())
-            .expect("built-in SdxlPlugin registration must never collide");
-        reg.register(birefnet::BiRefNetPlugin::new())
-            .expect("built-in BiRefNetPlugin registration must never collide");
-        reg.register(face_swap::FaceIdentityPlugin::new())
-            .expect("built-in FaceIdentityPlugin registration must never collide");
-        reg.register(upscale_dat2::UpscaleDat2Plugin::new())
-            .expect("built-in UpscaleDat2Plugin registration must never collide");
-        reg.register(relayvsr::RelayVsrPlugin::new())
-            .expect("built-in RelayVsrPlugin registration must never collide");
-        reg.register(minimax_h3::MinimaxH3Plugin::new())
-            .expect("built-in MinimaxH3Plugin registration must never collide");
-        reg.register(minimax_h3::MinimaxH3ImagePlugin::new())
-            .expect("built-in MinimaxH3ImagePlugin registration must never collide");
-        reg.register(minimax_h3::PH3ImagePlugin::new())
-            .expect("built-in PH3ImagePlugin registration must never collide");
-        reg.register(qwen_lm::NativeLlmPlugin)
-            .expect("built-in NativeLlmPlugin registration must never collide");
+        reg.register_package(flux_3_klein::package())
+            .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
         reg
     }
 
-    /// Register a strongly-typed [`ModelPlugin`].
-    pub fn register<P: ModelPlugin + 'static>(
+    /// Register a declarative [`EntrypointPackage`], automatically registering every one of its
+    /// `#[entrypoint]` operations into [`Self::operations`].
+    pub fn register_package(
         &mut self,
-        plugin: P,
+        package: EntrypointPackage,
     ) -> std::result::Result<(), PluginHostError> {
-        self.register_erased(Arc::new(plugin))
+        self.register_arc(Arc::new(package))
     }
 
-    /// Register an erased plugin, refusing duplicate canonical IDs or alias collisions loudly.
-    pub fn register_erased(
+    /// Register an [`Arc<EntrypointPackage>`], refusing duplicate canonical IDs or alias
+    /// collisions loudly.
+    pub fn register_arc(
         &mut self,
-        plugin: Arc<dyn ErasedModelPlugin>,
+        package: Arc<EntrypointPackage>,
     ) -> std::result::Result<(), PluginHostError> {
-        let spec = plugin.plugin_spec();
+        let spec = package.spec();
         if self.by_canonical_id.contains_key(spec.id) {
             return Err(PluginHostError::DuplicatePlugin {
                 id: spec.id.to_owned(),
             });
         }
 
-        // Pre-validate all lookup keys (canonical id, short slug, family slug, aliases, plus any
-        // companion ModelSpecs sharing this plugin family) atomically.
-        // Cross-package workflow plugins (e.g. `_/orbit` sharing `family: "minimax-h3"` and
-        // calling `minimax-h3/ref2va_segment`) do NOT claim their delegated `spec.family` slug
-        // so the base model family continues resolving to its own plugin/app.
         let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
         let mut push_spec_keys = |s: &'static ModelSpec| {
             let is_cross_package_workflow = s.entrypoints.iter().any(|ep| !ep.calls.is_empty());
@@ -205,7 +159,7 @@ impl PluginRegistry {
             }
         };
         push_spec_keys(spec);
-        for &comp in plugin.plugin_companion_specs() {
+        for &comp in package.companion_specs {
             push_spec_keys(comp);
         }
         keys.sort();
@@ -221,16 +175,29 @@ impl PluginRegistry {
             }
         }
 
+        // Pre-validate every #[entrypoint] registration before mutating lookup tables.
+        for &entry in package.entrypoints {
+            if self.operations.get(entry.package, entry.name).is_some() {
+                return Err(PluginHostError::DuplicatePlugin {
+                    id: format!("{}.{}", entry.package, entry.name),
+                });
+            }
+        }
+        for &entry in package.entrypoints {
+            self.operations
+                .register(entry)
+                .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))?;
+        }
         for key in keys {
             self.lookup.insert(key, spec.id);
         }
-        self.by_canonical_id.insert(spec.id, plugin);
+        self.by_canonical_id.insert(spec.id, package);
         Ok(())
     }
 
-    /// Resolve a registered plugin by canonical `id`, `family` slug, short name (without `_/`),
+    /// Resolve a registered package by canonical `id`, `family` slug, short name (without `_/`),
     /// or alias.
-    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<dyn ErasedModelPlugin>> {
+    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<EntrypointPackage>> {
         let q = id_or_alias.trim();
         if q.is_empty() {
             return None;
@@ -242,12 +209,31 @@ impl PluginRegistry {
         self.by_canonical_id.get(canonical)
     }
 
-    /// Returns `true` if `id_or_alias` resolves to a migrated [`ModelPlugin`].
+    /// Returns `true` if `id_or_alias` resolves to a registered `#[entrypoint]` package.
     pub fn contains(&self, id_or_alias: &str) -> bool {
         self.resolve(id_or_alias).is_some()
     }
 
-    /// Number of registered plugins.
+    /// Returns `true` if `query` matches a catalog model that has not yet migrated onto
+    /// `#[entrypoint]` + `req.sample`.
+    pub fn is_known_unmigrated(&self, query: &str) -> bool {
+        if self.contains(query) {
+            return false;
+        }
+        let norm = normalize_lookup_key(query);
+        cozy_model_catalog::ALL_SPECS.iter().any(|s| {
+            s.id == query
+                || normalize_lookup_key(s.id) == norm
+                || s.family == query
+                || normalize_lookup_key(s.family) == norm
+                || s.application == query
+                || s.aliases
+                    .iter()
+                    .any(|&a| a == query || normalize_lookup_key(a) == norm)
+        })
+    }
+
+    /// Number of registered packages.
     pub fn len(&self) -> usize {
         self.by_canonical_id.len()
     }
@@ -256,21 +242,21 @@ impl PluginRegistry {
         self.by_canonical_id.is_empty()
     }
 
-    /// Every package the registered plugins serve, companions included, sorted by id.
+    /// Every package the registered entries serve, companions included, sorted by id.
     pub fn packages(&self) -> Vec<&'static ModelSpec> {
         let mut out: Vec<&'static ModelSpec> = self
             .by_canonical_id
             .values()
             .flat_map(|p| {
-                std::iter::once(p.plugin_spec()).chain(p.plugin_companion_specs().iter().copied())
+                std::iter::once(p.spec()).chain(p.companion_specs.iter().copied())
             })
             .collect();
         out.sort_by_key(|spec| spec.id);
         out
     }
 
-    /// Register a `#[entrypoint]` operation (`cr-444` Spec #1) so one declaration feeds BOTH
-    /// `describe()` discovery AND sealed runtime dispatch.
+    /// Register a standalone `#[entrypoint]` operation (`cr-444` Spec #1) so one declaration
+    /// feeds BOTH `describe()` discovery AND sealed runtime dispatch.
     pub fn register_operation(
         &mut self,
         reg: &'static strassen::author::OperationRegistration,
@@ -292,21 +278,18 @@ impl PluginRegistry {
         &mut self.operations
     }
 
-    /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
+    /// Validate a `cozy.package/1` interface document against a registered package's [`ModelSpec`]
     /// at `Load` time before opening checkpoints.
-    ///
-    /// Supports flat and nested `cozy.package/1` field declarations and the
-    /// compact `functions[*].inputs` object format used by unit tests.
     pub fn validate_package_interface(
         &self,
         id_or_alias: &str,
         interface_doc: &Value,
     ) -> std::result::Result<(), String> {
-        let Some(plugin) = self.resolve(id_or_alias) else {
+        let Some(pkg) = self.resolve(id_or_alias) else {
             return Ok(());
         };
-        let primary_spec = plugin.plugin_spec();
-        let companion_specs = plugin.plugin_companion_specs();
+        let primary_spec = pkg.spec();
+        let companion_specs = pkg.companion_specs;
         for raw in api::interface::entrypoints(interface_doc) {
             let func = api::interface::normalized_function(raw)?;
             let Some(ep_name) = func.get("name").and_then(Value::as_str) else {
@@ -339,10 +322,10 @@ impl PluginRegistry {
                         .iter()
                         .find_map(|cs| cs.entrypoint(ep_name).map(|ep| (*cs, ep)))
                 });
-            let wire_fields = plugin.wire_fields_for_entrypoint(ep_name);
+            let wire_fields = pkg.wire_fields_for_entrypoint(ep_name);
             if resolved_ep.is_none() && wire_fields.is_none() {
                 return Err(format!(
-                    "manifest for plugin `{}` declares unknown entrypoint `{ep_name}`",
+                    "manifest for package `{}` declares unknown entrypoint `{ep_name}`",
                     primary_spec.id
                 ));
             }
@@ -380,7 +363,7 @@ impl PluginRegistry {
                     .find(|r| r.name == field_name)
                 {
                     return Err(format!(
-                        "manifest for plugin `{}` entrypoint `{ep_name}` declares retired field `{field_name}`: {}",
+                        "manifest for package `{}` entrypoint `{ep_name}` declares retired field `{field_name}`: {}",
                         spec.id, retired.reason
                     ));
                 }
@@ -389,7 +372,7 @@ impl PluginRegistry {
                     .any(|f| f.name == field_name || f.aliases.contains(&field_name.as_str()));
                 if !accepted {
                     return Err(format!(
-                        "manifest for plugin `{}` entrypoint `{ep_name}` declares field `{field_name}` not accepted by its ModelInputs schema",
+                        "manifest for package `{}` entrypoint `{ep_name}` declares field `{field_name}` not accepted by its ModelInputs schema",
                         spec.id
                     ));
                 }
@@ -405,7 +388,7 @@ impl PluginRegistry {
 
 /// Identified model metadata from a `cozytensors/1` [`Header`]: canonical [`ModelSpec::family`]
 /// slug, variant name, primary component name, and optional [`DitArchitecture`] for VMM schedule
-/// planning (`cr-410` Wave 5, replacing legacy `dispatch.rs` & `enum ModelFamily`).
+/// planning.
 pub struct ResolvedCheckpoint {
     family: &'static str,
     variant: String,
@@ -460,9 +443,6 @@ impl ResolvedCheckpoint {
     }
 }
 
-/// A single list of ordinary transformer constructors. A selected built-in binds by its
-/// existing catalog ID. Bare checkpoint inspection and legacy bindings have no package, so
-/// only that path consults foreign class names or structural detectors.
 enum TransformerSource<'a> {
     Package(&'a ModelSpec),
     Inspect(&'a Component),
@@ -486,21 +466,15 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
             }
         };
     }
-    candidate!(flux_2, flux_2::looks_like_flux2_component, flux_2::Flux2Model);
-    candidate!(flux_3_klein, flux_3_klein::looks_like_flux3_klein_component, flux_3_klein::Flux3KleinModel);
-    candidate!(hunyuan_image_3, hunyuan_image_3::looks_like_hunyuan_image_3_component, hunyuan_image_3::HunyuanImage3Model);
-    candidate!(krea_2, krea_2::looks_like_krea2_component, krea_2::Krea2Model);
-    candidate!(anima, anima::looks_like_anima_component, anima::AnimaModel);
-    candidate!(moss_image, moss_image::looks_like_moss_image_component, moss_image::MossImageModel);
-    candidate!(fibo_2, fibo_2::looks_like_fibo2_component, fibo_2::Fibo2Model);
-    candidate!(ideogram_4_6, ideogram_4_6::looks_like_ideogram46_component, ideogram_4_6::Ideogram46Model);
-    candidate!(hidream_o1, hidream_o1::looks_like_hidream_o1_component, hidream_o1::HiDreamO1Model);
-    candidate!(hy_nomas, hy_nomas::looks_like_hy_nomas_component, hy_nomas::HyNomasModel);
+    candidate!(
+        flux_3_klein,
+        flux_3_klein::looks_like_flux3_klein_component,
+        flux_3_klein::Flux3KleinModel
+    );
     None
 }
 
-/// Use the same binding at prewarm and load. The component list is essential: a LoRA,
-/// a control net or an encoder may contain tensors under a transformer prefix too.
+/// Bind declared primary transformer slots at prewarm and load.
 pub(crate) struct DeclaredTransformer {
     spec: &'static ModelSpec,
     load: TransformerLoader,
@@ -508,48 +482,65 @@ pub(crate) struct DeclaredTransformer {
 }
 
 impl DeclaredTransformer {
-    /// Keep every declared main slot. Canvas can switch between full and turbo
-    /// after load, so the second slot must be validated even when it is idle.
     pub(crate) fn selections(
         bindings: &[&executor_api::Binding],
         fallback_app: &str,
     ) -> Result<BTreeMap<usize, Self>> {
         let mut required_by = None;
-        let selections: BTreeMap<_, _> = bindings.iter().enumerate().filter_map(|(index, binding)| {
-            let app = if binding.application.is_empty() { fallback_app } else { &binding.application };
-            let spec = cozy_model_catalog::find_spec_by_application(app)?;
-            let load = transformer_loader(TransformerSource::Package(spec))?;
-            let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
-            let entry = spec.entrypoint(function)?;
-            let direct_slots = entry.slots.unwrap_or(spec.slots);
-            let promoted_slots = entry.calls.iter()
-                .filter(|call| spec.matches_id(call.package))
-                .flat_map(|call| call.models);
-            if direct_slots.iter().chain(promoted_slots.clone())
-                .any(|slot| slot.primary_transformer_component().is_some())
-            {
-                required_by = Some((spec.id, entry.name));
-            }
-            let direct = direct_slots.iter().find(|s| s.name == name);
-            let component = if let Some(slot) = direct {
-                slot.primary_transformer_component()?
-            } else {
-                // Engine can promote a same-package child slot onto the parent.
-                // Accept only a role shared by all matching declarations.
-                let mut promoted = promoted_slots.filter(|slot| slot.name == name);
-                let first = promoted.next()?;
-                let component = first.primary_transformer_component()?;
-                if !promoted.all(|slot| slot.class == first.class
-                    && slot.primary_transformer_component() == Some(component)) {
-                    return None;
+        let selections: BTreeMap<_, _> = bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| {
+                let app = if binding.application.is_empty() {
+                    fallback_app
+                } else {
+                    &binding.application
+                };
+                let spec = cozy_model_catalog::find_spec_by_application(app)?;
+                let load = transformer_loader(TransformerSource::Package(spec))?;
+                let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
+                let entry = spec.entrypoint(function)?;
+                let direct_slots = entry.slots.unwrap_or(spec.slots);
+                let promoted_slots = entry
+                    .calls
+                    .iter()
+                    .filter(|call| spec.matches_id(call.package))
+                    .flat_map(|call| call.models);
+                if direct_slots
+                    .iter()
+                    .chain(promoted_slots.clone())
+                    .any(|slot| slot.primary_transformer_component().is_some())
+                {
+                    required_by = Some((spec.id, entry.name));
                 }
-                component
-            };
-            Some((index, Self { spec, load, component }))
-        }).collect();
-        // A prewarm hint may carry only the companions of an on-demand
-        // network. Never run the legacy detector on those checkpoints.
-        if selections.is_empty() && let Some((package, function)) = required_by {
+                let direct = direct_slots.iter().find(|s| s.name == name);
+                let component = if let Some(slot) = direct {
+                    slot.primary_transformer_component()?
+                } else {
+                    let mut promoted = promoted_slots.filter(|slot| slot.name == name);
+                    let first = promoted.next()?;
+                    let component = first.primary_transformer_component()?;
+                    if !promoted.all(|slot| {
+                        slot.class == first.class
+                            && slot.primary_transformer_component() == Some(component)
+                    }) {
+                        return None;
+                    }
+                    component
+                };
+                Some((
+                    index,
+                    Self {
+                        spec,
+                        load,
+                        component,
+                    },
+                ))
+            })
+            .collect();
+        if selections.is_empty()
+            && let Some((package, function)) = required_by
+        {
             return Err(Error::Weights(format!(
                 "{package}/{function} requires a main checkpoint, only companions were supplied"
             )));
@@ -557,8 +548,6 @@ impl DeclaredTransformer {
         Ok(selections)
     }
 
-    /// The primary layout is resolved by the caller for admission. Validate
-    /// all additional denoisers here without retaining a second layout.
     pub(crate) fn bind(
         &self,
         header: &Header,
@@ -567,9 +556,9 @@ impl DeclaredTransformer {
     ) -> Result<Option<ResolvedCheckpoint>> {
         let resolved = self.resolve(header, components)?;
         if have_primary {
-            let arch = resolved.as_dit().ok_or_else(|| Error::Weights(
-                format!("{} requires a transformer", self.spec.id)
-            ))?;
+            let arch = resolved
+                .as_dit()
+                .ok_or_else(|| Error::Weights(format!("{} requires a transformer", self.spec.id)))?;
             strassen::weights::CheckpointResolver::resolve(header, arch)?;
             Ok(None)
         } else {
@@ -577,167 +566,56 @@ impl DeclaredTransformer {
         }
     }
 
-    pub(crate) fn resolve(&self, header: &Header, components: &[String]) -> Result<ResolvedCheckpoint> {
+    pub(crate) fn resolve(
+        &self,
+        header: &Header,
+        components: &[String],
+    ) -> Result<ResolvedCheckpoint> {
         if !components.is_empty() && !components.iter().any(|c| c == self.component) {
             return Err(Error::Weights(format!(
-                "{} requires component {} but the binding selected {:?}", self.spec.id, self.component, components
+                "{} requires component {} but the binding selected {:?}",
+                self.spec.id, self.component, components
             )));
         }
         let component = header.component(self.component).ok_or_else(|| {
-            Error::Weights(format!("{} requires component {}", self.spec.id, self.component))
+            Error::Weights(format!(
+                "{} requires component {}",
+                self.spec.id, self.component
+            ))
         })?;
         let model = (self.load)(component)?;
         if model.family() != self.spec.family || model.component_name() != component.name {
             return Err(Error::Config(format!(
                 "package {} requires {} {}, resolved {} {}",
-                self.spec.id, self.spec.family, self.component, model.family(), model.component_name()
+                self.spec.id,
+                self.spec.family,
+                self.component,
+                model.family(),
+                model.component_name()
             )));
         }
-        // CheckpointResolver validates the complete weight contract before any GPU work.
         Ok(ResolvedCheckpoint::from_dit(model))
     }
 }
 
-fn try_resolve_dit_component(
-    comp: &Component,
-    header: &Header,
-) -> Result<Option<Box<dyn DitArchitecture>>> {
+fn try_resolve_dit_component(comp: &Component) -> Result<Option<Box<dyn DitArchitecture>>> {
     if let Some(load) = transformer_loader(TransformerSource::Inspect(comp)) {
         return load(comp).map(Some);
     }
-    if minimax_h3::looks_like_minimax_h3_component(comp) {
-        let has_ph3_connector = header
-            .components()
-            .iter()
-            .any(minimax_h3::looks_like_ph3_text_connector_component);
-        let has_audio_vae = header.component("audio_vae").is_some();
-        if has_ph3_connector && !has_audio_vae {
-            let model = minimax_h3::PH3ImageModel::from_component(comp)
-                .map_err(|e| Error::Config(e.to_string()))?;
-            return Ok(Some(Box::new(model)));
-        }
-        let model = minimax_h3::MinimaxH3Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if minimax_h3::looks_like_minimax_h3_image_component(comp) {
-        let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if ltx_2_5::looks_like_ltx25_component(comp) {
-        let model =
-            ltx_2_5::Ltx25Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if kandinsky_6::looks_like_kandinsky6_sr_component(comp) {
-        let model = kandinsky_6::Kandinsky6SRModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if kandinsky_6::looks_like_kandinsky6_component(comp) {
-        let model = kandinsky_6::Kandinsky6Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if qwen_image_2::looks_like_qwen_image_2_component(comp) {
-        let model = qwen_image_2::QwenImage2Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if sdxl::looks_like_sdxl_unet(comp) {
-        let model =
-            sdxl::SdxlModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if relayvsr::looks_like_wan_vsr_component(comp) {
-        let wan = relayvsr::WanVsrConfig::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        let flash_comp = header
-            .component(relayvsr::FLASH_COMPONENT_NAME)
-            .filter(|c| relayvsr::looks_like_flash_vsr_component(c))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| relayvsr::looks_like_flash_vsr_component(c))
-            });
-        let flash = match flash_comp {
-            Some(fc) => relayvsr::FlashVsrConfig::from_component(fc)
-                .map_err(|e| Error::Config(e.to_string()))?,
-            None => relayvsr::FlashVsrConfig::canonical(),
-        };
-        let model = relayvsr::RelayVsrModel::new(relayvsr::RelayVsrConfig { wan, flash })
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
     Ok(None)
 }
 
-fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedCheckpoint>> {
-    if upscale_dat2::looks_like_upscale_dat2_component(comp) {
-        let (config, _) = upscale_dat2::infer_dat2_config_from_component(comp)?;
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "upscale-dat2",
-            format!("upscale-dat2-{}x", config.scale),
-            &comp.name,
-        )));
-    }
-    if birefnet::looks_like_birefnet_component(comp) {
-        let (config, _) = birefnet::infer_birefnet_config_from_component(comp)?;
-        let variant = if config.embed_dim == 192 {
-            "birefnet-swin-l".to_owned()
-        } else {
-            format!("birefnet-d{}", config.embed_dim)
-        };
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "bi-ref-net",
-            variant,
-            &comp.name,
-        )));
-    }
-    if face_detailer::looks_like_yunet_component(comp) {
-        let (config, _) = face_detailer::infer_yunet_config_from_component(comp)?;
-        let variant = match config.variant {
-            face_detailer::YuNetVariant::Nano => "face-identity-yunet-n",
-            face_detailer::YuNetVariant::Small => "face-identity-yunet-s",
-        };
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "face-identity",
-            variant,
-            &comp.name,
-        )));
-    }
-    if face_swap::looks_like_arcface_component(comp) {
-        let (config, _) = face_swap::infer_arcface_config_from_component(comp)?;
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "face-identity",
-            format!("face-identity-{}", config.model_name),
-            &comp.name,
-        )));
-    }
-    if face_swap::looks_like_adain_swapper_component(comp) {
-        let (config, _) = face_swap::infer_adain_swapper_config_from_component(comp)?;
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "face-identity",
-            format!("face-identity-{}", config.model_name),
-            &comp.name,
-        )));
-    }
-    Ok(None)
-}
-
-/// Identify the DiT/UNet [`DitArchitecture`] described by a `cozytensors/1` [`Header`].
+/// Identify the migrated DiT [`DitArchitecture`] described by a `cozytensors/1` [`Header`].
 pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>> {
-    for name in ["transformer", "unet", relayvsr::WAN_COMPONENT_NAME] {
+    for name in ["transformer", "model"] {
         if let Some(comp) = header.component(name)
-            && let Some(arch) = try_resolve_dit_component(comp, header)?
+            && let Some(arch) = try_resolve_dit_component(comp)?
         {
             return Ok(arch);
         }
     }
     for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp, header)? {
+        if let Some(arch) = try_resolve_dit_component(comp)? {
             return Ok(arch);
         }
     }
@@ -747,57 +625,18 @@ pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>>
         .map(|c| format!("{}:{}", c.name, c.class.name))
         .collect();
     Err(Error::UnsupportedArchitecture(format!(
-        "No supported diffusion model architecture found in this checkpoint (components: {})",
+        "model_unmigrated: no migrated #[entrypoint] diffusion architecture found in this checkpoint (components: {})",
         names.join(", ")
     )))
 }
 
-/// Identify any supported Strassen model (DiT/UNet or standalone vision model) from a
-/// `cozytensors/1` [`Header`].
+/// Identify any migrated Strassen model from a `cozytensors/1` [`Header`].
 pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
-    for name in ["transformer", "unet", relayvsr::WAN_COMPONENT_NAME] {
-        if let Some(comp) = header.component(name)
-            && let Some(arch) = try_resolve_dit_component(comp, header)?
-        {
-            return Ok(ResolvedCheckpoint::from_dit(arch));
-        }
-    }
-    if let Some(comp) = header.component("model") {
-        if let Some(arch) = try_resolve_dit_component(comp, header)? {
-            return Ok(ResolvedCheckpoint::from_dit(arch));
-        }
-        if let Some(model) = try_resolve_non_dit_component(comp)? {
-            return Ok(model);
-        }
-    }
-    for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp, header)? {
-            return Ok(ResolvedCheckpoint::from_dit(arch));
-        }
-        if let Some(model) = try_resolve_non_dit_component(comp)? {
-            return Ok(model);
-        }
-    }
-    if qwen_lm::looks_like_qwen_lm_component(header) {
-        let comp = header.component("model")
-            .or_else(|| header.components().iter().find(|c| !c.tensors.is_empty() && !c.name.eq_ignore_ascii_case("vision")))
-            .or_else(|| header.components().first());
-        let variant = comp.and_then(|c| c.config.get("general.architecture").or_else(|| c.config.get("model_type")).and_then(Value::as_str)).unwrap_or("llm");
-        return Ok(ResolvedCheckpoint::non_dit("llm", variant, comp.map_or("model", |c| c.name.as_str())));
-    }
-    let names: Vec<String> = header
-        .components()
-        .iter()
-        .map(|c| format!("{}:{}", c.name, c.class.name))
-        .collect();
-    Err(Error::UnsupportedArchitecture(format!(
-        "No supported model architecture found in this checkpoint (components: {})",
-        names.join(", ")
-    )))
+    resolve_architecture(header).map(ResolvedCheckpoint::from_dit)
 }
 
 /// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
-/// and recommended `varena` lookahead depth across any supported DiT/UNet model.
+/// and recommended `varena` lookahead depth.
 pub fn inspect_checkpoint(
     path: &Path,
     vram_budget_bytes: u64,
@@ -821,63 +660,62 @@ pub fn inspect_checkpoint(
 }
 
 // ============================================================================
-// Generic Warm Runner, TextEncoder, Progress, & Staged Media Adapters
+// Unified Host Warm Session, Progress, VRAM Relief, & Staged Media Adapters
 // ============================================================================
 
-/// Warm plugin runner wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
+/// Resident warm GPU session wrapping [`HostAuthorSession`] inside `ConstructionWarmCache`.
 ///
-/// Tracks `active_adapters` so runtime LoRA hot-swaps happen in-place on the warm session with
-/// zero base-weight reload. Field declaration order is safety-critical: `step_ctx` and
-/// `native_te_cache` drop BEFORE `session` (which owns `Engine`) so scratch slabs and resident
-/// in-process native TE weights release while the CUDA context is live.
-pub struct WarmPluginRunner {
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    step_ctx: Option<strassen::ctx::StepCtx>,
+/// Field declaration order is safety-critical: `native_te_cache` drops BEFORE `host` (which
+/// unregisters its `varena` reclaim hook and tears down `AuthorSession` while its CUDA `Engine`
+/// context is still live).
+pub struct WarmEntrypointSession {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     native_te_cache: SharedNativeTeCache,
-    session: Box<dyn ModelSession>,
+    host: HostAuthorSession,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_loras: Arc<LoraSet>,
 }
 
-impl WarmPluginRunner {
-    pub fn new(session: Box<dyn ModelSession>) -> Self {
+impl WarmEntrypointSession {
+    pub fn new(host: HostAuthorSession) -> Self {
         Self {
-            step_ctx: None,
             native_te_cache: SharedNativeTeCache::new(),
-            session,
+            host,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
         }
     }
 
-    pub fn session_mut(&mut self) -> &mut dyn ModelSession {
-        &mut *self.session
+    pub fn host_mut(&mut self) -> &mut HostAuthorSession {
+        &mut self.host
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        self.session.engines()
+        vec![Arc::clone(self.host.engine())]
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
-        self.session.supports_host_ram_demotion()
+        self.host.engine().use_vmm_streaming()
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn release_scratch(&mut self) {
-        self.step_ctx = None;
-        self.session.release_scratch();
+        self.host.release_scratch();
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn demote(&mut self) {
-        self.step_ctx = None;
         self.native_te_cache.clear();
-        self.session.demote();
+        self.host.demote();
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        Some(self.host.has_mapped_gpu_weights())
     }
 }
 
@@ -906,9 +744,8 @@ fn build_plugin_engine(
     }
 }
 
-/// Live IPC [`RunProgressSink`] translating `ModelPlugin` step/stage events into 1-based
-/// `cozy-runtime` progress frames while keeping `wants_previews() == false` unless explicitly
-/// enabled (preserving `hello.previews == 0`).
+/// Live IPC [`RunProgressSink`] translating `#[entrypoint]` / `req.sample` step & stage events
+/// into 1-based `cozy-runtime` progress frames while keeping `wants_previews() == false`.
 pub struct IpcRunProgressSink<'a> {
     request_id: String,
     writer: &'a mut (dyn Write + Send),
@@ -1016,10 +853,8 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 }
 
-/// Host [`VramReliever`] adapter forwarding model-plugin pre-decode / OOM VRAM relief through
-/// `cozy-runtime::media_io` (and `vram_authority`), releasing resident in-process native TE
-/// weights first whenever tight VRAM headroom requires reclamation before VAE decode.
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+/// Host [`VramReliever`] adapter forwarding pre-decode / OOM VRAM relief through
+/// `cozy-runtime::media_io` while evicting cached fallback native TE weights when VRAM is tight.
 struct HostVramReliever<'a> {
     native_te_cache: Option<&'a SharedNativeTeCache>,
 }
@@ -1048,9 +883,6 @@ impl VramReliever for HostVramReliever<'_> {
     }
 }
 
-/// Host [`strassen_model::LoraLoader`] adapter allowing plugins with stage-conditional adapter
-/// slots to load any bound TensorFS LoRA checkpoint on demand.
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 struct HostLoraLoader;
 
 impl strassen_model::LoraLoader for HostLoraLoader {
@@ -1096,11 +928,7 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Convert Engine's `Invoke.inputs` staged allowlist into a [`cozy_plugin_spec::StagedInputs`]
-/// allowlist for `ModelPlugin` staged-media resolution.
-///
-/// Mirrors [`executor_api::StagedInputs::from_invoke`]: indexes by exact field key, full
-/// `sha256:<64-hex>` digest, and bare 64-char hex digest, never exposing raw host paths as keys.
+/// Convert Engine's `Invoke.inputs` staged allowlist into [`cozy_plugin_spec::StagedInputs`].
 pub fn staged_inputs_from_invoke(
     inputs: &BTreeMap<String, executor_api::InputFile>,
 ) -> PluginStagedInputs {
@@ -1138,12 +966,14 @@ pub fn staged_inputs_from_invoke(
     staged
 }
 
-/// Prepared invocation state stored between `PrepareRequest` and `Invoke` for a migrated
-/// [`ModelPlugin`].
+/// Prepared invocation state stored between `PrepareRequest` and `Invoke` for a registered
+/// `#[entrypoint]` package.
 pub struct PreparedPluginCall {
     pub plugin_id: &'static str,
     pub entrypoint: String,
-    pub invocation: PreparedInvocation,
+    pub raw_payload: Value,
+    pub prepare_meta: PluginPrepareMeta,
+    pub hints: EntrypointPrepareHints,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub adjustments: Vec<Value>,
@@ -1157,7 +987,6 @@ pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
         ModelError::Strassen(inner) => inner,
         ModelError::Weights(msg) => Error::Weights(msg),
         ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
-        // `strassen::Error` has no variant for it: carry the stable code as the message prefix.
         ModelError::LlmUnavailable(err) => {
             Error::TextEncoder(format!("{}: {err}", cozy_plugin_spec::LlmUnavailable::CODE))
         }
@@ -1176,21 +1005,16 @@ fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
     }
 }
 
-/// Thin runtime plugin host serving 100% of Strassen v1 [`ModelPlugin`]s (`cr-402` S6,
-/// `cr-406`, `cr-410` Wave 5, `cr-419`).
+/// Pure `#[entrypoint]` runtime host dispatching registered [`EntrypointPackage`]s directly
+/// through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 #[derive(Debug, Default)]
 pub struct PluginHost {
     registry: PluginRegistry,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    unsupported_follower_plugins: Mutex<BTreeSet<&'static str>>,
 }
 
 impl PluginHost {
     pub fn new(registry: PluginRegistry) -> Self {
-        Self {
-            registry,
-            unsupported_follower_plugins: Mutex::new(BTreeSet::new()),
-        }
+        Self { registry }
     }
 
     pub fn default_builtin() -> Self {
@@ -1207,18 +1031,14 @@ impl PluginHost {
         &mut self.registry
     }
 
-    /// Resolve a registered [`ModelPlugin`] by canonical ID, family slug, short name, or alias.
-    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<dyn ErasedModelPlugin>> {
+    /// Resolve a registered [`EntrypointPackage`] by canonical ID, family slug, short name, or
+    /// alias.
+    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<EntrypointPackage>> {
         self.registry.resolve(id_or_family).cloned()
     }
 
-    /// Parse, validate, and prepare a wire request during `PrepareRequest` for a migrated
-    /// [`ModelPlugin`].
-    ///
-    /// Consumes host-level execution controls (`profile`, `attention_backend`, `attention_kernel`)
-    /// cleanly, emits `"ignored"` adjustments for unconsumed `HOST_ENVELOPE_FIELDS` (`lora_mode`,
-    /// `edit_frame`, `face_identity`), and forwards the sanitized model payload into
-    /// [`ErasedModelPlugin::prepare_wire`] so unknown and retired fields are refused loudly.
+    /// Parse, validate, and prepare a wire request during `PrepareRequest` for a registered
+    /// `#[entrypoint]` package.
     pub fn prepare_request(
         &self,
         id_or_family: &str,
@@ -1226,11 +1046,16 @@ impl PluginHost {
         payload: &Value,
         meta: &HostPrepareMeta<'_>,
     ) -> std::result::Result<PreparedPluginCall, String> {
-        let plugin = self
-            .registry
-            .resolve(id_or_family)
-            .ok_or_else(|| format!("no ModelPlugin registered for `{id_or_family}`"))?;
-        let spec = plugin.plugin_spec();
+        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+            if self.registry.is_known_unmigrated(id_or_family) {
+                format!(
+                    "model_unmigrated: `{id_or_family}` has not yet been migrated onto #[entrypoint] + req.sample"
+                )
+            } else {
+                format!("no #[entrypoint] package registered for `{id_or_family}`")
+            }
+        })?;
+        let spec = pkg.spec();
 
         let normalized = if payload.is_null() {
             serde_json::json!({})
@@ -1241,16 +1066,10 @@ impl PluginHost {
             .as_object()
             .ok_or_else(|| format!("request payload for `{}` must be a JSON object", spec.id))?;
 
-        let effective_entrypoint = plugin
+        let effective_entrypoint = pkg
             .resolve_entrypoint_alias(meta.application, entrypoint, &normalized)
             .unwrap_or(entrypoint);
 
-        // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
-        // `profile`/`attention_backend`/`attention_kernel` as host-consumed, plus any host-envelope
-        // field explicitly declared by this plugin entrypoint or companion spec (e.g. `edit_frame`
-        // for `flux-2`, `ideogram-4-6`, `fibo-2`, `qwen-image-2`), then drop the three host-only
-        // execution controls before handing the strict model payload to the plugin's
-        // `#[derive(ModelInputs)]` parser.
         let mut consumed_host_fields: Vec<&str> =
             vec!["profile", "attention_backend", "attention_kernel"];
         let ep_lookup = if effective_entrypoint.is_empty() {
@@ -1261,12 +1080,11 @@ impl PluginHost {
         } else {
             effective_entrypoint
         };
-        if let Some(ep_fields) = plugin
+        if let Some(ep_fields) = pkg
             .wire_fields_for_entrypoint(ep_lookup)
             .or_else(|| spec.entrypoint(ep_lookup).map(|ep| ep.fields))
             .or_else(|| {
-                plugin
-                    .plugin_companion_specs()
+                pkg.companion_specs
                     .iter()
                     .find_map(|cs| cs.entrypoint(ep_lookup).map(|ep| ep.fields))
             })
@@ -1292,7 +1110,7 @@ impl PluginHost {
             map.remove("attention_kernel");
         }
 
-        let plugin_meta = PluginPrepareMeta {
+        let prepare_meta = PluginPrepareMeta {
             application: meta.application.to_owned(),
             variant_name: meta.variant_name.to_owned(),
             block_count: meta.block_count,
@@ -1300,24 +1118,25 @@ impl PluginHost {
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
             encode_only: meta.encode_only,
         };
-        let mut invocation = plugin
-            .prepare_wire(effective_entrypoint, sanitized, &plugin_meta)
+        let mut hints = pkg
+            .prepare_invocation(effective_entrypoint, sanitized.clone(), &prepare_meta, None)
             .map_err(|e| e.to_string())?;
-        let default_profile = plugin.default_profile_for_prepared(&invocation);
         let (profile, attention_backend) =
-            crate::parse_inference_profile_and_attention_with_default(obj, default_profile)?;
-        let mut features = invocation.features.clone();
+            crate::parse_inference_profile_and_attention_with_default(obj, hints.default_profile)?;
+        let mut features = hints.features.clone();
         features.insert("profile".into(), Value::from(profile.as_str()));
         if let Some(backend) = attention_backend {
             features.insert("attention_backend".into(), Value::from(backend.as_str()));
         }
-        let geometry = invocation.geometry;
-        adjustments.append(&mut invocation.adjustments);
+        let geometry = hints.geometry;
+        adjustments.append(&mut hints.adjustments);
 
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
             entrypoint: effective_entrypoint.to_owned(),
-            invocation,
+            raw_payload: sanitized,
+            prepare_meta,
+            hints,
             profile,
             attention_backend,
             adjustments,
@@ -1326,38 +1145,161 @@ impl PluginHost {
         })
     }
 
-    /// Resolve staged file references for a previously prepared plugin call against Engine's
-    /// `Invoke.inputs`.
+    /// Resolve staged media ONCE after `Invoke.inputs` arrive so BOTH VRAM admission
+    /// (`call.geometry`) AND `#[entrypoint]` execution (`call.hints.resolved_slot_configs`,
+    /// `call.hints.staged_media`) read the exact same immutable resolved geometry!
     pub fn resolve_prepared_inputs(
         &self,
         id_or_family: &str,
         call: &mut PreparedPluginCall,
         invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
     ) -> std::result::Result<(), ResolvePreparedError> {
-        let Some(plugin) = self.registry.resolve(id_or_family) else {
+        let Some(pkg) = self.registry.resolve(id_or_family) else {
             return Err(ResolvePreparedError::TypeMismatch(format!(
-                "no ModelPlugin registered for `{id_or_family}`"
+                "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             )));
         };
         let staged = staged_inputs_from_invoke(invoke_inputs);
-        if let Err(err) = plugin.resolve_staged_prepared(&mut call.invocation, &staged) {
-            return match err {
-                ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. }) => {
-                    Err(ResolvePreparedError::NotStaged(StagedInputError::new(
-                        field, id,
-                    )))
-                }
-                other => Err(ResolvePreparedError::TypeMismatch(other.to_string())),
-            };
-        }
-        call.geometry = call.invocation.geometry;
+        let resolved_hints = match pkg.prepare_invocation(
+            &call.entrypoint,
+            call.raw_payload.clone(),
+            &call.prepare_meta,
+            Some(&staged),
+        ) {
+            Ok(h) => h,
+            Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. })) => {
+                return Err(ResolvePreparedError::NotStaged(StagedInputError::new(
+                    field, id,
+                )));
+            }
+            Err(other) => return Err(ResolvePreparedError::TypeMismatch(other.to_string())),
+        };
+        call.geometry = resolved_hints.geometry;
+        call.hints = resolved_hints;
         Ok(())
     }
 
-    /// Execute a prepared migrated [`ModelPlugin`] end-to-end on the live runtime host:
-    /// warm session cache, shared `Flux2Vae` pooling, hot-swapped LoRAs, the native
-    /// `TextEncoderService`, 1-based IPC progress, cooperative cancel, `StepYieldGate`
-    /// preemption, and spool output conversion.
+    /// Execute a weightless / CPU-only `#[entrypoint]` package (such as a multi-child workflow
+    /// orchestrator spawning typed GPU children through `Engine::calls`) on ANY build without
+    /// requiring CUDA/Metal or bound checkpoints.
+    pub(crate) fn execute_weightless(
+        &self,
+        id_or_family: &str,
+        call: PreparedPluginCall,
+        run_ctx: &mut HostRunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+            Error::Config(format!(
+                "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
+            ))
+        })?;
+        let spec = pkg.spec();
+        let engine = Engine::cpu(SmArch::Sm120);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&engine), store)
+            .map_err(model_error_to_strassen)?;
+
+        let weights = strassen_model::WeightSlots::new();
+        let request_id = run_ctx.request_id().to_owned();
+        let invoke_meta = strassen_model::InvokeMeta {
+            variant_name: spec.id.to_owned(),
+            vram_cap_bytes: None,
+            invoke_unbound: BTreeMap::new(),
+            request_id: Some(request_id.clone()),
+            operation_package: Some(spec.id.to_owned()),
+            operation_name: Some(call.hints.canonical_entrypoint.clone()),
+        };
+        let work_dir = run_ctx.create_work_dir()?;
+        let cancel_token = run_ctx.cancel_token();
+        let child_dispatcher = run_ctx.child_dispatcher().cloned();
+        let wait_permit = run_ctx.wait_permit().cloned();
+        let yield_gate = crate::server::active_yield_gate(&request_id);
+        let expected_hash = self
+            .registry
+            .operations()
+            .get(spec.id, &call.hints.canonical_entrypoint)
+            .map(|r| r.schema_hash());
+
+        let mut progress_sink = IpcRunProgressSink::new(
+            &request_id,
+            run_ctx.writer_mut(),
+            Arc::clone(&cancel_token),
+        );
+        let step_ctx = strassen::ctx::StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024)?
+            .with_cancel(Arc::clone(&cancel_token));
+        let fallback_te = strassen_model::NullTextEncoder;
+        let empty_staged = PluginStagedInputs::new();
+        let tap_recorder = strassen_model::TapRecorder::disabled();
+        let mut plugin_ctx = PluginRunCtx::new(
+            Arc::clone(&engine),
+            step_ctx,
+            &weights,
+            &fallback_te,
+            &empty_staged,
+            &mut progress_sink,
+            tap_recorder,
+            yield_gate,
+            Arc::clone(&cancel_token),
+        )
+        .with_work_dir(work_dir.path().to_path_buf())
+        .with_policies(
+            call.profile,
+            call.attention_backend,
+            strassen::QuantPolicy::auto(),
+        )
+        .with_invoke_meta(invoke_meta);
+        if let Some(dispatcher) = child_dispatcher {
+            plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+        }
+        if let Some(permit) = wait_permit {
+            plugin_ctx = plugin_ctx.with_wait_permit(permit);
+        }
+
+        let run_res = host.run_entrypoint(
+            &mut plugin_ctx,
+            self.registry.operations(),
+            spec.id,
+            &call.hints.canonical_entrypoint,
+            expected_hash,
+            &call.hints,
+            false,
+        );
+        let mut meta = plugin_ctx.run_meta().clone();
+        let emitted_images = plugin_ctx.take_emitted_images();
+        let emitted_videos = plugin_ctx.take_emitted_videos();
+        let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
+        let run_warnings = std::mem::take(&mut meta.warnings);
+        drop(plugin_ctx);
+
+        let io_err = progress_sink.take_io_error();
+        for w in run_warnings {
+            run_ctx.warn(w);
+        }
+        if let Some(io_err) = io_err {
+            return Err(Error::Io(io_err));
+        }
+        if cancel_token.load(Ordering::Acquire) || matches!(run_res, Err(ModelError::Cancelled)) {
+            return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
+        }
+        match run_res {
+            Ok((raw_output, peak_vram_bytes)) => convert_entrypoint_output(
+                raw_output,
+                emitted_images,
+                emitted_videos,
+                emitted_sidecars,
+                meta,
+                peak_vram_bytes,
+                false,
+            ),
+            Err(err) => Err(model_error_to_strassen(err)),
+        }
+    }
+
+    /// Execute a prepared `#[entrypoint]` package end-to-end on the live runtime host:
+    /// declarative slot mounting, warm [`HostAuthorSession`] reuse, atomic adapter/DoRA hot-swap,
+    /// policy validation (`S4`), independent attention precision, native on-device TE, 1-based IPC
+    /// progress, cooperative cancellation preserving warm weights, RAII artifact cleanup (`S3`),
+    /// high-water peak VRAM (`S5`), and spool output conversion.
     pub(crate) fn execute_prepared(
         &self,
         id_or_family: &str,
@@ -1367,75 +1309,41 @@ impl PluginHost {
         load_ctx: &LoadCtx<'_>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        {
-            let plugin = self
-                .registry
-                .resolve(id_or_family)
-                .ok_or_else(|| Error::Config(format!("no ModelPlugin registered for `{id_or_family}`")))?;
-            let spec = plugin.plugin_spec();
+        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+            Error::Config(format!(
+                "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
+            ))
+        })?;
+        let spec = pkg.spec();
 
-            let mut call = call;
-            match plugin
-                .delegate_prepared(call.invocation)
-                .map_err(model_error_to_strassen)?
-            {
-                strassen_model::PreparedDelegation::Local(inv) => {
-                    call.invocation = inv;
-                }
-                strassen_model::PreparedDelegation::Delegate {
-                    target_plugin,
-                    target_plugin_id,
-                    entrypoint,
-                    invocation,
-                } => {
-                    if target_plugin_id == spec.id {
-                        return Err(Error::Config(format!(
-                            "plugin `{}` attempted to delegate execution to itself",
-                            spec.id
-                        )));
-                    }
-                    call.plugin_id = target_plugin_id;
-                    call.entrypoint = entrypoint;
-                    call.invocation = invocation;
-                    return self.execute_prepared(
-                        target_plugin,
-                        bind,
-                        warm_cache,
-                        call,
-                        load_ctx,
-                        run_ctx,
-                    );
-                }
-            }
+        let turbo = call.hints.turbo
+            || call
+                .features
+                .get("turbo")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let (active_dit, active_vae) = bind.select_dit_and_vae(turbo);
+        let vae_source = active_vae.or_else(|| {
+            (active_dit.header().component("vae").is_some()
+                || active_dit.header().component("video_vae").is_some()
+                || active_dit.header().component("vae_decoder").is_some())
+            .then(|| Arc::clone(&active_dit))
+        });
 
-            let turbo = call.invocation.turbo
-                || call
-                    .features
-                    .get("turbo")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            let (active_dit, active_vae) = bind.select_dit_and_vae(turbo);
-            let vae_source = active_vae.or_else(|| {
-                (active_dit.header().component("vae").is_some()
-                    || active_dit.header().component("video_vae").is_some()
-                    || active_dit.header().component("vae_decoder").is_some())
-                .then(|| Arc::clone(&active_dit))
-            });
+        let clip_ckpt = bind
+            .active_slots()
+            .find(|(_, ck)| {
+                ck.header().component("text_encoder_2").is_some()
+                    || ck.header().component("clip").is_some()
+            })
+            .map(|(_, ck)| Arc::clone(ck));
+        let tok2_ckpt = bind
+            .active_slots()
+            .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
+            .map(|(_, ck)| Arc::clone(ck));
 
-            let clip_ckpt = bind
-                .active_slots()
-                .find(|(_, ck)| {
-                    ck.header().component("text_encoder_2").is_some()
-                        || ck.header().component("clip").is_some()
-                })
-                .map(|(_, ck)| Arc::clone(ck));
-            let tok2_ckpt = bind
-                .active_slots()
-                .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
-                .map(|(_, ck)| Arc::clone(ck));
-
-            let lookup_standard_companion = |name: &str| -> Option<Arc<tensorfs::store::Checkpoint>> {
+        let lookup_standard_companion =
+            |name: &str| -> Option<Arc<tensorfs::store::Checkpoint>> {
                 match name {
                     "connectors" => bind.connectors_checkpoint.clone(),
                     "latent_upsampler" => bind.latent_upsampler_checkpoint.clone(),
@@ -1448,218 +1356,214 @@ impl PluginHost {
                     _ => None,
                 }
             };
-            let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> =
-                plugin
-                    .companion_slots()
+        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
+            .companion_slots
+            .iter()
+            .filter_map(|comp_spec| {
+                if comp_spec
+                    .unbound_leaves
                     .iter()
-                    .filter_map(|comp_spec| {
-                        if comp_spec
-                            .unbound_leaves
-                            .iter()
-                            .any(|leaf| bind.is_slot_leaf_unbound(leaf))
-                        {
-                            return None;
-                        }
-                        let ck = comp_spec
-                            .fallback_slots
-                            .iter()
-                            .find_map(|s| lookup_standard_companion(s))
-                            .or_else(|| {
-                                bind.active_slots()
-                                    .find(|(_, ck)| {
-                                        ck.header().component(comp_spec.component_name).is_some()
-                                    })
-                                    .map(|(_, ck)| Arc::clone(ck))
-                            })?;
-                        Some((
-                            comp_spec.slot_name,
-                            comp_spec.component_name,
-                            ck,
-                            comp_spec.include_in_warm_key,
-                        ))
-                    })
-                    .collect();
+                    .any(|leaf| bind.is_slot_leaf_unbound(leaf))
+                {
+                    return None;
+                }
+                let ck = comp_spec
+                    .fallback_slots
+                    .iter()
+                    .find_map(|s| lookup_standard_companion(s))
+                    .or_else(|| {
+                        bind.active_slots()
+                            .find(|(_, ck)| {
+                                ck.header().component(comp_spec.component_name).is_some()
+                            })
+                            .map(|(_, ck)| Arc::clone(ck))
+                    })?;
+                Some((
+                    comp_spec.slot_name,
+                    comp_spec.component_name,
+                    ck,
+                    comp_spec.include_in_warm_key,
+                ))
+            })
+            .collect();
 
-            let populate_companions = |weights: &mut strassen_model::WeightSlots| {
-                if let Some(ref ck) = bind.connectors_checkpoint {
-                    weights.insert_checkpoint("connectors", Arc::clone(ck), Some("connectors".to_owned()));
-                }
-                if let Some(ref ck) = bind.latent_upsampler_checkpoint {
-                    weights.insert_checkpoint(
-                        "latent_upsampler",
-                        Arc::clone(ck),
-                        Some("latent_upsampler".to_owned()),
-                    );
-                }
-                for (slot_name, comp_name, ck, _) in &plugin_companions {
-                    weights.insert_checkpoint(
-                        *slot_name,
-                        Arc::clone(ck),
-                        Some((*comp_name).to_owned()),
-                    );
-                }
-                if let Some(ref ck) = bind.audio_vae_checkpoint {
-                    weights.insert_checkpoint("audio_vae", Arc::clone(ck), Some("audio_vae".to_owned()));
-                }
-                if let Some(ref ck) = bind.vocoder_checkpoint {
-                    weights.insert_checkpoint("vocoder", Arc::clone(ck), Some("vocoder".to_owned()));
-                }
-                if let Some(ref ck) = bind.text_connector_checkpoint {
-                    weights.insert_checkpoint(
-                        "text_connector",
-                        Arc::clone(ck),
-                        Some("text_connector".to_owned()),
-                    );
-                }
-                if let Some(ref ck) = bind.flash_vsr_checkpoint {
-                    weights.insert_checkpoint("flash_vsr", Arc::clone(ck), Some("flash_vsr".to_owned()));
-                }
-                if let Some(ref ck) = clip_ckpt {
-                    weights.insert_checkpoint(
-                        "text_encoder_2",
-                        Arc::clone(ck),
-                        Some("text_encoder_2".to_owned()),
-                    );
-                }
-                if let Some(ref ck) = tok2_ckpt {
-                    weights.insert_checkpoint(
-                        "tokenizer_2",
-                        Arc::clone(ck),
-                        Some("tokenizer_2".to_owned()),
-                    );
-                }
+        let invoke_sources = bind.open_invoke_source_checkpoints()?;
+        let session_key_tags = call.hints.session_key_tags.clone();
+
+        let mut load_weights = strassen_model::WeightSlots::new();
+        load_weights.insert_checkpoint(
+            "transformer",
+            Arc::clone(&active_dit),
+            Some("transformer".to_owned()),
+        );
+        load_weights.insert_checkpoint("model", Arc::clone(&active_dit), None);
+        load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), None);
+        if let Some(ref vae_ckpt) = vae_source {
+            let vae_comp = if vae_ckpt.header().component("vae").is_some() {
+                "vae"
+            } else if vae_ckpt.header().component("video_vae").is_some() {
+                "video_vae"
+            } else {
+                "vae_decoder"
             };
-
-            // Open per-invoke `Invoke.sources` upfront so `validate_before_load`, `warm_session_key`,
-            // `load_session_for`, and `run_prepared` all see the complete bound checkpoint set.
-            let invoke_sources = bind.open_invoke_source_checkpoints()?;
-            let session_key_tags = call.invocation.session_key_tags.clone();
-
-            let populate_weight_slots = |weights: &mut strassen_model::WeightSlots| {
-                weights.insert_checkpoint(
-                    "transformer",
-                    Arc::clone(&active_dit),
-                    Some("transformer".to_owned()),
-                );
-                weights.insert_checkpoint("model", Arc::clone(&active_dit), None);
-                weights.insert_checkpoint(
-                    "primary",
-                    Arc::clone(&bind.primary_checkpoint),
-                    None,
-                );
-                if let Some(ref vae_ckpt) = vae_source {
-                    let vae_comp = if vae_ckpt.header().component("vae").is_some() {
-                        "vae"
-                    } else if vae_ckpt.header().component("video_vae").is_some() {
-                        "video_vae"
-                    } else {
-                        "vae_decoder"
-                    };
-                    weights.insert_checkpoint(
-                        "vae",
-                        Arc::clone(vae_ckpt),
-                        Some(vae_comp.to_owned()),
-                    );
-                }
-                if let Some(ref flash_ck) = bind.flash_vsr_checkpoint {
-                    weights.insert_checkpoint(
-                        "flash",
-                        Arc::clone(flash_ck),
-                        Some("flash".to_owned()),
-                    );
-                }
-                if let Some(ref ck) = bind.pdd8_checkpoint {
-                    weights.insert_checkpoint("pdd8", Arc::clone(ck), None);
-                    weights.insert_checkpoint("turbo_lora", Arc::clone(ck), None);
-                }
-                if let Some(ref ck) = bind.regenerate_lora_checkpoint {
-                    weights.insert_checkpoint("regenerate_lora", Arc::clone(ck), None);
-                }
-                populate_companions(weights);
-                for (slot_name, ck) in bind.active_slots() {
-                    if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
-                        && weights.checkpoint(slot_name).is_none()
+            load_weights.insert_checkpoint(
+                "vae",
+                Arc::clone(vae_ckpt),
+                Some(vae_comp.to_owned()),
+            );
+        }
+        if let Some(ref ck) = bind.connectors_checkpoint {
+            load_weights.insert_checkpoint("connectors", Arc::clone(ck), Some("connectors".into()));
+        }
+        if let Some(ref ck) = bind.latent_upsampler_checkpoint {
+            load_weights.insert_checkpoint(
+                "latent_upsampler",
+                Arc::clone(ck),
+                Some("latent_upsampler".into()),
+            );
+        }
+        for (slot_name, comp_name, ck, _) in &plugin_companions {
+            load_weights.insert_checkpoint(
+                *slot_name,
+                Arc::clone(ck),
+                Some((*comp_name).to_owned()),
+            );
+        }
+        if let Some(ref ck) = bind.audio_vae_checkpoint {
+            load_weights.insert_checkpoint("audio_vae", Arc::clone(ck), Some("audio_vae".into()));
+        }
+        if let Some(ref ck) = bind.vocoder_checkpoint {
+            load_weights.insert_checkpoint("vocoder", Arc::clone(ck), Some("vocoder".into()));
+        }
+        if let Some(ref ck) = bind.text_connector_checkpoint {
+            load_weights.insert_checkpoint(
+                "text_connector",
+                Arc::clone(ck),
+                Some("text_connector".into()),
+            );
+        }
+        if let Some(ref ck) = bind.flash_vsr_checkpoint {
+            load_weights.insert_checkpoint("flash_vsr", Arc::clone(ck), Some("flash_vsr".into()));
+        }
+        if let Some(ref ck) = clip_ckpt {
+            load_weights.insert_checkpoint(
+                "text_encoder_2",
+                Arc::clone(ck),
+                Some("text_encoder_2".into()),
+            );
+        }
+        if let Some(ref ck) = tok2_ckpt {
+            load_weights.insert_checkpoint(
+                "tokenizer_2",
+                Arc::clone(ck),
+                Some("tokenizer_2".into()),
+            );
+        }
+        if let Some(ref ck) = bind.pdd8_checkpoint {
+            load_weights.insert_checkpoint("pdd8", Arc::clone(ck), None);
+            load_weights.insert_checkpoint("turbo_lora", Arc::clone(ck), None);
+        }
+        if let Some(ref ck) = bind.regenerate_lora_checkpoint {
+            load_weights.insert_checkpoint("regenerate_lora", Arc::clone(ck), None);
+        }
+        for (slot_name, ck) in bind.active_slots() {
+            if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
+                && load_weights.checkpoint(slot_name).is_none()
+            {
+                load_weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
+            }
+            if !Arc::ptr_eq(ck, &active_dit) && !crate::lora_slots::checkpoint_is_lora_only(ck) {
+                for comp in ck.header().components() {
+                    if !matches!(
+                        comp.name.as_str(),
+                        "transformer" | "model" | "primary" | "vae" | "flash"
+                    ) && load_weights.checkpoint(&comp.name).is_none()
                     {
-                        weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
-                    }
-                    // Also index non-primary, non-LoRA companion checkpoints by their unique
-                    // component names (e.g. `"text_conditioner"`, `"decoder"`) when unoccupied.
-                    if !Arc::ptr_eq(ck, &active_dit)
-                        && !crate::lora_slots::checkpoint_is_lora_only(ck)
-                    {
-                        for comp in ck.header().components() {
-                            if !matches!(
-                                comp.name.as_str(),
-                                "transformer" | "model" | "primary" | "vae" | "flash"
-                            ) && weights.checkpoint(&comp.name).is_none()
-                            {
-                                weights.insert_checkpoint(
-                                    comp.name.clone(),
-                                    Arc::clone(ck),
-                                    Some(comp.name.clone()),
-                                );
-                            }
-                        }
-                    }
-                }
-                for (slot_name, ck) in &invoke_sources {
-                    weights.insert_checkpoint(
-                        format!("invoke_source.{slot_name}"),
-                        Arc::clone(ck),
-                        None,
-                    );
-                    if !matches!(slot_name.as_str(), "transformer" | "model" | "primary" | "vae" | "flash")
-                        && weights.checkpoint(slot_name).is_none()
-                    {
-                        weights.insert_checkpoint(slot_name.clone(), Arc::clone(ck), None);
+                        load_weights.insert_checkpoint(
+                            comp.name.clone(),
+                            Arc::clone(ck),
+                            Some(comp.name.clone()),
+                        );
                     }
                 }
-                if let Some(ref tok) = bind.tokenizer {
-                    weights.insert_resource("tokenizer", Arc::clone(tok));
-                }
-                if let Some(ref tok2) = bind.tokenizer_2 {
-                    weights.insert_resource("tokenizer_2", Arc::clone(tok2));
-                }
-                weights.insert_resource(
-                    strassen_model::QUANT_POLICY_RESOURCE_KEY,
-                    Arc::new(load_ctx.quant_policy.clone()),
-                );
-                weights.insert_resource(
-                    strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY,
-                    Arc::new(load_ctx.vram_budget_bytes),
-                );
-                weights.insert_resource(
-                    strassen_model::VARIANT_NAME_RESOURCE_KEY,
-                    Arc::new(bind.variant_name.to_owned()),
-                );
-                weights.insert_resource(
-                    strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
-                    Arc::new(bind.invoke_unbound.clone()),
-                );
-                if let Some(cap) = load_ctx.vram_cap_bytes {
-                    weights.insert_resource(
-                        strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
-                        Arc::new(cap),
-                    );
-                }
-                for (tag_k, tag_v) in &session_key_tags {
-                    weights.insert_resource(
-                        format!("session_tag:{tag_k}"),
-                        Arc::new(tag_v.clone()),
-                    );
-                }
-            };
+            }
+        }
+        for (slot_name, ck) in &invoke_sources {
+            load_weights.insert_checkpoint(format!("invoke_source.{slot_name}"), Arc::clone(ck), None);
+            if !matches!(slot_name.as_str(), "transformer" | "model" | "primary" | "vae" | "flash")
+                && load_weights.checkpoint(slot_name).is_none()
+            {
+                load_weights.insert_checkpoint(slot_name.clone(), Arc::clone(ck), None);
+            }
+        }
+        if let Some(ref tok) = bind.tokenizer {
+            load_weights.insert_resource("tokenizer", Arc::clone(tok));
+        }
+        if let Some(ref tok2) = bind.tokenizer_2 {
+            load_weights.insert_resource("tokenizer_2", Arc::clone(tok2));
+        }
+        load_weights.insert_resource(
+            strassen_model::QUANT_POLICY_RESOURCE_KEY,
+            Arc::new(load_ctx.quant_policy.clone()),
+        );
+        load_weights.insert_resource(
+            strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY,
+            Arc::new(load_ctx.vram_budget_bytes),
+        );
+        load_weights.insert_resource(
+            strassen_model::VARIANT_NAME_RESOURCE_KEY,
+            Arc::new(bind.variant_name.to_owned()),
+        );
+        load_weights.insert_resource(
+            strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
+            Arc::new(bind.invoke_unbound.clone()),
+        );
+        if let Some(cap) = load_ctx.vram_cap_bytes {
+            load_weights.insert_resource(
+                strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
+                Arc::new(cap),
+            );
+        }
+        for (tag_k, tag_v) in &session_key_tags {
+            load_weights.insert_resource(format!("session_tag:{tag_k}"), Arc::new(tag_v.clone()));
+        }
 
-            let mut load_weights = strassen_model::WeightSlots::new();
-            populate_weight_slots(&mut load_weights);
+        pkg.validate_before_load(&call.hints, &load_weights)
+            .map_err(model_error_to_strassen)?;
 
-            // Run fast pre-load validation BEFORE warm-cache lookup or GPU weight allocation!
-            plugin
-                .validate_before_load(&call.invocation, &load_weights)
+        let Some(mount_plan) = pkg
+            .build_mount_plan(&load_weights, &call.hints)
+            .map_err(model_error_to_strassen)?
+        else {
+            return self.execute_weightless(id_or_family, call, run_ctx);
+        };
+
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            // Detect primary checkpoint lane and validate `quant_policy` BEFORE touching GPU/cache!
+            let primary_lane = mount_plan
+                .primary_quant_slot
+                .as_ref()
+                .and_then(|(slot, comp_hint)| {
+                    let ck = load_weights
+                        .checkpoint(slot)
+                        .or_else(|| load_weights.checkpoint("transformer"))?;
+                    let comp = comp_hint
+                        .as_deref()
+                        .and_then(|c| ck.header().component(c))
+                        .or_else(|| ck.header().component("transformer"))
+                        .or_else(|| ck.components().first())?;
+                    Some(detect_component_quant_lane(comp))
+                })
+                .unwrap_or(QuantLane::Bf16);
+            let supported_policies = SupportedPolicies::for_native_checkpoint_lane(
+                pkg.workload.unwrap_or(ModelWorkload::ImageDit),
+                primary_lane,
+            );
+            validate_quant_policy(&load_ctx.quant_policy, spec.title, &supported_policies)
                 .map_err(model_error_to_strassen)?;
 
-            let warm_spec = plugin.warm_session_key(&call.invocation, &load_weights, call.profile);
-            let warm_key = if let Some(ref spec_key) = warm_spec {
+            let warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
@@ -1708,62 +1612,19 @@ impl PluginHost {
                     load_ctx.quant_policy.clone(),
                 )
                 .with_flag("variant", bind.variant_name);
-                let mut explicit_companion_shas: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                if let Some(ref ck) = bind.connectors_checkpoint {
-                    key = key.with_companion("connectors", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                if let Some(ref ck) = bind.latent_upsampler_checkpoint {
-                    key = key.with_companion("latent_upsampler", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
+                let mut explicit_companion_shas: BTreeSet<String> = BTreeSet::new();
                 for (slot_name, _, ck, include_in_warm_key) in &plugin_companions {
                     if *include_in_warm_key {
                         key = key.with_companion(*slot_name, &ck.id().sha256);
                         explicit_companion_shas.insert(ck.id().sha256.clone());
                     }
                 }
-                if let Some(ref ck) = bind.audio_vae_checkpoint {
-                    key = key.with_companion("audio_vae", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                if let Some(ref ck) = bind.vocoder_checkpoint {
-                    key = key.with_companion("vocoder", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                if let Some(ref ck) = bind.flash_vsr_checkpoint {
-                    key = key.with_companion("flash", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                if let Some(ref ck) = clip_ckpt {
-                    key = key.with_companion("clip", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                if let Some(ref ck) = tok2_ckpt {
-                    key = key.with_companion("tokenizer_2", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
-                }
-                // Key any additional non-LoRA companion weight checkpoints (e.g. `text_conditioner`,
-                // `decoder`, `text_encoder`, `face_detector`/`face_embedder`/`face_swapper`)
-                // deterministically so swapping a companion invalidates the warm cache while LoRA
-                // swaps continue hitting the resident base runner (0 base weight reload).
                 let mut companion_keys: Vec<(String, String)> = Vec::new();
                 for (slot_name, ck) in bind.active_slots() {
                     let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
                     let force_base_companion = matches!(
                         leaf,
-                        "text_encoder"
-                            | "text_encoder_2"
-                            | "flash"
-                            | "face_detector"
-                            | "detector"
-                            | "detection"
-                            | "face_embedder"
-                            | "embedder"
-                            | "recognition"
-                            | "face_swapper"
-                            | "swapper"
+                        "text_encoder" | "text_encoder_2" | "flash"
                     ) || ck.header().component("text_encoder").is_some()
                         || ck.header().component("text_encoder_2").is_some();
                     if Arc::ptr_eq(ck, &active_dit)
@@ -1792,126 +1653,32 @@ impl PluginHost {
                 key
             };
 
-            let active_pg = run_ctx.process_group().cloned();
-            let is_follower = active_pg
-                .as_ref()
-                .is_some_and(|pg| pg.is_distributed() && pg.rank() > 0);
-            let try_follower_session = is_follower
-                && !self
-                    .unsupported_follower_plugins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(spec.id);
-
-            let load_standard_lease = |key: WarmRunnerKey| {
-                warm_cache.acquire_typed_lease(
-                    key,
-                    |r| Ok(*r.0),
-                    |runner| WarmRunner(Box::new(runner)),
-                    |ev_dev| {
-                        let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
-                    },
-                    || -> Result<WarmPluginRunner> {
-                        let engine = build_plugin_engine(
-                            load_ctx.device,
-                            load_ctx.sidecar_path,
-                            load_ctx.vram_cap_bytes,
-                        )?;
-                        let session = plugin
-                            .load_session_for(engine, &load_weights, warm_spec.as_ref())
-                            .map_err(model_error_to_strassen)?;
-                        Ok(WarmPluginRunner::new(session))
-                    },
-                )
-            };
-
-            let mut lease = if try_follower_session {
-                let follower_key = warm_key.clone().with_flag("role", "follower");
-                match warm_cache.acquire_typed_lease(
-                    follower_key,
-                    |r| Ok(*r.0),
-                    |runner| WarmRunner(Box::new(runner)),
-                    |ev_dev| {
-                        let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
-                    },
-                    || -> Result<WarmPluginRunner> {
-                        let engine = build_plugin_engine(
-                            load_ctx.device,
-                            load_ctx.sidecar_path,
-                            load_ctx.vram_cap_bytes,
-                        )?;
-                        let session = plugin
-                            .load_follower_session(engine, &load_weights)
-                            .map_err(model_error_to_strassen)?;
-                        Ok(WarmPluginRunner::new(session))
-                    },
-                ) {
-                    Ok(lease) => lease,
-                    Err(Error::Unsupported(_)) => {
-                        self.unsupported_follower_plugins
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(spec.id);
-                        load_standard_lease(warm_key)?
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                load_standard_lease(warm_key)?
-            };
-
-            // Build per-invoke WeightSlots, attaching companion checkpoints and pooled Flux2Vae
-            // when the VAE component is AutoencoderKLFlux2 (0s cross-model VAE reuse).
-            let mut run_weights = load_weights;
-            if let Some(ref vae_ckpt) = vae_source {
-                let is_flux2_vae = vae_ckpt
-                    .component("vae")
-                    .ok()
-                    .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
-                    .is_some_and(|cfg| cfg.variant == strassen_components::vae::VaeVariant::Flux2);
-                if is_flux2_vae
-                    && plugin.uses_legacy_shared_flux2_vae()
-                    && let Some(shared_flux2_vae) = run_ctx.shared_flux2_vae()
-                {
-                    let policies = run_ctx.policies();
-                    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(policies.device, vae_ckpt);
-                    let (shared_entry, hit) = shared_flux2_vae.get_or_try_insert_with(
-                        vae_key.clone(),
-                        || -> Result<SharedFlux2VaeEntry> {
-                            let vae_engine =
-                                build_plugin_engine(policies.device, &policies.sidecar_path, None)?;
-                            let vae = strassen_components::vae::autoencoder_kl::Flux2Vae::from_checkpoint(
-                                Arc::clone(&vae_engine),
-                                Arc::clone(vae_ckpt),
-                            )?;
-                            Ok(SharedFlux2VaeEntry {
-                                vae: Arc::new(vae),
-                                engine: vae_engine,
-                            })
-                        },
+            let mut lease = warm_cache.acquire_typed_lease(
+                warm_key,
+                |r| Ok(*r.0),
+                |runner| WarmRunner(Box::new(runner)),
+                |ev_dev| {
+                    let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+                },
+                || -> Result<WarmEntrypointSession> {
+                    let engine = build_plugin_engine(
+                        load_ctx.device,
+                        load_ctx.sidecar_path,
+                        load_ctx.vram_cap_bytes,
                     )?;
-                    if hit {
-                        tracing::info!(
-                            plugin = spec.id,
-                            vae_weights_fp = %vae_key.weights_fingerprint,
-                            vae_config_fp = %vae_key.config_fingerprint,
-                            "ModelPlugin reused shared Flux2Vae by weight+config fingerprint (0s reload)"
-                        );
-                    }
-                    run_weights.insert_resource(
-                        strassen_components::vae::SHARED_FLUX2_VAE_RESOURCE_KEY,
-                        Arc::new(strassen_components::vae::SharedFlux2VaeHandle {
-                            vae: shared_entry.vae,
-                            engine: shared_entry.engine,
-                        }),
-                    );
-                }
-            }
+                    let store = Arc::new(CheckpointWeightStore::new());
+                    let mut host =
+                        HostAuthorSession::open_for_session(engine, &load_weights, store)
+                            .map_err(model_error_to_strassen)?;
+                    host.mount_plan(&load_weights, &mount_plan)
+                        .map_err(model_error_to_strassen)?;
+                    Ok(WarmEntrypointSession::new(host))
+                },
+            )?;
 
-            // Hot-swap model LoRAs across any component (`transformer`, `unet`, `model`,
-            // `text_conditioner`, `text_encoder`, `text_encoder_2`) on the warm session without
-            // reloading base weights. Combines `Load.models` + per-invoke `Invoke.sources` gated
-            // by `call.invocation.lora_activations`.
+            // Populate per-invoke adapter metadata & hot-swap LoRAs/DoRAs on the warm session
+            // without reloading base weights.
+            let mut run_weights = load_weights;
             let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
@@ -1928,70 +1695,31 @@ impl PluginHost {
                 &active_dit,
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
-                    .filter(|(k, _)| !plugin.is_excluded_adapter_slot(k)),
-                &call.invocation.lora_activations,
+                    .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
+                &call.hints.lora_activations,
             );
-            let active_lora_slot_names: Vec<String> = lora_slots
-                .iter()
-                .map(|(name, _, _)| name.clone())
-                .collect();
+            let active_lora_slot_names: Vec<String> =
+                lora_slots.iter().map(|(name, _, _)| name.clone()).collect();
             run_weights.insert_resource(
                 strassen_model::ACTIVE_LORA_SLOTS_RESOURCE_KEY,
                 Arc::new(active_lora_slot_names),
             );
-            // Hot-swap generic model LoRAs on warm sessions that delegate adapter loading to
-            // the host (`!manages_own_adapters() && !handles_own_adapters()`).
-            if !plugin.manages_own_adapters() && !lease.session.handles_own_adapters() {
-                let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
-                if lease.active_adapters != requested_adapters {
-                    let t_swap = Instant::now();
-                    let lora_set = if lease.session.wants_per_slot_adapters() {
-                        let mut loaded_slots = Vec::with_capacity(lora_slots.len());
-                        for slot in &lora_slots {
-                            let slot_set = crate::lora_slots::load_model_lora_set(
-                                spec.title,
-                                std::slice::from_ref(slot),
-                            )?;
-                            loaded_slots.push(strassen_model::LoadedAdapterSlot {
-                                slot_name: slot.0.clone(),
-                                checkpoint: Arc::clone(&slot.1),
-                                strength: slot.2,
-                                loras: slot_set,
-                            });
-                        }
-                        lease
-                            .session
-                            .set_adapter_slots(&loaded_slots)
-                            .map_err(model_error_to_strassen)?
-                    } else {
-                        let combined =
-                            crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?;
-                        lease
-                            .session
-                            .set_loras(Arc::clone(&combined))
-                            .map_err(model_error_to_strassen)?;
-                        combined
-                    };
-                    lease.active_adapters = requested_adapters;
-                    lease.active_loras = lora_set;
-                    tracing::info!(
-                        plugin = spec.id,
-                        lora_slots = lora_slots.len(),
-                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                        "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
-                    );
-                }
+
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if lease.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let combined = crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?;
+                lease.active_adapters = requested_adapters;
+                lease.active_loras = combined;
+                tracing::info!(
+                    package = spec.id,
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "EntrypointHost updated runtime LoraSet/DoRA on warm session (0 base reload)"
+                );
             }
 
-            let primary_engine = lease
-                .session
-                .engines()
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    Error::Config(format!("ModelSession for `{}` returned no Engine", spec.id))
-                })?;
-
+            let primary_engine = Arc::clone(lease.host.engine());
             let native_te_cache = lease.native_te_cache.clone();
             let bound_te_checkpoints: Vec<(&str, &Arc<tensorfs::store::Checkpoint>)> = bind
                 .active_slots()
@@ -2018,14 +1746,32 @@ impl PluginHost {
                 invoke_unbound: bind.invoke_unbound.clone(),
                 request_id: Some(request_id.clone()),
                 operation_package: Some(spec.id.to_owned()),
-                operation_name: Some(call.invocation.entrypoint.clone()),
+                operation_name: Some(call.hints.canonical_entrypoint.clone()),
             };
             let work_dir = run_ctx.create_work_dir()?;
-
             let cancel_token = run_ctx.cancel_token();
+            let active_pg = run_ctx.process_group().cloned();
+            let is_follower = active_pg
+                .as_ref()
+                .is_some_and(|pg| pg.is_distributed() && pg.rank() > 0);
             let child_dispatcher = run_ctx.child_dispatcher().cloned();
             let wait_permit = run_ctx.wait_permit().cloned();
             let yield_gate = crate::server::active_yield_gate(&request_id);
+            let expected_hash = self
+                .registry
+                .operations()
+                .get(spec.id, &call.hints.canonical_entrypoint)
+                .map(|r| r.schema_hash());
+
+            // Honor requested attention precision independently of weight quantization (`S4`).
+            let use_int8_attention = match call.attention_backend {
+                Some(AttentionBackend::Int8Mma) => true,
+                Some(AttentionBackend::Auto) | None => {
+                    call.profile != InferenceProfile::Exact
+                        && primary_lane == QuantLane::Int8ConvRot
+                }
+                Some(_) => false,
+            };
 
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
@@ -2034,24 +1780,12 @@ impl PluginHost {
                     run_ctx.writer_mut(),
                     Arc::clone(&cancel_token),
                 );
-                let step_ctx = match lease.step_ctx.take() {
-                    Some(mut existing)
-                        if Arc::ptr_eq(existing.engine(), &primary_engine)
-                            && !existing.is_capturing()
-                            && !existing.scratch().is_frozen() =>
-                    {
-                        existing.set_cancel(Arc::clone(&cancel_token));
-                        existing.set_loras(Arc::clone(&lease.active_loras));
-                        existing.begin_step();
-                        existing
-                    }
-                    _ => strassen::ctx::StepCtx::with_engine(
-                        Arc::clone(&primary_engine),
-                        16 * 1024 * 1024,
-                    )?
-                    .with_cancel(Arc::clone(&cancel_token))
-                    .with_loras(Arc::clone(&lease.active_loras)),
-                };
+                let step_ctx = strassen::ctx::StepCtx::with_engine(
+                    Arc::clone(&primary_engine),
+                    16 * 1024 * 1024,
+                )?
+                .with_cancel(Arc::clone(&cancel_token))
+                .with_loras(Arc::clone(&lease.active_loras));
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
                     Some(enc) => enc,
@@ -2071,10 +1805,13 @@ impl PluginHost {
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )
-                .with_session(&mut *lease.session)
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
-                .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone())
+                .with_policies(
+                    call.profile,
+                    call.attention_backend,
+                    load_ctx.quant_policy.clone(),
+                )
                 .with_vram_reliever(&vram_reliever)
                 .with_lora_loader(&lora_loader)
                 .with_invoke_meta(invoke_meta);
@@ -2088,76 +1825,42 @@ impl PluginHost {
                     plugin_ctx = plugin_ctx.with_wait_permit(permit);
                 }
 
-                let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
+                // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
+                let run_res =
+                    validate_author_request_policy(&plugin_ctx, spec.title, &supported_policies)
+                        .and_then(|()| {
+                            lease.host.run_entrypoint(
+                                &mut plugin_ctx,
+                                self.registry.operations(),
+                                spec.id,
+                                &call.hints.canonical_entrypoint,
+                                expected_hash,
+                                &call.hints,
+                                use_int8_attention,
+                            )
+                        });
+
                 let mut meta = plugin_ctx.run_meta().clone();
                 let emitted_images = plugin_ctx.take_emitted_images();
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
                 run_warnings = std::mem::take(&mut meta.warnings);
                 let mut returned_step_ctx = plugin_ctx.into_step_ctx();
+                if !returned_step_ctx.is_capturing() {
+                    let _ = returned_step_ctx.release_idle_run_leases();
+                }
+                drop(returned_step_ctx);
+                if let Err(err) = primary_engine.release_all_idle_run_leases() {
+                    tracing::warn!(
+                        package = spec.id,
+                        error = %err,
+                        "WarmEntrypointSession failed to release idle run leases"
+                    );
+                }
 
                 let io_err = progress_sink.take_io_error();
                 let cancelled = cancel_token.load(Ordering::Acquire)
                     || matches!(run_res, Err(ModelError::Cancelled));
-                // Return the clean `StepCtx` to `WarmPluginRunner` only on non-errored,
-                // non-cancelled completion after fencing the compute stream and releasing idle
-                // scratch leases + auto-pins so `varena` Rung 2/3 & `WarmCache` hooks can reclaim
-                // idle memory when another model runs on the same GPU while preserving fixed VAs
-                // for CUDA `StepGraph` replay on the next `begin_step`. On error/cancel/fault,
-                // still release idle leases before dropping `returned_step_ctx`.
-                if run_res.is_ok()
-                    && io_err.is_none()
-                    && !cancelled
-                    && Arc::ptr_eq(returned_step_ctx.engine(), &primary_engine)
-                    && !returned_step_ctx.is_capturing()
-                    && !returned_step_ctx.scratch().is_frozen()
-                {
-                    match returned_step_ctx.release_idle_run_leases() {
-                        Ok(()) => {
-                            lease.step_ctx = Some(returned_step_ctx);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                plugin = spec.id,
-                                error = %err,
-                                "WarmPluginRunner failed to fence/release idle StepCtx leases; dropping warm StepCtx"
-                            );
-                            drop(returned_step_ctx);
-                        }
-                    }
-                } else {
-                    if !returned_step_ctx.is_capturing() {
-                        let _ = returned_step_ctx.release_idle_run_leases();
-                    }
-                    drop(returned_step_ctx);
-                }
-
-                // Release all idle scratch leases + auto-pinned weight regions across every
-                // `Engine` owned by the warm session (covering model-owned `StepCtx`s such as H3
-                // `audio_ctx`/`cached_ctx`, Ideogram/Fibo2 pipeline `step_ctx`/`vae_ctx`, and
-                // DAT2/RelayVSR/BiRefNet session `step_ctx`) while preserving fixed VAs and
-                // evictable warm weights so a second model on the same GPU never hits `Exhausted`.
-                let mut seen_engines: Vec<usize> = Vec::new();
-                for eng in lease
-                    .session
-                    .engines()
-                    .into_iter()
-                    .chain(std::iter::once(Arc::clone(&primary_engine)))
-                {
-                    let ptr = Arc::as_ptr(&eng) as usize;
-                    if seen_engines.contains(&ptr) {
-                        continue;
-                    }
-                    seen_engines.push(ptr);
-                    if let Err(err) = eng.release_all_idle_run_leases() {
-                        tracing::warn!(
-                            plugin = spec.id,
-                            error = %err,
-                            "WarmPluginRunner failed to release session idle run leases"
-                        );
-                    }
-                }
-
                 let mut peak_vram_bytes = meta.peak_vram_bytes;
                 if let Some((used, _)) = primary_engine.mem_info() {
                     peak_vram_bytes = peak_vram_bytes.max(used);
@@ -2169,13 +1872,13 @@ impl PluginHost {
                     Ok(AppOutputs::Cancelled { peak_vram_bytes })
                 } else {
                     match run_res {
-                        Ok(model_out) => convert_plugin_output(
-                            model_out,
+                        Ok((raw_output, req_peak)) => convert_entrypoint_output(
+                            raw_output,
                             emitted_images,
                             emitted_videos,
                             emitted_sidecars,
                             meta,
-                            peak_vram_bytes,
+                            peak_vram_bytes.max(req_peak),
                             is_follower,
                         ),
                         Err(err) => Err(model_error_to_strassen(err)),
@@ -2192,259 +1895,232 @@ impl PluginHost {
 
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
-            let _ = (id_or_family, bind, warm_cache, call, load_ctx, run_ctx);
+            let _ = (warm_cache, load_ctx, run_ctx, mount_plan, plugin_companions);
             Err(Error::Unsupported(
-                "ModelPlugin GPU execution requires a CUDA or Metal build (`cozy-runtime --features cuda`)"
+                "GPU #[entrypoint] execution requires a CUDA or Metal build (`cozy-runtime --features cuda`)"
                     .into(),
             ))
         }
     }
 
-    /// Execute a registered [`ModelPlugin`] directly against an already-built [`PluginRunCtx`]
-    /// (used by standalone tests and offline harnesses).
-    pub fn invoke(
+    /// Execute a registered `#[entrypoint]` directly against an already-built [`HostAuthorSession`]
+    /// and [`PluginRunCtx`] (used by standalone tests and offline harnesses).
+    pub fn invoke_entrypoint(
         &self,
+        host: &mut HostAuthorSession,
         id_or_alias: &str,
         entrypoint: &str,
         payload: Value,
         ctx: &mut PluginRunCtx<'_>,
-    ) -> std::result::Result<ModelOutput, PluginHostError> {
-        let plugin = self
+    ) -> std::result::Result<Value, PluginHostError> {
+        let pkg = self
             .registry
             .resolve(id_or_alias)
             .ok_or_else(|| PluginHostError::UnknownPlugin {
                 query: id_or_alias.to_owned(),
             })?;
-        let spec = plugin.plugin_spec();
-        let has_ep = entrypoint.is_empty()
-            || spec.entrypoint(entrypoint).is_some()
-            || plugin
-                .plugin_companion_specs()
-                .iter()
-                .any(|cs| cs.entrypoint(entrypoint).is_some());
-        if !has_ep {
+        let spec = pkg.spec();
+        let meta = PluginPrepareMeta::default();
+        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged()))?;
+        let expected_hash = self
+            .registry
+            .operations()
+            .get(spec.id, &hints.canonical_entrypoint)
+            .map(|r| r.schema_hash());
+        if expected_hash.is_none() {
             return Err(PluginHostError::UnsupportedEntrypoint {
                 id: spec.id.to_owned(),
-                entrypoint: entrypoint.to_owned(),
+                entrypoint: hints.canonical_entrypoint,
             });
         }
-        Ok(plugin.run_wire(ctx, entrypoint, payload)?)
+        let (out, _) = host.run_entrypoint(
+            ctx,
+            self.registry.operations(),
+            spec.id,
+            &hints.canonical_entrypoint,
+            expected_hash,
+            &hints,
+            false,
+        )?;
+        Ok(out)
     }
 }
 
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-fn convert_plugin_output(
-    model_out: ModelOutput,
-    emitted_images: Vec<strassen_model::EmittedImage>,
+fn convert_entrypoint_output(
+    raw_output: Value,
+    emitted_images: Vec<EmittedImage>,
     emitted_videos: Vec<EmittedVideo>,
     emitted_sidecars: Vec<EmittedSidecar>,
     meta: strassen_model::RunArtifactMeta,
     peak_vram_bytes: u64,
     is_follower: bool,
 ) -> Result<AppOutputs> {
-    if is_follower && matches!(model_out, ModelOutput::Multi { ref artifacts } if artifacts.is_empty()) {
+    if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
     }
-    match model_out {
-        ModelOutput::Image(artifact) => {
-            let img = emitted_images.into_iter().next().ok_or_else(|| {
-                Error::Config(format!(
-                    "ModelPlugin returned ImageArtifact `{}` without emitting encoded bytes via RunCtx::emit_image",
-                    artifact.id
-                ))
-            })?;
-            let format = map_plugin_image_format(artifact.format);
-            let width = img.artifact.width;
-            let height = img.artifact.height;
-            if meta.single_image_result {
-                let media_type = match artifact.format {
+    if !emitted_images.is_empty() {
+        if meta.single_image_result && emitted_images.len() == 1 {
+            let img = emitted_images.into_iter().next().unwrap();
+            let media_type = match img.artifact.format {
+                PluginImageFormat::Png => "image/png",
+                PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
+            };
+            return Ok(AppOutputs::SingleImage {
+                bytes: img.bytes,
+                media_type,
+                width: img.artifact.width,
+                height: img.artifact.height,
+                has_alpha: meta.has_alpha,
+                extra_doc_fields: meta.extra_doc_fields,
+                peak_vram_bytes,
+            });
+        }
+        if meta.image_collection_result {
+            let media_type = emitted_images
+                .first()
+                .map(|i| match i.artifact.format {
                     PluginImageFormat::Png => "image/png",
                     PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
-                };
-                return Ok(AppOutputs::SingleImage {
-                    bytes: img.bytes,
-                    media_type,
-                    width,
-                    height,
-                    has_alpha: meta.has_alpha,
-                    extra_doc_fields: meta.extra_doc_fields,
-                    peak_vram_bytes,
-                });
-            }
-            let references = convert_bound_references(meta.references);
-            let seed = img.artifact.seed.or(artifact.seed).unwrap_or(meta.seed);
-            let prompt = if !meta.prompt.is_empty() {
-                meta.prompt
-            } else {
-                artifact.prompt.unwrap_or_default()
-            };
-            Ok(AppOutputs::GeneratedImages {
-                images: vec![GeneratedImage {
-                    png_bytes: img.bytes,
-                    width,
-                    height,
-                    seed,
-                }],
-                format,
-                prompt,
-                width,
-                height,
-                seed: meta.seed,
-                references,
-                extra_doc_fields: meta.extra_doc_fields,
-                peak_vram_bytes,
-            })
-        }
-        ModelOutput::Video(artifact) => {
-            let vid = emitted_videos.into_iter().next().ok_or_else(|| {
-                Error::Config(format!(
-                    "ModelPlugin returned VideoArtifact `{}` without emitting encoded bytes via RunCtx::emit_video",
-                    artifact.id
-                ))
-            })?;
-            let width = vid.artifact.width;
-            let height = vid.artifact.height;
-            let mut video_fields = meta.video_fields;
-            video_fields
-                .entry("num_frames".into())
-                .or_insert_with(|| Value::from(vid.artifact.frame_count));
-            video_fields
-                .entry("fps".into())
-                .or_insert_with(|| Value::from(vid.artifact.fps));
-            video_fields
-                .entry("has_audio".into())
-                .or_insert_with(|| Value::from(vid.artifact.has_audio));
-            if meta.audio_sample_rate > 0 {
-                video_fields
-                    .entry("audio_sample_rate".into())
-                    .or_insert_with(|| Value::from(meta.audio_sample_rate));
-            }
-            if let Some(seed) = vid.artifact.seed.or(artifact.seed) {
-                video_fields
-                    .entry("seed".into())
-                    .or_insert_with(|| Value::from(seed));
-            }
-            let mut extra_doc_fields = meta.extra_doc_fields;
-            extra_doc_fields
-                .entry("width".into())
-                .or_insert_with(|| Value::from(width));
-            extra_doc_fields
-                .entry("height".into())
-                .or_insert_with(|| Value::from(height));
-            extra_doc_fields
-                .entry("fps".into())
-                .or_insert_with(|| Value::from(vid.artifact.fps));
-            let sidecars = emitted_sidecars
-                .into_iter()
-                .map(|s| AppSidecarArtifact {
-                    output_id: s.output_id,
-                    ref_name: s.ref_name,
-                    spool_filename: s.spool_filename,
-                    kind: s.kind,
-                    media_type: s.media_type,
-                    bytes: s.bytes,
-                    extra_fields: s.extra_fields,
                 })
-                .collect();
-            Ok(AppOutputs::Video {
-                bytes: vid.bytes,
-                media_type: "video/mp4",
-                width,
-                height,
-                model_override: meta.model_override,
-                video_fields,
-                sidecars,
-                extra_doc_fields,
-                peak_vram_bytes,
-            })
-        }
-        ModelOutput::Multi { artifacts } => {
-            if !artifacts.is_empty() && artifacts.iter().all(|a| matches!(a, cozy_plugin_spec::OutputArtifact::Text(_))) {
-                let texts: Vec<String> = artifacts.into_iter().filter_map(|a| match a {
-                    cozy_plugin_spec::OutputArtifact::Text(t) => Some(t.text),
-                    _ => None,
-                }).collect();
-                return Ok(if meta.extra_doc_fields.get("response_kind").and_then(Value::as_str) == Some("ask_texts") {
-                    AppOutputs::TextBatch { texts, extra_doc_fields: meta.extra_doc_fields, peak_vram_bytes }
-                } else {
-                    AppOutputs::Text { text: texts.into_iter().next().unwrap_or_default(), extra_doc_fields: meta.extra_doc_fields, peak_vram_bytes }
-                });
-            }
-            if meta.image_collection_result {
-                let media_type = emitted_images
-                    .first()
-                    .map(|i| match i.artifact.format {
-                        PluginImageFormat::Png => "image/png",
-                        PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
-                    })
-                    .unwrap_or("image/png");
-                let mut per_meta = meta.per_image_meta.into_iter();
-                let images = emitted_images
-                    .into_iter()
-                    .map(|img| AppImageItem {
-                        bytes: img.bytes,
-                        width: img.artifact.width,
-                        height: img.artifact.height,
-                        extra_fields: per_meta.next().unwrap_or_default(),
-                    })
-                    .collect();
-                return Ok(AppOutputs::ImageCollection {
-                    images,
-                    media_type,
-                    extra_doc_fields: meta.extra_doc_fields,
-                    peak_vram_bytes,
-                });
-            }
-            if emitted_images.is_empty() {
-                return Err(Error::Config(format!(
-                    "ModelPlugin returned Multi ({} artifacts) without emitting image bytes",
-                    artifacts.len()
-                )));
-            }
-            let format = emitted_images
-                .first()
-                .map(|i| map_plugin_image_format(i.artifact.format))
-                .unwrap_or(RuntimeImageFormat::Webp);
-            let out_w = emitted_images.first().map_or(0, |i| i.artifact.width);
-            let out_h = emitted_images.first().map_or(0, |i| i.artifact.height);
-            let images: Vec<GeneratedImage> = emitted_images
+                .unwrap_or("image/png");
+            let mut per_meta = meta.per_image_meta.into_iter();
+            let images = emitted_images
                 .into_iter()
-                .enumerate()
-                .map(|(idx, img)| GeneratedImage {
-                    png_bytes: img.bytes,
+                .map(|img| AppImageItem {
+                    bytes: img.bytes,
                     width: img.artifact.width,
                     height: img.artifact.height,
-                    seed: img
-                        .artifact
-                        .seed
-                        .unwrap_or_else(|| meta.seed.wrapping_add(idx as u64)),
+                    extra_fields: per_meta.next().unwrap_or_default(),
                 })
                 .collect();
-            let references = convert_bound_references(meta.references);
-            Ok(AppOutputs::GeneratedImages {
+            return Ok(AppOutputs::ImageCollection {
                 images,
-                format,
-                prompt: meta.prompt,
-                width: out_w,
-                height: out_h,
-                seed: meta.seed,
-                references,
+                media_type,
                 extra_doc_fields: meta.extra_doc_fields,
                 peak_vram_bytes,
-            })
+            });
         }
-        ModelOutput::Text(text) => Ok(AppOutputs::Text {
-            text: text.text,
+        let format = emitted_images
+            .first()
+            .map(|i| map_plugin_image_format(i.artifact.format))
+            .unwrap_or(RuntimeImageFormat::Webp);
+        let out_w = emitted_images.first().map_or(meta.width, |i| i.artifact.width);
+        let out_h = emitted_images.first().map_or(meta.height, |i| i.artifact.height);
+        let prompt = if !meta.prompt.is_empty() {
+            meta.prompt
+        } else {
+            emitted_images
+                .first()
+                .and_then(|i| i.artifact.prompt.clone())
+                .unwrap_or_default()
+        };
+        let images: Vec<GeneratedImage> = emitted_images
+            .into_iter()
+            .enumerate()
+            .map(|(idx, img)| GeneratedImage {
+                png_bytes: img.bytes,
+                width: img.artifact.width,
+                height: img.artifact.height,
+                seed: img
+                    .artifact
+                    .seed
+                    .unwrap_or_else(|| meta.seed.wrapping_add(idx as u64)),
+            })
+            .collect();
+        let references = convert_bound_references(meta.references);
+        return Ok(AppOutputs::GeneratedImages {
+            images,
+            format,
+            prompt,
+            width: out_w,
+            height: out_h,
+            seed: meta.seed,
+            references,
             extra_doc_fields: meta.extra_doc_fields,
             peak_vram_bytes,
-        }),
-        other => Err(Error::Unsupported(format!(
-            "PluginHost output conversion not yet implemented for {other:?}"
-        ))),
+        });
     }
+    if !emitted_videos.is_empty() {
+        let vid = emitted_videos.into_iter().next().unwrap();
+        let width = vid.artifact.width;
+        let height = vid.artifact.height;
+        let mut video_fields = meta.video_fields;
+        video_fields
+            .entry("num_frames".into())
+            .or_insert_with(|| Value::from(vid.artifact.frame_count));
+        video_fields
+            .entry("fps".into())
+            .or_insert_with(|| Value::from(vid.artifact.fps));
+        video_fields
+            .entry("has_audio".into())
+            .or_insert_with(|| Value::from(vid.artifact.has_audio));
+        if meta.audio_sample_rate > 0 {
+            video_fields
+                .entry("audio_sample_rate".into())
+                .or_insert_with(|| Value::from(meta.audio_sample_rate));
+        }
+        if let Some(seed) = vid.artifact.seed {
+            video_fields
+                .entry("seed".into())
+                .or_insert_with(|| Value::from(seed));
+        }
+        let mut extra_doc_fields = meta.extra_doc_fields;
+        extra_doc_fields
+            .entry("width".into())
+            .or_insert_with(|| Value::from(width));
+        extra_doc_fields
+            .entry("height".into())
+            .or_insert_with(|| Value::from(height));
+        extra_doc_fields
+            .entry("fps".into())
+            .or_insert_with(|| Value::from(vid.artifact.fps));
+        let sidecars = emitted_sidecars
+            .into_iter()
+            .map(|s| AppSidecarArtifact {
+                output_id: s.output_id,
+                ref_name: s.ref_name,
+                spool_filename: s.spool_filename,
+                kind: s.kind,
+                media_type: s.media_type,
+                bytes: s.bytes,
+                extra_fields: s.extra_fields,
+            })
+            .collect();
+        return Ok(AppOutputs::Video {
+            bytes: vid.bytes,
+            media_type: "video/mp4",
+            width,
+            height,
+            model_override: meta.model_override,
+            video_fields,
+            sidecars,
+            extra_doc_fields,
+            peak_vram_bytes,
+        });
+    }
+    if let Some(text) = raw_output.as_str() {
+        return Ok(AppOutputs::Text {
+            text: text.to_owned(),
+            extra_doc_fields: meta.extra_doc_fields,
+            peak_vram_bytes,
+        });
+    }
+    if let Some(obj) = raw_output.as_object()
+        && obj.len() == 1
+        && let Some(text) = obj.get("text").and_then(Value::as_str)
+    {
+        return Ok(AppOutputs::Text {
+            text: text.to_owned(),
+            extra_doc_fields: meta.extra_doc_fields,
+            peak_vram_bytes,
+        });
+    }
+    Ok(AppOutputs::Json {
+        document: raw_output,
+        peak_vram_bytes,
+    })
 }
 
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn convert_bound_references(
     records: Vec<strassen_model::BoundReferenceRecord>,
 ) -> Vec<BoundReference> {
@@ -2463,40 +2139,45 @@ fn convert_bound_references(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use cozy_plugin_spec::{
-        ImageArtifact, ImageFormat, ModelInputs, OutputKind, PromptingSpec, RuntimeKind,
-        entrypoint_spec,
-    };
+    use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
     use serde_json::json;
-    use strassen_model::LocalRunHarness;
+    use strassen::prelude::{HostImage, Image, ImageEncode, ModelInputs, Request, entrypoint};
+    use strassen_model::{EntrypointPrepareHints, LocalRunHarness};
 
     use super::*;
 
     #[derive(ModelInputs)]
     #[cozy(
         entrypoint = "generate",
-        summary = "Test migrated plugin",
+        summary = "Synthetic CPU #[entrypoint] test package",
         retired("legacy_knob" => "Removed in v1")
     )]
-    struct MigratedTestInputs {
+    struct SyntheticInputs {
         prompt: String,
         #[cozy(default = 4, range(1..=16))]
         steps: u32,
     }
 
+    #[entrypoint(package = "_/synthetic-migrated")]
+    async fn generate(req: &mut Request<'_>, args: SyntheticInputs) -> strassen::AuthorResult<Image> {
+        let SyntheticInputsFields { prompt, steps } = args.into_fields();
+        req.set_output_meta("prompt", prompt);
+        req.set_output_meta("steps", steps);
+        let img = HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?;
+        req.image_from_host(&img, ImageEncode::Png)
+    }
+
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =
-        &[entrypoint_spec::<MigratedTestInputs>(OutputKind::Image)];
+        &[entrypoint_spec::<SyntheticInputs>(OutputKind::Image)];
 
     const TEST_SPEC: ModelSpec = ModelSpec {
         id: "_/synthetic-migrated",
         aliases: &["synthetic-migrated-alias"],
-        release: "0.29.0",
+        release: "0.30.0",
         revision: 1,
-        updated_at: "2026-12-18",
-        title: "Test Migrated Plugin",
-        summary: "Verifies PluginRegistry resolution and strict wire contract",
+        updated_at: "2026-12-22",
+        title: "Synthetic Migrated Package",
+        summary: "Verifies pure #[entrypoint] PluginRegistry resolution and dispatch",
         runtime: RuntimeKind::Strassen,
         family: "synthetic-migrated",
         application: "synthetic_migrated:app",
@@ -2515,1554 +2196,146 @@ mod tests {
         retired_fields: &[],
     };
 
-    struct TestMigratedPlugin;
-
-    impl ModelPlugin for TestMigratedPlugin {
-        type Inputs = MigratedTestInputs;
-
-        fn spec(&self) -> &'static ModelSpec {
-            &TEST_SPEC
-        }
-
-        fn run(
-            &self,
-            _ctx: &mut PluginRunCtx<'_>,
-            inputs: Self::Inputs,
-        ) -> strassen_model::Result<ModelOutput> {
-            let MigratedTestInputsFields { prompt, steps } = inputs.into_fields();
-            Ok(ModelOutput::Image(ImageArtifact {
-                id: format!("img-steps-{steps}"),
-                format: ImageFormat::Png,
-                width: 64,
-                height: 64,
-                seed: None,
-                prompt: Some(prompt),
-                byte_len: 128,
-                sha256: None,
-            }))
+    fn synthetic_package() -> EntrypointPackage {
+        EntrypointPackage {
+            spec: &TEST_SPEC,
+            companion_specs: &[],
+            companion_slots: &[],
+            entrypoints: &[&GENERATE_REGISTRATION],
+            workload: None,
+            resolve_alias: None,
+            wire_fields: None,
+            prepare: |ep, payload, _meta, _staged| {
+                let canonical = if ep.is_empty() { "generate" } else { ep };
+                let parsed = SyntheticInputs::from_wire_value(payload.clone())?;
+                let mut hints = EntrypointPrepareHints::new(canonical, payload);
+                hints.steps_hint = parsed.steps as usize;
+                hints.output_meta.prompt = parsed.prompt;
+                Ok(hints)
+            },
+            mount_plan: None,
+            validate_before_load: None,
+            is_excluded_adapter_slot: None,
         }
     }
 
     #[test]
-    fn plugin_host_resolves_registered_plugins_and_refuses_unknown() {
+    fn plugin_host_registers_resolves_and_dispatches_pure_entrypoint_package() {
         let mut reg = PluginRegistry::new();
-        reg.register(TestMigratedPlugin).unwrap();
-        // Duplicate registration fails loudly.
+        reg.register_package(synthetic_package()).unwrap();
         assert!(matches!(
-            reg.register(TestMigratedPlugin),
+            reg.register_package(synthetic_package()),
             Err(PluginHostError::DuplicatePlugin { .. })
         ));
+        assert!(reg.contains("_/synthetic-migrated"));
+        assert!(reg.contains("synthetic-migrated"));
+        assert!(reg.contains("synthetic-migrated-alias"));
+        assert!(reg.operations().get("_/synthetic-migrated", "generate").is_some());
 
-        let host = PluginHost::new(reg);
-
-        // Registered slug & alias resolve cleanly; unregistered slugs return None.
-        assert!(matches!(
-            host.resolve("synthetic-migrated"),
-            Some(p) if p.plugin_spec().id == "_/synthetic-migrated"
-        ));
-        assert!(matches!(
-            host.resolve("synthetic-migrated-alias"),
-            Some(p) if p.plugin_spec().id == "_/synthetic-migrated"
-        ));
-        assert!(host.resolve("sdxl").is_none());
-        assert!(host.resolve("nonexistent-model").is_none());
-
-        // Wire invoke succeeds on valid input and rejects retired / unknown keys loudly.
-        let mut harness = LocalRunHarness::new();
-        {
-            let mut ctx = harness.ctx().unwrap();
-            let out = host
-                .invoke(
-                    "synthetic-migrated-alias",
-                    "generate",
-                    json!({ "prompt": "sunrise over ocean", "steps": 6 }),
-                    &mut ctx,
-                )
+        let host_runtime = PluginHost::new(reg);
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut author_host =
+            HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new()))
                 .unwrap();
-            assert!(matches!(out, ModelOutput::Image(img) if img.id == "img-steps-6"));
-
-            let retired_err = host
-                .invoke(
-                    "synthetic-migrated",
-                    "generate",
-                    json!({ "prompt": "test", "legacy_knob": 1 }),
-                    &mut ctx,
-                )
-                .unwrap_err();
-            assert!(retired_err.to_string().contains("Removed in v1"));
-        }
-
-        // Manifest load-time validation accepts valid schema and refuses unknown/retired fields.
-        for fields in [
-            json!({"name":"generate","fields":[{"name":"bogus_field","type":"str"}]}),
-            json!({"name":"generate","request":{"fields":[{"name":"bogus_field","type":"str"}]}}),
-            json!({"name":"generate","fields":[{"name":"legacy_knob","type":"str"}]}),
-            json!({"name":"generate","fields":[{"name":"prompt","type":"str"}],"request":{"fields":[]}}),
-        ] {
-            let invalid = json!({"functions":[fields]});
-            assert!(host.registry().validate_package_interface("synthetic-migrated", &invalid).is_err(), "{invalid}");
-        }
-        assert!(
-            host.registry()
-                .validate_package_interface(
-                    "synthetic-migrated",
-                    &json!({
-                        "functions": [
-                            { "name": "generate", "inputs": { "prompt": {}, "steps": {} } },
-                            { "name": "quantize", "inputs": { "recipe": {} } }
-                        ]
-                    })
-                )
-                .is_ok()
-        );
-        assert!(
-            host.registry()
-                .validate_package_interface(
-                    "synthetic-migrated",
-                    &json!({
-                        "functions": [
-                            { "name": "generate", "inputs": { "prompt": {}, "bogus_field": {} } }
-                        ]
-                    })
-                )
-                .is_err()
-        );
+        let mut harness = LocalRunHarness::new().with_engine(engine);
+        let mut ctx = harness.ctx().unwrap();
+        let out = host_runtime
+            .invoke_entrypoint(
+                &mut author_host,
+                "synthetic-migrated-alias",
+                "generate",
+                json!({ "prompt": "a red kite", "steps": 6 }),
+                &mut ctx,
+            )
+            .expect("pure #[entrypoint] invoke succeeds");
+        let img: Image = serde_json::from_value(out).expect("returns Image handle");
+        assert_eq!((img.width(), img.height()), (8, 8));
+        assert_eq!(ctx.run_meta().extra_doc_fields["steps"], json!(6));
+        assert_eq!(ctx.take_emitted_images().len(), 1);
     }
 
     #[test]
-    fn default_builtin_routes_flux3_klein_to_plugin_and_validates_live_manifest() {
+    fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
         let host = PluginHost::default_builtin();
-
-        // All canonical IDs, family slug, and aliases resolve to `Flux3KleinPlugin` FIRST.
-        for key in [
-            "flux3-klein",
-            "flux-3-klein",
-            "flux.3-klein",
-            "_/flux.3-klein",
-            "_/flux3-klein",
-            "_/flux-3-klein",
-        ] {
+        assert!(host.registry().contains("flux3-klein"));
+        assert!(host.registry().contains("_/flux.3-klein"));
+        for op in ["generate", "generate_turbo", "image", "upscale"] {
             assert!(
-                matches!(
-                    host.resolve(key),
-                    Some(p) if p.plugin_spec().id == "_/flux.3-klein"
-                ),
-                "expected `{key}` to route to Flux3KleinPlugin"
+                host.registry()
+                    .operations()
+                    .get("_/flux.3-klein", op)
+                    .is_some(),
+                "missing built-in #[entrypoint] {op}"
             );
         }
 
-        // Wave 3B video models route to their Strassen v1 ModelPlugins.
-        for (key, expected_id) in [
-            ("ltx25", "_/ltx-2.5"),
-            ("ltx-2.5", "_/ltx-2.5"),
-            ("_/ltx-2.5", "_/ltx-2.5"),
-            ("kandinsky-6", "_/kandinsky-6"),
-            ("_/kandinsky-6", "_/kandinsky-6"),
-            ("kandinsky6", "_/kandinsky-6"),
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(key),
-                    Some(p) if p.plugin_spec().id == expected_id
-                ),
-                "expected `{key}` to route to plugin `{expected_id}`"
-            );
-        }
-
-        // Wave 3C H3 family plugins route through `PluginRegistry`.
-        for (query, expected_id) in [
-            ("minimax-h3", "_/minimax-h3"),
-            ("minimax-h3-image", "_/minimax-h3-image"),
-            ("p-h3-image", "_/p-h3-image"),
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(query),
-                    Some(p) if p.plugin_spec().id == expected_id
-                ),
-                "expected `{query}` to route to plugin `{expected_id}`"
-            );
-        }
-
-        // Wave 2A migrated image DiTs (+ companion `rmbg-3`) route through `PluginRegistry`.
-        for (query, expected_id) in [
-            ("qwen-image-2", "_/qwen-image-2"),
-            ("ideogram-4-6", "_/ideogram-4-6"),
-            ("fibo-2", "_/fibo-2"),
-            ("rmbg-3", "_/fibo-2"),
-            ("krea2", "_/krea-2"),
-            ("krea-2", "_/krea-2"),
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(query),
-                    Some(p) if p.plugin_spec().id == expected_id
-                ),
-                "expected `{query}` to route to plugin `{expected_id}`"
-            );
-        }
-
-        // Validate real built-in `cozy.package/1` manifests for migrated plugins.
-        for (shown, lookup) in [
-            ("flux.3-klein", "flux3-klein"),
-            ("ltx-2.5", "ltx25"),
-            ("kandinsky-6", "kandinsky-6"),
-            ("qwen-image-2", "qwen-image-2"),
-            ("ideogram-4-6", "ideogram-4-6"),
-            ("fibo-2", "fibo-2"),
-            ("rmbg-3", "fibo-2"),
-            ("krea-2", "krea2"),
-        ] {
-            let builtin = api::builtins::all()
-                .into_iter()
-                .find(|b| b.shown() == shown)
-                .unwrap_or_else(|| panic!("built-in `{shown}` package exists"));
-            let doc = builtin.interface_value();
-            host.registry()
-                .validate_package_interface(lookup, &doc)
-                .unwrap_or_else(|e| {
-                    panic!("real built-in `{shown}` cozy.package/1 manifest must validate: {e}")
-                });
-        }
-
-        // Validate host envelope + prepare_request + strict refusal.
-        let meta = HostPrepareMeta {
-            application: "flux_3_klein:app",
-            variant_name: "flux-3-klein-4b",
-            block_count: 43,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let mut payload = json!({
-            "prompt": "a ceramic teapot on a wooden desk",
-            "width": 1024,
-            "height": 1024,
-            "lora_mode": "bake",
-            "face_identity": "off",
-        });
-        crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-        let prep = host
-            .prepare_request("flux3-klein", "generate", &payload, &meta)
-            .expect("flux3-klein prepare_request must accept valid payload + host envelope");
-        assert_eq!(prep.profile, InferenceProfile::Fast);
-        assert_eq!(
-            prep.geometry,
-            Some(
-                DenoiseGeometry::image(1024, 1024)
-                    .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
-            )
-        );
-        // `lora_mode` and `face_identity` produce explicit `"ignored"` adjustments; `profile` does not.
-        assert!(
-            prep.adjustments
-                .iter()
-                .any(|a| a["field"] == "lora_mode" && a["kind"] == "ignored")
-        );
-        assert!(
-            !prep
-                .adjustments
-                .iter()
-                .any(|a| a["field"] == "profile")
-        );
-
-        // Retired `attention_backend`, retired `keep_unchanged`, and unknown fields fail loudly.
-        assert!(
-            host.prepare_request(
-                "flux3-klein",
-                "generate",
-                &json!({"prompt": "hi", "attention_backend": "flash-attn3-fp8"}),
-                &meta,
-            )
-            .is_err()
-        );
-        let retired = host
-            .prepare_request(
-                "flux3-klein",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &meta,
-            )
-            .err()
-            .expect("keep_unchanged must be refused");
-        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
-        let rogue = host
-            .prepare_request(
-                "flux3-klein",
-                "generate",
-                &json!({"prompt": "hi", "rogue_field": 123}),
-                &meta,
-            )
-            .err()
-            .expect("unknown field must be refused");
-        assert!(rogue.contains("rogue_field") || rogue.contains("unknown"));
-
-        // Staged input resolution maps missing refs cleanly to `input_not_staged`.
-        let mut up_call = host
-            .prepare_request(
-                "flux3-klein",
-                "upscale",
-                &json!({"image": {"file": "missing-ref"}}),
-                &meta,
-            )
-            .expect("upscale prepare succeeds before staging");
-        let err = host
-            .resolve_prepared_inputs("flux3-klein", &mut up_call, &BTreeMap::new())
-            .expect_err("unstaged ref must return NotStaged");
-        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-ref"));
-
-        let hex = "a".repeat(64);
-        let mut staged_map = BTreeMap::new();
-        staged_map.insert(
-            "image".to_owned(),
-            executor_api::InputFile {
-                local: PathBuf::from("/spool/inputs/000-image.png"),
-                media_type: "image/png".to_owned(),
-                digest: format!("sha256:{hex}"),
-                length: 256,
-                order: 0,
-            },
-        );
-        let mut up_call_ok = host
-            .prepare_request(
-                "flux3-klein",
-                "upscale",
-                &json!({"image": {"file": format!("sha256:{hex}")}}),
-                &meta,
-            )
-            .unwrap();
-        host.resolve_prepared_inputs("flux3-klein", &mut up_call_ok, &staged_map)
-            .expect("staged sha256 ref must resolve cleanly");
-    }
-
-    #[test]
-    fn default_builtin_routes_flux2_to_plugin_validates_manifest_and_preserves_edit_frame() {
-        let host = PluginHost::default_builtin();
-
-        for key in [
-            "flux2",
-            "flux-2",
-            "_/flux-2",
-            "_/flux2",
-            "flux-2-klein",
-            "_/flux-2-klein",
-            "_/flux.2-klein",
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(key),
-                    Some(p) if p.plugin_spec().id == "_/flux-2"
-                ),
-                "expected `{key}` to route to Flux2Plugin"
-            );
-        }
-
-        let builtin = api::builtins::find("flux-2").expect("built-in flux-2 package exists");
-        host.registry()
-            .validate_package_interface("flux2", &builtin.interface_value())
-            .expect("real built-in flux-2 cozy.package/1 manifest must validate cleanly");
-
-        // 1. FLUX.2 Dev (`turbo: true` default): activates `turbo_lora`, preserves `edit_frame`
-        //    without emitting `"ignored"`, and emits `"ignored"` for `lora_mode`.
-        let dev_meta = HostPrepareMeta {
-            application: "flux_2:app",
-            variant_name: "flux-2-dev",
-            block_count: 56,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let mut dev_payload = json!({
-            "prompt": "a lantern on a wooden pier",
-            "width": 1024,
-            "height": 1024,
-            "lora_mode": "bake",
-            "edit_frame": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.6 }
-        });
-        crate::server::ExecutorSession::apply_attention_kernel_pin(
-            &mut dev_payload,
-            "profile=fast",
-        );
-        let dev_prep = host
-            .prepare_request("flux2", "generate", &dev_payload, &dev_meta)
-            .expect("flux2 dev prepare_request must succeed");
-        assert_eq!(dev_prep.profile, InferenceProfile::Fast);
-        assert_eq!(
-            dev_prep.invocation.lora_activations.get("turbo_lora").copied(),
-            Some(1.0)
-        );
-        assert!(
-            dev_prep
-                .adjustments
-                .iter()
-                .any(|a| a["field"] == "lora_mode" && a["kind"] == "ignored")
-        );
-        assert!(
-            !dev_prep
-                .adjustments
-                .iter()
-                .any(|a| a["field"] == "edit_frame"),
-            "flux-2 must consume edit_frame, never strip it as ignored"
-        );
-        // 2. FLUX.2 Dev (`turbo: false`) & Klein 9B do NOT activate `turbo_lora`.
-        let dev_base = host
-            .prepare_request(
-                "flux2",
-                "generate",
-                &json!({"prompt": "a lantern", "turbo": false}),
-                &dev_meta,
-            )
-            .unwrap();
-        assert!(!dev_base.invocation.lora_activations.contains_key("turbo_lora"));
-
-        let klein_meta = HostPrepareMeta {
-            application: "flux_2:app",
-            variant_name: "flux-2-klein-9b",
-            block_count: 32,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let klein_prep = host
-            .prepare_request("flux2", "generate", &json!({"prompt": "a cabin"}), &klein_meta)
-            .unwrap();
-        assert!(!klein_prep.invocation.lora_activations.contains_key("turbo_lora"));
-
-        // 3. Retired `keep_unchanged` and unknown fields fail loudly.
-        let retired = host
-            .prepare_request(
-                "flux2",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &dev_meta,
-            )
-            .err()
-            .expect("keep_unchanged must be refused");
-        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
-        let rogue = host
-            .prepare_request(
-                "flux2",
-                "generate",
-                &json!({"prompt": "hi", "mystery_param": 1}),
-                &dev_meta,
-            )
-            .err()
-            .expect("unknown field must be refused");
-        assert!(rogue.contains("mystery_param") || rogue.contains("unknown"));
-
-        // 4. Staged input resolution maps missing refs to NotStaged and resolves staged sha256 refs.
-        let mut up_call = host
-            .prepare_request(
-                "flux2",
-                "upscale",
-                &json!({"image": {"file": "missing-flux2-ref"}}),
-                &dev_meta,
-            )
-            .unwrap();
-        let err = host
-            .resolve_prepared_inputs("flux2", &mut up_call, &BTreeMap::new())
-            .expect_err("unstaged ref must return NotStaged");
-        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-flux2-ref"));
-
-        let hex = "b".repeat(64);
-        let mut staged_map = BTreeMap::new();
-        staged_map.insert(
-            "image".to_owned(),
-            executor_api::InputFile {
-                local: PathBuf::from("/spool/inputs/000-image.png"),
-                media_type: "image/png".to_owned(),
-                digest: format!("sha256:{hex}"),
-                length: 256,
-                order: 0,
-            },
-        );
-        let mut up_call_ok = host
-            .prepare_request(
-                "flux2",
-                "upscale",
-                &json!({"image": {"file": format!("sha256:{hex}")}}),
-                &dev_meta,
-            )
-            .unwrap();
-        host.resolve_prepared_inputs("flux2", &mut up_call_ok, &staged_map)
-            .expect("staged sha256 ref must resolve cleanly");
-    }
-
-    #[test]
-    fn default_builtin_routes_moss_image_to_plugin_validates_manifest_and_companion_loras() {
-        let host = PluginHost::default_builtin();
-
-        for key in ["moss-image", "_/moss-image"] {
-            assert!(
-                matches!(
-                    host.resolve(key),
-                    Some(p) if p.plugin_spec().id == "_/moss-image"
-                ),
-                "expected `{key}` to route to MossImagePlugin"
-            );
-        }
-
-        let builtin = api::builtins::find("moss-image").expect("built-in moss-image package exists");
-        host.registry()
-            .validate_package_interface("moss-image", &builtin.interface_value())
-            .expect("real built-in moss-image cozy.package/1 manifest must validate cleanly");
-
-        let meta = HostPrepareMeta {
-            application: "moss_image:app",
-            variant_name: "moss-image",
-            block_count: 34,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-
-        // 1. Plain T2I: zero companion LoRA activations, strips `edit_frame` with `"ignored"`.
-        let t2i = host
-            .prepare_request(
-                "moss-image",
-                "generate",
-                &json!({
-                    "prompt": "a quiet mountain temple at dawn",
-                    "width": 1024,
-                    "height": 1024,
-                    "edit_frame": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.6 }
-                }),
-                &meta,
-            )
-            .expect("moss-image T2I prepare_request must succeed");
-        assert!(t2i.invocation.lora_activations.is_empty());
-        assert!(
-            t2i.adjustments
-                .iter()
-                .any(|a| a["field"] == "edit_frame" && a["kind"] == "ignored")
-        );
-        // 2. Edit entrypoint activates `edit_lora` at strength 1.0 when reference images are given.
-        let hex = "c".repeat(64);
-        let mut edit_call = host
-            .prepare_request(
-                "moss-image",
-                "edit",
-                &json!({
-                    "prompt": "make the sky golden sunset",
-                    "references": [{"file": format!("sha256:{hex}"), "role": "edit"}]
-                }),
-                &meta,
-            )
-            .expect("moss-image edit prepare_request must succeed");
-        assert_eq!(
-            edit_call.invocation.lora_activations.get("edit_lora").copied(),
-            Some(1.0)
-        );
-        let mut staged_map = BTreeMap::new();
-        staged_map.insert(
-            "image".to_owned(),
-            executor_api::InputFile {
-                local: PathBuf::from("/spool/inputs/000-edit.png"),
-                media_type: "image/png".to_owned(),
-                digest: format!("sha256:{hex}"),
-                length: 256,
-                order: 0,
-            },
-        );
-        host.resolve_prepared_inputs("moss-image", &mut edit_call, &staged_map)
-            .expect("staged edit ref must resolve");
-
-        // 3. Control entrypoint activates `depth` at requested strength (and NOT `edit_lora`).
-        let ctrl_call = host
-            .prepare_request(
-                "moss-image",
-                "control",
-                &json!({
-                    "prompt": "a glass greenhouse",
-                    "control": [{
-                        "kind": "depth",
-                        "image": {"file": format!("sha256:{hex}")},
-                        "strength": 0.75
-                    }]
-                }),
-                &meta,
-            )
-            .expect("moss-image control prepare_request must succeed");
-        assert_eq!(
-            ctrl_call.invocation.lora_activations.get("depth").copied(),
-            Some(0.75)
-        );
-        assert!(!ctrl_call.invocation.lora_activations.contains_key("edit_lora"));
-
-        // 4. Retired `keep_unchanged` and unknown fields fail loudly; missing staged ref -> NotStaged.
-        let retired = host
-            .prepare_request(
-                "moss-image",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &meta,
-            )
-            .err()
-            .expect("keep_unchanged must be refused");
-        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
-        let rogue = host
-            .prepare_request(
-                "moss-image",
-                "generate",
-                &json!({"prompt": "hi", "rogue_moss_param": 7}),
-                &meta,
-            )
-            .err()
-            .expect("unknown field must be refused");
-        assert!(rogue.contains("rogue_moss_param") || rogue.contains("unknown"));
-
-        let mut missing_up = host
-            .prepare_request(
-                "moss-image",
-                "upscale",
-                &json!({"image": {"file": "missing-moss-ref"}}),
-                &meta,
-            )
-            .unwrap();
-        let err = host
-            .resolve_prepared_inputs("moss-image", &mut missing_up, &BTreeMap::new())
-            .expect_err("unstaged ref must return NotStaged");
-        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-moss-ref"));
-    }
-
-    #[test]
-    fn default_builtin_routes_wave2b_image_dits_and_validates_live_manifests() {
-        let host = PluginHost::default_builtin();
-
-        for (query, expected_id) in [
-            ("hunyuan-image-3", "_/hunyuan-image-3"),
-            ("_/hunyuan-image-3", "_/hunyuan-image-3"),
-            ("hy-nomas", "_/hy-nomas"),
-            ("_/hynomas", "_/hy-nomas"),
-            ("hidream-o1", "_/hidream-o1"),
-            ("_/hidream_o1", "_/hidream-o1"),
-            ("anima", "_/anima"),
-            ("_/anima", "_/anima"),
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(query),
-                    Some(p) if p.plugin_spec().id == expected_id
-                ),
-                "expected `{query}` to route to plugin `{expected_id}`"
-            );
-        }
-
-        // Validate real built-in `cozy.package/1` manifests for all 4 Wave 2B plugins.
-        for pkg_name in ["hunyuan-image-3", "hy-nomas", "hidream-o1", "anima"] {
-            let builtin = api::builtins::all()
-                .into_iter()
-                .find(|b| b.shown() == pkg_name)
-                .unwrap_or_else(|| panic!("built-in package `{pkg_name}` exists"));
-            let doc = builtin.interface_value();
-            host.registry()
-                .validate_package_interface(pkg_name, &doc)
-                .unwrap_or_else(|e| {
-                    panic!("real built-in `{pkg_name}` manifest failed validation: {e}")
-                });
-        }
-
-        // Verify retired fields are refused across Hunyuan-Image-3 and Anima.
-        let meta = HostPrepareMeta {
-            application: "test:app",
-            variant_name: "default",
-            block_count: 1,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        assert!(
-            host.prepare_request(
-                "hunyuan-image-3",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &meta,
-            )
-            .is_err()
-        );
-        assert!(
-            host.prepare_request(
-                "anima",
-                "generate",
-                &json!({"prompt": "hi", "reference_strength": 0.5}),
-                &meta,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn default_builtin_routes_h3_family_plugins_and_validates_live_manifests() {
-        let host = PluginHost::default_builtin();
-
-        // 1. All three H3 plugins route through `PluginRegistry` FIRST.
-        for (key, expected_id) in [
-            ("minimax-h3", "_/minimax-h3"),
-            ("_/minimax-h3", "_/minimax-h3"),
-            ("_/minimaxh3", "_/minimax-h3"),
-            ("minimax-h3-image", "_/minimax-h3-image"),
-            ("_/minimax-h3-image", "_/minimax-h3-image"),
-            ("p-h3-image", "_/p-h3-image"),
-            ("_/p-h3-image", "_/p-h3-image"),
-        ] {
-            assert!(
-                matches!(
-                    host.resolve(key),
-                    Some(p) if p.plugin_spec().id == expected_id
-                ),
-                "expected `{key}` to route to `{expected_id}`"
-            );
-        }
-
-        // Validate REAL built-in `cozy.package/1` manifests for all 4 packages (incl. `orbit`!).
-        for (pkg_name, family_key) in [
-            ("minimax-h3", "minimax-h3"),
-            ("orbit", "minimax-h3"),
-            ("minimax-h3-image", "minimax-h3-image"),
-            ("p-h3-image", "p-h3-image"),
-        ] {
-            let builtin = api::builtins::find(pkg_name)
-                .unwrap_or_else(|| panic!("built-in `{pkg_name}` package must exist"));
-            host.registry()
-                .validate_package_interface(family_key, &builtin.interface_value())
-                .unwrap_or_else(|e| {
-                    panic!("real built-in `{pkg_name}` manifest failed validation: {e}")
-                });
-        }
-
-        // 2. MiniMax-H3 default profile is `Fast` (Owner decision 2026-12-11), `quality: "full"` -> `Quality`,
-        //    `quality: "draft"` -> `Aggressive`, explicit `profile` overrides, Orbit routes cleanly!
-        let h3_meta = HostPrepareMeta {
-            application: "h3:app",
-            variant_name: "minimax-h3-fl2va",
-            block_count: 50,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let h3_t2va = host
-            .prepare_request(
-                "minimax-h3",
-                "generate",
-                &json!({"prompt": "lantern drifting over harbor", "duration_s": 5}),
-                &h3_meta,
-            )
-            .expect("minimax-h3 T2VA prepare_request must succeed");
-        assert_eq!(h3_t2va.profile, InferenceProfile::Fast);
-        assert_eq!(
-            h3_t2va.invocation.variant_override.as_deref(),
-            Some("minimax-h3-fl2va")
-        );
-
-        let h3_full = host
-            .prepare_request(
-                "minimax-h3",
-                "generate",
-                &json!({"prompt": "lantern drifting over harbor", "quality": "full"}),
-                &h3_meta,
-            )
-            .unwrap();
-        assert_eq!(h3_full.profile, InferenceProfile::Quality);
-
-        let h3_override = host
-            .prepare_request(
-                "minimax-h3",
-                "generate",
-                &json!({"prompt": "lantern", "quality": "full", "profile": "aggressive"}),
-                &h3_meta,
-            )
-            .unwrap();
-        assert_eq!(h3_override.profile, InferenceProfile::Aggressive);
-
-        let orbit_meta = HostPrepareMeta {
-            application: "orbit:app",
-            variant_name: "minimax-h3-fl2va",
-            block_count: 50,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let orbit_prep = host
-            .prepare_request(
-                "minimax-h3",
-                "generate",
-                &json!({"image": {"asset": "img-0"}, "prompt": "smooth 360 orbit"}),
-                &orbit_meta,
-            )
-            .expect("orbit prepare_request via minimax-h3 plugin must succeed");
-        assert_eq!(orbit_prep.entrypoint, "orbit");
-        assert_eq!(
-            orbit_prep.invocation.variant_override.as_deref(),
-            Some("minimax-h3-ref2va")
-        );
-
-        // 3. MiniMax-H3-Image & P-H3-Image consume `edit_frame`, default to `Quality`, refuse `keep_unchanged`.
-        let mh3_meta = HostPrepareMeta {
-            application: "minimax_h3_image:app",
-            variant_name: "minimax-h3-image",
-            block_count: 1,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        let mh3_prep = host
-            .prepare_request(
-                "minimax-h3-image",
-                "generate",
-                &json!({
-                    "prompt": "editorial fashion studio shot",
-                    "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6}
-                }),
-                &mh3_meta,
-            )
-            .expect("minimax-h3-image prepare_request with edit_frame must succeed");
-        assert_eq!(mh3_prep.profile, InferenceProfile::Quality);
-        assert!(!mh3_prep.adjustments.iter().any(|a| a["field"] == "edit_frame"));
-        assert!(
-            host.prepare_request(
-                "minimax-h3-image",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &mh3_meta,
-            )
-            .is_err()
-        );
-
-        let ph3_meta = HostPrepareMeta {
-            application: "p_h3_image:app",
-            variant_name: "p-h3-image",
-            block_count: 1,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        let ph3_prep = host
-            .prepare_request(
-                "p-h3-image",
-                "generate",
-                &json!({
-                    "prompt": "sunlit botanical garden",
-                    "edit_frame": {"x": 0.0, "y": 0.0, "w": 0.8, "h": 0.8}
-                }),
-                &ph3_meta,
-            )
-            .expect("p-h3-image prepare_request with edit_frame must succeed");
-        assert_eq!(ph3_prep.profile, InferenceProfile::Quality);
-        assert!(!ph3_prep.adjustments.iter().any(|a| a["field"] == "edit_frame"));
-        assert!(
-            host.prepare_request(
-                "p-h3-image",
-                "generate",
-                &json!({"prompt": "hi", "keep_unchanged": true}),
-                &ph3_meta,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn default_builtin_routes_wave4_unet_vision_upscalers_and_orbit_and_validates_manifests() {
-        let host = PluginHost::default_builtin();
-
-        // 1. All 6 Wave 4 models route to their Strassen v1 ModelPlugin FIRST.
-        let expected_routes = [
-            ("sdxl", "_/sdxl"),
-            ("_/sdxl", "_/sdxl"),
-            ("birefnet", "_/birefnet"),
-            ("bi-ref-net", "_/birefnet"),
-            ("face-identity", "_/face-identity"),
-            ("face-swap", "_/face-identity"),
-            ("upscale-dat2", "_/upscale-models"),
-            ("upscale-models", "_/upscale-models"),
-            ("relayvsr", "_/relayvsr"),
-            ("relay-vsr", "_/relayvsr"),
-            ("orbit", "_/minimax-h3"),
-            ("_/orbit", "_/minimax-h3"),
-        ];
-        for (query, canonical_id) in expected_routes {
-            assert!(
-                matches!(
-                    host.resolve(query),
-                    Some(p) if p.plugin_spec().id == canonical_id
-                ),
-                "expected `{query}` to route to plugin `{canonical_id}`"
-            );
-        }
-
-        // Cross-package workflow `orbit` MUST NOT hijack `minimax-h3`!
-        assert!(matches!(
-            host.resolve("minimax-h3"),
-            Some(p) if p.plugin_spec().id == "_/minimax-h3"
-        ));
-
-        // 2. Validate every real built-in `cozy.package/1` manifest from `api::builtins`.
-        for (pkg_name, lookup_key) in [
-            ("sdxl", "sdxl"),
-            ("birefnet", "bi-ref-net"),
-            ("face-identity", "face-identity"),
-            ("upscale-models", "upscale-dat2"),
-            ("relayvsr", "relay-vsr"),
-            ("orbit", "orbit"),
-        ] {
-            let builtin = api::builtins::find(pkg_name)
-                .unwrap_or_else(|| panic!("built-in `{pkg_name}` package must exist"));
-            host.registry()
-                .validate_package_interface(lookup_key, &builtin.interface_value())
-                .unwrap_or_else(|e| panic!("manifest validation failed for `{pkg_name}`: {e}"));
-        }
-
-        // 3. Prepare + resolve_prepared_inputs + strict unknown/retired rejection across all 6.
+        // Unmigrated legacy family refuses loudly with `model_unmigrated`.
+        assert!(host.registry().is_known_unmigrated("sdxl"));
         let meta = HostPrepareMeta {
             application: "sdxl:app",
             variant_name: "sdxl",
-            block_count: 13,
-            residency_mode: Some(json!("vmm")),
+            block_count: 0,
+            residency_mode: None,
             output_schema: None,
             encode_only: false,
         };
-        let sdxl_prep = host
-            .prepare_request(
-                "sdxl",
-                "generate",
-                &json!({"prompt": "alpine lake", "steps": 25, "edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
-                &meta,
-            )
-            .expect("sdxl prepare_request");
-        assert_eq!(sdxl_prep.features["steps"], json!(25));
-        assert!(
-            !sdxl_prep
-                .adjustments
-                .iter()
-                .any(|a| a["field"] == "edit_frame")
-        );
-        let sdxl_faceid_err = host
-            .prepare_request("sdxl", "generate", &json!({"prompt": "hi", "faceid": false}), &meta)
+        let err = host
+            .prepare_request("sdxl", "generate", &json!({"prompt": "hi"}), &meta)
             .err()
-            .expect("sdxl must refuse retired faceid key");
-        assert!(sdxl_faceid_err.contains("FaceID"));
+            .expect("unmigrated sdxl must fail cleanly");
         assert!(
-            host.prepare_request("sdxl", "generate", &json!({"prompt": "hi", "rogue_sdxl": 1}), &meta)
-                .is_err()
+            err.contains("model_unmigrated"),
+            "expected model_unmigrated refusal, got: {err}"
         );
+    }
 
-        // BiRefNet prepare + missing staged ref -> NotStaged.
-        let mut br_call = host
+    #[test]
+    fn flux_3_klein_staged_input_resolution_updates_admission_geometry_from_real_ref_size() {
+        let host = PluginHost::default_builtin();
+        let meta = HostPrepareMeta {
+            application: "flux_3_klein:app",
+            variant_name: "flux3-klein-9b-distilled",
+            block_count: 28,
+            residency_mode: None,
+            output_schema: None,
+            encode_only: false,
+        };
+        let mut call = host
             .prepare_request(
-                "bi-ref-net",
-                "remove_background",
-                &json!({"image": {"file": "missing-birefnet"}, "output_mode": "rgba", "output_format": "png"}),
-                &meta,
-            )
-            .expect("birefnet prepare_request");
-        assert!(matches!(
-            host.resolve_prepared_inputs("bi-ref-net", &mut br_call, &BTreeMap::new()),
-            Err(ResolvePreparedError::NotStaged(_))
-        ));
-
-        // Upscale DAT2 prepare + unknown field refusal.
-        assert!(
-            host.prepare_request(
-                "upscale-dat2",
-                "upscale_image",
-                &json!({"image": {"file": "img0"}, "resolution": "2160p"}),
-                &meta,
-            )
-            .is_ok()
-        );
-        assert!(
-            host.prepare_request(
-                "upscale-dat2",
-                "upscale_image",
-                &json!({"image": {"file": "img0"}, "bogus": 1}),
-                &meta,
-            )
-            .is_err()
-        );
-
-        // Face Identity prepare across all 3 entrypoints.
-        assert!(
-            host.prepare_request(
-                "face-identity",
-                "extract_faces",
-                &json!({"image": {"file": "img0"}}),
-                &meta,
-            )
-            .is_ok()
-        );
-        assert!(
-            host.prepare_request(
-                "face-identity",
-                "refine_faces",
-                &json!({"image": {"file": "img0"}, "references": [{"file": "ref0"}]}),
-                &meta,
-            )
-            .is_ok()
-        );
-        assert!(
-            host.prepare_request(
-                "face-identity",
-                "swap_face",
-                &json!({"image": {"file": "img0"}, "references": [{"file": "ref0"}]}),
-                &meta,
-            )
-            .is_ok()
-        );
-
-        // RelayVSR prepare + missing video -> NotStaged.
-        let mut rvsr_call = host
-            .prepare_request(
-                "relay-vsr",
-                "upscale",
-                &json!({"video": {"file": "missing-vid"}, "resolution": "1080p", "window_size": 16}),
-                &meta,
-            )
-            .expect("relayvsr prepare_request");
-        assert!(matches!(
-            host.resolve_prepared_inputs("relay-vsr", &mut rvsr_call, &BTreeMap::new()),
-            Err(ResolvePreparedError::NotStaged(_))
-        ));
-
-        // Orbit prepare + missing subject -> NotStaged.
-        let mut orbit_call = host
-            .prepare_request(
-                "orbit",
-                "orbit",
+                "flux3-klein",
+                "generate_turbo",
                 &json!({
-                    "prompt": {
-                        "text": "turn around <hero>",
-                        "references": [{"key": "hero", "type": "image", "file": "missing-orbit"}]
-                    },
-                    "seed": 42
+                    "prompt": "a portrait matching the reference",
+                    "width": 512,
+                    "height": 512,
+                    "references": ["ref0"]
                 }),
                 &meta,
             )
-            .expect("orbit prepare_request");
-        assert_eq!(orbit_call.plugin_id, "_/minimax-h3");
-        assert!(matches!(
-            host.resolve_prepared_inputs("orbit", &mut orbit_call, &BTreeMap::new()),
-            Err(ResolvePreparedError::NotStaged(_))
-        ));
-    }
-
-    #[test]
-    fn ph3_image_transformer_lora_slots_extract_key_and_load_cleanly() {
-        use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
-            Tensor as TfTensor,
-        };
-        use tensorfs::store::Store;
+            .expect("prepare succeeds");
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::shared(dir.path()).unwrap();
-
-        let d = 8usize;
-        let r = 2usize;
-        let mut chunk = Vec::new();
-        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
-            let rem = chunk.len() % 4096;
-            if rem != 0 {
-                chunk.resize(chunk.len() + (4096 - rem), 0);
-            }
-            let off = chunk.len() as u64;
-            for &v in vals {
-                chunk.extend_from_slice(&v.to_le_bytes());
-            }
-            (off, (vals.len() * 4) as u64)
-        };
-        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
-        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
-        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
-        let obj = store.put_bytes(&chunk).unwrap();
-        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
-
-        let make_ck = |comp: Component| {
-            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
-            let r_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            Arc::new(store.checkpoint_by_digest(&r_ref.sha256).unwrap())
-        };
-
-        let base_ck = make_ck(Component {
-            name: "transformer".into(),
-            class: ClassRef::new("h3", "1", "MinimaxH3Transformer"),
-            config: Config::default(),
-            tensors: vec![TfTensor {
-                key: "transformer_blocks.0.attn.to_q.weight".into(),
-                dtype: TfDtype::F32,
-                shape: vec![d as u64, d as u64],
-                body: loc(base_off, base_len),
-            }],
-            assets: BTreeMap::new(),
-            ..Default::default()
-        });
-        let lora_ck = make_ck(Component {
-            name: "transformer".into(),
-            class: ClassRef::new("h3.lora", "1", "PH3StyleLora"),
-            config: Config::default(),
-            tensors: vec![
-                TfTensor {
-                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
-                    dtype: TfDtype::F32,
-                    shape: vec![r as u64, d as u64],
-                    body: loc(a_off, a_len),
-                },
-                TfTensor {
-                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
-                    dtype: TfDtype::F32,
-                    shape: vec![d as u64, r as u64],
-                    body: loc(b_off, b_len),
-                },
-            ],
-            assets: BTreeMap::new(),
-            ..Default::default()
-        });
-
-        let slots = crate::lora_slots::extract_transformer_lora_slots(
-            &base_ck,
-            [("generate.models.style_lora", &lora_ck)],
-        );
-        assert_eq!(slots.len(), 1);
-        let keys = crate::lora_slots::transformer_adapter_keys(&slots);
-        assert_eq!(keys.len(), 1);
-        assert_ne!(keys, crate::lora_slots::transformer_adapter_keys(&[]));
-
-        let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", &slots).unwrap();
-        assert_eq!(lora_set.len(), 1);
-        assert!(!lora_set.is_empty());
-    }
-
-    #[test]
-    fn default_builtin_plugin_registry_validates_every_non_llm_builtin_manifest() {
-        let host = PluginHost::default_builtin();
-        let mut validated = Vec::new();
-        for builtin in api::builtins::all() {
-            let pkg_name = builtin.shown();
-            let doc = builtin.interface_value();
-            let family = doc
-                .get("family")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| panic!("builtin manifest {pkg_name} missing `family`"));
-            if family == "llm" {
-                continue;
-            }
-            let lookup = if host.registry().contains(&pkg_name) {
-                pkg_name.as_str()
-            } else {
-                family
-            };
-            assert!(
-                host.registry().contains(lookup),
-                "builtin `{pkg_name}` (family `{family}`) must be registered in PluginRegistry"
-            );
-            host.registry()
-                .validate_package_interface(lookup, &doc)
-                .unwrap_or_else(|e| {
-                    panic!("builtin manifest `{pkg_name}` (plugin `{lookup}`) failed validation: {e}")
-                });
-            validated.push(pkg_name);
-        }
-        assert!(validated.len() >= 23, "expected >=23 non-LLM manifests, saw {}", validated.len());
-    }
-
-    #[test]
-    fn resolves_all_dit_non_dit_and_composed_lora_checkpoints() {
-        use strassen::internal::weights::{
-            COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
-        };
-        use strassen::weights::{WeightLoader, WeightManifest};
-        use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
-        };
-
-        let header_for_arch = |arch: &dyn DitArchitecture, class: &str| -> Header {
-            let mut cursor = 0u64;
-            let align = tensorfs::format::ALIGN;
-            let mut tensors = Vec::new();
-            for exp in arch.expected_tensors() {
-                cursor = (cursor + align - 1) & !(align - 1);
-                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
-                tensors.push(Tensor {
-                    key: exp.key,
-                    dtype: Dtype::BF16,
-                    shape: exp.shape,
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: cursor,
-                        length: len,
-                    }),
-                });
-                cursor += len;
-            }
-            cursor = (cursor + align - 1) & !(align - 1);
-            let comp = Component {
-                name: arch.component_name().into(),
-                class: ClassRef::new("diffusers", "0.41.0", class),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            Header::new(
-                vec![ObjectRef {
-                    sha256: "b".repeat(64),
-                    length: cursor,
-                }],
-                None,
-                vec![comp],
-                Metadata::new(),
-            )
-            .unwrap()
-        };
-
-        let header_from_manifest =
-            |comp_name: &str, class_name: &str, manifest: &WeightManifest| -> Header {
-                let mut cursor = 0u64;
-                let align = tensorfs::format::ALIGN;
-                let mut tensors = Vec::new();
-                for spec in &manifest.weights {
-                    cursor = (cursor + align - 1) & !(align - 1);
-                    let shape = spec.shape.to_u64_vec();
-                    let len = Dtype::BF16.byte_len(&shape).unwrap();
-                    tensors.push(Tensor {
-                        key: spec.key.clone(),
-                        dtype: Dtype::BF16,
-                        shape,
-                        body: Body::Data(Location {
-                            chunk: 0,
-                            offset: cursor,
-                            length: len,
-                        }),
-                    });
-                    cursor += len;
-                }
-                cursor = (cursor + align - 1) & !(align - 1);
-                let comp = Component {
-                    name: comp_name.into(),
-                    class: ClassRef::new("cozy", "0.1.0", class_name),
-                    config: Config::new(),
-                    tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                };
-                Header::new(
-                    vec![ObjectRef {
-                        sha256: "c".repeat(64),
-                        length: cursor,
-                    }],
-                    None,
-                    vec![comp],
-                    Metadata::new(),
-                )
-                .unwrap()
-            };
-
-        let dit_cases: Vec<(&str, &str, Box<dyn DitArchitecture>)> = vec![
-            ("flux2", "Flux2Transformer2DModel", Box::new(flux_2::Flux2Model::klein_4b())),
-            ("flux3-klein", "Flux3Transformer2DModel", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
-            ("minimax-h3", "MiniMaxH3Transformer3DModel", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
-            ("minimax-h3-image", "MiniMaxH3ImageTransformer2DModel", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
-            ("ltx25", "LTX2VideoTransformer3DModel", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
-            ("qwen-image-2", "QwenImage21Transformer2DModel", Box::new(qwen_image_2::QwenImage2Model::base_21())),
-            ("krea2", "Krea2Transformer2DModel", Box::new(krea_2::Krea2Model::turbo())),
-            ("moss-image", "MOSSImageTransformer", Box::new(moss_image::MossImageModel::production())),
-            ("fibo-2", "BriaFibo2Transformer2DModel", Box::new(fibo_2::Fibo2Model::dev())),
-            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev())),
-            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
-            ("relay-vsr", "RelayVSR", Box::new(relayvsr::RelayVsrModel::canonical())),
-            ("sdxl", "UNet2DConditionModel", Box::new(sdxl::SdxlModel::base_1_0())),
-            ("anima", "CosmosTransformer3DModel", Box::new(anima::AnimaModel::canonical())),
-            ("hidream-o1", "Qwen3VLForConditionalGeneration", Box::new(hidream_o1::HiDreamO1Model::full())),
-            ("hunyuan-image-3", "HunyuanImage3ForCausalMM", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
-        ];
-        for (expected_family, class, model) in dit_cases {
-            let header = header_for_arch(model.as_ref(), class);
-            let resolved = resolve_checkpoint(&header).unwrap();
-            assert_eq!(resolved.family(), expected_family);
-            assert_eq!(resolved.component_name(), model.component_name());
-            assert!(resolved.as_dit().is_some());
-
-            // Resolve actual built-in calls without consulting a foreign class or a tensor
-            // fingerprint. A relabeled source should keep its requested implementation.
-            if matches!(expected_family, "flux3-klein" | "flux2" | "krea2" | "moss-image" | "fibo-2" | "ideogram-4-6"
-                | "anima" | "hunyuan-image-3" | "hidream-o1") {
-                let spec = cozy_model_catalog::ALL_SPECS.iter()
-                    .find(|spec| spec.family == expected_family).unwrap();
-                let call = spec.entrypoints.iter().find(|ep| {
-                    ep.slots.unwrap_or(spec.slots).iter().any(|s| s.name == "model"
-                        && s.kind == cozy_plugin_spec::SlotKind::Checkpoint
-                        && !s.weights)
-                }).expect("primary model slot");
-                let binding = executor_api::Binding {
-                    application: spec.application.into(),
-                    model_binding_path: format!("{}.models.model", call.name),
-                    components: vec![model.component_name().into()],
-                    ..Default::default()
-                };
-                let mut companion = binding.clone();
-                companion.model_binding_path = format!("{}.models.turbo_lora", call.name);
-                assert!(DeclaredTransformer::selections(&[&companion], "").is_err());
-                let selections = DeclaredTransformer::selections(&[&companion, &binding], "").unwrap();
-                assert_eq!(selections.len(), 1);
-                let direct = &selections[&1];
-                let mut components = header.components().to_vec();
-                let first = &mut components[0];
-                first.class = if expected_family == "moss-image" {
-                    ClassRef::new("diffusers", "0.36.0", "Krea2Transformer2DModel")
-                } else {
-                    ClassRef::default()
-                };
-                let plain = Header::new(header.chunks.clone(), None, components, Metadata::new()).unwrap();
-                assert!(direct.resolve(&plain, &["vae".into()]).is_err());
-                let native = direct.resolve(&plain, &binding.components).unwrap();
-                assert_eq!(native.family(), expected_family);
-                assert_eq!(native.variant_name(), resolved.variant_name());
-                CheckpointResolver::resolve(&plain, native.as_dit().unwrap()).unwrap();
-            }
-        }
-
-        // `p-h3-image` vs `minimax-h3` disambiguation.
-        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical(), "PH3ImageTransformer2DModel");
-        assert_eq!(resolve_checkpoint(&ph3_base).unwrap().family(), "minimax-h3");
-        let conn_manifest =
-            minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
-                .unwrap();
-        let conn_hdr = header_from_manifest("text_connector", "PH3ImageTextConnector", &conn_manifest);
-        let mut ph3_comps = vec![ph3_base.components()[0].clone(), conn_hdr.components()[0].clone()];
-        for t in &mut ph3_comps[1].tensors {
-            if let Body::Data(ref mut loc) = t.body {
-                loc.chunk = 1;
-            }
-        }
-        let ph3_header = Header::new(
-            vec![ph3_base.chunks[0].clone(), conn_hdr.chunks[0].clone()],
-            None,
-            ph3_comps,
-            Metadata::new(),
-        )
-        .unwrap();
-        assert_eq!(resolve_checkpoint(&ph3_header).unwrap().family(), "p-h3-image");
-
-        // Non-DiT models: upscale-dat2, bi-ref-net, face-identity.
-        let dat2_wl = WeightLoader::manifest();
-        let _ = upscale_dat2::Dat2Model::from_loader(&dat2_wl, upscale_dat2::Dat2Config::tiny_test()).unwrap();
-        let dat2_hdr = header_from_manifest("model", "DAT", &dat2_wl.finish_manifest());
-        let dat2 = resolve_checkpoint(&dat2_hdr).unwrap();
-        assert_eq!(dat2.family(), "upscale-dat2");
-        assert!(dat2.as_dit().is_none());
-
-        let biref_hdr = header_from_manifest(
-            "model",
-            "BiRefNet",
-            &birefnet::BiRefNetConfig::tiny_test().canonical_manifest().unwrap(),
-        );
-        assert_eq!(resolve_checkpoint(&biref_hdr).unwrap().family(), "bi-ref-net");
-
-        let yunet_hdr = header_from_manifest(
-            face_detailer::YUNET_COMPONENT_NAME,
-            "YuNet",
-            &face_detailer::YuNetConfig::yunet_n().canonical_manifest().unwrap(),
-        );
-        assert_eq!(resolve_checkpoint(&yunet_hdr).unwrap().family(), "face-identity");
-
-        let arc_hdr = header_from_manifest(
-            face_swap::ARCFACE_COMPONENT_NAME,
-            "ArcFaceResNet",
-            &face_swap::ArcFaceConfig::iresnet100().canonical_manifest().unwrap(),
-        );
-        let arc_res = resolve_checkpoint(&arc_hdr).unwrap();
-        assert_eq!(arc_res.family(), "face-identity");
-        assert_eq!(arc_res.variant_name(), "face-identity-arcface-ir100");
-
-        // Composed LoRA views (`.base_layer.weight`) resolve cleanly and keep canonical keys.
-        for (expected_family, arch) in [
-            ("qwen-image-2", Box::new(qwen_image_2::QwenImage2Model::base_21()) as Box<dyn DitArchitecture>),
-            ("flux2", Box::new(flux_2::Flux2Model::klein_4b())),
-            ("flux3-klein", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
-        ] {
-            let mut cursor = 0u64;
-            let align = tensorfs::format::ALIGN;
-            let mut tensors = Vec::new();
-            for exp in arch.expected_tensors() {
-                cursor = (cursor + align - 1) & !(align - 1);
-                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
-                let key = if exp.shape.len() == 2 {
-                    base_layer_alias_key(&exp.key).unwrap_or(exp.key)
-                } else {
-                    exp.key
-                };
-                tensors.push(Tensor {
-                    key,
-                    dtype: Dtype::BF16,
-                    shape: exp.shape,
-                    body: Body::Data(Location { chunk: 0, offset: cursor, length: len }),
-                });
-                cursor += len;
-            }
-            cursor = (cursor + align - 1) & !(align - 1);
-            let mut assets = BTreeMap::new();
-            assets.insert(
-                COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
-                ObjectRef { sha256: "e".repeat(64), length: 2 },
-            );
-            let header = Header::new(
-                vec![ObjectRef { sha256: "d".repeat(64), length: cursor }],
-                None,
-                vec![Component {
-                    name: arch.component_name().into(),
-                    class: ClassRef::new("diffusers", "0.41.0", arch.family()),
-                    config: Config::new(),
-                    tensors,
-                    assets,
-                    config_file: None,
-                }],
-                Metadata::new(),
-            )
+        let ref_path = dir.path().join("ref2048.png");
+        let png = strassen_media::image::encode_png_rgb(&vec![96u8; 2048 * 2048 * 3], 2048, 2048)
             .unwrap();
-            let resolved = resolve_checkpoint(&header).unwrap();
-            assert_eq!(resolved.family(), expected_family);
-            let weights = CheckpointResolver::resolve(&header, resolved.as_dit().unwrap()).unwrap();
-            assert_eq!(weights.total_tensors, arch.expected_tensors().len());
-            assert!(
-                weights.pinned.tensors.iter()
-                    .chain(weights.blocks.iter().flat_map(|b| b.tensors.iter()))
-                    .all(|t| !t.key.contains(".base_layer."))
-            );
-        }
-    }
+        std::fs::write(&ref_path, &png).unwrap();
 
-    #[test]
-    fn generic_plugin_hooks_replace_host_model_branches() {
-        let host = PluginHost::default_builtin();
-
-        // 1. Companion slot discovery hook (`kandinsky-6` + `minimax-h3`, empty on others).
-        let k6 = host.resolve("kandinsky-6").unwrap();
-        assert_eq!(k6.companion_slots().len(), 1);
-        assert_eq!(k6.companion_slots()[0].slot_name, "latent_upscaler");
-        assert!(k6.companion_slots()[0].include_in_warm_key);
-        let h3 = host.resolve("minimax-h3").unwrap();
-        assert_eq!(h3.companion_slots().len(), 1);
-        assert_eq!(h3.companion_slots()[0].slot_name, "latent_upscaler");
-        assert!(!h3.companion_slots()[0].include_in_warm_key);
-        let f3 = host.resolve("flux3-klein").unwrap();
-        assert!(f3.companion_slots().is_empty());
-
-        // 2. Excluded adapter slot hook (`ltx25` detailing IC-LoRA, false on others).
-        let ltx = host.resolve("ltx25").unwrap();
-        assert!(ltx.is_excluded_adapter_slot("detailing_lora"));
-        assert!(ltx.is_excluded_adapter_slot("video.models.dfr_lora"));
-        assert!(!ltx.is_excluded_adapter_slot("style_lora"));
-        assert!(!f3.is_excluded_adapter_slot("detailing_lora"));
-
-        // 3. Declarative entrypoint alias hook (`minimax-h3` + `orbit`, None on others).
-        // Routes strictly by catalog ID (`_/orbit`), built-in app ID (`orbit:app`), or exact
-        // entrypoint (`orbit`) — never by substring heuristics or payload flags.
-        assert_eq!(
-            h3.resolve_entrypoint_alias("_/orbit", "generate", &json!({})),
-            Some("orbit")
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "ref0".to_owned(),
+            executor_api::InputFile {
+                local: ref_path,
+                digest: "sha256:".to_owned() + &"a".repeat(64),
+                media_type: "image/png".to_owned(),
+                length: png.len() as u64,
+            },
         );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("orbit:app", "generate", &json!({})),
-            Some("orbit")
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "orbit", &json!({})),
-            Some("orbit")
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("acme/orbital-cam", "generate", &json!({})),
-            None
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"orbit": true})),
-            None
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"mode": "orbit"})),
-            None
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "turntable", &json!({})),
-            None
-        );
-        assert_eq!(
-            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"prompt": "cat"})),
-            None
-        );
-        assert_eq!(
-            f3.resolve_entrypoint_alias("_/orbit", "orbit", &json!({})),
-            None
-        );
-
-        // 4. Generic resource keys match H3 video_exec keys byte-for-byte without host importing H3.
-        assert_eq!(
-            strassen_model::VARIANT_NAME_RESOURCE_KEY,
-            minimax_h3::plugin_video_exec::H3_VARIANT_NAME_RESOURCE_KEY
-        );
-        assert_eq!(
-            strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
-            minimax_h3::plugin_video_exec::H3_INVOKE_UNBOUND_RESOURCE_KEY
-        );
-        assert_eq!(
-            strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
-            minimax_h3::plugin_video_exec::H3_VRAM_CAP_RESOURCE_KEY
-        );
-
-        // 5. Follower session loader hook: single-GPU plugins refuse cleanly, and LTX/K6 require
-        //    primary `transformer` weights (or CUDA build) through the same unified loader path.
-        let engine = Engine::cpu(SmArch::Sm90);
-        let empty_weights = strassen_model::WeightSlots::new();
-        assert!(f3.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
-        assert!(ltx.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
-        assert!(k6.load_follower_session(engine, &empty_weights).is_err());
-
-        // 6. Option B follower empty Multi output converts cleanly to FollowerCompleted; non-follower fails closed.
-        let follower_out = convert_plugin_output(
-            ModelOutput::Multi { artifacts: Vec::new() },
-            Vec::new(), Vec::new(), Vec::new(),
-            strassen_model::RunArtifactMeta::default(), 42, true,
-        ).unwrap();
-        assert!(matches!(follower_out, AppOutputs::FollowerCompleted { peak_vram_bytes: 42 }));
-        assert!(convert_plugin_output(
-            ModelOutput::Multi { artifacts: Vec::new() },
-            Vec::new(), Vec::new(), Vec::new(),
-            strassen_model::RunArtifactMeta::default(), 42, false,
-        ).is_err());
-    }
-
-    #[test]
-    fn default_builtin_registers_native_llm_slugs_text_batch_and_delta_frames() {
-        let host = PluginHost::default_builtin();
-        for key in ["_/qwen4", "qwen4", "_/qwen-4", "qwen-4", "_/qwen3", "qwen3", "_/qwen3.5", "qwen3.5", "_/qwen3.6", "qwen3.6", "llm"] {
-            let p = host.resolve(key).unwrap_or_else(|| panic!("expected `{key}` -> NativeLlmPlugin"));
-            assert_eq!((p.plugin_spec().id, p.plugin_spec().family), ("_/qwen4", "llm"));
-        }
-        for slug in ["qwen3", "qwen3.5", "qwen3.6", "qwen4"] {
-            let b = api::builtins::find(slug).unwrap();
-            assert_eq!(b.runtime, api::builtins::BuiltinRuntime::Llm);
-            host.registry().validate_package_interface(slug, &b.interface_value()).unwrap();
-        }
-        let txt = |s: &str| cozy_plugin_spec::OutputArtifact::Text(cozy_plugin_spec::TextArtifact {
-            text: s.into(), finish_reason: Some("stop".into()), prompt_tokens: Some(4), completion_tokens: Some(2),
-        });
-        let mut ask_meta = strassen_model::RunArtifactMeta::default();
-        ask_meta.extra_doc_fields.insert("response_kind".into(), json!("ask_texts"));
-        let batch_out = convert_plugin_output(ModelOutput::Multi { artifacts: vec![txt("one"), txt("two")] }, Vec::new(), Vec::new(), Vec::new(), ask_meta, 128, false).unwrap();
-        assert_eq!(batch_out.peak_vram_bytes(), 128);
-        assert!(matches!(batch_out, AppOutputs::TextBatch { ref texts, .. } if texts == &vec!["one".to_owned(), "two".to_owned()]));
-        let mut single_meta = strassen_model::RunArtifactMeta::default();
-        single_meta.extra_doc_fields.insert("response_kind".into(), json!("single_text"));
-        let single_out = convert_plugin_output(ModelOutput::Multi { artifacts: vec![txt("only")] }, Vec::new(), Vec::new(), Vec::new(), single_meta, 64, false).unwrap();
-        assert!(matches!(single_out, AppOutputs::Text { ref text, .. } if text == "only"));
-
-        let mut wire = Vec::new();
-        let mut sink = IpcRunProgressSink::new("req-llm", &mut wire, Arc::new(AtomicBool::new(false)));
-        sink.on_text_delta("texts", 1, "hello ");
-        sink.on_text_delta("texts", 1, "");
-        assert!(sink.take_io_error().is_none());
-        drop(sink);
-        let mut cur = std::io::Cursor::new(wire);
-        let val: Value = serde_json::from_slice(&crate::server::read_frame(&mut cur).unwrap().unwrap()).unwrap();
-        assert_eq!((&val["event"], &val["kind"], &val["request_id"]), (&json!("progress"), &json!("text"), &json!("req-llm")));
-        assert_eq!(val["text"], json!({"output": "texts", "index": 1, "delta": "hello "}));
-        assert!(crate::server::read_frame(&mut cur).unwrap().is_none());
+        host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)
+            .expect("staged resolution succeeds");
+        let geom = call.geometry.expect("geometry present");
+        // 512x512 target = 1,024 tokens; 2048x2048 ref = 16,384 tokens!
+        assert_eq!(geom.img_tokens, 1_024);
+        assert_eq!(geom.ref_tokens, 16_384);
+        assert_eq!(call.hints.staged_media.len(), 1);
     }
 }

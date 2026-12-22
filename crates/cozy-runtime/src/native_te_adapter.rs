@@ -577,10 +577,28 @@ pub fn probe_engine_has_ggml_ops(engine: &Arc<Engine>) -> bool {
 // ============================================================================
 
 fn resolve_te_hardware_budget(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let live_free = engine
+    let mut live_free = engine
         .mem_info()
         .map(|(used, total)| total.saturating_sub(used))
         .filter(|&b| b > 0);
+    // When CUDA free VRAM is tight (< 4 GiB), ask the device's single-authority `varena`
+    // manager to reclaim idle `WarmCache` / cold weight pools first so an idle DiT/VAE cache
+    // never starves the in-process native text encoder (`GEMINI-NEXT-9` §2.2).
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda()
+        && live_free.is_some_and(|free| free < 4 * GIB)
+        && let Some(mgr) = varena::GpuMemoryManager::get(engine.device_ordinal())
+    {
+        let target = (4 * GIB) as usize;
+        if let Ok(report) = mgr.reclaim(target)
+            && report.reclaimed_bytes > 0
+        {
+            live_free = engine
+                .mem_info()
+                .map(|(used, total)| total.saturating_sub(used))
+                .filter(|&b| b > 0);
+        }
+    }
     let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
 
     let raw_usable = if engine.is_cuda() {

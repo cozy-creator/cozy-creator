@@ -296,6 +296,76 @@ pub fn flux3_klein_cached_step_forward<'g>(
     ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance)?)
 }
 
+/// Batched/sequential CFG velocity prediction pair `(cond, uncond)` for [`Request::sample`]
+/// with [`Guided<T>`] (`Branches<(txt_hidden, single_mod_txt, cos_joint, sin_joint, ref_cached)>`).
+///
+/// Shares the single `mode_blocks.image` forward across both branches and runs `single_transformer_blocks`
+/// as one batched `B = 2` pass whenever `cond` and `uncond` token lengths match (zero speed regression
+/// vs the handwritten CFG loop; `Request::sample` applies on-device F32 CFG guidance).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn flux3_klein_cached_step_pair<'g>(
+    ops: &Ops<'g>,
+    cfg: &Flux3KleinConfig,
+    latent: Value<'g>,
+    t_sin: Value<'g>,
+    branches: Branches<(Value<'g>, Value<'g>, Value<'g>, Value<'g>, Option<(Value<'g>, Value<'g>)>)>,
+    use_int8_attn: bool,
+) -> Result<Preds<'g>> {
+    let (d, img_tokens) = (cfg.dim, ops.shape(latent)?[0]);
+    let (txt_hidden, single_mod_txt, cos_joint, sin_joint, ref_cached) = branches.cond;
+    let (neg_txt, neg_mod_txt, cos_neg, sin_neg, neg_ref_cached) = branches.uncond;
+
+    let img_act = embed_timestep(ops, t_sin, None, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
+    let img_h = run_mode_blocks(
+        ops,
+        "mode_blocks.image",
+        img_in,
+        early_mod_img,
+        ops.slice(cos_joint, 0, 0, img_tokens)?,
+        ops.slice(sin_joint, 0, 0, img_tokens)?,
+        use_int8_attn,
+        cfg,
+    )?;
+
+    if ops.shape(txt_hidden)?[0] == ops.shape(neg_txt)?[0] {
+        let (cond_j, cond_m) = build_joint_inputs(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, d)?;
+        let (uncond_j, uncond_m) = build_joint_inputs(ops, img_h, neg_txt, neg_ref_cached, single_mod_img, neg_mod_txt, d)?;
+        let joint_seq = ops.shape(cond_j)?[0];
+        let mut joint2 = ops.concat(&[cond_j, uncond_j], 0)?;
+        let joint_mod2 = concat_mods(ops, &[cond_m, uncond_m])?;
+        for idx in 0..cfg.num_single_blocks {
+            joint2 = ops.block(idx, "single_transformer_blocks", |blk| {
+                klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, use_int8_attn, cfg)
+            })?;
+        }
+        let both_img = ops.reshape(
+            ops.concat(&[ops.slice(joint2, 0, 0, img_tokens)?, ops.slice(joint2, 0, joint_seq, img_tokens)?], 0)?,
+            [2, img_tokens, d],
+        )?;
+        let final_mod = Mod {
+            scale: ops.expand(ops.slice(mod_final, 1, 0, d)?, &[2, d])?,
+            shift: Some(ops.expand(ops.slice(mod_final, 1, d, d)?, &[2, d])?),
+            rows: Rows::PerBatch,
+        };
+        let both_v = ops.linear(
+            "proj_out",
+            ops.reshape(ops.modulate(both_img, &final_mod, Norm::LAYER, cfg.eps)?, [2 * img_tokens, d])?,
+            cfg.out_channels,
+        )?;
+        let cond_v = ops.slice(both_v, 0, 0, img_tokens)?;
+        let uncond_v = ops.slice(both_v, 0, img_tokens, img_tokens)?;
+        Ok(Preds::both(cond_v, uncond_v))
+    } else {
+        let cond_v = run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, use_int8_attn, cfg)?;
+        let uncond_v = run_joint_blocks_and_head(ops, img_h, neg_txt, neg_ref_cached, single_mod_img, neg_mod_txt, mod_final, cos_neg, sin_neg, use_int8_attn, cfg)?;
+        Ok(Preds::both(cond_v, uncond_v))
+    }
+}
+
 fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
     let half_hd = cfg.head_dim / 2;
     let mut descs = vec![

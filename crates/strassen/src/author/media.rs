@@ -2556,6 +2556,44 @@ impl ArtifactStore {
         self.entries.remove(artifact_id).is_some()
     }
 
+    /// Register a host-staged input image under an explicit `artifact_id` without re-encoding.
+    pub fn register_staged_image_with_id(
+        &mut self,
+        artifact_id: impl Into<String>,
+        media_type: impl Into<String>,
+        host: HostImage,
+        raw_bytes: Vec<u8>,
+    ) -> AuthorResult<Image> {
+        let id = artifact_id.into();
+        validate_artifact_id("ArtifactStore::register_staged_image_with_id", &id)?;
+        let media_type = media_type.into();
+        let (w, h) = (host.width(), host.height());
+        let digest = if raw_bytes.is_empty() {
+            sha256_digest(host.bytes())
+        } else {
+            sha256_digest(&raw_bytes)
+        };
+        let byte_len = if raw_bytes.is_empty() {
+            host.bytes().len() as u64
+        } else {
+            raw_bytes.len() as u64
+        };
+        let grant = format!("grant:staged:{id}");
+        self.entries.insert(
+            id.clone(),
+            StoredEntry {
+                media_type: media_type.clone(),
+                content_digest: digest,
+                byte_grant: grant.clone(),
+                payload: StoredPayload::Image {
+                    host,
+                    encoded: raw_bytes,
+                },
+            },
+        );
+        Image::from_handle(id, media_type, w, h, digest, byte_len, Some(grant))
+    }
+
     /// Look up a registered image artifact by ID and reconstruct its immutable [`Image`] handle.
     pub fn get_image_handle(&self, artifact_id: &str) -> AuthorResult<Image> {
         let entry = self

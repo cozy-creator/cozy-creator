@@ -24,7 +24,6 @@ pub mod align;
 pub mod embedder;
 pub mod occluder;
 pub mod pipeline;
-pub mod plugin;
 pub mod swapper;
 pub mod temporal;
 
@@ -68,18 +67,6 @@ pub use occluder::{
 pub use pipeline::{
     FaceSwapConfig, FaceSwapOutput, FaceSwapPipeline, SourceIdentity, SwappedFaceRecord,
     VideoFrameSwapOutput,
-};
-pub use plugin::{
-    BoundFaceComponent, DEFAULT_EXTRACT_TARGET_SIZE, DEFAULT_FACE_LOCK_STRENGTH,
-    DEFAULT_FACE_REFINE_STRENGTH, DEFAULT_MAX_CROPS_PER_REFERENCE, DEFAULT_MAX_FACE_AREA_FRACTION,
-    DEFAULT_MAX_FACES, DEFAULT_MAX_TOTAL_CROPS, FaceExtractInputs, FaceIdentityBindings,
-    FaceIdentityEntrypoint, FaceIdentityMode, FaceIdentityPlugin, FaceIdentityPostPassOptions,
-    FaceIdentityPostPassResult, FaceIdentitySession, LoadedFaceIdentityModels, MAX_ALLOWED_FACES, ReferenceGuidedTileRefiner,
-    augment_reference_rgb_with_face_crops,
-    extract_face_identity_bindings, infer_adain_swapper_config_from_component,
-    infer_arcface_config_from_component, looks_like_adain_swapper_component,
-    looks_like_arcface_component, run_face_lock_pass, run_face_lock_video_pass,
-    run_face_refine_pass,
 };
 pub use swapper::{
     AdaInLatentSwapper, AdaInSwapperConfig, AdaInSwapperNet, AlignedDiffusionRefiner,

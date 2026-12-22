@@ -550,6 +550,25 @@ impl ChildDispatcher for IpcChildDispatcher {
         payload_json: String,
         child_cancel: CancelToken,
     ) -> AuthorResult<PendingChild> {
+        self.submit_checked(
+            call_index,
+            op_module,
+            op_export,
+            0,
+            payload_json,
+            child_cancel,
+        )
+    }
+
+    fn submit_checked(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        schema_hash: u64,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
         if child_cancel.is_cancelled() {
             return Err(cancel_err_for(call_index, &child_cancel));
         }
@@ -560,7 +579,7 @@ impl ChildDispatcher for IpcChildDispatcher {
             .demux
             .register(seq)
             .ok_or_else(|| dispatch_err("ipc_closed", "IPC demux closed"))?;
-        let frame = json!({
+        let mut frame = json!({
             "event": "request",
             "seq": seq,
             "kind": "child_call",
@@ -570,6 +589,11 @@ impl ChildDispatcher for IpcChildDispatcher {
             "payload": serving_payload,
             "progress_label": format!("{op_module}:{op_export}")
         });
+        if schema_hash != 0
+            && let Some(obj) = frame.as_object_mut()
+        {
+            obj.insert("schema_hash".into(), json!(format!("{schema_hash:016x}")));
+        }
         if let Err(err) = self.sink.send_frame(&frame) {
             self.demux.cancel_waiter(seq);
             return Err(dispatch_err("ipc_write_failed", err.to_string()));
@@ -1077,5 +1101,55 @@ mod tests {
         assert_eq!(decoded2.media_type(), "image/webp");
         assert_eq!(decoded2.content_digest(), digest);
         assert!(decoded2.byte_grant().is_some());
+    }
+
+    #[test]
+    fn submit_checked_transmits_schema_hash_on_wire_child_call_frame() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let mut ans = Answer::ok(frame["seq"].as_u64().unwrap());
+            ans.state = "completed".into();
+            ans.result = r#"{"ok":true}"#.into();
+            Some(ans)
+        });
+        let disp = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let cancel = CancelToken::new();
+        let pending = disp
+            .submit_checked(
+                0,
+                "_/flux.3-klein",
+                "generate_turbo",
+                0x0123_4567_89ab_cdef,
+                r#"{"prompt":"hi"}"#.into(),
+                cancel.child(),
+            )
+            .expect("submit_checked succeeds");
+        let _ = pending.wait_raw().expect("child completes");
+
+        let pending_unchecked = disp
+            .submit_checked(
+                1,
+                "_/flux.3-klein",
+                "generate_turbo",
+                0,
+                r#"{"prompt":"hi"}"#.into(),
+                cancel.child(),
+            )
+            .expect("submit_checked(0) succeeds");
+        let _ = pending_unchecked.wait_raw().expect("child completes");
+
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["kind"], "child_call");
+        assert_eq!(frames[0]["schema_hash"], "0123456789abcdef");
+        assert!(
+            frames[1].get("schema_hash").is_none(),
+            "zero schema_hash must omit wire schema_hash field"
+        );
     }
 }
