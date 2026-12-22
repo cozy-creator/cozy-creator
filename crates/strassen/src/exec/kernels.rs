@@ -1410,46 +1410,42 @@ mod tests {
 
     #[test]
     fn fp8_linear_selects_cublaslt_on_sm89_tma_on_sm90_plus_and_refuses_sm86() {
-        let mut b = GraphBuilder::new();
-        let x = b.input(TensorDesc::contiguous(vec![16, 256], DType::Bf16));
-        let w = WeightRef {
-            slot: "model".into(),
-            key: "proj.weight".into(),
-            bytes: WeightEncoding::Fp8.device_bytes(&[64, 256]).unwrap(),
-            encoding: WeightEncoding::Fp8,
-            shape: Some(vec![64, 256]),
-            role: WeightRole::Linear,
-            group_id: None,
-            lifetime: WeightLifetime::Pinned,
-        };
-        let y = b.push_node(
+        use crate::exec::graph::WeightRef;
+
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16));
+        let w = WeightRef::new(
+            "model",
+            "proj.weight",
+            WeightEncoding::Fp8.device_bytes(&[64, 256]).unwrap(),
+            WeightEncoding::Fp8,
+        );
+        let y = gb.linear(
             "fp8_lin",
-            OpKind::Linear {
-                in_features: 256,
-                out_features: 64,
-                weight: w,
-                bias: None,
-            },
-            vec![x],
-            vec![TensorDesc::contiguous(vec![16, 64], DType::Bf16)],
+            x,
+            256,
+            64,
+            w,
+            None,
             PrecisionReq::for_weight_encoding(WeightEncoding::Fp8),
-        )[0];
-        let g = b.finish(vec![y]);
+        );
+        gb.mark_output(y);
+        let g = gb.finish().expect("fp8 graph");
 
         assert_eq!(
-            select_kernels_for_graph(&g, ExecTarget::Sm89).unwrap()[0].kernel_id,
+            chosen(&g, ExecTarget::Sm89).unwrap().kernel_id,
             "cublaslt_matmul_fp8"
         );
         assert_eq!(
-            select_kernels_for_graph(&g, ExecTarget::Sm90).unwrap()[0].kernel_id,
+            chosen(&g, ExecTarget::Sm90).unwrap().kernel_id,
             "gemm_fp8_tma"
         );
         assert_eq!(
-            select_kernels_for_graph(&g, ExecTarget::Sm120).unwrap()[0].kernel_id,
+            chosen(&g, ExecTarget::Sm120).unwrap().kernel_id,
             "gemm_fp8_tma"
         );
         assert!(matches!(
-            select_kernels_for_graph(&g, ExecTarget::Sm86),
+            chosen(&g, ExecTarget::Sm86),
             Err(PlanError::KernelSelectionRefused { .. })
         ));
     }
