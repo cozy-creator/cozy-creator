@@ -162,6 +162,35 @@ fn time_isolated_gn_silu<'g>(
     ops.permute(ops.reshape(gn, [b, t, c, h, w])?, &[0, 2, 1, 3, 4])
 }
 
+/// Invoke `conv3d_grouped` casting `x` to match the weight's native dense float encoding when
+/// a checkpoint mixes e.g. `BF16` `conv_in` with `FP16` residual `conv3d` layers.
+#[allow(clippy::too_many_arguments)]
+fn conv3d_matching_weight<'g>(
+    ops: &Ops<'g>,
+    name: &str,
+    x: Value<'g>,
+    out_channels: usize,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    padding: [usize; 3],
+    groups: usize,
+    bias: BiasMode,
+) -> AuthorResult<Value<'g>> {
+    let cur_dt = ops.dtype(x)?;
+    let target_dt = match ops.weight_encoding(&format!("{name}.weight")) {
+        Ok(strassen::exec::WeightEncoding::F16) => DType::Fp16,
+        Ok(strassen::exec::WeightEncoding::Bf16) => DType::Bf16,
+        Ok(strassen::exec::WeightEncoding::F32) => DType::F32,
+        _ => cur_dt,
+    };
+    let x_in = if target_dt != cur_dt {
+        ops.cast(x, target_dt)?
+    } else {
+        x
+    };
+    ops.conv3d_grouped(name, x_in, out_channels, kernel, stride, padding, groups, bias)
+}
+
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 Causal 3D VAE Encoder clip
 /// `[B, in_channels, T, H, W] -> [B, 2 * latent_channels, T_out, H/16, W/16]`.
 pub fn forward_h3_vae_encoder_clip<'g>(
@@ -174,7 +203,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
     let last_ch = *cfg.block_out_channels.last().unwrap_or(&first_ch);
     let moments_ch = 2 * cfg.latent_channels;
 
-    let mut h = enc.conv3d_grouped(
+    let mut h = conv3d_matching_weight(
+        &enc,
         "conv_in",
         causal_reflect_pad3d(&enc, x, 2, (1, 1, 1, 1))?,
         first_ch,
@@ -195,7 +225,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                 let r_in = if j == 0 { in_ch } else { out_ch };
                 let r = blk.sub(format!("resnets.{j}"));
                 let g1 = time_isolated_gn_silu(&r, "norm1", cur, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c1 = r.conv3d_grouped(
+                let c1 = conv3d_matching_weight(
+                    &r,
                     "conv1",
                     causal_reflect_pad3d(&r, g1, 2, (1, 1, 1, 1))?,
                     out_ch,
@@ -206,7 +237,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                     BiasMode::Required,
                 )?;
                 let g2 = time_isolated_gn_silu(&r, "norm2", c1, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c2 = r.conv3d_grouped(
+                let c2 = conv3d_matching_weight(
+                    &r,
                     "conv2",
                     causal_reflect_pad3d(&r, g2, 2, (1, 1, 1, 1))?,
                     out_ch,
@@ -217,7 +249,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                     BiasMode::Required,
                 )?;
                 let res = if r_in != out_ch {
-                    r.conv3d_grouped(
+                    conv3d_matching_weight(
+                        &r,
                         "conv_shortcut",
                         cur,
                         out_ch,
@@ -228,14 +261,20 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                         BiasMode::Required,
                     )?
                 } else {
-                    cur
+                    let c2_dt = r.dtype(c2)?;
+                    if r.dtype(cur)? != c2_dt {
+                        r.cast(cur, c2_dt)?
+                    } else {
+                        cur
+                    }
                 };
                 cur = r.add(res, c2)?;
             }
             if tf * sf > 1 {
                 let sp = if sf == 2 { (0, 1, 0, 1) } else { (0, 0, 0, 0) };
                 let ds = blk.sub("downsamplers.0");
-                cur = ds.conv3d_grouped(
+                cur = conv3d_matching_weight(
+                    &ds,
                     "conv",
                     causal_reflect_pad3d(&ds, cur, 2, sp)?,
                     out_ch,
@@ -252,7 +291,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
 
     let _ = last_ch;
     let g_out = time_isolated_gn_silu(&enc, "norm_out", h, cfg.norm_num_groups, cfg.norm_eps)?;
-    let c_out = enc.conv3d_grouped(
+    let c_out = conv3d_matching_weight(
+        &enc,
         "conv_out",
         causal_reflect_pad3d(&enc, g_out, 2, (1, 1, 1, 1))?,
         moments_ch,
@@ -262,7 +302,8 @@ pub fn forward_h3_vae_encoder_clip<'g>(
         1,
         BiasMode::Required,
     )?;
-    ops.conv3d_grouped(
+    conv3d_matching_weight(
+        ops,
         "quant_conv",
         c_out,
         moments_ch,

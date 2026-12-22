@@ -1266,30 +1266,42 @@ pub fn mount_h3_vae_on_store(
     let comp = ck
         .component(comp_name)
         .map_err(|e| Error::Weights(e.to_string()))?;
-    let has_encoded = comp
-        .tensors
-        .iter()
-        .any(|t| matches!(t.body, tensorfs::format::Body::Encoded { .. }));
+    let is_encoder_slot = slot.contains("encoder");
+    let has_encoded = !is_encoder_slot
+        && comp
+            .tensors
+            .iter()
+            .any(|t| matches!(t.body, tensorfs::format::Body::Encoded { .. }));
     let native = if has_encoded {
         strassen::DType::Bf16
     } else {
-        let probe = comp
-            .tensors
-            .iter()
-            .find(|t| {
-                matches!(
-                    t.key.as_str(),
-                    "decoder.transformer_blocks.0.attn.to_q.weight"
-                        | "encoder.conv_in.weight"
-                        | "decoder.proj_in.weight"
-                        | "post_quant_conv.weight"
-                )
-            })
-            .or_else(|| {
-                comp.tensors
-                    .iter()
-                    .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
-            });
+        let probe = if is_encoder_slot {
+            comp.tensors
+                .iter()
+                .find(|t| t.key == "encoder.down_blocks.0.resnets.0.conv1.weight")
+                .or_else(|| comp.tensors.iter().find(|t| t.key == "encoder.conv_in.weight"))
+                .or_else(|| {
+                    comp.tensors
+                        .iter()
+                        .find(|t| t.key.starts_with("encoder.") && t.key.ends_with(".weight"))
+                })
+        } else {
+            comp.tensors
+                .iter()
+                .find(|t| {
+                    matches!(
+                        t.key.as_str(),
+                        "decoder.transformer_blocks.0.attn.to_q.weight"
+                            | "decoder.proj_in.weight"
+                            | "post_quant_conv.weight"
+                    )
+                })
+                .or_else(|| {
+                    comp.tensors
+                        .iter()
+                        .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
+                })
+        };
         match probe.map(|t| &t.dtype) {
             Some(tensorfs::format::Dtype::F32) => strassen::DType::F32,
             Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
