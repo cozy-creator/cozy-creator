@@ -578,7 +578,7 @@ impl HostAuthorSession {
     }
 
     /// Set the canonical backend identity recorded in [`TextMeta::backend_id`] and conditioning
-    /// cache digests (e.g. `"cozy-llama"`, `"strassen-llm"`).
+    /// cache digests (e.g. `"strassen-llm"`, `"clip-text"`).
     pub fn with_text_backend_id(mut self, backend_id: impl Into<String>) -> Self {
         self.text_backend_id = backend_id.into();
         self
