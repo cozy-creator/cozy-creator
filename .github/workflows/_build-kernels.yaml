@@ -13,7 +13,8 @@ name: _build-kernels
 #     `(target, sm)` entry for `platform_set` is already cached with matching `schema_hash`.
 #   - On HIT: uploads `kernel-pins.toml` artifact directly from `plan` and skips ALL CUDA/Metal jobs.
 #   - On MISS / partial hit (e.g. `linux-x86_64` already cached from `rc-dev`, `cozy-publish` needs
-#     `all`): compiles ONLY missing `(target, sm)` blobs, uploads immutable blobs to
+#     `all`): builds ONLY missing `(target, sm)` blobs (per-SM sidecars, Metal library, and each CUDA
+#     target's `cuda-runtime` bundle of pinned CUDA/cuBLAS/NVRTC/cuDNN libraries), uploads immutable blobs to
 #     `kernel-blobs-<hash12>`, merges + attests `KERNEL-PINS-<hash12>.toml`, and uploads the
 #     `kernel-pins.toml` artifact for callers to bake into `cozy` via `COZY_KERNEL_PINS_FILE`
 #     under code-driven strictness (`dist` / `cozy` release default or `strict-kernel-pins*`).
@@ -75,6 +76,8 @@ jobs:
       need_windows: ${{ steps.plan.outputs.need_windows }}
       windows_matrix: ${{ steps.plan.outputs.windows_matrix }}
       need_macos: ${{ steps.plan.outputs.need_macos }}
+      need_cuda_runtime: ${{ steps.plan.outputs.need_cuda_runtime }}
+      cuda_runtime_matrix: ${{ steps.plan.outputs.cuda_runtime_matrix }}
       linux_cuda_image: ${{ steps.plan.outputs.linux_cuda_image }}
       windows_runner: ${{ steps.plan.outputs.windows_runner }}
       macos_runner: ${{ steps.plan.outputs.macos_runner }}
@@ -247,8 +250,10 @@ jobs:
           need_linux="false"
           need_windows="false"
           need_macos="false"
+          need_cuda_runtime="false"
           linux_matrix='{"include":[]}'
           windows_matrix='[]'
+          cuda_runtime_matrix='{"include":[]}'
 
           if [ -z "$missing_tsv" ] && [ "$verified_pins" != "none" ]; then
             cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
@@ -260,8 +265,14 @@ jobs:
           else
             linux_rows=""
             win_rows=""
+            runtime_rows=""
             while IFS=$'\t' read -r target os arch sm local_name; do
               [ -n "$target" ] || continue
+              if [ "$sm" = "cuda-runtime" ]; then
+                runtime_rows+="$(jq -cn --arg target "$target" --arg os "$os" --arg arch "$arch" \
+                  '{target:$target,os:$os,arch:$arch,slug:"\($os)-\($arch)"}')"$'\n'
+                continue
+              fi
               sm_num="${sm#sm}"
               case "$target" in
                 x86_64-unknown-linux-gnu)
@@ -291,6 +302,10 @@ jobs:
               windows_matrix="$(printf '%s' "$win_rows" | jq -cs '.')"
               need_windows="true"
             fi
+            if [ -n "$runtime_rows" ]; then
+              cuda_runtime_matrix="$(printf '%s' "$runtime_rows" | jq -cs '{include: .}')"
+              need_cuda_runtime="true"
+            fi
           fi
 
           {
@@ -306,6 +321,8 @@ jobs:
             echo "need_windows=$need_windows"
             echo "windows_matrix=$windows_matrix"
             echo "need_macos=$need_macos"
+            echo "need_cuda_runtime=$need_cuda_runtime"
+            echo "cuda_runtime_matrix=$cuda_runtime_matrix"
             echo "linux_cuda_image=$linux_cuda_image"
             echo "windows_runner=$windows_runner"
             echo "macos_runner=$macos_runner"
@@ -320,7 +337,7 @@ jobs:
             echo "### Kernel Pins Plan (\`platform_set=$PLATFORM_SET\`)"
             echo "- \`kernel_input_hash\`: \`$kernel_input_hash\` (\`$release_tag\`)"
             echo "- \`schema_hash\`: \`$schema_hash\` (ABI \`v$abi_version\`)"
-            echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`)"
+            echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`, cuda_runtime=\`$need_cuda_runtime\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload cached kernel-pins.toml artifact (HIT)
@@ -448,21 +465,9 @@ jobs:
               }
             ' "$1"
           }
-          case "$ARCH_SLUG" in
-            linux-x86_64)
-              url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_x86_64_url)"
-              expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_x86_64_sha256)"
-              ;;
-            linux-aarch64)
-              url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_aarch64_url)"
-              expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_aarch64_sha256)"
-              ;;
-            *)
-              echo "::error::unsupported ARCH_SLUG '$ARCH_SLUG'"
-              exit 1
-              ;;
-          esac
-          [ -n "$url" ] && [ -n "$expected_sha" ] || { echo "::error::missing cuDNN header pin for $ARCH_SLUG in TOOLCHAIN-PINS.toml"; exit 1; }
+          url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml "cuda_runtime.$ARCH_SLUG" cudnn_url)"
+          expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml "cuda_runtime.$ARCH_SLUG" cudnn_sha256)"
+          [ -n "$url" ] && [ -n "$expected_sha" ] || { echo "::error::missing [cuda_runtime.$ARCH_SLUG] cuDNN pin in TOOLCHAIN-PINS.toml"; exit 1; }
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL --retry 5 --retry-all-errors -o "$tmp/cudnn.tar.xz" "$url"
@@ -627,8 +632,8 @@ jobs:
             throw "Missing [$Section].$Key in $Path"
           }
           $Pins = "crates\strassen-kernels\TOOLCHAIN-PINS.toml"
-          $CudnnUrl = Get-TomlKey $Pins "windows" "cudnn_headers_url"
-          $CudnnSha256 = Get-TomlKey $Pins "windows" "cudnn_headers_sha256"
+          $CudnnUrl = Get-TomlKey $Pins "cuda_runtime.windows-x86_64" "cudnn_url"
+          $CudnnSha256 = Get-TomlKey $Pins "cuda_runtime.windows-x86_64" "cudnn_sha256"
           $CudnnZip = Join-Path $env:RUNNER_TEMP "cudnn-headers.zip"
           $StageDir = Join-Path $env:RUNNER_TEMP "cudnn-headers-stage"
           curl.exe -fsSL --retry 5 --retry-all-errors -o $CudnnZip $CudnnUrl
@@ -864,10 +869,68 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Each CUDA target's pinned CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries (TOOLCHAIN-PINS.toml
+  # `[cuda_runtime.*]`), which the sidecars load at run time, as one `cuda-runtime` blob so hosts
+  # with only the NVIDIA driver need no CUDA Toolkit or cuDNN. NVRTC serves cuDNN's runtime-compiled
+  # engines (owner decision 2026-12-20).
+  build-cuda-runtime:
+    name: cuda runtime (${{ matrix.slug }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.need_cuda_runtime == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.cuda_runtime_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Bundle pinned CUDA runtime libraries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
+          SLUG: ${{ matrix.slug }}
+          HASH12: ${{ needs.plan.outputs.hash12 }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends patchelf
+          rm -rf dist
+          mkdir -p dist
+          local_name="cuda-runtime.tar.gz"
+          asset_name="cuda-runtime-${SLUG}-${HASH12}.tar.gz"
+          bash ./crates/strassen-kernels/scripts/bundle_cuda_runtime.sh "$SLUG" "dist/${asset_name}"
+          digest="$(sha256sum "dist/${asset_name}" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$digest" "$asset_name" > "dist/${asset_name}.sha256"
+          printf '%s|%s|%s|%s|%s|%s|%s\n' \
+            "$TARGET" "$OS" "$ARCH" "cuda-runtime" "$local_name" "$asset_name" "$digest" > dist/pin.meta
+
+      - name: Attest CUDA runtime bundle
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/cuda-runtime-${{ matrix.slug }}-${{ needs.plan.outputs.hash12 }}.tar.gz
+
+      - name: Upload CUDA runtime unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-unit-${{ matrix.slug }}-cuda-runtime-${{ needs.plan.outputs.hash12 }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
   publish-pins:
     name: publish kernel blobs & pins (${{ needs.plan.outputs.hash12 }})
-    needs: [plan, build-linux, build-windows, build-macos]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    needs: [plan, build-linux, build-windows, build-macos, build-cuda-runtime]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-cuda-runtime.result == 'success' || needs.build-cuda-runtime.result == 'skipped') }}
     concurrency:
       group: kernel-blobs-${{ needs.plan.outputs.hash12 }}
       cancel-in-progress: false
@@ -1071,7 +1134,7 @@ jobs:
               --prerelease \
               --latest=false \
               --title "Immutable kernel blobs ${HASH12}" \
-              --notes "Content-addressed CUDA/Metal kernel sidecars for kernel_input_hash=${KERNEL_INPUT_HASH} (cr-404)."
+              --notes "Content-addressed CUDA/Metal kernel sidecars and CUDA runtime bundles for kernel_input_hash=${KERNEL_INPUT_HASH} (cr-404)."
             needs_publish="true"
           elif [ "$IS_DRAFT" = "true" ]; then
             needs_publish="true"

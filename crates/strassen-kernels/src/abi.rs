@@ -1685,7 +1685,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(trampoline_src.contains("readlink(") && trampoline_src.contains("/proc/self/fd/"));
         assert!(trampoline_src.contains("nvrtc-builtins64_*.dll") && trampoline_src.contains("nvrtc64_*.dll"));
 
-        // 5. Workflow bundle guard (`P1.7`): keep per-SM sidecars free of NVRTC linkage.
+        // 5. Bundle guards (`P1.7`): the `cuda-runtime` pin ships cuDNN's precompiled and
+        //    runtime-compiled engines plus CUDA NVRTC, while per-SM sidecars stay free of NVRTC.
+        let bundle = std::fs::read_to_string(manifest_dir.join("scripts/bundle_cuda_runtime.sh"))
+            .expect("failed to read scripts/bundle_cuda_runtime.sh");
+        for lib in [
+            "libcudnn_engines_precompiled.so.9",
+            "cudnn_engines_precompiled64_9.dll",
+            "libcudnn_engines_runtime_compiled.so.9",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "libnvrtc.so.13",
+            "libnvrtc-builtins.so.13.2",
+            "nvrtc64_130_0.dll",
+            "nvrtc-builtins64_132.dll",
+        ] {
+            assert!(bundle.contains(lib), "bundle_cuda_runtime.sh must ship {lib}");
+        }
         let build_kernels = std::fs::read_to_string(repo_root.join(".github/workflows/_build-kernels.yaml"))
             .expect("failed to read .github/workflows/_build-kernels.yaml");
         assert!(build_kernels.contains("nvrtc"), "_build-kernels.yaml must keep sidecars free of NVRTC");

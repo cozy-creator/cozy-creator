@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compute a deterministic 64-hex SHA-256 content address over every input that affects
-# compiled CUDA and Metal kernel sidecar binaries (`cr-404`).
+# compiled CUDA and Metal kernel sidecar binaries and CUDA runtime bundles (`cr-404`).
 #
 # Hashed inputs:
 #   crates/strassen-kernels/csrc/**
@@ -12,6 +12,7 @@
 #   crates/strassen-kernels/UPSTREAM-PINS.toml
 #   crates/strassen-kernels/TOOLCHAIN-PINS.toml
 #   crates/strassen-kernels/scripts/build_metallib.sh
+#   crates/strassen-kernels/scripts/bundle_cuda_runtime.sh
 #
 # Usage:
 #   scripts/kernel-input-hash.sh [--verbose]
@@ -74,6 +75,7 @@ required_files=(
     "crates/strassen-kernels/UPSTREAM-PINS.toml"
     "crates/strassen-kernels/TOOLCHAIN-PINS.toml"
     "crates/strassen-kernels/scripts/build_metallib.sh"
+    "crates/strassen-kernels/scripts/bundle_cuda_runtime.sh"
 )
 
 for d in "${required_dirs[@]}"; do
