@@ -442,10 +442,27 @@ struct WarmGraphFastEntry {
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct CachedQuantAct {
+    kernel_kind: u8, // 1 = gemm_int8_mma, 2 = gemm_fp8_tma
+    x_ptr: CuDevicePtr,
+    x_len: u64,
+    m: usize,
+    k: usize,
+    q_ptr: CuDevicePtr,
+    scales_ptr: CuDevicePtr,
+}
+
+#[cfg(feature = "cuda")]
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
     arena: Option<DeviceBuf>,
+    /// Reusable pre-allocated buffer for shared-input quantized activations (e.g. QKV `to_q/k/v`
+    /// reading the same normed activation `n1`, avoiding 2× redundant Hadamard/quant launches per block).
+    quant_act_cache_buf: Option<DeviceBuf>,
+    shared_quant_input_vals: BTreeSet<ValId>,
+    last_quant_act: std::cell::Cell<Option<CachedQuantAct>>,
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<DeviceBuf>,
@@ -474,6 +491,9 @@ impl CudaExecState {
         Self {
             dma_ring: None,
             arena: None,
+            quant_act_cache_buf: None,
+            shared_quant_input_vals: BTreeSet::new(),
+            last_quant_act: std::cell::Cell::new(None),
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
@@ -4151,6 +4171,9 @@ impl LiveExecBackend {
                 state.prepared_outputs.clear();
                 state.alloc_witness = None;
                 state.arena = None;
+                state.quant_act_cache_buf = None;
+                state.shared_quant_input_vals.clear();
+                state.last_quant_act.set(None);
                 if clear_pinned {
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
@@ -4428,6 +4451,42 @@ impl LiveExecBackend {
                 act_quant_layout(rows, *in_features)
                     .map(|(_, total)| total)
                     .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
+            }
+            (
+                "quantize_int8_hadamard" | "quantize_fp8_rowwise",
+                OpKind::SwiGluLinear { in_features, .. },
+            ) => {
+                let rows = input(0, 1)?.numel().map_err(|e| refuse(e.to_string()))?
+                    / (2 * *in_features).max(1);
+                act_quant_layout(rows, *in_features)
+                    .map(|(_, total)| total)
+                    .ok_or_else(|| Error::Config("swiglu quantized activation size overflows".into()))
+            }
+            (
+                "cublasLtMatmulAlgoGetHeuristic",
+                OpKind::SwiGluLinear {
+                    in_features,
+                    out_features,
+                    ..
+                },
+            ) => {
+                let x = input(0, 1)?;
+                let rows = x.numel().map_err(|e| refuse(e.to_string()))?
+                    / (2 * *in_features).max(1);
+                let act_bytes = ((rows as u64)
+                    .saturating_mul(*in_features as u64)
+                    .saturating_mul(x.dtype.byte_size() as u64))
+                .checked_next_multiple_of(256)
+                .ok_or_else(|| refuse("swiglu_linear workspace overflow".to_owned()))?;
+                cuda.cublas()
+                    .linear_plan_workspace_bytes(
+                        x.dtype,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        cuda.cublas_workspace().bytes(),
+                    )
+                    .map(|_| act_bytes)
             }
             (
                 "ggml_linear_workspace_bytes",
@@ -5357,6 +5416,65 @@ impl LiveExecBackend {
             }
         }
 
+        // 6b. Pre-allocate reusable shared-input activation quantization buffer (`to_q/to_k/to_v`)
+        //     BEFORE `StreamAllocWitness` so `Running` allocates 0 bytes and CUDA Graph capture
+        //     binds a fixed VA. Skipped when free VRAM headroom is < 2 GiB (e.g. 6 GiB caps).
+        state.last_quant_act.set(None);
+        state.shared_quant_input_vals.clear();
+        {
+            let mut linear_val_counts: BTreeMap<ValId, (usize, u64)> = BTreeMap::new();
+            for choice in &plan.arena.kernel_choices {
+                if matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma")
+                    && let Some(node) = graph.node(choice.node_id)
+                    && let OpKind::Linear { in_features, .. } = &node.op
+                    && let Some(&x_val) = node.inputs.first()
+                    && let Some(desc) = graph.value_desc(x_val)
+                    && let Ok(numel) = desc.numel()
+                {
+                    let k = *in_features;
+                    let rows = numel / k.max(1);
+                    if let Some((_, need)) = act_quant_layout(rows, k) {
+                        let entry = linear_val_counts.entry(x_val).or_insert((0, need));
+                        entry.0 += 1;
+                        entry.1 = entry.1.max(need);
+                    }
+                }
+            }
+            let mut max_shared_need: u64 = 0;
+            for (val_id, (cnt, need)) in linear_val_counts {
+                if cnt >= 2 && need <= 768 * 1024 * 1024 {
+                    state.shared_quant_input_vals.insert(val_id);
+                    max_shared_need = max_shared_need.max(need);
+                }
+            }
+            if max_shared_need > 0 {
+                let cur_len = state
+                    .quant_act_cache_buf
+                    .as_ref()
+                    .map_or(0, |b| b.bytes() as u64);
+                if cur_len < max_shared_need {
+                    let live_free = self
+                        .engine
+                        .mem_info()
+                        .map_or(0, |(used, total)| total.saturating_sub(used));
+                    if live_free > max_shared_need.saturating_add(2 * 1024 * 1024 * 1024) {
+                        let alloc_len = (max_shared_need as usize).next_multiple_of(256);
+                        if let Ok(buf) = DeviceBuf::alloc_on_stream(
+                            Arc::clone(&driver),
+                            device,
+                            alloc_len,
+                            compute_stream,
+                        ) {
+                            retire_graphs(&self.engine, state, true);
+                            state.quant_act_cache_buf = Some(buf);
+                            self.stats.total_device_allocations =
+                                self.stats.total_device_allocations.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;
         let mgr = varena::GpuMemoryManager::open(device).map_err(|e| ExecError::Backend {
@@ -5412,6 +5530,27 @@ impl LiveExecBackend {
             }
             ptr_of(slice)
         };
+
+        // Maintain shared-input quantized activation cache (`to_q -> to_k -> to_v`):
+        // invalidate on any non-Linear / non-Reshape op or any op whose output overlaps cached `x`.
+        if !matches!(node.op, OpKind::Linear { .. } | OpKind::Reshape { .. }) {
+            state.last_quant_act.set(None);
+        } else if let Some(cached) = state.last_quant_act.get() {
+            let cx_end = cached.x_ptr.saturating_add(cached.x_len);
+            let mut clobbered = false;
+            for (_, out_s) in output_slices {
+                if let Ok(op) = ptr_of(out_s) {
+                    let op_end = op.saturating_add(out_s.len);
+                    if op < cx_end && op_end > cached.x_ptr {
+                        clobbered = true;
+                        break;
+                    }
+                }
+            }
+            if clobbered {
+                state.last_quant_act.set(None);
+            }
+        }
 
         match &node.op {
             OpKind::RmsNorm { eps, weight } => {
@@ -5705,6 +5844,43 @@ impl LiveExecBackend {
                         Some(s) => Some((ptr_of(s)?, s.len)),
                         None => None,
                     };
+                    let x_val_id = input_slices[0].0;
+                    let x_len = input_slices[0].1.len;
+                    let k_kind: u8 = match kernel_id {
+                        "gemm_int8_mma" => 1,
+                        "gemm_fp8_tma" => 2,
+                        _ => 0,
+                    };
+                    let mut pre_quantized: Option<(CuDevicePtr, CuDevicePtr)> = None;
+                    let mut quant_dst_override: Option<(CuDevicePtr, u64)> = None;
+                    if k_kind != 0
+                        && in_desc.dtype == DType::Bf16
+                        && state.shared_quant_input_vals.contains(&x_val_id)
+                        && let Some((scales_at, need)) = act_quant_layout(rows, *in_features)
+                        && let Some(cache_buf) = state.quant_act_cache_buf.as_ref()
+                        && (cache_buf.bytes() as u64) >= need
+                    {
+                        if let Some(cached) = state.last_quant_act.get()
+                            && cached.kernel_kind == k_kind
+                            && cached.x_ptr == x_ptr
+                            && cached.m == rows
+                            && cached.k == *in_features
+                        {
+                            pre_quantized = Some((cached.q_ptr, cached.scales_ptr));
+                        } else {
+                            let cptr = cache_buf.ptr();
+                            quant_dst_override = Some((cptr, cache_buf.bytes() as u64));
+                            state.last_quant_act.set(Some(CachedQuantAct {
+                                kernel_kind: k_kind,
+                                x_ptr,
+                                x_len,
+                                m: rows,
+                                k: *in_features,
+                                q_ptr: cptr,
+                                scales_ptr: cptr + scales_at,
+                            }));
+                        }
+                    }
                     return dispatch_cuda_quant_linear(
                         cuda,
                         kernel_id,
@@ -5713,7 +5889,8 @@ impl LiveExecBackend {
                         [x_ptr, w_ptr, out_ptr],
                         b_ptr,
                         [rows, *out_features, *in_features],
-                        ws,
+                        quant_dst_override.or(ws),
+                        pre_quantized,
                         self.engine.sm_count(),
                         stream,
                     )
@@ -5723,6 +5900,164 @@ impl LiveExecBackend {
                     cuda,
                     in_desc.dtype,
                     x_ptr,
+                    w_ptr,
+                    b_ptr,
+                    out_ptr,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            } => {
+                let in_desc = input_descs[0];
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = numel / (2 * *in_features).max(1);
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let b_ptr = match bias {
+                    Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
+                    None => None,
+                };
+                let ws_slice = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA SwiGluLinear requires workspace slice".to_owned(),
+                })?;
+                let ws_ptr = ptr_of(ws_slice)?;
+                if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma")
+                    && !*gate_first
+                    && in_desc.dtype == DType::Bf16
+                {
+                    let (scales_at, need) = act_quant_layout(rows, *in_features).ok_or_else(|| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "swiglu_linear act_quant_layout overflow".to_owned(),
+                        }
+                    })?;
+                    if ws_slice.len < need {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CUDA SwiGluLinear workspace {} B < needed {} B",
+                                ws_slice.len, need
+                            ),
+                        });
+                    }
+                    let (q_ptr, scales_ptr) = (ws_ptr, ws_ptr + scales_at);
+                    let prologue = crate::cuda_ffi::CozyInt8Prologue {
+                        activation: crate::cuda_ffi::CozyInt8Prologue::ACT_SWIGLU,
+                        ..crate::cuda_ffi::CozyInt8Prologue::default()
+                    };
+                    let layout = weight
+                        .encoding
+                        .quant_layout(&[*out_features, *in_features])
+                        .ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("{} missing quant layout", weight.encoding),
+                        })?;
+                    let w_data = w_ptr
+                        + layout.offset("weight").ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "missing weight part".to_owned(),
+                        })?;
+                    let w_scale = w_ptr
+                        + layout.offset("scale").ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "missing scale part".to_owned(),
+                        })?;
+                    let (mi, ni, ki) = (rows as i32, *out_features as i32, *in_features as i32);
+                    let ops = cuda.ops();
+                    if kernel_id == "gemm_int8_mma" {
+                        ops.rotate_quantize_prologue(
+                            x_ptr, false, q_ptr, scales_ptr, mi, ki, &prologue, stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        return ops
+                            .int8_mma_sync_gemm_with_bias(
+                                q_ptr,
+                                w_data,
+                                scales_ptr,
+                                w_scale,
+                                b_ptr,
+                                out_ptr,
+                                i64::from(ni),
+                                false,
+                                mi,
+                                ni,
+                                ki,
+                                self.engine.sm_count(),
+                                -1,
+                                cuda.cublas_workspace(),
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    } else {
+                        ops.fp8_quantize(
+                            x_ptr,
+                            false,
+                            q_ptr,
+                            scales_ptr,
+                            mi,
+                            ki,
+                            Some(&prologue),
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        return ops
+                            .fp8_gemm(
+                                q_ptr,
+                                w_data,
+                                scales_ptr,
+                                w_scale,
+                                b_ptr,
+                                out_ptr,
+                                i64::from(ni),
+                                false,
+                                mi,
+                                ni,
+                                ki,
+                                self.engine.sm_count(),
+                                -1,
+                                cuda.cublas_workspace(),
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    }
+                }
+                if in_desc.dtype != DType::Bf16 {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA SwiGluLinear unsupported dtype {}", in_desc.dtype),
+                    });
+                }
+                cuda.ops()
+                    .silu_mul_bf16(
+                        x_ptr,
+                        None,
+                        ws_ptr,
+                        rows as i64,
+                        *in_features as i32,
+                        (2 * *in_features) as i64,
+                        *in_features as i64,
+                        *gate_first,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                dispatch_cuda_linear(
+                    cuda,
+                    in_desc.dtype,
+                    ws_ptr,
                     w_ptr,
                     b_ptr,
                     out_ptr,
@@ -7397,6 +7732,37 @@ impl LiveExecBackend {
                     dt => Err(ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!("CUDA SiluMul unsupported dtype {dt}"),
+                    }),
+                }
+            }
+            OpKind::SwiGluPacked { gate_first } => {
+                let out_desc = output_descs[0];
+                let dim = *out_desc.shape.last().unwrap_or(&1);
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = (numel / dim.max(1)) as i64;
+                let in_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                match out_desc.dtype {
+                    DType::Bf16 => cuda
+                        .ops()
+                        .silu_mul_bf16(
+                            in_ptr,
+                            None,
+                            out_ptr,
+                            rows,
+                            dim as i32,
+                            (2 * dim) as i64,
+                            dim as i64,
+                            *gate_first,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e)),
+                    dt => Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA SwiGluPacked unsupported dtype {dt}"),
                     }),
                 }
             }
@@ -12183,6 +12549,7 @@ fn dispatch_cuda_quant_linear(
     bias: Option<CuDevicePtr>,
     [m, n, k]: [usize; 3],
     ws: Option<(CuDevicePtr, u64)>,
+    pre_quantized: Option<(CuDevicePtr, CuDevicePtr)>,
     sms: i32,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
@@ -12211,11 +12578,15 @@ fn dispatch_cuda_quant_linear(
             x, half, w, scale, scale_2, bias, out, half, mi, ni, ki, stream,
         );
     }
-    let (scales_at, need) =
-        act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
-    let (q, scales) = match ws {
-        Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
-        _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+    let (q, scales) = if let Some((pq, ps)) = pre_quantized {
+        (pq, ps)
+    } else {
+        let (scales_at, need) =
+            act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
+        match ws {
+            Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
+            _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+        }
     };
     let (w, w_scale) = (part("weight")?, part("scale")?);
     let gemm_ws = cuda.cublas_workspace();
@@ -12223,7 +12594,9 @@ fn dispatch_cuda_quant_linear(
     let config = -1;
     match kernel_id {
         "gemm_int8_mma" => {
-            ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            if pre_quantized.is_none() {
+                ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            }
             ops.int8_mma_sync_gemm_with_bias(
                 q,
                 w,
@@ -12243,7 +12616,9 @@ fn dispatch_cuda_quant_linear(
             )
         }
         "gemm_fp8_tma" => {
-            ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            if pre_quantized.is_none() {
+                ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            }
             ops.fp8_gemm(
                 q,
                 w,
@@ -13608,6 +13983,105 @@ impl LiveExecBackend {
                     let u = read_elem_f32(&self.cpu_arena, up_off, i, up_desc.dtype)?;
                     let silu_g = g / (1.0_f32 + (-g).exp());
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, silu_g * u)?;
+                }
+                Ok(())
+            }
+            OpKind::SwiGluPacked { gate_first } => {
+                let in_desc = input_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_desc = output_descs[0];
+                let out_off = output_slices[0].1.offset as usize;
+                let dim = *out_desc.shape.last().unwrap_or(&1);
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = numel / dim.max(1);
+                for r in 0..rows {
+                    let in_row = r * 2 * dim;
+                    let out_row = r * dim;
+                    for c in 0..dim {
+                        let a = read_elem_f32(&self.cpu_arena, in_off, in_row + c, in_desc.dtype)?;
+                        let b = read_elem_f32(&self.cpu_arena, in_off, in_row + dim + c, in_desc.dtype)?;
+                        let (g, u) = if *gate_first { (a, b) } else { (b, a) };
+                        let silu_g = g / (1.0_f32 + (-g).exp());
+                        write_elem_f32(&mut self.cpu_arena, out_off, out_row + c, out_desc.dtype, silu_g * u)?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let rows = in_desc
+                    .numel()
+                    .map_err(|e| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: e.to_string(),
+                    })?
+                    / (2 * *in_features).max(1);
+                let w_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let w_dt = weight_dtype(weight)?;
+                let b_pair = match bias {
+                    Some(b) => Some((
+                        resolve_cpu_weight_slice(
+                            &self.cpu_pinned,
+                            &self.cpu_staged,
+                            b,
+                            weight_slot,
+                        )?
+                        .to_vec(),
+                        weight_dtype(b)?,
+                    )),
+                    None => None,
+                };
+                let mut act_row = vec![0.0f32; *in_features];
+                for r in 0..rows {
+                    let in_row = r * 2 * *in_features;
+                    for k in 0..*in_features {
+                        let a = read_elem_f32(&self.cpu_arena, in_off, in_row + k, in_desc.dtype)?;
+                        let b = read_elem_f32(
+                            &self.cpu_arena,
+                            in_off,
+                            in_row + *in_features + k,
+                            in_desc.dtype,
+                        )?;
+                        let (g, u) = if *gate_first { (a, b) } else { (b, a) };
+                        act_row[k] = (g / (1.0_f32 + (-g).exp())) * u;
+                    }
+                    let y_row = r * *out_features;
+                    for n in 0..*out_features {
+                        let mut acc = match b_pair.as_ref() {
+                            Some((b_bytes, b_dt)) => read_elem_f32(b_bytes, 0, n, *b_dt)?,
+                            None => 0.0,
+                        };
+                        let w_row = n * *in_features;
+                        for (k, &xv) in act_row.iter().enumerate() {
+                            let wv = read_elem_f32(&w_bytes, 0, w_row + k, w_dt)?;
+                            acc += xv * wv;
+                        }
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            y_row + n,
+                            out_desc.dtype,
+                            acc,
+                        )?;
+                    }
                 }
                 Ok(())
             }

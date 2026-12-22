@@ -15,7 +15,7 @@ use crate::video_vae::tiling::{
     H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
     TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames, slice_axis_f32,
-    stitch_tiles_f32,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
 };
 use crate::{MinimaxH3Error, Result};
 
@@ -571,7 +571,12 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     let tokens = ops.reshape(ops.permute(x_4d, &[0, 2, 3, 1])?, [tiles, num_patches, channels])?;
 
     let dec = ops.sub("decoder");
-    let patch_hidden = dec.linear_bias("proj_in", tokens, dim)?;
+    let patch_hidden = crate::runner::linear_auto_cast(&dec, "proj_in", tokens, dim, BiasMode::Required)?;
+    let patch_hidden = if ops.dtype(patch_hidden)? != act_dtype {
+        ops.cast(patch_hidden, act_dtype)?
+    } else {
+        patch_hidden
+    };
     let reg = dec.weight_tensor_cast("register_tokens", &[1, cfg.num_register_tokens, dim], act_dtype)?;
     let suffix_1 = dec.concat(&[reg, zero_cls], 1)?;
     let suffix_tiled = if tiles == 1 {
@@ -596,22 +601,43 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
             )?;
             let attn_out = attn.sub("to_out").linear_bias("0", sdpa, dim)?;
             let scale1 = blk.weight_tensor_cast("scale1", &[dim], act_dtype)?;
+            let scale1 = if tiles > 1 {
+                blk.expand(blk.reshape(scale1, [1, dim])?, &[tiles, dim])?
+            } else {
+                scale1
+            };
             let h1 = blk.gate_residual(h, attn_out, scale1, Rows::PerBatch, GateMode::Linear)?;
 
             let n2 = blk.rms_norm_weighted("norm2", h1, cfg.norm_eps)?;
             let proj = blk.sub("ff.net.0").linear_bias("proj", n2, 2 * ffn_dim)?;
-            // Value-first SwiGLU: `up = proj[..ffn_dim]`, `gate = proj[ffn_dim..]`
-            let up = blk.slice(proj, 2, 0, ffn_dim)?;
-            let gate = blk.slice(proj, 2, ffn_dim, ffn_dim)?;
-            let ff_out = blk.sub("ff.net").linear_bias("2", blk.silu_mul(gate, up)?, dim)?;
+            // Value-first SwiGLU: fuse directly into `CozyInt8Prologue::ACT_SWIGLU` on BF16/INT8!
+            let ff_out = if act_dtype == DType::Bf16 {
+                blk.sub("ff.net")
+                    .swiglu_linear("2", proj, false, dim, BiasMode::Required)?
+            } else {
+                let up = blk.slice(proj, 2, 0, ffn_dim)?;
+                let gate = blk.slice(proj, 2, ffn_dim, ffn_dim)?;
+                blk.sub("ff.net").linear_bias("2", blk.silu_mul(gate, up)?, dim)?
+            };
             let scale2 = blk.weight_tensor_cast("scale2", &[dim], act_dtype)?;
+            let scale2 = if tiles > 1 {
+                blk.expand(blk.reshape(scale2, [1, dim])?, &[tiles, dim])?
+            } else {
+                scale2
+            };
             blk.gate_residual(h1, ff_out, scale2, Rows::PerBatch, GateMode::Linear)
         })?;
     }
 
     let patch_h = dec.slice(h, 1, 0, num_patches)?;
     let normed = dec.layer_norm("norm_out", patch_h, cfg.norm_eps, true)?;
-    let projected = dec.linear_bias("proj_out", normed, cfg.proj_out_dim())?;
+    let projected = crate::runner::linear_auto_cast(
+        &dec,
+        "proj_out",
+        normed,
+        cfg.proj_out_dim(),
+        BiasMode::Required,
+    )?;
 
     let (out_c, pt, ps) = (cfg.out_channels, cfg.patch_size_t, cfg.patch_size_s);
     let s1 = ops.permute(
@@ -629,6 +655,16 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     }
 }
 
+#[derive(Default)]
+struct H3DecodePhaseAcc {
+    gpu_ms: f64,
+    readback_ms: f64,
+    stitch_ms: f64,
+    rgb8_ms: f64,
+    windows: usize,
+    eff_batch: usize,
+}
+
 async fn run_decoder_tiles_batch_host(
     req: &mut Request<'_>,
     slot: &str,
@@ -637,6 +673,7 @@ async fn run_decoder_tiles_batch_host(
     tile_shape: &[usize],
     act_dtype: DType,
     free_vram_bytes: u64,
+    acc: &mut H3DecodePhaseAcc,
 ) -> Result<HostTensor> {
     let (tiles, frames, height, width) = match cfg.mode {
         H3DecoderMode::Image2d => (tile_shape[0], 1usize, tile_shape[2], tile_shape[3]),
@@ -646,6 +683,7 @@ async fn run_decoder_tiles_batch_host(
     };
     let seq_len = frames * height * width + cfg.num_suffix_tokens();
     let eff_batch = resolve_h3_vae_tile_batch_size(cfg, seq_len, tiles, free_vram_bytes);
+    acc.eff_batch = eff_batch;
     let (cos_f32, sin_f32, half) = build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
     let cos_dev = req
         .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half]).map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?)
@@ -672,6 +710,7 @@ async fn run_decoder_tiles_batch_host(
             )
             .await
             .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        let t_gpu = Instant::now();
         let out_dev = req
             .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
@@ -679,13 +718,21 @@ async fn run_decoder_tiles_batch_host(
             })
             .await
             .map_err(|e| MinimaxH3Error::Runtime(format!("H3ViTDecoder tiles failed: {e}")))?;
-        return req
+        acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+        let t_rb = Instant::now();
+        let host = req
             .readback(&out_dev)
             .await
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()));
+            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        return Ok(host);
     }
 
+    let mut raw16_concat: Vec<u8> = Vec::new();
+    let mut raw16_shape: Option<Vec<usize>> = None;
+    let mut raw16_dtype: Option<DType> = None;
     let mut chunks: Vec<(Vec<f32>, Vec<usize>)> = Vec::new();
+    let mut all_16bit = true;
     let mut start = 0usize;
     while start < tiles {
         let len = (tiles - start).min(eff_batch);
@@ -697,6 +744,7 @@ async fn run_decoder_tiles_batch_host(
             )
             .await
             .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        let t_gpu = Instant::now();
         let out_dev = req
             .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
@@ -704,19 +752,42 @@ async fn run_decoder_tiles_batch_host(
             })
             .await
             .map_err(|e| MinimaxH3Error::Runtime(format!("H3ViTDecoder tile chunk failed: {e}")))?;
+        acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+        let t_rb = Instant::now();
         let host = req
             .readback(&out_dev)
             .await
             .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        let f32s = host.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        chunks.push((f32s, host.shape().to_vec()));
+        acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        let hdt = host.dtype();
+        let matches_16bit = matches!(hdt, DType::Bf16 | DType::Fp16)
+            && raw16_dtype.is_none_or(|prev| prev == hdt);
+        if all_16bit && matches_16bit {
+            raw16_dtype = Some(hdt);
+            raw16_concat.extend_from_slice(host.bytes());
+            match &mut raw16_shape {
+                Some(sh) => sh[0] += host.shape()[0],
+                None => raw16_shape = Some(host.shape().to_vec()),
+            }
+        } else {
+            all_16bit = false;
+            let f32s = host.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            chunks.push((f32s, host.shape().to_vec()));
+        }
         start += len;
+    }
+    if all_16bit
+        && let (Some(sh), Some(dt)) = (raw16_shape, raw16_dtype)
+    {
+        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16_concat)
+            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()));
     }
     let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
     let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0)?;
     HostTensor::from_f32(&cat_f32, cat_sh).map_err(|e| MinimaxH3Error::Runtime(e.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn decode_clip_f32(
     req: &mut Request<'_>,
     slot: &str,
@@ -726,10 +797,11 @@ async fn decode_clip_f32(
     act_dtype: DType,
     plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
+    acc: &mut H3DecodePhaseAcc,
 ) -> Result<(Vec<f32>, Vec<usize>)> {
     let (tile_size, min_overlap) = match plan {
         H3SpatialDecodePlan::Untiled => {
-            let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes).await?;
+            let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes, acc).await?;
             return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
         }
         H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => (tile_size, min_overlap),
@@ -740,7 +812,7 @@ async fn decode_clip_f32(
     let pix_w = shape[shape.len() - 1] * ratio;
     let grid = TileGridPlan::build(pix_h, pix_w, tile_size, min_overlap, ratio)?;
     if grid.num_tiles() == 1 {
-        let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes).await?;
+        let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes, acc).await?;
         return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
     }
 
@@ -752,32 +824,53 @@ async fn decode_clip_f32(
         }
     }
 
-    let decoded_tiles = if grid.all_tiles_same_size() {
+    if grid.all_tiles_same_size() {
         let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
         let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-        let out_h = run_decoder_tiles_batch_host(req, slot, cfg, &batched, &bsh, act_dtype, free_vram_bytes).await?;
-        let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        let out_sh = out_h.shape().to_vec();
-        let mut split = Vec::with_capacity(flat_tiles.len());
-        for i in 0..flat_tiles.len() {
-            split.push(slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch)?);
-        }
-        split
-    } else {
-        let mut out = Vec::with_capacity(flat_tiles.len());
-        for (td, ts) in &flat_tiles {
-            let h = run_decoder_tiles_batch_host(req, slot, cfg, td, ts, act_dtype, free_vram_bytes).await?;
-            out.push((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
-        }
-        out
-    };
+        let out_h = run_decoder_tiles_batch_host(req, slot, cfg, &batched, &bsh, act_dtype, free_vram_bytes, acc).await?;
+        let t_stitch = Instant::now();
+        let stitched = if batch == 1 && matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
+            stitch_batched_tiles_16bit_to_ncthw_f32(
+                out_h.bytes(),
+                out_h.dtype() == DType::Fp16,
+                out_h.shape(),
+                grid.num_rows(),
+                grid.num_cols(),
+                &grid.y.overlaps,
+                &grid.x.overlaps,
+            )?
+        } else {
+            let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+            let out_sh = out_h.shape().to_vec();
+            let mut split = Vec::with_capacity(flat_tiles.len());
+            for i in 0..flat_tiles.len() {
+                split.push(slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch)?);
+            }
+            let num_cols = grid.num_cols();
+            let mut rows = Vec::with_capacity(grid.num_rows());
+            for r in 0..grid.num_rows() {
+                rows.push(split[r * num_cols..(r + 1) * num_cols].to_vec());
+            }
+            stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?
+        };
+        acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
+        return Ok(stitched);
+    }
 
+    let mut decoded_tiles = Vec::with_capacity(flat_tiles.len());
+    for (td, ts) in &flat_tiles {
+        let h = run_decoder_tiles_batch_host(req, slot, cfg, td, ts, act_dtype, free_vram_bytes, acc).await?;
+        decoded_tiles.push((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
+    }
+    let t_stitch = Instant::now();
     let num_cols = grid.num_cols();
     let mut rows = Vec::with_capacity(grid.num_rows());
     for r in 0..grid.num_rows() {
         rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
     }
-    stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)
+    let stitched = stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?;
+    acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
+    Ok(stitched)
 }
 
 /// End-to-end streaming video decode from **normalized** `[1, 24, T_lat, H, W]` latents directly to
@@ -820,11 +913,13 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
     let mut emitted_frames = 0usize;
     let mut prev_overlap: Option<(Vec<f32>, Vec<usize>)> = None;
     let num_sub = usize::from(plan.token_drop > 0) + 1;
+    let mut acc = H3DecodePhaseAcc::default();
 
     for win in &plan.windows {
+        acc.windows += 1;
         let (z_win, z_win_sh) = slice_axis_f32(&z_padded, &z_pad_sh, 2, win.latent_start, win.latent_len())?;
         let (clip, clip_sh) =
-            decode_clip_f32(req, slot, cfg, &z_win, &z_win_sh, act_dtype, spatial_plan, free_vram_bytes).await?;
+            decode_clip_f32(req, slot, cfg, &z_win, &z_win_sh, act_dtype, spatial_plan, free_vram_bytes, &mut acc).await?;
         let clip_t = clip_sh[2];
         for j in 0..num_sub {
             let f_start = j * plan.chunk_num_frames;
@@ -833,6 +928,7 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
             if raw_len <= plan.frame_pre_padding {
                 continue;
             }
+            let t_rgb = Instant::now();
             let trimmed = slice_axis_f32(&clip, &clip_sh, 2, f_start + plan.frame_pre_padding, raw_len - plan.frame_pre_padding)?;
             if j == 0 {
                 let piece = match prev_overlap.take() {
@@ -846,27 +942,37 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
                     let ready = if take == pt { piece } else { slice_axis_f32(&piece.0, &piece.1, 2, 0, take)? };
                     let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
                     let rgb8 = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w)?;
+                    acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
                     emitted_frames += t;
                     on_frames(Rgb8FrameChunk { num_frames: t, height: h, width: w, data: rgb8 })?;
                 }
             } else {
                 prev_overlap = Some(trimmed);
+                acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
             }
         }
     }
     if let Some((ov_buf, ov_sh)) = prev_overlap.take() {
         let rem = plan.output_frames.saturating_sub(emitted_frames);
         if rem > 0 {
+            let t_rgb = Instant::now();
             let take = ov_sh[2].min(rem);
             let ready = if take == ov_sh[2] { (ov_buf, ov_sh) } else { slice_axis_f32(&ov_buf, &ov_sh, 2, 0, take)? };
             let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
             let rgb8 = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w)?;
+            acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
             emitted_frames += t;
             on_frames(Rgb8FrameChunk { num_frames: t, height: h, width: w, data: rgb8 })?;
         }
     }
     tracing::info!(
         total_frames = emitted_frames,
+        windows = acc.windows,
+        eff_batch = acc.eff_batch,
+        gpu_ms = format_args!("{:.2}", acc.gpu_ms),
+        readback_ms = format_args!("{:.2}", acc.readback_ms),
+        stitch_ms = format_args!("{:.2}", acc.stitch_ms),
+        rgb8_ms = format_args!("{:.2}", acc.rgb8_ms),
         total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
         "H3ViTDecoder streaming RGB8 decode complete"
     );
@@ -896,8 +1002,9 @@ pub async fn decode_h3_vit_image_rgb8(
     } else {
         H3SpatialDecodePlan::Untiled
     };
+    let mut acc = H3DecodePhaseAcc::default();
     if matches!(plan, H3SpatialDecodePlan::Untiled) {
-        let host = run_decoder_tiles_batch_host(req, slot, cfg, &z_denorm, shape, act_dtype, free_vram_bytes).await?;
+        let host = run_decoder_tiles_batch_host(req, slot, cfg, &z_denorm, shape, act_dtype, free_vram_bytes, &mut acc).await?;
         let sh = host.shape();
         let (h, w) = (sh[sh.len() - 2], sh[sh.len() - 1]);
         let rgb8 = if host.dtype() == DType::Bf16 {
@@ -908,7 +1015,7 @@ pub async fn decode_h3_vit_image_rgb8(
         };
         return Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 });
     }
-    let (pix, pix_sh) = decode_clip_f32(req, slot, cfg, &z_denorm, shape, act_dtype, plan, free_vram_bytes).await?;
+    let (pix, pix_sh) = decode_clip_f32(req, slot, cfg, &z_denorm, shape, act_dtype, plan, free_vram_bytes, &mut acc).await?;
     let (h, w) = (pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]);
     let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
     Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 })

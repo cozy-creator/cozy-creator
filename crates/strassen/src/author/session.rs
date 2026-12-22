@@ -432,6 +432,9 @@ pub struct AuthorSession {
     bound_store_revision: u64,
     bound_adapter_digest: u64,
     plan_cache: BoundedPlanCache,
+    /// Remembered winning `OomStepDownRunner` tier per `ExecutableKey` so subsequent steps
+    /// start directly at the known-good tier instead of OOM-thrashing Tier 0 on every step!
+    tier_floors: std::collections::HashMap<ExecutableKey, usize>,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
@@ -466,6 +469,7 @@ impl AuthorSession {
                 DEFAULT_PLAN_CACHE_MAX_ENTRIES,
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
             ),
+            tier_floors: std::collections::HashMap::new(),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
@@ -541,6 +545,7 @@ impl AuthorSession {
     }
     pub fn clear_plan_cache(&mut self) {
         self.plan_cache.clear();
+        self.tier_floors.clear();
     }
     #[inline]
     pub fn reusable_cache_entries(&self) -> usize {
@@ -762,6 +767,7 @@ impl AuthorSession {
         let (rev, digest) = (store.revision(), store.adapter_digest());
         if !same || rev != self.bound_store_revision {
             self.plan_cache.clear();
+            self.tier_floors.clear();
             self.clear_llm_prefix_cache();
         }
         if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
@@ -803,6 +809,7 @@ impl AuthorSession {
     pub fn drain_ephemeral(&mut self) {
         self.clear_llm_prefix_cache();
         self.reusable_cache.clear();
+        self.tier_floors.clear();
         self.backend.drain_and_release_ephemeral();
     }
 
@@ -832,7 +839,10 @@ impl AuthorSession {
         }
     }
 
-    fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool)> {
+    fn resolve_compiled(
+        &mut self,
+        graph: &OpGraph,
+    ) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
@@ -841,7 +851,7 @@ impl AuthorSession {
         let key = ExecutableKey::new(graph.fingerprint, &self.spec.hw_budget, target);
         if let Some(hit) = self.plan_cache.get(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
-            Ok((hit, true))
+            Ok((hit, true, key))
         } else {
             let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
             let c = Arc::new(CompiledForward {
@@ -849,9 +859,9 @@ impl AuthorSession {
                 ladder,
                 target,
             });
-            self.plan_cache.insert(key, Arc::clone(&c));
+            self.plan_cache.insert(key.clone(), Arc::clone(&c));
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
-            Ok((c, false))
+            Ok((c, false, key))
         }
     }
 
@@ -862,9 +872,18 @@ impl AuthorSession {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
-        let (compiled, cache_hit) = self.resolve_compiled(graph)?;
-        let (exec_out, step_down) =
-            OomStepDownRunner::run(&compiled.graph, &compiled.ladder, &mut self.backend, inputs)?;
+        let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
+        let start_tier = self.tier_floors.get(&key).copied().unwrap_or(0);
+        let (exec_out, step_down) = OomStepDownRunner::run_from_tier(
+            &compiled.graph,
+            &compiled.ladder,
+            start_tier,
+            &mut self.backend,
+            inputs,
+        )?;
+        if step_down.winning_tier_index > start_tier {
+            self.tier_floors.insert(key, step_down.winning_tier_index);
+        }
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
@@ -891,14 +910,19 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let (compiled, cache_hit) = self.resolve_compiled(graph)?;
-        let (bound_out, step_down) = OomStepDownRunner::run_with_bindings(
+        let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
+        let start_tier = self.tier_floors.get(&key).copied().unwrap_or(0);
+        let (bound_out, step_down) = OomStepDownRunner::run_with_bindings_from_tier(
             &compiled.graph,
             &compiled.ladder,
+            start_tier,
             &mut self.backend,
             inputs,
             output_bindings,
         )?;
+        if step_down.winning_tier_index > start_tier {
+            self.tier_floors.insert(key, step_down.winning_tier_index);
+        }
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {

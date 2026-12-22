@@ -1263,7 +1263,7 @@ impl<'g> Ops<'g> {
         )
     }
 
-    /// Fused AdaLN modulation + Linear projection (`A16`).
+    /// Fused AdaLN modulation + Linear projection (`A16`, optional bias).
     pub fn modulate_linear(
         &self,
         key: &str,
@@ -1272,6 +1272,34 @@ impl<'g> Ops<'g> {
         norm: Norm,
         eps: f32,
         out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        self.modulate_linear_with_bias(key, x, m, norm, eps, out_features, BiasMode::Optional)
+    }
+
+    /// Fused AdaLN modulation + bias-free Linear projection (`A16`, `BiasMode::None`).
+    /// Prevents `ProbeWeightResolver` from emitting phantom `.bias` tensors during manifest derivation.
+    pub fn modulate_linear_no_bias(
+        &self,
+        key: &str,
+        x: Value<'g>,
+        m: &Mod<'g>,
+        norm: Norm,
+        eps: f32,
+        out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        self.modulate_linear_with_bias(key, x, m, norm, eps, out_features, BiasMode::None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn modulate_linear_with_bias(
+        &self,
+        key: &str,
+        x: Value<'g>,
+        m: &Mod<'g>,
+        norm: Norm,
+        eps: f32,
+        out_features: usize,
+        bias_mode: BiasMode,
     ) -> AuthorResult<Value<'g>> {
         self.validate_rows_rule("modulate_linear", x, m.scale, m.rows, false)?;
         if let Some(sh) = m.shift {
@@ -1292,6 +1320,7 @@ impl<'g> Ops<'g> {
             norm.kind,
             norm_weight_key,
             zero_centered,
+            bias_mode,
         )
     }
 
@@ -1480,6 +1509,20 @@ impl<'g> Ops<'g> {
     }
     pub fn silu_mul(&self, gate: Value<'g>, up: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.silu_mul(gate, up)
+    }
+    pub fn swiglu_packed(&self, proj: Value<'g>, gate_first: bool) -> AuthorResult<Value<'g>> {
+        self.net.swiglu_packed(proj, gate_first)
+    }
+    pub fn swiglu_linear(
+        &self,
+        name: &str,
+        proj: Value<'g>,
+        gate_first: bool,
+        out_features: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .swiglu_linear(name, proj, gate_first, out_features, bias_mode)
     }
     pub fn rope(
         &self,

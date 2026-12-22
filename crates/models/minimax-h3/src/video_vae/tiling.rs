@@ -139,11 +139,18 @@ pub fn slice_axis_f32(
     let mut out = vec![0.0f32; outer * len * inner];
     let src_stride = axis_len * inner;
     let dst_stride = len * inner;
-    for o in 0..outer {
-        let src_off = o * src_stride + start * inner;
-        let dst_off = o * dst_stride;
-        out[dst_off..dst_off + dst_stride]
-            .copy_from_slice(&data[src_off..src_off + dst_stride]);
+    if outer >= 2 && out.len() >= 1_000_000 {
+        out.par_chunks_mut(dst_stride).enumerate().for_each(|(o, dst)| {
+            let src_off = o * src_stride + start * inner;
+            dst.copy_from_slice(&data[src_off..src_off + dst_stride]);
+        });
+    } else {
+        for o in 0..outer {
+            let src_off = o * src_stride + start * inner;
+            let dst_off = o * dst_stride;
+            out[dst_off..dst_off + dst_stride]
+                .copy_from_slice(&data[src_off..src_off + dst_stride]);
+        }
     }
     let mut out_shape = shape.to_vec();
     out_shape[axis] = len;
@@ -229,13 +236,26 @@ pub fn blend_f32(
     let mut out = b.to_vec();
     let a_stride = a_len * inner;
     let b_stride = b_len * inner;
-    for o in 0..outer {
-        for pos in 0..extent {
-            let (w_a, w_b) = (wa[pos], wb[pos]);
-            let a_off = o * a_stride + (a_len - extent + pos) * inner;
-            let b_off = o * b_stride + pos * inner;
-            for k in 0..inner {
-                out[b_off + k] = a[a_off + k] * w_a + b[b_off + k] * w_b;
+    if outer >= 2 && out.len() >= 1_000_000 {
+        out.par_chunks_mut(b_stride).enumerate().for_each(|(o, dst_o)| {
+            for pos in 0..extent {
+                let (w_a, w_b) = (wa[pos], wb[pos]);
+                let a_off = o * a_stride + (a_len - extent + pos) * inner;
+                let b_off = pos * inner;
+                for k in 0..inner {
+                    dst_o[b_off + k] = a[a_off + k] * w_a + dst_o[b_off + k] * w_b;
+                }
+            }
+        });
+    } else {
+        for o in 0..outer {
+            for pos in 0..extent {
+                let (w_a, w_b) = (wa[pos], wb[pos]);
+                let a_off = o * a_stride + (a_len - extent + pos) * inner;
+                let b_off = o * b_stride + pos * inner;
+                for k in 0..inner {
+                    out[b_off + k] = a[a_off + k] * w_a + b[b_off + k] * w_b;
+                }
             }
         }
     }
@@ -316,6 +336,193 @@ pub fn stitch_tiles_f32(
             result_rows.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
         concat_axis_f32(&refs, -2)
     }
+}
+
+/// Cached 65,536-entry IEEE-754 binary16 -> binary32 lookup table for branchless Fp16 tile reads.
+fn f16_to_f32_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| (0..65_536u32).map(|b| f16_bits_to_f32(b as u16)).collect())
+}
+
+/// Zero-copy single-pass Rayon spatial tile stitch directly from batched raw 16-bit (`BF16` or
+/// `FP16`) bytes (`[num_rows * num_cols, C, T, th, tw]` for 5D video or `[num_rows * num_cols, C, th, tw]`
+/// for 4D image) into a contiguous `f32` `[1, C, T, pix_h, pix_w]` / `[1, C, pix_h, pix_w]` buffer.
+///
+/// Mathematically identical to [`stitch_tiles_f32`] while eliminating `to_f32()`, per-tile
+/// `slice_axis_f32()`, and intermediate row/column `blend_f32()`/`concat_axis_f32()` allocations.
+pub fn stitch_batched_tiles_16bit_to_ncthw_f32(
+    raw_16bit: &[u8],
+    is_fp16: bool,
+    tile_batch_shape: &[usize],
+    num_rows: usize,
+    num_cols: usize,
+    height_overlaps: &[usize],
+    width_overlaps: &[usize],
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    let ndim = tile_batch_shape.len();
+    if ndim != 4 && ndim != 5 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "stitch_batched_tiles_16bit_to_ncthw_f32 expects 4D or 5D shape, got {tile_batch_shape:?}"
+        )));
+    }
+    let num_tiles = num_rows * num_cols;
+    if tile_batch_shape[0] != num_tiles {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "batched tile count {} != {num_rows}x{num_cols}",
+            tile_batch_shape[0]
+        )));
+    }
+    if height_overlaps.len() + 1 != num_rows || width_overlaps.len() + 1 != num_cols {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "stitch_batched_tiles_16bit overlap counts ({}, {}) != ({}, {})",
+            height_overlaps.len(),
+            width_overlaps.len(),
+            num_rows - 1,
+            num_cols - 1
+        )));
+    }
+    let th = tile_batch_shape[ndim - 2];
+    let tw = tile_batch_shape[ndim - 1];
+    let planes: usize = tile_batch_shape[1..ndim - 2].iter().copied().product();
+    let tile_hw = th * tw;
+    let tile_stride = planes * tile_hw;
+    let expected_bytes = num_tiles * tile_stride * 2;
+    if raw_16bit.len() != expected_bytes {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "16-bit tile buffer len {} != expected {expected_bytes}",
+            raw_16bit.len()
+        )));
+    }
+
+    let mut row_eff = Vec::with_capacity(num_rows);
+    let mut row_base = Vec::with_capacity(num_rows);
+    let mut pix_h = 0usize;
+    for r in 0..num_rows {
+        let trim = if r + 1 < num_rows { height_overlaps[r] } else { 0 };
+        if trim >= th {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "height overlap {trim} >= tile height {th}"
+            )));
+        }
+        row_base.push(pix_h);
+        let eff = th - trim;
+        row_eff.push(eff);
+        pix_h += eff;
+    }
+
+    let mut col_eff = Vec::with_capacity(num_cols);
+    let mut col_base = Vec::with_capacity(num_cols);
+    let mut pix_w = 0usize;
+    for c in 0..num_cols {
+        let trim = if c + 1 < num_cols { width_overlaps[c] } else { 0 };
+        if trim >= tw {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "width overlap {trim} >= tile width {tw}"
+            )));
+        }
+        col_base.push(pix_w);
+        let eff = tw - trim;
+        col_eff.push(eff);
+        pix_w += eff;
+    }
+
+    let y_weights: Vec<(Vec<f32>, Vec<f32>)> = height_overlaps
+        .iter()
+        .map(|&ov| linear_blend_weights(ov))
+        .collect();
+    let x_weights: Vec<(Vec<f32>, Vec<f32>)> = width_overlaps
+        .iter()
+        .map(|&ov| linear_blend_weights(ov))
+        .collect();
+
+    let f16_lut = is_fp16.then(f16_to_f32_lut);
+    let read_val = |elem_idx: usize| -> f32 {
+        let b = elem_idx * 2;
+        let bits = u16::from_le_bytes([raw_16bit[b], raw_16bit[b + 1]]);
+        match f16_lut {
+            Some(lut) => lut[bits as usize],
+            None => f32::from_bits(u32::from(bits) << 16),
+        }
+    };
+
+    let out_plane = pix_h * pix_w;
+    let mut out = vec![0.0f32; planes * out_plane];
+    out.par_chunks_mut(out_plane).enumerate().for_each(|(p, dst_plane)| {
+        let p_off = p * tile_hw;
+        for r in 0..num_rows {
+            let ov_y = if r > 0 { height_overlaps[r - 1] } else { 0 };
+            let y0_out = row_base[r];
+            for ly in 0..row_eff[r] {
+                let dst_row = &mut dst_plane[(y0_out + ly) * pix_w..(y0_out + ly + 1) * pix_w];
+                let blend_y = r > 0 && ly < ov_y;
+                let (wy_a, wy_b) = if blend_y {
+                    (y_weights[r - 1].0[ly], y_weights[r - 1].1[ly])
+                } else {
+                    (0.0, 1.0)
+                };
+                let prev_ly = if blend_y { th - ov_y + ly } else { 0 };
+                for c in 0..num_cols {
+                    let ov_x = if c > 0 { width_overlaps[c - 1] } else { 0 };
+                    let x0_out = col_base[c];
+                    let tile_cur_row = (r * num_cols + c) * tile_stride + p_off + ly * tw;
+                    let tile_up_row = if blend_y {
+                        ((r - 1) * num_cols + c) * tile_stride + p_off + prev_ly * tw
+                    } else {
+                        0
+                    };
+                    let tile_left_row = if c > 0 {
+                        (r * num_cols + (c - 1)) * tile_stride + p_off + ly * tw + (tw - ov_x)
+                    } else {
+                        0
+                    };
+                    let dst_seg = &mut dst_row[x0_out..x0_out + col_eff[c]];
+                    if !blend_y && c == 0 {
+                        for lx in 0..col_eff[c] {
+                            dst_seg[lx] = read_val(tile_cur_row + lx);
+                        }
+                    } else if !blend_y {
+                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
+                        let ov_len = ov_x.min(col_eff[c]);
+                        for lx in 0..ov_len {
+                            let cur = read_val(tile_cur_row + lx);
+                            let left = read_val(tile_left_row + lx);
+                            dst_seg[lx] = left * wx_a[lx] + cur * wx_b[lx];
+                        }
+                        for lx in ov_len..col_eff[c] {
+                            dst_seg[lx] = read_val(tile_cur_row + lx);
+                        }
+                    } else if c == 0 {
+                        for lx in 0..col_eff[c] {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            dst_seg[lx] = up * wy_a + cur * wy_b;
+                        }
+                    } else {
+                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
+                        let ov_len = ov_x.min(col_eff[c]);
+                        for lx in 0..ov_len {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            let v = up * wy_a + cur * wy_b;
+                            let left = read_val(tile_left_row + lx);
+                            dst_seg[lx] = left * wx_a[lx] + v * wx_b[lx];
+                        }
+                        for lx in ov_len..col_eff[c] {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            dst_seg[lx] = up * wy_a + cur * wy_b;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut out_shape = tile_batch_shape.to_vec();
+    out_shape[0] = 1;
+    out_shape[ndim - 2] = pix_h;
+    out_shape[ndim - 1] = pix_w;
+    Ok((out, out_shape))
 }
 
 /// Complete deterministic streaming temporal decode plan matching Diffusers

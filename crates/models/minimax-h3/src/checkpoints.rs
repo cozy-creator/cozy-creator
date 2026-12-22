@@ -1303,23 +1303,43 @@ pub fn mount_h3_vae_on_store(
         _ => tensorfs::format::Dtype::BF16,
     };
     for meta in &comp.tensors {
-        let numel: u64 = meta.shape.iter().copied().product();
-        if matches!(meta.body, tensorfs::format::Body::Data(_))
-            && meta.dtype != want_tfs
-            && (meta.shape.len() == 1 || numel <= 262_144)
-        {
-            let raw = ck
-                .read(comp_name, &meta.key)
-                .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
-            let vals = decode_tfs_f32(&meta.dtype, &raw)?;
-            let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
-            match native {
-                strassen::DType::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
-                strassen::DType::Fp16 => store.insert_f16(slot, &meta.key, shape, &vals),
-                _ => store.insert_bf16(slot, &meta.key, shape, &vals),
-            }
-            .map_err(|e| Error::Weights(e.to_string()))?;
+        if !matches!(meta.body, tensorfs::format::Body::Data(_)) {
+            continue;
         }
+        let numel: u64 = meta.shape.iter().copied().product();
+        // If this is a `.bias` paired with a large plain `.weight` whose stored dtype differs from
+        // `want_tfs` (e.g., `decoder.proj_out.weight` in native F16 while ViT blocks are INT8/BF16),
+        // `linear_auto_cast` dispatches in the weight's native dtype — so the bias MUST match the
+        // weight's dtype rather than `want_tfs`.
+        let desired_tfs = if let Some(stem) = meta.key.strip_suffix(".bias")
+            && let Some(w_meta) = comp
+                .tensors
+                .iter()
+                .find(|t| t.key.strip_suffix(".weight") == Some(stem))
+            && matches!(w_meta.body, tensorfs::format::Body::Data(_))
+            && w_meta.shape.iter().copied().product::<u64>() > 262_144
+        {
+            w_meta.dtype.clone()
+        } else if meta.shape.len() == 1 || numel <= 262_144 {
+            want_tfs.clone()
+        } else {
+            continue;
+        };
+
+        if meta.dtype == desired_tfs {
+            continue;
+        }
+        let raw = ck
+            .read(comp_name, &meta.key)
+            .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
+        let vals = decode_tfs_f32(&meta.dtype, &raw)?;
+        let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+        match desired_tfs {
+            tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+            tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
+            _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+        }
+        .map_err(|e| Error::Weights(e.to_string()))?;
     }
     Ok(native)
 }

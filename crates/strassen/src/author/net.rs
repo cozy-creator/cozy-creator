@@ -2062,6 +2062,7 @@ impl<'p> Net<'p> {
             norm_kind,
             None,
             false,
+            BiasMode::Optional,
         )
     }
 
@@ -2077,6 +2078,7 @@ impl<'p> Net<'p> {
         norm_kind: NormKind,
         norm_weight_key: Option<&str>,
         zero_centered: bool,
+        bias_mode: BiasMode,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let scale_desc = self.desc(scale)?;
@@ -2099,7 +2101,7 @@ impl<'p> Net<'p> {
             &format!("{name}.weight"),
             Some(&[out_features, in_features]),
         )?;
-        let bias = self.resolve_bias(name, out_features, BiasMode::Optional)?;
+        let bias = self.resolve_bias(name, out_features, bias_mode)?;
         let mut out_shape = x_desc.shape.clone();
         if let Some(last) = out_shape.last_mut() {
             *last = out_features;
@@ -2191,6 +2193,90 @@ impl<'p> Net<'p> {
             OpKind::SiluMul,
             vec![gate.id, up.id],
             vec![(format!("{op_name}.out"), gate_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Packed fused SwiGLU on `[..., 2 * D] -> [..., D]` without materializing split copies.
+    /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`.
+    pub fn swiglu_packed(&self, proj: Value<'p>, gate_first: bool) -> AuthorResult<Value<'p>> {
+        let in_desc = self.desc(proj)?;
+        let op_name = self.anon_op_name("swiglu_packed");
+        let last = *in_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "swiglu_packed requires rank >= 1".to_owned(),
+        })?;
+        if last == 0 || !last.is_multiple_of(2) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("swiglu_packed last dim must be positive even, got {last}"),
+            });
+        }
+        let mut out_shape = in_desc.shape.clone();
+        *out_shape.last_mut().expect("rank >= 1") = last / 2;
+        let out_desc = TensorDesc::contiguous(out_shape, in_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::SwiGluPacked { gate_first },
+            vec![proj.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Fused packed SwiGLU + Linear (`[..., 2 * K] -> [..., out_features]`): fuses SwiGLU directly
+    /// into `CozyInt8Prologue::ACT_SWIGLU` -> `rotate_quantize_prologue` + `gemm_int8_mma` /
+    /// `gemm_fp8_tma` on quantized lanes with zero materialized `[..., K]` BF16 buffer!
+    pub fn swiglu_linear(
+        &self,
+        name: &str,
+        proj: Value<'p>,
+        gate_first: bool,
+        out_features: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
+        let in_desc = self.desc(proj)?;
+        let op_name = self.scoped_op_name(name);
+        let last = *in_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "swiglu_linear requires rank >= 1".to_owned(),
+        })?;
+        if last == 0 || !last.is_multiple_of(2) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("swiglu_linear last dim must be positive even, got {last}"),
+            });
+        }
+        let in_features = last / 2;
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[out_features, in_features]),
+        )?;
+        let bias = self.resolve_bias(name, out_features, bias_mode)?;
+        let mut out_shape = in_desc.shape.clone();
+        *out_shape.last_mut().expect("rank >= 1") = out_features;
+        let out_desc = TensorDesc::new(out_shape, in_desc.dtype, in_desc.layout);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            },
+            vec![proj.id],
+            vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
             &[],

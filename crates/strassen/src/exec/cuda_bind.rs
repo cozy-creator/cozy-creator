@@ -750,6 +750,57 @@ fn check_operands(
             }
             check_weights(&[bias.as_ref()], x.dtype, *out_features)
         }
+        OpKind::SwiGluLinear {
+            in_features,
+            out_features,
+            weight,
+            bias,
+            ..
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let (k, n) = (*in_features as u64, *out_features as u64);
+            let rows = x
+                .shape
+                .split_last()
+                .ok_or_else(|| "swiglu_linear input must be at least 1D".to_owned())?
+                .1
+                .iter()
+                .try_fold(1u64, |acc, &d| {
+                    acc.checked_mul(d as u64)
+                        .ok_or_else(|| format!("shape overflow in {:?}", x.shape))
+                })?;
+            ensure(
+                x.shape.last() == Some(&in_features.saturating_mul(2))
+                    && y.shape.last() == Some(out_features)
+                    && x.dtype == y.dtype
+                    && numel(y)? == rows * n,
+                || {
+                    format!(
+                        "swiglu_linear 2*{k}->{n} does not map {:?} to {:?}",
+                        x.shape, y.shape
+                    )
+                },
+            )?;
+            match quant_gemm_encoding(kernel_id) {
+                Some(enc) => check_quant_weight(
+                    kernel_id,
+                    enc,
+                    weight,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    has_workspace,
+                )?,
+                None => {
+                    ensure(has_workspace, || {
+                        format!("{kernel_id} SwiGluLinear needs a scratch workspace")
+                    })?;
+                    check_weight(weight, x.dtype, in_features * out_features)?;
+                }
+            }
+            check_weights(&[bias.as_ref()], x.dtype, *out_features)
+        }
         OpKind::ModulateLinear {
             in_features,
             out_features,
@@ -1134,6 +1185,24 @@ fn check_operands(
             arity(ins, outs, 2, 1)?;
             same(ins[0], ins[1], "up vs gate")?;
             same(ins[0], outs[0], "silu_mul output")
+        }
+        OpKind::SwiGluPacked { .. } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let rank = x.shape.len();
+            ensure(
+                rank >= 1
+                    && y.shape.len() == rank
+                    && x.dtype == y.dtype
+                    && x.shape[..rank - 1] == y.shape[..rank - 1]
+                    && x.shape[rank - 1] == y.shape[rank - 1].saturating_mul(2),
+                || {
+                    format!(
+                        "swiglu_packed shape/dtype mismatch: in={:?}/{:?}, out={:?}/{:?}",
+                        x.shape, x.dtype, y.shape, y.dtype
+                    )
+                },
+            )
         }
         OpKind::Conv2d {
             in_channels,

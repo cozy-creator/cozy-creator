@@ -783,9 +783,16 @@ impl MinimaxH3Session {
             cfg.modulation = MinimaxH3Modulation::AdalnPruned;
         }
 
-        let store = Arc::new(CheckpointWeightStore::new());
-        mount_h3_dit_on_store(&store, "model", Arc::clone(primary_ck), trunk_name)?;
-        let outlier_key_blocks = detect_outlier_key_blocks(&store, "model", cfg.num_layers);
+        let dit_store = Arc::new(CheckpointWeightStore::new());
+        mount_h3_dit_on_store(&dit_store, "model", Arc::clone(primary_ck), trunk_name)?;
+        let outlier_key_blocks = detect_outlier_key_blocks(&dit_store, "model", cfg.num_layers);
+
+        // Give `aux_host` its OWN independent `CheckpointWeightStore` + `BakedWeightCache` so
+        // lazily mounting `audio_vae` / `vae_decoder` / `vae_encoder` / `latent_upscaler` or
+        // draining `aux_host` NEVER bumps `dit_store.revision()` or invalidates `dit_host`'s
+        // pinned 18.4 GiB INT8 DiT weights, GPU-baked LoRA cache, or captured CUDA Graphs!
+        let aux_store = Arc::new(CheckpointWeightStore::new());
+        mount_h3_dit_on_store(&aux_store, "model", Arc::clone(primary_ck), trunk_name)?;
 
         let vram_cap = weights
             .resource::<Option<u64>>(H3_VRAM_CAP_RESOURCE_KEY)
@@ -794,9 +801,10 @@ impl MinimaxH3Session {
                 let b = engine.vram_budget_bytes();
                 (b > 0).then_some(b)
             });
-        let dit_host = HostAuthorSession::open_on_engine(Arc::clone(&engine), store, vram_cap)?
+        let dit_host = HostAuthorSession::open_on_engine(Arc::clone(&engine), dit_store, vram_cap)?
             .with_auto_sync_ctx_loras(false);
-        let aux_host = dit_host.open_auxiliary(vram_cap)?;
+        let aux_host = HostAuthorSession::open_on_engine(Arc::clone(&engine), aux_store, vram_cap)?
+            .with_auto_sync_ctx_loras(false);
 
         let video_dec_cfg = vae_ck
             .component(vae_comp_name)
@@ -837,8 +845,8 @@ impl MinimaxH3Session {
             Some(set) => AdapterOverlay::from_lora_set(set).with_slot("model"),
             None => AdapterOverlay::empty().with_slot("model"),
         };
-        self.dit_host.set_adapters(ov)?;
-        self.aux_host.rebind_weights();
+        self.dit_host.set_adapters(ov.clone())?;
+        self.aux_host.set_adapters(ov)?;
         self.precomputed_adaln = None;
         Ok(())
     }
@@ -856,7 +864,7 @@ impl MinimaxH3Session {
         }
         let t0 = Instant::now();
         let dt = mount_h3_vae_on_store(
-            self.dit_host.store(),
+            self.aux_host.store(),
             VAE_ENCODER_SLOT,
             Arc::clone(vae_ck),
             vae_comp_name,
@@ -890,7 +898,7 @@ impl MinimaxH3Session {
             .and_then(|c| H3ViTDecoderConfig::from_component(c, H3DecoderMode::Video3d).ok())
             .unwrap_or_else(H3ViTDecoderConfig::video_3d);
         let dt = mount_h3_vae_on_store(
-            self.dit_host.store(),
+            self.aux_host.store(),
             VAE_DECODER_SLOT,
             Arc::clone(vae_ck),
             vae_comp_name,
@@ -920,7 +928,7 @@ impl MinimaxH3Session {
         mount_h3_audio_vae_checkpoint(
             &self.audio_cfg,
             audio_vae_ck,
-            self.dit_host.store(),
+            self.aux_host.store(),
             H3_AUDIO_VAE_SLOT,
         )
         .map_err(|e| ModelError::Execution(format!("mount H3AudioVae: {e}")))?;
@@ -948,7 +956,7 @@ impl MinimaxH3Session {
         let cfg = mount_latent_resizer_3d(
             up_ck,
             up_comp_name,
-            self.dit_host.store(),
+            self.aux_host.store(),
             LATENT_UPSCALER_SLOT,
         )
         .map_err(|e| ModelError::Execution(format!("mount LatentResizer3D: {e}")))?;
@@ -1902,7 +1910,15 @@ fn decode_audio_stereo_on_session(
             req.readback(&out_dev).await?.to_f32()
         })
     })?;
-    aux_host.drain_all_for_release();
+    let free_after_audio = aux_host
+        .engine()
+        .mem_info()
+        .map_or(0, |(used, total)| total.saturating_sub(used));
+    if free_after_audio >= 6 * 1024 * 1024 * 1024 {
+        aux_host.drain_for_yield();
+    } else {
+        aux_host.drain_all_for_release();
+    }
     let samples = pcm_f32.len() / 2;
     Ok((pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec()))
 }
@@ -2002,7 +2018,15 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
                 })
             })
         });
-        aux.drain_all_for_release();
+        let free_after_vae = aux
+            .engine()
+            .mem_info()
+            .map_or(0, |(used, total)| total.saturating_sub(used));
+        if free_after_vae >= 6 * 1024 * 1024 * 1024 {
+            aux.drain_for_yield();
+        } else {
+            aux.drain_all_for_release();
+        }
         res
     };
 
@@ -3134,7 +3158,9 @@ pub fn execute_minimax_h3_on_session(
         let (shape, lat) = finish_visual_condition(prep_last, session, ctx, enc_dtype)?;
         owned_anchors.push((shape, lat, KeyframeAnchor::Last));
     }
-    session.aux_host.drain_all_for_release();
+    if !owned_anchors.is_empty() || owned_guide.is_some() || !ref_entries.is_empty() {
+        session.aux_host.drain_all_for_release();
+    }
 
     let (h1, m1) = session.reference_memo.stats();
     let req_hits = h1.saturating_sub(memo_stats_before.0);
@@ -4052,7 +4078,15 @@ fn run_latent_resizer_pass_on_session(
             req.readback(&y_dev).await
         })
     })?;
-    aux_host.drain_all_for_release();
+    let free_after_audio = aux_host
+        .engine()
+        .mem_info()
+        .map_or(0, |(used, total)| total.saturating_sub(used));
+    if free_after_audio >= 6 * 1024 * 1024 * 1024 {
+        aux_host.drain_for_yield();
+    } else {
+        aux_host.drain_all_for_release();
+    }
 
     let out_shape: [usize; 5] = out_h
         .shape()

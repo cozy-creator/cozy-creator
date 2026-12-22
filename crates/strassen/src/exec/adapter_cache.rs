@@ -273,6 +273,11 @@ impl BakedWeightCache {
 
     /// Attempt to expand `max_bytes` to cover `required_bytes` if this cache has a dynamic
     /// host-RAM ceiling (`A9`) and live OS memory admission permits the increase.
+    ///
+    /// When `required_bytes` exceeds `dynamic_host_ceiling`, still expands `max_bytes` up to
+    /// `dynamic_host_ceiling` (subject to live OS admission) before returning `false`, so bounded
+    /// streaming-window mode retains all streamed tail blocks in host RAM instead of staying
+    /// stuck at the initial `2 GiB` default!
     pub fn try_grow_for_plan(&self, required_bytes: usize) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if required_bytes <= inner.stats.max_bytes {
@@ -281,15 +286,14 @@ impl BakedWeightCache {
         let Some(ceiling) = inner.dynamic_host_ceiling else {
             return false;
         };
-        if required_bytes > ceiling {
-            return false;
+        let target = required_bytes.min(ceiling);
+        if target > inner.stats.max_bytes {
+            let delta = target.saturating_sub(inner.stats.max_bytes);
+            if varena::live_host_admission_allows(delta) {
+                inner.stats.max_bytes = target;
+            }
         }
-        let delta = required_bytes.saturating_sub(inner.stats.max_bytes);
-        if !varena::live_host_admission_allows(delta) {
-            return false;
-        }
-        inner.stats.max_bytes = required_bytes;
-        true
+        inner.stats.max_bytes >= required_bytes
     }
 
     #[inline]

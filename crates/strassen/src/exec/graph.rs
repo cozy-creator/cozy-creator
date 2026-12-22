@@ -1535,6 +1535,21 @@ pub enum OpKind {
     },
     /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
     SiluMul,
+    /// Fused packed SwiGLU on `[..., 2 * D] -> [..., D]` without materializing split copies:
+    /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`.
+    SwiGluPacked {
+        gate_first: bool,
+    },
+    /// Fused packed SwiGLU + linear (`[..., 2 * K] -> [..., N]`) directly feeding
+    /// `CozyInt8Prologue::ACT_SWIGLU` -> `rotate_quantize_prologue` + `gemm_int8_mma` /
+    /// `gemm_fp8_tma` with ZERO materialized `[..., K]` BF16 activation buffer!
+    SwiGluLinear {
+        in_features: usize,
+        out_features: usize,
+        gate_first: bool,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
     Conv2d {
         in_channels: usize,
         out_channels: usize,
@@ -1842,7 +1857,7 @@ impl OpKind {
             Self::RmsNorm { .. } => OpTag::RmsNorm,
             Self::LayerNorm { .. } => OpTag::LayerNorm,
             Self::GroupNorm { .. } => OpTag::GroupNorm,
-            Self::Linear { .. } => OpTag::Linear,
+            Self::Linear { .. } | Self::SwiGluLinear { .. } => OpTag::Linear,
             Self::Attention(_) => OpTag::Attention,
             Self::MaskedAttention { .. } => OpTag::MaskedAttention,
             Self::RoPE { .. } => OpTag::RoPE,
@@ -1850,7 +1865,7 @@ impl OpKind {
             Self::Modulate { .. } => OpTag::Modulate,
             Self::ModulateLinear { .. } => OpTag::ModulateLinear,
             Self::GateResidual { .. } => OpTag::GateResidual,
-            Self::SiluMul => OpTag::SiluMul,
+            Self::SiluMul | Self::SwiGluPacked { .. } => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
             Self::Elementwise(_) => OpTag::Elementwise,
@@ -1911,6 +1926,7 @@ impl OpKind {
             | Self::GroupNorm { weight, .. }
             | Self::Modulate { weight, .. } => weight.as_ref(),
             Self::Linear { weight, .. }
+            | Self::SwiGluLinear { weight, .. }
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
@@ -1939,6 +1955,7 @@ impl OpKind {
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
@@ -2011,6 +2028,7 @@ impl OpKind {
                 }
             }
             Self::Linear { weight, bias, .. }
+            | Self::SwiGluLinear { weight, bias, .. }
             | Self::Conv2d { weight, bias, .. }
             | Self::Conv3d { weight, bias, .. }
             | Self::Conv1d { weight, bias, .. }
@@ -2084,6 +2102,7 @@ impl OpKind {
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
@@ -2138,8 +2157,10 @@ impl OpKind {
             | Self::QkNormRope { .. }
             | Self::Modulate { .. }
             | Self::ModulateLinear { .. }
+            | Self::SwiGluLinear { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::QuickGelu
             | Self::ScaleBy
@@ -2608,6 +2629,22 @@ impl CanonicalHasher {
                 });
             }
             OpKind::SiluMul => {}
+            OpKind::SwiGluPacked { gate_first } => {
+                self.write_u8(u8::from(*gate_first));
+            }
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_features);
+                self.write_usize(*out_features);
+                self.write_u8(u8::from(*gate_first));
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
             OpKind::Conv2d {
                 in_channels,
                 out_channels,

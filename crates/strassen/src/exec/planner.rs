@@ -627,7 +627,9 @@ pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
         OpKind::RmsNorm { .. }
         | OpKind::LayerNorm { .. }
         | OpKind::Linear { .. }
+        | OpKind::SwiGluLinear { .. }
         | OpKind::SiluMul
+        | OpKind::SwiGluPacked { .. }
         | OpKind::Cast { .. }
         | OpKind::WeightH2D { .. }
         | OpKind::BlockEnter(_)
@@ -1271,23 +1273,35 @@ pub fn plan_residency_ladder_with_policy(
         let block_budget = cap - base_fixed_unstriped;
         let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
         if let Some(full_peak) = full_resident_peak {
-            // FullResident already fits; emit a strictly smaller step-down rung so runtime OOM
-            // under external pressure steps down cleanly without LRU thrashing.
+            // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
+            // step-down rung so runtime OOM under tight VRAM pins the maximum prefix that fits
+            // instead of dropping straight to 50% and leaving multi-GiB idle VRAM!
             if num_blocks >= 4 {
-                let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
                 let mut pushed_partial = false;
-                if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
-                    pushed_partial = try_push_tier(
-                        ResidencyMode::PartialResidentPin {
-                            pinned_prefix_blocks: stepdown_k,
-                            tail_ring_slots: 2,
-                        },
-                        stepdown_k,
-                        2,
-                        arena,
-                        None,
-                    )?
-                    .is_some();
+                let high_k = ((num_blocks * 4) / 5).clamp(1, num_blocks - 3).min(max_k);
+                let mid_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
+                let mut prev_k: Option<usize> = None;
+                for stepdown_k in [high_k, mid_k] {
+                    if prev_k == Some(stepdown_k) {
+                        continue;
+                    }
+                    if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
+                        if try_push_tier(
+                            ResidencyMode::PartialResidentPin {
+                                pinned_prefix_blocks: stepdown_k,
+                                tail_ring_slots: 2,
+                            },
+                            stepdown_k,
+                            2,
+                            arena,
+                            None,
+                        )?
+                        .is_some()
+                        {
+                            pushed_partial = true;
+                            prev_k = Some(stepdown_k);
+                        }
+                    }
                 }
                 if !pushed_partial && full_peak > base_fixed_unstriped {
                     // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,

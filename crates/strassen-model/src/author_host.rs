@@ -108,7 +108,7 @@ fn build_engine_budget(
     let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
     let live_free = engine
         .mem_info()
-        .map(|(free, _total)| free)
+        .map(|(used, total)| total.saturating_sub(used))
         .filter(|&b| b > 0);
     let raw_usable = match engine_budget.or(live_free) {
         Some(bytes) => bytes,
@@ -120,9 +120,18 @@ fn build_engine_budget(
         }
         None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
     };
-    let usable_vram_bytes = match vram_cap_bytes {
+    // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
+    // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
+    // over-committing raw VRAM and triggering avoidable step-downs.
+    const CUDA_WORKSPACE_RESERVE: u64 = 1536 * 1024 * 1024;
+    let capped = match vram_cap_bytes {
         Some(cap) if cap > 0 => raw_usable.min(cap),
         _ => raw_usable,
+    };
+    let usable_vram_bytes = if engine.is_cuda() && capped > 12 * 1024 * 1024 * 1024 {
+        capped.saturating_sub(CUDA_WORKSPACE_RESERVE)
+    } else {
+        capped
     };
     Ok(HardwareBudget {
         usable_vram_bytes,
@@ -161,9 +170,18 @@ fn build_real_budget(
         None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
     };
 
-    let usable_vram_bytes = match vram_cap_bytes {
+    // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
+    // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
+    // over-committing raw VRAM and triggering avoidable step-downs.
+    const CUDA_WORKSPACE_RESERVE: u64 = 1536 * 1024 * 1024;
+    let capped = match vram_cap_bytes {
         Some(cap) if cap > 0 => raw_usable.min(cap),
         _ => raw_usable,
+    };
+    let usable_vram_bytes = if engine.is_cuda() && capped > 12 * 1024 * 1024 * 1024 {
+        capped.saturating_sub(CUDA_WORKSPACE_RESERVE)
+    } else {
+        capped
     };
     Ok(HardwareBudget {
         usable_vram_bytes,
@@ -546,6 +564,7 @@ impl HostAuthorSession {
             auto_sync_ctx_loras: true,
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),
@@ -660,6 +679,7 @@ impl HostAuthorSession {
             auto_sync_ctx_loras: false,
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),

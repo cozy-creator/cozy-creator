@@ -161,6 +161,7 @@ pub fn linear_auto_cast<'g>(
     let x_dt = ops.dtype(x)?;
     let w_dt = match ops.weight_encoding(&format!("{name}.weight"))? {
         WeightEncoding::F32 => DType::F32,
+        WeightEncoding::Bf16 => DType::Bf16,
         WeightEncoding::F16 => DType::Fp16,
         _ => x_dt,
     };
@@ -232,9 +233,14 @@ pub fn forward_h3_token_refiner<'g>(
         let h1 = rb.add(x, o)?;
         let n2 = rb.rms_norm_weighted("norm2", h1, cfg.norm_eps)?;
         let ff0 = rb.sub("ff.net").linear("0.proj", n2, 2 * ff)?;
-        let up = rb.slice(ff0, 1, 0, ff)?;
-        let gate = rb.slice(ff0, 1, ff, ff)?;
-        let ff_out = rb.sub("ff.net").linear("2", rb.silu_mul(gate, up)?, h)?;
+        let ff_act = if rb.dtype(ff0)? == DType::Bf16 {
+            rb.swiglu_packed(ff0, false)?
+        } else {
+            let up = rb.slice(ff0, 1, 0, ff)?;
+            let gate = rb.slice(ff0, 1, ff, ff)?;
+            rb.silu_mul(gate, up)?
+        };
+        let ff_out = rb.sub("ff.net").linear("2", ff_act, h)?;
         x = rb.add(h1, ff_out)?;
     }
     refiner.rms_norm_weighted("final_norm", x, cfg.final_norm_eps)
@@ -349,11 +355,11 @@ pub fn forward_h3_dit_blocks<'g>(
             let adaln_blk = blk.reshape(blk.slice(adaln_step, 0, i, 1)?, [num_segs, 6, h])?;
             let mut n1_parts = Vec::with_capacity(num_segs);
             for (seg_idx, seg) in spec.segments.iter().enumerate() {
-                let seg_x = blk.slice(cur, 0, seg.start, seg.len)?;
+                let seg_x = blk.reshape(blk.slice(cur, 0, seg.start, seg.len)?, [1, seg.len, h])?;
                 let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
                 let sh1 = blk.slice(row, 0, 0, 1)?;
                 let sc1 = blk.slice(row, 0, 1, 1)?;
-                n1_parts.push(blk.modulate(
+                let n1_3d = blk.modulate(
                     seg_x,
                     &Mod {
                         shift: Some(sh1),
@@ -362,7 +368,8 @@ pub fn forward_h3_dit_blocks<'g>(
                     },
                     Norm::rms(NormWeight::Plain("norm1")),
                     cfg.norm_eps,
-                )?);
+                )?;
+                n1_parts.push(blk.reshape(n1_3d, [seg.len, h])?);
             }
             let n1 = if n1_parts.len() == 1 {
                 n1_parts[0]
@@ -392,19 +399,23 @@ pub fn forward_h3_dit_blocks<'g>(
             let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
             let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
 
-            // Segment-wise gated attention residual + `#5260` fused INT8 `modulate_linear` FFN.
-            let mut out_parts = Vec::with_capacity(num_segs);
-            for (seg_idx, seg) in spec.segments.iter().enumerate() {
-                let seg_x = blk.slice(cur, 0, seg.start, seg.len)?;
-                let seg_o = blk.slice(o, 0, seg.start, seg.len)?;
-                let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
+            // Segment-wise gated attention residual + FFN:
+            // - Single-segment (image modes): fused `#5260` `modulate_linear_no_bias` + packed SwiGLU.
+            // - Multi-segment (video + audio + text): modulate per segment, concat once, and launch
+            //   `ff.net.0.proj` + `swiglu_packed` + `ff.net.2` ONCE across all tokens (avoiding 3×
+            //   redundant 222 MB weight HBM reads and eliminating split-slice copies).
+            if num_segs == 1 {
+                let seg = spec.segments[0];
+                let seg_x = blk.reshape(blk.slice(cur, 0, seg.start, seg.len)?, [1, seg.len, h])?;
+                let seg_o = blk.reshape(blk.slice(o, 0, seg.start, seg.len)?, [1, seg.len, h])?;
+                let row = blk.reshape(blk.slice(adaln_blk, 0, 0, 1)?, [6, h])?;
                 let g1 = blk.slice(row, 0, 2, 1)?;
                 let sh2 = blk.slice(row, 0, 3, 1)?;
                 let sc2 = blk.slice(row, 0, 4, 1)?;
                 let g2 = blk.slice(row, 0, 5, 1)?;
 
                 let h_seg = blk.gate_residual(seg_x, seg_o, g1, Rows::PerBatch, GateMode::Linear)?;
-                let ff0 = blk.modulate_linear(
+                let ff0 = blk.modulate_linear_no_bias(
                     "ff.net.0.proj",
                     h_seg,
                     &Mod {
@@ -416,21 +427,78 @@ pub fn forward_h3_dit_blocks<'g>(
                     cfg.norm_eps,
                     2 * ff,
                 )?;
-                // Value-first SwiGLU: `up = ff0[:, 0..ff]`, `gate = ff0[:, ff..2*ff]`.
-                let up = blk.slice(ff0, 1, 0, ff)?;
-                let gate = blk.slice(ff0, 1, ff, ff)?;
-                let ff_out = blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?;
-                out_parts.push(blk.gate_residual(
+                let ff_out = if blk.dtype(ff0)? == DType::Bf16 {
+                    blk.sub("ff.net")
+                        .swiglu_linear("2", ff0, false, h, BiasMode::None)?
+                } else {
+                    let up = blk.slice(ff0, 2, 0, ff)?;
+                    let gate = blk.slice(ff0, 2, ff, ff)?;
+                    blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
+                };
+                let out_3d = blk.gate_residual(
                     h_seg,
                     ff_out,
                     g2,
                     Rows::PerBatch,
                     GateMode::Linear,
-                )?);
-            }
-            if out_parts.len() == 1 {
-                Ok(out_parts[0])
+                )?;
+                blk.reshape(out_3d, [seg.len, h])
             } else {
+                let mut h_segs = Vec::with_capacity(num_segs);
+                let mut n2_parts = Vec::with_capacity(num_segs);
+                let mut g2_parts = Vec::with_capacity(num_segs);
+                for (seg_idx, seg) in spec.segments.iter().enumerate() {
+                    let seg_x =
+                        blk.reshape(blk.slice(cur, 0, seg.start, seg.len)?, [1, seg.len, h])?;
+                    let seg_o =
+                        blk.reshape(blk.slice(o, 0, seg.start, seg.len)?, [1, seg.len, h])?;
+                    let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
+                    let g1 = blk.slice(row, 0, 2, 1)?;
+                    let sh2 = blk.slice(row, 0, 3, 1)?;
+                    let sc2 = blk.slice(row, 0, 4, 1)?;
+                    let g2 = blk.slice(row, 0, 5, 1)?;
+
+                    let h_seg =
+                        blk.gate_residual(seg_x, seg_o, g1, Rows::PerBatch, GateMode::Linear)?;
+                    let n2_3d = blk.modulate(
+                        h_seg,
+                        &Mod {
+                            shift: Some(sh2),
+                            scale: sc2,
+                            rows: Rows::PerBatch,
+                        },
+                        Norm::rms(NormWeight::Plain("norm2")),
+                        cfg.norm_eps,
+                    )?;
+                    h_segs.push(h_seg);
+                    n2_parts.push(blk.reshape(n2_3d, [seg.len, h])?);
+                    g2_parts.push(g2);
+                }
+                let n2 = blk.concat(&n2_parts, 0)?;
+                let ff0 = blk.sub("ff.net.0").linear("proj", n2, 2 * ff)?;
+                let ff_out = if blk.dtype(ff0)? == DType::Bf16 {
+                    blk.sub("ff.net")
+                        .swiglu_linear("2", ff0, false, h, BiasMode::None)?
+                } else {
+                    let up = blk.slice(ff0, 1, 0, ff)?;
+                    let gate = blk.slice(ff0, 1, ff, ff)?;
+                    blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
+                };
+                let mut out_parts = Vec::with_capacity(num_segs);
+                let mut ff_cursor = 0usize;
+                for (seg_idx, seg) in spec.segments.iter().enumerate() {
+                    let ff_seg =
+                        blk.reshape(blk.slice(ff_out, 0, ff_cursor, seg.len)?, [1, seg.len, h])?;
+                    ff_cursor += seg.len;
+                    let out_3d = blk.gate_residual(
+                        h_segs[seg_idx],
+                        ff_seg,
+                        g2_parts[seg_idx],
+                        Rows::PerBatch,
+                        GateMode::Linear,
+                    )?;
+                    out_parts.push(blk.reshape(out_3d, [seg.len, h])?);
+                }
                 blk.concat(&out_parts, 0)
             }
         })?;
@@ -535,16 +603,22 @@ pub fn forward_h3_video_dit_step<'g>(
         let v_row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
         let v_sh = ops.slice(v_row, 0, 0, 1)?;
         let v_sc = ops.slice(v_row, 0, 1, 1)?;
-        let v_h = ops.slice(hidden, 0, video_offset, spec.target_video_len)?;
-        let v_norm = ops.modulate(
-            v_h,
-            &Mod {
-                shift: Some(v_sh),
-                scale: v_sc,
-                rows: Rows::PerBatch,
-            },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            cfg.final_norm_eps,
+        let v_h = ops.reshape(
+            ops.slice(hidden, 0, video_offset, spec.target_video_len)?,
+            [1, spec.target_video_len, h],
+        )?;
+        let v_norm = ops.reshape(
+            ops.modulate(
+                v_h,
+                &Mod {
+                    shift: Some(v_sh),
+                    scale: v_sc,
+                    rows: Rows::PerBatch,
+                },
+                Norm::rms(NormWeight::Plain("norm_out.norm")),
+                cfg.final_norm_eps,
+            )?,
+            [spec.target_video_len, h],
         )?;
         let v_pred_f32 = if let Some((vw, vb, _, _)) = pdd_heads {
             dynamic_linear_f32(ops, v_norm, vw, vb)?
@@ -565,16 +639,22 @@ pub fn forward_h3_video_dit_step<'g>(
         let a_row = ops.reshape(ops.slice(norm_out_step, 0, 1, 1)?, [2, h])?;
         let a_sh = ops.slice(a_row, 0, 0, 1)?;
         let a_sc = ops.slice(a_row, 0, 1, 1)?;
-        let a_h = ops.slice(hidden, 0, audio_offset, spec.audio_len)?;
-        let a_norm = ops.modulate(
-            a_h,
-            &Mod {
-                shift: Some(a_sh),
-                scale: a_sc,
-                rows: Rows::PerBatch,
-            },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            cfg.final_norm_eps,
+        let a_h = ops.reshape(
+            ops.slice(hidden, 0, audio_offset, spec.audio_len)?,
+            [1, spec.audio_len, h],
+        )?;
+        let a_norm = ops.reshape(
+            ops.modulate(
+                a_h,
+                &Mod {
+                    shift: Some(a_sh),
+                    scale: a_sc,
+                    rows: Rows::PerBatch,
+                },
+                Norm::rms(NormWeight::Plain("norm_out.norm")),
+                cfg.final_norm_eps,
+            )?,
+            [spec.audio_len, h],
         )?;
         let a_pred_f32 = if let Some((_, _, aw, ab)) = pdd_heads {
             dynamic_linear_f32(ops, a_norm, aw, ab)?
@@ -824,18 +904,22 @@ pub fn forward_h3_ref2va_dit_step<'g>(
         } else {
             ops.concat(&v_slices, 0)?
         };
+        let v_h_3d = ops.reshape(v_h, [1, spec.target_video_len, h])?;
         let v_row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
         let v_sh = ops.slice(v_row, 0, 0, 1)?;
         let v_sc = ops.slice(v_row, 0, 1, 1)?;
-        let v_norm = ops.modulate(
-            v_h,
-            &Mod {
-                shift: Some(v_sh),
-                scale: v_sc,
-                rows: Rows::PerBatch,
-            },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            cfg.final_norm_eps,
+        let v_norm = ops.reshape(
+            ops.modulate(
+                v_h_3d,
+                &Mod {
+                    shift: Some(v_sh),
+                    scale: v_sc,
+                    rows: Rows::PerBatch,
+                },
+                Norm::rms(NormWeight::Plain("norm_out.norm")),
+                cfg.final_norm_eps,
+            )?,
+            [spec.target_video_len, h],
         )?;
         let v_pred_f32 = if let Some((vw, vb, _, _)) = pdd_heads {
             dynamic_linear_f32(ops, v_norm, vw, vb)?
@@ -862,18 +946,22 @@ pub fn forward_h3_ref2va_dit_step<'g>(
         } else {
             ops.concat(&a_slices, 0)?
         };
+        let a_h_3d = ops.reshape(a_h, [1, spec.target_audio_len, h])?;
         let a_row = ops.reshape(ops.slice(norm_out_step, 0, 1, 1)?, [2, h])?;
         let a_sh = ops.slice(a_row, 0, 0, 1)?;
         let a_sc = ops.slice(a_row, 0, 1, 1)?;
-        let a_norm = ops.modulate(
-            a_h,
-            &Mod {
-                shift: Some(a_sh),
-                scale: a_sc,
-                rows: Rows::PerBatch,
-            },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            cfg.final_norm_eps,
+        let a_norm = ops.reshape(
+            ops.modulate(
+                a_h_3d,
+                &Mod {
+                    shift: Some(a_sh),
+                    scale: a_sc,
+                    rows: Rows::PerBatch,
+                },
+                Norm::rms(NormWeight::Plain("norm_out.norm")),
+                cfg.final_norm_eps,
+            )?,
+            [spec.target_audio_len, h],
         )?;
         let a_pred_f32 = if let Some((_, _, aw, ab)) = pdd_heads {
             dynamic_linear_f32(ops, a_norm, aw, ab)?
@@ -1349,7 +1437,18 @@ pub fn denoise_h3_ref2va_on_session(
                     r.readback(&out_dev).await
                 })
             })?;
-            aux_host.drain_all_for_release();
+            // Preserve warm `aux_host` (H3ViTDecoder / H3AudioVae) on 32+ GiB GPUs for short
+            // sequences (<= 60k tokens); release on long 15s sequences or tight VRAM so DiT gets
+            // maximum pinned prefix headroom.
+            let free_vram = dit_host
+                .engine()
+                .mem_info()
+                .map_or(0, |(used, total)| total.saturating_sub(used));
+            if stage.s_r <= 60_000 && free_vram >= 9 * 1024 * 1024 * 1024 {
+                aux_host.drain_for_yield();
+            } else {
+                aux_host.drain_all_for_release();
+            }
             Some(out_h)
         } else {
             None

@@ -2874,6 +2874,13 @@ fn collect_op_weights<'a>(
             out_features,
             weight,
             bias,
+        }
+        | OpKind::SwiGluLinear {
+            in_features,
+            out_features,
+            weight,
+            bias,
+            ..
         } => {
             out.push((weight, vec![*out_features, *in_features]));
             if let Some(b) = bias {

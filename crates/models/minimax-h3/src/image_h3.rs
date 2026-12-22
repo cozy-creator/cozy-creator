@@ -739,16 +739,19 @@ pub fn forward_h3_image_dit_step<'g>(
     }
     let row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
     let (sh, sc) = (ops.slice(row, 0, 0, 1)?, ops.slice(row, 0, 1, 1)?);
-    let tgt_h = ops.slice(hidden, 0, tgt_offset, target_len)?;
-    let normed = ops.modulate(
-        tgt_h,
-        &Mod {
-            shift: Some(sh),
-            scale: sc,
-            rows: Rows::PerBatch,
-        },
-        Norm::rms(NormWeight::Plain("norm_out.norm")),
-        cfg.dit.final_norm_eps,
+    let tgt_h = ops.reshape(ops.slice(hidden, 0, tgt_offset, target_len)?, [1, target_len, h])?;
+    let normed = ops.reshape(
+        ops.modulate(
+            tgt_h,
+            &Mod {
+                shift: Some(sh),
+                scale: sc,
+                rows: Rows::PerBatch,
+            },
+            Norm::rms(NormWeight::Plain("norm_out.norm")),
+            cfg.dit.final_norm_eps,
+        )?,
+        [target_len, h],
     )?;
     let pred_f32 = if let Some((hw, hb)) = dynamic_head {
         dynamic_linear_f32(ops, normed, hw, hb)?
