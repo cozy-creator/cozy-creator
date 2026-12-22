@@ -32,17 +32,20 @@ pub mod exec;
 pub mod prelude;
 pub mod toolkit;
 
+#[doc(hidden)]
+pub use author::facade::__bindings_private;
 pub use author::{
-    AdapterOverlay, Approx, Attn, AuthorError, AuthorResult, AuthorSession, Bias, Buckets,
-    CancelToken, Causal, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
+    AdapterOverlay, Approx, Attn, AuthorError, AuthorResult, AuthorSession, Bias, Branches,
+    Buckets, CancelToken, Causal, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
     ChildDispatcher, ChildWaitPermit, Children, CompiledForward, ComputeHost, ContractBuilder,
     ContractWeight, DiffusionRunConfig, ExecReceipt, FfnAct, FitMismatch, FitReport, GateMode,
-    Guidance, HostTensor, LocalComputeHost, MemoryWeightResolver, Mod, Moe, MoeKeys, NdRope,
-    NdRopeTables, Net, Norm, NormKind, NormWeight, NtkByParts, Operation, Ops, PendingChild,
-    PermitReleaseGuard, Request, RequestSpec, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows,
-    Sampler, SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec, StepBranch, StepInfo, TargetInfo,
-    Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
-    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
+    Grid, Guidance, Guided, HostTensor, Index, Interval, LocalComputeHost, MemoryWeightResolver,
+    Mod, Moe, MoeKeys, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind,
+    NormWeight, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard, Prediction, Preds,
+    Request, RequestSpec, Rng, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows, Sampler,
+    SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec, Step, StepInfo, TargetInfo, Tiled2dConfig,
+    Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta, WeightResolver,
+    WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
     derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
 };
 #[doc(hidden)]
@@ -69,7 +72,7 @@ pub use exec::{
     CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker,
     ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
     LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
-    StateSlot, StateSlotId, execute_plan_with_bindings,
+    SliceUndoRegion, StateSlot, StateSlotId, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

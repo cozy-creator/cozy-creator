@@ -1549,6 +1549,15 @@ impl ExecBackend for CpuRefBackend {
                                 a
                             }
                         }
+                        ElementwiseOp::ScaleBy => {
+                            let s = read_elem_f32(
+                                &self.arena,
+                                input_slices[1].1.offset as usize,
+                                0,
+                                input_descs[1].dtype,
+                            )?;
+                            a * s
+                        }
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;
                 }

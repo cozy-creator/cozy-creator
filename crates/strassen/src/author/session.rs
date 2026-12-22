@@ -24,8 +24,8 @@ use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES};
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
-    StateSlotId,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
+    SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::v1::engine::Engine;
 
@@ -424,6 +424,27 @@ impl AuthorSession {
         Ok(self.backend.commit_state_group(updates, optional_output)?)
     }
 
+    pub fn in_place_write_slice(
+        &mut self,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        update: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> AuthorResult<Option<SliceUndoRegion>> {
+        Ok(self.backend.in_place_write_slice(
+            slot_id,
+            expected_version,
+            update,
+            axis_starts,
+            max_unaliased_refs,
+        )?)
+    }
+
+    pub fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
+        Ok(self.backend.restore_undo_region(undo)?)
+    }
+
     pub fn abort_state(
         &mut self,
         slot_id: StateSlotId,
@@ -619,16 +640,16 @@ impl ComputeHost for AuthorSession {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::future::{Future, IntoFuture};
     use std::task::{Context, Poll, Waker};
 
     use super::*;
     use crate::SmArch;
-    use crate::author::facade::{SessionRequestHost, make_request};
+    use crate::author::facade::{SessionRequestHost, with_request};
     use crate::author::{HostTensor, OperationId};
 
-    fn ready<F: Future>(f: F) -> F::Output {
-        let mut f = std::pin::pin!(f);
+    fn ready<F: IntoFuture>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f.into_future());
         match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(x) => x,
             Poll::Pending => panic!("unexpected suspension in synchronous CPU control"),
@@ -654,10 +675,11 @@ mod tests {
             for i in 1..=64 {
                 s.set_request_spec(make_spec(i, 25.0 + i as f64 * drift, (i as usize) + 1));
                 let mut h = SessionRequestHost::new(&mut s);
-                let mut r = make_request(&mut h);
-                let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
-                let mut slot = ready(r.state(x)).unwrap();
-                ready(r.advance(&mut slot, &(), |ops, t, ()| ops.scale(t, 1.0))).unwrap();
+                with_request(&mut h, |r| {
+                    let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
+                    let mut slot = ready(r.state(x)).unwrap();
+                    ready(r.advance(&mut slot, &(), |ops, t, ()| ops.scale(t, 1.0))).unwrap();
+                });
             }
             s.cached_plan_count()
         };
@@ -675,9 +697,10 @@ mod tests {
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         for scale in [1.0_f32, 2.0, 3.0, 4.0, 5.0] {
             let mut h = SessionRequestHost::new(&mut s);
-            let mut r = make_request(&mut h);
-            let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
-            let _ = ready(r.compute(&x, |ops, t| ops.scale(t, scale))).unwrap();
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
+                let _ = ready(r.compute(&x, |ops, t| ops.scale(t, scale))).unwrap();
+            });
         }
         assert_eq!(s.cached_plan_count(), 3);
         assert!(s.cached_plan_bytes() <= DEFAULT_PLAN_CACHE_MAX_BYTES);

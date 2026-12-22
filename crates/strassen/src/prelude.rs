@@ -100,15 +100,26 @@
 //! use strassen::prelude::*;
 //! fn forge(_token: DispatchToken) {}
 //! ```
+//!
+//! 13. `borrowed_state` — [`Request::state`] rejects borrowed `&Tensor<'r>` (`cr-444` Spec #3, `API-REVISION` A5):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! async fn bad<'r>(req: &mut Request<'r>, x: Tensor<'r>) -> Result<()> {
+//!     let _s = req.state(&x).await?;
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
-pub use cozy_inputs_derive::{ModelInputs, entrypoint};
+pub use cozy_inputs_derive::{Bindings, ModelInputs, entrypoint};
 
 pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
 };
-pub use crate::author::facade::{Bindings, Request, Seed, State, Steps, Tensor};
+pub use crate::author::facade::{
+    Bindings, Conditioning, Request, Seed, State, StateBindings, Steps, Tensor,
+};
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
@@ -119,7 +130,7 @@ pub use crate::author::media::{
 pub use crate::author::needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
-pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Value, WeightSlot};
+pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, Value, WeightSlot};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
     Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
@@ -128,7 +139,10 @@ pub use crate::author::ops::{
 pub use crate::author::pending::{Pending, PendingFuture};
 pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
-pub use crate::author::sampler::{Guidance, Sampler, SamplerKind, StepBranch, StepInfo};
+pub use crate::author::sampler::{
+    Branches, Grid, Guidance, Guided, Interval, Prediction, Preds, Sampler, SamplerKind, Step,
+    StepInfo, Truncation,
+};
 pub use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template, TextEncode, TextMeta,
     TokenKind,

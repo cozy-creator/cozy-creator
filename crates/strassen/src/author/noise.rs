@@ -216,6 +216,42 @@ impl NoiseStream {
     pub const fn offset(&self) -> u64 {
         self.offset
     }
+
+    /// Derive a deterministic per-step [`NoiseSpec`] keyed by `(stream, slot, schedule_index, stage)`
+    /// so retries produce identical bits (`API-REVISION` A4).
+    pub(crate) fn step_spec(
+        &self,
+        slot: u32,
+        schedule_index: usize,
+        stage: u8,
+        shape: &[usize],
+        dtype: DType,
+    ) -> NoiseSpec {
+        let mut h = self
+            .seed
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(self.stream).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .wrapping_add(u64::from(slot).wrapping_mul(0x94d0_49bb_1331_11eb))
+            .wrapping_add((schedule_index as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+            .wrapping_add(u64::from(stage).wrapping_mul(0x2545_f491_4f6c_dd1d))
+            .wrapping_add(self.offset);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        NoiseSpec {
+            rng: self.rng,
+            key: NoiseKey {
+                seed: h,
+                stream: slot,
+                offset: 0,
+            },
+            shape: shape.to_vec(),
+            dtype,
+            draw_order: None,
+        }
+    }
 }
 
 fn validate_permutation(order: &[usize], rank: usize) -> AuthorResult<()> {
@@ -241,9 +277,9 @@ fn validate_permutation(order: &[usize], rank: usize) -> AuthorResult<()> {
     Ok(())
 }
 
-/// Fill deterministic standard-normal `N(0, 1)` samples matching `spec` bit-for-bit and encode
-/// them in `spec.dtype`.
-pub(crate) fn generate_noise_bytes(spec: &NoiseSpec) -> AuthorResult<(TensorDesc, Vec<u8>)> {
+/// Fill deterministic standard-normal `f32` samples matching `spec` bit-for-bit
+/// (including optional `draw_order` permutation).
+pub(crate) fn fill_noise_f32(spec: &NoiseSpec) -> AuthorResult<Vec<f32>> {
     let desc = spec.tensor_desc()?;
     let numel = desc.numel()?;
 
@@ -258,6 +294,14 @@ pub(crate) fn generate_noise_bytes(spec: &NoiseSpec) -> AuthorResult<(TensorDesc
         vals = permute_draw_order(&vals, &spec.shape, order);
     }
 
+    Ok(vals)
+}
+
+/// Fill deterministic standard-normal `N(0, 1)` samples matching `spec` bit-for-bit and encode
+/// them in `spec.dtype`.
+pub(crate) fn generate_noise_bytes(spec: &NoiseSpec) -> AuthorResult<(TensorDesc, Vec<u8>)> {
+    let desc = spec.tensor_desc()?;
+    let vals = fill_noise_f32(spec)?;
     let bytes = encode_f32_slice(&vals, spec.dtype)?;
     Ok((desc, bytes))
 }

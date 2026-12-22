@@ -40,8 +40,8 @@ use strassen::exec::{
     WeightByteSource, bind_cuda_plan, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{
-    Attn, Children, DType, Guidance, Image, Layout, Mod, Norm, Operation, Ops, Rows, Sampler,
-    SamplerKind, TensorDesc,
+    Attn, Children, DType, Grid, Guidance, Guided, Image, Layout, Mod, Norm, Operation, Ops,
+    Prediction, Preds, Rows, Sampler, SamplerKind, TensorDesc,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 
@@ -55,10 +55,10 @@ impl Wake for ThreadWake {
     }
 }
 
-fn block_on<F: Future>(fut: F) -> F::Output {
+fn block_on<F: std::future::IntoFuture>(fut: F) -> F::Output {
     let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(fut);
+    let mut fut = pin!(fut.into_future());
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return v,
@@ -802,7 +802,8 @@ fn check_4_resident_request_loop_spill_and_state(
         ));
     }
 
-    // 4b. Multi-step `compute_many` (ref K/V `[k, v]`) + `req.sample` -> 0 B H2D & 0 B D2H!
+    // 4b. Multi-step `compute_many` (ref K/V `[k, v]`) + `req.sample` (unguided Euler + joint
+    //     guided Heun) -> 0 B H2D & 0 B D2H!
     host.clear_run_io_history();
     with_request(&mut host, |req| {
         block_on(async {
@@ -819,22 +820,22 @@ fn check_4_resident_request_loop_spill_and_state(
             let x0 = req
                 .import(HostTensor::from_f32(&vec![1.0_f32; dim], [1, dim])?)
                 .await?;
-            let sampler = Sampler::flow_euler(4)?;
+            let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(4, 1.0)?)?;
             let _out = req
-                .sample(x0, sampler, &kv, |ops, x, _t, kv_vals| {
+                .sample(x0, &sampler, &kv, |ops, x, _st, kv_vals| {
                     let h = ops.linear("step", x, dim)?;
                     ops.add(h, kv_vals[0])
                 })
                 .await?;
-            // Also verify 2-step Heun dual-slope CFG executes on-device with 0 B H2D/D2H!
+            // Also verify 2-step Heun dual-slope joint CFG executes on-device with 0 B H2D/D2H!
             let heun_x0 = req
                 .import(HostTensor::from_f32(&vec![1.0_f32; dim], [1, dim])?)
                 .await?;
-            let heun_sampler = Sampler::from_sigmas(SamplerKind::FlowHeun, vec![1.0, 0.5, 0.0])?
-                .with_guidance(Guidance::Cfg { scale: 2.0 })?;
+            let heun_sampler = Sampler::new(SamplerKind::Heun, Grid::sigmas(vec![1.0, 0.5, 0.0])?)?;
+            let guided_kv = Guided::new(kv[0].clone(), kv[1].clone(), Guidance::Cfg { scale: 2.0 });
             let _heun_out = req
-                .sample_cfg(heun_x0, heun_sampler, &kv[0], &kv[1], |ops, x, _t, cond| {
-                    ops.add(x, cond)
+                .sample(heun_x0, &heun_sampler, &guided_kv, |ops, x, _st, br| {
+                    Ok(Preds::joint(ops.add(x, br.cond)?, ops.add(x, br.uncond)?))
                 })
                 .await?;
             Ok::<_, AuthorError>(())
@@ -852,7 +853,7 @@ fn check_4_resident_request_loop_spill_and_state(
     let sample_d2h: u64 = host.run_io_history().iter().map(|&(_, d)| d).sum();
     if sample_runs == 0 || sample_h2d != 0 || sample_d2h != 0 {
         return Err(format!(
-            "req.sample/sample_cfg transferred host bytes across {sample_runs} runs: h2d={sample_h2d} d2h={sample_d2h}"
+            "req.sample transferred host bytes across {sample_runs} runs: h2d={sample_h2d} d2h={sample_d2h}"
         ));
     }
 
@@ -860,7 +861,11 @@ fn check_4_resident_request_loop_spill_and_state(
     //     across all resident steps, plus aborted `State<'r>` rollback preserving committed version.
     host.clear_run_io_history();
     let (final_bytes_resident, version_after_abort) = {
-        let sampler = Sampler::flow_euler(4).map_err(|e| e.to_string())?;
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(4, 1.0).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         with_request(&mut host, |req| {
             block_on(async {
                 let r = req
@@ -880,10 +885,16 @@ fn check_4_resident_request_loop_spill_and_state(
                 let mut state = req.state(x0).await?;
 
                 for step in sampler.steps() {
-                    req.advance(&mut state, &cond_kv, |ops, lat, kv_vals| {
-                        let pred = ops.add(lat, kv_vals[1])?;
-                        sampler.step_op(ops, lat, pred, step)
-                    })
+                    req.advance(
+                        &mut state,
+                        &(step, cond_kv.clone()),
+                        |ops, lat, (st, kv_vals)| {
+                            let pred = ops.add(lat, kv_vals[1])?;
+                            let (next, _) =
+                                sampler.step_op(ops, &st, lat, Prediction::Velocity(pred), &[])?;
+                            Ok(next)
+                        },
+                    )
                     .await?;
                 }
 
@@ -930,10 +941,15 @@ fn check_4_resident_request_loop_spill_and_state(
     }
 
     // 4d. Resident handle readback verification (public host spill tier removed per cr-444).
-    let kv_dev = alias_dev.clone();
+    let finished_dev = host
+        .last_graph_output_backings()
+        .first()
+        .ok_or("missing finished device handle")?
+        .1
+        .clone();
     let resident_bytes = host
         .session_mut()
-        .readback_tensor(&sample_dev)
+        .readback_tensor(&finished_dev)
         .map_err(|e| e.to_string())?;
     if resident_bytes.is_empty() {
         return Err("empty resident sample tensor bytes".into());
@@ -941,7 +957,7 @@ fn check_4_resident_request_loop_spill_and_state(
 
     // 4e. Stale generation returns `ExecError::ValueLost`.
     let new_gen = host.session_mut().invalidate_tensor_generation();
-    let stale = host.session_mut().readback_tensor(&kv_dev);
+    let stale = host.session_mut().readback_tensor(&finished_dev);
     let value_lost_ok = matches!(stale, Err(AuthorError::Exec(ExecError::ValueLost { .. })));
     if !value_lost_ok {
         return Err(format!("expected ValueLost on stale handle, got {stale:?}"));

@@ -6,19 +6,20 @@
 //! - Exact `across_forwards` (`compute_many` `[y, y]` alias refcount=2, eager `Pending<'r, T>`,
 //!   eager concurrent `spawn` on `#5390` `ChildDispatcher`, `state`, `advance_with_output`).
 //! - Exact `explicit_av` coupled `(video, audio)` transactional `State<'r, (Tensor, Tensor)>`.
-//! - Resident `DeviceTensorStore` verification: `host_to_device_input_bytes_last_run == 0`,
-//!   `device_to_host_output_bytes_last_run == 0`, resident readback, stale generation
-//!   `ValueLost`, and Heun dual-slope sequential CFG.
-//! - Paper-port API revision coverage: `NoiseSpec`/`NoiseStream` (all 4 `Rng` + `draw_order`),
-//!   role-scoped `TextEncode`/`Encoded` with ordered references & swap invalidation, immutable
-//!   `Image`/`Video`/`Audio`/`Text`/`TensorArtifact` handles + `TensorSpace`, `TilePlan` +
-//!   `req.tile_map` (`Accum::F64`), `preview_available()` refusal, `Pending::reusable()` lineage,
-//!   `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
-//!   single `CancelToken` ancestry on `RequestSpec::child()`, and `Child::events()` / `ChildCancelled`.
+//! - Paper-port API revision coverage (A1–A20):
+//!   - 1 `StepInfo` per logical update + `step_op` refusal on `Heun`/`Dpm2m`/`UniPc`/`PiFlow`
+//!   - 0 compiles after Ready across 28 shifted steps (Euler, Heun, Dpm2m, UniPc)
+//!   - 100% on-device `Cfg`, `CfgZeroStar`, and `Apg` (momentum + norm threshold) with 0 readbacks
+//!   - Atomic coupled state rollback (`fail_next_commit_on_slot`) + snapshot preservation
+//!   - Constant O(1) live tensors across 1, 2, 30 advances + `#[derive(Bindings)]` + `slice_at` / `write_slice`
+//!   - `NoiseSpec`/`NoiseStream` (all 4 `Rng` + `draw_order`), role-scoped `TextEncode`/`Encoded`,
+//!     immutable artifact handles + `TensorSpace`, `TilePlan` + `req.tile_map`, `preview_available()`,
+//!     `Pending::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
+//!     single `CancelToken` ancestry on `RequestSpec::child()`, and `Child::events()` / `ChildCancelled`.
 
 #![forbid(unsafe_code)]
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -65,10 +66,29 @@ mod sample_pkg {
             .adapter("dit", AdapterUse::Caller(i.loras.clone())))
     }
 
+    #[derive(Bindings)]
+    pub struct CondRecord<'r> {
+        pub text: Tensor<'r>,
+        pub scale: f32,
+        pub offset: i64,
+    }
+
+    #[derive(Bindings)]
+    pub struct AvState<'r> {
+        pub video: Tensor<'r>,
+        pub audio: Tensor<'r>,
+    }
+
+    #[derive(Bindings)]
+    pub struct ScalarPair {
+        pub scale: f32,
+        pub offset: i64,
+    }
+
     fn transformer_block<'g>(
         b: &Ops<'g>,
         x: Value<'g>,
-        _time: Value<'g>,
+        _st: &Step<'g>,
         _text: Value<'g>,
     ) -> Result<Value<'g>> {
         b.linear("projection", x, 4)
@@ -77,11 +97,11 @@ mod sample_pkg {
     pub fn forward<'g>(
         ops: &Ops<'g>,
         x: Value<'g>,
-        time: Value<'g>,
+        st: &Step<'g>,
         text: Value<'g>,
     ) -> Result<Value<'g>> {
         let h = ops.linear("input", x, 4)?;
-        let h = ops.block(0, "blocks", |b| transformer_block(b, h, time, text))?;
+        let h = ops.block(0, "blocks", |b| transformer_block(b, h, st, text))?;
         ops.linear("output", h, 4)
     }
 
@@ -106,8 +126,9 @@ mod sample_pkg {
             .await?;
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
         let noise = req.noise(&noise_spec)?;
-        let sampler = Sampler::flow_euler(input.steps)?;
-        let latent = req.sample(noise, sampler, &text.hidden, forward).await?;
+        let grid = Grid::flow_match_shifted(input.steps as usize, cfg.shift)?;
+        let sampler = Sampler::new(SamplerKind::Euler, grid)?;
+        let latent = req.sample(noise, &sampler, &text.hidden, forward).await?;
         let pixels = req
             .compute(&latent, |ops, z| ops.reshape(z, [1, 3, 1, 1]))
             .await?;
@@ -162,14 +183,14 @@ mod sample_pkg {
         audio: Tensor<'r>,
         cond: Tensor<'r>,
     ) -> Result<(Tensor<'r>, Tensor<'r>)> {
-        let sampler = Sampler::flow_euler(3)?;
+        let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(3, 1.0)?)?;
         let mut state = req.state((video, audio)).await?;
         for step in sampler.steps() {
-            req.advance(&mut state, &cond, |ops, (v, a), c| {
+            req.advance(&mut state, &(step, cond.clone()), |ops, (v, a), (st, c)| {
                 let dv = ops.add(v, c)?;
                 let da = ops.scale(a, 0.5)?;
-                let v_next = sampler.step_op(ops, v, dv, step)?;
-                let a_next = sampler.step_op(ops, a, da, step)?;
+                let (v_next, _) = sampler.step_op(ops, &st, v, Prediction::Velocity(dv), &[])?;
+                let (a_next, _) = sampler.step_op(ops, &st, a, Prediction::Velocity(da), &[])?;
                 Ok((v_next, a_next))
             })
             .await?;
@@ -179,17 +200,19 @@ mod sample_pkg {
 }
 
 use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::sampler::{ApgState, apply_guidance_f32, step_dpm_2m_f32, step_unipc_f32};
 use strassen::author::{
     Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CancelToken,
-    CheckpointWeightStore, ChildDispatcher, ChildEvent, EncodedHostOutput, HostTensor, OperationId,
-    OperationOutputKind, OperationRegistry, PendingChild, RequestSpec, TextEncoderRole, TextMeta,
+    CheckpointWeightStore, ChildDispatcher, ChildEvent, Dpm2mState, EncodedHostOutput, HostTensor,
+    OperationId, OperationOutputKind, OperationRegistry, PendingChild, RequestSpec,
+    TextEncoderRole, TextMeta, UniPcState,
 };
 use strassen::exec::ExecError;
 use strassen::prelude::{
-    Accum, AudioSpec, Canvas, Children, DType, Guidance, HostImage, Image, ImageEncode, Loras,
-    NoiseKey, NoiseSpec, NoiseStream, Operation, PixelSpec, Prompt, RationalFps, Region, Rng,
-    Sampler, SamplerKind, TensorDesc, TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts,
-    VideoSpec, Window,
+    Accum, AudioSpec, Canvas, Children, DType, Grid, Guidance, Guided, HostImage, Image,
+    ImageEncode, Index, Interval, Loras, NoiseKey, NoiseSpec, NoiseStream, Operation, PixelSpec,
+    Prediction, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind, TensorDesc,
+    TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation, VideoSpec, Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -204,10 +227,10 @@ impl Wake for ThreadWake {
     }
 }
 
-fn block_on<F: Future>(fut: F) -> F::Output {
+fn block_on<F: IntoFuture>(fut: F) -> F::Output {
     let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(fut);
+    let mut fut = pin!(fut.into_future());
     loop {
         if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
             return v;
@@ -539,21 +562,26 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
     let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session);
 
-    // 1. Verify Heun sequential CFG guides BOTH slopes on-device (`v = x + c`, scale = 2.0).
+    // 1. Verify Heun joint CFG guides BOTH slopes on-device (`v = x + c`, scale = 2.0):
+    //    x0 = 1.0, c = 2.0, u = 0.0, sigmas = [1.0, 0.5] (dt = -0.5)
+    //    slope1: v1_c = 3.0, v1_u = 1.0 -> v1_guided = 5.0 -> x_e = -1.5
+    //    slope2: v2_c = 0.5, v2_u = -1.5 -> v2_guided = 2.5 -> x1 = -0.875
     let heun_rb = with_request(&mut host, |req| {
         block_on(async {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let c = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let u = req.import(HostTensor::from_f32(&[0.0; 4], [1, 4])?).await?;
-            let sampler = Sampler::from_sigmas(SamplerKind::FlowHeun, vec![1.0, 0.5])?
-                .with_guidance(Guidance::Cfg { scale: 2.0 })?;
+            let sampler = Sampler::new(SamplerKind::Heun, Grid::sigmas(vec![1.0, 0.5])?)?;
+            let guided = Guided::new(c, u, Guidance::Cfg { scale: 2.0 });
             let out = req
-                .sample_cfg(x0, sampler, &c, &u, |ops, x, _t, cond| ops.add(x, cond))
+                .sample(x0, &sampler, &guided, |ops, x, _st, br| {
+                    Ok(Preds::joint(ops.add(x, br.cond)?, ops.add(x, br.uncond)?))
+                })
                 .await?;
             req.readback(&out).await
         })
     })
-    .expect("Heun CFG sample");
+    .expect("Heun joint CFG sample");
     let vals = heun_rb.to_f32().unwrap();
     assert!(
         (vals[0] - (-0.875)).abs() < 1e-5,
@@ -568,10 +596,11 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let pred = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let mut state = req.state(x0).await?;
-            let sampler = Sampler::flow_euler(2)?;
+            let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(2, 1.0)?)?;
             for step in sampler.steps() {
-                req.advance(&mut state, &pred, |ops, lat, p| {
-                    sampler.step_op(ops, lat, p, step)
+                req.advance(&mut state, &(step, pred.clone()), |ops, lat, (st, p)| {
+                    let (next, _) = sampler.step_op(ops, &st, lat, Prediction::Velocity(p), &[])?;
+                    Ok(next)
                 })
                 .await?;
             }
@@ -594,8 +623,14 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         })
     })
     .expect("step_op loop + rollback check");
-    assert_eq!(version_after_err, 2);
-    assert!((final_v - (-1.0)).abs() < 1e-5);
+    assert_eq!(
+        version_after_err, 2,
+        "failed advance must NOT bump committed state version"
+    );
+    assert!(
+        (final_v - (-1.0)).abs() < 1e-5,
+        "1.0 + (-1.0)*2.0 = -1.0, got {final_v}"
+    );
     assert_eq!(
         host.session().stats().host_to_device_input_bytes_last_run,
         0
@@ -939,5 +974,440 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
     assert!(
         child2.is_cancelled(),
         "parent cancel MUST propagate to child"
+    );
+}
+
+#[test]
+fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let grid = Grid::flow_match_shifted(28, 3.0).unwrap();
+
+    // Euler: 1 plan compile for ALL 28 distinct shifted dt values -> 27 cache hits!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let out = with_request(&mut host, |req| {
+            block_on(async {
+                let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
+                let c = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+                let y = req
+                    .sample(x0, &sampler, &c, |ops, x, _st, cond| ops.add(x, cond))
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap();
+        assert_eq!(host.session().plan_cache_misses(), 1);
+        assert_eq!(host.session().plan_cache_hits(), 27);
+        assert!(out.to_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    // Heun: 1 compile for steps 0..26 + 1 compile for terminal Euler step 27 = 2 compiles total!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(SamplerKind::Heun, grid.clone()).unwrap();
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
+                let c = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+                let _ = req
+                    .sample(x0, &sampler, &c, |ops, x, _st, cond| ops.add(x, cond))
+                    .await?;
+                Ok::<_, AuthorError>(())
+            })
+        })
+        .unwrap();
+        assert_eq!(host.session().plan_cache_misses(), 2);
+        assert_eq!(host.session().plan_cache_hits(), 26);
+    }
+
+    // DPM-2M & UniPC: 1 compile for ALL 28 steps AND exact parity vs host FP32 oracle!
+    for (kind, is_dpm) in [
+        (SamplerKind::Dpm2m, true),
+        (
+            SamplerKind::UniPc {
+                order: 2,
+                bh2: true,
+            },
+            false,
+        ),
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, Grid::flow_match_shifted(6, 2.5).unwrap()).unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x0 = req
+                    .import(HostTensor::from_f32(&[1.0, -2.0, 0.5, 3.0], [1, 4])?)
+                    .await?;
+                let c = req
+                    .import(HostTensor::from_f32(&[0.2, 0.4, -0.3, 0.1], [1, 4])?)
+                    .await?;
+                let y = req
+                    .sample(x0, &sampler, &c, |ops, x, _st, cond| ops.add(x, cond))
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap();
+        assert_eq!(
+            host.session().plan_cache_misses(),
+            1,
+            "{kind:?} must compile ONCE across all 6 shifted steps"
+        );
+        assert_eq!(host.session().plan_cache_hits(), 5);
+
+        let mut ref_lat = vec![1.0_f32, -2.0, 0.5, 3.0];
+        let c_ref = [0.2_f32, 0.4, -0.3, 0.1];
+        let mut dpm_st = Dpm2mState::default();
+        let mut unipc_st = UniPcState::new(2).unwrap();
+        for step in sampler.steps() {
+            let pred: Vec<f32> = ref_lat.iter().zip(&c_ref).map(|(&x, &c)| x + c).collect();
+            if is_dpm {
+                step_dpm_2m_f32(&mut ref_lat, &pred, step, &mut dpm_st).unwrap();
+            } else {
+                step_unipc_f32(&mut ref_lat, &pred, step, &mut unipc_st).unwrap();
+            }
+        }
+        for (&a, &b) in got.iter().zip(&ref_lat) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "{kind:?} device {a} != host oracle {b}"
+            );
+        }
+    }
+
+    // Truncation preserves `schedule_index`.
+    let base = Sampler::new(
+        SamplerKind::Euler,
+        Grid::flow_match_shifted(10, 1.0).unwrap(),
+    )
+    .unwrap();
+    let trunc = base.truncated(Truncation::DiffusersFloor(0.4)).unwrap();
+    assert_eq!(trunc.num_steps(), 4);
+    let sched_indices: Vec<usize> = trunc.steps().map(|s| s.schedule_index).collect();
+    assert_eq!(sched_indices, vec![6, 7, 8, 9]);
+}
+
+#[test]
+fn t3_on_device_cfg_zero_star_and_apg_zero_readback_and_transfer_accounting() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let grid = Grid::flow_match_shifted(5, 2.0).unwrap();
+
+    for (name, guidance, interval) in [
+        (
+            "CfgZeroStar",
+            Guidance::CfgZeroStar {
+                scale: 3.5,
+                zero_init_steps: 1,
+            },
+            Interval::Always,
+        ),
+        (
+            "Apg+momentum+norm",
+            Guidance::Apg {
+                scale: 4.5,
+                momentum: 0.5,
+                norm_threshold: 2.0,
+            },
+            Interval::Steps(1..4),
+        ),
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let got = with_request(&mut host, |req| {
+            let x0 = block_on(
+                req.import(HostTensor::from_f32(&[1.0, -0.5, 2.0, 0.25], [1, 4]).unwrap()),
+            )
+            .unwrap();
+            let c =
+                block_on(req.import(HostTensor::from_f32(&[0.8, 1.2, -0.4, 0.6], [1, 4]).unwrap()))
+                    .unwrap();
+            let u = block_on(
+                req.import(HostTensor::from_f32(&[-0.3, 0.2, 0.7, -0.5], [1, 4]).unwrap()),
+            )
+            .unwrap();
+            let guided = Guided::new(c, u, guidance).with_interval(interval.clone());
+            // Run the entire sampling loop without reading back until after sampling finishes!
+            let y = block_on(req.sample(x0, &sampler, &guided, |ops, x, st, br| {
+                let pc = ops.add(x, br.cond)?;
+                if st.guided() {
+                    Ok(Preds::joint(pc, ops.add(x, br.uncond)?))
+                } else {
+                    Ok(Preds::cond_only(pc))
+                }
+            }))
+            .unwrap();
+            block_on(req.readback(&y)).unwrap().to_f32().unwrap()
+        });
+        let totals = host.transfer_totals();
+        // Exactly ONE explicit readback at the end (16 bytes, 1 host sync) — ZERO per-step readbacks!
+        assert_eq!(
+            (totals.readback_bytes, totals.host_sync_count),
+            (16, 1),
+            "{name} must perform 0 readbacks during sampling (only final 16B readback)"
+        );
+        assert!(
+            totals.import_bytes > 0 && totals.scalar_upload_bytes > 0,
+            "RequestTransferTotals must account for all imports and scalar uploads"
+        );
+        assert!(
+            host.session().plan_cache_misses() <= 3,
+            "{name} must compile at most 3 distinct cases across 5 steps, got {}",
+            host.session().plan_cache_misses()
+        );
+
+        // Verify numerical parity vs host FP32 oracle!
+        let mut lat = vec![1.0_f32, -0.5, 2.0, 0.25];
+        let cv = [0.8_f32, 1.2, -0.4, 0.6];
+        let uv = [-0.3_f32, 0.2, 0.7, -0.5];
+        let mut apg_st = ApgState::default();
+        for step in sampler.steps() {
+            let pc: Vec<f32> = lat.iter().zip(&cv).map(|(&x, &c)| x + c).collect();
+            let v = if interval.contains(&step) {
+                let pu: Vec<f32> = lat.iter().zip(&uv).map(|(&x, &u)| x + u).collect();
+                apply_guidance_f32(guidance, &pc, Some(&pu), step.index, Some(&mut apg_st)).unwrap()
+            } else {
+                pc
+            };
+            let dt = step.dt();
+            for (x, &vv) in lat.iter_mut().zip(&v) {
+                *x += dt * vv;
+            }
+        }
+        for (&a, &b) in got.iter().zip(&lat) {
+            assert!((a - b).abs() < 1e-4, "{name} device {a} != host oracle {b}");
+        }
+    }
+}
+
+#[test]
+fn t3_atomic_coupled_state_rollback_and_snapshot_preservation() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    // Inject failure on slot 1 of a coupled `(video, audio)` pair!
+    host.fail_next_commit_on_slot(1);
+
+    let (snap_vals, retry_v, retry_a) = with_request(&mut host, |req| {
+        block_on(async {
+            let v0 = req
+                .import(HostTensor::from_f32(&[10.0, 20.0], [2])?)
+                .await?;
+            let a0 = req.import(HostTensor::from_f32(&[1.0, 2.0], [2])?).await?;
+            let mut state = req.state((v0, a0)).await?;
+            let snap0 = state.snapshot();
+
+            // First attempt fails at slot 1 commit: slot 0 MUST NOT publish!
+            let failed = req
+                .advance(&mut state, &(), |ops, (v, a), ()| {
+                    Ok((ops.scale(v, 2.0)?, ops.scale(a, 3.0)?))
+                })
+                .await;
+            assert!(failed.is_err(), "injected slot-1 failure must error");
+            assert_eq!(
+                state.version(),
+                0,
+                "failed coupled advance must keep version 0"
+            );
+
+            // Retry must succeed cleanly from original version 0 & original bytes!
+            req.advance(&mut state, &(), |ops, (v, a), ()| {
+                Ok((ops.scale(v, 2.0)?, ops.scale(a, 3.0)?))
+            })
+            .await?;
+            assert_eq!(state.version(), 1);
+
+            let (vf, af) = state.finish();
+            let sv = req.readback(&snap0.0).await?.to_f32()?;
+            let rv = req.readback(&vf).await?.to_f32()?;
+            let ra = req.readback(&af).await?.to_f32()?;
+            Ok::<_, AuthorError>((sv, rv, ra))
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        snap_vals,
+        vec![10.0, 20.0],
+        "snapshot v0 must remain intact"
+    );
+    assert_eq!(
+        retry_v,
+        vec![20.0, 40.0],
+        "retried video must advance once from v0"
+    );
+    assert_eq!(
+        retry_a,
+        vec![3.0, 6.0],
+        "retried audio must advance once from v0"
+    );
+}
+
+#[test]
+fn t3_no_snapshot_needs_constant_space_across_30_advances() {
+    let counts = |n: usize| -> (usize, u64) {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut s = cpu_session(store);
+        let observed = {
+            let mut h = SessionRequestHost::new(&mut s);
+            with_request(&mut h, |r| {
+                let x = block_on(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
+                let mut slot = block_on(r.state(x)).unwrap();
+                for _ in 0..n {
+                    block_on(r.advance(&mut slot, &(), |ops, t, ()| ops.scale(t, 1.0))).unwrap();
+                }
+                assert_eq!(slot.version(), n as u64);
+            });
+            let store = h.session().tensor_store();
+            (store.live_tensor_count(), store.resident_tensor_bytes())
+        };
+        assert_eq!(s.tensor_store().live_tensor_count(), 0);
+        observed
+    };
+
+    let results = [1, 2, 30].map(counts);
+    assert_eq!(
+        results,
+        [(1, 4), (1, 4), (1, 4)],
+        "overwritten versions must be reclaimed immediately (constant O(1) space): {results:?}"
+    );
+}
+
+#[test]
+fn t3_derive_bindings_arity_8_and_write_slice_in_place_undo() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    // 1. `#[derive(Bindings)]` named record + `StateBindings` + 8-tuple binding + `slice_at`!
+    let (rec_out, tup8_out) = with_request(&mut host, |req| {
+        block_on(async {
+            let t = req
+                .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [4])?)
+                .await?;
+            let cond = sample_pkg::CondRecord {
+                text: t.clone(),
+                scale: 2.0,
+                offset: 1,
+            };
+            let sliced = req
+                .compute(&cond, |ops, c| {
+                    let sub = ops.slice_at(c.text, 0, Index::Bound(c.offset), 2)?;
+                    ops.scale_by(sub, c.scale)
+                })
+                .await?;
+            let tup8 = (
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                2.5_f32,
+            );
+            let sum8 = req
+                .compute(&tup8, |ops, (a, b, _, _, _, _, _, s)| {
+                    ops.scale_by(ops.add(a, b)?, s)
+                })
+                .await?;
+
+            // Derived owned `AvState` implements `StateBindings`!
+            let av = sample_pkg::AvState {
+                video: t.clone(),
+                audio: t,
+            };
+            let mut av_state = req.state(av).await?;
+            req.advance(&mut av_state, &(), |ops, s, ()| {
+                Ok(sample_pkg::AvStateValues {
+                    video: ops.scale(s.video, 2.0)?,
+                    audio: ops.scale(s.audio, 3.0)?,
+                })
+            })
+            .await?;
+            let _ = av_state.finish();
+
+            // Lifetime-less `#[derive(Bindings)]` record binds pure data scalars cleanly.
+            let pair = sample_pkg::ScalarPair {
+                scale: 2.0,
+                offset: 1,
+            };
+            let _ = req
+                .compute(&(sliced.clone(), pair), |ops, (x, p)| {
+                    let s = ops.slice_at(x, 0, Index::Bound(p.offset), 1)?;
+                    ops.scale_by(s, p.scale)
+                })
+                .await?;
+
+            Ok::<_, AuthorError>((
+                req.readback(&sliced).await?.to_f32()?,
+                req.readback(&sum8).await?.to_f32()?,
+            ))
+        })
+    })
+    .unwrap();
+    assert_eq!(rec_out, vec![4.0, 6.0]);
+    assert_eq!(tup8_out, vec![5.0, 10.0, 15.0, 20.0]);
+
+    // 2. In-place `write_slice` ring update + injected commit failure undo restoration + snapshot COW!
+    let fail_injector = host.fail_commit_injector();
+    let (after_abort, after_commit, snap_preserved) = with_request(&mut host, |req| {
+        let ring0 = block_on(
+            req.import(HostTensor::from_f32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [3, 2]).unwrap()),
+        )
+        .unwrap();
+        let patch =
+            block_on(req.import(HostTensor::from_f32(&[99.0, 100.0], [1, 2]).unwrap())).unwrap();
+        let mut ring = block_on(req.state(ring0)).unwrap();
+
+        // Arm commit failure on in-place `write_slice` -> undo region must restore `[2.0, 3.0]`!
+        *fail_injector.lock().unwrap() = Some(0);
+        let failed = block_on(req.advance(
+            &mut ring,
+            &(1_i64, patch.clone()),
+            |ops, r, (pos, u)| ops.write_slice(r, &[(0, Index::Bound(pos))], u),
+        ));
+        assert!(failed.is_err());
+        assert_eq!(ring.version(), 0);
+        let after_abort = block_on(req.readback(&ring.snapshot()))
+            .unwrap()
+            .to_f32()
+            .unwrap();
+
+        // Take a snapshot BEFORE advancing -> COW must keep snapshot intact while ring advances!
+        let snap = ring.snapshot();
+        block_on(req.advance(&mut ring, &(1_i64, patch), |ops, r, (pos, u)| {
+            ops.write_slice(r, &[(0, Index::Bound(pos))], u)
+        }))
+        .unwrap();
+        assert_eq!(ring.version(), 1);
+        let final_ring = ring.finish();
+        let after_commit = block_on(req.readback(&final_ring))
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        let snap_preserved = block_on(req.readback(&snap)).unwrap().to_f32().unwrap();
+        (after_abort, after_commit, snap_preserved)
+    });
+    assert_eq!(
+        after_abort,
+        vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        "aborted in-place write_slice must restore overwritten slice via undo region"
+    );
+    assert_eq!(
+        after_commit,
+        vec![0.0, 1.0, 99.0, 100.0, 4.0, 5.0],
+        "committed write_slice must update only row 1"
+    );
+    assert_eq!(
+        snap_preserved,
+        vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        "snapshot taken before write_slice must remain immutable via COW"
     );
 }

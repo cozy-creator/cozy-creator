@@ -15,7 +15,8 @@ use std::marker::PhantomData;
 use serde::{Deserialize, Serialize};
 
 use crate::author::net::{
-    AuthorError, AuthorResult, BiasMode, Net, Value, WeightResolver, WeightSlot,
+    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, Value, WeightResolver,
+    WeightSlot,
 };
 use crate::exec::graph::{
     AttentionMask, AttentionParams, CanonicalF32, DType, GateMode, Layout, Moe, NormKind, OpGraph,
@@ -431,6 +432,11 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<T> {
         self.net
             .block_named(name, |child| f(&Ops::from_net(child.sub(""))))
+    }
+
+    #[inline]
+    pub(crate) fn input_recorder(&self) -> InputRecorder<'g> {
+        self.net.input_recorder()
     }
 
     #[inline]
@@ -1150,6 +1156,48 @@ impl<'g> Ops<'g> {
             });
         }
         self.net.slice(x, axis, start, len)
+    }
+    /// Slice `x` along `axis` starting at a static or runtime-bound `i64` [`Index`] for `len`
+    /// elements (`API-REVISION` A5).
+    pub fn slice_at(
+        &self,
+        x: Value<'g>,
+        axis: usize,
+        start: Index<'g>,
+        len: usize,
+    ) -> AuthorResult<Value<'g>> {
+        if let Some(p) = self.net.value_partition(x)
+            && p.axis == axis
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "slice_at".into(),
+                detail: format!(
+                    "cannot slice_at along sequence-partitioned axis {axis} before gather_sequence"
+                ),
+            });
+        }
+        self.net.slice_at(x, axis, start, len)
+    }
+    /// Functional sub-region update writing `update` into `base` at static or runtime-bound
+    /// `(axis, Index)` offsets (`API-REVISION` A5).
+    pub fn write_slice(
+        &self,
+        base: Value<'g>,
+        at: &[(usize, Index<'g>)],
+        update: Value<'g>,
+    ) -> AuthorResult<Value<'g>> {
+        if let Some(p) = self.net.value_partition(base)
+            && at.iter().any(|&(ax, _)| ax == p.axis)
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "write_slice".into(),
+                detail: format!(
+                    "cannot write_slice along sequence-partitioned axis {} before gather_sequence",
+                    p.axis
+                ),
+            });
+        }
+        self.net.write_slice(base, at, update)
     }
     pub fn concat(&self, inputs: &[Value<'g>], axis: usize) -> AuthorResult<Value<'g>> {
         if inputs

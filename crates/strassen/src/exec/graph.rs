@@ -1093,6 +1093,8 @@ pub enum ElementwiseOp {
         min: CanonicalF32,
         max: CanonicalF32,
     },
+    /// Multiply tensor `a` by 1-element scalar tensor `b` (bound data, zero graph literal).
+    ScaleBy,
 }
 
 /// Normalization kind for explicit compound [`OpKind::Modulate`] and [`OpKind::ModulateLinear`]
@@ -1138,6 +1140,8 @@ pub enum OpTag {
     Cast,
     Reshape,
     Slice,
+    SliceAt,
+    WriteSlice,
     Concat,
     Pad,
     UpsampleNearest2x,
@@ -1189,6 +1193,8 @@ impl OpTag {
         Self::Cast,
         Self::Reshape,
         Self::Slice,
+        Self::SliceAt,
+        Self::WriteSlice,
         Self::Concat,
         Self::Pad,
         Self::UpsampleNearest2x,
@@ -1240,6 +1246,8 @@ impl OpTag {
             Self::Cast => "cast",
             Self::Reshape => "reshape",
             Self::Slice => "slice",
+            Self::SliceAt => "slice_at",
+            Self::WriteSlice => "write_slice",
             Self::Concat => "concat",
             Self::Pad => "pad",
             Self::UpsampleNearest2x => "upsample_nearest_2x",
@@ -1382,6 +1390,17 @@ pub enum OpKind {
         axis: usize,
         start: usize,
         len: usize,
+    },
+    /// Contiguous slice along `axis` starting at a runtime-bound `i64` scalar `inputs[1]` (`A5`).
+    SliceAt {
+        axis: usize,
+        len: usize,
+    },
+    /// Update a sub-region of `inputs[0]` (`base`) with `inputs[1]` (`update`) at `(axis, start)`
+    /// offsets where `None` entries in `const_starts` consume bound `i64` scalar inputs (`A5`).
+    WriteSlice {
+        axes: Vec<usize>,
+        const_starts: Vec<Option<usize>>,
     },
     Concat {
         axis: usize,
@@ -1559,6 +1578,8 @@ impl OpKind {
             Self::Cast { .. } => OpTag::Cast,
             Self::Reshape { .. } => OpTag::Reshape,
             Self::Slice { .. } => OpTag::Slice,
+            Self::SliceAt { .. } => OpTag::SliceAt,
+            Self::WriteSlice { .. } => OpTag::WriteSlice,
             Self::Concat { .. } => OpTag::Concat,
             Self::Pad { .. } => OpTag::Pad,
             Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
@@ -1624,6 +1645,8 @@ impl OpKind {
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -1743,6 +1766,8 @@ impl OpKind {
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -1802,6 +1827,8 @@ impl OpKind {
             | Self::Conv3d { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2215,6 +2242,7 @@ impl CanonicalHasher {
                     self.write_u32(min.to_bits());
                     self.write_u32(max.to_bits());
                 }
+                ElementwiseOp::ScaleBy => self.write_u8(13),
             },
             OpKind::Cast { target } => self.write_str(target.as_str()),
             OpKind::Reshape { target_shape } => {
@@ -2227,6 +2255,26 @@ impl CanonicalHasher {
                 self.write_usize(*axis);
                 self.write_usize(*start);
                 self.write_usize(*len);
+            }
+            OpKind::SliceAt { axis, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*len);
+            }
+            OpKind::WriteSlice { axes, const_starts } => {
+                self.write_usize(axes.len());
+                for &a in axes {
+                    self.write_usize(a);
+                }
+                self.write_usize(const_starts.len());
+                for s in const_starts {
+                    match s {
+                        Some(v) => {
+                            self.write_u8(1);
+                            self.write_usize(*v);
+                        }
+                        None => self.write_u8(0),
+                    }
+                }
             }
             OpKind::Concat { axis } => self.write_usize(*axis),
             OpKind::Pad { pads } => {

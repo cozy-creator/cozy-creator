@@ -47,10 +47,6 @@ pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
-pub use tensor_store::{
-    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
-    ExecOutputBinding, StateSlot, StateSlotId,
-};
 pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
     BlockSummary, CanonicalF32, Determinism, ElementwiseOp, GateMode, GraphBuilder, GraphError,
@@ -77,6 +73,10 @@ pub use planner::{
     VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
     allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
     plan_residency_ladder, round_vmm_window,
+};
+pub use tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
+    ExecOutputBinding, SliceUndoRegion, StateSlot, StateSlotId,
 };
 pub use ulysses::{
     MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
