@@ -23,7 +23,7 @@ use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -1252,11 +1252,8 @@ fn run_qwen3_5_suite(
         ),
     };
 
-    // 2G. P4.5: Two genuinely competing live chats starting right below the 256-cell KV boundary
-    // (~248 prompt tokens -> physical `256 -> 512` KV growth during live decode!) sharing ONE
-    // `Engine` / `varena` under a constrained VRAM cap, proving REAL interleaved decode progress
-    // before either completes, mid-decode cancellation of Thread B, zero leaked reservations, and
-    // healthy re-admission of Thread C!
+    // Separate per-session limits exercise overlap and actual KV growth.
+    // A shared-grant pressure verdict requires a separate Engine run.
     let constrained_cap_gib = 4.0_f64;
     let constrained_budget = resolve_budget(is_cuda, None, Some(constrained_cap_gib));
     let p4_5_report = {
@@ -1278,7 +1275,10 @@ fn run_qwen3_5_suite(
             }
         });
 
-        let barrier = Arc::new(Barrier::new(2));
+        // Each sender moves into its own worker. Setup failure drops the sender
+        // and wakes the peer, even if the failure is a panic before first decode.
+        let (a_ready, wait_a) = mpsc::channel();
+        let (b_ready, wait_b) = mpsc::channel();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let deltas_a_seen = Arc::new(AtomicUsize::new(0));
@@ -1289,10 +1289,9 @@ fn run_qwen3_5_suite(
         let cancel_b = Arc::new(AtomicBool::new(false));
 
         let (res_a, res_b): (
-            Result<(Vec<u32>, usize), String>,
-            Result<(Vec<u32>, StopReason, usize), String>,
+            Result<(Vec<u32>, usize, usize, u64), String>,
+            Result<(Vec<u32>, StopReason, usize, usize, u64), String>,
         ) = std::thread::scope(|s| {
-                let b1 = Arc::clone(&barrier);
                 let inf1 = Arc::clone(&in_flight);
                 let max1 = Arc::clone(&max_in_flight);
                 let da1 = Arc::clone(&deltas_a_seen);
@@ -1304,7 +1303,7 @@ fn run_qwen3_5_suite(
                 let cfg1 = cfg.clone();
                 let tok1 = tok.clone();
                 let prompt_a1 = p45_prompt_a.clone();
-                let h_a = s.spawn(move || -> Result<(Vec<u32>, usize), String> {
+                let h_a = s.spawn(move || -> Result<(Vec<u32>, usize, usize, u64), String> {
                     let mut sess_a = build_session_with_cancel(
                         engine,
                         is_cuda,
@@ -1334,7 +1333,8 @@ fn run_qwen3_5_suite(
                                 ov_cb.store(true, Ordering::SeqCst);
                             }
                         });
-                    b1.wait();
+                    a_ready.send(()).map_err(|_| "peer setup failed")?;
+                    wait_b.recv().map_err(|_| "peer setup failed")?;
                     let cur = inf1.fetch_add(1, Ordering::SeqCst) + 1;
                     max1.fetch_max(cur, Ordering::SeqCst);
                     let opts_a = GenerateOptions {
@@ -1355,11 +1355,10 @@ fn run_qwen3_5_suite(
                     });
                     done_a1.store(true, Ordering::SeqCst);
                     inf1.fetch_sub(1, Ordering::SeqCst);
-                    let (pids, out, _, _) = out_res.map_err(|e| e.to_string())?;
-                    Ok((out.tokens, pids.len()))
+                    let (pids, out, _, consumed) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, pids.len(), consumed, host_a.llm_stats().kv_grows))
                 });
 
-                let b2 = Arc::clone(&barrier);
                 let inf2 = Arc::clone(&in_flight);
                 let max2 = Arc::clone(&max_in_flight);
                 let da2 = Arc::clone(&deltas_a_seen);
@@ -1372,7 +1371,7 @@ fn run_qwen3_5_suite(
                 let cfg2 = cfg.clone();
                 let tok2 = tok.clone();
                 let prompt_b2 = p45_prompt_b.clone();
-                let h_b = s.spawn(move || -> Result<(Vec<u32>, StopReason, usize), String> {
+                let h_b = s.spawn(move || -> Result<(Vec<u32>, StopReason, usize, usize, u64), String> {
                     let mut sess_b = build_session_with_cancel(
                         engine,
                         is_cuda,
@@ -1409,7 +1408,8 @@ fn run_qwen3_5_suite(
                                 }
                             }
                         });
-                    b2.wait();
+                    b_ready.send(()).map_err(|_| "peer setup failed")?;
+                    wait_a.recv().map_err(|_| "peer setup failed")?;
                     let cur = inf2.fetch_add(1, Ordering::SeqCst) + 1;
                     max2.fetch_max(cur, Ordering::SeqCst);
                     let opts_b = GenerateOptions {
@@ -1430,8 +1430,8 @@ fn run_qwen3_5_suite(
                     });
                     done_b2.store(true, Ordering::SeqCst);
                     inf2.fetch_sub(1, Ordering::SeqCst);
-                    let (pids, out, _, _) = out_res.map_err(|e| e.to_string())?;
-                    Ok((out.tokens, out.stop, pids.len()))
+                    let (pids, out, _, consumed) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, out.stop, pids.len(), consumed, host_b.llm_stats().kv_grows))
                 });
 
                 (
@@ -1548,20 +1548,20 @@ fn run_qwen3_5_suite(
                 nvml_poll_ms,
             ) = p4_5_report;
             let (a_len, a_prompt_len, a_grew_past_256, a_parity_ok, a_err) = match res_a {
-                Ok((toks, plen)) => (
+                Ok((toks, plen, consumed, grows)) => (
                     toks.len(),
                     plen,
-                    plen < 256 && plen + toks.len() > 256,
+                    plen < 256 && consumed > 256 && grows > 0,
                     toks == base_a24_toks && toks.len() == 24,
                     None,
                 ),
                 Err(e) => (0, 0, false, false, Some(e)),
             };
             let (b_len, b_prompt_len, b_grew_past_256, b_cancelled_ok, b_err) = match res_b {
-                Ok((toks, stop, plen)) => (
+                Ok((toks, stop, plen, consumed, grows)) => (
                     toks.len(),
                     plen,
-                    plen < 256 && plen + toks.len() > 256,
+                    plen < 256 && consumed > 256 && grows > 0,
                     stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
                     None,
                 ),
@@ -1588,7 +1588,9 @@ fn run_qwen3_5_suite(
                 && base_toks == base_consumed + 1;
             let p4_5_json = serde_json::json!({
                 "passed": constrained_ok,
-                "vram_cap_gib": constrained_cap_gib,
+                "budget_scope": "per_session",
+                "shared_pressure_verified": false,
+                "per_session_vram_cap_gib": constrained_cap_gib,
                 "max_concurrent_in_flight": max_conc,
                 "interleaved_decode_progress_before_completion": overlap_ok,
                 "thread_a_deltas_seen": da_total,
