@@ -911,11 +911,15 @@ pub fn forward<'g>(
     }
 
     let x = o.tap_layer("result_pre_norm", None, x);
-    let h = o.tap_layer(
-        "result_norm",
-        None,
-        qwen35_rms_norm(o, "output_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?,
-    );
+    let h = if o.has_weight("output_norm.weight") || p.needs_logits() {
+        o.tap_layer(
+            "result_norm",
+            None,
+            qwen35_rms_norm(o, "output_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?,
+        )
+    } else {
+        x
+    };
     let logits = requested_projection(o, p, h, 1, "output", c.tie_word_embeddings, c.vocab_size)?;
     let hidden = Some(carry_rows(o, p, h, 1)?);
     Ok(LmOut { logits, hidden })
