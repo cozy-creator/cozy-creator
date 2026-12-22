@@ -689,7 +689,7 @@ pub struct GpuMemoryManager {
     /// Non-varena VRAM already resident on this GPU before `open()` (`total - nvml_free_at_open`).
     preexisting_external_at_open: usize,
     /// Live unaccounted non-varena VRAM (`total - (driver_free + tracked_vmm + own_external)`),
-    /// refreshed strictly outside `reserve_lock` so pre-existing external sidecars (`cozy-llama`)
+    /// refreshed strictly outside `reserve_lock` so pre-existing external allocations
     /// are NEVER subtracted twice once debited under `InProcessLlmGrant` and freed external VRAM
     /// recovers automatically without restarting the worker.
     unaccounted_external_bytes: AtomicUsize,
@@ -1354,7 +1354,7 @@ impl GpuMemoryManager {
 
     /// Refresh live unaccounted non-varena GPU usage strictly outside `reserve_lock` from a
     /// freshly observed `(driver_free, driver_total)` pair so:
-    /// - Pre-existing external allocations (`cozy-llama` already holding VRAM at `open()`) are
+    /// - Pre-existing external allocations (another process already holding VRAM at `open()`) are
     ///   NEVER subtracted twice once debited via `ExternalVramKind::InProcessLlmGrant`.
     /// - Freed external VRAM recovers the device ceiling automatically without restarting the
     ///   worker.
@@ -2316,7 +2316,7 @@ impl GpuMemoryManager {
     /// 1. Attempts the zero-syscall fast path (`try_reserve_vram_no_reclaim_on_stream`).
     /// 2. If fast-path admission fails with `Error::Exhausted`, FIRST refreshes the live device
     ///    ceiling (`refresh_device_ceiling`) and retries once BEFORE running `reclaim()` so freed
-    ///    non-varena allocations (e.g. an unloaded `cozy-llama` sidecar or cuDNN/DeviceBuf
+    ///    non-varena allocations (e.g. another process's freed VRAM or cuDNN/DeviceBuf
     ///    ephemera that previously latched `unaccounted_external_bytes`) NEVER trigger unnecessary
     ///    evictions when physical VRAM is free!
     /// 3. Passes `requestor` into the 4-rung `reclaim()` ladder so `StreamTail` refills evict

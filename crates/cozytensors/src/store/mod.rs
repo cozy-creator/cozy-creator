@@ -248,9 +248,9 @@ impl ReadOnlyStore {
     /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`] without
     /// enforcing Strassen's closed [`crate::ExecLayout::validate_header`] allowlist.
     ///
-    /// Intended for consumers with broader scheme support (such as `cozy-llm`, which handles all
-    /// `ggml.*` block types and decodable schemes like `mxfp4`, `mxfp8`, `gptq.*`, `awq.*`, and
-    /// `bnb.*` and validates per-tensor on load). Strassen weight loaders MUST continue using
+    /// Intended for consumers with broader scheme support (`ggml.*` block types and decodable
+    /// schemes like `mxfp4`, `mxfp8`, `gptq.*`, `awq.*`, and `bnb.*`) that validate per-tensor on
+    /// load. Strassen weight loaders MUST continue using
     /// [`Self::checkpoint`] / [`Self::open_canonical_checkpoint`].
     pub fn checkpoint_unvalidated(&self, header: &ObjectRef) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(&self.read_document(header)?)?;
@@ -277,8 +277,8 @@ impl ReadOnlyStore {
     }
 
     /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`] without enforcing
-    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm` and
-    /// other broader-scheme consumers).
+    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for broader-scheme
+    /// consumers).
     pub fn at_checkpoint_unvalidated(&self, tree: &ObjectRef) -> Result<Checkpoint> {
         let parsed_tree = self.tree(tree)?;
         let (_, header_ref) = parsed_tree.header()?;
@@ -305,8 +305,7 @@ impl ReadOnlyStore {
 
     /// Open a read-only [`Checkpoint`] by 64-hex-char digest (auto-detecting commit tree JSON
     /// vs CBOR `.cozytensors` header) without enforcing Strassen's closed
-    /// [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm` and other broader-scheme
-    /// consumers).
+    /// [`crate::ExecLayout::validate_header`] allowlist (for broader-scheme consumers).
     pub fn checkpoint_by_digest_unvalidated(&self, sha256: &str) -> Result<Checkpoint> {
         let path = self.blob_path(sha256)?;
         let mut file = self.open_blob(sha256)?;
@@ -344,7 +343,7 @@ impl ReadOnlyStore {
 
     /// Open a read-only in-memory checkpoint view (`header` CBOR + caller-owned small objects
     /// `own`) backed by this store without writing any files or locks and without enforcing
-    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm`).
+    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist.
     pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(header)?;
         let own_map: std::collections::BTreeMap<String, std::sync::Arc<[u8]>> = own

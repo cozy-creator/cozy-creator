@@ -1,5 +1,5 @@
 //! Safe, zero-unsafe Rust wrappers over Cozy's vendored MIT `ggml-cuda` LLM kernel subset
-//! (`cr-401` M2A, locked to `crates/llm/llama.pin` `b13235`).
+//! (`cr-401` M2A, pinned by `strassen-kernels/UPSTREAM-PINS.toml [pins.llama_cpp]`).
 //!
 //! All FFI pointer marshaling lives exclusively inside `crates/strassen/src/cuda_ffi.rs`;
 //! this module is strictly `#![forbid(unsafe_code)]` and allocates all transient scratch

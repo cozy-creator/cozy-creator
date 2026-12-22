@@ -2550,7 +2550,7 @@ impl Engine {
     }
 
     /// Deficit-sized VMM reclaim with explicit control over D2H pinned host capture (`false` skips
-    /// host copies on low-RAM containers before a `cozy-llama` load).
+    /// host copies on low-RAM containers).
     pub fn reclaim_own_vmm_weights_deficit_with_host_capture(
         &self,
         #[allow(unused_variables)] allow_host_capture: bool,
