@@ -3307,7 +3307,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                     ..GenerateOptions::default()
                 },
             ))?;
-            Ok((t2, oracle))
+            Ok::<_, AuthorError>((t2, oracle))
         })
         .unwrap();
         assert_eq!(t2_after_err.tokens, oracle_t2.tokens);
