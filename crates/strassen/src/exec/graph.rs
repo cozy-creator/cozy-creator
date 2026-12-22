@@ -423,6 +423,11 @@ pub struct WeightRef {
     pub key: String,
     pub bytes: u64,
     pub encoding: WeightEncoding,
+    /// Optional per-use adapter subset recorded from `Ops::slot_with(role, &set)` (`A11`).
+    /// `None` applies all active adapters targeting `slot`; `Some(names)` applies ONLY matching
+    /// adapters for this weight use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_subset: Option<Vec<String>>,
 }
 
 impl WeightRef {
@@ -437,6 +442,30 @@ impl WeightRef {
             key: key.into(),
             bytes,
             encoding,
+            adapter_subset: None,
+        }
+    }
+
+    /// Attach a canonicalized per-use adapter subset (`ops.slot_with`) to this weight reference.
+    pub fn with_adapter_subset(mut self, subset: Option<Vec<String>>) -> Self {
+        self.adapter_subset = subset.map(|mut names| {
+            names.sort();
+            names.dedup();
+            names
+        });
+        self
+    }
+
+    /// Canonical `(slot, scoped_key)` cache identity distinguishing full-slot weight uses
+    /// (`adapter_subset == None`) from subset-scoped `ops.slot_with` uses (`adapter_subset == Some`)
+    /// so both can coexist safely in one graph, pinned map, or staging slot (`A11`).
+    pub fn scoped_cache_key(&self) -> (String, String) {
+        match &self.adapter_subset {
+            None => (self.slot.clone(), self.key.clone()),
+            Some(names) => (
+                self.slot.clone(),
+                format!("{}::adapters[{}]", self.key, names.join(",")),
+            ),
         }
     }
 }
@@ -1011,6 +1040,54 @@ pub struct UlyssesAttnMeta {
     pub global_seq_kv: usize,
 }
 
+/// Segment attention visibility class carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnSegKind {
+    Causal,
+    Block,
+    Dense,
+    Isolated,
+}
+
+/// Additive attention score bias layout carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnBiasKind {
+    Key,
+    Segment,
+}
+
+/// Extended masking, dynamic `key_len`, and additive score `bias` metadata for
+/// [`OpKind::MaskedAttention`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttnExtraMeta {
+    pub q_segments: Vec<(AttnSegKind, usize)>,
+    pub k_segments: Vec<(AttnSegKind, usize)>,
+    /// Index into `node.inputs` holding the runtime valid key-length tensor (`I64` or `I32`).
+    pub key_len_input: Option<usize>,
+    /// Index into `node.inputs` holding the additive score bias tensor plus its [`AttnBiasKind`].
+    pub bias_input: Option<(usize, AttnBiasKind)>,
+}
+
+impl AttnExtraMeta {
+    /// Returns `true` when this metadata requires explicit additive masking/biasing beyond plain
+    /// dense/causal SDPA.
+    #[inline]
+    pub fn needs_mask_or_bias(&self) -> bool {
+        self.key_len_input.is_some()
+            || self.bias_input.is_some()
+            || self
+                .q_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+            || self
+                .k_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+    }
+}
+
 /// FFN activation inside [`OpKind::Moe`] (`A15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1149,6 +1226,7 @@ pub enum OpTag {
     GroupNorm,
     Linear,
     Attention,
+    MaskedAttention,
     RoPE,
     QkNormRope,
     Modulate,
@@ -1196,6 +1274,8 @@ pub enum OpTag {
     GatherRows,
     RopePos,
     KvAttention,
+    TimestepEmbedding,
+    Tap,
 }
 
 impl OpTag {
@@ -1206,6 +1286,7 @@ impl OpTag {
         Self::GroupNorm,
         Self::Linear,
         Self::Attention,
+        Self::MaskedAttention,
         Self::RoPE,
         Self::QkNormRope,
         Self::Modulate,
@@ -1253,6 +1334,8 @@ impl OpTag {
         Self::GatherRows,
         Self::RopePos,
         Self::KvAttention,
+        Self::TimestepEmbedding,
+        Self::Tap,
     ];
 
     #[inline]
@@ -1263,6 +1346,7 @@ impl OpTag {
             Self::GroupNorm => "group_norm",
             Self::Linear => "linear",
             Self::Attention => "attention",
+            Self::MaskedAttention => "masked_attention",
             Self::RoPE => "rope",
             Self::QkNormRope => "qk_norm_rope",
             Self::Modulate => "modulate",
@@ -1310,6 +1394,8 @@ impl OpTag {
             Self::GatherRows => "gather_rows",
             Self::RopePos => "rope_pos",
             Self::KvAttention => "kv_attention",
+            Self::TimestepEmbedding => "timestep_embedding",
+            Self::Tap => "tap",
         }
     }
 }
@@ -1347,6 +1433,13 @@ pub enum OpKind {
         bias: Option<WeightRef>,
     },
     Attention(AttentionParams),
+    /// Attention with explicit segment masks (`Causal`/`Block`/`Dense`/`Isolated`), dynamic
+    /// runtime `key_len`, additive score `bias` (`Key`/`Segment`), or block-causal masking
+    /// (`A13` / `review-5400-delta` A3).
+    MaskedAttention {
+        params: AttentionParams,
+        extra: AttnExtraMeta,
+    },
     RoPE {
         head_dim: usize,
         interleaved: bool,
@@ -1617,6 +1710,19 @@ pub enum OpKind {
         has_prefix: bool,
         has_new_kv: bool,
     },
+    /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
+    TimestepEmbedding {
+        dim: usize,
+        scale: CanonicalF32,
+        cos_first: bool,
+        shift: CanonicalF32,
+        max_period: CanonicalF32,
+        round_input: bool,
+    },
+    /// Opt-in named activation probe for `cozy-eval` parity (`Ops::tap`).
+    Tap {
+        name: String,
+    },
 }
 
 impl OpKind {
@@ -1628,6 +1734,7 @@ impl OpKind {
             Self::GroupNorm { .. } => OpTag::GroupNorm,
             Self::Linear { .. } => OpTag::Linear,
             Self::Attention(_) => OpTag::Attention,
+            Self::MaskedAttention { .. } => OpTag::MaskedAttention,
             Self::RoPE { .. } => OpTag::RoPE,
             Self::QkNormRope { .. } => OpTag::QkNormRope,
             Self::Modulate { .. } => OpTag::Modulate,
@@ -1675,6 +1782,8 @@ impl OpKind {
             Self::GatherRows { .. } => OpTag::GatherRows,
             Self::RopePos { .. } => OpTag::RopePos,
             Self::KvAttention { .. } => OpTag::KvAttention,
+            Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
+            Self::Tap { .. } => OpTag::Tap,
         }
     }
 
@@ -1705,6 +1814,7 @@ impl OpKind {
                 .map(|e| &e.up_proj)
                 .or(Some(router_weight)),
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
@@ -1739,7 +1849,9 @@ impl OpKind {
             | Self::GatherSequence { .. }
             | Self::GatherRows { .. }
             | Self::RopePos { .. }
-            | Self::KvAttention { .. } => None,
+            | Self::KvAttention { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => None,
         }
     }
 
@@ -1831,6 +1943,7 @@ impl OpKind {
                 }
             }
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
@@ -1865,7 +1978,9 @@ impl OpKind {
             | Self::GatherSequence { .. }
             | Self::GatherRows { .. }
             | Self::RopePos { .. }
-            | Self::KvAttention { .. } => {}
+            | Self::KvAttention { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => {}
         }
         out
     }
@@ -1895,9 +2010,12 @@ impl OpKind {
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
             | Self::L2NormalizeRows { .. }
-            | Self::Moe { .. } => true,
+            | Self::Moe { .. }
+            | Self::Tap { .. } => true,
             Self::GroupNorm { .. }
             | Self::Attention(_)
+            | Self::MaskedAttention { .. }
+            | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
             | Self::Reshape { .. }
@@ -2106,6 +2224,13 @@ impl CanonicalHasher {
         self.write_str(&w.key);
         self.write_u64(w.bytes);
         self.write_str(w.encoding.as_str());
+        if let Some(ref subset) = w.adapter_subset {
+            self.write_u8(1);
+            self.write_usize(subset.len());
+            for name in subset {
+                self.write_str(name);
+            }
+        }
     }
 
     fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
@@ -2184,6 +2309,65 @@ impl CanonicalHasher {
                     Some(s) => {
                         self.write_u8(1);
                         self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+            }
+            OpKind::MaskedAttention { params: p, extra } => {
+                self.write_usize(p.heads);
+                self.write_usize(p.kv_heads);
+                self.write_usize(p.head_dim);
+                match p.mask {
+                    AttentionMask::Dense => self.write_u8(1),
+                    AttentionMask::Causal => self.write_u8(2),
+                    AttentionMask::BlockSparse { block_size } => {
+                        self.write_u8(3);
+                        self.write_usize(block_size);
+                    }
+                    AttentionMask::RowBias => self.write_u8(4),
+                }
+                match p.scale {
+                    Some(s) => {
+                        self.write_u8(1);
+                        self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+                self.write_usize(extra.q_segments.len());
+                for &(k, len) in &extra.q_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                self.write_usize(extra.k_segments.len());
+                for &(k, len) in &extra.k_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                match extra.key_len_input {
+                    Some(idx) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                    }
+                    None => self.write_u8(0),
+                }
+                match extra.bias_input {
+                    Some((idx, kind)) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                        self.write_u8(match kind {
+                            AttnBiasKind::Key => 1,
+                            AttnBiasKind::Segment => 2,
+                        });
                     }
                     None => self.write_u8(0),
                 }
@@ -2631,6 +2815,24 @@ impl CanonicalHasher {
                 self.write_u8(u8::from(*has_prefix));
                 self.write_u8(u8::from(*has_new_kv));
             }
+            OpKind::TimestepEmbedding {
+                dim,
+                scale,
+                cos_first,
+                shift,
+                max_period,
+                round_input,
+            } => {
+                self.write_usize(*dim);
+                self.write_u32(scale.to_bits());
+                self.write_u8(u8::from(*cos_first));
+                self.write_u32(shift.to_bits());
+                self.write_u32(max_period.to_bits());
+                self.write_u8(u8::from(*round_input));
+            }
+            OpKind::Tap { name } => {
+                self.write_str(name);
+            }
         }
     }
 
@@ -2685,11 +2887,15 @@ impl OpGraph {
         Ok(cloned)
     }
 
-    /// Returns `true` when any [`OpKind::Attention`] node opts into Ulysses sequence parallelism.
+    /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
     pub fn has_sequence_parallel_attention(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|n| n.sequence_parallel && matches!(n.op, OpKind::Attention(_)))
+        self.nodes.iter().any(|n| {
+            n.sequence_parallel
+                && matches!(
+                    n.op,
+                    OpKind::Attention(_) | OpKind::MaskedAttention { .. }
+                )
+        })
     }
 
     /// Returns `true` when the graph contains any sequence-partitioning op (`ShardSequence` /
@@ -3124,18 +3330,14 @@ impl GraphBuilder {
             let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
             if let Some(open) = self.open_blocks.last_mut() {
                 for w in weights {
-                    open.weights
-                        .entry((w.slot.clone(), w.key.clone()))
-                        .or_insert(w);
+                    open.weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
                 if !op.is_stripeable() {
                     open.is_stripeable = false;
                 }
             } else {
                 for w in weights {
-                    self.pinned_weights
-                        .entry((w.slot.clone(), w.key.clone()))
-                        .or_insert(w);
+                    self.pinned_weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
             }
         }
@@ -3455,7 +3657,7 @@ impl GraphBuilder {
             .nodes
             .iter()
             .filter_map(|n| match &n.op {
-                OpKind::WeightH2D { weight, .. } => Some((weight.slot.clone(), weight.key.clone())),
+                OpKind::WeightH2D { weight, .. } => Some(weight.scoped_cache_key()),
                 _ => None,
             })
             .collect();

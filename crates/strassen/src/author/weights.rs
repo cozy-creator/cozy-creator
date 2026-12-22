@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component as PathComponent, Path, PathBuf};
+#[cfg(feature = "cuda")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -23,7 +25,12 @@ use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, 
 use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
 use crate::exec::adapter_cache::{
     BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker,
-    bake_dense_weight_bytes, compute_adapter_stack_digest, next_source_instance_id,
+    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
+    next_source_instance_id,
+};
+#[cfg(feature = "cuda")]
+use crate::exec::adapter_cache::{
+    CudaBakeScratchReq, PreallocatedCudaBakeScratch, bake_weight_bytes_with_cuda_scratch,
 };
 use crate::exec::cuda_backend::WeightByteSource;
 use crate::exec::executor::ExecError;
@@ -374,8 +381,9 @@ const fn avalanche64(mut h: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Apply active `loras` deltas to dense base weight bytes in `f64` (`W + (alpha/rank)*s * B@A`
-/// plus exact DoRA row magnitudes `m_j * row_j / ||row_j||_2`). Refuses quantized encodings loudly.
+/// Apply active `loras` deltas to dense (`Bf16`/`F16`/`F32`) or canonical `int8.convrot` base
+/// weight bytes (`W + (alpha/rank)*s * B@A` plus exact DoRA row magnitudes `m_j * row_j / ||row_j||_2`).
+/// Refuses unsupported quantized encodings loudly.
 pub fn apply_adapter_overlay_bytes(
     module_key: &str,
     base_bytes: &[u8],
@@ -386,6 +394,23 @@ pub fn apply_adapter_overlay_bytes(
     if deltas.is_empty() {
         return Ok(base_bytes.to_vec());
     }
+    let (out_f, in_f) = (deltas[0].out_features, deltas[0].in_features);
+    if encoding == WeightEncoding::Int8 {
+        if !is_lora_bakeable_encoding(encoding, Some(&[out_f, in_f]), base_bytes.len() as u64) {
+            return Err(AuthorError::InvalidOp {
+                op: format!("adapter_overlay({module_key})"),
+                detail: format!(
+                    "int8.convrot LoRA overlay requires in_features % {INT8_ROTATION} == 0 and canonical packed byte length (got [{out_f}, {in_f}], {} B)",
+                    base_bytes.len()
+                ),
+            });
+        }
+        return bake_int8_convrot_weight_bytes(
+            loras, module_key, base_bytes, out_f, in_f, None, None,
+        )
+        .map(|(b, _)| b)
+        .map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -394,7 +419,6 @@ pub fn apply_adapter_overlay_bytes(
             ),
         });
     }
-    let (out_f, in_f) = (deltas[0].out_features, deltas[0].in_features);
     match encoding {
         WeightEncoding::Bf16 => Ok(loras.bake_bf16_weight(module_key, base_bytes, out_f, in_f)?),
         WeightEncoding::F16 => Ok(loras.bake_fp16_weight(module_key, base_bytes, out_f, in_f)?),
@@ -420,6 +444,70 @@ const fn is_dense_encoding(e: WeightEncoding) -> bool {
         e,
         WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32
     )
+}
+
+fn is_lora_bakeable_encoding(
+    encoding: WeightEncoding,
+    shape: Option<&[usize]>,
+    bytes: u64,
+) -> bool {
+    if is_dense_encoding(encoding) {
+        return true;
+    }
+    if encoding == WeightEncoding::Int8
+        && let Some(&[n, k]) = shape
+        && n > 0
+        && k > 0
+        && k.is_multiple_of(INT8_ROTATION as usize)
+        && let Some(layout) = WeightEncoding::Int8.quant_layout(&[n, k])
+    {
+        return layout.bytes == bytes;
+    }
+    false
+}
+
+/// Filter `adapters` down to an optional `ops.slot_with(role, &set)` subset (`A11`).
+///
+/// Matches BOTH overlay registration names (e.g. `push_adapter("a", ...)`) AND individual
+/// [`crate::v1::adapter::LoraAdapter::name`] entries inside a combined [`LoraSet`].
+fn filter_adapters_for_subset(
+    adapters: &[(String, AdapterOverlay)],
+    subset: Option<&[String]>,
+) -> Vec<(String, AdapterOverlay)> {
+    let Some(subset) = subset else {
+        return adapters.to_vec();
+    };
+    if subset.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (overlay_name, ov) in adapters {
+        if subset.iter().any(|s| s == overlay_name) {
+            out.push((overlay_name.clone(), ov.clone()));
+            continue;
+        }
+        let matching: Vec<_> = ov
+            .loras
+            .adapters()
+            .iter()
+            .filter(|a| subset.iter().any(|s| s == &a.name))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            let mut filtered_set = LoraSet::empty();
+            for ad in matching {
+                filtered_set = filtered_set.with_adapter(ad);
+            }
+            out.push((
+                overlay_name.clone(),
+                AdapterOverlay {
+                    loras: Arc::new(filtered_set),
+                    slot: ov.slot.clone(),
+                },
+            ));
+        }
+    }
+    out
 }
 
 fn dtype_to_encoding(dt: DType) -> AuthorResult<WeightEncoding> {
@@ -470,6 +558,14 @@ struct WeightEntry {
     encoded_meta: Option<EncodedWeightMeta>,
 }
 
+#[derive(Clone)]
+struct PreparedStreamingWindow {
+    rev: u64,
+    epoch: u64,
+    digest_256: [u8; 32],
+    allowed: BTreeSet<(String, String, Option<Vec<String>>)>,
+}
+
 struct StoreState {
     slots: BTreeSet<String>,
     entries: BTreeMap<(String, String), WeightEntry>,
@@ -477,6 +573,10 @@ struct StoreState {
     adapters: Vec<(String, AdapterOverlay)>,
     adapter_digest_256: [u8; 32],
     baked_cache: Arc<BakedWeightCache>,
+    prepared_streaming_window: Option<PreparedStreamingWindow>,
+    // Drop-order invariant (`#5369`): CUDA scratch DeviceBufs MUST drop BEFORE `bake_engine`.
+    #[cfg(feature = "cuda")]
+    cuda_bake_scratch: Arc<Mutex<PreallocatedCudaBakeScratch>>,
     bake_engine: Option<Arc<Engine>>,
 }
 
@@ -489,6 +589,9 @@ impl Default for StoreState {
             adapters: Vec::new(),
             adapter_digest_256: [0u8; 32],
             baked_cache: Arc::new(BakedWeightCache::default()),
+            prepared_streaming_window: None,
+            #[cfg(feature = "cuda")]
+            cuda_bake_scratch: Arc::new(Mutex::new(PreallocatedCudaBakeScratch::default())),
             bake_engine: None,
         }
     }
@@ -554,7 +657,11 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
         if deltas.is_empty() {
             continue;
         }
-        if !is_dense_encoding(entry.meta.encoding) {
+        if !is_lora_bakeable_encoding(
+            entry.meta.encoding,
+            entry.meta.shape.as_deref(),
+            entry.meta.bytes,
+        ) {
             return Err(AuthorError::Exec(ExecError::Unsupported {
                 context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
                 detail: format!(
@@ -568,6 +675,21 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
                 detail: format!(
                     "CUDA GPU DoRA baking for '{slot}:{key}' is unsupported before Ready"
+                ),
+            }));
+        }
+        #[cfg(feature = "cuda")]
+        if is_cuda_bake
+            && entry.meta.encoding == WeightEncoding::Int8
+            && let Some(eng) = st.bake_engine.as_deref()
+            && eng
+                .cuda_inner()
+                .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot())
+        {
+            return Err(AuthorError::Exec(ExecError::Unsupported {
+                context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                detail: format!(
+                    "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
                 ),
             }));
         }
@@ -1109,30 +1231,82 @@ impl CheckpointWeightStore {
     }
 
     pub fn set_adapter_stack(&self, stack: Vec<(String, AdapterOverlay)>) -> AuthorResult<u64> {
-        let (digest, cache, has_active) = {
+        let (prev_adapters, prev_digest, prev_digest_256, prev_window, digest, cache, has_active) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let active: Vec<(String, AdapterOverlay)> =
                 stack.into_iter().filter(|(_, ov)| !ov.is_empty()).collect();
             for (_, ov) in &active {
                 validate_overlay(&st, ov)?;
             }
+            let prev_adapters = st.adapters.clone();
+            let prev_digest = self.adapter_digest.load(Ordering::Acquire);
+            let prev_digest_256 = st.adapter_digest_256;
+            let prev_window = st.prepared_streaming_window.clone();
             let digest = stack_digest(&active);
             let digest_256 = stack_digest_256(&active);
-            let epoch = self
-                .lora_epoch
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
-            let rev = self.revision.load(Ordering::Acquire);
+            self.lora_epoch.fetch_add(1, Ordering::AcqRel);
             st.adapters = active;
             st.adapter_digest_256 = digest_256;
+            st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
-            cache.retain_source_epoch(self.source_id, rev, epoch, digest_256);
-            (digest, cache, !st.adapters.is_empty())
+            (
+                prev_adapters,
+                prev_digest,
+                prev_digest_256,
+                prev_window,
+                digest,
+                cache,
+                !st.adapters.is_empty(),
+            )
         };
         if has_active {
-            self.prebake_all_if_fit()?;
+            if let Err(err) = self.prebake_all_if_fit() {
+                // A8: atomic rollback so a failed switch never leaves broken adapters active.
+                let restore_active = {
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    let rollback_epoch = self
+                        .lora_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    let rev = self.revision.load(Ordering::Acquire);
+                    st.adapters = prev_adapters;
+                    st.adapter_digest_256 = prev_digest_256;
+                    st.prepared_streaming_window = prev_window;
+                    #[cfg(feature = "cuda")]
+                    st.cuda_bake_scratch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.adapter_digest.store(prev_digest, Ordering::Release);
+                    cache.retain_source_epoch(self.source_id, rev, rollback_epoch, prev_digest_256);
+                    !st.adapters.is_empty()
+                };
+                if restore_active {
+                    let _ = self.prebake_all_if_fit();
+                } else {
+                    cache.invalidate_source(self.source_id);
+                }
+                return Err(err);
+            }
+            let (rev, epoch, digest_256) = {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    self.revision.load(Ordering::Acquire),
+                    self.lora_epoch.load(Ordering::Acquire),
+                    st.adapter_digest_256,
+                )
+            };
+            cache.retain_source_epoch(self.source_id, rev, epoch, digest_256);
         } else {
+            #[cfg(feature = "cuda")]
+            {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                st.cuda_bake_scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
             cache.invalidate_source(self.source_id);
         }
         Ok(digest)
@@ -1144,9 +1318,13 @@ impl CheckpointWeightStore {
         overlay: impl Into<AdapterOverlay>,
     ) -> AuthorResult<u64> {
         let (name, ov) = (name.into(), overlay.into());
-        let (digest, cache, has_active) = {
+        let (prev_adapters, prev_digest, prev_digest_256, prev_window, digest, cache, has_active) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             validate_overlay(&st, &ov)?;
+            let prev_adapters = st.adapters.clone();
+            let prev_digest = self.adapter_digest.load(Ordering::Acquire);
+            let prev_digest_256 = st.adapter_digest_256;
+            let prev_window = st.prepared_streaming_window.clone();
             if ov.is_empty() {
                 st.adapters.retain(|(n, _)| n != &name);
             } else if let Some(slot) = st.adapters.iter_mut().find(|(n, _)| n == &name) {
@@ -1156,20 +1334,68 @@ impl CheckpointWeightStore {
             }
             let digest = stack_digest(&st.adapters);
             let digest_256 = stack_digest_256(&st.adapters);
-            let epoch = self
-                .lora_epoch
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
-            let rev = self.revision.load(Ordering::Acquire);
+            self.lora_epoch.fetch_add(1, Ordering::AcqRel);
             st.adapter_digest_256 = digest_256;
+            st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
-            cache.retain_source_epoch(self.source_id, rev, epoch, digest_256);
-            (digest, cache, !st.adapters.is_empty())
+            (
+                prev_adapters,
+                prev_digest,
+                prev_digest_256,
+                prev_window,
+                digest,
+                cache,
+                !st.adapters.is_empty(),
+            )
         };
         if has_active {
-            self.prebake_all_if_fit()?;
+            if let Err(err) = self.prebake_all_if_fit() {
+                // A8: atomic rollback — restore previous adapters cleanly on bake failure.
+                let restore_active = {
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    let rollback_epoch = self
+                        .lora_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    let rev = self.revision.load(Ordering::Acquire);
+                    st.adapters = prev_adapters;
+                    st.adapter_digest_256 = prev_digest_256;
+                    st.prepared_streaming_window = prev_window;
+                    #[cfg(feature = "cuda")]
+                    st.cuda_bake_scratch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.adapter_digest.store(prev_digest, Ordering::Release);
+                    cache.retain_source_epoch(self.source_id, rev, rollback_epoch, prev_digest_256);
+                    !st.adapters.is_empty()
+                };
+                if restore_active {
+                    let _ = self.prebake_all_if_fit();
+                } else {
+                    cache.invalidate_source(self.source_id);
+                }
+                return Err(err);
+            }
+            let (rev, epoch, digest_256) = {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    self.revision.load(Ordering::Acquire),
+                    self.lora_epoch.load(Ordering::Acquire),
+                    st.adapter_digest_256,
+                )
+            };
+            cache.retain_source_epoch(self.source_id, rev, epoch, digest_256);
         } else {
+            #[cfg(feature = "cuda")]
+            {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                st.cuda_bake_scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
             cache.invalidate_source(self.source_id);
         }
         Ok(digest)
@@ -1188,6 +1414,7 @@ impl CheckpointWeightStore {
                 .wrapping_add(1);
             let rev = self.revision.load(Ordering::Acquire);
             st.adapter_digest_256 = digest_256;
+            st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
             cache.retain_source_epoch(self.source_id, rev, epoch, digest_256);
@@ -1201,6 +1428,14 @@ impl CheckpointWeightStore {
         if has_active {
             let _ = self.prebake_all_if_fit();
         } else {
+            #[cfg(feature = "cuda")]
+            {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                st.cuda_bake_scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
             cache.invalidate_source(self.source_id);
         }
         (removed, digest)
@@ -1222,6 +1457,12 @@ impl CheckpointWeightStore {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.adapters.clear();
             st.adapter_digest_256 = [0u8; 32];
+            st.prepared_streaming_window = None;
+            #[cfg(feature = "cuda")]
+            st.cuda_bake_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.lora_epoch.fetch_add(1, Ordering::AcqRel);
             self.adapter_digest.store(digest, Ordering::Release);
             Arc::clone(&st.baked_cache)
@@ -1231,7 +1472,7 @@ impl CheckpointWeightStore {
     }
 
     /// Attach a bounded [`BakedWeightCache`] (and optional CUDA [`Engine`] for pre-Ready GPU
-    /// dense LoRA baking via [`EngineDenseLoraGpuBaker`]).
+    /// dense / `int8.convrot` LoRA baking via [`EngineDenseLoraGpuBaker`]).
     ///
     /// Entries are strictly scoped by `(self.source_id, base_revision, slot, key, lora_epoch,
     /// adapter_digest, encoding, conversion_policy)` so distinct stores sharing one cache can
@@ -1240,6 +1481,12 @@ impl CheckpointWeightStore {
         let has_adapters = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.baked_cache = cache;
+            st.prepared_streaming_window = None;
+            #[cfg(feature = "cuda")]
+            st.cuda_bake_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             st.bake_engine = engine;
             !st.adapters.is_empty()
         };
@@ -1274,130 +1521,341 @@ impl CheckpointWeightStore {
         Ok(())
     }
 
-    /// Pre-Ready adapter baking for `keys` into `baked_cache`.
-    ///
-    /// When `require_fit` is `true` (called by `LiveExecBackend::prepare` before `Ready`),
-    /// verifies that all adapted keys in the plan fit concurrently inside `baked_cache` so
-    /// post-Ready `weight_h2d` never suffers a cache miss or GPU allocation (`cr-444` Standards #4,
-    /// `review-5400-exec` S2).
     fn bake_keys_into_cache(
         &self,
         keys: &[(String, String)],
         require_fit: bool,
     ) -> Result<(), ExecError> {
-        let (rev, epoch, digest_256, adapters, baked_cache, bake_engine, work) = {
+        let refs: Vec<WeightRef> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            keys.iter()
+                .filter_map(|(slot, key)| {
+                    st.get(slot, key).map(|e| {
+                        WeightRef::new(slot.clone(), key.clone(), e.meta.bytes, e.meta.encoding)
+                    })
+                })
+                .collect()
+        };
+        self.bake_refs_into_cache(&refs, require_fit)
+    }
+
+    /// Pre-Ready adapter baking for `weights` (honoring per-ref `ops.slot_with` subsets, `A11`,
+    /// native `int8.convrot`, and >2 GiB dynamic host cache / bounded pre-allocated streaming
+    /// window, `A9`).
+    fn bake_refs_into_cache(
+        &self,
+        weights: &[WeightRef],
+        require_fit: bool,
+    ) -> Result<(), ExecError> {
+        struct WorkItem {
+            slot: String,
+            key: String,
+            scoped_key: String,
+            subset: Option<Vec<String>>,
+            entry: WeightEntry,
+            effective_adapters: Vec<(String, AdapterOverlay)>,
+            subset_digest_256: [u8; 32],
+        }
+        struct BakePrepSnapshot {
+            rev: u64,
+            epoch: u64,
+            global_digest_256: [u8; 32],
+            baked_cache: Arc<BakedWeightCache>,
+            bake_engine: Option<Arc<Engine>>,
+            #[cfg(feature = "cuda")]
+            cuda_scratch: Arc<Mutex<PreallocatedCudaBakeScratch>>,
+            work: Vec<WorkItem>,
+            total_adapted_bytes: u64,
+            #[cfg(feature = "cuda")]
+            max_scratch_req: CudaBakeScratchReq,
+        }
+
+        let snap = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if st.adapters.is_empty() {
                 return Ok(());
             }
             let rev = self.revision.load(Ordering::Acquire);
             let epoch = self.lora_epoch.load(Ordering::Acquire);
+            let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
             let mut seen = BTreeSet::new();
             let mut work = Vec::new();
             let mut total_adapted_bytes: u64 = 0;
-            for (slot, key) in keys {
-                if !seen.insert((slot.clone(), key.clone())) {
+            #[cfg(feature = "cuda")]
+            let mut max_scratch_req = CudaBakeScratchReq::default();
+
+            for w in weights {
+                let scoped = w.scoped_cache_key();
+                if !seen.insert(scoped.clone()) {
                     continue;
                 }
-                let Some(entry) = st.get(slot, key) else {
+                let Some(entry) = st.get(&w.slot, &w.key) else {
                     continue;
                 };
-                let Some(mk) = key.strip_suffix(".weight") else {
+                let Some(mk) = w.key.strip_suffix(".weight") else {
                     continue;
                 };
-                let has_delta = st.adapters.iter().any(|(_, ov)| {
-                    !ov.is_empty()
-                        && ov.applies_to_slot(slot)
-                        && !ov.loras.deltas_for(mk).is_empty()
-                });
-                if !has_delta {
+                let effective =
+                    filter_adapters_for_subset(&st.adapters, w.adapter_subset.as_deref());
+                let matching_overlays: Vec<&AdapterOverlay> = effective
+                    .iter()
+                    .map(|(_, ov)| ov)
+                    .filter(|ov| {
+                        !ov.is_empty()
+                            && ov.applies_to_slot(&w.slot)
+                            && !ov.loras.deltas_for(mk).is_empty()
+                    })
+                    .collect();
+                if matching_overlays.is_empty() {
                     continue;
                 }
-                if !is_dense_encoding(entry.meta.encoding) {
+                if !is_lora_bakeable_encoding(
+                    entry.meta.encoding,
+                    entry.meta.shape.as_deref(),
+                    entry.meta.bytes,
+                ) {
                     return Err(ExecError::Unsupported {
-                        context: format!("prepare_adapters({slot}:{key})"),
+                        context: format!("prepare_adapters({}:{})", w.slot, w.key),
                         detail: format!(
-                            "LoRA/DoRA overlay on quantized '{slot}:{key}' ({}) is unsupported",
-                            entry.meta.encoding
+                            "LoRA/DoRA overlay on quantized '{}:{}' ({}) is unsupported",
+                            w.slot, w.key, entry.meta.encoding
                         ),
                     });
                 }
-                total_adapted_bytes = total_adapted_bytes.saturating_add(entry.meta.bytes);
-                work.push((slot.clone(), key.clone(), entry.clone()));
-            }
-            let max_bytes = st.baked_cache.max_bytes() as u64;
-            if total_adapted_bytes > max_bytes {
-                if require_fit {
-                    return Err(ExecError::OutOfMemory {
-                        location: "CheckpointWeightStore::prepare_adapters_for_keys".to_owned(),
-                        requested_bytes: total_adapted_bytes,
-                        available_bytes: max_bytes,
-                    });
+                for ov in &matching_overlays {
+                    let deltas = ov.loras.deltas_for(mk);
+                    if is_cuda_bake && deltas.iter().any(|d| d.dora_magnitude.is_some()) {
+                        return Err(ExecError::Unsupported {
+                            context: format!("prepare_adapters({}:{})", w.slot, w.key),
+                            detail: format!(
+                                "CUDA GPU DoRA baking for '{}:{}' is unsupported before Ready",
+                                w.slot, w.key
+                            ),
+                        });
+                    }
+                    #[cfg(feature = "cuda")]
+                    if is_cuda_bake {
+                        let out_f = deltas[0].out_features;
+                        let in_f = deltas[0].in_features;
+                        let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+                        let up_b = out_f.saturating_mul(total_rank).saturating_mul(4);
+                        let down_b = total_rank.saturating_mul(in_f).saturating_mul(4);
+                        max_scratch_req.up_bytes = max_scratch_req.up_bytes.max(up_b);
+                        max_scratch_req.down_bytes = max_scratch_req.down_bytes.max(down_b);
+                        match entry.meta.encoding {
+                            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
+                                let f32_b = out_f.saturating_mul(in_f).saturating_mul(4);
+                                max_scratch_req.f32_bytes = max_scratch_req.f32_bytes.max(f32_b);
+                                if entry.meta.encoding != WeightEncoding::F32 {
+                                    let raw_b = out_f.saturating_mul(in_f).saturating_mul(2);
+                                    max_scratch_req.raw_bytes =
+                                        max_scratch_req.raw_bytes.max(raw_b);
+                                }
+                            }
+                            WeightEncoding::Int8 => {
+                                let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
+                                max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
+                                max_scratch_req.dst_packed_bytes =
+                                    max_scratch_req.dst_packed_bytes.max(packed_b);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                // Opportunistic whole-store pre-bake skips when full store exceeds cache cap;
-                // `prepare_adapters_for_keys` will bake the exact plan subset before Ready.
-                return Ok(());
+                let subset_digest_256 = if w.adapter_subset.is_none() {
+                    st.adapter_digest_256
+                } else {
+                    stack_digest_256(&effective)
+                };
+                total_adapted_bytes = total_adapted_bytes.saturating_add(entry.meta.bytes);
+                work.push(WorkItem {
+                    slot: w.slot.clone(),
+                    key: w.key.clone(),
+                    scoped_key: scoped.1,
+                    subset: w.adapter_subset.clone(),
+                    entry: entry.clone(),
+                    effective_adapters: effective,
+                    subset_digest_256,
+                });
             }
-            (
+            BakePrepSnapshot {
                 rev,
                 epoch,
-                st.adapter_digest_256,
-                st.adapters.clone(),
-                Arc::clone(&st.baked_cache),
-                st.bake_engine.clone(),
+                global_digest_256: st.adapter_digest_256,
+                baked_cache: Arc::clone(&st.baked_cache),
+                bake_engine: st.bake_engine.clone(),
+                #[cfg(feature = "cuda")]
+                cuda_scratch: Arc::clone(&st.cuda_bake_scratch),
                 work,
-            )
+                total_adapted_bytes,
+                #[cfg(feature = "cuda")]
+                max_scratch_req,
+            }
         };
 
-        for (slot, key, entry) in work {
-            let mk = key.strip_suffix(".weight").expect("filtered above");
-            let ctx = format!("{slot}:{key}");
+        if snap.work.is_empty() {
+            return Ok(());
+        }
+
+        // A9: First allow dynamic host-RAM-bounded cache growth for >2 GiB dense/int8 LoRA plans.
+        let mut streaming_window_mode = false;
+        let max_bytes = snap.baked_cache.max_bytes() as u64;
+        if snap.total_adapted_bytes > max_bytes {
+            let need_usize = usize::try_from(snap.total_adapted_bytes).unwrap_or(usize::MAX);
+            if !snap.baked_cache.try_grow_for_plan(need_usize) {
+                if !require_fit {
+                    // Opportunistic whole-store pre-bake defers to plan-scoped prepare_adapters_for_refs.
+                    return Ok(());
+                }
+                streaming_window_mode = true;
+            }
+        }
+
+        // When using bounded streaming-window mode on CUDA, pre-allocate single-layer GPU bake
+        // scratch strictly BEFORE Ready so post-Ready loads perform ZERO GPU allocations (`A9`).
+        #[cfg(feature = "cuda")]
+        if streaming_window_mode
+            && let Some(eng) = snap.bake_engine.as_deref()
+            && eng.is_cuda()
+        {
+            let mut sc = snap.cuda_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            sc.ensure_capacity(eng, snap.max_scratch_req)?;
+        }
+
+        let effective_max_bytes = snap.baked_cache.max_bytes() as u64;
+        let mut prebaked_bytes: u64 = 0;
+        let mut prepared_allowed = BTreeSet::new();
+        let scratch_ref = BakeScratchRef {
+            #[cfg(feature = "cuda")]
+            cuda_scratch: streaming_window_mode.then_some(&snap.cuda_scratch),
+            #[cfg(not(feature = "cuda"))]
+            _phantom: std::marker::PhantomData,
+        };
+        for item in snap.work {
+            prepared_allowed.insert((item.slot.clone(), item.key.clone(), item.subset.clone()));
+            if streaming_window_mode
+                && prebaked_bytes.saturating_add(item.entry.meta.bytes) > effective_max_bytes
+            {
+                // Bounded streaming window: leave tail entries uncached until requested in stream
+                // order, where they bake via pre-allocated scratch with 0 post-Ready GPU allocs.
+                continue;
+            }
+            let mk = item.key.strip_suffix(".weight").expect("filtered above");
+            let ctx = format!("{}:{}", item.slot, item.key);
             let bkey = BakedWeightKey::new(
                 self.source_id,
-                rev,
-                slot.clone(),
-                key.clone(),
-                epoch,
-                digest_256,
-                entry.meta.encoding,
+                snap.rev,
+                item.slot.clone(),
+                item.scoped_key.clone(),
+                snap.epoch,
+                item.subset_digest_256,
+                item.entry.meta.encoding,
                 CONVERSION_POLICY_NONE,
             );
-            let _ = baked_cache.get_or_bake_checked(
+            let _ = snap.baked_cache.get_or_bake_checked(
                 bkey,
-                || self.revision() == rev && self.lora_epoch() == epoch,
+                || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
                 || {
-                    let mut bytes = load_raw_entry(&entry, &ctx)?;
-                    let mut any_gpu = false;
-                    for (_, ov) in &adapters {
-                        if ov.is_empty() || !ov.applies_to_slot(&slot) {
-                            continue;
-                        }
-                        let deltas = ov.loras.deltas_for(mk);
-                        if deltas.is_empty() {
-                            continue;
-                        }
-                        let spec = DenseWeightSpec::new(
-                            entry.meta.encoding,
-                            deltas[0].out_features,
-                            deltas[0].in_features,
-                        );
-                        let (next, used_gpu) = bake_dense_weight_bytes(
-                            &ov.loras,
-                            mk,
-                            &bytes,
-                            spec,
-                            bake_engine.as_deref(),
-                            Some(&EngineDenseLoraGpuBaker),
-                        )?;
-                        bytes = next;
-                        any_gpu |= used_gpu;
-                    }
-                    Ok((bytes, any_gpu))
+                    bake_entry_with_adapters(
+                        &item.entry,
+                        &item.slot,
+                        mk,
+                        &ctx,
+                        &item.effective_adapters,
+                        snap.bake_engine.as_deref(),
+                        scratch_ref,
+                    )
                 },
             )?;
+            prebaked_bytes = prebaked_bytes.saturating_add(item.entry.meta.bytes);
+        }
+
+        if require_fit {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if streaming_window_mode {
+                st.prepared_streaming_window = Some(PreparedStreamingWindow {
+                    rev: snap.rev,
+                    epoch: snap.epoch,
+                    digest_256: snap.global_digest_256,
+                    allowed: prepared_allowed,
+                });
+            } else {
+                st.prepared_streaming_window = None;
+            }
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct BakeScratchRef<'a> {
+    #[cfg(feature = "cuda")]
+    cuda_scratch: Option<&'a Arc<Mutex<PreallocatedCudaBakeScratch>>>,
+    #[cfg(not(feature = "cuda"))]
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+fn bake_entry_with_adapters(
+    entry: &WeightEntry,
+    slot: &str,
+    mk: &str,
+    ctx: &str,
+    adapters: &[(String, AdapterOverlay)],
+    bake_engine: Option<&Engine>,
+    scratch_ref: BakeScratchRef<'_>,
+) -> Result<(Vec<u8>, bool), ExecError> {
+    let mut bytes = load_raw_entry(entry, ctx)?;
+    let mut any_gpu = false;
+    for (_, ov) in adapters {
+        if ov.is_empty() || !ov.applies_to_slot(slot) {
+            continue;
+        }
+        let deltas = ov.loras.deltas_for(mk);
+        if deltas.is_empty() {
+            continue;
+        }
+        let spec = DenseWeightSpec::new(
+            entry.meta.encoding,
+            deltas[0].out_features,
+            deltas[0].in_features,
+        );
+        #[cfg(feature = "cuda")]
+        let (next, used_gpu) = if let Some(sc_arc) = scratch_ref.cuda_scratch {
+            let sc = sc_arc.lock().unwrap_or_else(|e| e.into_inner());
+            bake_weight_bytes_with_cuda_scratch(
+                &ov.loras,
+                mk,
+                &bytes,
+                spec,
+                bake_engine,
+                Some(&sc),
+            )?
+        } else {
+            bake_weight_bytes(
+                &ov.loras,
+                mk,
+                &bytes,
+                spec,
+                bake_engine,
+                Some(&EngineDenseLoraGpuBaker),
+            )?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (next, used_gpu) = {
+            let _ = scratch_ref;
+            bake_weight_bytes(
+                &ov.loras,
+                mk,
+                &bytes,
+                spec,
+                bake_engine,
+                Some(&EngineDenseLoraGpuBaker),
+            )?
+        };
+        bytes = next;
+        any_gpu |= used_gpu;
+    }
+    Ok((bytes, any_gpu))
 }
 
 impl WeightResolver for CheckpointWeightStore {
@@ -1447,6 +1905,10 @@ impl WeightByteSource for CheckpointWeightStore {
         self.bake_keys_into_cache(keys, true)
     }
 
+    fn prepare_adapters_for_refs(&self, weights: &[WeightRef]) -> Result<(), ExecError> {
+        self.bake_refs_into_cache(weights, true)
+    }
+
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
         matches!(
             encoding,
@@ -1455,7 +1917,41 @@ impl WeightByteSource for CheckpointWeightStore {
     }
 
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
-        let (entry, has_matching_delta, baked_cache, bkey) = {
+        let w = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let entry = st.get(slot, key).ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })?;
+            WeightRef::new(
+                slot.to_owned(),
+                key.to_owned(),
+                entry.meta.bytes,
+                entry.meta.encoding,
+            )
+        };
+        self.load_weight_bytes_for_ref(&w)
+    }
+
+    fn load_weight_bytes_for_ref(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
+        struct LoadWeightSnapshot {
+            rev: u64,
+            epoch: u64,
+            entry: WeightEntry,
+            effective_adapters: Vec<(String, AdapterOverlay)>,
+            has_matching_delta: bool,
+            baked_cache: Arc<BakedWeightCache>,
+            bake_engine: Option<Arc<Engine>>,
+            #[cfg(feature = "cuda")]
+            cuda_scratch: Arc<Mutex<PreallocatedCudaBakeScratch>>,
+            bkey: Option<BakedWeightKey>,
+            is_prepared_streaming: bool,
+        }
+
+        let slot = weight.slot.as_str();
+        let key = weight.key.as_str();
+        let scoped_key = weight.scoped_cache_key().1;
+        let snap = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let entry = st
                 .get(slot, key)
@@ -1464,44 +1960,105 @@ impl WeightByteSource for CheckpointWeightStore {
                     slot: slot.to_owned(),
                     key: key.to_owned(),
                 })?;
+            let rev = self.revision.load(Ordering::Acquire);
+            let epoch = self.lora_epoch.load(Ordering::Acquire);
+            let effective_adapters =
+                filter_adapters_for_subset(&st.adapters, weight.adapter_subset.as_deref());
             let module_key = key.strip_suffix(".weight");
             let has_matching_delta = module_key.is_some_and(|mk| {
-                st.adapters.iter().any(|(_, ov)| {
+                effective_adapters.iter().any(|(_, ov)| {
                     !ov.is_empty()
                         && ov.applies_to_slot(slot)
                         && !ov.loras.deltas_for(mk).is_empty()
                 })
             });
+            let subset_digest_256 = if weight.adapter_subset.is_none() {
+                st.adapter_digest_256
+            } else {
+                stack_digest_256(&effective_adapters)
+            };
             let bkey = if has_matching_delta {
                 Some(BakedWeightKey::new(
                     self.source_id,
-                    self.revision.load(Ordering::Acquire),
+                    rev,
                     slot,
-                    key,
-                    self.lora_epoch.load(Ordering::Acquire),
-                    st.adapter_digest_256,
+                    scoped_key,
+                    epoch,
+                    subset_digest_256,
                     entry.meta.encoding,
                     CONVERSION_POLICY_NONE,
                 ))
             } else {
                 None
             };
-            (entry, has_matching_delta, Arc::clone(&st.baked_cache), bkey)
+            let is_prepared_streaming = st.prepared_streaming_window.as_ref().is_some_and(|win| {
+                win.rev == rev
+                    && win.epoch == epoch
+                    && win.digest_256 == st.adapter_digest_256
+                    && win.allowed.contains(&(
+                        slot.to_owned(),
+                        key.to_owned(),
+                        weight.adapter_subset.clone(),
+                    ))
+            });
+            LoadWeightSnapshot {
+                rev,
+                epoch,
+                entry,
+                effective_adapters,
+                has_matching_delta,
+                baked_cache: Arc::clone(&st.baked_cache),
+                bake_engine: st.bake_engine.clone(),
+                #[cfg(feature = "cuda")]
+                cuda_scratch: Arc::clone(&st.cuda_bake_scratch),
+                bkey,
+                is_prepared_streaming,
+            }
         };
 
         let ctx = format!("{slot}:{key}");
-        if !has_matching_delta {
-            return load_raw_entry(&entry, &ctx);
+        if !snap.has_matching_delta {
+            return load_raw_entry(&snap.entry, &ctx);
         }
 
-        // Production loads NEVER run GPU bake or host-side dense LoRA merging mid-stream:
-        // adapted weights must have been baked before Ready into `baked_cache` (`review-5400-exec` S2).
-        let bkey = bkey.expect("present when has_matching_delta");
-        let arc = baked_cache.get(&bkey).ok_or_else(|| ExecError::Unsupported {
+        let bkey = snap.bkey.expect("present when has_matching_delta");
+        if let Some(arc) = snap.baked_cache.get(&bkey) {
+            return Ok((*arc).clone());
+        }
+
+        // A9: If this adapted weight was validated and pre-budgeted in a bounded streaming window
+        // before Ready (with pre-allocated CUDA bake scratch on GPU), bake into the bounded cache
+        // on demand with ZERO post-Ready GPU allocations. Unprepared cold keys are STILL refused.
+        if snap.is_prepared_streaming {
+            let mk = key.strip_suffix(".weight").expect("has_matching_delta");
+            let scratch_ref = BakeScratchRef {
+                #[cfg(feature = "cuda")]
+                cuda_scratch: Some(&snap.cuda_scratch),
+                #[cfg(not(feature = "cuda"))]
+                _phantom: std::marker::PhantomData,
+            };
+            let arc = snap.baked_cache.get_or_bake_checked(
+                bkey,
+                || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
+                || {
+                    bake_entry_with_adapters(
+                        &snap.entry,
+                        slot,
+                        mk,
+                        &ctx,
+                        &snap.effective_adapters,
+                        snap.bake_engine.as_deref(),
+                        scratch_ref,
+                    )
+                },
+            )?;
+            return Ok((*arc).clone());
+        }
+
+        Err(ExecError::Unsupported {
             context: format!("CheckpointWeightStore::load_weight_bytes({ctx})"),
-            detail: "adapted weight was not pre-baked before Ready (call prepare_adapters_for_keys before Ready or increase BakedWeightCache budget)".to_owned(),
-        })?;
-        Ok((*arc).clone())
+            detail: "adapted weight was not pre-baked before Ready (call prepare_adapters_for_refs before Ready)".to_owned(),
+        })
     }
 }
 
@@ -1846,8 +2403,15 @@ fn build_checkpoint_entry(
                 CozyDtype::F32 => WeightEncoding::F32,
                 CozyDtype::F16 => WeightEncoding::F16,
                 CozyDtype::BF16 => WeightEncoding::Bf16,
-                CozyDtype::F8_E4M3 => WeightEncoding::Fp8,
-                CozyDtype::I8 => WeightEncoding::Int8,
+                CozyDtype::F8_E4M3 | CozyDtype::F8_E5M2 | CozyDtype::I8 => {
+                    return Err(AuthorError::InvalidOp {
+                        op: format!("CheckpointWeightStore::mount('{}')", t.key),
+                        detail: format!(
+                            "unencoded plain {} tensor '{}' lacks canonical packed quantization scales (use int8.convrot, fp8.rowwise, or nvfp4)",
+                            t.dtype, t.key
+                        ),
+                    });
+                }
                 _ => return Ok(None),
             };
             let source = EntrySource::RawLocation {
@@ -2349,39 +2913,374 @@ mod tests {
     }
 
     #[test]
-    fn unprepared_cold_cache_miss_fails_loudly_instead_of_baking_on_load() {
+    fn unprepared_cold_cache_miss_fails_loudly_and_prepared_overflow_streams_bounded() {
+        // A9: Prepared plans exceeding the fixed host cache cap stream cleanly through the
+        // bounded pre-validated window without exhausting the ladder, while any UNPREPARED cold
+        // key STILL fails loudly with `ExecError::Unsupported`!
         let tiny = Arc::new(BakedWeightCache::new(4)); // fits only 1x1 F32
         let src = CheckpointWeightStore::new();
         src.insert_f32("model", "a.weight", [1, 1], &[10.0])
             .unwrap();
         src.insert_f32("model", "b.weight", [1, 1], &[20.0])
             .unwrap();
+        src.insert_f32("model", "c.weight", [1, 1], &[30.0])
+            .unwrap();
         src.attach_baked_cache(Arc::clone(&tiny), None);
         let fmt = LoraFormat::StandardLora;
         let da = LoraLayerDelta::new("a", 1, 1, 1, 1.0, vec![1.0], vec![1.0], None, fmt).unwrap();
         let db = LoraLayerDelta::new("b", 1, 1, 1, 1.0, vec![1.0], vec![1.0], None, fmt).unwrap();
+        let dc = LoraLayerDelta::new("c", 1, 1, 1, 1.0, vec![1.0], vec![1.0], None, fmt).unwrap();
         let loras = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
             "plus_one",
             fmt,
             1.0,
-            vec![da, db],
+            vec![da, db, dc],
         )));
         src.set_adapters(loras).unwrap();
 
-        // Requiring both keys simultaneously exceeds the 4 B cache cap -> refused BEFORE Ready!
-        let prep_both = src.prepare_adapters_for_keys(&[
+        // Preparing both `a` and `b` (8 B > 4 B fixed cap) succeeds via bounded streaming window,
+        // keeping cache resident bytes <= 4 B while still refusing unprepared key `c`.
+        src.prepare_adapters_for_keys(&[
             ("model".into(), "a.weight".into()),
             ("model".into(), "b.weight".into()),
-        ]);
-        assert!(matches!(prep_both, Err(ExecError::OutOfMemory { .. })));
-
-        // Preparing a single key succeeds, and loading an unprepared key refuses instead of baking.
-        src.prepare_adapters_for_keys(&[("model".into(), "a.weight".into())])
-            .unwrap();
+        ])
+        .expect("A9: prepared plan exceeding cache cap must stream bounded instead of OOM");
+        assert!(tiny.stats().current_bytes <= 4);
         let a_bytes = src.load_weight_bytes("model", "a.weight").unwrap();
         assert_eq!(f32::from_le_bytes(a_bytes.try_into().unwrap()), 11.0);
-        let b_err = src.load_weight_bytes("model", "b.weight").unwrap_err();
-        assert!(matches!(b_err, ExecError::Unsupported { .. }));
+        let b_bytes = src.load_weight_bytes("model", "b.weight").unwrap();
+        assert_eq!(f32::from_le_bytes(b_bytes.try_into().unwrap()), 21.0);
+        assert!(tiny.stats().current_bytes <= 4);
+        let c_err = src.load_weight_bytes("model", "c.weight").unwrap_err();
+        assert!(matches!(c_err, ExecError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn failed_adapter_switch_rolls_back_atomically_to_previous_adapter() {
+        // A8: Request 1 (valid LoRA A) -> Request 2 (failing LoRA B) -> Request 3 (LoRA A)
+        // must preserve LoRA A cleanly without leaving partial/broken adapter state active.
+        let src = CheckpointWeightStore::new();
+        src.insert_f32("model", "proj.weight", [2, 2], &[1.0, 2.0, 3.0, 4.0])
+            .unwrap();
+        let fmt = LoraFormat::StandardLora;
+        let da = LoraLayerDelta::new(
+            "proj",
+            2,
+            2,
+            1,
+            1.0,
+            vec![1.0, 0.0],
+            vec![10.0, 0.0],
+            None,
+            fmt,
+        )
+        .unwrap();
+        let lora_a = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "a",
+            fmt,
+            1.0,
+            vec![da],
+        )));
+        let d_a = src.set_adapters(Arc::clone(&lora_a)).unwrap();
+        let out_a1 = decode_f32_slice(
+            &src.load_weight_bytes("model", "proj.weight").unwrap(),
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(out_a1, vec![11.0, 2.0, 3.0, 4.0]);
+
+        // Failing LoRA B with mismatched shape [3, 2] vs [2, 2] must fail and leave LoRA A intact.
+        let db = LoraLayerDelta::new(
+            "proj",
+            2,
+            3,
+            1,
+            1.0,
+            vec![1.0, 0.0],
+            vec![1.0, 2.0, 3.0],
+            None,
+            fmt,
+        )
+        .unwrap();
+        let lora_b = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "b",
+            fmt,
+            1.0,
+            vec![db],
+        )));
+        assert!(src.set_adapters(lora_b).is_err());
+        assert_eq!(src.adapter_digest(), d_a);
+        let out_a2 = decode_f32_slice(
+            &src.load_weight_bytes("model", "proj.weight").unwrap(),
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(out_a2, out_a1);
+    }
+
+    #[test]
+    fn adapter_subset_weight_ref_bakes_only_requested_subset_and_int8_convrot_bakes_natively() {
+        // A11: WeightRef::with_adapter_subset applies ONLY the named subset while None applies all.
+        let src = CheckpointWeightStore::new();
+        src.insert_f32("dit", "proj.weight", [1, 1], &[10.0])
+            .unwrap();
+        let fmt = LoraFormat::StandardLora;
+        let da =
+            LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![2.0], None, fmt).unwrap();
+        let db =
+            LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![5.0], None, fmt).unwrap();
+        src.push_adapter(
+            "a",
+            AdapterOverlay::from_lora_set(Arc::new(
+                LoraSet::empty().with_adapter(LoraAdapter::from_layers("a", fmt, 1.0, vec![da])),
+            ))
+            .with_slot("dit"),
+        )
+        .unwrap();
+        src.push_adapter(
+            "b",
+            AdapterOverlay::from_lora_set(Arc::new(
+                LoraSet::empty().with_adapter(LoraAdapter::from_layers("b", fmt, 1.0, vec![db])),
+            ))
+            .with_slot("dit"),
+        )
+        .unwrap();
+
+        let ref_all = WeightRef::new("dit", "proj.weight", 4, WeightEncoding::F32);
+        let ref_only_a = ref_all
+            .clone()
+            .with_adapter_subset(Some(vec!["a".to_owned()]));
+        let ref_empty = ref_all.clone().with_adapter_subset(Some(Vec::new()));
+        src.prepare_adapters_for_refs(&[ref_all.clone(), ref_only_a.clone(), ref_empty.clone()])
+            .unwrap();
+
+        let val = |w: &WeightRef| {
+            let bs = src.load_weight_bytes_for_ref(w).unwrap();
+            f32::from_le_bytes(bs.try_into().unwrap())
+        };
+        assert_eq!(val(&ref_all), 17.0, "full slot applies a(+2) + b(+5)");
+        assert_eq!(val(&ref_only_a), 12.0, "subset [a] applies only a(+2)");
+        assert_eq!(val(&ref_empty), 10.0, "empty subset returns base weight");
+
+        // A9: Canonical int8.convrot ([n=4, k=256]) bakes natively through CheckpointWeightStore.
+        let (rows, cols) = (4usize, 256usize);
+        let mut base_f32 = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                base_f32[r * cols + c] = (((r * 13 + c * 7) % 19) as f32 - 9.0) * 0.05;
+            }
+        }
+        let packed_base =
+            crate::exec::adapter_cache::encode_int8_convrot_packed(&base_f32, rows, cols).unwrap();
+        let qstore = CheckpointWeightStore::new();
+        qstore
+            .insert_bytes(
+                "dit",
+                "qproj.weight",
+                [rows, cols],
+                WeightEncoding::Int8,
+                packed_base.clone(),
+            )
+            .unwrap();
+        let down: Vec<f32> = (0..cols).map(|c| ((c % 5) as f32 - 2.0) * 0.04).collect();
+        let up: Vec<f32> = vec![0.4, -0.3, 0.2, 0.5];
+        let dq = LoraLayerDelta::new(
+            "qproj",
+            cols,
+            rows,
+            1,
+            2.0,
+            down.clone(),
+            up.clone(),
+            None,
+            fmt,
+        )
+        .unwrap();
+        qstore
+            .set_adapters(Arc::new(
+                LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+                    "q_lora",
+                    fmt,
+                    1.0,
+                    vec![dq],
+                )),
+            ))
+            .unwrap();
+        let wref_q = WeightRef::new(
+            "dit",
+            "qproj.weight",
+            packed_base.len() as u64,
+            WeightEncoding::Int8,
+        );
+        qstore.prepare_adapters_for_refs(&[wref_q.clone()]).unwrap();
+        let baked_packed = qstore.load_weight_bytes_for_ref(&wref_q).unwrap();
+        let got = crate::exec::adapter_cache::decode_int8_convrot_packed(&baked_packed, rows, cols)
+            .unwrap();
+        let base_deq =
+            crate::exec::adapter_cache::decode_int8_convrot_packed(&packed_base, rows, cols)
+                .unwrap();
+        let mut max_err = 0.0_f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let want = base_deq[r * cols + c] + 2.0 * up[r] * down[c];
+                max_err = max_err.max((got[r * cols + c] - want).abs());
+            }
+        }
+        assert!(
+            max_err < 0.03,
+            "int8.convrot LoRA via CheckpointWeightStore diverged: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_w4a8_svdq_plain_quant() {
+        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4; refuse w4a8.convrot, svdq.nvfp4,
+        // and unencoded plain F8_E4M3 / I8 tensors.
+        use tensorfs::format::{
+            ALIGN, Body as TBody, Component, Encoding, GlobalScale, Header, Location, NibbleOrder,
+            Part, ScaleLayout, Tensor as TTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let raw_chunk = vec![0u8; 64 * 1024];
+        let chunk_ref = store.put_bytes(&raw_chunk).unwrap();
+        let mk_ck = |tensors: Vec<TTensor>| -> Arc<Checkpoint> {
+            let comp = Component {
+                name: "model".into(),
+                tensors,
+                ..Default::default()
+            };
+            let hdr =
+                Header::new(vec![chunk_ref.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint(&href).unwrap())
+        };
+        let mk_part = |role: &str, dtype: CozyDtype, shape: &[u64], offset: u64| Part {
+            role: role.into(),
+            dtype: dtype.clone(),
+            shape: shape.into(),
+            chunk: 0,
+            offset,
+            length: dtype.byte_len(shape).unwrap(),
+        };
+
+        // 1. Accepted: int8.convrot (rotation_size=256), fp8.rowwise, nvfp4.
+        let p_i8_w = mk_part("weight", CozyDtype::I8, &[4, 256], 0);
+        let p_i8_s = mk_part("scale", CozyDtype::F32, &[4], ALIGN);
+        let p_fp8_w = mk_part("weight", CozyDtype::F8_E4M3, &[4, 256], 2 * ALIGN);
+        let p_fp8_s = mk_part("scale", CozyDtype::F32, &[4], 3 * ALIGN);
+        let p_fp4_w = mk_part("weight", CozyDtype::F4, &[16, 256], 4 * ALIGN);
+        let p_fp4_s = mk_part("scale", CozyDtype::F8_E4M3, &[16, 16], 5 * ALIGN);
+        let p_fp4_s2 = mk_part("scale_2", CozyDtype::F32, &[1], 6 * ALIGN);
+        let nvfp4_enc = Encoding::nvfp4(
+            GlobalScale::Multiply,
+            NibbleOrder::LowFirst,
+            ScaleLayout::RowMajor,
+        );
+        let ok_ck = mk_ck(vec![
+            TTensor {
+                key: "a.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![4, 256],
+                body: TBody::Encoded {
+                    encoding: Encoding::int8_convrot(256),
+                    parts: vec![p_i8_w, p_i8_s],
+                },
+            },
+            TTensor {
+                key: "b.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![4, 256],
+                body: TBody::Encoded {
+                    encoding: Encoding::fp8_rowwise(),
+                    parts: vec![p_fp8_w, p_fp8_s],
+                },
+            },
+            TTensor {
+                key: "c.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![16, 256],
+                body: TBody::Encoded {
+                    encoding: nvfp4_enc.clone(),
+                    parts: vec![p_fp4_w, p_fp4_s, p_fp4_s2],
+                },
+            },
+        ]);
+        let mounted = CheckpointWeightStore::from_checkpoint("model", ok_ck, "model").unwrap();
+        assert_eq!(
+            mounted.resolve("model", "a.weight").unwrap().encoding,
+            WeightEncoding::Int8
+        );
+        assert_eq!(
+            mounted.resolve("model", "b.weight").unwrap().encoding,
+            WeightEncoding::Fp8
+        );
+        assert_eq!(
+            mounted.resolve("model", "c.weight").unwrap().encoding,
+            WeightEncoding::NvFp4
+        );
+
+        // 2. Refused: w4a8.convrot, svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
+        let w4a8_ck = mk_ck(vec![TTensor {
+            key: "bad.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![4, 256],
+            body: TBody::Encoded {
+                encoding: Encoding::w4a8_convrot(256),
+                parts: vec![
+                    mk_part("weight", CozyDtype::U8, &[4, 128], 0),
+                    mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
+                    mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
+                ],
+            },
+        }]);
+        assert!(CheckpointWeightStore::from_checkpoint("model", w4a8_ck, "model").is_err());
+
+        let svdq_ck = mk_ck(vec![TTensor {
+            key: "bad.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![16, 256],
+            body: TBody::Encoded {
+                encoding: Encoding {
+                    scheme: "svdq.nvfp4".into(),
+                    params: nvfp4_enc.params,
+                },
+                parts: vec![
+                    mk_part("weight", CozyDtype::F4, &[16, 256], 0),
+                    mk_part("scale", CozyDtype::F8_E4M3, &[16, 16], ALIGN),
+                    mk_part("scale_2", CozyDtype::F32, &[1], 2 * ALIGN),
+                    mk_part("pre_quant_scale", CozyDtype::BF16, &[256], 3 * ALIGN),
+                    mk_part("lowrank_down", CozyDtype::BF16, &[16, 256], 4 * ALIGN),
+                    mk_part("lowrank_up", CozyDtype::BF16, &[16, 16], 8 * ALIGN),
+                ],
+            },
+        }]);
+        assert!(CheckpointWeightStore::from_checkpoint("model", svdq_ck, "model").is_err());
+
+        let plain_fp8_ck = mk_ck(vec![TTensor {
+            key: "bad_fp8.weight".into(),
+            dtype: CozyDtype::F8_E4M3,
+            shape: vec![4, 256],
+            body: TBody::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 1024,
+            }),
+        }]);
+        assert!(CheckpointWeightStore::from_checkpoint("model", plain_fp8_ck, "model").is_err());
+
+        let plain_i8_ck = mk_ck(vec![TTensor {
+            key: "bad_i8.weight".into(),
+            dtype: CozyDtype::I8,
+            shape: vec![4, 256],
+            body: TBody::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 1024,
+            }),
+        }]);
+        assert!(CheckpointWeightStore::from_checkpoint("model", plain_i8_ck, "model").is_err());
     }
 
     #[test]

@@ -123,7 +123,8 @@ pub struct MediaRoleSpec {
 /// Real schema-derived operation descriptor emitted by `#[entrypoint]` (`cr-444` Spec #1).
 ///
 /// Replaces `std::any::type_name` placeholders with the exact wire input schema, output kind,
-/// media roles, defaults, multi-GPU rank restrictions, prompt enhancer operation, and schema hash.
+/// media roles, defaults, multi-GPU rank restrictions, optional descriptive `enhance` metadata,
+/// and schema hash.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperationDescriptor {
     pub package: &'static str,
@@ -135,6 +136,8 @@ pub struct OperationDescriptor {
     pub media_roles: Vec<MediaRoleSpec>,
     pub defaults: Map<String, Value>,
     pub ranks: &'static [usize],
+    /// Purely optional descriptive metadata naming a suggested prompt enhancer operation
+    /// (zero implicit call-service enhancement per `5187cc69d`).
     pub enhance: Option<OperationId>,
     pub has_needs: bool,
 }
@@ -405,9 +408,15 @@ impl OperationRegistry {
         }
     }
 
-    /// Dispatch a registered operation using the host-sealed [`DispatchToken`].
+    /// Host-only sealed dispatch of a registered operation (`review-5400-delta` §2 #4 & §4 #11).
+    ///
+    /// Requires a host-minted [`DispatchToken`] (never exported in `strassen::prelude` or
+    /// obtainable from `&mut Request<'_>`) so ordinary model crates cannot construct an
+    /// `OperationRegistry` and bypass Engine scheduling.
+    #[doc(hidden)]
     pub fn dispatch<'a, 'r>(
         &self,
+        token: &DispatchToken,
         package: &str,
         name: &str,
         expected_schema_hash: Option<u64>,
@@ -440,13 +449,15 @@ impl OperationRegistry {
                 })
             });
         }
-        let token = DispatchToken::new();
-        (reg.invoke)(&token, req, payload)
+        (reg.invoke)(token, req, payload)
     }
 
-    /// Host-only typed dispatch through this registry validating `op.schema_hash()`.
+    /// Host-only sealed typed dispatch through this registry validating `op.schema_hash()`
+    /// (`review-5400-delta` §2 #4 & §4 #11).
+    #[doc(hidden)]
     pub fn dispatch_typed<'a, 'r, I, O>(
         &self,
+        token: &DispatchToken,
         op: Operation<I, O>,
         req: &'a mut Request<'r>,
         input: I,
@@ -463,7 +474,7 @@ impl OperationRegistry {
             }
         };
         let expected_hash = (op.schema_hash() != 0).then_some(op.schema_hash());
-        let fut = self.dispatch(op.module(), op.export(), expected_hash, req, payload);
+        let fut = self.dispatch(token, op.module(), op.export(), expected_hash, req, payload);
         let op_label = format!("{}.{}", op.module(), op.export());
         Box::pin(async move {
             let raw = fut.await?;

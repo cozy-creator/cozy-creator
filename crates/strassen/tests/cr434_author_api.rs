@@ -21,7 +21,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
@@ -152,7 +152,7 @@ mod sample_pkg {
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
         let noise = req.noise(&noise_spec)?;
         let grid = Grid::flow_match_shifted(input.steps as usize, f64::from(cfg.shift))?;
-        let sampler = Sampler::new(SamplerKind::Euler, grid)?;
+        let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity)?;
         let latent = req.sample(noise, &sampler, &text.hidden, forward).await?;
         let pixels = req
             .compute(&latent, |ops, z| ops.reshape(z, [1, 3, 1, 1]))
@@ -208,7 +208,11 @@ mod sample_pkg {
         audio: Tensor<'r>,
         cond: Tensor<'r>,
     ) -> Result<(Tensor<'r>, Tensor<'r>)> {
-        let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(3, 1.0)?)?;
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(3, 1.0)?,
+            PredictionKind::Velocity,
+        )?;
         let mut state = req.state((video, audio)).await?;
         for step in sampler.steps() {
             req.advance(&mut state, &(step, cond.clone()), |ops, (v, a), (st, c)| {
@@ -230,15 +234,15 @@ use strassen::author::{
     Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CancelToken,
     CheckpointWeightStore, ChildDispatcher, ChildEvent, Dpm2mState, EncodedHostOutput, HostTensor,
     OperationId, OperationOutputKind, OperationRegistry, PendingChild, RequestSpec,
-    TextEncoderRole, TextMeta, UniPcState,
+    TextEncoderRole, TextMeta, UniPcState, checked_max_abs_diff_f32,
 };
 use strassen::exec::ExecError;
 use strassen::prelude::{
-    Accum, AudioSpec, Canvas, Children, DType, Grid, Guidance, Guided, HostImage, Image,
-    ImageEncode, Index, Interval, Loras, Media, NoiseKey, NoiseSpec, NoiseStream, Operation,
-    PixelSpec, Prediction, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind,
-    TensorDesc, TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation, VideoSpec,
-    Window,
+    Accum, Attn, AudioSpec, Bias, Canvas, Children, DType, Grid, Guidance, Guided, HostImage,
+    Image, ImageEncode, Index, Interval, Layout, Loras, Media, NoiseKey, NoiseSpec, NoiseStream,
+    Operation, PixelSpec, Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng,
+    Sampler, SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc, TensorSpace, TextEncode,
+    Tile, TilePlan, TimeEmbed, TokenizeOpts, Truncation, VideoSpec, Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -493,8 +497,9 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
     let store = make_identity_store(&["key.weight"], 4);
     let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session);
+    let tok = host.dispatch_token();
     let echoed = with_request(&mut host, |req| {
-        block_on(reg.dispatch_typed(sample_pkg::ECHO_NUM, req, 41u32))
+        block_on(reg.dispatch_typed(&tok, sample_pkg::ECHO_NUM, req, 41u32))
     })
     .expect("sealed dispatch must execute echo_num");
     assert_eq!(echoed, 42);
@@ -599,7 +604,11 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let c = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let u = req.import(HostTensor::from_f32(&[0.0; 4], [1, 4])?).await?;
-            let sampler = Sampler::new(SamplerKind::Heun, Grid::sigmas(vec![1.0, 0.5])?)?;
+            let sampler = Sampler::new(
+                SamplerKind::Heun,
+                Grid::sigmas(vec![1.0, 0.5], SigmaSpace::Flow)?,
+                PredictionKind::Velocity,
+            )?;
             let guided = Guided::new(c, u, Guidance::Cfg { scale: 2.0 });
             let out = req
                 .sample(x0, &sampler, &guided, |ops, x, _st, br| {
@@ -624,7 +633,11 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let x0 = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
             let pred = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
             let mut state = req.state(x0).await?;
-            let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(2, 1.0)?)?;
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(2, 1.0)?,
+                PredictionKind::Velocity,
+            )?;
             for step in sampler.steps() {
                 req.advance(&mut state, &(step, pred.clone()), |ops, lat, (st, p)| {
                     let (next, _) = sampler.step_op(ops, &st, lat, Prediction::Velocity(p), &[])?;
@@ -664,18 +677,32 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         0
     );
 
-    // 3. Rolled-back tentative output from `bad` was released on abort, and resident readback of
-    //    a live handle matches expected bytes bit-for-bit without host spill.
+    // 3. Rolled-back tentative output from `reuse_err` was released on drop, AND direct
+    //    device-resident readback of a REAL computed output (never a trivial import-then-readback,
+    //    `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
     let aborted_id = host.last_graph_output_backings()[0].1.clone();
     assert!(matches!(
         host.session_mut().readback_tensor(&aborted_id),
         Err(AuthorError::Exec(ExecError::ValueLost { .. }))
     ));
-    let expected = HostTensor::from_f32(&[-1.0; 4], [1, 4]).unwrap();
-    let dev_id = host
-        .session_mut()
-        .import_tensor(TensorDesc::contiguous([1, 4], DType::F32), expected.bytes())
-        .unwrap();
+    with_request(&mut host, |req| {
+        block_on(async {
+            let x = req
+                .import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0], [1, 4])?)
+                .await?;
+            let _computed = req
+                .compute(&x, |ops, v| {
+                    let doubled = ops.scale(v, 2.0)?;
+                    ops.add(doubled, v)
+                })
+                .await?;
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .expect("computed device-resident output");
+    let dev_id = host.last_graph_output_backings()[0].1.clone();
+    host.session_mut().retain_tensor(&dev_id).unwrap();
+    let expected = HostTensor::from_f32(&[3.0, -6.0, 9.0, -12.0], [1, 4]).unwrap();
     let restored = host.session_mut().readback_tensor(&dev_id).unwrap();
     assert_eq!(restored, expected.bytes());
 
@@ -1039,7 +1066,8 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap();
         let out = with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
@@ -1060,7 +1088,8 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Heun, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Heun, grid.clone(), PredictionKind::Velocity).unwrap();
         with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req.import(HostTensor::from_f32(&[2.0; 4], [1, 4])?).await?;
@@ -1089,7 +1118,12 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     ] {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(kind, Grid::flow_match_shifted(6, 2.5).unwrap()).unwrap();
+        let sampler = Sampler::new(
+            kind,
+            Grid::flow_match_shifted(6, 2.5).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
         let got = with_request(&mut host, |req| {
             block_on(async {
                 let x0 = req
@@ -1138,11 +1172,12 @@ fn t3_zero_per_step_compiles_across_28_shifted_steps_and_multistep_parity() {
     let base = Sampler::new(
         SamplerKind::Euler,
         Grid::flow_match_shifted(10, 1.0).unwrap(),
+        PredictionKind::Velocity,
     )
     .unwrap();
     let trunc = base.truncated(Truncation::DiffusersFloor(0.4)).unwrap();
     assert_eq!(trunc.num_steps(), 4);
-    let sched_indices: Vec<usize> = trunc.steps().map(|s| s.schedule_index).collect();
+    let sched_indices: Vec<usize> = trunc.steps().map(|s| s.schedule_index()).collect();
     assert_eq!(sched_indices, vec![6, 7, 8, 9]);
 }
 
@@ -1172,7 +1207,8 @@ fn t3_on_device_cfg_zero_star_and_apg_zero_readback_and_transfer_accounting() {
     ] {
         let mut session = cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session);
-        let sampler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let sampler =
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap();
         let got = with_request(&mut host, |req| {
             let x0 = block_on(
                 req.import(HostTensor::from_f32(&[1.0, -0.5, 2.0, 0.25], [1, 4]).unwrap()),
@@ -1224,7 +1260,8 @@ fn t3_on_device_cfg_zero_star_and_apg_zero_readback_and_transfer_accounting() {
             let pc: Vec<f32> = lat.iter().zip(&cv).map(|(&x, &c)| x + c).collect();
             let v = if interval.contains(&step) {
                 let pu: Vec<f32> = lat.iter().zip(&uv).map(|(&x, &u)| x + u).collect();
-                apply_guidance_f32(guidance, &pc, Some(&pu), step.index, Some(&mut apg_st)).unwrap()
+                apply_guidance_f32(guidance, &pc, Some(&pu), step.index(), Some(&mut apg_st))
+                    .unwrap()
             } else {
                 pc
             };
@@ -1463,4 +1500,1331 @@ fn t3_derive_bindings_arity_8_and_write_slice_in_place_undo() {
         vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
         "snapshot taken before write_slice must remain immutable via COW"
     );
+}
+
+#[test]
+fn coupled_write_slice_state_hazard_declines_in_place_identically_with_and_without_snapshot() {
+    // A7: `(write_slice(last, 0, new), write_slice(ring, 0, last))` MUST write the OLD value
+    // of `last` into `ring[0]` identically whether or not an external snapshot is held!
+    let run = |hold_snapshot: bool| -> (Vec<f32>, Vec<f32>) {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut session = cpu_session(store);
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let last0 = req
+                    .import(HostTensor::from_f32(&[10.0, 11.0], [1, 2])?)
+                    .await?;
+                let ring0 = req
+                    .import(HostTensor::from_f32(&[0.0, 0.0, 0.0, 0.0], [2, 2])?)
+                    .await?;
+                let new_val = req
+                    .import(HostTensor::from_f32(&[99.0, 100.0], [1, 2])?)
+                    .await?;
+                let mut state = req.state((last0, ring0)).await?;
+                let _snap = hold_snapshot.then(|| state.snapshot());
+                req.advance(&mut state, &new_val, |ops, (last, ring), nv| {
+                    let next_last = ops.write_slice(last, &[(0, Index::Const(0))], nv)?;
+                    let next_ring = ops.write_slice(ring, &[(0, Index::Const(0))], last)?;
+                    Ok((next_last, next_ring))
+                })
+                .await?;
+                let (final_last, final_ring) = state.finish();
+                Ok::<_, AuthorError>((
+                    req.readback(&final_last).await?.to_f32()?,
+                    req.readback(&final_ring).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap()
+    };
+
+    let without_snap = run(false);
+    let with_snap = run(true);
+    assert_eq!(without_snap.0, vec![99.0, 100.0]);
+    assert_eq!(
+        without_snap.1,
+        vec![10.0, 11.0, 0.0, 0.0],
+        "ring[0] must receive the OLD value of last ([10, 11]), NOT the newly overwritten [99, 100]"
+    );
+    assert_eq!(
+        without_snap, with_snap,
+        "coupled write_slice result must NEVER depend on whether a snapshot clone is held"
+    );
+}
+
+#[test]
+fn ops_slot_with_applies_only_requested_adapter_subset() {
+    // A11: `ops.slot("dit")` applies `[adapter_a, adapter_b]` while
+    // `ops.slot_with("dit", &set_only_a)` applies ONLY `adapter_a` (even in the SAME graph!).
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::author::AdapterOverlay;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("dit", "proj.weight", [1, 1], &[10.0])
+        .unwrap();
+    let fmt = LoraFormat::StandardLora;
+    let delta_a =
+        LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![2.0], None, fmt).unwrap();
+    let delta_b =
+        LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![5.0], None, fmt).unwrap();
+    store
+        .push_adapter(
+            "adapter_a",
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers("adapter_a", fmt, 1.0, vec![delta_a]),
+            )))
+            .with_slot("dit"),
+        )
+        .unwrap();
+    store
+        .push_adapter(
+            "adapter_b",
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers("adapter_b", fmt, 1.0, vec![delta_b]),
+            )))
+            .with_slot("dit"),
+        )
+        .unwrap();
+
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_default_slot("dit")
+        .with_role_adapters("dit", ["adapter_a", "adapter_b"]);
+
+    let (both_out, only_a_out, combined_out) = with_request(&mut host, |req| {
+        block_on(async {
+            let x = req.import(HostTensor::from_f32(&[1.0], [1, 1])?).await?;
+            let set_only_a = req.adapter_set("dit", &["adapter_a"])?;
+
+            let y_both = req
+                .compute(&x, |ops, v| ops.slot("dit")?.linear("proj", v, 1))
+                .await?;
+            let y_only_a = req
+                .compute(&x, |ops, v| {
+                    ops.slot_with("dit", &set_only_a)?.linear("proj", v, 1)
+                })
+                .await?;
+            // Both `slot("dit")` and `slot_with("dit", &set_only_a)` inside ONE graph!
+            let y_diff = req
+                .compute(&x, |ops, v| {
+                    let full = ops.slot("dit")?.linear("proj", v, 1)?;
+                    let sub = ops.slot_with("dit", &set_only_a)?.linear("proj", v, 1)?;
+                    let neg_sub = ops.scale(sub, -1.0)?;
+                    ops.add(full, neg_sub)
+                })
+                .await?;
+
+            Ok::<_, AuthorError>((
+                req.readback(&y_both).await?.to_f32()?[0],
+                req.readback(&y_only_a).await?.to_f32()?[0],
+                req.readback(&y_diff).await?.to_f32()?[0],
+            ))
+        })
+    })
+    .unwrap();
+
+    assert_eq!(both_out, 17.0, "slot(dit) must apply base(10)+a(2)+b(5)=17");
+    assert_eq!(
+        only_a_out, 12.0,
+        "slot_with(dit, [adapter_a]) must apply base(10)+a(2)=12"
+    );
+    assert_eq!(
+        combined_out, 5.0,
+        "full - subset_a must equal adapter_b's delta (5)"
+    );
+}
+
+#[test]
+fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
+    // A15 / cr-434 Q5: real bounded engine-owned `.reusable()` caching across requests,
+    // invalidating on changed input OR changed adapter, while refusing unkeyed mutable state.
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("model", "proj.weight", [1, 1], &[3.0])
+        .unwrap();
+    let mut session = cpu_session(Arc::clone(&store));
+
+    // Request 1: cold compute with `.reusable()` executes the graph (prepare_count == 1).
+    let out1 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out1, vec![12.0]);
+    assert_eq!(session.backend().stats().prepare_count, 1);
+    assert_eq!(session.reusable_cache_entries(), 1);
+    assert_eq!(session.reusable_cache_hits(), 0);
+    assert_eq!(session.tensor_store().live_tensor_count(), 0);
+
+    // Request 2: identical input + same graph + same weights -> REAL cache HIT (prepare_count stays 1!).
+    let out2 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out2, vec![12.0]);
+    assert_eq!(
+        session.backend().stats().prepare_count,
+        1,
+        "reusable cache hit must NOT re-execute the graph"
+    );
+    assert_eq!(session.reusable_cache_hits(), 1);
+
+    // Request 3: changed input [5.0] -> cache MISS, executes graph and returns 15.0.
+    let out3 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[5.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out3, vec![15.0]);
+    assert_eq!(session.backend().stats().prepare_count, 2);
+
+    // Request 4: adapter change on `store` invalidates cache even for original input [4.0]!
+    let fmt = LoraFormat::StandardLora;
+    let delta = LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![2.0], None, fmt).unwrap();
+    session
+        .set_adapters(Arc::new(LoraSet::empty().with_adapter(
+            LoraAdapter::from_layers("plus_two", fmt, 1.0, vec![delta]),
+        )))
+        .unwrap();
+    let out4 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(
+        out4,
+        vec![20.0],
+        "adapter change must invalidate reusable cache (4.0 * (3.0 + 2.0) = 20.0)"
+    );
+    assert_eq!(session.backend().stats().prepare_count, 3);
+}
+
+fn make_test_vp_alphas_cumprod(num_train_steps: usize) -> Vec<f32> {
+    let b0 = 0.00085_f64.sqrt();
+    let b1 = 0.012_f64.sqrt();
+    let mut prod = 1.0_f64;
+    let mut out = Vec::with_capacity(num_train_steps);
+    for i in 0..num_train_steps {
+        let frac = if num_train_steps <= 1 {
+            0.0
+        } else {
+            (i as f64) / ((num_train_steps - 1) as f64)
+        };
+        let beta = (b0 + frac * (b1 - b0)).powi(2);
+        prod *= 1.0 - beta;
+        out.push(prod as f32);
+    }
+    out
+}
+
+#[test]
+fn a5_advance_loop_vp_timestep_table_noise_guided_and_zero_recompiles() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let alphas = make_test_vp_alphas_cumprod(1000);
+    let vp_grid = Grid::Vp {
+        alphas_cumprod: alphas,
+        timesteps: vec![999, 749, 499, 249],
+    };
+
+    // 1. Bound `StepInfo` in `compute` & `advance` exposes REAL VP `timestep()`, `table()`,
+    //    `noise()`, and `guided_in(&interval)` with zero per-step recompiles!
+    let run_adv = |seed: u64| -> (Vec<f32>, u64, u64) {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::Ddim { eta: 0.5 },
+            vp_grid.clone(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap()
+        .with_table("custom_scale", vec![1.0, 2.0, 3.0, 4.0])
+        .unwrap()
+        .with_noise(NoiseStream::new(Rng::Philox4x32, seed, 0));
+        let interval = Interval::Steps(1..3);
+        let guidance = Guidance::Cfg { scale: 2.0 };
+
+        let out = with_request(&mut host, |req| {
+            block_on(async {
+                // Verify `st.timestep()` binds 999.0 (NOT raw sigma ~14.61!) and `st.table()` works!
+                let one = req.import(HostTensor::from_f32(&[1.0], [1])?).await?;
+                let step0 = sampler.steps().next().unwrap();
+                let ts_t = req
+                    .compute(&(one.clone(), step0.clone()), |ops, (o, st)| {
+                        ops.scale_by(o, st.timestep())
+                    })
+                    .await?;
+                let ts_val = req.readback(&ts_t).await?.to_f32()?[0];
+                assert!(
+                    (ts_val - 999.0).abs() < 1e-4,
+                    "VP Step::timestep() must bind 999.0, got {ts_val}"
+                );
+                let tbl_t = req
+                    .compute(&(one.clone(), step0.clone()), |ops, (o, st)| {
+                        ops.scale_by(o, st.table("custom_scale")?)
+                    })
+                    .await?;
+                assert_eq!(req.readback(&tbl_t).await?.to_f32()?[0], 1.0);
+                assert!(matches!(
+                    req.compute(&(one, step0), |ops, (o, st)| {
+                        ops.scale_by(o, st.table("missing_table")?)
+                    })
+                    .await,
+                    Err(AuthorError::InvalidOp { .. })
+                ));
+
+                let x0 = req
+                    .import(HostTensor::from_f32(&[1.0, -0.5, 0.25, 2.0], [1, 4])?)
+                    .await?;
+                let c = req
+                    .import(HostTensor::from_f32(&[0.1, 0.2, -0.1, 0.3], [1, 4])?)
+                    .await?;
+                let u = req
+                    .import(HostTensor::from_f32(&[-0.1, 0.0, 0.1, -0.2], [1, 4])?)
+                    .await?;
+                let mut state = req.state(x0).await?;
+                for step in sampler.steps() {
+                    let step = step.guided_in(&interval);
+                    req.advance(
+                        &mut state,
+                        &(step, c.clone(), u.clone()),
+                        |ops, x, (st, c_v, u_v)| {
+                            let sc = st.table("custom_scale")?;
+                            let ts = st.timestep();
+                            let ts_term = ops.scale_by(c_v, ts)?;
+                            let pred_c =
+                                ops.add(ops.scale_by(x, sc)?, ops.scale(ts_term, 1e-4)?)?;
+                            let eps = if st.guided() {
+                                let pred_u = ops.add(x, u_v)?;
+                                guidance
+                                    .apply_op(ops, &st, Preds::joint(pred_c, pred_u), None)?
+                                    .0
+                            } else {
+                                pred_c
+                            };
+                            let (next_x, _) =
+                                sampler.step_op(ops, &st, x, Prediction::Epsilon(eps), &[])?;
+                            Ok(next_x)
+                        },
+                    )
+                    .await?;
+                }
+                let final_x = state.finish();
+                req.readback(&final_x).await?.to_f32()
+            })
+        })
+        .unwrap();
+        // 2 compiles for compute checks (timestep + custom_scale) + 2 compiles for
+        // unguided/guided advance branches = 4 misses, 2 cache hits across 4 steps!
+        (
+            out,
+            host.session().plan_cache_misses(),
+            host.session().plan_cache_hits(),
+        )
+    };
+
+    let (run_a, misses_a, hits_a) = run_adv(777);
+    let (run_b, _, _) = run_adv(777);
+    let (run_c, _, _) = run_adv(888);
+    assert_eq!(
+        run_a, run_b,
+        "identical NoiseStream seed must be bit-exact in advance"
+    );
+    assert_ne!(
+        run_a, run_c,
+        "distinct NoiseStream seeds must produce distinct stochastic trajectories"
+    );
+    assert!(
+        misses_a <= 4 && hits_a >= 2,
+        "advance loop with VP timestep + table + noise + guided must reuse plans (misses={misses_a}, hits={hits_a})"
+    );
+
+    // 2. Explicit `advance` loop with `Dpm2m` (non-Euler!) compiles ONLY ONCE across 6 steps!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::Dpm2m,
+            Grid::karras(6, 0.03, 14.6146, 7.0).unwrap(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x0_true = [1.5_f32, -2.0, 0.5, 3.0];
+                let eps_true = [0.4_f32, -0.6, 0.8, -0.2];
+                let s0 = sampler.sigmas()[0];
+                let init: Vec<f32> = x0_true
+                    .iter()
+                    .zip(&eps_true)
+                    .map(|(&a, &e)| a + s0 * e)
+                    .collect();
+                let x_init = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                let eps_t = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let hist = sampler.history(req, &x_init)?;
+                let mut state = req.state((x_init, hist)).await?;
+                for step in sampler.steps() {
+                    req.advance(
+                        &mut state,
+                        &(step, eps_t.clone()),
+                        |ops, (x, h), (st, e)| {
+                            sampler.integrate_op(ops, &st, x, &h, |_, _| Ok(Prediction::Epsilon(e)))
+                        },
+                    )
+                    .await?;
+                }
+                let (final_x, _) = state.finish();
+                req.readback(&final_x).await?.to_f32()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            host.session().plan_cache_misses(),
+            1,
+            "Dpm2m explicit advance loop must compile ONCE across all 6 Karras steps"
+        );
+        assert_eq!(host.session().plan_cache_hits(), 5);
+        for (i, (&a, &b)) in got.iter().zip(&[1.5_f32, -2.0, 0.5, 3.0]).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Dpm2m Karras advance [{i}]: got {a} != expected {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let x0_true = [1.5_f32, -2.0, 0.5, 3.0];
+    let eps_true = [0.4_f32, -0.6, 0.8, -0.2];
+
+    // 1. A6 + A10.1: `req.sample` with SDXL-style Karras (sigma up to 14.6146) + `PredictionKind::Epsilon`
+    //    across Euler, Heun, Dpm2m, and UniPc!
+    let karras = Grid::karras(5, 0.03, 14.6146, 7.0).unwrap();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: false,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, karras.clone(), PredictionKind::Epsilon).unwrap();
+        let s0 = sampler.sigmas()[0];
+        let init: Vec<f32> = x0_true
+            .iter()
+            .zip(&eps_true)
+            .map(|(&a, &e)| a + s0 * e)
+            .collect();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                let e = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &e, |_ops, _cur, _st, ev| Ok(ev))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Karras Epsilon {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 2. A6 + A10.1: `req.sample` with `Grid::Vp` + `PredictionKind::Epsilon` across Euler, Heun,
+    //    Dpm2m, UniPc!
+    let alphas = make_test_vp_alphas_cumprod(1000);
+    let vp_grid = Grid::Vp {
+        alphas_cumprod: alphas.clone(),
+        timesteps: vec![999, 749, 499, 249],
+    };
+    let a0 = f64::from(alphas[999]);
+    let vp_init: Vec<f32> = x0_true
+        .iter()
+        .zip(&eps_true)
+        .map(|(&x0, &e)| (a0.sqrt() * f64::from(x0) + (1.0 - a0).sqrt() * f64::from(e)) as f32)
+        .collect();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, vp_grid.clone(), PredictionKind::Epsilon).unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&vp_init, [1, 4])?).await?;
+                let e = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &e, |_ops, _cur, _st, ev| Ok(ev))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "VP Epsilon {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 3. A6: `req.sample` with `Grid::Vp` + `PredictionKind::V` and Flow + `PredictionKind::Sample`!
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let ts_list = [999usize, 749, 499, 249];
+        let v_rows: Vec<f32> = ts_list
+            .iter()
+            .map(|&ti| {
+                let a = f64::from(alphas[ti]);
+                (a.sqrt() * 1.0 - (1.0 - a).sqrt() * 2.0) as f32
+            })
+            .collect();
+        let sampler = Sampler::new(SamplerKind::Dpm2m, vp_grid.clone(), PredictionKind::V)
+            .unwrap()
+            .with_table("gt_v", v_rows)
+            .unwrap();
+        let init_v = [(a0.sqrt() * 2.0 + (1.0 - a0).sqrt() * 1.0) as f32; 4];
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&init_v, [1, 4])?).await?;
+                let ones = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &ones, |ops, _cur, st, o| {
+                        ops.scale_by(o, st.table("gt_v")?)
+                    })
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for &a in &got {
+            assert!(
+                (a - 2.0).abs() < 1e-3,
+                "VP V-prediction Dpm2m got {a} != 2.0"
+            );
+        }
+    }
+
+    {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            SamplerKind::PiFlow { substeps: 3 },
+            Grid::sigmas(vec![0.8, 0.4, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Sample,
+        )
+        .unwrap();
+        let flow_init: Vec<f32> = x0_true
+            .iter()
+            .zip(&eps_true)
+            .map(|(&x0, &e)| 0.2 * x0 + 0.8 * e)
+            .collect();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req
+                    .import(HostTensor::from_f32(&flow_init, [1, 4])?)
+                    .await?;
+                let gt = req.import(HostTensor::from_f32(&x0_true, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &gt, |_ops, _cur, _st, x0v| Ok(x0v))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Flow Sample PiFlow [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 4. A10.6: `req.sample` on `Grid::Times { t, increasing: true }` with Velocity across
+    //    Euler, Heun, Dpm2m, UniPc!
+    let inc_grid = Grid::Times {
+        t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+        increasing: true,
+    };
+    let vel_inc: Vec<f32> = x0_true
+        .iter()
+        .zip(&eps_true)
+        .map(|(&x0, &e)| x0 - e)
+        .collect();
+    for kind in [
+        SamplerKind::Euler,
+        SamplerKind::Heun,
+        SamplerKind::Dpm2m,
+        SamplerKind::UniPc {
+            order: 2,
+            bh2: true,
+        },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(kind, inc_grid.clone(), PredictionKind::Velocity).unwrap();
+        let got = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&eps_true, [1, 4])?).await?;
+                let v = req.import(HostTensor::from_f32(&vel_inc, [1, 4])?).await?;
+                let y = req
+                    .sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
+                    .await?;
+                req.readback(&y).await?.to_f32()
+            })
+        })
+        .unwrap();
+        for (i, (&a, &b)) in got.iter().zip(&x0_true).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Increasing Grid::Times {kind:?} [{i}]: got {a} != {b}"
+            );
+        }
+    }
+
+    // 5. A10.2: `req.sample` MUST refuse `EulerAncestral { eta > 0 }` and `Ddim { eta > 0 }`
+    //    when `.with_noise(...)` was NOT set (never silently fall back to seed 0!).
+    for kind in [
+        SamplerKind::EulerAncestral { eta: 1.0 },
+        SamplerKind::Ddim { eta: 0.5 },
+    ] {
+        let mut session = cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let sampler = Sampler::new(
+            kind,
+            Grid::flow_match_shifted(4, 1.0).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let err = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let v = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+                let _y = req
+                    .sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
+                    .await?;
+                Ok::<(), AuthorError>(())
+            })
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, AuthorError::InvalidOp { .. }),
+            "req.sample({kind:?}) without with_noise must return InvalidOp, got {err:?}"
+        );
+    }
+
+    // 6. A10.5: `req.sample` with `EulerAncestral { eta: 1.0 }` + `NoiseStream` distinguishes
+    //    `SigmaSpace::Flow` vs `SigmaSpace::VarianceExploding` marginals!
+    {
+        let stream = NoiseStream::new(Rng::Philox4x32, 42, 0);
+        let run_anc =
+            |space: SigmaSpace, predicts: PredictionKind, init: [f32; 4], pred: [f32; 4]| {
+                let mut session = cpu_session(Arc::clone(&store));
+                let mut host = SessionRequestHost::new(&mut session);
+                let sampler = Sampler::new(
+                    SamplerKind::EulerAncestral { eta: 1.0 },
+                    Grid::sigmas(vec![0.8, 0.5], space).unwrap(),
+                    predicts,
+                )
+                .unwrap()
+                .with_noise(stream.clone());
+                with_request(&mut host, |req| {
+                    block_on(async {
+                        let x = req.import(HostTensor::from_f32(&init, [1, 4])?).await?;
+                        let p = req.import(HostTensor::from_f32(&pred, [1, 4])?).await?;
+                        let y = req
+                            .sample(x, &sampler, &p, |_ops, _cur, _st, pv| Ok(pv))
+                            .await?;
+                        req.readback(&y).await?.to_f32()
+                    })
+                })
+                .unwrap()
+            };
+        // Ground truth x0 = 4.0, eps = 0.0 -> Flow: x(0.8) = 0.8, v = -4.0; VE: x(0.8) = 4.0, eps = 0.0.
+        // Both draw the EXACT SAME noise tensor `z` (identical NoiseStream, slot 0, schedule_index 0, stage 0)
+        // with identical `sig_up` -> `ve_out[i] - flow_out[i]` MUST equal `4.0 - 2.0 == 2.0`!
+        let flow_out = run_anc(
+            SigmaSpace::Flow,
+            PredictionKind::Velocity,
+            [0.8; 4],
+            [-4.0; 4],
+        );
+        let ve_out = run_anc(
+            SigmaSpace::VarianceExploding,
+            PredictionKind::Epsilon,
+            [4.0; 4],
+            [0.0; 4],
+        );
+        for i in 0..4 {
+            let diff = ve_out[i] - flow_out[i];
+            assert!(
+                (diff - 2.0).abs() < 1e-4,
+                "EulerAncestral VE - Flow marginal mean diff [{i}] must be 2.0 (4.0 - 2.0), got {diff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delta_d3_joint_kv_and_unpartitioned_kv_never_drop_tokens() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    let (joint_out, cross_out) = with_request(&mut host, |req| {
+        block_on(async {
+            // 1. Joint K/V: sharded image Q/K/V (valid=3, padded=4) + unpartitioned text K/V (len=5).
+            //    Total valid K/V = 3 + 5 = 8. Put large distinctive values in the 5 text keys so
+            //    dropping them would visibly fail the numerical assertion.
+            let img_seq = SeqLayout::new().seg("img", 3, SegKind::Dense);
+            let q_img = req
+                .import(
+                    HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let k_img = req
+                .import(
+                    HostTensor::from_f32(&[0.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let v_img = req
+                .import(
+                    HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let k_txt = req
+                .import(
+                    HostTensor::from_f32(&[20.0_f32; 1 * 5 * 1 * 2], [1, 5, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let v_txt = req
+                .import(
+                    HostTensor::from_f32(&[100.0_f32; 1 * 5 * 1 * 2], [1, 5, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+
+            let joint = req
+                .compute(
+                    &(
+                        &q_img,
+                        &k_img,
+                        &v_img,
+                        &k_txt,
+                        &v_txt,
+                        img_seq.clone(),
+                    ),
+                    |ops, (q, ki, vi, kt, vt, seq)| {
+                        let qs = ops.shard_sequence(q, 1, seq)?;
+                        let kis = ops.shard_sequence(ki, 1, seq)?;
+                        let vis = ops.shard_sequence(vi, 1, seq)?;
+                        let out = ops.attention(qs, &[(kis, vis), (kt, vt)], &Attn::new(1, 1, 2))?;
+                        ops.gather_sequence(out)
+                    },
+                )
+                .await?;
+            let joint_vals = req.readback(&joint).await?.to_f32()?;
+
+            // 2. Unpartitioned K/V (len=5) LONGER than sharded Q (valid=2, padded=4):
+            //    Put the dominant key at position 4 (beyond Q's length 2) so clamping K/V to Q's
+            //    length would completely drop key 4!
+            let q_seq = SeqLayout::new().seg("q", 2, SegKind::Dense);
+            let mut k_long = vec![0.0_f32; 1 * 5 * 1 * 2];
+            k_long[4 * 2] = 30.0;
+            k_long[4 * 2 + 1] = 30.0;
+            let mut v_long = vec![1.0_f32; 1 * 5 * 1 * 2];
+            v_long[4 * 2] = 500.0;
+            v_long[4 * 2 + 1] = 500.0;
+            let kl_t = req
+                .import(HostTensor::from_f32(&k_long, [1, 5, 1, 2])?.with_layout(Layout::Bshd))
+                .await?;
+            let vl_t = req
+                .import(HostTensor::from_f32(&v_long, [1, 5, 1, 2])?.with_layout(Layout::Bshd))
+                .await?;
+            let cross = req
+                .compute(&(&q_img, &kl_t, &vl_t, q_seq), |ops, (q, k, v, seq)| {
+                    let qs = ops.shard_sequence(q, 1, seq)?;
+                    let out = ops.attention(qs, &[(k, v)], &Attn::new(1, 1, 2))?;
+                    ops.gather_sequence(out)
+                })
+                .await?;
+            let cross_vals = req.readback(&cross).await?.to_f32()?;
+            Ok::<_, AuthorError>((joint_vals, cross_vals))
+        })
+    })
+    .unwrap();
+
+    // All 3 valid image query tokens must attend overwhelmingly to the 5 text keys (value ~100.0).
+    for tok in 0..3 {
+        assert!(
+            (joint_out[tok * 2] - 100.0).abs() < 1e-2,
+            "joint K/V token {tok} dropped text keys: got {}",
+            joint_out[tok * 2]
+        );
+    }
+    // Both valid query tokens must attend overwhelmingly to key 4 (value ~500.0, beyond Q len=2).
+    for tok in 0..2 {
+        assert!(
+            (cross_out[tok * 2] - 500.0).abs() < 1e-2,
+            "unpartitioned K/V token {tok} was wrongly clamped to Q length: got {}",
+            cross_out[tok * 2]
+        );
+    }
+}
+
+#[test]
+fn delta_d3_seq_segments_key_len_bias_and_data_bound_seq_values() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    let (iso_v, causal_v, block_v, keylen_v, key_bias_v, seg_bias_v) =
+        with_request(&mut host, |req| {
+            block_on(async {
+                let qk = req
+                    .import(
+                        HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                            .with_layout(Layout::Bshd),
+                    )
+                    .await?;
+                let v = req
+                    .import(
+                        HostTensor::from_f32(
+                            &[10.0, 0.0, 20.0, 0.0, 100.0, 0.0, 200.0, 0.0],
+                            [1, 4, 1, 2],
+                        )?
+                        .with_layout(Layout::Bshd),
+                    )
+                    .await?;
+
+                // 1. Isolated segments + unknown segment name check.
+                let iso_seq = SeqLayout::new()
+                    .seg("seg_a", 2, SegKind::Isolated)
+                    .seg("seg_b", 2, SegKind::Isolated);
+                let iso = req
+                    .compute(&(&qk, &v, iso_seq), |ops, (q, vv, seq)| {
+                        assert!(seq.seg_len_value("missing").is_err());
+                        let _tot = seq.total_len_value();
+                        let _a = seq.seg_len_value("seg_a")?;
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 2. Causal segment.
+                let causal_seq = SeqLayout::new().seg("toks", 4, SegKind::Causal);
+                let causal = req
+                    .compute(&(&qk, &v, causal_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 3. Block segments: full within block + sees prior segments.
+                let block_seq = SeqLayout::new()
+                    .seg("b0", 2, SegKind::Block)
+                    .seg("b1", 2, SegKind::Block);
+                let block = req
+                    .compute(&(&qk, &v, block_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 4. Data-bound `seq.seg_len_value("seg_a")` passed as `Attn.key_len` masks keys 2..4!
+                let kl_seq = SeqLayout::new()
+                    .seg("seg_a", 2, SegKind::Dense)
+                    .seg("seg_b", 2, SegKind::Dense);
+                let keylen = req
+                    .compute(&(&qk, &v, kl_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.key_len = Some(seq.seg_len_value("seg_a")?);
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 5. `Bias::Key` shifts score heavily onto key 3 (value 200).
+                let kb = req
+                    .import(HostTensor::from_f32(&[0.0, 0.0, 0.0, 50.0], [4])?)
+                    .await?;
+                let key_bias = req
+                    .compute(&(&qk, &v, &kb), |ops, (q, vv, b)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.bias = Some(Bias::Key(b));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 6. `Bias::Segment` boosts seg 0 -> seg 1 and seg 1 -> seg 0.
+                let dense_seq = SeqLayout::new()
+                    .seg("s0", 2, SegKind::Dense)
+                    .seg("s1", 2, SegKind::Dense);
+                let sb = req
+                    .import(HostTensor::from_f32(&[0.0, 50.0, 50.0, 0.0], [2, 2])?)
+                    .await?;
+                let seg_bias = req
+                    .compute(&(&qk, &v, &sb, dense_seq), |ops, (q, vv, b, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        cfg.bias = Some(Bias::Segment(b));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                Ok::<_, AuthorError>((
+                    req.readback(&iso).await?.to_f32()?,
+                    req.readback(&causal).await?.to_f32()?,
+                    req.readback(&block).await?.to_f32()?,
+                    req.readback(&keylen).await?.to_f32()?,
+                    req.readback(&key_bias).await?.to_f32()?,
+                    req.readback(&seg_bias).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap();
+
+    assert!((iso_v[0] - 15.0).abs() < 1e-4 && (iso_v[4] - 150.0).abs() < 1e-4);
+    assert!((causal_v[0] - 10.0).abs() < 1e-4 && (causal_v[2] - 15.0).abs() < 1e-4);
+    assert!((causal_v[4] - (130.0 / 3.0)).abs() < 1e-4);
+    assert!((block_v[0] - 15.0).abs() < 1e-4 && (block_v[4] - 82.5).abs() < 1e-4);
+    assert!((keylen_v[0] - 15.0).abs() < 1e-4 && (keylen_v[6] - 15.0).abs() < 1e-4);
+    assert!((key_bias_v[0] - 200.0).abs() < 1e-3);
+    assert!((seg_bias_v[0] - 150.0).abs() < 1e-3 && (seg_bias_v[4] - 15.0).abs() < 1e-3);
+}
+
+#[test]
+fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let budget = varena::PinnedHostBudget::with_limit(256);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_host_budget(Arc::clone(&budget))
+        .with_video_chunk_bytes(128);
+
+    let (video, win_vals) = with_request(&mut host, |req| {
+        block_on(async {
+            let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
+            let mut writer = req.video_writer(&spec)?;
+
+            // Oversized single device frame (1024 B > 256 B budget) fails with ResourceExhausted.
+            let big = req
+                .import(HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8])?)
+                .await?;
+            let err = writer
+                .append(&big)
+                .expect_err("over-budget frame must fail with ResourceExhausted");
+            assert!(matches!(err, AuthorError::ResourceExhausted(_)));
+
+            // Stream 6 x 64 B frames (384 B > 256 B budget) using `writer.append(&t)` directly
+            // without borrowing `&mut Request`, plus `req.video_append` delegation.
+            for i in 0..6usize {
+                let frame = req
+                    .import(HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2])?)
+                    .await?;
+                if i % 2 == 0 {
+                    writer.append(&frame)?;
+                } else {
+                    req.video_append(&mut writer, &frame)?;
+                }
+                assert!(budget.used_bytes() <= 128);
+            }
+            let video = writer.finish().await?;
+            assert_eq!(budget.used_bytes(), 0);
+
+            // On-demand `VideoReader::frames(2..5)` reads ONLY the 3-frame window (192 B <= 256 B).
+            let mut reader = req.open_video(&video).await?;
+            let win_tensor = reader.frames(2..5).await?;
+            assert_eq!(win_tensor.shape(), &[3, 4, 2, 2]);
+            assert_eq!(budget.used_bytes(), 0);
+            let win_vals = req.readback(&win_tensor).await?.to_f32()?;
+            Ok::<_, AuthorError>((video, win_vals))
+        })
+    })
+    .unwrap();
+
+    assert_eq!(video.frame_count(), 6);
+    let vid_json = serde_json::to_value(&video).unwrap();
+    let hex = vid_json["content_digest"].as_str().unwrap();
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(&win_vals[0..16], &vec![3.0_f32; 16]);
+    assert_eq!(&win_vals[16..32], &vec![4.0_f32; 16]);
+    assert_eq!(&win_vals[32..48], &vec![5.0_f32; 16]);
+}
+
+#[test]
+fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    // 1. 2D + 3D Accum::F32 run 100% device-resident with ZERO host readback bytes!
+    let data_2d: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
+    let plan_2d = TilePlan::new(
+        "2d_overlap",
+        vec![
+            Tile::new(
+                Region::rect_2d(0, 0, 3, 4),
+                Region::rect_2d(0, 0, 3, 4),
+                Window::Ramp,
+            ),
+            Tile::new(
+                Region::rect_2d(1, 0, 3, 4),
+                Region::rect_2d(1, 0, 3, 4),
+                Window::Ramp,
+            ),
+        ],
+        Accum::F32,
+    );
+    let data_3d: Vec<f32> = (0..32).map(|i| (i + 1) as f32).collect();
+    let plan_3d_f32 = TilePlan::new(
+        "3d_video_f32",
+        vec![
+            Tile::new(
+                Region::rect_3d(0, 0, 0, 3, 2, 2),
+                Region::rect_3d(0, 0, 0, 3, 2, 2),
+                Window::Ramp,
+            ),
+            Tile::new(
+                Region::rect_3d(1, 0, 0, 3, 2, 2),
+                Region::rect_3d(1, 0, 0, 3, 2, 2),
+                Window::Ramp,
+            ),
+        ],
+        Accum::F32,
+    );
+    let plan_3d_f64 = TilePlan::new("3d_video_f64", plan_3d_f32.tiles.clone(), Accum::F64);
+
+    host.clear_transfer_totals();
+    with_request(&mut host, |req| {
+        block_on(async {
+            let x2 = req
+                .import(HostTensor::from_f32(&data_2d, [1, 1, 4, 4])?.with_layout(Layout::Nchw))
+                .await?;
+            let _y2 = req
+                .tile_map(&x2, &plan_2d, |ops, tile| ops.scale(tile, 2.0))
+                .await?;
+            let x3 = req
+                .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
+                .await?;
+            let _y3 = req
+                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        host.transfer_totals().readback_bytes,
+        0,
+        "2D and 3D Accum::F32 tile_map must stay 100% device-resident with 0 B readback"
+    );
+
+    // 2. Verify numerical exactness for 2D F32, 3D F32, and 3D F64 accumulation!
+    let (got_2d, got_3d_f32, got_3d_f64) = with_request(&mut host, |req| {
+        block_on(async {
+            let x2 = req
+                .import(HostTensor::from_f32(&data_2d, [1, 1, 4, 4])?.with_layout(Layout::Nchw))
+                .await?;
+            let y2 = req
+                .tile_map(&x2, &plan_2d, |ops, tile| ops.scale(tile, 2.0))
+                .await?;
+            let x3 = req
+                .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
+                .await?;
+            let y3_f32 = req
+                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            let y3_f64 = req
+                .tile_map(&x3, &plan_3d_f64, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            Ok::<_, AuthorError>((
+                req.readback(&y2).await?.to_f32()?,
+                req.readback(&y3_f32).await?.to_f32()?,
+                req.readback(&y3_f64).await?.to_f32()?,
+            ))
+        })
+    })
+    .unwrap();
+    for (i, &v) in got_2d.iter().enumerate() {
+        assert!((v - data_2d[i] * 2.0).abs() < 1e-4, "2D idx {i}: {v}");
+    }
+    for (i, &v) in got_3d_f32.iter().enumerate() {
+        assert!((v - data_3d[i] * 3.0).abs() < 1e-4, "3D F32 idx {i}: {v}");
+        assert!(
+            (got_3d_f64[i] - data_3d[i] * 3.0).abs() < 1e-4,
+            "3D F64 idx {i}"
+        );
+    }
+}
+
+#[test]
+fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
+    use strassen::author::child::{ChildWaitPermit, PermitReleaseGuard};
+    use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+
+    // 1. Ops::timestep_embedding matches FLUX + SinFirst + Qwen conventions, and disabled Ops::tap /
+    //    Request::tap incur 0 B host readback!
+    {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let t = req.import(HostTensor::from_f32(&[0.25_f32], [1])?).await?;
+                let flux = req
+                    .compute(&t, |ops, tv| {
+                        let emb = ops.timestep_embedding(tv, 16, TimeEmbed::FLUX)?;
+                        ops.tap("flux_emb", emb)
+                    })
+                    .await?;
+                req.tap("flux_after", &flux)?;
+                let _sin_first = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::SIN_FIRST)
+                    })
+                    .await?;
+                let _qwen = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::QWEN)
+                    })
+                    .await?;
+                Ok::<_, AuthorError>(())
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            host.transfer_totals().readback_bytes,
+            0,
+            "disabled Ops::tap and Request::tap must perform 0 B host readback"
+        );
+
+        let (flux_vals, sin_vals, qwen_vals) = with_request(&mut host, |req| {
+            block_on(async {
+                let t = req.import(HostTensor::from_f32(&[0.25_f32], [1])?).await?;
+                let f = req
+                    .compute(&t, |ops, tv| ops.timestep_embedding(tv, 16, TimeEmbed::FLUX))
+                    .await?;
+                let s = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::SIN_FIRST)
+                    })
+                    .await?;
+                let q = req
+                    .compute(&t, |ops, tv| ops.timestep_embedding(tv, 16, TimeEmbed::QWEN))
+                    .await?;
+                Ok::<_, AuthorError>((
+                    req.readback(&f).await?.to_f32()?,
+                    req.readback(&s).await?.to_f32()?,
+                    req.readback(&q).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap();
+        let ref_flux =
+            sinusoidal_timestep_embedding_f32(&[0.25_f32], 16, SinusoidalTimestepConfig::scaled_1000_f64())
+                .unwrap();
+        let ref_qwen = sinusoidal_timestep_embedding_f32(
+            &[0.25_f32],
+            16,
+            SinusoidalTimestepConfig::scaled_1000_bf16_f64(),
+        )
+        .unwrap();
+        assert!(checked_max_abs_diff_f32(&flux_vals, &ref_flux).unwrap() < 1e-5);
+        assert!(checked_max_abs_diff_f32(&qwen_vals, &ref_qwen).unwrap() < 1e-5);
+        // SinFirst swaps the two halves relative to unscaled CosFirst.
+        let ref_cos =
+            sinusoidal_timestep_embedding_f32(&[0.25_f32], 16, SinusoidalTimestepConfig::unscaled_f64())
+                .unwrap();
+        assert!(checked_max_abs_diff_f32(&sin_vals[..8], &ref_cos[8..]).unwrap() < 1e-5);
+        assert!(checked_max_abs_diff_f32(&sin_vals[8..], &ref_cos[..8]).unwrap() < 1e-5);
+    }
+
+    // 2. Enabled TapSink captures BOTH in-graph Ops::tap AND between-graph Request::tap!
+    {
+        let captured: Arc<Mutex<Vec<(String, Vec<usize>, Vec<f32>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let mut host = SessionRequestHost::new(&mut session).with_tap_sink(Arc::new(
+            move |name, desc, bytes| {
+                let vals: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                cap_cb
+                    .lock()
+                    .unwrap()
+                    .push((name.to_owned(), desc.shape.clone(), vals));
+            },
+        ));
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0, 2.0], [1, 2])?).await?;
+                let y = req
+                    .compute(&x, |ops, xv| {
+                        let s = ops.scale(xv, 3.0)?;
+                        ops.tap("in_graph", s)
+                    })
+                    .await?;
+                req.tap("after_graph", &y)
+            })
+        })
+        .unwrap();
+        let taps = captured.lock().unwrap();
+        assert_eq!(taps.len(), 2);
+        assert_eq!(taps[0], ("in_graph".into(), vec![1, 2], vec![3.0, 6.0]));
+        assert_eq!(taps[1], ("after_graph".into(), vec![1, 2], vec![3.0, 6.0]));
+    }
+
+    // 3. Poisoned wait permit (`reacquire_error() == Some(...)`) blocks subsequent `req.compute`!
+    struct PoisonedPermit;
+    impl ChildWaitPermit for PoisonedPermit {
+        fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+            Ok(PermitReleaseGuard::new(|| {}))
+        }
+        fn reacquire_error(&self) -> Option<AuthorError> {
+            Some(AuthorError::ChildDispatch {
+                code: "gpu_reacquire_failed".into(),
+                detail: "GPU grant lost after child wait".into(),
+            })
+        }
+    }
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_wait_permit(Arc::new(PoisonedPermit));
+        let err = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0, 2.0], [1, 2])?).await?;
+                let _y = req.compute(&x, |ops, xv| ops.scale(xv, 2.0)).await?;
+                Ok::<(), AuthorError>(())
+            })
+        })
+        .expect_err("poisoned GPU reacquire permit must refuse subsequent compute");
+        assert!(
+            matches!(err, AuthorError::ChildDispatch { ref code, .. } if code == "gpu_reacquire_failed"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 4. `#[entrypoint(enhance = ...)]` is purely optional descriptive metadata — dispatching an
+    //    entrypoint that declares `enhance = ...` runs ONLY the entrypoint body with zero implicit
+    //    call-service enhancement (`5187cc69d`).
+    mod enhance_probe_pkg {
+        use strassen::prelude::*;
+
+        #[entrypoint(package = "enhance-probe")]
+        async fn stub_enhancer(_req: &mut Request<'_>, s: String) -> Result<String> {
+            Ok(format!("SHOULD_NOT_RUN:{s}"))
+        }
+
+        #[entrypoint(package = "enhance-probe", enhance = STUB_ENHANCER)]
+        async fn echo_prompt(_req: &mut Request<'_>, p: Prompt) -> Result<String> {
+            Ok(p.effective().to_owned())
+        }
+    }
+
+    assert_eq!(
+        enhance_probe_pkg::echo_prompt_descriptor().enhance,
+        Some(enhance_probe_pkg::STUB_ENHANCER.id())
+    );
+    let mut reg = OperationRegistry::new();
+    reg.register(&enhance_probe_pkg::ECHO_PROMPT_REGISTRATION)
+        .unwrap();
+    let mut enh_session = cpu_session(Arc::new(CheckpointWeightStore::new()));
+    let mut enh_host = SessionRequestHost::new(&mut enh_session);
+    // Notice NO ChildDispatcher is bound and `Prompt::from_text` defaults to `Enhance::Auto` —
+    // dispatch MUST execute `echo_prompt` verbatim with zero implicit enhancer call!
+    let tok = enh_host.dispatch_token();
+    let echoed = with_request(&mut enh_host, |req| {
+        block_on(reg.dispatch_typed(
+            &tok,
+            enhance_probe_pkg::ECHO_PROMPT,
+            req,
+            Prompt::from_text("raw prompt"),
+        ))
+    })
+    .expect("entrypoint(enhance = ...) must be purely descriptive without implicit enhancer call");
+    assert_eq!(echoed, "raw prompt");
 }

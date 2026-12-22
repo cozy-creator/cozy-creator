@@ -87,6 +87,7 @@ pub struct Pending<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
     reusable: bool,
     lineage_error: Option<String>,
+    on_reusable: Option<Box<dyn FnOnce() + Send>>,
     consumed: bool,
     _brand: Brand<'r>,
 }
@@ -104,6 +105,16 @@ impl<'r, T> Pending<'r, T> {
         outcome: AuthorResult<T>,
         lineage_error: Option<String>,
     ) -> Self {
+        Self::ready_with_reusable_hook(outcome, lineage_error, None)
+    }
+
+    /// Wrap an already-computed Phase 1 stage result with a lineage check and an optional hook
+    /// invoked when the caller opts into cross-request reuse via `.reusable()`.
+    pub(crate) fn ready_with_reusable_hook(
+        outcome: AuthorResult<T>,
+        lineage_error: Option<String>,
+        on_reusable: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(PendingStageInner {
                 outcome: Some(outcome),
@@ -113,6 +124,7 @@ impl<'r, T> Pending<'r, T> {
             })),
             reusable: false,
             lineage_error,
+            on_reusable,
             consumed: false,
             _brand: PhantomData,
         }
@@ -136,6 +148,7 @@ impl<'r, T> Pending<'r, T> {
                 state: Arc::clone(&state),
                 reusable: false,
                 lineage_error,
+                on_reusable: None,
                 consumed: false,
                 _brand: PhantomData,
             },
@@ -152,6 +165,11 @@ impl<'r, T> Pending<'r, T> {
     /// [`AuthorError::MissingLineage`] instead of silently caching or ignoring the request.
     pub fn reusable(mut self) -> Self {
         self.reusable = true;
+        if self.lineage_error.is_none()
+            && let Some(hook) = self.on_reusable.take()
+        {
+            hook();
+        }
         self
     }
 
@@ -247,6 +265,31 @@ impl<T> Drop for PendingFuture<'_, T> {
     fn drop(&mut self) {
         if !self.completed {
             cancel_inner(&self.state);
+        }
+    }
+}
+
+struct ThreadWake(std::thread::Thread);
+
+impl std::task::Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Synchronously drive an in-process `IntoFuture` to completion without async runtime overhead.
+pub(crate) fn block_on<F: IntoFuture>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut.into_future());
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
         }
     }
 }

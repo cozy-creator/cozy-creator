@@ -397,6 +397,13 @@ pub enum PlanError {
 
 const EXACT: PrecisionEffects = PrecisionEffects::EXACT_DENSE_F32;
 
+const fn half_prob_attention(accumulation: Accumulation) -> PrecisionEffects {
+    PrecisionEffects {
+        accumulation,
+        ..EXACT
+    }
+}
+
 const fn exact_sparsity(sparsity: Sparsity) -> PrecisionEffects {
     PrecisionEffects { sparsity, ..EXACT }
 }
@@ -535,15 +542,17 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
     // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
     // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
-    // (such as VAE attention) routes to dedicated F32-score tiled rows (`single_head_sdpa_tiled_*`).
+    // (such as VAE attention) routes to dedicated tiled rows (`single_head_sdpa_tiled_*`) that
+    // compute scores/softmax in F32 then cast probabilities to BF16/F16 before `P @ V` (so their
+    // declared `accumulation` is honestly `Bf16` / `F16`, NOT `EXACT`).
     attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
     attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
     KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
     KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
     KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
     KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
-    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Range { min: 257, max: 4096 }, EXACT, WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
-    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Range { min: 257, max: 4096 }, EXACT, WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Range { min: 257, max: 4096 }, half_prob_attention(Accumulation::Bf16), WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Range { min: 257, max: 4096 }, half_prob_attention(Accumulation::F16), WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
@@ -569,6 +578,9 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention", OpTag::Attention, EXACT) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention", OpTag::MaskedAttention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_causal", OpTag::MaskedAttention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_block_sparse", OpTag::MaskedAttention, exact_sparsity(Sparsity::BlockSparse)) },
     cpu("cpu_ref_rope", OpTag::RoPE, EXACT),
     cpu("cpu_ref_qk_norm_rope", OpTag::QkNormRope, EXACT),
     cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
@@ -591,6 +603,11 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_dense", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: EXACT, workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_causal", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::Causal), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_block", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::BlockSparse), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { capture_safe: false, ..backend("cuda_backend::timestep_embedding", OpTag::TimestepEmbedding, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::tap", OpTag::Tap, NO_W) },
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
     KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
     KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
@@ -655,6 +672,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, effects: exact_sparsity(Sparsity::Causal), capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention_causal", OpTag::KvAttention, NO_W) },
+    cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -683,24 +702,29 @@ pub fn select_kernel_from_table(
     // Dtype and layout come from the primary input; auxiliary inputs (RoPE cos/sin tables) differ.
     let primary = input_descs.first();
     let head_dim = match &node.op {
-        OpKind::Attention(params) => Some(params.head_dim),
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
+            Some(params.head_dim)
+        }
         OpKind::KvAttention { head_dim, .. } => Some(*head_dim),
         OpKind::RoPE { head_dim, .. }
         | OpKind::QkNormRope { head_dim, .. }
         | OpKind::RopePos { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
-    let is_gqa = matches!(&node.op, OpKind::Attention(params) if params.kv_heads != params.heads)
-        || matches!(
-            &node.op,
-            OpKind::KvAttention {
-                heads, kv_heads, ..
-            } if kv_heads != heads
-        );
+    let is_gqa = matches!(
+        &node.op,
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. }
+            if params.kv_heads != params.heads
+    ) || matches!(
+        &node.op,
+        OpKind::KvAttention {
+            heads, kv_heads, ..
+        } if kv_heads != heads
+    );
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
-        OpKind::Attention(params) => {
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
             let mask_sparsity = params.mask.required_sparsity().mask();
             req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
         }
@@ -1211,5 +1235,50 @@ mod tests {
         let arena = &ladder.primary().expect("tier 0").arena;
         assert_eq!(arena.kernel_choices[0].workspace_bytes, Some(QUERIED));
         assert_eq!(arena.workspace_slices[&graph.nodes[0].id].len, QUERIED);
+    }
+
+    #[test]
+    fn single_head_sdpa_tiled_honestly_declares_half_probability_precision_not_exact() {
+        use crate::exec::graph::AccumulationMask;
+
+        let bf16_row = KERNEL_TABLE
+            .iter()
+            .find(|r| r.kernel_id == "cuda_backend::single_head_sdpa_tiled_bf16")
+            .expect("single_head_sdpa_tiled_bf16 row");
+        let f16_row = KERNEL_TABLE
+            .iter()
+            .find(|r| r.kernel_id == "cuda_backend::single_head_sdpa_tiled_f16")
+            .expect("single_head_sdpa_tiled_f16 row");
+        assert_ne!(bf16_row.effects, PrecisionEffects::EXACT_DENSE_F32);
+        assert_ne!(f16_row.effects, PrecisionEffects::EXACT_DENSE_F32);
+        assert_eq!(bf16_row.effects.accumulation, Accumulation::Bf16);
+        assert_eq!(f16_row.effects.accumulation, Accumulation::F16);
+
+        // Strict exact F32-accumulation contract MUST refuse half-cast probability rows!
+        let exact_bf16 = attention_graph(DType::Bf16, 512, AttentionMask::Dense, PrecisionReq::exact_dense());
+        assert!(matches!(
+            select_kernels_for_graph(&exact_bf16, ExecTarget::Sm120),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+        let exact_f16 = attention_graph(DType::Fp16, 512, AttentionMask::Dense, PrecisionReq::exact_dense());
+        assert!(matches!(
+            select_kernels_for_graph(&exact_f16, ExecTarget::Sm120),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+
+        // Explicitly permitting BF16 / F16 probability precision selects the honest row.
+        let allow_bf16 = PrecisionReq::exact_dense()
+            .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16));
+        let g_bf16 = attention_graph(DType::Bf16, 512, AttentionMask::Dense, allow_bf16);
+        let c_bf16 = select_kernels_for_graph(&g_bf16, ExecTarget::Sm120).unwrap();
+        assert_eq!(c_bf16[0].kernel_id, "cuda_backend::single_head_sdpa_tiled_bf16");
+        assert_eq!(c_bf16[0].effects.accumulation, Accumulation::Bf16);
+
+        let allow_f16 = PrecisionReq::exact_dense()
+            .with_accumulation(AccumulationMask::F32.union(AccumulationMask::F16));
+        let g_f16 = attention_graph(DType::Fp16, 512, AttentionMask::Dense, allow_f16);
+        let c_f16 = select_kernels_for_graph(&g_f16, ExecTarget::Sm120).unwrap();
+        assert_eq!(c_f16[0].kernel_id, "cuda_backend::single_head_sdpa_tiled_f16");
+        assert_eq!(c_f16[0].effects.accumulation, Accumulation::F16);
     }
 }

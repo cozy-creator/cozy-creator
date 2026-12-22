@@ -3,15 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use executor_api::{Answer, ByteGrant};
 use serde_json::{Value, json};
 use strassen::author::{
-    AuthorError, AuthorResult, CancelToken, ChildByteGrant, ChildDispatcher, ChildWaitPermit,
-    PendingChild, PermitReleaseGuard,
+    AuthorError, AuthorResult, CancelToken, ChildByteGrant, ChildDispatcher, ChildEvent,
+    ChildWaitPermit, PendingChild, PermitReleaseGuard,
 };
 
 use crate::model_need::{AnswerDemux, FrameSink};
@@ -69,12 +69,45 @@ pub fn parse_gpu_release_answer(ans: Answer) -> GpuReleaseResponse {
     }
 }
 
+/// Parse an engine [`Answer`] to `kind = "gpu_reacquire"` without discarding refusals
+/// (`review-5400-delta` A15).
+pub fn parse_gpu_reacquire_answer(ans: Answer) -> Result<(), String> {
+    if !ans.ok {
+        let reason = if ans.detail.is_empty() {
+            if ans.code.is_empty() {
+                "gpu_reacquire_refused".to_owned()
+            } else {
+                ans.code
+            }
+        } else if ans.code.is_empty() {
+            ans.detail
+        } else {
+            format!("{}: {}", ans.code, ans.detail)
+        };
+        return Err(reason);
+    }
+    match ans.state.as_str() {
+        "reacquired" | "no_grant_held" => Ok(()),
+        other => Err(format!("unexpected gpu_reacquire state '{other}'")),
+    }
+}
+
+#[derive(Default)]
+struct ActiveSuspension {
+    waiters: usize,
+    grant_token: Option<String>,
+}
+
 /// Parent wait-permit hook forwarding `Request::GpuRelease` to `Engine::calls` while suspended,
-/// refusing loudly if the engine refuses or IPC fails, and sending `Request::GpuReacquire` on drop.
+/// reference-counting concurrent child waiters (`review-5400-delta` A2), refusing loudly if the
+/// engine refuses or IPC fails, sending `Request::GpuReacquire` ONLY when the last waiter drops,
+/// and poisoning the permit if `gpu_reacquire` fails (`review-5400-delta` A15).
 pub struct IpcGpuReleasePermit {
     sink: Arc<dyn FrameSink>,
     demux: Arc<AnswerDemux>,
     request_seq: Arc<AtomicU64>,
+    active: Arc<Mutex<ActiveSuspension>>,
+    reacquire_error: Arc<Mutex<Option<String>>>,
 }
 
 impl IpcGpuReleasePermit {
@@ -87,69 +120,135 @@ impl IpcGpuReleasePermit {
             sink,
             demux,
             request_seq,
+            active: Arc::new(Mutex::new(ActiveSuspension::default())),
+            reacquire_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_reacquire_failure(slot: &Mutex<Option<String>>, reason: String) {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(reason);
         }
     }
 }
 
 impl ChildWaitPermit for IpcGpuReleasePermit {
     fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
-        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-        let rx = self.demux.register(seq).ok_or_else(|| {
-            AuthorError::ResourceExhausted(
-                "cannot suspend GPU parent for child wait: IPC demux closed".to_owned(),
-            )
-        })?;
-        if let Err(err) = self
-            .sink
-            .send_frame(&json!({ "event": "request", "seq": seq, "kind": "gpu_release" }))
-        {
-            self.demux.cancel_waiter(seq);
-            return Err(AuthorError::ResourceExhausted(format!(
-                "gpu_release IPC send failed: {err}"
-            )));
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
         }
-        let ans = rx.recv().map_err(|_| {
-            AuthorError::ResourceExhausted(
-                "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
-            )
-        })?;
-        match parse_gpu_release_answer(ans) {
-            GpuReleaseResponse::NoGrantHeld => Ok(PermitReleaseGuard::noop()),
-            GpuReleaseResponse::Released { grant_token } => {
-                let sink = Arc::clone(&self.sink);
-                let demux = Arc::clone(&self.demux);
-                let request_seq = Arc::clone(&self.request_seq);
-                Ok(PermitReleaseGuard::new(move || {
-                    let rseq = request_seq.fetch_add(1, Ordering::Relaxed);
-                    let rx = demux.register(rseq);
-                    if sink
-                        .send_frame(&json!({
-                            "event": "request",
-                            "seq": rseq,
-                            "kind": "gpu_reacquire",
-                            "grant_token": grant_token,
-                        }))
-                        .is_err()
-                    {
-                        demux.cancel_waiter(rseq);
-                        return;
-                    }
-                    if let Some(rx) = rx {
-                        let _ = rx.recv();
-                    }
-                }))
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        if active.waiters == 0 {
+            let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+            let rx = self.demux.register(seq).ok_or_else(|| {
+                AuthorError::ResourceExhausted(
+                    "cannot suspend GPU parent for child wait: IPC demux closed".to_owned(),
+                )
+            })?;
+            if let Err(err) = self
+                .sink
+                .send_frame(&json!({ "event": "request", "seq": seq, "kind": "gpu_release" }))
+            {
+                self.demux.cancel_waiter(seq);
+                return Err(AuthorError::ResourceExhausted(format!(
+                    "gpu_release IPC send failed: {err}"
+                )));
             }
-            GpuReleaseResponse::Refused { reason } => {
-                if reason.contains("multi-GPU") || reason.contains("unsupported") {
-                    Err(AuthorError::Unsupported {
-                        op: "gpu_release".into(),
-                        detail: reason,
-                    })
-                } else {
-                    Err(AuthorError::ResourceExhausted(reason))
+            let ans = rx.recv().map_err(|_| {
+                AuthorError::ResourceExhausted(
+                    "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
+                )
+            })?;
+            match parse_gpu_release_answer(ans) {
+                GpuReleaseResponse::NoGrantHeld => {
+                    active.grant_token = None;
+                }
+                GpuReleaseResponse::Released { grant_token } => {
+                    active.grant_token = Some(grant_token);
+                }
+                GpuReleaseResponse::Refused { reason } => {
+                    if reason.contains("multi-GPU")
+                        || reason.contains("unsupported")
+                        || reason.contains("not yet supported")
+                    {
+                        return Err(AuthorError::Unsupported {
+                            op: "gpu_release".into(),
+                            detail: reason,
+                        });
+                    }
+                    return Err(AuthorError::ResourceExhausted(reason));
                 }
             }
         }
+        active.waiters = active.waiters.saturating_add(1);
+        drop(active);
+
+        let sink = Arc::clone(&self.sink);
+        let demux = Arc::clone(&self.demux);
+        let request_seq = Arc::clone(&self.request_seq);
+        let active_arc = Arc::clone(&self.active);
+        let reacquire_error = Arc::clone(&self.reacquire_error);
+        Ok(PermitReleaseGuard::new(move || {
+            let mut g = active_arc.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiters = g.waiters.saturating_sub(1);
+            if g.waiters > 0 {
+                return;
+            }
+            let Some(grant_token) = g.grant_token.take() else {
+                return;
+            };
+            let rseq = request_seq.fetch_add(1, Ordering::Relaxed);
+            let Some(rx) = demux.register(rseq) else {
+                Self::record_reacquire_failure(
+                    &reacquire_error,
+                    "gpu_reacquire IPC demux closed".to_owned(),
+                );
+                return;
+            };
+            if let Err(err) = sink.send_frame(&json!({
+                "event": "request",
+                "seq": rseq,
+                "kind": "gpu_reacquire",
+                "grant_token": grant_token,
+            })) {
+                demux.cancel_waiter(rseq);
+                Self::record_reacquire_failure(
+                    &reacquire_error,
+                    format!("gpu_reacquire IPC send failed: {err}"),
+                );
+                return;
+            }
+            match rx.recv() {
+                Ok(ans) => {
+                    if let Err(reason) = parse_gpu_reacquire_answer(ans) {
+                        Self::record_reacquire_failure(&reacquire_error, reason);
+                    }
+                }
+                Err(_) => {
+                    Self::record_reacquire_failure(
+                        &reacquire_error,
+                        "gpu_reacquire IPC channel closed before engine acknowledged reacquire"
+                            .to_owned(),
+                    );
+                }
+            }
+        }))
+    }
+
+    fn reacquire_error(&self) -> Option<AuthorError> {
+        self.reacquire_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|reason| {
+                AuthorError::ResourceExhausted(format!(
+                    "gpu_reacquire failed (parent grant poisoned): {reason}"
+                ))
+            })
     }
 }
 
@@ -287,6 +386,115 @@ fn map_byte_grants(grants: Vec<ByteGrant>) -> Vec<ChildByteGrant> {
         .collect()
 }
 
+fn normalize_hex_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Preserve and hydrate typed artifact handle wire fields (`artifact_id`, `media_type`, `width`,
+/// `height`, lowercase 64-hex `content_digest`, `byte_len`, `byte_grant`) across `Engine::calls`
+/// child results (`review-5400-delta` A14).
+fn hydrate_artifact_handles(result_json: &str, grants: &[ChildByteGrant]) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(result_json) else {
+        return result_json.to_owned();
+    };
+    fn walk(value: &mut Value, path: &mut Vec<String>, grants: &[ChildByteGrant]) {
+        match value {
+            Value::Object(map) => {
+                let cur_path = path.join(".");
+                let is_artifact_leaf = map.contains_key("artifact_id")
+                    || map.contains_key("asset_ref")
+                    || map
+                        .get("content_digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .is_some()
+                    || map
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .is_some();
+                if is_artifact_leaf {
+                    let existing_hex = map
+                        .get("content_digest")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_hex_sha256)
+                        .or_else(|| {
+                            map.get("digest")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_hex_sha256)
+                        })
+                        .or_else(|| {
+                            map.get("asset_ref")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_hex_sha256)
+                        });
+                    let matched_grant = grants.iter().find(|g| {
+                        g.output_id == cur_path
+                            || existing_hex.as_deref().is_some_and(|hex| {
+                                normalize_hex_sha256(&g.digest).as_deref() == Some(hex)
+                            })
+                    });
+                    let final_hex = existing_hex.or_else(|| {
+                        matched_grant.and_then(|g| normalize_hex_sha256(&g.digest))
+                    });
+                    if let Some(ref hex) = final_hex {
+                        map.insert("content_digest".into(), Value::String(hex.clone()));
+                    }
+                    if !map.contains_key("artifact_id")
+                        && let Some(ref hex) = final_hex
+                    {
+                        map.insert(
+                            "artifact_id".into(),
+                            Value::String(format!("art-{}", &hex[..16])),
+                        );
+                    }
+                    if !map.contains_key("media_type")
+                        && let Some(g) = matched_grant
+                        && !g.media_type.is_empty()
+                    {
+                        map.insert("media_type".into(), Value::String(g.media_type.clone()));
+                    }
+                    if !map.contains_key("byte_len") {
+                        if let Some(sz) = map.get("size_bytes").and_then(Value::as_u64) {
+                            map.insert("byte_len".into(), json!(sz));
+                        } else if let Some(g) = matched_grant {
+                            map.insert("byte_len".into(), json!(g.length));
+                        }
+                    }
+                    if !map.contains_key("byte_grant")
+                        && let Some(g) = matched_grant
+                        && !g.digest.is_empty()
+                    {
+                        map.insert("byte_grant".into(), Value::String(g.digest.clone()));
+                    }
+                    return;
+                }
+                for (k, v) in map.iter_mut() {
+                    path.push(k.clone());
+                    walk(v, path, grants);
+                    path.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter_mut().enumerate() {
+                    path.push(i.to_string());
+                    walk(item, path, grants);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut root, &mut Vec::new(), grants);
+    serde_json::to_string(&root).unwrap_or_else(|_| result_json.to_owned())
+}
+
 fn classify_answer(
     ans: Answer,
     call_index: u64,
@@ -309,14 +517,14 @@ fn classify_answer(
         return Some((Err(err), grants));
     }
     match ans.state.as_str() {
-        "completed" | "succeeded" => Some((
-            Ok(if ans.result.is_empty() {
+        "completed" | "succeeded" => {
+            let hydrated = if ans.result.is_empty() {
                 "null".into()
             } else {
-                ans.result
-            }),
-            grants,
-        )),
+                hydrate_artifact_handles(&ans.result, &grants)
+            };
+            Some((Ok(hydrated), grants))
+        }
         "canceled" | "cancelled" => Some((Err(cancel_err_for(call_index, child_cancel)), grants)),
         "failed" | "refused" => Some((
             Err(dispatch_err(
@@ -394,6 +602,7 @@ impl ChildDispatcher for IpcChildDispatcher {
             .spawn(move || {
                 let _guard = slot_guard;
                 let mut rx = first_rx;
+                let mut last_progress_seq = 0u64;
                 loop {
                     let Ok(ans) = rx.recv() else {
                         let err = if child_cancel.is_cancelled() {
@@ -404,6 +613,30 @@ impl ChildDispatcher for IpcChildDispatcher {
                         completer.complete(Err(err));
                         return;
                     };
+                    if let Some(ref prog) = ans.progress
+                        && prog.sequence > last_progress_seq
+                    {
+                        last_progress_seq = prog.sequence;
+                        let payload = &prog.payload.0;
+                        let step = payload
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let total = payload
+                            .get("total")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let message = payload
+                            .get("stage")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        completer.push_event(ChildEvent::Progress {
+                            step,
+                            total,
+                            message,
+                        });
+                    }
                     if let Some((outcome, grants)) =
                         classify_answer(ans, call_index, &child_cancel)
                     {
@@ -659,5 +892,190 @@ mod tests {
         pcanceled.state = "canceled".into();
         let (pres, _) = classify_answer(pcanceled, 7, &child).unwrap();
         assert!(matches!(pres, Err(AuthorError::Cancelled)));
+    }
+
+    #[test]
+    fn ipc_gpu_release_permit_refcounts_concurrent_waiters_and_poisons_on_failed_reacquire() {
+        // 1. Two concurrent waiters share ONE gpu_release and ONE gpu_reacquire on last drop!
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-shared".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "reacquired".into();
+                    a.result = "gpu-grant-shared".into();
+                    Some(a)
+                }
+                _ => None,
+            }
+        });
+        let permit = IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let g1 = permit.suspend_for_child_wait().expect("waiter 1 succeeds");
+        let g2 = permit
+            .suspend_for_child_wait()
+            .expect("waiter 2 shares active suspension without double-release refusal");
+        assert_eq!(sink.frames.lock().unwrap().len(), 1);
+        drop(g1);
+        assert_eq!(
+            sink.frames.lock().unwrap().len(),
+            1,
+            "dropping 1st of 2 concurrent waiters must NOT reacquire yet"
+        );
+        drop(g2);
+        let sent = sink.frames.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["kind"], "gpu_release");
+        assert_eq!(sent[1]["kind"], "gpu_reacquire");
+        assert!(permit.reacquire_error().is_none());
+
+        // 2. Refused `gpu_reacquire` poisons the permit loudly (NEVER silent continuation!).
+        let demux_fail = Arc::new(AnswerDemux::new(None));
+        let sink_fail = MockSink::new(Arc::clone(&demux_fail), |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-99".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => Some(Answer::refused(
+                    s,
+                    "gpu_reacquire_refused",
+                    "parent run was canceled",
+                )),
+                _ => None,
+            }
+        });
+        let permit_fail = IpcGpuReleasePermit::new(
+            Arc::clone(&sink_fail) as Arc<dyn FrameSink>,
+            Arc::clone(&demux_fail),
+            Arc::new(AtomicU64::new(1)),
+        );
+        let gf = permit_fail.suspend_for_child_wait().unwrap();
+        assert!(permit_fail.reacquire_error().is_none());
+        drop(gf);
+        let poison = permit_fail
+            .reacquire_error()
+            .expect("failed gpu_reacquire must poison permit");
+        assert!(
+            matches!(poison, AuthorError::ResourceExhausted(ref msg) if msg.contains("parent run was canceled")),
+            "got {poison:?}"
+        );
+        let next_try = permit_fail
+            .suspend_for_child_wait()
+            .expect_err("poisoned permit must refuse further waits");
+        assert!(matches!(next_try, AuthorError::ResourceExhausted(_)));
+    }
+
+    #[test]
+    fn image_artifact_handle_roundtrips_child_call_with_hex_digest_and_metadata_intact() {
+        let digest = [0xab_u8; 32];
+        let expected_hex = "ab".repeat(32);
+        let img = strassen::author::Image::from_handle(
+            "img-7-abababababababab",
+            "image/png",
+            128,
+            64,
+            digest,
+            4096,
+            Some("grant:img:7:abababababababab".into()),
+        )
+        .unwrap();
+
+        // Outgoing child call payload serializes `content_digest` as 64 lowercase hex chars!
+        let raw_payload = serde_json::to_string(&json!({ "image": img })).unwrap();
+        let wrapped = wrap_serving_payload(&raw_payload).unwrap();
+        let wire: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(wire["payload"]["image"]["artifact_id"], "img-7-abababababababab");
+        assert_eq!(wire["payload"]["image"]["media_type"], "image/png");
+        assert_eq!(wire["payload"]["image"]["width"], 128);
+        assert_eq!(wire["payload"]["image"]["height"], 64);
+        assert_eq!(wire["payload"]["image"]["content_digest"], expected_hex);
+        assert_eq!(
+            wire["payload"]["image"]["byte_grant"],
+            "grant:img:7:abababababababab"
+        );
+
+        // Incoming Engine::calls answer preserving Image handle + engine asset_ref/digest fields.
+        let parent = CancelToken::new();
+        let child = parent.child();
+        let mut ans = Answer::ok(10);
+        ans.state = "succeeded".into();
+        ans.result = json!({
+            "artifact_id": "img-7-abababababababab",
+            "media_type": "image/png",
+            "width": 128,
+            "height": 64,
+            "content_digest": expected_hex,
+            "byte_len": 4096,
+            "byte_grant": "grant:img:7:abababababababab",
+            "asset_ref": format!("sha256:{expected_hex}"),
+            "digest": format!("sha256:{expected_hex}"),
+            "size_bytes": 4096
+        })
+        .to_string();
+        ans.byte_grants.push(ByteGrant {
+            output_id: String::new(),
+            kind: "image".into(),
+            digest: format!("sha256:{expected_hex}"),
+            local: PathBuf::from("/tmp/img.png"),
+            length: 4096,
+            content_bytes: 4096,
+            media_type: "image/png".into(),
+        });
+        let (res, grants) = classify_answer(ans, 0, &child).unwrap();
+        assert_eq!(grants.len(), 1);
+        let decoded: strassen::author::Image =
+            serde_json::from_str(&res.unwrap()).expect("Image must deserialize cleanly");
+        assert_eq!(decoded.artifact_id(), "img-7-abababababababab");
+        assert_eq!(decoded.media_type(), "image/png");
+        assert_eq!(decoded.width(), 128);
+        assert_eq!(decoded.height(), 64);
+        assert_eq!(decoded.content_digest(), digest);
+        assert_eq!(decoded.byte_grant(), Some("grant:img:7:abababababababab"));
+
+        // Also verify engine-rewritten leaf (with `asset_ref`/`digest`/`width`/`height` only)
+        // hydrates cleanly into a valid `Image` handle!
+        let mut ans_rewritten = Answer::ok(11);
+        ans_rewritten.state = "succeeded".into();
+        ans_rewritten.result = json!({
+            "asset_ref": format!("sha256:{expected_hex}"),
+            "digest": format!("sha256:{expected_hex}"),
+            "media_type": "image/webp",
+            "width": 256,
+            "height": 256,
+            "size_bytes": 8192
+        })
+        .to_string();
+        ans_rewritten.byte_grants.push(ByteGrant {
+            output_id: String::new(),
+            kind: "image".into(),
+            digest: format!("sha256:{expected_hex}"),
+            local: PathBuf::from("/tmp/img.webp"),
+            length: 8192,
+            content_bytes: 8192,
+            media_type: "image/webp".into(),
+        });
+        let (res2, _) = classify_answer(ans_rewritten, 1, &child).unwrap();
+        let decoded2: strassen::author::Image = serde_json::from_str(&res2.unwrap())
+            .expect("hydrated engine leaf must deserialize as Image");
+        assert_eq!(decoded2.width(), 256);
+        assert_eq!(decoded2.height(), 256);
+        assert_eq!(decoded2.media_type(), "image/webp");
+        assert_eq!(decoded2.content_digest(), digest);
+        assert!(decoded2.byte_grant().is_some());
     }
 }

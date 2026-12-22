@@ -202,7 +202,7 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
     let emb_shape = o.shape(emb)?;
     let seq_len = emb_shape[0];
     let x0 = o.reshape(emb, [1, seq_len, c.hidden_size])?;
-    let mut x = o.tap("embedding", None, x0);
+    let mut x = o.tap_layer("embedding", None, x0);
 
     let causal_seq = p.seq(MediaAttention::Causal);
     let q_dim = c.heads * c.head_dim;
@@ -261,11 +261,11 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
             let down = b.linear("ffn_down", act, c.hidden_size)?;
             b.add(u, down)
         })?;
-        x = o.tap("l_out", Some(i), x);
+        x = o.tap_layer("l_out", Some(i), x);
     }
 
-    let x = o.tap("result_pre_norm", None, x);
-    let z = o.tap(
+    let x = o.tap_layer("result_pre_norm", None, x);
+    let z = o.tap_layer(
         "result_norm",
         None,
         o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,

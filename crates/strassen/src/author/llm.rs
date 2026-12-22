@@ -31,7 +31,9 @@ use std::time::Instant;
 use cozytensors::sha256::Sha256;
 use serde::{Deserialize, Serialize};
 
-use crate::author::facade::{HandleRecord, RequestHost, Tensor};
+use crate::author::facade::{
+    HandleRecord, RequestHost, Tensor, lineage_for_host_tensor, lineage_for_llm_encoded,
+};
 use crate::author::host_tensor::HostTensor;
 use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
 use crate::author::needs::SlotConfig;
@@ -3090,7 +3092,7 @@ pub(crate) fn execute_encode_text<'r, FWrap>(
     wrap_tensor: FWrap,
 ) -> AuthorResult<Encoded<'r>>
 where
-    FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
     if spec.taps.ordered.is_empty() {
         return Err(AuthorError::InvalidOp {
@@ -3359,17 +3361,30 @@ where
             detail: "encoder graph produced zero outputs".into(),
         });
     }
-    let hidden = wrap_tensor(outs.remove(0), true);
-    let layers: Vec<Tensor<'r>> = outs.into_iter().map(|rec| wrap_tensor(rec, true)).collect();
+    let cond_digest = spec.conditioning_digest(role, "strassen-llm");
+    let weight_ctx = host.reusable_weight_context();
+    let hidden_lin = lineage_for_llm_encoded(&cond_digest, graph.fingerprint.0, weight_ctx, "hidden");
+    let hidden = wrap_tensor(outs.remove(0), Some(hidden_lin));
+    let layers: Vec<Tensor<'r>> = outs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rec)| {
+            let tag = format!("layer.{idx}");
+            let lin = lineage_for_llm_encoded(&cond_digest, graph.fingerprint.0, weight_ctx, &tag);
+            wrap_tensor(rec, Some(lin))
+        })
+        .collect();
 
     // Build attention mask (`1` for valid kept rows, `0` for padded tail).
     let mut mask_bytes = vec![1u8; kept_len];
     mask_bytes.resize(out_len, 0u8);
-    let mask_rec = host.import_host_tensor(HostTensor::from_raw(
+    let mask_ht = HostTensor::from_raw(
         TensorDesc::contiguous(vec![1, out_len], DType::U8),
         mask_bytes,
-    )?)?;
-    let mask = Some(wrap_tensor(mask_rec, true));
+    )?;
+    let mask_lin = lineage_for_host_tensor("encoded.mask", &mask_ht, Some(cond_digest.as_slice()));
+    let mask_rec = host.import_host_tensor(mask_ht)?;
+    let mask = Some(wrap_tensor(mask_rec, Some(mask_lin)));
 
     // Align metadata (`kinds`, `image_spans`, `image_pad_mask`) to `effective_drop` & `out_len`.
     let mut out_kinds: Vec<TokenKind> = tokens.kinds()[effective_drop..].to_vec();
@@ -3416,7 +3431,7 @@ fn ensure_kv_layers_ready<'r, FWrap>(
     wrap_tensor: &FWrap,
 ) -> AuthorResult<()>
 where
-    FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
     if session.kv_layers.is_empty() {
         for spec in specs {
@@ -3433,8 +3448,8 @@ where
                     return Err(e);
                 }
             };
-            let k_t = wrap_tensor(k_rec, false);
-            let v_t = wrap_tensor(v_rec, false);
+            let k_t = wrap_tensor(k_rec, None);
+            let v_t = wrap_tensor(v_rec, None);
             let (k_sid, _, _) = host.create_state(k_t.handle_id())?;
             let (v_sid, _, _) = match host.create_state(v_t.handle_id()) {
                 Ok(r) => r,
@@ -3480,8 +3495,8 @@ where
                     return Err(e);
                 }
             };
-            let new_k = wrap_tensor(new_k_rec, false);
-            let new_v = wrap_tensor(new_v_rec, false);
+            let new_k = wrap_tensor(new_k_rec, None);
+            let new_v = wrap_tensor(new_v_rec, None);
             let (nk_sid, _, _) = host.create_state(new_k.handle_id())?;
             let (nv_sid, _, _) = match host.create_state(new_v.handle_id()) {
                 Ok(r) => r,
@@ -3557,7 +3572,7 @@ fn commit_kv_append<'r, FWrap>(
     wrap_tensor: &FWrap,
 ) -> AuthorResult<()>
 where
-    FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
     if new_kv_handles.is_empty() {
         return Ok(());
@@ -3652,8 +3667,8 @@ where
             l.dtype,
             Layout::Bshd,
         );
-        let nk = wrap_tensor(host.create_zeros(desc.clone())?, false);
-        let nv = wrap_tensor(host.create_zeros(desc)?, false);
+        let nk = wrap_tensor(host.create_zeros(desc.clone())?, None);
+        let nv = wrap_tensor(host.create_zeros(desc)?, None);
         let (nk_sid, _, _) = host.create_state(nk.handle_id())?;
         let (nv_sid, _, _) = match host.create_state(nv.handle_id()) {
             Ok(r) => r,
@@ -3823,7 +3838,7 @@ fn run_lm_forward_step<'r, FWrap>(
     wrap_tensor: &FWrap,
 ) -> AuthorResult<Option<Vec<f32>>>
 where
-    FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
     let seq_len = token_ids.len();
     if seq_len == 0 {
@@ -4066,7 +4081,7 @@ pub(crate) fn execute_generate<'r, FWrap>(
     wrap_tensor: FWrap,
 ) -> (AuthorResult<Generated>, Vec<TextDelta>)
 where
-    FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
     let mut events_out = Vec::new();
     let gen_t0 = Instant::now();
@@ -4170,8 +4185,8 @@ where
                         .into_iter()
                         .map(|rl| KvLayerState {
                             layer: rl.layer,
-                            k: wrap_tensor(rl.k_rec, false),
-                            v: wrap_tensor(rl.v_rec, false),
+                            k: wrap_tensor(rl.k_rec, None),
+                            v: wrap_tensor(rl.v_rec, None),
                             cap: rl.cap,
                             kv_heads: rl.kv_heads,
                             head_dim: rl.head_dim,

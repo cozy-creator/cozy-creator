@@ -41,7 +41,7 @@ pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, R
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
     ChildFuture, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted,
-    Operation, PendingChild, PermitReleaseGuard, spawn_via_dispatcher,
+    Operation, PendingChild, PermitReleaseGuard, SharedChildWaitPermit, spawn_via_dispatcher,
 };
 pub use contract::{
     ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
@@ -76,7 +76,7 @@ pub use net::{
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use ops::{
     Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
-    SeqSegSpec,
+    SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use pipeline::compile_plan_for;
@@ -92,10 +92,10 @@ pub use registry::{
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use sampler::{
-    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, Prediction, Preds, Sampler,
-    SamplerKind, Step, StepInfo, Truncation, UniPcState, apply_guidance_f32,
-    cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr, step_dpm_2m_f32,
-    step_euler_f32, step_heun_f32, step_unipc_f32,
+    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, Prediction, PredictionKind,
+    Preds, Sampler, SamplerKind, SigmaSpace, Step, StepInfo, Truncation, UniPcState,
+    apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
+    step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
 pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
 pub use text::{

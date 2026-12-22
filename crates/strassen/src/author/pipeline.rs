@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::author::child::{
-    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, spawn_via_dispatcher,
+    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, SharedChildWaitPermit,
+    spawn_via_dispatcher,
 };
 use crate::author::net::{AuthorError, AuthorResult, Net, Value, WeightResolver, WeightSlot};
 use crate::author::tiling::{
@@ -1138,7 +1139,7 @@ impl<B: ExecBackend> LocalComputeHost<B> {
         self
     }
     pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self {
-        self.wait_permit = Some(p);
+        self.wait_permit = Some(Arc::new(SharedChildWaitPermit::new(p)));
         self
     }
 

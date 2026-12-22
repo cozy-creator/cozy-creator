@@ -206,6 +206,74 @@ impl Drop for PermitReleaseGuard {
 /// return a no-op guard on a GPU parent whose grant was not released!).
 pub trait ChildWaitPermit: Send + Sync {
     fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard>;
+
+    /// Sticky failure recorded if a prior GPU grant reacquisition failed when dropping a
+    /// [`PermitReleaseGuard`] (`review-5400-delta` A15). When `Some`, the parent MUST NOT
+    /// silently continue computing without a valid grant.
+    fn reacquire_error(&self) -> Option<AuthorError> {
+        None
+    }
+}
+
+struct ActiveSuspension {
+    waiters: usize,
+    guard: Option<PermitReleaseGuard>,
+}
+
+/// Per-request reference-counted [`ChildWaitPermit`] sharing one underlying suspension guard
+/// across concurrent child waiters (e.g. `join(a, b)`, `Children`) (`review-5400-delta` A2).
+///
+/// The first active waiter calls the underlying `suspend_for_child_wait()`; concurrent waiters
+/// increment the refcount and share the same suspension cleanly without triggering double-release
+/// refusals; the underlying guard drops (reacquiring the parent grant) ONLY when the last waiter
+/// drops.
+pub struct SharedChildWaitPermit {
+    inner: Arc<dyn ChildWaitPermit>,
+    active: Arc<Mutex<ActiveSuspension>>,
+}
+
+impl SharedChildWaitPermit {
+    pub fn new(inner: Arc<dyn ChildWaitPermit>) -> Self {
+        Self {
+            inner,
+            active: Arc::new(Mutex::new(ActiveSuspension {
+                waiters: 0,
+                guard: None,
+            })),
+        }
+    }
+}
+
+impl ChildWaitPermit for SharedChildWaitPermit {
+    fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+        if let Some(err) = self.inner.reacquire_error() {
+            return Err(err);
+        }
+        let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if g.waiters == 0 {
+            if let Some(err) = self.inner.reacquire_error() {
+                return Err(err);
+            }
+            let underlying = self.inner.suspend_for_child_wait()?;
+            g.guard = Some(underlying);
+        }
+        g.waiters = g.waiters.saturating_add(1);
+        drop(g);
+        let active = Arc::clone(&self.active);
+        Ok(PermitReleaseGuard::new(move || {
+            let mut g = active.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiters = g.waiters.saturating_sub(1);
+            if g.waiters == 0 {
+                // Drop the underlying guard while holding `active` so reacquire finishes strictly
+                // before any subsequent waiter can send another release.
+                let _ = g.guard.take();
+            }
+        }))
+    }
+
+    fn reacquire_error(&self) -> Option<AuthorError> {
+        self.inner.reacquire_error()
+    }
 }
 
 /// Artifact/byte grant returned alongside a settled child answer (`cr-444` Spec #5 / `review-5400-author` S9).
@@ -243,6 +311,7 @@ const DEFAULT_MAX_CHILD_EVENTS: usize = 64;
 struct PendingState {
     call_index: u64,
     outcome: Option<ChildRawOutcome>,
+    settled: bool,
     byte_grants: Vec<ChildByteGrant>,
     waker: Option<Waker>,
     cancelled: bool,
@@ -259,9 +328,10 @@ fn settle_state(
 ) {
     let (waker, event_waker) = {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.outcome.is_some() {
+        if g.settled {
             return;
         }
+        g.settled = true;
         g.outcome = Some(outcome);
         g.byte_grants = byte_grants;
         g.cancel_hook = None;
@@ -283,11 +353,13 @@ pub struct ChildCompleter {
     completed: bool,
 }
 impl ChildCompleter {
-    /// Emit a coalesced provisional event when the parent has opted into [`Child::events`].
+    /// Emit a coalesced provisional event buffered in the child's bounded FIFO queue so events
+    /// emitted BEFORE `Child::events()` / `ChildEvents::next()` is polled are never lost
+    /// (`review-5400-delta` A15).
     pub fn push_event(&self, event: ChildEvent) {
         let waker = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.events_enabled || g.outcome.is_some() {
+            if g.settled {
                 return;
             }
             if g.events.len() >= DEFAULT_MAX_CHILD_EVENTS {
@@ -357,6 +429,7 @@ impl PendingChild {
         let state = Arc::new(Mutex::new(PendingState {
             call_index,
             outcome: None,
+            settled: false,
             byte_grants: Vec::new(),
             waker: None,
             cancelled: false,
@@ -391,6 +464,7 @@ impl PendingChild {
         let state = Arc::new(Mutex::new(PendingState {
             call_index,
             outcome: Some(outcome),
+            settled: true,
             byte_grants,
             waker: None,
             cancelled: false,
@@ -417,8 +491,7 @@ impl PendingChild {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .outcome
-            .is_some()
+            .settled
     }
     pub fn byte_grants(&self) -> Vec<ChildByteGrant> {
         self.state
@@ -434,10 +507,11 @@ impl PendingChild {
         self.child_cancel.cancel();
         let (hook, waker, event_waker) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if g.cancelled || g.outcome.is_some() {
+            if g.cancelled || g.settled {
                 return;
             }
             g.cancelled = true;
+            g.settled = true;
             let hook = g.cancel_hook.take();
             let err = if self.child_cancel.is_parent_cancelled() {
                 AuthorError::Cancelled
@@ -461,13 +535,14 @@ impl PendingChild {
     }
 
     fn take_or_poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<ChildRawOutcome> {
-        let (hook, err) = {
+        let (hook, event_waker, err) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(outcome) = g.outcome.take() {
                 return Poll::Ready(outcome);
             }
             if self.child_cancel.is_cancelled() {
                 g.cancelled = true;
+                g.settled = true;
                 let err = if self.child_cancel.is_self_cancelled() {
                     AuthorError::ChildCancelled {
                         call_index: self.call_index,
@@ -475,7 +550,7 @@ impl PendingChild {
                 } else {
                     AuthorError::Cancelled
                 };
-                (g.cancel_hook.take(), err)
+                (g.cancel_hook.take(), g.event_waker.take(), err)
             } else {
                 if let Some(cx) = cx {
                     g.waker = Some(cx.waker().clone());
@@ -485,6 +560,9 @@ impl PendingChild {
         };
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(waker) = event_waker {
+            waker.wake();
         }
         let err = if self.child_cancel.is_parent_cancelled() {
             AuthorError::Cancelled
@@ -644,30 +722,41 @@ impl<'r, O> Child<'r, O> {
     /// Opt into coalesced, bounded progress and provisional preview events emitted by this child
     /// (`API-REVISION.md` A19).
     pub fn events(&self) -> ChildEvents<'r> {
+        let mut buffered = VecDeque::new();
         let state = self.pending.as_ref().map(|p| {
             let mut g = p.state.lock().unwrap_or_else(|e| e.into_inner());
             g.events_enabled = true;
+            buffered.append(&mut g.events);
             Arc::clone(&p.state)
         });
         ChildEvents {
             state,
+            buffered,
             _scope: PhantomData,
         }
     }
 }
 
 /// Opt-in bounded event stream for a running [`Child<'r, O>`] (`API-REVISION.md` A19).
+///
+/// Events emitted before `events()` / `next()` is polled are buffered in an internal `VecDeque`
+/// and drained cleanly even after the child completes or is polled first (`review-5400-delta` A15).
 pub struct ChildEvents<'r> {
     state: Option<Arc<Mutex<PendingState>>>,
+    buffered: VecDeque<ChildEvent>,
     _scope: PhantomData<fn(&'r ()) -> &'r ()>,
 }
 
 impl<'r> ChildEvents<'r> {
     /// Non-blocking pop of the next buffered [`ChildEvent`], if any.
     pub fn try_recv(&mut self) -> Option<ChildEvent> {
+        if let Some(ev) = self.buffered.pop_front() {
+            return Some(ev);
+        }
         let st = self.state.as_ref()?;
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-        g.events.pop_front()
+        self.buffered.append(&mut g.events);
+        self.buffered.pop_front()
     }
 
     /// Await the next [`ChildEvent`], returning `None` once the child settles and buffered events drain.
@@ -686,14 +775,18 @@ impl Future for NextChildEvent<'_, '_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        if let Some(ev) = this.events.buffered.pop_front() {
+            return Poll::Ready(Some(ev));
+        }
         let Some(ref st) = this.events.state else {
             return Poll::Ready(None);
         };
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ev) = g.events.pop_front() {
+        this.events.buffered.append(&mut g.events);
+        if let Some(ev) = this.events.buffered.pop_front() {
             return Poll::Ready(Some(ev));
         }
-        if g.outcome.is_some() {
+        if g.settled {
             return Poll::Ready(None);
         }
         g.event_waker = Some(cx.waker().clone());
@@ -740,6 +833,13 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
         if let Poll::Ready(raw) = this.pending.take_or_poll(Some(cx)) {
             this.completed = true;
             this.active_guard = None;
+            if let Some(err) = this
+                .wait_permit
+                .as_deref()
+                .and_then(ChildWaitPermit::reacquire_error)
+            {
+                return Poll::Ready(Err(err));
+            }
             return Poll::Ready(decode_output(this.operation, raw));
         }
         if this.active_guard.is_none()
@@ -751,6 +851,13 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
                     if let Poll::Ready(raw) = this.pending.take_or_poll(None) {
                         this.completed = true;
                         this.active_guard = None;
+                        if let Some(err) = this
+                            .wait_permit
+                            .as_deref()
+                            .and_then(ChildWaitPermit::reacquire_error)
+                        {
+                            return Poll::Ready(Err(err));
+                        }
                         return Poll::Ready(decode_output(this.operation, raw));
                     }
                 }
@@ -866,6 +973,13 @@ impl<'r, O: DeserializeOwned + 'r> NextCompleted<'_, 'r, O> {
                 self.children.remaining -= 1;
                 self.children.cursor = (idx + 1) % n;
                 self.active_guard = None;
+                if let Some(err) = child
+                    .wait_permit
+                    .as_deref()
+                    .and_then(ChildWaitPermit::reacquire_error)
+                {
+                    return Some((idx, Err(err)));
+                }
                 return Some((idx, decode_output(child.operation, raw)));
             }
         }
@@ -1216,5 +1330,203 @@ mod tests {
         assert_eq!(block_on(Request::new(&mut h).spawn(WORK, 21)).unwrap(), 42);
         assert!(*gpu.held.lock().unwrap() && gpu.releases.load(Ordering::Relaxed) >= 2);
         gpu.release();
+    }
+
+    #[test]
+    fn concurrent_join_of_two_children_refcounts_permit_with_one_release_and_one_reacquire() {
+        struct StrictSingleSuspendPermit {
+            suspended: Mutex<bool>,
+            releases: AtomicUsize,
+            reacquires: AtomicUsize,
+        }
+        struct StrictPermitArc(Arc<StrictSingleSuspendPermit>);
+        impl ChildWaitPermit for StrictPermitArc {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+                let mut s = self.0.suspended.lock().unwrap();
+                if *s {
+                    return Err(AuthorError::ResourceExhausted(
+                        "parent GPU grant is already suspended".into(),
+                    ));
+                }
+                *s = true;
+                self.0.releases.fetch_add(1, Ordering::AcqRel);
+                let inner = Arc::clone(&self.0);
+                Ok(PermitReleaseGuard::new(move || {
+                    let mut s = inner.suspended.lock().unwrap();
+                    *s = false;
+                    inner.reacquires.fetch_add(1, Ordering::AcqRel);
+                }))
+            }
+        }
+
+        // Minimal `join(a, b)` future polling both ChildFutures concurrently.
+        struct Join2<A: Future, B: Future> {
+            a: Pin<Box<A>>,
+            b: Pin<Box<B>>,
+            a_out: Option<A::Output>,
+            b_out: Option<B::Output>,
+        }
+        impl<A, B> Future for Join2<A, B>
+        where
+            A: Future,
+            B: Future,
+            A::Output: Unpin,
+            B::Output: Unpin,
+        {
+            type Output = (A::Output, B::Output);
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                if this.a_out.is_none()
+                    && let Poll::Ready(v) = this.a.as_mut().poll(cx)
+                {
+                    this.a_out = Some(v);
+                }
+                if this.b_out.is_none()
+                    && let Poll::Ready(v) = this.b.as_mut().poll(cx)
+                {
+                    this.b_out = Some(v);
+                }
+                if this.a_out.is_some() && this.b_out.is_some() {
+                    Poll::Ready((this.a_out.take().unwrap(), this.b_out.take().unwrap()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        let strict = Arc::new(StrictSingleSuspendPermit {
+            suspended: Mutex::new(false),
+            releases: AtomicUsize::new(0),
+            reacquires: AtomicUsize::new(0),
+        });
+        let raw_permit: Arc<dyn ChildWaitPermit> = Arc::new(StrictPermitArc(Arc::clone(&strict)));
+        let d = ManualDisp::new(8);
+        let mut h = host(
+            Arc::clone(&d) as Arc<dyn ChildDispatcher>,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_wait_permit(raw_permit);
+        let mut r = Request::new(&mut h);
+        let c1 = r.spawn(WORK, 10);
+        let c2 = r.spawn(WORK, 20);
+        let e1 = d.take(c1.child_id());
+        let e2 = d.take(c2.child_id());
+
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            e1.completer.complete(Ok("11".into()));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            e2.completer.complete(Ok("22".into()));
+        });
+        let (r1, r2) = block_on(Join2 {
+            a: Box::pin(c1.into_future()),
+            b: Box::pin(c2.into_future()),
+            a_out: None,
+            b_out: None,
+        });
+        t.join().unwrap();
+        assert_eq!(r1.unwrap(), 11);
+        assert_eq!(r2.unwrap(), 22);
+        assert_eq!(strict.releases.load(Ordering::Acquire), 1);
+        assert_eq!(strict.reacquires.load(Ordering::Acquire), 1);
+        assert!(!*strict.suspended.lock().unwrap());
+    }
+
+    #[test]
+    fn child_events_buffers_early_events_and_never_hangs_after_child_polled_first() {
+        let d = ManualDisp::new(8);
+        let mut h = host(
+            Arc::clone(&d) as Arc<dyn ChildDispatcher>,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut r = Request::new(&mut h);
+
+        // 1. Events emitted BEFORE `child.events()` is called AND child settled BEFORE `events.next()`.
+        let c1 = r.spawn(WORK, 1);
+        let e1 = d.take(c1.child_id());
+        e1.completer.push_event(ChildEvent::Progress {
+            step: 1,
+            total: 2,
+            message: "early-1".into(),
+        });
+        e1.completer.push_event(ChildEvent::Progress {
+            step: 2,
+            total: 2,
+            message: "early-2".into(),
+        });
+        e1.completer.complete(Ok("77".into()));
+        let mut evs1 = c1.events();
+        // Poll child FIRST (which consumes `PendingState::outcome`!).
+        assert_eq!(block_on(c1).unwrap(), 77);
+        // Draining `evs1.next()` MUST yield both early events and then `None` (NEVER hang!).
+        assert_eq!(
+            block_on(evs1.next()),
+            Some(ChildEvent::Progress {
+                step: 1,
+                total: 2,
+                message: "early-1".into(),
+            })
+        );
+        assert_eq!(
+            block_on(evs1.next()),
+            Some(ChildEvent::Progress {
+                step: 2,
+                total: 2,
+                message: "early-2".into(),
+            })
+        );
+        assert_eq!(block_on(evs1.next()), None);
+
+        // 2. Zero events, child polled first -> `evs.next()` returns `None` immediately (no hang).
+        let c2 = r.spawn(WORK, 2);
+        let e2 = d.take(c2.child_id());
+        let mut evs2 = c2.events();
+        e2.completer.complete(Ok("88".into()));
+        assert_eq!(block_on(c2).unwrap(), 88);
+        assert_eq!(block_on(evs2.next()), None);
+    }
+
+    #[test]
+    fn child_future_propagates_poisoned_reacquire_error_instead_of_silent_success() {
+        struct PoisonOnReacquire {
+            poisoned: Arc<Mutex<Option<String>>>,
+        }
+        impl ChildWaitPermit for PoisonOnReacquire {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+                let p = Arc::clone(&self.poisoned);
+                Ok(PermitReleaseGuard::new(move || {
+                    *p.lock().unwrap() = Some("gpu_reacquire_refused: lane lost".into());
+                }))
+            }
+            fn reacquire_error(&self) -> Option<AuthorError> {
+                self.poisoned
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(AuthorError::ResourceExhausted)
+            }
+        }
+        let permit: Arc<dyn ChildWaitPermit> = Arc::new(PoisonOnReacquire {
+            poisoned: Arc::new(Mutex::new(None)),
+        });
+        let d = ManualDisp::new(8);
+        let mut h = host(
+            Arc::clone(&d) as Arc<dyn ChildDispatcher>,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_wait_permit(permit);
+        let mut r = Request::new(&mut h);
+        let c = r.spawn(WORK, 5);
+        let e = d.take(c.child_id());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            e.completer.complete(Ok("55".into()));
+        });
+        let err = block_on(c).expect_err("failed reacquire must fail child.await loudly");
+        t.join().unwrap();
+        assert!(
+            matches!(err, AuthorError::ResourceExhausted(ref m) if m.contains("lane lost")),
+            "got {err:?}"
+        );
     }
 }

@@ -12,18 +12,20 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
 use crate::author::needs::SlotConfig;
 use crate::author::net::{
-    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, Value, WeightResolver,
-    WeightSlot,
+    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, RecordedSeq, RecordedSeqSeg,
+    Value, WeightResolver, WeightSlot,
 };
 use crate::exec::graph::{
-    AttentionMask, AttentionParams, CanonicalF32, DType, GateMode, Layout, Moe, NormKind, OpGraph,
-    PrecisionReq, TensorDesc,
+    AttentionMask, AttentionParams, AttnBiasKind, AttnExtraMeta, AttnSegKind, CanonicalF32, DType,
+    GateMode, Layout, Moe, NormKind, OpGraph, PrecisionReq, TensorDesc,
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 
@@ -38,6 +40,18 @@ pub enum SegKind {
     Block,
     Dense,
     Isolated,
+}
+
+impl SegKind {
+    #[inline]
+    pub(crate) const fn to_attn_seg_kind(self) -> AttnSegKind {
+        match self {
+            Self::Causal => AttnSegKind::Causal,
+            Self::Block => AttnSegKind::Block,
+            Self::Dense => AttnSegKind::Dense,
+            Self::Isolated => AttnSegKind::Isolated,
+        }
+    }
 }
 
 /// Sequence length bucketing rule for reusable compiled executables (`A13`).
@@ -135,43 +149,235 @@ impl SeqLayout {
 }
 
 /// Recording-scoped sequence layout handle produced by binding [`SeqLayout`] (`A13`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Lengths are exposed strictly as bound runtime [`Value<'g>`] handles
+/// ([`Self::total_len_value`], [`Self::seg_len_value`]) rather than raw host `usize` accessors so
+/// model code cannot accidentally bake variable prompt lengths into compiled graph cache keys
+/// (`review-5400-delta` §4 #8).
+#[derive(Clone, Copy)]
 pub struct Seq<'g> {
-    total_len: usize,
-    capacity: usize,
-    seg_count: usize,
+    id: u32,
+    recorder: InputRecorder<'g>,
     _invariant: PhantomData<fn(&'g ()) -> &'g ()>,
 }
 
+impl fmt::Debug for Seq<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seq").field("id", &self.id).finish()
+    }
+}
+
+impl PartialEq for Seq<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Seq<'_> {}
+
+impl Hash for Seq<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
 impl<'g> Seq<'g> {
-    #[inline]
-    pub(crate) fn from_layout(layout: &SeqLayout) -> Self {
-        Self {
+    pub(crate) fn from_bound_layout(
+        recorder: InputRecorder<'g>,
+        layout: &SeqLayout,
+        total_val: Value<'g>,
+        seg_vals: &[Value<'g>],
+    ) -> Self {
+        let segments = layout
+            .segments()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| RecordedSeqSeg {
+                name: s.name.to_string(),
+                kind: s.kind.to_attn_seg_kind(),
+                len: s.len,
+                len_val: seg_vals.get(i).map(|v| v.id()),
+            })
+            .collect();
+        let id = recorder.register_seq(RecordedSeq {
             total_len: layout.total_len(),
             capacity: layout.capacity(),
-            seg_count: layout.segments().len(),
+            total_len_val: Some(total_val.id()),
+            segments,
+        });
+        Self {
+            id,
+            recorder,
             _invariant: PhantomData,
         }
     }
 
+    pub(crate) fn from_layout_in_recorder(recorder: InputRecorder<'g>, layout: &SeqLayout) -> Self {
+        let segments = layout
+            .segments()
+            .iter()
+            .map(|s| RecordedSeqSeg {
+                name: s.name.to_string(),
+                kind: s.kind.to_attn_seg_kind(),
+                len: s.len,
+                len_val: None,
+            })
+            .collect();
+        let id = recorder.register_seq(RecordedSeq {
+            total_len: layout.total_len(),
+            capacity: layout.capacity(),
+            total_len_val: None,
+            segments,
+        });
+        Self {
+            id,
+            recorder,
+            _invariant: PhantomData,
+        }
+    }
+
+    /// Bound runtime `[1] I64` value carrying the total logical sequence length (can be passed
+    /// directly to [`Attn::key_len`] or [`Ops::slice_at`] without baking prompt length into the
+    /// compiled graph key).
     #[inline]
-    pub const fn len(self) -> usize {
-        self.total_len
+    pub fn total_len_value(&self) -> Value<'g> {
+        self.recorder.seq_total_len_val(self.id)
+    }
+
+    /// Bound runtime `[1] I64` value carrying the logical length of segment `name`.
+    #[inline]
+    pub fn seg_len_value(&self, name: &str) -> AuthorResult<Value<'g>> {
+        self.recorder.seq_seg_len_val(self.id, name)
     }
 
     #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.total_len == 0
+    pub(crate) fn host_total_len(self) -> usize {
+        self.recorder.seq_host_meta(self.id).0
     }
 
     #[inline]
-    pub const fn capacity(self) -> usize {
-        self.capacity
+    #[allow(dead_code)]
+    pub(crate) fn host_capacity(self) -> usize {
+        self.recorder.seq_host_meta(self.id).1
     }
 
     #[inline]
-    pub const fn segment_count(self) -> usize {
-        self.seg_count
+    pub(crate) fn host_segments(self) -> Vec<(AttnSegKind, usize)> {
+        self.recorder.seq_host_meta(self.id).2
+    }
+
+    #[inline]
+    pub(crate) fn host_segment_count(self) -> usize {
+        self.recorder.seq_host_meta(self.id).2.len()
+    }
+}
+
+/// Sinusoidal half ordering convention for [`TimeEmbed`] (`review-5400-delta` §4 #10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimeEmbedOrder {
+    /// `[cos(t * freqs), sin(t * freqs)]` (Diffusers `flip_sin_to_cos = true`, FLUX, SDXL, LTX).
+    CosSin,
+    /// `[sin(t * freqs), cos(t * freqs)]` (Transformer / ADM / DiT `flip_sin_to_cos = false`).
+    SinCos,
+}
+
+/// Sinusoidal timestep embedding convention for [`Ops::timestep_embedding`]
+/// (`API-REVISION.md` §3 / `review-5400-delta` §4 #10).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimeEmbed {
+    pub scale: f32,
+    pub order: TimeEmbedOrder,
+    pub shift: f32,
+    pub max_period: f32,
+    pub round_input: Option<DType>,
+}
+
+impl TimeEmbed {
+    /// FLUX / Diffusers `Timesteps(flip_sin_to_cos = true, downscale_freq_shift = 0, scale = 1000.0)`.
+    pub const FLUX: Self = Self {
+        scale: 1000.0,
+        order: TimeEmbedOrder::CosSin,
+        shift: 0.0,
+        max_period: 10_000.0,
+        round_input: None,
+    };
+
+    /// Diffusers `Timesteps(flip_sin_to_cos = true, downscale_freq_shift = 0, scale = 1000.0)`.
+    pub const DIFFUSERS_X1000: Self = Self::FLUX;
+
+    /// Unscaled cos-first (`[cos; sin]`, `scale = 1.0`, `shift = 0.0`, `max_period = 10_000.0`).
+    pub const COS_FIRST: Self = Self {
+        scale: 1.0,
+        order: TimeEmbedOrder::CosSin,
+        shift: 0.0,
+        max_period: 10_000.0,
+        round_input: None,
+    };
+
+    /// Unscaled sin-first (`[sin; cos]`, `scale = 1.0`, `shift = 0.0`, `max_period = 10_000.0`).
+    pub const SIN_FIRST: Self = Self {
+        scale: 1.0,
+        order: TimeEmbedOrder::SinCos,
+        shift: 0.0,
+        max_period: 10_000.0,
+        round_input: None,
+    };
+
+    /// Sin-first scaled by `10_000.0`.
+    pub const SIN_FIRST_X1E4: Self = Self {
+        scale: 10_000.0,
+        order: TimeEmbedOrder::SinCos,
+        shift: 0.0,
+        max_period: 10_000.0,
+        round_input: None,
+    };
+
+    /// Diffusers `downscale_freq_shift = 1.0` (`[cos; sin]`, `scale = 1.0`).
+    pub const DIFFUSERS_SHIFT1: Self = Self {
+        scale: 1.0,
+        order: TimeEmbedOrder::CosSin,
+        shift: 1.0,
+        max_period: 10_000.0,
+        round_input: None,
+    };
+
+    /// Qwen / BF16-rounded input convention (`bf16(bf16(t) * 1000.0)`, `[cos; sin]`).
+    pub const QWEN: Self = Self {
+        scale: 1000.0,
+        order: TimeEmbedOrder::CosSin,
+        shift: 0.0,
+        max_period: 10_000.0,
+        round_input: Some(DType::Bf16),
+    };
+
+    #[inline]
+    pub const fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    #[inline]
+    pub const fn with_order(mut self, order: TimeEmbedOrder) -> Self {
+        self.order = order;
+        self
+    }
+
+    #[inline]
+    pub const fn with_shift(mut self, shift: f32) -> Self {
+        self.shift = shift;
+        self
+    }
+
+    #[inline]
+    pub const fn with_max_period(mut self, max_period: f32) -> Self {
+        self.max_period = max_period;
+        self
+    }
+
+    #[inline]
+    pub const fn round_input(mut self, dtype: DType) -> Self {
+        self.round_input = Some(dtype);
+        self
     }
 }
 
@@ -312,6 +518,9 @@ impl<'g> Ops<'g> {
     }
 
     /// Record a single-output `forward(ops, inputs)` using the default weight slot (`"model"`).
+    ///
+    /// Low-level harness entry; model operations should use `req.compute` / `req.sample`.
+    #[doc(hidden)]
     pub fn record<F>(
         input_descs: &[(&str, TensorDesc)],
         resolver: &dyn WeightResolver,
@@ -324,6 +533,7 @@ impl<'g> Ops<'g> {
     }
 
     /// Record a single-output `forward(ops, inputs)` with an explicit default weight slot name.
+    #[doc(hidden)]
     pub fn record_with_slot<F>(
         default_slot: impl Into<String>,
         input_descs: &[(&str, TensorDesc)],
@@ -339,6 +549,7 @@ impl<'g> Ops<'g> {
     }
 
     /// Record a multi-output `forward(ops, inputs)` using the default weight slot (`"model"`).
+    #[doc(hidden)]
     pub fn record_multi<F>(
         input_descs: &[(&str, TensorDesc)],
         resolver: &dyn WeightResolver,
@@ -351,6 +562,7 @@ impl<'g> Ops<'g> {
     }
 
     /// Record a multi-output `forward(ops, inputs)` with an explicit default weight slot name.
+    #[doc(hidden)]
     pub fn record_multi_with_slot<F>(
         default_slot: impl Into<String>,
         input_descs: &[(&str, TensorDesc)],
@@ -370,6 +582,7 @@ impl<'g> Ops<'g> {
     }
 
     /// Record a multi-output `forward(ops, inputs)` with explicit slot and Ulysses rank topology.
+    #[doc(hidden)]
     pub fn record_multi_with_slot_and_rank<F>(
         default_slot: impl Into<String>,
         ulysses_rank: UlyssesRankConfig,
@@ -437,8 +650,8 @@ impl<'g> Ops<'g> {
     }
 
     /// Mark an upstream named tap site (live ONLY when selected in requested `Taps`) (`f0fb08ccc` §4).
-    pub fn tap(&self, name: &'static str, layer: Option<usize>, v: Value<'g>) -> Value<'g> {
-        self.net.tap(name, layer, v)
+    pub fn tap_layer(&self, name: &'static str, layer: Option<usize>, v: Value<'g>) -> Value<'g> {
+        self.net.tap_layer(name, layer, v)
     }
 
     pub(crate) fn recorded_taps(&self) -> Vec<(&'static str, Option<usize>, Value<'g>)> {
@@ -514,9 +727,13 @@ impl<'g> Ops<'g> {
 
     /// Scaled dot-product attention over `q` and one or more logical `(k, v)` sources (`A13`).
     ///
-    /// - Multi-source `kv` concatenates logically along the key sequence axis (single source = zero copy).
-    /// - If `q` was partitioned via [`Self::shard_sequence`], sequence-parallel Ulysses execution
-    ///   is enabled automatically with TRUE unpadded lengths from `Seq<'g>` (never `local_len * world_size`).
+    /// - Multi-source `kv` concatenates logically along the key sequence axis (single source = zero
+    ///   copy) and computes the exact summed valid key length across every source.
+    /// - If `q` and `kv` are partitioned via [`Self::shard_sequence`], sequence-parallel Ulysses
+    ///   execution is enabled automatically with TRUE unpadded lengths from each operand (never
+    ///   inheriting only source 0's length or clamping unpartitioned K/V to `q`'s length).
+    /// - Enforces segment masks (`Causal`, `Block`, `Dense`, `Isolated`), `Causal::Block(n)`,
+    ///   dynamic runtime `key_len`, and additive `Bias::Key` / `Bias::Segment` on both CPU and CUDA.
     pub fn attention(
         &self,
         q: Value<'g>,
@@ -529,10 +746,14 @@ impl<'g> Ops<'g> {
                 detail: "attention requires at least one (k, v) source".into(),
             });
         }
-        if p.bias.is_some() {
-            return Err(AuthorError::Unsupported {
+        let q_desc = self.net.desc(q)?;
+        if q_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
                 op: "attention".into(),
-                detail: "attention score bias tensor not yet supported on current backend".into(),
+                detail: format!(
+                    "attention q expects 4D [B, S, H, D], got {:?}",
+                    q_desc.shape
+                ),
             });
         }
         if p.query_rows.is_some() {
@@ -549,24 +770,182 @@ impl<'g> Ops<'g> {
                     .into(),
             });
         }
+        let batch = q_desc.shape[0];
+        let world_size = self.net.ulysses_rank().world_size;
+
+        // Compute the true logical valid length of every K/V source and trim any single-rank
+        // trailing pad before concatenating multiple K/V sources so padding never lands between
+        // concatenated sources (`review-5400-delta` A3).
+        let mut sum_kv_valid = 0usize;
+        let mut any_kv_part = false;
+        let mut trimmed_ks = Vec::with_capacity(kv.len());
+        let mut trimmed_vs = Vec::with_capacity(kv.len());
+        for &(ki, vi) in kv {
+            let kd = self.net.desc(ki)?;
+            let vd = self.net.desc(vi)?;
+            if kd.shape.len() != 4 || vd.shape != kd.shape {
+                return Err(AuthorError::InvalidShape {
+                    op: "attention".into(),
+                    detail: format!(
+                        "attention k/v source expects matching 4D [B, S, H_kv, D], got k={:?}, v={:?}",
+                        kd.shape, vd.shape
+                    ),
+                });
+            }
+            let kp = self.net.value_partition(ki).filter(|pt| pt.axis == 1);
+            if kp.is_some() {
+                any_kv_part = true;
+            }
+            let valid_i = kp.map_or(kd.shape[1], |pt| pt.global_len);
+            sum_kv_valid =
+                sum_kv_valid
+                    .checked_add(valid_i)
+                    .ok_or_else(|| AuthorError::InvalidShape {
+                        op: "attention".into(),
+                        detail: "joint K/V valid length overflow".into(),
+                    })?;
+            if kv.len() > 1 && world_size <= 1 && valid_i < kd.shape[1] {
+                trimmed_ks.push(self.net.slice(ki, 1, 0, valid_i)?);
+                trimmed_vs.push(self.net.slice(vi, 1, 0, valid_i)?);
+            } else {
+                trimmed_ks.push(ki);
+                trimmed_vs.push(vi);
+            }
+        }
+
         let (k, v) = if kv.len() == 1 {
-            kv[0]
+            (trimmed_ks[0], trimmed_vs[0])
         } else {
-            let ks: Vec<Value<'g>> = kv.iter().map(|&(k, _)| k).collect();
-            let vs: Vec<Value<'g>> = kv.iter().map(|&(_, v)| v).collect();
-            (self.net.concat(&ks, 1)?, self.net.concat(&vs, 1)?)
+            (
+                self.net.concat(&trimmed_ks, 1)?,
+                self.net.concat(&trimmed_vs, 1)?,
+            )
         };
-        let q_part = self.net.value_partition(q);
-        let k_part = self.net.value_partition(k);
-        let sp = q_part.is_some();
-        let (global_seq_q, global_seq_kv) = match p.segments {
-            Some((q_seq, kv_seq)) => (Some(q_seq.len()), Some(kv_seq.len())),
-            None => (
-                q_part.map(|pt| pt.global_len),
-                k_part
-                    .map(|pt| pt.global_len)
-                    .or_else(|| q_part.map(|pt| pt.global_len)),
+        let k_desc = self.net.desc(k)?;
+        let q_part = self.net.value_partition(q).filter(|pt| pt.axis == 1);
+        let q_valid = q_part.map_or(q_desc.shape[1], |pt| pt.global_len);
+        // Only enable cross-rank Ulysses All-to-All when both Q and K/V participate in sequence
+        // sharding; when Q is sharded and K/V is unpartitioned (replicated), every rank already
+        // owns the complete K/V sequence for its local query slice.
+        let sp = q_part.is_some() && any_kv_part;
+
+        let (global_seq_q, global_seq_kv, q_segments, k_segments) = match p.segments {
+            Some((q_seq, kv_seq)) => (
+                Some(q_seq.host_total_len()),
+                Some(kv_seq.host_total_len()),
+                q_seq.host_segments(),
+                kv_seq.host_segments(),
             ),
+            None => {
+                if q_part.is_some() || any_kv_part || sum_kv_valid != k_desc.shape[1] {
+                    (Some(q_valid), Some(sum_kv_valid), Vec::new(), Vec::new())
+                } else {
+                    (None, None, Vec::new(), Vec::new())
+                }
+            }
+        };
+
+        let mut extra_inputs = Vec::new();
+        let key_len_input = if let Some(kl_val) = p.key_len {
+            let kl_desc = self.net.desc(kl_val)?;
+            if !matches!(kl_desc.dtype, DType::I64 | DType::I32) {
+                return Err(AuthorError::InvalidOp {
+                    op: "attention".into(),
+                    detail: format!(
+                        "attention key_len requires I64 or I32 dtype, got {}",
+                        kl_desc.dtype
+                    ),
+                });
+            }
+            let n = kl_desc.numel()?;
+            if n != 1 && n != batch {
+                return Err(AuthorError::InvalidShape {
+                    op: "attention".into(),
+                    detail: format!(
+                        "attention key_len shape {:?} must have 1 or batch ({batch}) elements",
+                        kl_desc.shape
+                    ),
+                });
+            }
+            let idx = 3 + extra_inputs.len();
+            extra_inputs.push(kl_val);
+            Some(idx)
+        } else {
+            None
+        };
+
+        let bias_input = if let Some(bias) = p.bias {
+            match bias {
+                Bias::Key(b_val) => {
+                    let bd = self.net.desc(b_val)?;
+                    if !matches!(bd.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+                        return Err(AuthorError::InvalidOp {
+                            op: "attention".into(),
+                            detail: format!(
+                                "attention Bias::Key requires float dtype, got {}",
+                                bd.dtype
+                            ),
+                        });
+                    }
+                    if bd.shape.is_empty() || bd.shape.len() > 4 {
+                        return Err(AuthorError::InvalidShape {
+                            op: "attention".into(),
+                            detail: format!(
+                                "attention Bias::Key expects rank 1..=4, got {:?}",
+                                bd.shape
+                            ),
+                        });
+                    }
+                    let idx = 3 + extra_inputs.len();
+                    extra_inputs.push(b_val);
+                    Some((idx, AttnBiasKind::Key))
+                }
+                Bias::Segment(b_val) => {
+                    if q_segments.is_empty() || k_segments.is_empty() {
+                        return Err(AuthorError::InvalidOp {
+                            op: "attention".into(),
+                            detail: "attention Bias::Segment requires non-empty Attn.segments"
+                                .into(),
+                        });
+                    }
+                    let bd = self.net.desc(b_val)?;
+                    if !matches!(bd.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+                        return Err(AuthorError::InvalidOp {
+                            op: "attention".into(),
+                            detail: format!(
+                                "attention Bias::Segment requires float dtype, got {}",
+                                bd.dtype
+                            ),
+                        });
+                    }
+                    let (nq, nk) = (q_segments.len(), k_segments.len());
+                    if bd.shape.len() < 2
+                        || bd.shape.len() > 4
+                        || bd.shape[bd.shape.len() - 2] != nq
+                        || bd.shape[bd.shape.len() - 1] != nk
+                    {
+                        return Err(AuthorError::InvalidShape {
+                            op: "attention".into(),
+                            detail: format!(
+                                "attention Bias::Segment expects trailing [{nq}, {nk}], got {:?}",
+                                bd.shape
+                            ),
+                        });
+                    }
+                    let idx = 3 + extra_inputs.len();
+                    extra_inputs.push(b_val);
+                    Some((idx, AttnBiasKind::Segment))
+                }
+            }
+        } else {
+            None
+        };
+
+        let attn_extra = AttnExtraMeta {
+            q_segments,
+            k_segments,
+            key_len_input,
+            bias_input,
         };
         let mask = match p.causal {
             Causal::None => AttentionMask::Dense,
@@ -589,12 +968,13 @@ impl<'g> Ops<'g> {
             q,
             k,
             v,
-            p.key_len,
             params,
             sp,
             global_seq_q,
             global_seq_kv,
             prec_override,
+            &extra_inputs,
+            Some(attn_extra),
         )
     }
 
@@ -643,7 +1023,7 @@ impl<'g> Ops<'g> {
     /// Bind a [`SeqLayout`] into a recording-local [`Seq<'g>`] handle (`A13`/`A14`).
     #[inline]
     pub fn seq(&self, layout: &SeqLayout) -> Seq<'g> {
-        Seq::from_layout(layout)
+        Seq::from_layout_in_recorder(self.input_recorder(), layout)
     }
 
     /// Declare sequence partitioning along `axis` with true unpadded sequence layout `seq` (`A14`).
@@ -653,12 +1033,49 @@ impl<'g> Ops<'g> {
         axis: usize,
         seq: Seq<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.net.shard_sequence_raw(x, axis, seq.len())
+        self.net.shard_sequence_raw(x, axis, seq.host_total_len())
     }
 
     /// Re-assemble a sequence-partitioned tensor back to its full unpadded sequence length (`A14`).
     pub fn gather_sequence(&self, x: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.gather_sequence(x)
+    }
+
+    /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, e.g. `TimeEmbed::FLUX`).
+    pub fn timestep_embedding(
+        &self,
+        t: Value<'g>,
+        dim: usize,
+        cfg: TimeEmbed,
+    ) -> AuthorResult<Value<'g>> {
+        let round_bf16 = match cfg.round_input {
+            None => false,
+            Some(DType::Bf16) => true,
+            Some(other) => {
+                return Err(AuthorError::Unsupported {
+                    op: "timestep_embedding".into(),
+                    detail: format!(
+                        "timestep_embedding round_input only supports DType::Bf16, got {other}"
+                    ),
+                });
+            }
+        };
+        self.net.timestep_embedding(
+            t,
+            dim,
+            cfg.scale,
+            matches!(cfg.order, TimeEmbedOrder::CosSin),
+            cfg.shift,
+            cfg.max_period,
+            round_bf16,
+        )
+    }
+
+    /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
+    ///
+    /// Performs zero host readback when tapping is disabled.
+    pub fn tap(&self, name: &str, v: Value<'g>) -> AuthorResult<Value<'g>> {
+        self.net.tap(name, v)
     }
 
     // ------------------------------------------------------------------------
@@ -729,12 +1146,12 @@ impl<'g> Ops<'g> {
                 }
             }
             Rows::Segments(seq) => {
-                if p_rows != x_rows && p_rows != seq.segment_count() {
+                if p_rows != x_rows && p_rows != seq.host_segment_count() {
                     return Err(AuthorError::InvalidShape {
                         op: op.to_owned(),
                         detail: format!(
                             "Rows::Segments expects {} segment rows or full {x_rows} rows, got {:?}",
-                            seq.segment_count(),
+                            seq.host_segment_count(),
                             p_desc.shape
                         ),
                     });

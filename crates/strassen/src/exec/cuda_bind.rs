@@ -75,6 +75,11 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal" => {
             (OpTag::KvAttention, HALF)
         }
+        "cuda_backend::masked_sdpa_dense"
+        | "cuda_backend::masked_sdpa_causal"
+        | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
+        "cuda_backend::timestep_embedding" => (OpTag::TimestepEmbedding, DENSE),
+        "cuda_backend::tap" => (OpTag::Tap, ANY),
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
@@ -871,6 +876,107 @@ fn check_operands(
                 .map_err(|e| e.to_string())?;
             }
             Ok(())
+        }
+        OpKind::MaskedAttention { params: p, extra } => {
+            let expected_ins = 3
+                + usize::from(extra.key_len_input.is_some())
+                + usize::from(extra.bias_input.is_some());
+            arity(ins, outs, expected_ins, 1)?;
+            let [b, sq, h, hd] = bshd(ins[0], "q")?;
+            let [kb, sk, kh, khd] = bshd(ins[1], "k")?;
+            same(ins[1], ins[2], "v vs k")?;
+            same(ins[0], outs[0], "masked_attention output vs q")?;
+            ensure(ins[1].dtype == ins[0].dtype, || {
+                "q and k/v dtypes differ".to_owned()
+            })?;
+            ensure(
+                p.heads > 0
+                    && p.kv_heads > 0
+                    && p.heads.is_multiple_of(p.kv_heads)
+                    && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                || {
+                    format!(
+                        "masked_attention q {:?} / k {:?} disagree with {p:?}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
+            ensure(has_workspace, || {
+                format!("{kernel_id} needs an F32 masked score workspace")
+            })?;
+            if let Some(kl_idx) = extra.key_len_input {
+                ensure(kl_idx < ins.len(), || {
+                    format!("key_len_input index {kl_idx} out of bounds for {}", ins.len())
+                })?;
+                let kl = ins[kl_idx];
+                ensure(
+                    matches!(kl.dtype, DType::I64 | DType::I32)
+                        && (kl.shape.is_empty() || kl.shape == [1] || kl.shape == [b]),
+                    || {
+                        format!(
+                            "masked_attention key_len must be I64/I32 with shape [], [1], or [{b}], got {:?} {}",
+                            kl.shape, kl.dtype
+                        )
+                    },
+                )?;
+            }
+            if let Some((b_idx, b_kind)) = extra.bias_input {
+                ensure(b_idx < ins.len(), || {
+                    format!("bias_input index {b_idx} out of bounds for {}", ins.len())
+                })?;
+                let bd = ins[b_idx];
+                ensure(
+                    matches!(bd.dtype, DType::F32 | DType::Bf16 | DType::Fp16),
+                    || format!("masked_attention bias dtype {} must be float", bd.dtype),
+                )?;
+                match b_kind {
+                    crate::exec::graph::AttnBiasKind::Key => {
+                        let _ = (sq, sk);
+                        ensure(
+                            !bd.shape.is_empty() && bd.shape.len() <= 4,
+                            || format!("Bias::Key rank must be 1..=4, got {:?}", bd.shape),
+                        )?;
+                    }
+                    crate::exec::graph::AttnBiasKind::Segment => {
+                        let nq = extra.q_segments.len();
+                        let nk = extra.k_segments.len();
+                        ensure(
+                            nq > 0
+                                && nk > 0
+                                && bd.shape.len() >= 2
+                                && bd.shape.len() <= 4
+                                && bd.shape[bd.shape.len() - 2] == nq
+                                && bd.shape[bd.shape.len() - 1] == nk,
+                            || {
+                                format!(
+                                    "Bias::Segment expects trailing [{nq}, {nk}], got {:?}",
+                                    bd.shape
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        OpKind::TimestepEmbedding { dim, .. } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(*dim > 0, || "timestep_embedding dim must be > 0".to_owned())?;
+            ensure(
+                matches!(ins[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
+                    && outs[0].dtype == ins[0].dtype
+                    && outs[0].shape.last() == Some(dim),
+                || {
+                    format!(
+                        "timestep_embedding {:?} ({}) -> {:?} ({}) incompatible with dim={dim}",
+                        ins[0].shape, ins[0].dtype, outs[0].shape, outs[0].dtype
+                    )
+                },
+            )
+        }
+        OpKind::Tap { .. } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "tap output")
         }
         OpKind::RoPE { head_dim, .. } => {
             arity(ins, outs, 3, 1)?;
@@ -2024,15 +2130,37 @@ mod tests {
         .unwrap();
         assert!(refusal(&g).contains("GQA"));
 
-        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) binds cleanly on GPU, while
-        // multi-head d=1024 is refused before launch.
+        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) casts probabilities to BF16:
+        // default strict F32-accumulation exact_dense() honestly refuses it at kernel selection,
+        // explicitly permitting BF16 accumulation binds cleanly on GPU, while multi-head d=1024
+        // is refused before launch (`review-5400-delta` §2 #8).
+        let allow_bf16_prob = crate::exec::graph::PrecisionReq::exact_dense().with_accumulation(
+            crate::exec::graph::AccumulationMask::F32
+                .union(crate::exec::graph::AccumulationMask::BF16),
+        );
         let vae_sdpa = [
             ("q", bf16(&[1, 16, 1, 1024])),
             ("k", bf16(&[1, 16, 1, 1024])),
             ("v", bf16(&[1, 16, 1, 1024])),
         ];
-        let g = Net::record(&vae_sdpa, &r, |net, x| {
+        let g_exact = Net::record(&vae_sdpa, &r, |net, x| {
             net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        assert!(plan_refusal(&g_exact).contains("accumulation=Bf16"));
+        let g = Net::record(&vae_sdpa, &r, |net, x| {
+            net.with_precision(allow_bf16_prob).attention(
                 x[0],
                 x[1],
                 x[2],
@@ -2054,7 +2182,7 @@ mod tests {
             ("v", bf16(&[1, 16, 4, 1024])),
         ];
         let g = Net::record(&mh_1024, &r, |net, x| {
-            net.attention(
+            net.with_precision(allow_bf16_prob).attention(
                 x[0],
                 x[1],
                 x[2],
@@ -2479,11 +2607,7 @@ mod tests {
 
     #[test]
     fn single_head_sdpa_tiled_selects_honest_kernel_row_not_cudnn() {
-        use crate::exec::graph::{GraphBuilder, PrecisionReq};
-        let mut b = GraphBuilder::new();
-        let q = b.input("q", bf16(&[1, 16, 1, 512]));
-        let k = b.input("k", bf16(&[1, 16, 1, 512]));
-        let v = b.input("v", bf16(&[1, 16, 1, 512]));
+        use crate::exec::graph::{Accumulation, AccumulationMask, GraphBuilder, PrecisionReq};
         let params = AttentionParams {
             heads: 1,
             kv_heads: 1,
@@ -2491,13 +2615,42 @@ mod tests {
             mask: AttentionMask::Dense,
             scale: None,
         };
+
+        // Strict F32-accumulation exact_dense() MUST refuse half-probability single-head SDPA.
+        let mut b_exact = GraphBuilder::new();
+        let qe = b_exact.input("q", bf16(&[1, 16, 1, 512]));
+        let ke = b_exact.input("k", bf16(&[1, 16, 1, 512]));
+        let ve = b_exact.input("v", bf16(&[1, 16, 1, 512]));
+        let oe = b_exact.attention(
+            "single_head_512_exact",
+            qe,
+            ke,
+            ve,
+            params.clone(),
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b_exact.mark_output(oe);
+        let g_exact = b_exact.finish().unwrap();
+        assert!(
+            plan_on_sm120(&g_exact).is_err(),
+            "exact_dense() must refuse single_head_sdpa_tiled_bf16 when probabilities cast to BF16"
+        );
+
+        // Allowing BF16 accumulation explicitly selects the honest row and binds cleanly.
+        let mut b = GraphBuilder::new();
+        let q = b.input("q", bf16(&[1, 16, 1, 512]));
+        let k = b.input("k", bf16(&[1, 16, 1, 512]));
+        let v = b.input("v", bf16(&[1, 16, 1, 512]));
         let out = b.attention(
             "single_head_512",
             q,
             k,
             v,
             params,
-            PrecisionReq::exact_dense(),
+            PrecisionReq::exact_dense()
+                .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16)),
             &[],
             &[],
         );
@@ -2507,6 +2660,10 @@ mod tests {
         assert_eq!(
             plan.arena.kernel_choices[0].kernel_id,
             "cuda_backend::single_head_sdpa_tiled_bf16"
+        );
+        assert_eq!(
+            plan.arena.kernel_choices[0].effects.accumulation,
+            Accumulation::Bf16
         );
         bind_cuda_plan(&g, &plan).expect("single_head_sdpa_tiled binds cleanly");
     }

@@ -759,6 +759,49 @@ fn allocate_tiled_arena(
     Ok(Some((tiled_arena, tiles)))
 }
 
+/// Planner-owned residency tier decision for persistent request tensors (`Q1 Option-B`).
+///
+/// When `plan.peak_total_vram_bytes + persistent_vram_bytes + surviving_output_bytes` exceeds the
+/// effective GPU cap (e.g. MOSS 4 MP 8.1 GiB ref K/V under a 6 GiB GPU cap), the planner computes
+/// the exact persistent tensor bytes to move into the bounded `HostMemoryBudget`-governed host-RAM
+/// tier (zero disk I/O, never exposed as a public author `spill_tensor` API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRamTierPlan {
+    /// Total persistent request tensor bytes currently resident in GPU VRAM.
+    pub persistent_vram_bytes: u64,
+    /// Combined VRAM demand (`plan_peak_vram + surviving_outputs + persistent_vram`).
+    pub total_requested_vram_bytes: u64,
+    /// Effective GPU VRAM cap.
+    pub effective_cap_bytes: u64,
+    /// Minimum persistent tensor bytes to move from VRAM into the bounded host-RAM tier (`0` when
+    /// everything fits resident in VRAM).
+    pub bytes_to_move_to_host_ram: u64,
+    /// Remaining VRAM headroom available for non-evicted persistent request tensors.
+    pub remaining_persistent_vram_budget: u64,
+}
+
+/// Compute the deterministic planner-owned host-RAM tier offload requirement (`Q1 Option-B`) for
+/// persistent request tensors alongside a plan under `effective_cap_bytes`.
+pub fn plan_persistent_tensor_host_ram_tier(
+    plan_peak_vram_bytes: u64,
+    surviving_output_bytes: u64,
+    persistent_vram_bytes: u64,
+    effective_cap_bytes: u64,
+) -> HostRamTierPlan {
+    let plan_plus_outputs = plan_peak_vram_bytes.saturating_add(surviving_output_bytes);
+    let total_requested_vram_bytes = plan_plus_outputs.saturating_add(persistent_vram_bytes);
+    let remaining_persistent_vram_budget = effective_cap_bytes.saturating_sub(plan_plus_outputs);
+    let bytes_to_move_to_host_ram =
+        persistent_vram_bytes.saturating_sub(remaining_persistent_vram_budget);
+    HostRamTierPlan {
+        persistent_vram_bytes,
+        total_requested_vram_bytes,
+        effective_cap_bytes,
+        bytes_to_move_to_host_ram,
+        remaining_persistent_vram_budget,
+    }
+}
+
 /// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
 /// (shared single source of truth between [`plan_residency_ladder`] and `cozy-runtime` live
 /// admission).
@@ -2325,4 +2368,32 @@ fn emit_tiled_two_stream_schedule(
     });
 
     Ok(schedule)
+}
+
+#[cfg(test)]
+mod host_ram_tier_tests {
+    use super::*;
+
+    #[test]
+    fn plan_persistent_tensor_host_ram_tier_computes_exact_offload_for_oversized_ref_kv() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // MOSS 4 MP scenario: 8.1 GiB persistent ref K/V + 3.5 GiB active plan under 6 GiB GPU cap.
+        let persistent = 8 * GIB + (100 << 20);
+        let plan_vram = 3 * GIB + (512 << 20);
+        let surviving = 256 << 20;
+        let cap = 6 * GIB;
+        let decision =
+            plan_persistent_tensor_host_ram_tier(plan_vram, surviving, persistent, cap);
+        assert_eq!(decision.remaining_persistent_vram_budget, cap - plan_vram - surviving);
+        assert_eq!(
+            decision.bytes_to_move_to_host_ram,
+            persistent - decision.remaining_persistent_vram_budget
+        );
+        assert!(decision.bytes_to_move_to_host_ram > 5 * GIB);
+
+        // When everything fits in VRAM, zero persistent bytes move to host RAM.
+        let fit = plan_persistent_tensor_host_ram_tier(2 * GIB, 256 << 20, 2 * GIB, 6 * GIB);
+        assert_eq!(fit.bytes_to_move_to_host_ram, 0);
+        assert_eq!(fit.remaining_persistent_vram_budget, 6 * GIB - 2 * GIB - (256 << 20));
+    }
 }

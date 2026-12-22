@@ -26,6 +26,11 @@ use std::{
     },
 };
 
+/// Explicit refusal reason returned by `Engine::calls` for `degree >= 1` GPU parents until
+/// `Pool::release` actually releases and reacquires the scheduler lane (`review-5400-delta` A1).
+const GPU_PARENT_SUSPENSION_UNSUPPORTED: &str =
+    "GPU parent suspension is not yet supported by Pool::release; run parent deviceless or on separate GPU";
+
 /// Live GPU lane/grant accounting across parents participating in child-wait suspension (`cr-444`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuGrantCounters {
@@ -304,6 +309,58 @@ struct ChildCall {
 struct Received {
     length: u64,
     media_type: String,
+}
+
+/// Evaluate a `Request::GpuRelease` frame against the parent's `degree`, pool suspension support,
+/// and grant ledger (`review-5400-delta` A1).
+fn handle_gpu_release_with_ledger(
+    gpu_grants: &Mutex<GpuGrantLedger>,
+    gpu_grants_cv: &Condvar,
+    seq: u64,
+    degree: u32,
+    pool_supports_suspension: bool,
+    parent_key: &RunKey,
+    parent_id: &str,
+    fallback_pinned: u64,
+) -> Result<Answer, (&'static str, String)> {
+    if degree == 0 {
+        let mut answer = Answer::ok(seq);
+        answer.state = "no_grant_held".into();
+        return Ok(answer);
+    }
+    if !pool_supports_suspension {
+        let mut ledger = gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refused_count = ledger.refused_count.saturating_add(1);
+        return Err((
+            "gpu_release_refused",
+            GPU_PARENT_SUSPENSION_UNSUPPORTED.into(),
+        ));
+    }
+    if degree > 1 {
+        let mut ledger = gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refused_count = ledger.refused_count.saturating_add(1);
+        return Err((
+            "gpu_release_refused",
+            format!(
+                "multi-GPU gang parent (degree={degree}) cannot release a single rank during child wait"
+            ),
+        ));
+    }
+    let release_res = {
+        let mut ledger = gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        let res = ledger.release_for_wait(parent_key, parent_id, fallback_pinned);
+        gpu_grants_cv.notify_all();
+        res
+    };
+    match release_res {
+        Ok(grant_token) => {
+            let mut answer = Answer::ok(seq);
+            answer.state = "released".into();
+            answer.result = grant_token;
+            Ok(answer)
+        }
+        Err(reason) => Err(("gpu_release_refused", reason)),
+    }
 }
 
 impl Calls {
@@ -738,54 +795,30 @@ impl Calls {
                     .upgrade()
                     .ok_or_else(|| io::Error::other("the machine is stopping"))?;
                 let record = service.engine.get(&parent.id)?;
-                if record.invocation.degree == 0 {
-                    // Deviceless / workflow-only parent holds no GPU grant; acknowledge explicitly.
-                    if record.invocation.parent.is_empty() {
-                        if let Some(pool) = service.pool() {
-                            let root = service.engine.root_key(record.root_seq());
-                            pool.release(&service.engine, &root);
-                        }
-                    }
-                    let mut answer = Answer::ok(frame.seq);
-                    answer.state = "no_grant_held".into();
-                    Ok(answer)
-                } else if record.invocation.degree > 1 {
-                    let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
-                    ledger.refused_count = ledger.refused_count.saturating_add(1);
-                    Err((
-                        "gpu_release_refused",
-                        format!(
-                            "multi-GPU gang parent (degree={}) cannot release a single rank during child wait",
-                            record.invocation.degree
-                        ),
-                    ))
-                } else {
-                    let fallback_pinned = service
-                        .pool()
-                        .map(|p| p.scheduler().shared_pool().pinned_bytes())
-                        .unwrap_or(0);
-                    let release_res = {
-                        let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
-                        let res = ledger.release_for_wait(&parent.key, &parent.id, fallback_pinned);
-                        self.gpu_grants_cv.notify_all();
-                        res
-                    };
-                    match release_res {
-                        Ok(grant_token) => {
-                            if record.invocation.parent.is_empty() {
-                                if let Some(pool) = service.pool() {
-                                    let root = service.engine.root_key(record.root_seq());
-                                    pool.release(&service.engine, &root);
-                                }
-                            }
-                            let mut answer = Answer::ok(frame.seq);
-                            answer.state = "released".into();
-                            answer.result = grant_token;
-                            Ok(answer)
-                        }
-                        Err(reason) => Err(("gpu_release_refused", reason)),
+                let pool_supports_suspension = service
+                    .pool()
+                    .is_some_and(|p| p.supports_gpu_parent_suspension());
+                let fallback_pinned = service
+                    .pool()
+                    .map(|p| p.scheduler().shared_pool().pinned_bytes())
+                    .unwrap_or(0);
+                let res = handle_gpu_release_with_ledger(
+                    &self.gpu_grants,
+                    &self.gpu_grants_cv,
+                    frame.seq,
+                    record.invocation.degree,
+                    pool_supports_suspension,
+                    &parent.key,
+                    &parent.id,
+                    fallback_pinned,
+                );
+                if res.is_ok() && record.invocation.parent.is_empty() {
+                    if let Some(pool) = service.pool() {
+                        let root = service.engine.root_key(record.root_seq());
+                        pool.release(&service.engine, &root);
                     }
                 }
+                res
             }
             Some(Request::GpuReacquire(reacq)) => {
                 let service = self
@@ -1223,6 +1256,9 @@ fn child_inputs(
     parent: &Parent,
     received: &HashMap<String, Received>,
 ) -> Vec<InputFile> {
+    fn is_hex_sha256(text: &str) -> bool {
+        text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+    }
     fn walk(
         value: &Value,
         path: &mut Vec<String>,
@@ -1232,6 +1268,16 @@ fn child_inputs(
         match value {
             Value::String(text) if text.starts_with("sha256:") => {
                 found.push((path.join("."), order, text.clone()))
+            }
+            Value::String(text)
+                if path.last().map(String::as_str) == Some("content_digest")
+                    && is_hex_sha256(text) =>
+            {
+                found.push((
+                    path.join("."),
+                    order,
+                    format!("sha256:{}", text.to_ascii_lowercase()),
+                ))
             }
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
@@ -1615,5 +1661,105 @@ mod wasm_invocable_tests {
         ledger.unregister(&parent_a);
         assert_eq!(ledger.snapshot().active_grants, 0);
         assert_eq!(ledger.snapshot().active_pinned_bytes, 0);
+    }
+
+    #[test]
+    fn gpu_release_refuses_degree_ge_1_until_pool_release_is_real_and_allows_deviceless_degree_0() {
+        let gpu_grants = Mutex::new(GpuGrantLedger::default());
+        let gpu_grants_cv = Condvar::new();
+        let parent_key = RunKey::new(None, "run-parent-gpu");
+        gpu_grants.lock().unwrap().register(parent_key.clone(), 512 << 20);
+
+        // degree == 0 (deviceless / workflow-only parent): returns `no_grant_held` cleanly.
+        let deviceless = handle_gpu_release_with_ledger(
+            &gpu_grants,
+            &gpu_grants_cv,
+            1,
+            0,
+            false,
+            &parent_key,
+            "run-parent-wf",
+            0,
+        )
+        .expect("degree == 0 must return no_grant_held");
+        assert!(deviceless.ok);
+        assert_eq!(deviceless.state, "no_grant_held");
+        assert_eq!(gpu_grants.lock().unwrap().snapshot().refused_count, 0);
+
+        // degree == 1 with Pool::release unimplemented (`pool_supports_suspension == false`):
+        // MUST refuse loudly before child work can strand the GPU (never lie with "released"!).
+        let err1 = handle_gpu_release_with_ledger(
+            &gpu_grants,
+            &gpu_grants_cv,
+            2,
+            1,
+            false,
+            &parent_key,
+            "run-parent-gpu",
+            512 << 20,
+        )
+        .expect_err("degree == 1 must refuse when Pool::release is a no-op");
+        assert_eq!(err1.0, "gpu_release_refused");
+        assert_eq!(err1.1, GPU_PARENT_SUSPENSION_UNSUPPORTED);
+        let snap1 = gpu_grants.lock().unwrap().snapshot();
+        assert_eq!(snap1.active_grants, 1);
+        assert_eq!(snap1.suspended_grants, 0);
+        assert_eq!(snap1.refused_count, 1);
+
+        // degree >= 2 also refuses loudly with the exact same gpu_release_refused contract.
+        let err2 = handle_gpu_release_with_ledger(
+            &gpu_grants,
+            &gpu_grants_cv,
+            3,
+            2,
+            false,
+            &parent_key,
+            "run-parent-gang",
+            512 << 20,
+        )
+        .expect_err("degree == 2 must refuse when Pool::release is a no-op");
+        assert_eq!(err2.0, "gpu_release_refused");
+        assert_eq!(err2.1, GPU_PARENT_SUSPENSION_UNSUPPORTED);
+        assert_eq!(gpu_grants.lock().unwrap().snapshot().refused_count, 2);
+    }
+
+    #[test]
+    fn child_inputs_discovers_hex_content_digest_on_image_handles() {
+        let hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let sha = format!("sha256:{hex}");
+        let parent = Parent {
+            key: RunKey::new(None, "run-parent"),
+            id: "run-parent".into(),
+            request: "req-parent".into(),
+            actor: "actor".into(),
+            spool: PathBuf::from("/tmp"),
+            callables: HashMap::new(),
+            pure: false,
+            pure_callables: std::collections::HashSet::new(),
+            inputs: vec![InputFile {
+                input_id: "image".into(),
+                digest: sha.clone(),
+                length: 2048,
+                media_type: "image/png".into(),
+                order: 0,
+            }],
+            calls: Mutex::new(CallTable::default()),
+        };
+        let payload = json!({
+            "image": {
+                "artifact_id": "img-1-a1b2c3d4e5f60718",
+                "media_type": "image/png",
+                "width": 64,
+                "height": 64,
+                "content_digest": hex,
+                "byte_len": 2048,
+                "byte_grant": "grant:img:1:a1b2c3d4e5f60718"
+            }
+        });
+        let discovered = child_inputs(&payload, &parent, &HashMap::new());
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].digest, sha);
+        assert_eq!(discovered[0].length, 2048);
+        assert_eq!(discovered[0].media_type, "image/png");
     }
 }

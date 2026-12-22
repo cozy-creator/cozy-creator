@@ -121,6 +121,21 @@ impl Region {
         }
     }
 
+    /// Convenience constructor for a 3D `[t, y, x]` / `[frames, h, w]` tile region.
+    pub fn rect_3d(
+        t: usize,
+        y: usize,
+        x: usize,
+        frames: usize,
+        height: usize,
+        width: usize,
+    ) -> Self {
+        Self {
+            origin: vec![t, y, x],
+            extent: vec![frames, height, width],
+        }
+    }
+
     #[inline]
     pub fn rank(&self) -> usize {
         self.origin.len()
@@ -187,6 +202,60 @@ impl TilePlan {
 
     pub fn approximate(name: &'static str, tiles: Vec<Tile>, accum: Accum) -> Self {
         Self { name, tiles, accum }
+    }
+
+    /// Validate all tiles against an ND tensor `input_desc` whose trailing `spatial_rank` axes
+    /// match every tile's `src`/`dst` region rank (e.g. 2D `[H, W]` on `[B, C, H, W]` or 3D
+    /// `[T, H, W]` on `[B, C, T, H, W]`), returning inferred output spatial extents.
+    pub fn validate_nd(&self, input_desc: &TensorDesc) -> AuthorResult<Vec<usize>> {
+        if self.tiles.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::tile_map".into(),
+                detail: format!("TilePlan '{}' has zero tiles", self.name),
+            });
+        }
+        let spatial_rank = self.tiles[0].src.rank();
+        if spatial_rank == 0 || spatial_rank > input_desc.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: "Request::tile_map".into(),
+                detail: format!(
+                    "TilePlan '{}' spatial rank {spatial_rank} invalid for input shape {:?}",
+                    self.name, input_desc.shape
+                ),
+            });
+        }
+        let leading_rank = input_desc.shape.len() - spatial_rank;
+        let in_spatial = &input_desc.shape[leading_rank..];
+        let mut out_spatial = vec![0usize; spatial_rank];
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            tile.src.validate("TilePlan::src")?;
+            tile.dst.validate("TilePlan::dst")?;
+            if tile.src.rank() != spatial_rank || tile.dst.rank() != spatial_rank {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::tile_map".into(),
+                    detail: format!(
+                        "TilePlan '{}' tile[{idx}] rank (src={}, dst={}) must equal spatial rank {spatial_rank}",
+                        self.name,
+                        tile.src.rank(),
+                        tile.dst.rank()
+                    ),
+                });
+            }
+            for a in 0..spatial_rank {
+                let src_end = tile.src.end(a)?;
+                if src_end > in_spatial[a] {
+                    return Err(AuthorError::InvalidShape {
+                        op: "Request::tile_map".into(),
+                        detail: format!(
+                            "tile[{idx}] src axis {a} ({}..{src_end}) exceeds input extent {}",
+                            tile.src.origin[a], in_spatial[a]
+                        ),
+                    });
+                }
+                out_spatial[a] = out_spatial[a].max(tile.dst.end(a)?);
+            }
+        }
+        Ok(out_spatial)
     }
 
     /// Validate all tiles against `input_desc` (`[B, C, H, W]`) and return inferred `(out_h, out_w)`.
@@ -274,7 +343,153 @@ pub(crate) fn window_weight_1d(
     w_start.min(w_end)
 }
 
+/// Compute separable ND tile window weights `[dst.extent...]` as `Vec<f32>` for device-resident
+/// `Accum::F32` blending (`review-5400-delta` A15).
+pub(crate) fn tile_window_nd_f32(dst: &Region, out_spatial: &[usize], window: Window) -> Vec<f32> {
+    let rank = dst.rank();
+    let per_axis: Vec<Vec<f64>> = (0..rank)
+        .map(|a| {
+            let len = dst.extent[a];
+            let touch_start = dst.origin[a] == 0;
+            let touch_end = dst.origin[a] + len >= out_spatial[a];
+            (0..len)
+                .map(|p| window_weight_1d(p, len, touch_start, touch_end, window))
+                .collect()
+        })
+        .collect();
+    let total: usize = dst.extent.iter().product();
+    let mut out = vec![0.0_f32; total];
+    let mut coords = vec![0usize; rank];
+    for slot in &mut out {
+        let mut w = 1.0_f64;
+        for a in 0..rank {
+            w *= per_axis[a][coords[a]];
+        }
+        *slot = w as f32;
+        for a in (0..rank).rev() {
+            coords[a] += 1;
+            if coords[a] < dst.extent[a] {
+                break;
+            }
+            coords[a] = 0;
+        }
+    }
+    out
+}
+
+/// Compute exact per-voxel inverse weight sum `1.0 / sum_w` across all ND tiles in `[out_spatial...]`
+/// for device-resident normalization (`review-5400-delta` A15).
+pub(crate) fn tile_inv_weight_sum_nd_f32(tiles: &[Tile], out_spatial: &[usize]) -> Vec<f32> {
+    let rank = out_spatial.len();
+    let total: usize = out_spatial.iter().product();
+    let mut strides = vec![1usize; rank];
+    for a in (0..rank.saturating_sub(1)).rev() {
+        strides[a] = strides[a + 1] * out_spatial[a + 1];
+    }
+    let mut sum = vec![0.0_f64; total];
+    for tile in tiles {
+        let w = tile_window_nd_f32(&tile.dst, out_spatial, tile.window);
+        let mut coords = vec![0usize; rank];
+        for &wv in &w {
+            let mut out_idx = 0usize;
+            for a in 0..rank {
+                out_idx += (tile.dst.origin[a] + coords[a]) * strides[a];
+            }
+            sum[out_idx] += f64::from(wv);
+            for a in (0..rank).rev() {
+                coords[a] += 1;
+                if coords[a] < tile.dst.extent[a] {
+                    break;
+                }
+                coords[a] = 0;
+            }
+        }
+    }
+    sum.into_iter()
+        .map(|s| {
+            if s > 0.0 {
+                (1.0_f64 / s) as f32
+            } else {
+                0.0_f32
+            }
+        })
+        .collect()
+}
+
+/// Accumulate an ND tile `[leading_elems, dst.extent...]` into `f64` buffers (`Accum::F64`).
+pub(crate) fn accumulate_nd_tile_f64(
+    acc: &mut [f64],
+    weight_sum: &mut [f64],
+    tile_vals: &[f32],
+    leading_elems: usize,
+    out_spatial: &[usize],
+    dst: &Region,
+    window: Window,
+) {
+    let rank = out_spatial.len();
+    let out_vol: usize = out_spatial.iter().product();
+    let tile_vol: usize = dst.extent.iter().product();
+    let mut out_strides = vec![1usize; rank];
+    for a in (0..rank.saturating_sub(1)).rev() {
+        out_strides[a] = out_strides[a + 1] * out_spatial[a + 1];
+    }
+    let per_axis: Vec<Vec<f64>> = (0..rank)
+        .map(|a| {
+            let len = dst.extent[a];
+            let touch_start = dst.origin[a] == 0;
+            let touch_end = dst.origin[a] + len >= out_spatial[a];
+            (0..len)
+                .map(|p| window_weight_1d(p, len, touch_start, touch_end, window))
+                .collect()
+        })
+        .collect();
+    let mut coords = vec![0usize; rank];
+    for tile_pix in 0..tile_vol {
+        let mut w = 1.0_f64;
+        let mut out_pix = 0usize;
+        for a in 0..rank {
+            w *= per_axis[a][coords[a]];
+            out_pix += (dst.origin[a] + coords[a]) * out_strides[a];
+        }
+        weight_sum[out_pix] += w;
+        for lead in 0..leading_elems {
+            let v = f64::from(tile_vals[lead * tile_vol + tile_pix]);
+            acc[lead * out_vol + out_pix] += v * w;
+        }
+        for a in (0..rank).rev() {
+            coords[a] += 1;
+            if coords[a] < dst.extent[a] {
+                break;
+            }
+            coords[a] = 0;
+        }
+    }
+}
+
+/// Normalize ND `f64` accumulated tile values by `weight_sum` into final `Vec<f32>`.
+pub(crate) fn normalize_nd_tiles(
+    acc: &[f64],
+    weight_sum: &[f64],
+    leading_elems: usize,
+    out_vol: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; leading_elems * out_vol];
+    for lead in 0..leading_elems {
+        let base = lead * out_vol;
+        for pix in 0..out_vol {
+            let ws = weight_sum[pix];
+            out[base + pix] = if ws > 0.0 {
+                (acc[base + pix] / ws) as f32
+            } else {
+                0.0
+            };
+        }
+    }
+    out
+}
+
 /// Extract a `[B, C, src_h, src_w]` sub-tile from an NCHW `f32` buffer.
+#[allow(dead_code)]
 pub(crate) fn extract_nchw_tile_f32(
     src: &[f32],
     batch: usize,
@@ -304,7 +519,7 @@ pub(crate) fn extract_nchw_tile_f32(
 }
 
 /// Accumulate a `[B, C, dst_h, dst_w]` tile into an `f64` (or `f32`) accumulator + weight sum.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn accumulate_nchw_tile_f64(
     acc: &mut [f64],
     weight_sum: &mut [f64],
@@ -361,6 +576,7 @@ pub(crate) fn accumulate_nchw_tile_f64(
 }
 
 /// Normalize accumulated tile values by `weight_sum` into final `Vec<f32>`.
+#[allow(dead_code)]
 pub(crate) fn normalize_nchw_tiles(
     acc: &[f64],
     weight_sum: &[f64],

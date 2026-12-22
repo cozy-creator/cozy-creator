@@ -21,9 +21,10 @@ use crate::author::needs::SlotConfig;
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionParams, BlockId, CanonicalF32, DType, ElementwiseOp, FfnAct, GateMode, GraphBuilder,
-    GraphError, Layout, Moe, MoeExpertWeights, NormKind, OpGraph, OpKind, PrecisionReq, StateId,
-    StateKind, StateUse, TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef,
+    AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, DType,
+    ElementwiseOp, FfnAct, GateMode, GraphBuilder, GraphError, Layout, Moe, MoeExpertWeights,
+    NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse, TensorDesc,
+    UlyssesAttnMeta, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::PlanError;
 use crate::exec::ulysses::UlyssesRankConfig;
@@ -344,8 +345,9 @@ pub enum Index<'g> {
     Bound(Value<'g>),
 }
 
-/// Crate-internal handle allowing [`crate::author::sampler::Step`] to append bound scalar/noise
-/// inputs into the active recording without exposing `GraphBuilder` publicly.
+/// Crate-internal handle allowing [`crate::author::sampler::Step`] and [`crate::author::ops::Seq`]
+/// to append bound scalar/noise inputs and look up recorded sequence layouts without exposing
+/// `GraphBuilder` publicly.
 #[derive(Clone, Copy)]
 pub(crate) struct InputRecorder<'p> {
     sink: &'p (dyn RecordSink + 'p),
@@ -357,6 +359,38 @@ impl<'p> InputRecorder<'p> {
         let id = self.sink.add_input(name, desc);
         Value::from_val_id(id)
     }
+
+    pub(crate) fn register_seq(&self, seq: RecordedSeq) -> u32 {
+        self.sink.register_seq(seq)
+    }
+
+    pub(crate) fn seq_total_len_val(&self, seq_id: u32) -> Value<'p> {
+        Value::from_val_id(self.sink.seq_total_len_val(seq_id))
+    }
+
+    pub(crate) fn seq_seg_len_val(&self, seq_id: u32, name: &str) -> AuthorResult<Value<'p>> {
+        self.sink.seq_seg_len_val(seq_id, name).map(Value::from_val_id)
+    }
+
+    pub(crate) fn seq_host_meta(&self, seq_id: u32) -> (usize, usize, Vec<(AttnSegKind, usize)>) {
+        self.sink.seq_host_meta(seq_id)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedSeqSeg {
+    pub(crate) name: String,
+    pub(crate) kind: AttnSegKind,
+    pub(crate) len: usize,
+    pub(crate) len_val: Option<ValId>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedSeq {
+    pub(crate) total_len: usize,
+    pub(crate) capacity: usize,
+    pub(crate) total_len_val: Option<ValId>,
+    pub(crate) segments: Vec<RecordedSeqSeg>,
 }
 
 /// A state declaration belongs to one recording, just like a tensor value.
@@ -392,6 +426,7 @@ struct RecordInner {
     value_descs: Vec<TensorDesc>,
     partitioned: BTreeMap<ValId, PartitionInfo>,
     taps: Vec<(&'static str, Option<usize>, ValId)>,
+    recorded_seqs: Vec<RecordedSeq>,
     next_anon_op: usize,
 }
 
@@ -404,6 +439,7 @@ impl RecordInner {
             value_descs: Vec::new(),
             partitioned: BTreeMap::new(),
             taps: Vec::new(),
+            recorded_seqs: Vec::new(),
             next_anon_op: 0,
         }
     }
@@ -421,6 +457,10 @@ trait RecordSink {
     fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc>;
     fn value_partition(&self, id: ValId) -> Option<PartitionInfo>;
     fn mark_partition(&self, id: ValId, info: PartitionInfo);
+    fn register_seq(&self, seq: RecordedSeq) -> u32;
+    fn seq_total_len_val(&self, seq_id: u32) -> ValId;
+    fn seq_seg_len_val(&self, seq_id: u32, name: &str) -> AuthorResult<ValId>;
+    fn seq_host_meta(&self, seq_id: u32) -> (usize, usize, Vec<(AttnSegKind, usize)>);
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn set_last_node_sequence_parallel(&self, sp: bool);
     fn set_last_node_ulysses_meta(&self, meta: UlyssesAttnMeta);
@@ -495,6 +535,72 @@ impl RecordSink for RecordState<'_> {
 
     fn mark_partition(&self, id: ValId, info: PartitionInfo) {
         self.inner.borrow_mut().partitioned.insert(id, info);
+    }
+
+    fn register_seq(&self, seq: RecordedSeq) -> u32 {
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.recorded_seqs.len() as u32;
+        inner.recorded_seqs.push(seq);
+        id
+    }
+
+    fn seq_total_len_val(&self, seq_id: u32) -> ValId {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(val) = inner
+            .recorded_seqs
+            .get(seq_id as usize)
+            .and_then(|s| s.total_len_val)
+        {
+            return val;
+        }
+        let desc = TensorDesc::contiguous(vec![1], DType::I64);
+        let id = inner
+            .builder
+            .input(format!("__seq_{seq_id}_total_len"), desc.clone());
+        inner.value_descs.push(desc);
+        if let Some(seq) = inner.recorded_seqs.get_mut(seq_id as usize) {
+            seq.total_len_val = Some(id);
+        }
+        id
+    }
+
+    fn seq_seg_len_val(&self, seq_id: u32, name: &str) -> AuthorResult<ValId> {
+        let mut inner = self.inner.borrow_mut();
+        let seq = inner
+            .recorded_seqs
+            .get(seq_id as usize)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "seq.seg_len_value".to_owned(),
+                detail: format!("unknown recorded sequence handle {seq_id}"),
+            })?;
+        let Some(seg_idx) = seq.segments.iter().position(|s| s.name == name) else {
+            return Err(AuthorError::InvalidOp {
+                op: "seq.seg_len_value".to_owned(),
+                detail: format!("sequence has no segment named '{name}'"),
+            });
+        };
+        if let Some(val) = seq.segments[seg_idx].len_val {
+            return Ok(val);
+        }
+        let desc = TensorDesc::contiguous(vec![1], DType::I64);
+        let id = inner
+            .builder
+            .input(format!("__seq_{seq_id}_seg_{name}_len"), desc.clone());
+        inner.value_descs.push(desc);
+        inner.recorded_seqs[seq_id as usize].segments[seg_idx].len_val = Some(id);
+        Ok(id)
+    }
+
+    fn seq_host_meta(&self, seq_id: u32) -> (usize, usize, Vec<(AttnSegKind, usize)>) {
+        let inner = self.inner.borrow();
+        match inner.recorded_seqs.get(seq_id as usize) {
+            Some(s) => (
+                s.total_len,
+                s.capacity,
+                s.segments.iter().map(|seg| (seg.kind, seg.len)).collect(),
+            ),
+            None => (0, 0, Vec::new()),
+        }
     }
 
     fn ulysses_rank(&self) -> UlyssesRankConfig {
@@ -572,9 +678,45 @@ impl RecordSink for RecordState<'_> {
         state_updates: &[StateId],
     ) -> Vec<ValId> {
         let mut inner = self.inner.borrow_mut();
-        let in_part = inputs
-            .iter()
-            .find_map(|id| inner.partitioned.get(id).copied());
+        // Attention output inherits sequence partitioning strictly from Q (`inputs[0]`), never K/V.
+        let in_part = if matches!(op, OpKind::Attention(_) | OpKind::MaskedAttention { .. }) {
+            inputs
+                .first()
+                .and_then(|id| inner.partitioned.get(id).copied())
+        } else {
+            inputs
+                .iter()
+                .find_map(|id| inner.partitioned.get(id).copied())
+        };
+        // When concatenating along a partitioned sequence axis (e.g. sharded image K/V +
+        // unpartitioned text K/V), sum every input's valid length instead of inheriting only
+        // input 0's `global_len` (`review-5400-delta` A3).
+        let out_part = if let (OpKind::Concat { axis }, Some(part)) = (&op, in_part)
+            && *axis == part.axis
+        {
+            let total_global_len: usize = inputs
+                .iter()
+                .map(|id| {
+                    if let Some(p) = inner.partitioned.get(id)
+                        && p.axis == *axis
+                    {
+                        p.global_len
+                    } else {
+                        inner
+                            .value_descs
+                            .get(id.index())
+                            .and_then(|d| d.shape.get(*axis).copied())
+                            .unwrap_or(0)
+                    }
+                })
+                .sum();
+            Some(PartitionInfo {
+                axis: *axis,
+                global_len: total_global_len,
+            })
+        } else {
+            in_part
+        };
         let is_gather = matches!(op, OpKind::GatherSequence { .. });
         let is_shard = matches!(op, OpKind::ShardSequence { .. });
         let descs_copy: Vec<TensorDesc> = output_descs.iter().map(|(_, d)| d.clone()).collect();
@@ -587,11 +729,11 @@ impl RecordSink for RecordState<'_> {
             state_reads,
             state_updates,
         );
-        if in_part.is_some() && !is_gather {
+        if out_part.is_some() && !is_gather {
             if let Some(nid) = inner.builder.last_node_id() {
                 inner.builder.set_node_sequence_partitioned(nid, true);
             }
-            if !is_shard && let Some(part) = in_part {
+            if !is_shard && let Some(part) = out_part {
                 for (&out_id, desc) in out_ids.iter().zip(descs_copy.iter()) {
                     if part.axis < desc.shape.len() {
                         inner.partitioned.insert(out_id, part);
@@ -835,7 +977,7 @@ impl<'p> Net<'p> {
     }
 
     /// Register a named upstream tap site (live only when selected by caller `Taps`).
-    pub fn tap(&self, name: &'static str, layer: Option<usize>, v: Value<'p>) -> Value<'p> {
+    pub fn tap_layer(&self, name: &'static str, layer: Option<usize>, v: Value<'p>) -> Value<'p> {
         self.sink.record_tap(name, layer, v.id);
         v
     }
@@ -2219,7 +2361,12 @@ impl<'p> Net<'p> {
                 });
             }
         }
-        let out_desc = TensorDesc::contiguous(target_shape.to_vec(), x_desc.dtype);
+        let out_layout = if target_shape.len() == x_desc.shape.len() {
+            x_desc.layout
+        } else {
+            Layout::Contiguous
+        };
+        let out_desc = TensorDesc::new(target_shape.to_vec(), x_desc.dtype, out_layout);
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
@@ -3543,8 +3690,13 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    #[inline]
+    pub(crate) fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.sink.ulysses_rank()
+    }
+
     /// Sequence-parallel scaled dot-product attention with explicit unpadded global sequence
-    /// lengths (`cr-444` P0-4 / `A13` / `A14`) and optional dynamic `key_len`.
+    /// lengths and optional segment/key_len/bias metadata (`cr-444` P0-4 / `A13` / `A14`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_ext(
         &self,
@@ -3552,12 +3704,13 @@ impl<'p> Net<'p> {
         q: Value<'p>,
         k: Value<'p>,
         v: Value<'p>,
-        key_len: Option<Value<'p>>,
         params: AttentionParams,
         sequence_parallel: bool,
         global_seq_q: Option<usize>,
         global_seq_kv: Option<usize>,
         precision_override: Option<PrecisionReq>,
+        extra_inputs: &[Value<'p>],
+        attn_extra: Option<AttnExtraMeta>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
         let k_desc = self.desc(k)?;
@@ -3599,27 +3752,38 @@ impl<'p> Net<'p> {
                 ),
             });
         }
-        let mut inputs = vec![q.id, k.id, v.id];
-        if let Some(kl) = key_len {
-            let kl_desc = self.desc(kl)?;
-            if kl_desc.dtype != DType::I64 || kl_desc.numel()? != 1 {
-                return Err(AuthorError::InvalidShape {
-                    op: op_name,
-                    detail: format!(
-                        "attention key_len must be 1-element I64, got {:?} {}",
-                        kl_desc.shape, kl_desc.dtype
-                    ),
-                });
-            }
-            inputs.push(kl.id);
-        }
         let base_prec = precision_override
             .or(self.precision)
             .unwrap_or_else(PrecisionReq::exact_dense);
         let prec = base_prec.with_sparsity(params.mask.required_sparsity().mask());
+        let use_masked = attn_extra
+            .as_ref()
+            .is_some_and(AttnExtraMeta::needs_mask_or_bias)
+            || matches!(
+                params.mask,
+                AttentionMask::BlockSparse { .. } | AttentionMask::RowBias
+            );
+        let mut inputs = Vec::with_capacity(3 + extra_inputs.len());
+        inputs.push(q.id);
+        inputs.push(k.id);
+        inputs.push(v.id);
+        for &ev in extra_inputs {
+            inputs.push(ev.id);
+        }
+        let op_kind = if use_masked {
+            let extra = attn_extra.unwrap_or(AttnExtraMeta {
+                q_segments: Vec::new(),
+                k_segments: Vec::new(),
+                key_len_input: None,
+                bias_input: None,
+            });
+            OpKind::MaskedAttention { params, extra }
+        } else {
+            OpKind::Attention(params)
+        };
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::Attention(params),
+            op_kind,
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
             prec,
@@ -3929,6 +4093,87 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, spec §1 `TimeEmbed::FLUX`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn timestep_embedding(
+        &self,
+        t: Value<'p>,
+        dim: usize,
+        scale: f32,
+        cos_first: bool,
+        shift: f32,
+        max_period: f32,
+        round_input: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let t_desc = self.desc(t)?;
+        let op_name = self.anon_op_name("timestep_embedding");
+        if dim == 0 {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: "timestep_embedding dim must be > 0".to_owned(),
+            });
+        }
+        if !matches!(t_desc.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: format!("timestep_embedding requires floating-point t, got {}", t_desc.dtype),
+            });
+        }
+        if !scale.is_finite() || !shift.is_finite() || !max_period.is_finite() || max_period <= 0.0
+        {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: format!(
+                    "timestep_embedding requires finite scale/shift and positive finite max_period (got scale={scale}, shift={shift}, max_period={max_period})"
+                ),
+            });
+        }
+        let mut out_shape = if t_desc.shape.is_empty() {
+            vec![1]
+        } else {
+            t_desc.shape.clone()
+        };
+        out_shape.push(dim);
+        let out_desc = TensorDesc::contiguous(out_shape, t_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::TimestepEmbedding {
+                dim,
+                scale: CanonicalF32::new(scale),
+                cos_first,
+                shift: CanonicalF32::new(shift),
+                max_period: CanonicalF32::new(max_period),
+                round_input,
+            },
+            vec![t.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Opt-in named activation probe (`Ops::tap`, zero host readback when no tap sink is enabled).
+    pub(crate) fn tap(&self, name: &str, v: Value<'p>) -> AuthorResult<Value<'p>> {
+        let desc = self.desc(v)?;
+        let op_name = self.anon_op_name("tap");
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Tap {
+                name: name.to_owned(),
+            },
+            vec![v.id],
+            vec![(format!("{op_name}.out"), desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Mixture-of-Experts FFN layer (`A15`) resolving router, routed expert, and shared expert
     /// weights under `scope` into the recording graph and weight contract.
     pub fn moe(&self, scope: &str, x: Value<'p>, m: &Moe) -> AuthorResult<Value<'p>> {
@@ -4093,7 +4338,8 @@ impl<'p> Net<'p> {
             full,
             meta.bytes,
             meta.encoding,
-        ))
+        )
+        .with_adapter_subset(self.adapter_subset.clone()))
     }
 
     fn resolve_optional_weight_checked(
