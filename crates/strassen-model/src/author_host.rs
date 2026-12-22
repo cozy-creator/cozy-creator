@@ -113,6 +113,37 @@ fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
     }
 }
 
+/// Compute strictly monotonic usable VRAM for CUDA planning after reserving measured cuBLAS
+/// workspace + CUDA context/cuDNN runtime headroom (`#5415` review #8: more memory must NEVER
+/// produce less usable memory, eliminating the abrupt 2 GiB drop above 12 GiB).
+fn compute_monotonic_usable_vram(
+    is_cuda: bool,
+    measured_ws_bytes: u64,
+    raw_usable: u64,
+    vram_cap_bytes: Option<u64>,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const MIN_CUDA_OVERHEAD: u64 = 384 * MIB;
+    const MAX_CUDA_RESERVE: u64 = 1536 * MIB;
+
+    let capped = match vram_cap_bytes {
+        Some(cap) if cap > 0 => raw_usable.min(cap),
+        _ => raw_usable,
+    };
+    if !is_cuda {
+        return capped;
+    }
+    // Smooth, sub-linear reserve:
+    // - Base floor covers measured cuBLAS workspace + CUDA driver context (~384–512 MiB).
+    // - Scales smoothly at 1/16 of `capped` up to 1.5 GiB (matching measured ~1.15 GiB driver +
+    //   cuBLAS + cuDNN workspace overhead on 24–32 GiB GPUs with ~350 MiB safety margin).
+    // - Never exceeds `capped / 4`, ensuring `d(usable)/d(capped) >= 3/4 > 0` everywhere!
+    let base_floor = measured_ws_bytes.saturating_add(MIN_CUDA_OVERHEAD);
+    let proportional = capped / 16;
+    let reserve = proportional.max(base_floor).min(MAX_CUDA_RESERVE).min(capped / 4);
+    capped.saturating_sub(reserve)
+}
+
 fn build_engine_budget(
     engine: &Engine,
     vram_cap_bytes: Option<u64>,
@@ -133,19 +164,12 @@ fn build_engine_budget(
         }
         None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
     };
-    // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
-    // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
-    // over-committing raw VRAM and triggering avoidable step-downs.
-    const CUDA_WORKSPACE_RESERVE: u64 = 2048 * 1024 * 1024;
-    let capped = match vram_cap_bytes {
-        Some(cap) if cap > 0 => raw_usable.min(cap),
-        _ => raw_usable,
-    };
-    let usable_vram_bytes = if engine.is_cuda() && capped > 12 * 1024 * 1024 * 1024 {
-        capped.saturating_sub(CUDA_WORKSPACE_RESERVE)
-    } else {
-        capped
-    };
+    let usable_vram_bytes = compute_monotonic_usable_vram(
+        engine.is_cuda(),
+        engine.cuda_workspace_overhead_bytes(),
+        raw_usable,
+        vram_cap_bytes,
+    );
     Ok(HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
@@ -183,19 +207,12 @@ fn build_real_budget(
         None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
     };
 
-    // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
-    // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
-    // over-committing raw VRAM and triggering avoidable step-downs.
-    const CUDA_WORKSPACE_RESERVE: u64 = 2048 * 1024 * 1024;
-    let capped = match vram_cap_bytes {
-        Some(cap) if cap > 0 => raw_usable.min(cap),
-        _ => raw_usable,
-    };
-    let usable_vram_bytes = if engine.is_cuda() && capped > 12 * 1024 * 1024 * 1024 {
-        capped.saturating_sub(CUDA_WORKSPACE_RESERVE)
-    } else {
-        capped
-    };
+    let usable_vram_bytes = compute_monotonic_usable_vram(
+        engine.is_cuda(),
+        engine.cuda_workspace_overhead_bytes(),
+        raw_usable,
+        vram_cap_bytes,
+    );
     Ok(HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
@@ -2111,5 +2128,33 @@ mod tests {
         assert_eq!(shape, vec![1, 1, 8]);
         assert!(vals.iter().all(|v| v.is_finite()));
         assert!(vals.iter().any(|&v| v.abs() > 1e-4));
+    }
+
+    #[test]
+    fn monotonic_usable_vram_has_no_cliff_across_12gib_boundary() {
+        const MIB: u64 = 1024 * 1024;
+        let ws = 32 * MIB;
+        let mut prev = 0u64;
+        for gib_tenths in (10..=960).step_by(2) {
+            let total = (gib_tenths as u64 * 1024 * MIB) / 10;
+            let u = compute_monotonic_usable_vram(true, ws, total, None);
+            assert!(
+                u >= prev,
+                "non-monotonic usable VRAM: {total} B gave {u} < prev {prev}"
+            );
+            assert!(u <= total);
+            prev = u;
+        }
+        // Specific #5415 review #8 regression check: 12.4 GiB MUST be strictly greater than 12.0 GiB!
+        let u_12_0 = compute_monotonic_usable_vram(true, ws, 12 * 1024 * MIB, None);
+        let u_12_4 = compute_monotonic_usable_vram(true, ws, (124 * 1024 * MIB) / 10, None);
+        assert!(
+            u_12_4 > u_12_0,
+            "12.4 GiB ({u_12_4}) must exceed 12.0 GiB ({u_12_0})"
+        );
+        // Explicit 6 GiB cap leaves realistic driver/context headroom so NVML peak stays <= 6 GiB.
+        let u_6_cap =
+            compute_monotonic_usable_vram(true, ws, 24 * 1024 * MIB, Some(6 * 1024 * MIB));
+        assert!(u_6_cap < 6 * 1024 * MIB && u_6_cap >= 5 * 1024 * MIB);
     }
 }

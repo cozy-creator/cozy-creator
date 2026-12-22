@@ -126,6 +126,11 @@ pub struct ArenaLayout {
     pub kernel_choices: Vec<KernelChoice>,
     pub value_slices: BTreeMap<ValId, ArenaSlice>,
     pub workspace_slices: BTreeMap<NodeId, ArenaSlice>,
+    /// Optional planner-owned quantized-activation scratch slice packed strictly inside this
+    /// arena (`VmmHandleRole::ActivationArena`) so cross-op INT8/FP8 quant reuse and fused
+    /// `Modulate -> INT8` never allocate outside the plan (`#5415` review #7).
+    #[serde(default)]
+    pub quant_scratch_slice: Option<ArenaSlice>,
     pub peak_activation_bytes: u64,
     pub peak_workspace_bytes: u64,
     pub total_arena_bytes: u64,
@@ -136,6 +141,7 @@ pub struct ArenaLayout {
 enum AllocItemKind {
     Value(ValId),
     Workspace(NodeId),
+    QuantScratch,
 }
 
 struct AllocItem {
@@ -158,6 +164,16 @@ pub fn allocate_arena_with_base(
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
+    allocate_arena_with_base_and_quant_scratch(graph, choices, base_va, align_bytes, true)
+}
+
+fn allocate_arena_with_base_and_quant_scratch(
+    graph: &OpGraph,
+    choices: &[KernelChoice],
+    base_va: u64,
+    align_bytes: u64,
+    include_quant_scratch: bool,
+) -> Result<ArenaLayout, PlanError> {
     let mut value_byte_lens = BTreeMap::new();
     for val in &graph.values {
         let len = val
@@ -166,7 +182,14 @@ pub fn allocate_arena_with_base(
             .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
         value_byte_lens.insert(val.id, len);
     }
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens, base_va, align_bytes)
+    allocate_arena_from_byte_lens(
+        graph,
+        choices,
+        &value_byte_lens,
+        base_va,
+        align_bytes,
+        include_quant_scratch,
+    )
 }
 
 fn allocate_arena_from_byte_lens(
@@ -175,6 +198,7 @@ fn allocate_arena_from_byte_lens(
     value_byte_lens: &BTreeMap<ValId, u64>,
     base_va: u64,
     align_bytes: u64,
+    include_quant_scratch: bool,
 ) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -369,6 +393,77 @@ fn allocate_arena_from_byte_lens(
         }
     }
 
+    // Planner-owned quantized-activation scratch inside the arena (`#5415` review #7):
+    // Sized strictly to shared-input or post-Modulate INT8/FP8 Linears (Q/K/V, gate/up,
+    // Modulate -> Linear) so cross-op quant reuse & fused AdaLN->INT8 work across ALL sequence
+    // lengths (including 15s 109k tokens!) with zero unplanned allocations outside `plan.arena`.
+    if include_quant_scratch && target != ExecTarget::CpuRef && !graph.nodes.is_empty() {
+        let mut quant_input_uses: BTreeMap<ValId, usize> = BTreeMap::new();
+        let mut modulate_vals: BTreeMap<ValId, usize> = BTreeMap::new();
+        for (idx, (node, choice)) in graph.nodes.iter().zip(choices.iter()).enumerate() {
+            match &node.op {
+                OpKind::Modulate { .. } => {
+                    if let Some(&out_v) = node.outputs.first() {
+                        modulate_vals.insert(out_v, idx);
+                    }
+                }
+                OpKind::Reshape { .. } => {
+                    if let (Some(&in_v), Some(&out_v)) = (node.inputs.first(), node.outputs.first())
+                        && let Some(&m_idx) = modulate_vals.get(&in_v)
+                    {
+                        modulate_vals.insert(out_v, m_idx);
+                    }
+                }
+                OpKind::Linear { .. }
+                    if matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") =>
+                {
+                    if let Some(&in_v) = node.inputs.first() {
+                        *quant_input_uses.entry(in_v).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut max_q_bytes: u64 = 0;
+        let mut q_first = usize::MAX;
+        let mut q_last = 0usize;
+        for (idx, (node, choice)) in graph.nodes.iter().zip(choices.iter()).enumerate() {
+            if matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma")
+                && let OpKind::Linear { in_features, .. } = &node.op
+                && let Some(&in_v) = node.inputs.first()
+                && (quant_input_uses.get(&in_v).copied().unwrap_or(0) >= 2
+                    || modulate_vals.contains_key(&in_v))
+                && let Some(in_desc) = graph.value_desc(in_v)
+                && let Ok(numel) = in_desc.numel()
+            {
+                let rows = numel / (*in_features).max(1);
+                let q_bytes = (rows as u64)
+                    .checked_mul(*in_features as u64)
+                    .and_then(|v| v.checked_next_multiple_of(256));
+                let s_bytes = (rows as u64)
+                    .checked_mul(4)
+                    .and_then(|v| v.checked_next_multiple_of(256));
+                if let (Some(qb), Some(sb)) = (q_bytes, s_bytes)
+                    && let Some(need) = qb.checked_add(sb)
+                {
+                    max_q_bytes = max_q_bytes.max(need);
+                    let start = modulate_vals.get(&in_v).copied().unwrap_or(idx);
+                    q_first = q_first.min(start);
+                    q_last = q_last.max(idx);
+                }
+            }
+        }
+        if max_q_bytes > 0 && q_first <= q_last {
+            peak_workspace_bytes = peak_workspace_bytes.max(max_q_bytes);
+            items.push(AllocItem {
+                kind: AllocItemKind::QuantScratch,
+                len: max_q_bytes,
+                first_def: q_first,
+                last_use: q_last,
+            });
+        }
+    }
+
     // Order deterministically: largest buffers FIRST (classic decreasing-size interval packing)
     // so multi-GiB attention workspaces and FFN intermediates pack tightly at the base of the
     // arena instead of being fragmented by scattered 6 KiB modulation slices!
@@ -383,6 +478,7 @@ fn allocate_arena_from_byte_lens(
     let mut placed: Vec<ArenaSlice> = Vec::with_capacity(items.len());
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
     let mut workspace_slices: BTreeMap<NodeId, ArenaSlice> = BTreeMap::new();
+    let mut quant_scratch_slice: Option<ArenaSlice> = None;
     let mut peak_activation_bytes: u64 = 0;
     let mut total_arena_bytes: u64 = 0;
 
@@ -461,6 +557,9 @@ fn allocate_arena_from_byte_lens(
             AllocItemKind::Workspace(node_id) => {
                 workspace_slices.insert(node_id, slice);
             }
+            AllocItemKind::QuantScratch => {
+                quant_scratch_slice = Some(slice);
+            }
         }
     }
 
@@ -493,6 +592,7 @@ fn allocate_arena_from_byte_lens(
         kernel_choices: choices.to_vec(),
         value_slices,
         workspace_slices,
+        quant_scratch_slice,
         peak_activation_bytes,
         peak_workspace_bytes,
         total_arena_bytes,
@@ -898,6 +998,7 @@ fn allocate_tiled_arena(
         &tiled_byte_lens,
         untiled_arena.base_va,
         untiled_arena.align_bytes,
+        false,
     )?;
     Ok(Some((tiled_arena, tiles)))
 }
@@ -1292,15 +1393,31 @@ pub fn plan_residency_ladder_with_policy(
         "explicit slots + ulysses comm scratch VMM",
     )?;
 
+    // Build a lean arena (without cross-op quant_scratch_slice) for minimum-floor admission and
+    // tight-cap SingleSlot/fallback tiers so a tight VRAM cap (e.g. 6 GiB) never refuses a valid
+    // graph due to optional cross-op quant reuse scratch (`#5415` review #7).
+    let lean_arena_opt: Option<ArenaLayout> = if arena.quant_scratch_slice.is_some() {
+        Some(allocate_arena_with_base_and_quant_scratch(
+            graph,
+            &arena.kernel_choices,
+            arena.base_va,
+            arena.align_bytes,
+            false,
+        )?)
+    } else {
+        None
+    };
+    let lean_arena: &ArenaLayout = lean_arena_opt.as_ref().unwrap_or(arena);
+
     // Build REAL physically-tiled `ArenaLayout` candidates (never divide the untiled estimate).
     let mut tiled_candidates: Vec<(usize, ArenaLayout, Vec<RowTile>)> = Vec::new();
-    let mut min_activation_vmm = arena.vmm_window_bytes;
+    let mut min_activation_vmm = lean_arena.vmm_window_bytes;
     for stripes in [2usize, 4usize] {
-        if let Some((tiled_arena, tiles)) = allocate_tiled_arena(graph, arena, stripes)? {
+        if let Some((tiled_arena, tiles)) = allocate_tiled_arena(graph, lean_arena, stripes)? {
             if tiled_arena.vmm_window_bytes < min_activation_vmm {
                 min_activation_vmm = tiled_arena.vmm_window_bytes;
             }
-            if tiled_arena.vmm_window_bytes < arena.vmm_window_bytes {
+            if tiled_arena.vmm_window_bytes < lean_arena.vmm_window_bytes {
                 tiled_candidates.push((stripes, tiled_arena, tiles));
             }
         }
@@ -1533,19 +1650,31 @@ pub fn plan_residency_ladder_with_policy(
 
     // Tier 3: FullDoubleBuffered { ring_slots: 2 } (emitted only when strictly smaller than
     // previous tiers — never below a smaller FullResident or PartialResidentPin plan!).
+    // Prefer `arena` (with planned quant_scratch_slice), falling back cleanly to `lean_arena`
+    // under tight caps.
     if policy.allow_double_buffered && num_blocks >= 2 {
-        let _ = try_push_tier(
+        let pushed_with_scratch = try_push_tier(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
             2,
             arena,
             None,
-        )?;
+        )?
+        .is_some();
+        if !pushed_with_scratch && lean_arena_opt.is_some() {
+            let _ = try_push_tier(
+                ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
+                0,
+                2,
+                lean_arena,
+                None,
+            )?;
+        }
     }
 
-    // Tier 4: SingleSlot (1 block resident at a time).
+    // Tier 4: SingleSlot (1 block resident at a time, using lean_arena for tight-cap fit).
     if policy.allow_single_slot && num_blocks >= 1 {
-        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena, None)?;
+        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, lean_arena, None)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
@@ -2604,5 +2733,68 @@ mod host_ram_tier_tests {
         let fit = plan_persistent_tensor_host_ram_tier(2 * GIB, 256 << 20, 2 * GIB, 6 * GIB);
         assert_eq!(fit.bytes_to_move_to_host_ram, 0);
         assert_eq!(fit.remaining_persistent_vram_budget, 6 * GIB - 2 * GIB - (256 << 20));
+    }
+
+    #[test]
+    fn planned_arena_includes_quant_scratch_inside_arena_and_omits_on_tight_cap() {
+        use crate::author::Net;
+        use crate::author::weights::CheckpointWeightStore;
+        use crate::exec::graph::{DType, TensorDesc, WeightEncoding};
+        use crate::exec::kernels::select_kernels_for_graph;
+
+        let store = CheckpointWeightStore::new();
+        let q_bytes = vec![0u8; 256 * 256 + 256 * 4];
+        store
+            .insert_bytes("model", "q.weight", [256, 256], WeightEncoding::Int8, q_bytes.clone())
+            .unwrap();
+        store
+            .insert_bytes("model", "k.weight", [256, 256], WeightEncoding::Int8, q_bytes)
+            .unwrap();
+        let g = Net::record(
+            &[("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16))],
+            &store,
+            |net, xs| {
+                let q = net.linear("q", xs[0], 256)?;
+                let k = net.linear("k", xs[0], 256)?;
+                net.add(q, k)
+            },
+        )
+        .unwrap();
+        let mut choices = select_kernels_for_graph(&g, ExecTarget::Sm120).unwrap();
+        for c in &mut choices {
+            if c.workspace_bytes.is_none() {
+                c.workspace_bytes = Some(4096 + 256);
+            }
+        }
+
+        let with_scratch = allocate_arena(&g, &choices).unwrap();
+        let q_sl = with_scratch
+            .quant_scratch_slice
+            .expect("shared INT8 Linears must pack quant_scratch_slice inside plan.arena");
+        assert!(q_sl.end().unwrap() <= with_scratch.total_arena_bytes);
+        assert!(with_scratch.total_arena_bytes <= with_scratch.vmm_window_bytes);
+        // Must NOT overlap any live value or per-op workspace slice during [0, 1].
+        for sl in with_scratch.value_slices.values() {
+            if sl.overlaps_lifetime(&q_sl) {
+                assert!(!sl.overlaps_bytes(&q_sl).unwrap());
+            }
+        }
+        for sl in with_scratch.workspace_slices.values() {
+            if sl.overlaps_lifetime(&q_sl) {
+                assert!(!sl.overlaps_bytes(&q_sl).unwrap());
+            }
+        }
+
+        // Lean arena explicitly omits quant_scratch_slice for tight-cap / SingleSlot fallback.
+        let lean = allocate_arena_with_base_and_quant_scratch(
+            &g,
+            &choices,
+            0,
+            DEFAULT_TENSOR_ALIGN_BYTES,
+            false,
+        )
+        .unwrap();
+        assert!(lean.quant_scratch_slice.is_none());
+        assert!(lean.total_arena_bytes <= with_scratch.total_arena_bytes);
     }
 }

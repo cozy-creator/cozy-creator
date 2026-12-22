@@ -1426,6 +1426,11 @@ impl<'g> Ops<'g> {
             .conv2d(name, x, out_channels, kernel, stride, padding)
     }
     #[allow(clippy::too_many_arguments)]
+    /// Active weight slot name for this recording scope.
+    pub fn slot_name(&self) -> &str {
+        self.net.slot_name()
+    }
+
     pub fn conv2d_grouped(
         &self,
         name: &str,
@@ -1439,6 +1444,32 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.conv2d_grouped(
             name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            groups,
+            bias_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_grouped_with_weight_key(
+        &self,
+        name: &str,
+        weight_key: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.conv2d_grouped_with_weight_key(
+            name,
+            weight_key,
             x,
             out_channels,
             kernel,

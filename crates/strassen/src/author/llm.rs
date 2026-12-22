@@ -4003,8 +4003,20 @@ fn encode_media_spans_on_device(
         };
         let n_patches = (grid.height * grid.width) as usize;
 
-        // Decode & resize frames under ArtifactStore lock, then drop lock before GPU execution.
-        let frame_batches: Vec<(Vec<usize>, Vec<f32>)> = match &span.media {
+        // Prepare lightweight frame source without retaining all expanded F32 pair buffers
+        // simultaneously (`LLM-REVIEW.md` layout sizing) and report progress per pair so long
+        // Ref2VA clips never trip the worker's 240s watchdog (`#5415` review).
+        enum VisionPairSource {
+            Still {
+                shape: Vec<usize>,
+                nchw: Option<Vec<f32>>,
+            },
+            Video {
+                spool: Arc<crate::author::media::VideoSpool>,
+                pairs: Vec<(usize, usize, [f32; 3], [f32; 3])>,
+            },
+        }
+        let mut pair_source = match &span.media {
             Media::Image(img) => {
                 let rgb8 = {
                     let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -4019,7 +4031,10 @@ fn encode_media_spans_on_device(
                     first_tf.mean,
                     first_tf.std,
                 )?;
-                vec![(vec![1, 3, out_h, out_w], nchw)]
+                VisionPairSource::Still {
+                    shape: vec![1, 3, out_h, out_w],
+                    nchw: Some(nchw),
+                }
             }
             Media::Video { video, .. } => {
                 let spool = {
@@ -4027,22 +4042,18 @@ fn encode_media_spans_on_device(
                     let (_info, spool, _audio, _hb) = store.resolve_video(video)?;
                     spool
                 };
-                let mut batches = Vec::with_capacity(piece_spans.len());
-                for (src, tf) in &piece_spans {
-                    let mut pair_frames = Vec::with_capacity(2 * 3 * out_h * out_w);
-                    let f0 = src.start as usize;
-                    let f1 = src.end.saturating_sub(1) as usize;
-                    for fi in [f0, f1] {
-                        let ht = spool.read_frame(fi)?;
-                        let (rgb8, fw, fh) = video_frame_to_rgb8(&ht)?;
-                        let nchw = resize_rgb8_bicubic_nchw_f32(
-                            &rgb8, fw, fh, out_w, out_h, tf.mean, tf.std,
-                        )?;
-                        pair_frames.extend_from_slice(&nchw);
-                    }
-                    batches.push((vec![2, 3, out_h, out_w], pair_frames));
-                }
-                batches
+                let pairs = piece_spans
+                    .iter()
+                    .map(|(src, tf)| {
+                        (
+                            src.start as usize,
+                            src.end.saturating_sub(1) as usize,
+                            tf.mean,
+                            tf.std,
+                        )
+                    })
+                    .collect();
+                VisionPairSource::Video { spool, pairs }
             }
             Media::Audio(_) => {
                 release_parts(host, &primary_parts, &ds_parts);
@@ -4054,13 +4065,16 @@ fn encode_media_spans_on_device(
         };
 
         let tower_pos = build_vision_tower_positions_4d(grid, merge_sz)?;
-        let batch_frame_shape = frame_batches[0].0.clone();
+        let (batch_frame_shape, total_pairs) = match &pair_source {
+            VisionPairSource::Still { shape, .. } => (shape.clone(), 1usize),
+            VisionPairSource::Video { pairs, .. } => (vec![2, 3, out_h, out_w], pairs.len()),
+        };
 
         let mut ds_targets: Vec<usize> = Vec::new();
         let vis_descs = [
             (
                 "vis_pixels",
-                TensorDesc::new(batch_frame_shape, act_dtype, Layout::Nchw),
+                TensorDesc::new(batch_frame_shape.clone(), act_dtype, Layout::Nchw),
             ),
             (
                 "vis_pos",
@@ -4108,7 +4122,61 @@ fn encode_media_spans_on_device(
             }
         };
 
-        for (frame_shape, frame_f32) in frame_batches {
+        for pair_idx in 0..total_pairs {
+            if host.is_cancelled() {
+                host.release_handle(pos_rec.0);
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(AuthorError::Cancelled);
+            }
+            if total_pairs > 1 {
+                let stage_msg = format!(
+                    "encoding reference video ({}/{})",
+                    pair_idx + 1,
+                    total_pairs
+                );
+                host.on_stage(&stage_msg);
+                host.on_progress(pair_idx + 1, total_pairs, "encoding reference video");
+            }
+            let (frame_shape, frame_f32) = match &mut pair_source {
+                VisionPairSource::Still { shape, nchw } => (
+                    shape.clone(),
+                    nchw.take().unwrap_or_default(),
+                ),
+                VisionPairSource::Video { spool, pairs } => {
+                    let (f0, f1, mean, std) = pairs[pair_idx];
+                    let mut pair_frames = Vec::with_capacity(2 * 3 * out_h * out_w);
+                    for fi in [f0, f1] {
+                        let ht = match spool.read_frame(fi) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let (rgb8, fw, fh) = match video_frame_to_rgb8(&ht) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let nchw = match resize_rgb8_bicubic_nchw_f32(
+                            &rgb8, fw, fh, out_w, out_h, mean, std,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        pair_frames.extend_from_slice(&nchw);
+                    }
+                    (vec![2, 3, out_h, out_w], pair_frames)
+                }
+            };
             let frame_bytes = match f32_to_dtype_bytes(&frame_f32, act_dtype) {
                 Ok(b) => b,
                 Err(e) => {
@@ -4117,6 +4185,7 @@ fn encode_media_spans_on_device(
                     return Err(e);
                 }
             };
+            drop(frame_f32);
             let pix_ht = match HostTensor::from_raw(
                 TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
                 frame_bytes,

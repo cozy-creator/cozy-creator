@@ -254,6 +254,75 @@ impl From<strassen_media::MediaError> for MinimaxH3Error {
     }
 }
 
+impl MinimaxH3Error {
+    /// Convert from [`strassen_model::ModelError`] while preserving typed OOM, cancellation,
+    /// and Strassen backend errors (`#5415` review #2).
+    pub fn from_model_error(err: strassen_model::ModelError, context: &str) -> Self {
+        match err {
+            strassen_model::ModelError::Cancelled => Self::Strassen(strassen::Error::Cancelled),
+            strassen_model::ModelError::Strassen(s) => Self::Strassen(s),
+            other => Self::Runtime(format!("{context}: {other}")),
+        }
+    }
+
+    /// Convert into [`strassen::author::AuthorError`] while preserving typed OOM, cancellation,
+    /// and Strassen backend errors (`#5415` review #2).
+    pub fn into_author_error(self, op: &str) -> strassen::author::AuthorError {
+        match self {
+            Self::Author(ae) => ae,
+            Self::Strassen(strassen::Error::Cancelled) => strassen::author::AuthorError::Cancelled,
+            Self::Strassen(strassen::Error::OutOfMemory(detail)) => {
+                strassen::author::AuthorError::Exec(strassen::exec::ExecError::OutOfMemory {
+                    location: format!("{op}: {detail}"),
+                    requested_bytes: 0,
+                    available_bytes: 0,
+                })
+            }
+            Self::Strassen(err) => strassen::author::AuthorError::Strassen(err),
+            other => strassen::author::AuthorError::InvalidOp {
+                op: op.to_owned(),
+                detail: other.to_string(),
+            },
+        }
+    }
+
+    /// Convert into [`strassen_model::ModelError`] while preserving typed OOM, cancellation,
+    /// and Strassen errors (`#5415` review #2).
+    pub fn into_model_error(self) -> strassen_model::ModelError {
+        match self {
+            Self::Author(strassen::author::AuthorError::Cancelled)
+            | Self::Author(strassen::author::AuthorError::Exec(
+                strassen::exec::ExecError::Cancelled,
+            ))
+            | Self::Strassen(strassen::Error::Cancelled) => strassen_model::ModelError::Cancelled,
+            Self::Author(strassen::author::AuthorError::Exec(
+                strassen::exec::ExecError::OutOfMemory {
+                    location,
+                    requested_bytes,
+                    available_bytes,
+                },
+            )) => strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(format!(
+                "{location} (requested={requested_bytes}, available={available_bytes})"
+            ))),
+            Self::Author(strassen::author::AuthorError::Exec(
+                strassen::exec::ExecError::LadderExhausted {
+                    attempted,
+                    last_error,
+                },
+            )) => strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(format!(
+                "residency ladder exhausted after {attempted} tiers: {last_error}"
+            ))),
+            Self::Author(strassen::author::AuthorError::ResourceExhausted(detail)) => {
+                strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(detail))
+            }
+            Self::Author(strassen::author::AuthorError::Strassen(err)) | Self::Strassen(err) => {
+                strassen_model::ModelError::Strassen(err)
+            }
+            other => strassen_model::ModelError::Execution(other.to_string()),
+        }
+    }
+}
+
 /// Crate-wide result alias for `minimax-h3`.
 pub type Result<T> = std::result::Result<T, MinimaxH3Error>;
 

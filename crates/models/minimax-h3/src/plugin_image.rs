@@ -17,7 +17,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet};
-use strassen::author::{AdapterOverlay, CheckpointWeightStore};
+use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::prelude::*;
@@ -415,9 +415,16 @@ impl ModelSession for MinimaxH3ImageSession {
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> ModelResult<()> {
-        let ov = AdapterOverlay::from_lora_set(loras).with_slot("model");
-        self.host.set_adapters(ov)?;
-        self.aux_host.rebind_weights();
+        // Use host `sync_loras` (updates `active_adapter_fingerprint`) so subsequent
+        // `run_request_with` calls never stack a duplicate overlay (`#5415` review #1), and
+        // invalidate any cached Precomputed AdaLN tables (`#5415` review #4).
+        let changed = self.host.sync_loras(&loras)?;
+        if changed {
+            if matches!(self.adaln_source, Some(H3AdalnSource::Precomputed(_))) {
+                self.adaln_source = None;
+            }
+            self.aux_host.rebind_weights();
+        }
         Ok(())
     }
 
@@ -600,7 +607,7 @@ impl MinimaxH3ImagePlugin {
                 &req_pairs,
                 DType::Bf16,
             )
-            .map_err(|e| ModelError::Execution(e.to_string()))?;
+            .map_err(|e| e.into_model_error())?;
             let src = H3AdalnSource::Precomputed(pre);
             s.adaln_source = Some(src.clone());
             Ok(src)
@@ -653,7 +660,7 @@ impl MinimaxH3ImagePlugin {
                                     true,
                                 )
                                 .await
-                                .map_err(|e| AuthorError::InvalidOp { op: "h3_image_ref_encode".into(), detail: e.to_string() })?;
+                                .map_err(|e| e.into_author_error("h3_image_ref_encode"))?;
                                 grids.push((lh, lw));
                                 lats.push((lh, lw, vals));
                             }
@@ -819,7 +826,7 @@ impl MinimaxH3ImagePlugin {
                     Box::pin(async move {
                         decode_h3_vit_image_rgb8(r, VAE_DECODER_SLOT, dcfg, lat, sh.as_slice(), *dt, true, *free)
                             .await
-                            .map_err(|e| AuthorError::InvalidOp { op: "h3_image_vae_decode".into(), detail: e.to_string() })
+                            .map_err(|e| e.into_author_error("h3_image_vae_decode"))
                     })
                 });
                 sess.aux_host.drain_all_for_release();
@@ -829,7 +836,10 @@ impl MinimaxH3ImagePlugin {
                 let s = sess.as_any_mut().downcast_mut::<MinimaxH3ImageSession>().expect("session");
                 match run_dec(s, split_ctx) {
                     Ok(c) => Ok(c),
-                    Err(ModelError::Strassen(ref err)) if is_vram_oom_error(err) => {
+                    Err(ModelError::Cancelled) => Err(ModelError::Cancelled),
+                    Err(ModelError::Strassen(ref err))
+                        if is_vram_oom_error(err) && !split_ctx.is_cancelled() =>
+                    {
                         s.host.drain_all_for_release();
                         s.aux_host.drain_all_for_release();
                         run_dec(s, split_ctx)

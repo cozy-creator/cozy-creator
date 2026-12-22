@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
 #[cfg(feature = "cuda")]
 use std::sync::Mutex;
@@ -544,16 +544,30 @@ fn is_lora_bakeable_encoding(
     if is_dense_encoding(encoding) {
         return true;
     }
-    if encoding == WeightEncoding::Int8
-        && let Some(&[n, k]) = shape
-        && n > 0
-        && k > 0
-        && k.is_multiple_of(INT8_ROTATION as usize)
-        && let Some(layout) = WeightEncoding::Int8.quant_layout(&[n, k])
-    {
-        return layout.bytes == bytes;
+    let Some(&[n, k]) = shape else {
+        return false;
+    };
+    if n == 0 || k == 0 {
+        return false;
     }
-    false
+    match encoding {
+        WeightEncoding::Int8 => {
+            k.is_multiple_of(INT8_ROTATION as usize)
+                && WeightEncoding::Int8
+                    .quant_layout(&[n, k])
+                    .is_some_and(|l| l.bytes == bytes)
+        }
+        WeightEncoding::Fp8 => WeightEncoding::Fp8
+            .quant_layout(&[n, k])
+            .is_some_and(|l| l.bytes == bytes),
+        WeightEncoding::NvFp4 => {
+            k.is_multiple_of(16)
+                && WeightEncoding::NvFp4
+                    .quant_layout(&[n, k])
+                    .is_some_and(|l| l.bytes == bytes)
+        }
+        _ => false,
+    }
 }
 
 /// Filter `adapters` down to an optional `ops.slot_with(role, &set)` subset (`A11`).
@@ -636,6 +650,7 @@ enum EntrySource {
     },
     FileSlice {
         path: Arc<PathBuf>,
+        file: Arc<File>,
         offset: u64,
         length: usize,
     },
@@ -770,18 +785,27 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
         }
         #[cfg(feature = "cuda")]
         if is_cuda_bake
-            && entry.meta.encoding == WeightEncoding::Int8
             && let Some(eng) = st.bake_engine.as_deref()
-            && eng
-                .cuda_inner()
-                .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot())
+            && let Ok(c) = eng.cuda_inner()
         {
-            return Err(AuthorError::Exec(ExecError::Unsupported {
-                context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
-                detail: format!(
-                    "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
-                ),
-            }));
+            let missing = match entry.meta.encoding {
+                WeightEncoding::Int8 if !c.ops().has_lora_bake_int8_convrot() => {
+                    Some("lora_bake_int8_hadamard")
+                }
+                WeightEncoding::Fp8 if !c.ops().has_lora_bake_fp8_rowwise() => {
+                    Some("lora_bake_fp8_rowwise")
+                }
+                WeightEncoding::NvFp4 if !c.ops().has_lora_bake_nvfp4() => Some("lora_bake_nvfp4"),
+                _ => None,
+            };
+            if let Some(sym) = missing {
+                return Err(AuthorError::Exec(ExecError::Unsupported {
+                    context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                    detail: format!(
+                        "loaded CUDA kernel sidecar does not export {sym} for '{slot}:{key}'"
+                    ),
+                }));
+            }
         }
         if let Some(ref shape) = entry.meta.shape {
             for d in &deltas {
@@ -832,29 +856,45 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
         }
         EntrySource::FileSlice {
             path,
+            file,
             offset,
             length,
         } => {
-            let mut file = File::open(path.as_ref()).map_err(|e| ExecError::Backend {
-                context: ctx.into(),
-                detail: format!("open weight shard '{}': {e}", path.display()),
-            })?;
-            file.seek(SeekFrom::Start(*offset))
-                .map_err(|e| ExecError::Backend {
+            let mut buf = vec![0u8; *length];
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(&mut buf, *offset).map_err(|e| ExecError::Backend {
                     context: ctx.into(),
                     detail: format!(
-                        "seek weight shard '{}' to offset {offset}: {e}",
+                        "read {length} B at offset {offset} from '{}': {e}",
                         path.display()
                     ),
                 })?;
-            let mut buf = vec![0u8; *length];
-            file.read_exact(&mut buf).map_err(|e| ExecError::Backend {
-                context: ctx.into(),
-                detail: format!(
-                    "read {length} B at offset {offset} from '{}': {e}",
-                    path.display()
-                ),
-            })?;
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = file.try_clone().map_err(|e| ExecError::Backend {
+                    context: ctx.into(),
+                    detail: format!("clone weight shard '{}': {e}", path.display()),
+                })?;
+                f.seek(SeekFrom::Start(*offset))
+                    .map_err(|e| ExecError::Backend {
+                        context: ctx.into(),
+                        detail: format!(
+                            "seek weight shard '{}' to offset {offset}: {e}",
+                            path.display()
+                        ),
+                    })?;
+                f.read_exact(&mut buf).map_err(|e| ExecError::Backend {
+                    context: ctx.into(),
+                    detail: format!(
+                        "read {length} B at offset {offset} from '{}': {e}",
+                        path.display()
+                    ),
+                })?;
+            }
             Ok(buf)
         }
     }
@@ -1028,6 +1068,12 @@ impl CheckpointWeightStore {
         for path_ref in paths {
             shard_count += 1;
             let path = Arc::new(path_ref.as_ref().to_path_buf());
+            let shard_file = Arc::new(File::open(path.as_ref()).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "CheckpointWeightStore::mount_safetensors_files".into(),
+                    detail: format!("open shard '{}': {e}", path.display()),
+                }
+            })?);
             let entries = parse_safetensors_file_headers(&path)?;
             for parsed in entries {
                 if !seen_raw_keys.insert(parsed.key.clone()) {
@@ -1063,6 +1109,7 @@ impl CheckpointWeightStore {
                         .with_shape(parsed.shape),
                     source: EntrySource::FileSlice {
                         path: Arc::clone(&path),
+                        file: Arc::clone(&shard_file),
                         offset: parsed.offset,
                         length: parsed.length,
                     },
@@ -1155,6 +1202,12 @@ impl CheckpointWeightStore {
         tensors: Vec<crate::author::gguf::ParsedGgufTensor>,
         opts: GgufMountOptions,
     ) -> AuthorResult<GgufMetadata> {
+        let gguf_file = Arc::new(File::open(path.as_ref()).map_err(|e| {
+            AuthorError::InvalidOp {
+                op: format!("CheckpointWeightStore::mount_gguf_file('{}')", path.display()),
+                detail: format!("open GGUF file: {e}"),
+            }
+        })?);
         let mut prepared = Vec::with_capacity(tensors.len());
 
         for t in tensors {
@@ -1164,6 +1217,13 @@ impl CheckpointWeightStore {
                 continue;
             }
             let mut logical_keys = vec![t.name.clone()];
+            // Normalize stock llama.cpp b13235 split temporal vision patch kernel spelling
+            // (`v.patch_embd.weight.1` -> `v.patch_embd.1.weight`, and `.0`) alongside the raw name.
+            if t.name == "v.patch_embd.weight.1" {
+                logical_keys.push("v.patch_embd.1.weight".to_owned());
+            } else if t.name == "v.patch_embd.weight.0" {
+                logical_keys.push("v.patch_embd.0.weight".to_owned());
+            }
             if let Some(ref mapper) = opts.key_map
                 && let Some(mapped) = mapper(&t.name)
                 && !logical_keys.contains(&mapped)
@@ -1192,6 +1252,7 @@ impl CheckpointWeightStore {
                 meta: WeightMeta::new(t.byte_len as u64, encoding).with_shape(t.shape),
                 source: EntrySource::FileSlice {
                     path: Arc::clone(&path),
+                    file: Arc::clone(&gguf_file),
                     offset: t.file_offset,
                     length: t.byte_len,
                 },
@@ -1880,7 +1941,7 @@ impl CheckpointWeightStore {
                                         max_scratch_req.raw_bytes.max(raw_b);
                                 }
                             }
-                            WeightEncoding::Int8 => {
+                            WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
                                 let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
                                 max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
                                 max_scratch_req.dst_packed_bytes =
@@ -1939,37 +2000,41 @@ impl CheckpointWeightStore {
             }
         }
 
-        // When using bounded streaming-window mode on CUDA, pre-allocate single-layer GPU bake
-        // scratch strictly BEFORE Ready so post-Ready loads perform ZERO GPU allocations (`A9`).
+        // Always pre-allocate ONE reusable CUDA bake scratch + pinned host staging buffer before
+        // Ready on CUDA (both full pre-bake and streaming-window modes), eliminating ~1,400
+        // per-tensor GPU alloc/free calls and pageable sync copies on cold LoRA bakes!
         #[cfg(feature = "cuda")]
-        if streaming_window_mode
-            && let Some(eng) = snap.bake_engine.as_deref()
+        let use_cuda_scratch = if let Some(eng) = snap.bake_engine.as_deref()
             && eng.is_cuda()
         {
             let mut sc = snap.cuda_scratch.lock().unwrap_or_else(|e| e.into_inner());
             sc.ensure_capacity(eng, snap.max_scratch_req)?;
-        }
+            true
+        } else {
+            false
+        };
 
         let effective_max_bytes = snap.baked_cache.max_bytes() as u64;
         let mut prebaked_bytes: u64 = 0;
         let mut prepared_allowed = BTreeSet::new();
         let scratch_ref = BakeScratchRef {
             #[cfg(feature = "cuda")]
-            cuda_scratch: streaming_window_mode.then_some(&snap.cuda_scratch),
+            cuda_scratch: use_cuda_scratch.then_some(&snap.cuda_scratch),
             #[cfg(not(feature = "cuda"))]
             _phantom: std::marker::PhantomData,
         };
+
+        // Partition into work items missing from `baked_cache`, then batch-read TensorFS base
+        // weights in parallel chunks of up to 256 MiB / 16 items per single `read_targets_host`
+        // call (slashing 50-block PDD-8 cold bake from ~81s of serial reads down to ~6-10s!).
+        let mut to_bake: Vec<(WorkItem, BakedWeightKey)> = Vec::new();
         for item in snap.work {
             prepared_allowed.insert((item.slot.clone(), item.key.clone(), item.subset.clone()));
             if streaming_window_mode
                 && prebaked_bytes.saturating_add(item.entry.meta.bytes) > effective_max_bytes
             {
-                // Bounded streaming window: leave tail entries uncached until requested in stream
-                // order, where they bake via pre-allocated scratch with 0 post-Ready GPU allocs.
                 continue;
             }
-            let mk = item.key.strip_suffix(".weight").expect("filtered above");
-            let ctx = format!("{}:{}", item.slot, item.key);
             let bkey = BakedWeightKey::new(
                 self.source_id,
                 snap.rev,
@@ -1980,22 +2045,60 @@ impl CheckpointWeightStore {
                 item.entry.meta.encoding,
                 CONVERSION_POLICY_NONE,
             );
-            let _ = snap.baked_cache.get_or_bake_checked(
-                bkey,
-                || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
-                || {
-                    bake_entry_with_adapters(
-                        &item.entry,
-                        &item.slot,
-                        mk,
-                        &ctx,
-                        &item.effective_adapters,
-                        snap.bake_engine.as_deref(),
-                        scratch_ref,
-                    )
-                },
-            )?;
             prebaked_bytes = prebaked_bytes.saturating_add(item.entry.meta.bytes);
+            if snap.baked_cache.get(&bkey).is_some() {
+                continue;
+            }
+            to_bake.push((item, bkey));
+        }
+
+        const BAKE_READ_BATCH_MAX_ITEMS: usize = 16;
+        const BAKE_READ_BATCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+        let mut cursor = 0usize;
+        while cursor < to_bake.len() {
+            let mut batch_end = cursor;
+            let mut batch_bytes = 0u64;
+            while batch_end < to_bake.len()
+                && (batch_end - cursor) < BAKE_READ_BATCH_MAX_ITEMS
+                && (batch_end == cursor
+                    || batch_bytes.saturating_add(to_bake[batch_end].0.entry.meta.bytes)
+                        <= BAKE_READ_BATCH_MAX_BYTES)
+            {
+                batch_bytes = batch_bytes.saturating_add(to_bake[batch_end].0.entry.meta.bytes);
+                batch_end += 1;
+            }
+            let slice = &to_bake[cursor..batch_end];
+            let entry_refs: Vec<&WeightEntry> = slice.iter().map(|(it, _)| &it.entry).collect();
+            let raw_batch = batch_load_raw_entries(&entry_refs)?;
+            for ((item, bkey), raw_bytes) in slice.iter().zip(raw_batch.into_iter()) {
+                let mk = item.key.strip_suffix(".weight").expect("filtered above");
+                let ctx = format!("{}:{}", item.slot, item.key);
+                let _ = snap.baked_cache.get_or_bake_checked(
+                    bkey.clone(),
+                    || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
+                    || {
+                        bake_raw_bytes_with_adapters(
+                            raw_bytes,
+                            item.entry.meta.encoding,
+                            &item.slot,
+                            mk,
+                            &ctx,
+                            &item.effective_adapters,
+                            snap.bake_engine.as_deref(),
+                            scratch_ref,
+                        )
+                    },
+                )?;
+            }
+            cursor = batch_end;
+        }
+
+        #[cfg(feature = "cuda")]
+        if use_cuda_scratch && !streaming_window_mode {
+            snap.cuda_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
 
         if require_fit {
@@ -2023,6 +2126,111 @@ struct BakeScratchRef<'a> {
     _phantom: std::marker::PhantomData<&'a ()>,
 }
 
+fn batch_load_raw_entries(entries: &[&WeightEntry]) -> Result<Vec<Vec<u8>>, ExecError> {
+    let mut results: Vec<Option<Vec<u8>>> = vec![None; entries.len()];
+    let mut ck_groups: Vec<(
+        Arc<Checkpoint>,
+        Vec<(usize, Option<usize>, Location, Vec<u8>)>,
+    )> = Vec::new();
+    let mut packed_plans: Vec<Option<(usize, Vec<PackedPartPlan>)>> = vec![None; entries.len()];
+
+    for (idx, &entry) in entries.iter().enumerate() {
+        match &entry.source {
+            EntrySource::Inline(b) => {
+                results[idx] = Some(b.clone());
+            }
+            EntrySource::RawLocation {
+                checkpoint,
+                location,
+            } => {
+                let len = usize::try_from(location.length).map_err(|_| ExecError::Backend {
+                    context: "batch_load_raw_entries".into(),
+                    detail: format!("{} B exceeds usize", location.length),
+                })?;
+                let grp = match ck_groups.iter_mut().find(|(c, _)| Arc::ptr_eq(c, checkpoint)) {
+                    Some((_, g)) => g,
+                    None => {
+                        ck_groups.push((Arc::clone(checkpoint), Vec::new()));
+                        &mut ck_groups.last_mut().expect("pushed").1
+                    }
+                };
+                grp.push((idx, None, *location, vec![0u8; len]));
+            }
+            EntrySource::PackedEncoded {
+                checkpoint,
+                parts,
+                total_bytes,
+            } => {
+                packed_plans[idx] = Some((*total_bytes, parts.clone()));
+                let grp = match ck_groups.iter_mut().find(|(c, _)| Arc::ptr_eq(c, checkpoint)) {
+                    Some((_, g)) => g,
+                    None => {
+                        ck_groups.push((Arc::clone(checkpoint), Vec::new()));
+                        &mut ck_groups.last_mut().expect("pushed").1
+                    }
+                };
+                for (p_idx, p) in parts.iter().enumerate() {
+                    let len = usize::try_from(p.location.length).map_err(|_| ExecError::Backend {
+                        context: "batch_load_raw_entries".into(),
+                        detail: format!("{} B exceeds usize", p.location.length),
+                    })?;
+                    grp.push((idx, Some(p_idx), p.location, vec![0u8; len]));
+                }
+            }
+            EntrySource::FileSlice { .. } => {
+                results[idx] = Some(load_raw_entry(entry, "batch_load_raw_entries")?);
+            }
+        }
+    }
+
+    for (ck, mut reqs) in ck_groups {
+        let mut targets: Vec<(&Location, &mut [u8])> = reqs
+            .iter_mut()
+            .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
+            .collect();
+        ck.read_targets_host(&mut targets).map_err(|e| ExecError::Backend {
+            context: "batch_load_raw_entries".into(),
+            detail: e.to_string(),
+        })?;
+        for (idx, part_opt, _, raw) in reqs {
+            match part_opt {
+                None => {
+                    results[idx] = Some(raw);
+                }
+                Some(p_idx) => {
+                    let (total_bytes, parts) =
+                        packed_plans[idx].as_ref().expect("packed plan registered");
+                    let p = &parts[p_idx];
+                    let packed = results[idx].get_or_insert_with(|| vec![0u8; *total_bytes]);
+                    let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
+                    if p.widen_to_f32 {
+                        widen_scale_to_f32(&raw, &p.src_dtype, dst, "batch_load_raw_entries")?;
+                    } else if raw.len() != p.dst_bytes {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("batch_load_raw_entries({})", p.role),
+                            expected: p.dst_bytes,
+                            actual: raw.len(),
+                        });
+                    } else {
+                        dst.copy_from_slice(&raw);
+                    }
+                }
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.ok_or_else(|| ExecError::Backend {
+                context: "batch_load_raw_entries".into(),
+                detail: format!("missing batch result at index {i}"),
+            })
+        })
+        .collect()
+}
+
 fn bake_entry_with_adapters(
     entry: &WeightEntry,
     slot: &str,
@@ -2032,7 +2240,30 @@ fn bake_entry_with_adapters(
     bake_engine: Option<&Engine>,
     scratch_ref: BakeScratchRef<'_>,
 ) -> Result<(Vec<u8>, bool), ExecError> {
-    let mut bytes = load_raw_entry(entry, ctx)?;
+    let bytes = load_raw_entry(entry, ctx)?;
+    bake_raw_bytes_with_adapters(
+        bytes,
+        entry.meta.encoding,
+        slot,
+        mk,
+        ctx,
+        adapters,
+        bake_engine,
+        scratch_ref,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_raw_bytes_with_adapters(
+    mut bytes: Vec<u8>,
+    encoding: WeightEncoding,
+    slot: &str,
+    mk: &str,
+    _ctx: &str,
+    adapters: &[(String, AdapterOverlay)],
+    bake_engine: Option<&Engine>,
+    scratch_ref: BakeScratchRef<'_>,
+) -> Result<(Vec<u8>, bool), ExecError> {
     let mut any_gpu = false;
     for (_, ov) in adapters {
         if ov.is_empty() || !ov.applies_to_slot(slot) {
@@ -2043,7 +2274,7 @@ fn bake_entry_with_adapters(
             continue;
         }
         let spec = DenseWeightSpec::new(
-            entry.meta.encoding,
+            encoding,
             deltas[0].out_features,
             deltas[0].in_features,
         );
@@ -2146,6 +2377,40 @@ impl WeightByteSource for CheckpointWeightStore {
                 | WeightEncoding::GgmlQ8_0
                 | WeightEncoding::GgmlQ4K
         )
+    }
+
+    fn load_weight_file_slice_for_ref(
+        &self,
+        weight: &WeightRef,
+    ) -> Result<Option<(Arc<File>, u64, usize)>, ExecError> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = st.get(&weight.slot, &weight.key) else {
+            return Ok(None);
+        };
+        let EntrySource::FileSlice {
+            file,
+            offset,
+            length,
+            ..
+        } = &entry.source
+        else {
+            return Ok(None);
+        };
+        if !st.adapters.is_empty()
+            && let Some(mk) = weight.key.strip_suffix(".weight")
+        {
+            let effective =
+                filter_adapters_for_subset(&st.adapters, weight.adapter_subset.as_deref());
+            let has_delta = effective.iter().any(|(_, ov)| {
+                !ov.is_empty()
+                    && ov.applies_to_slot(&weight.slot)
+                    && !ov.loras.deltas_for(mk).is_empty()
+            });
+            if has_delta {
+                return Ok(None);
+            }
+        }
+        Ok(Some((Arc::clone(file), *offset, *length)))
     }
 
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {

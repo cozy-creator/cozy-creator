@@ -1489,3 +1489,127 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         );
     }
 }
+
+#[test]
+fn qwen3_vl_vision_tower_accepts_llama_cpp_split_patch_embd_and_rejects_incomplete_pair() {
+    use strassen::author::HostTensor;
+    use strassen::prelude::{AuthorError, DType, PatchGrid, Patches, SegKind, SeqLayout, TensorDesc};
+
+    let cfg: Qwen3VlVisionConfig = serde_json::from_value(serde_json::json!({
+        "hidden_size": 8,
+        "out_hidden_size": 8,
+        "intermediate_size": 16,
+        "num_heads": 2,
+        "depth": 1,
+        "patch_size": 2,
+        "spatial_merge_size": 2,
+        "num_position_embeddings": 16
+    }))
+    .unwrap();
+
+    let run_case = |k0_name: &str, k0_val: f32, k1_spec: Option<(&str, f32)>| {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let k_elems = 8 * 3 * 2 * 2;
+        let k0_vec: Vec<f32> = (0..k_elems)
+            .map(|i| k0_val * (((i % 11) as f32) - 5.0) * 0.1)
+            .collect();
+        store
+            .insert_f32("vision", k0_name, [8, 3, 2, 2], &k0_vec)
+            .unwrap();
+        if let Some((k1_name, k1_val)) = k1_spec {
+            let k1_vec: Vec<f32> = (0..k_elems)
+                .map(|i| k1_val * ((((i * 7 + 3) % 13) as f32) - 6.0) * 0.1)
+                .collect();
+            store
+                .insert_f32("vision", k1_name, [8, 3, 2, 2], &k1_vec)
+                .unwrap();
+        }
+        store
+            .insert_f32("vision", "v.position_embd.weight", [16, 8], &vec![0.0; 16 * 8])
+            .unwrap();
+        store.insert_f32("vision", "v.blk.0.ln1.weight", [8], &vec![1.0; 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ln1.bias", [8], &vec![0.0; 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.attn_qkv.weight", [24, 8], &vec![0.02; 24 * 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.attn_qkv.bias", [24], &vec![0.0; 24]).unwrap();
+        store.insert_f32("vision", "v.blk.0.attn_out.weight", [8, 8], &vec![0.02; 64]).unwrap();
+        store.insert_f32("vision", "v.blk.0.attn_out.bias", [8], &vec![0.0; 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ln2.weight", [8], &vec![1.0; 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ln2.bias", [8], &vec![0.0; 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ffn_up.weight", [16, 8], &vec![0.02; 16 * 8]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ffn_up.bias", [16], &vec![0.0; 16]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ffn_down.weight", [8, 16], &vec![0.02; 8 * 16]).unwrap();
+        store.insert_f32("vision", "v.blk.0.ffn_down.bias", [8], &vec![0.0; 8]).unwrap();
+        store.insert_f32("vision", "v.post_ln.weight", [8], &vec![1.0; 8]).unwrap();
+        store.insert_f32("vision", "v.post_ln.bias", [8], &vec![0.0; 8]).unwrap();
+        store.insert_f32("vision", "mm.0.weight", [32, 32], &vec![0.05; 32 * 32]).unwrap();
+        store.insert_f32("vision", "mm.0.bias", [32], &vec![0.0; 32]).unwrap();
+        store.insert_f32("vision", "mm.2.weight", [8, 32], &vec![0.05; 8 * 32]).unwrap();
+        store.insert_f32("vision", "mm.2.bias", [8], &vec![0.0; 8]).unwrap();
+
+        let mut session = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("vision", &cfg)
+            .unwrap();
+        with_request(&mut host, |req| {
+            let mut pixels = vec![1.0f32; 3 * 4 * 4];
+            pixels.extend(vec![3.0f32; 3 * 4 * 4]);
+            let pix_dev = block_on(req.import(HostTensor::from_f32(&pixels, [2, 3, 4, 4]).unwrap()))?;
+            let pos_dev = block_on(req.import(
+                HostTensor::zeros(TensorDesc::contiguous(vec![4, 4], DType::I32)).unwrap(),
+            ))?;
+            let seq = SeqLayout::new().seg("vision", 4, SegKind::Dense);
+            let out = block_on(req.compute(&(&pix_dev, &pos_dev), |ops, (pix, pos)| {
+                let scoped = ops.slot("vision")?;
+                let valid = scoped.seq(&seq);
+                let p = Patches {
+                    data: pix,
+                    positions: pos,
+                    grid: PatchGrid {
+                        temporal: 1,
+                        height: 2,
+                        width: 2,
+                    },
+                    valid,
+                };
+                Ok(strassen_llm::qwen3_vl::vision_tower(&scoped, &p)?.primary)
+            }))?;
+            block_on(req.readback(&out))?.to_f32()
+        })
+    };
+
+    // 1. Stock llama.cpp b13235 spelling (`v.patch_embd.weight` + `v.patch_embd.weight.1`)
+    //    with ASYMMETRIC kernels (k0=0.2, k1=-0.5) must match normalized spelling bit-for-bit
+    //    and MUST differ from duplicated k0!
+    let out_llama = run_case(
+        "v.patch_embd.weight",
+        0.2,
+        Some(("v.patch_embd.weight.1", -0.5)),
+    )
+    .expect("stock llama.cpp split patch_embd spelling must run cleanly");
+    let out_norm = run_case(
+        "v.patch_embd.0.weight",
+        0.2,
+        Some(("v.patch_embd.1.weight", -0.5)),
+    )
+    .expect("normalized split patch_embd spelling must run cleanly");
+    let out_dup_k0 = run_case(
+        "v.patch_embd.weight",
+        0.2,
+        Some(("v.patch_embd.weight.1", 0.2)),
+    )
+    .unwrap();
+    assert_eq!(out_llama, out_norm);
+    assert_ne!(
+        out_llama, out_dup_k0,
+        "second temporal kernel v.patch_embd.weight.1 must actually be applied, not k0 twice!"
+    );
+
+    // 2. Incomplete split pair (only kernel 0, missing kernel 1) MUST fail loudly!
+    let err = run_case("v.patch_embd.weight", 0.2, None)
+        .expect_err("incomplete split patch_embd pair must fail loudly instead of reusing kernel 0");
+    assert!(
+        matches!(err, AuthorError::MissingWeight { .. }),
+        "expected MissingWeight, got {err:?}"
+    );
+}

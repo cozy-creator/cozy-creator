@@ -1229,17 +1229,38 @@ pub fn mount_h3_dit_on_store(
     let comp = ck
         .component(comp_name)
         .map_err(|e| Error::Weights(e.to_string()))?;
+    // Batch-read all tiny 1D block/refiner tensors that need BF16 alignment PLUS block
+    // `norm1`/`norm2` weights in ONE parallel `read_targets_host` call (eliminating hundreds of
+    // serial TensorFS round-trips on cold load AND making per-request `load_h3_block_norm_weights`
+    // an instant RAM read instead of ~2s of serial I/O!).
+    let mut batch: Vec<(&tensorfs::format::Tensor, tensorfs::format::Location, Vec<u8>)> =
+        Vec::new();
     for meta in &comp.tensors {
-        if meta.shape.len() == 1
-            && matches!(meta.body, tensorfs::format::Body::Data(_))
+        let tensorfs::format::Body::Data(loc) = meta.body else {
+            continue;
+        };
+        let is_block_norm = meta.shape.len() == 1
+            && meta.key.starts_with("transformer_blocks.")
+            && (meta.key.ends_with(".norm1.weight") || meta.key.ends_with(".norm2.weight"));
+        let needs_bf16_align = meta.shape.len() == 1
             && meta.dtype != tensorfs::format::Dtype::BF16
             && (meta.key.starts_with("transformer_blocks.")
-                || meta.key.starts_with("token_refiner."))
-        {
-            let raw = ck
-                .read(comp_name, &meta.key)
-                .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
-            let vals = decode_tfs_f32(&meta.dtype, &raw)?;
+                || meta.key.starts_with("token_refiner."));
+        if is_block_norm || needs_bf16_align {
+            let byte_len = usize::try_from(loc.length)
+                .map_err(|_| Error::Weights(format!("tensor {} byte len overflow", meta.key)))?;
+            batch.push((meta, loc, vec![0u8; byte_len]));
+        }
+    }
+    if !batch.is_empty() {
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
+            .iter_mut()
+            .map(|(_, loc, buf)| (&*loc, buf.as_mut_slice()))
+            .collect();
+        ck.read_targets_host(&mut targets)
+            .map_err(|e| Error::Weights(format!("batch read {comp_name} 1D tensors: {e}")))?;
+        for (meta, _, raw) in &batch {
+            let vals = decode_tfs_f32(&meta.dtype, raw)?;
             let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
             store
                 .insert_bf16(slot, &meta.key, shape, &vals)
@@ -1252,7 +1273,8 @@ pub fn mount_h3_dit_on_store(
 /// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim
 /// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion, returning
 /// the native activation [`strassen::DType`] matching its stored weights and aligning only tiny
-/// (`<= 262_144` elements, e.g. 1D norm/bias or `1x1` `post_quant_conv`) mismatched tensors.
+/// (`<= 262_144` elements, e.g. 1D norm/bias or `1x1` `post_quant_conv`) mismatched tensors via a
+/// single batched parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -1267,6 +1289,7 @@ pub fn mount_h3_vae_on_store(
         .component(comp_name)
         .map_err(|e| Error::Weights(e.to_string()))?;
     let is_encoder_slot = slot.contains("encoder");
+    let is_decoder_slot = slot.contains("decoder");
     let has_encoded = !is_encoder_slot
         && comp
             .tensors
@@ -1314,8 +1337,20 @@ pub fn mount_h3_vae_on_store(
         strassen::DType::Fp16 => tensorfs::format::Dtype::F16,
         _ => tensorfs::format::Dtype::BF16,
     };
+    let mut batch: Vec<(
+        &tensorfs::format::Tensor,
+        tensorfs::format::Dtype,
+        tensorfs::format::Location,
+        Vec<u8>,
+    )> = Vec::new();
     for meta in &comp.tensors {
-        if !matches!(meta.body, tensorfs::format::Body::Data(_)) {
+        let tensorfs::format::Body::Data(loc) = meta.body else {
+            continue;
+        };
+        if is_decoder_slot && meta.key.starts_with("encoder.") {
+            continue;
+        }
+        if is_encoder_slot && meta.key.starts_with("decoder.") {
             continue;
         }
         let numel: u64 = meta.shape.iter().copied().product();
@@ -1341,17 +1376,27 @@ pub fn mount_h3_vae_on_store(
         if meta.dtype == desired_tfs {
             continue;
         }
-        let raw = ck
-            .read(comp_name, &meta.key)
-            .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", meta.key)))?;
-        let vals = decode_tfs_f32(&meta.dtype, &raw)?;
-        let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
-        match desired_tfs {
-            tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
-            tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
-            _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+        let byte_len = usize::try_from(loc.length)
+            .map_err(|_| Error::Weights(format!("tensor {} byte len overflow", meta.key)))?;
+        batch.push((meta, desired_tfs, loc, vec![0u8; byte_len]));
+    }
+    if !batch.is_empty() {
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
+            .iter_mut()
+            .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
+            .collect();
+        ck.read_targets_host(&mut targets)
+            .map_err(|e| Error::Weights(format!("batch read {comp_name} VAE tiny tensors: {e}")))?;
+        for (meta, desired_tfs, _, raw) in &batch {
+            let vals = decode_tfs_f32(&meta.dtype, raw)?;
+            let shape: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+            match desired_tfs {
+                tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+                tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
+                _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+            }
+            .map_err(|e| Error::Weights(e.to_string()))?;
         }
-        .map_err(|e| Error::Weights(e.to_string()))?;
     }
     Ok(native)
 }

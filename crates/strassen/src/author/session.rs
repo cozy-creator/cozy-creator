@@ -419,6 +419,17 @@ impl BoundedReusableCache {
     }
 }
 
+/// Remembered `OomStepDownRunner` floor for one [`ExecutableKey`] together with the free GPU
+/// memory observed when the step-down occurred, so subsequent calls avoid immediate Tier-0 thrash
+/// while automatically retrying higher tiers once free VRAM grows (`#5415` review #6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TierFloor {
+    tier: usize,
+    free_vram_at_step_down: Option<u64>,
+}
+
+const TIER_FLOOR_RETRY_HYSTERESIS_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
 ///
 /// Reconciles bounded plan caching, `#5332` weight rebind invalidation, bounded `.reusable()`
@@ -432,9 +443,11 @@ pub struct AuthorSession {
     bound_store_revision: u64,
     bound_adapter_digest: u64,
     plan_cache: BoundedPlanCache,
-    /// Remembered winning `OomStepDownRunner` tier per `ExecutableKey` so subsequent steps
-    /// start directly at the known-good tier instead of OOM-thrashing Tier 0 on every step!
-    tier_floors: std::collections::HashMap<ExecutableKey, usize>,
+    /// Remembered winning `OomStepDownRunner` tier per `ExecutableKey`, paired with the free VRAM
+    /// observed at step-down so higher tiers are retried automatically once memory frees up.
+    tier_floors: std::collections::HashMap<ExecutableKey, TierFloor>,
+    #[cfg(test)]
+    test_free_vram_override: Option<u64>,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
@@ -470,6 +483,8 @@ impl AuthorSession {
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
             ),
             tier_floors: std::collections::HashMap::new(),
+            #[cfg(test)]
+            test_free_vram_override: None,
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
@@ -872,6 +887,65 @@ impl AuthorSession {
         }
     }
 
+    fn query_free_vram_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(ov) = self.test_free_vram_override {
+            return Some(ov);
+        }
+        self.backend
+            .engine()
+            .mem_info()
+            .map(|(used, total)| total.saturating_sub(used))
+    }
+
+    fn resolve_start_tier(&self, key: &ExecutableKey, ladder: &PlanLadder) -> (usize, Option<u64>) {
+        let cur_free = self.query_free_vram_bytes();
+        let Some(&floor) = self.tier_floors.get(key) else {
+            return (0, cur_free);
+        };
+        if floor.tier == 0 {
+            return (0, cur_free);
+        }
+        let should_retry_higher = match (floor.free_vram_at_step_down, cur_free) {
+            (Some(prev_free), Some(now_free)) => {
+                let tier0_peak = ladder
+                    .plans
+                    .first()
+                    .map_or(0, |t| t.peak_total_vram_bytes);
+                let floor_peak = ladder
+                    .plans
+                    .get(floor.tier)
+                    .map_or(0, |t| t.peak_total_vram_bytes);
+                let needed_gain = tier0_peak
+                    .saturating_sub(floor_peak)
+                    .max(TIER_FLOOR_RETRY_HYSTERESIS_BYTES);
+                now_free >= prev_free.saturating_add(needed_gain)
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if should_retry_higher {
+            (0, cur_free)
+        } else {
+            (floor.tier, cur_free)
+        }
+    }
+
+    fn update_tier_floor(&mut self, key: ExecutableKey, winning_tier: usize, cur_free: Option<u64>) {
+        if winning_tier == 0 {
+            self.tier_floors.remove(&key);
+        } else {
+            let now_free = self.query_free_vram_bytes().or(cur_free);
+            self.tier_floors.insert(
+                key,
+                TierFloor {
+                    tier: winning_tier,
+                    free_vram_at_step_down: now_free,
+                },
+            );
+        }
+    }
+
     /// Compile (or reuse cached) executable by recorded [`GraphFingerprint`] + discrete grant
     /// buckets + target, then execute through [`OomStepDownRunner`].
     pub fn execute_graph(
@@ -880,7 +954,7 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
-        let start_tier = self.tier_floors.get(&key).copied().unwrap_or(0);
+        let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
         let (exec_out, step_down) = OomStepDownRunner::run_from_tier(
             &compiled.graph,
             &compiled.ladder,
@@ -888,9 +962,7 @@ impl AuthorSession {
             &mut self.backend,
             inputs,
         )?;
-        if step_down.winning_tier_index > start_tier {
-            self.tier_floors.insert(key, step_down.winning_tier_index);
-        }
+        self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
@@ -918,7 +990,7 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
-        let start_tier = self.tier_floors.get(&key).copied().unwrap_or(0);
+        let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
         let (bound_out, step_down) = OomStepDownRunner::run_with_bindings_from_tier(
             &compiled.graph,
             &compiled.ladder,
@@ -927,9 +999,7 @@ impl AuthorSession {
             inputs,
             output_bindings,
         )?;
-        if step_down.winning_tier_index > start_tier {
-            self.tier_floors.insert(key, step_down.winning_tier_index);
-        }
+        self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
@@ -1044,5 +1114,67 @@ mod tests {
         }
         assert_eq!(s.cached_plan_count(), 3);
         assert!(s.cached_plan_bytes() <= DEFAULT_PLAN_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn tier_floor_retries_higher_tier_once_free_vram_grows() {
+        use crate::exec::planner::CompiledPlan;
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
+        let fp = crate::exec::GraphFingerprint([7u64; 4]);
+        let key = ExecutableKey::new(fp, &s.spec.hw_budget, s.target());
+        // Synthetic ladder where Tier 0 requires 1 GiB more than Tier 1.
+        let mk_tier = |peak_total_vram_bytes: u64, mode: ResidencyMode| CompiledPlan {
+            graph_fingerprint: fp,
+            target: ExecTarget::CpuRef,
+            residency_mode: mode,
+            arena: crate::exec::ArenaLayout {
+                base_va: 0,
+                align_bytes: 256,
+                target: ExecTarget::CpuRef,
+                kernel_choices: Vec::new(),
+                value_slices: BTreeMap::new(),
+                workspace_slices: BTreeMap::new(),
+                quant_scratch_slice: None,
+                peak_activation_bytes: 0,
+                peak_workspace_bytes: 0,
+                total_arena_bytes: 0,
+                vmm_window_bytes: 0,
+            },
+            vmm_reservations: Vec::new(),
+            bytes_moved_per_step: 0,
+            warm_request_bytes_moved: 0,
+            estimated_transfer_stall_ms: 0.0,
+            peak_total_vram_bytes,
+            pinned_prefix_blocks: 0,
+            ring_slots: 0,
+            ulysses_plan: None,
+            schedule: Vec::new(),
+        };
+        let ladder = PlanLadder {
+            graph_fingerprint: fp,
+            effective_cap_bytes: 4 * 1024 * 1024 * 1024,
+            plans: vec![
+                mk_tier(4 * 1024 * 1024 * 1024, ResidencyMode::FullResident),
+                mk_tier(3 * 1024 * 1024 * 1024, ResidencyMode::SingleSlot),
+            ],
+            min_floor_bytes: 3 * 1024 * 1024 * 1024,
+        };
+
+        // 1. Transient OOM steps down to Tier 1 when free VRAM is 2 GiB.
+        s.test_free_vram_override = Some(2 * 1024 * 1024 * 1024);
+        s.update_tier_floor(key.clone(), 1, s.test_free_vram_override);
+        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 1);
+
+        // 2. Small +32 MiB jitter does NOT thrash back to Tier 0 yet.
+        s.test_free_vram_override = Some(2 * 1024 * 1024 * 1024 + 32 * 1024 * 1024);
+        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 1);
+
+        // 3. Once TE unpins and free VRAM grows by >= (tier0 - tier1 = 1 GiB), retry Tier 0!
+        s.test_free_vram_override = Some(3 * 1024 * 1024 * 1024);
+        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 0);
+
+        // 4. Winning at Tier 0 clears the floor cleanly.
+        s.update_tier_floor(key.clone(), 0, s.test_free_vram_override);
+        assert!(!s.tier_floors.contains_key(&key));
     }
 }

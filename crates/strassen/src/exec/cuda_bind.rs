@@ -780,15 +780,23 @@ fn check_operands(
                 },
             )?;
             match quant_gemm_encoding(kernel_id) {
-                Some(enc) => check_quant_weight(
-                    kernel_id,
-                    enc,
-                    weight,
-                    rows,
-                    *out_features,
-                    *in_features,
-                    has_workspace,
-                )?,
+                Some(enc) => {
+                    ensure(x.dtype == DType::Bf16, || {
+                        format!(
+                            "{kernel_id} SwiGluLinear requires BF16 input, got {}",
+                            x.dtype
+                        )
+                    })?;
+                    check_quant_weight(
+                        kernel_id,
+                        enc,
+                        weight,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        has_workspace,
+                    )?;
+                }
                 None => {
                     ensure(has_workspace, || {
                         format!("{kernel_id} SwiGluLinear needs a scratch workspace")

@@ -1067,6 +1067,11 @@ impl RetakePlan {
         } else {
             start.max(RETAKE_PREFIX_FRAMES)
         };
+        if a >= length {
+            return Err(refuse_continuation(format!(
+                "retake start ({a}) must precede take length ({length})"
+            )));
+        }
         if a != start && start >= RETAKE_PREFIX_FRAMES {
             warnings.push(format!(
                 "the redo starts at {}, on H3's grid, {} before the {} asked",
@@ -1185,4 +1190,78 @@ pub fn detect_shot_changes(frames: &[&[u8]], height: usize, width: usize) -> Res
 
 /// Default audio sample rate re-export helper for continuation audio slicing (`32_000` Hz).
 pub const CONTINUATION_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_drift_alignment_and_retake_plan_invariants() {
+        // 1. ContinuationPlan chained across 10 segments has zero cumulative A/V drift:
+        //    `exit_offset` stays in `[-1/3, +1/3]` ticks and summed audio samples match
+        //    `total_frames / 24 * 32000` within <= 1 tick (800 samples) regardless of segment count.
+        let seg0 = ContinuationPlan::new(
+            124,
+            Carry::new(0, false).unwrap(),
+            Carry::new(22, true).unwrap(),
+            Carry::new(0, false).unwrap(),
+            0,
+        )
+        .unwrap();
+        let seg_next = ContinuationPlan::new(
+            124,
+            Carry::new(22, true).unwrap(),
+            Carry::new(22, true).unwrap(),
+            Carry::new(0, false).unwrap(),
+            0,
+        )
+        .unwrap();
+        let mut entry = Rational::ZERO;
+        let mut total_frames = 0u64;
+        let mut total_samples = 0usize;
+        for idx in 0..10 {
+            let p = if idx == 0 { &seg0 } else { &seg_next };
+            let (s, e) = p
+                .audio_samples(entry, CONTINUATION_AUDIO_SAMPLE_RATE)
+                .unwrap();
+            assert!(e > s);
+            total_samples += e - s;
+            total_frames += u64::from(p.delivered_frames());
+            let exit = p.exit_offset();
+            let third = Rational::new(1, 3).unwrap();
+            assert!(
+                exit >= -third && exit <= third,
+                "segment {idx} exit_offset {exit:?} drifted outside [-1/3, +1/3] ticks"
+            );
+            entry = exit;
+        }
+        let expected_samples =
+            ((total_frames as f64) * f64::from(CONTINUATION_AUDIO_SAMPLE_RATE) / 24.0).round()
+                as usize;
+        assert!(
+            total_samples.abs_diff(expected_samples) <= 800,
+            "10-segment cumulative A/V drift exceeded 1 tick: got {total_samples} vs expected {expected_samples}"
+        );
+
+        // 2. DeliveredFrames trims carried prefix cleanly and matches total new frames.
+        let sample_total = seg_next.sample_frames();
+        let expected_delivered = seg_next.delivered_frames();
+        let mut del = DeliveredFrames::new(seg_next);
+        let r0 = del.push_range(30);
+        assert_eq!(r0, 22..30, "first 22 carried frames must not be re-delivered");
+        let r1 = del.push_range(sample_total - 30);
+        assert_eq!(r1.len() + r0.len(), expected_delivered as usize);
+        assert_eq!(del.finish().unwrap(), expected_delivered);
+
+        // 3. RetakePlan over a 362-frame shot replaces middle window [120..240] cleanly with valid segments.
+        let retake = RetakePlan::plan(120, 240, 362, false, None).unwrap();
+        let segs = retake.segment_plans(true).unwrap();
+        assert!(!segs.is_empty());
+        for seg in &segs {
+            seg.validate().unwrap();
+        }
+        // Out-of-bounds start must fail cleanly instead of panicking.
+        assert!(RetakePlan::plan(362, 400, 362, false, None).is_err());
+    }
+}
 

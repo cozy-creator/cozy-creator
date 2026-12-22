@@ -21,7 +21,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 use strassen::adapter::{InferenceProfile, LoraSet};
-use strassen::author::{AdapterOverlay, CheckpointWeightStore};
+use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::prelude::*;
@@ -398,9 +398,15 @@ impl ModelSession for PH3ImageSession {
     fn engines(&self) -> Vec<Arc<Engine>> { vec![Arc::clone(self.host.engine())] }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> ModelResult<()> {
-        let ov = AdapterOverlay::from_lora_set(loras).with_slot("model");
-        self.host.set_adapters(ov)?;
-        self.aux_host.rebind_weights();
+        // Use host `sync_loras` so `run_request_with` never applies a duplicate LoRA overlay on
+        // warm sessions (`#5415` review #1), and clear cached Precomputed AdaLN tables (`#5415` #4).
+        let changed = self.host.sync_loras(&loras)?;
+        if changed {
+            if matches!(self.adaln_source, Some(H3AdalnSource::Precomputed(_))) {
+                self.adaln_source = None;
+            }
+            self.aux_host.rebind_weights();
+        }
         Ok(())
     }
 
@@ -507,7 +513,7 @@ impl PH3ImagePlugin {
                 Box::pin(async move {
                     c.forward_concat_bf16(r, PH3_TEXT_CONNECTOR_SLOT, buf, *sl)
                         .await
-                        .map_err(|e| AuthorError::InvalidOp { op: "text_connector".into(), detail: e.to_string() })
+                        .map_err(|e| e.into_author_error("text_connector"))
                 })
             });
             s.aux_host.drain_all_for_release();
@@ -545,7 +551,7 @@ impl PH3ImagePlugin {
                         for (vw, vh, rgb) in *refs {
                             let (vals, sh) = encode_ph3_picture_rgb8(r, VAE_ENCODER_SLOT, ecfg, rgb, *vw as usize, *vh as usize, *dt, true)
                                 .await
-                                .map_err(|e| AuthorError::InvalidOp { op: "ph3_ref_encode".into(), detail: e.to_string() })?;
+                                .map_err(|e| e.into_author_error("ph3_ref_encode"))?;
                             grids.push((sh[3] as u32, sh[4] as u32));
                             lats.push((sh[3] as u32, sh[4] as u32, vals));
                         }
@@ -566,9 +572,12 @@ impl PH3ImagePlugin {
         let adaln_source = ctx.with_session_split(|sess, split_ctx| -> ModelResult<H3AdalnSource> {
             let s = sess.as_any_mut().downcast_mut::<PH3ImageSession>().expect("session");
             if let Some(ref src) = s.adaln_source { return Ok(src.clone()); }
+            // Always precompute over ALL `all_timesteps` (0..PH3_IMAGE_STEPS) so an `upscale`
+            // (with `first_step > 0`) followed by a full `generate` on a warm session never fails
+            // with missing precomputed AdaLN entries (`#5415` review #3).
             let mut req_t = Vec::new();
             let mut req_pairs = Vec::new();
-            for &t in &all_timesteps[first_step..] {
+            for &t in &all_timesteps {
                 let ref_t = t.max(PH3_IMAGE_NOISE_AUG);
                 req_t.push(t);
                 req_t.push(ref_t);
@@ -578,7 +587,7 @@ impl PH3ImagePlugin {
                 req_pairs.push((ref_t, H3_VIDEO_TAG));
             }
             let pre = PrecomputedAdalnTables::compute_on_session(&mut s.aux_host, split_ctx, "model", &s.dit_cfg, &req_t, &req_pairs, DType::Bf16)
-                .map_err(|e| ModelError::Execution(e.to_string()))?;
+                .map_err(|e| e.into_model_error())?;
             let src = H3AdalnSource::Precomputed(pre);
             s.adaln_source = Some(src.clone());
             Ok(src)
@@ -757,7 +766,7 @@ impl PH3ImagePlugin {
                         Box::pin(async move {
                             decode_h3_vit_image_rgb8(r, VAE_DECODER_SLOT, dcfg, lat, sh.as_slice(), *dt, true, *free)
                                 .await
-                                .map_err(|e| AuthorError::InvalidOp { op: "ph3_vae_decode".into(), detail: e.to_string() })
+                                .map_err(|e| e.into_author_error("ph3_vae_decode"))
                         })
                     });
                     h.drain_all_for_release();
@@ -765,7 +774,10 @@ impl PH3ImagePlugin {
                 };
                 match run_dec(&mut s.aux_host, split_ctx) {
                     Ok(c) => Ok(c),
-                    Err(ModelError::Strassen(ref err)) if is_vram_oom_error(err) => {
+                    Err(ModelError::Cancelled) => Err(ModelError::Cancelled),
+                    Err(ModelError::Strassen(ref err))
+                        if is_vram_oom_error(err) && !split_ctx.is_cancelled() =>
+                    {
                         s.host.drain_all_for_release();
                         s.aux_host.drain_all_for_release();
                         if let Some(rel) = reliever { rel.relieve_for_decode(&engine, vae_headroom, true); }

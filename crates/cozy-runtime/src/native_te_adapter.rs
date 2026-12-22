@@ -1226,6 +1226,16 @@ impl StrassenNativeTeService {
         &self,
         req: &TextEncodeRequest,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_with_tags_staged(req, None)
+    }
+
+    /// Encode `req` while forwarding per-pair visual encoder / prefill stage heartbeats into
+    /// `on_stage` so long Ref2VA video encodings never hit the worker's 240s watchdog (`#5415`).
+    pub fn encode_with_tags_staged(
+        &self,
+        req: &TextEncodeRequest,
+        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
         Self::validate_request(req).map_err(ModelError::Strassen)?;
 
         if req.empty_prompt_zeros
@@ -1339,6 +1349,9 @@ impl StrassenNativeTeService {
                 .with_artifact_store(Arc::clone(&artifacts))
                 .with_slot_config_json(TE_SLOT_NAME, cfg_for_depth)
                 .with_tokenizer(TE_SLOT_NAME, tok_clone);
+            if let Some(cb) = on_stage {
+                host = host.with_stage_cb(move |stage| cb(stage));
+            }
             with_request(&mut host, |request| {
                 block_on(async move {
                     let encoded = request.encode_text(TE_SLOT_NAME, &enc_spec).await?;
@@ -1834,7 +1847,7 @@ impl<'a> NativeTeAdapter<'a> {
         svc: &StrassenNativeTeService,
         req: &TextEncodeRequest,
         mut memo_pending: Option<NativeMemoPending>,
-        on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
         need_tags: bool,
     ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         if memo_pending.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
@@ -1858,10 +1871,10 @@ impl<'a> NativeTeAdapter<'a> {
                 NativeMemoLookup::Miss(pending) => memo_pending = pending,
             }
         }
-        if let Some(cb) = on_stage {
+        if let Some(cb) = on_stage.as_deref_mut() {
             cb("encoding prompt");
         }
-        match svc.encode_with_tags(req) {
+        match svc.encode_with_tags_staged(req, on_stage) {
             Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 let norm =

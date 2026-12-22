@@ -94,6 +94,39 @@ pub struct Qwen3VlVisionConfig {
 }
 
 impl Qwen3VlVisionConfig {
+    /// Canonical default Qwen3-VL layout config (16×16 patch, 2×2 merge, 65,536..16,777,216 px)
+    /// for callers computing layout sizing (`vl_layout_with_config`) before a checkpoint is mounted.
+    pub fn default_layout_config() -> Self {
+        Self {
+            in_channels: default_in_channels(),
+            patch_size: default_patch_size(),
+            temporal_patch_size: default_temporal_patch_size(),
+            spatial_merge_size: default_spatial_merge_size(),
+            hidden_size: 1152,
+            out_hidden_size: 5120,
+            depth: 27,
+            num_heads: 16,
+            intermediate_size: 4304,
+            num_position_embeddings: default_num_position_embeddings(),
+            layer_norm_eps: default_eps(),
+            rope_theta: default_vision_rope_theta(),
+            rope_sections: None,
+            deepstack_visual_indexes: Vec::new(),
+            min_pixels: default_min_pixels(),
+            max_pixels: default_max_pixels(),
+            image_mean: default_image_mean(),
+            image_std: default_image_std(),
+            vision_start_token_id: default_vision_start_id(),
+            vision_end_token_id: default_vision_end_id(),
+            image_pad_token_id: default_image_pad_id(),
+            video_pad_token_id: default_video_pad_id(),
+            video_sample_fps: None,
+            use_gelu_erf: false,
+            has_pre_ln: false,
+            has_post_ln: true,
+        }
+    }
+
     /// Validate all structural geometry invariants before recording or media layout.
     pub fn validate(&self) -> AuthorResult<()> {
         if self.in_channels != 3
@@ -1024,18 +1057,34 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
         )?;
         o.reshape(conv3d, [n_pairs, hidden, grid_h, grid_w])?
     } else {
-        let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
-            "v.patch_embd.0"
+        // Support both stock llama.cpp b13235 (`v.patch_embd.weight` + `v.patch_embd.weight.1`)
+        // and normalized (`v.patch_embd.0.weight` + `v.patch_embd.1.weight`) split temporal patch
+        // kernels, and REJECT an incomplete pair rather than silently reusing kernel 0 twice!
+        let conv0_weight = if o.has_weight("v.patch_embd.0.weight") {
+            "v.patch_embd.0.weight"
+        } else if o.has_weight("v.patch_embd.weight.0") {
+            "v.patch_embd.weight.0"
+        } else if o.has_weight("v.patch_embd.weight") {
+            "v.patch_embd.weight"
         } else {
-            "v.patch_embd"
+            return Err(AuthorError::MissingWeight {
+                slot: o.slot_name().to_owned(),
+                key: "v.patch_embd.weight (or v.patch_embd.0.weight)".to_owned(),
+            });
         };
-        let conv1_key = if o.has_weight("v.patch_embd.1.weight") {
-            "v.patch_embd.1"
+        let conv1_weight = if o.has_weight("v.patch_embd.weight.1") {
+            "v.patch_embd.weight.1"
+        } else if o.has_weight("v.patch_embd.1.weight") {
+            "v.patch_embd.1.weight"
         } else {
-            conv0_key
+            return Err(AuthorError::MissingWeight {
+                slot: o.slot_name().to_owned(),
+                key: "v.patch_embd.weight.1 (or v.patch_embd.1.weight): incomplete split temporal patch_embd pair".to_owned(),
+            });
         };
-        let e0 = o.conv2d_grouped(
-            conv0_key,
+        let e0 = o.conv2d_grouped_with_weight_key(
+            "v.patch_embd.0",
+            conv0_weight,
             f0,
             hidden,
             [p, p],
@@ -1044,8 +1093,9 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
             1,
             BiasMode::None,
         )?;
-        let e1 = o.conv2d_grouped(
-            conv1_key,
+        let e1 = o.conv2d_grouped_with_weight_key(
+            "v.patch_embd.1",
+            conv1_weight,
             f1,
             hidden,
             [p, p],

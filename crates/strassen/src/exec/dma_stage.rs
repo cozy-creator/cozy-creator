@@ -306,6 +306,101 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         }
     }
 
+    fn upload_file_slice(
+        &mut self,
+        dst: &B::Dst,
+        dst_off: usize,
+        file: &std::fs::File,
+        file_off: u64,
+        len: usize,
+        stream: B::Stream,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DmaUploadOutcome, ExecError> {
+        if len == 0 {
+            return Ok(self.outcome(None, 0, 0, 0, 0));
+        }
+        check_dma_cancel(cancel)?;
+        let read_chunk = |buf: &mut [u8], pos: u64| -> Result<(), ExecError> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(buf, pos).map_err(|e| ExecError::Backend {
+                    context: "dma_ring_read_exact_at".to_owned(),
+                    detail: format!("read {} B at offset {pos}: {e}", buf.len()),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = file.try_clone().map_err(|e| ExecError::Backend {
+                    context: "dma_ring_file_clone".to_owned(),
+                    detail: e.to_string(),
+                })?;
+                f.seek(SeekFrom::Start(pos)).map_err(|e| ExecError::Backend {
+                    context: "dma_ring_seek".to_owned(),
+                    detail: e.to_string(),
+                })?;
+                f.read_exact(buf).map_err(|e| ExecError::Backend {
+                    context: "dma_ring_read".to_owned(),
+                    detail: e.to_string(),
+                })
+            }
+        };
+        if self.ensure_slots()? {
+            let mut off = 0usize;
+            while off < len {
+                check_dma_cancel(cancel)?;
+                if self.slots.is_empty() {
+                    break;
+                }
+                let (num, idx) = (self.slots.len(), self.next_slot % self.slots.len());
+                let mut slot = self.reclaim_slot(idx)?;
+                if let Err(err) = check_dma_cancel(cancel) {
+                    self.slots[idx] = Some(SlotState::Idle(slot));
+                    return Err(err);
+                }
+                let (cap, n) = (slot.as_mut().len(), (len - off).min(slot.as_mut().len()));
+                if let Err(err) = read_chunk(&mut slot.as_mut()[..n], file_off + off as u64) {
+                    self.slots[idx] = Some(SlotState::Idle(slot));
+                    return Err(err);
+                }
+                match self.backend.launch(dst, dst_off + off, slot, n, stream) {
+                    Ok(xfer) => {
+                        self.next_launch_seq = self.next_launch_seq.wrapping_add(1);
+                        self.slots[idx] = Some(SlotState::InFlight {
+                            xfer,
+                            cap,
+                            launch_seq: self.next_launch_seq,
+                        });
+                        self.next_slot = (idx + 1) % num;
+                        self.telemetry.pinned_dma_bytes_total = self
+                            .telemetry
+                            .pinned_dma_bytes_total
+                            .saturating_add(n as u64);
+                        off += n;
+                    }
+                    Err(err) => {
+                        self.remove_broken_slot(idx, cap);
+                        return Err(err);
+                    }
+                }
+            }
+            if off == len {
+                return Ok(self.outcome(Some(DmaUploadKind::PinnedRing), len, 0, len, 0));
+            }
+        }
+        // Fallback when pinned slots are unavailable: read into temporary buffer and pageable H2D.
+        check_dma_cancel(cancel)?;
+        let mut tmp = vec![0u8; len];
+        read_chunk(&mut tmp, file_off)?;
+        self.backend.pageable_fallback(dst, dst_off, &tmp, stream)?;
+        self.telemetry.pinned_dma_fallback_bytes_total = self
+            .telemetry
+            .pinned_dma_fallback_bytes_total
+            .saturating_add(len as u64);
+        Ok(self.outcome(Some(DmaUploadKind::PageableFallback), len, 0, 0, len))
+    }
+
     fn upload_bytes(
         &mut self,
         dst: &B::Dst,
@@ -687,6 +782,29 @@ impl PinnedDmaRing {
     ) -> Result<DmaUploadOutcome, ExecError> {
         self.core
             .upload_bytes(dst, dst_offset, data, self.copy_stream, cancel)
+    }
+
+    /// Zero-allocation direct-from-file upload: reads chunks via `pread` straight into the
+    /// pinned CUDA DMA ring without intermediate `Vec<u8>` heap allocation or `File::open`.
+    #[cfg(feature = "cuda")]
+    pub fn upload_file_slice(
+        &mut self,
+        dst: &DeviceBuf,
+        dst_offset: usize,
+        file: &std::fs::File,
+        file_offset: u64,
+        len: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DmaUploadOutcome, ExecError> {
+        self.core.upload_file_slice(
+            dst,
+            dst_offset,
+            file,
+            file_offset,
+            len,
+            self.copy_stream,
+            cancel,
+        )
     }
 
     #[cfg(feature = "cuda")]

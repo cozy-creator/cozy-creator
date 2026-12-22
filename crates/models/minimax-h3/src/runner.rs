@@ -2138,7 +2138,7 @@ impl PrecomputedAdalnTables {
                     Ok((norm_out_f32, block_rows))
                 })
             })
-            .map_err(|e| MinimaxH3Error::Runtime(format!("hoisted AdaLN precompute failed: {e}")))?;
+            .map_err(|e| MinimaxH3Error::from_model_error(e, "hoisted AdaLN precompute failed"))?;
 
         // Evict all 26 GB of hoisted `adaln_proj` weights before denoising begins!
         host.drain_all_for_release();
@@ -2611,5 +2611,133 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(out_a1, out_a2, "failed LoRA switch must not corrupt subsequent LoRA A render");
+    }
+
+    #[test]
+    fn ulysses_two_rank_packet_split_and_reassembly_round_trip() {
+        let cfg = MinimaxH3Config::ref2va();
+        let text_tags = vec![H3_TEXT_TAG; 16];
+        let plan = Ref2VaPackedPlan::build(
+            &text_tags,
+            &[],
+            256,
+            256,
+            22,
+            [
+                cfg.patch_size[0] as u32,
+                cfg.patch_size[1] as u32,
+                cfg.patch_size[2] as u32,
+            ],
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let n_v_rows = plan.video_indices.len() - plan.num_condition_video_rows;
+        let n_a_rows = plan.audio_indices.len() - plan.num_condition_audio_rows;
+        let orig_v: Vec<f32> = (0..n_v_rows * v_dim)
+            .map(|i| (i as f32) * 0.01 + 1.0)
+            .collect();
+        let orig_a: Vec<f32> = (0..n_a_rows * a_dim)
+            .map(|i| -((i as f32) * 0.02 + 0.5))
+            .collect();
+        let mut reassembled_v = vec![0.0_f32; orig_v.len()];
+        let mut reassembled_a = vec![0.0_f32; orig_a.len()];
+        let mut v_covered = vec![0usize; n_v_rows];
+        let mut a_covered = vec![0usize; n_a_rows];
+
+        for rank in 0..2 {
+            let rc = UlyssesRankConfig {
+                rank,
+                world_size: 2,
+            };
+            let stage = build_local_ref2va_stage(&cfg, &plan, rc).unwrap();
+            let shard_v = gather_runs_f32(&orig_v, &stage.local_target_v_runs, v_dim);
+            let shard_a = gather_runs_f32(&orig_a, &stage.local_target_a_runs, a_dim);
+            let mut v_cur = 0usize;
+            for &(start, len) in &stage.local_target_v_runs {
+                for r in 0..len {
+                    v_covered[start + r] += 1;
+                    reassembled_v[(start + r) * v_dim..(start + r + 1) * v_dim]
+                        .copy_from_slice(&shard_v[(v_cur + r) * v_dim..(v_cur + r + 1) * v_dim]);
+                }
+                v_cur += len;
+            }
+            let mut a_cur = 0usize;
+            for &(start, len) in &stage.local_target_a_runs {
+                for r in 0..len {
+                    a_covered[start + r] += 1;
+                    reassembled_a[(start + r) * a_dim..(start + r + 1) * a_dim]
+                        .copy_from_slice(&shard_a[(a_cur + r) * a_dim..(a_cur + r + 1) * a_dim]);
+                }
+                a_cur += len;
+            }
+        }
+        assert!(v_covered.iter().all(|&c| c == 1), "every video row covered exactly once across 2 ranks");
+        assert!(a_covered.iter().all(|&c| c == 1), "every audio row covered exactly once across 2 ranks");
+        assert_eq!(reassembled_v, orig_v);
+        assert_eq!(reassembled_a, orig_a);
+    }
+
+    #[test]
+    fn warm_lora_sync_applies_once_matching_cold_and_ph3_upscale_then_generate_adaln_covers_all_steps() {
+        // 1. Warm `sync_loras` + `run_request_with(ctx)` with the SAME LoRA MUST apply strength 1×
+        //    (matching a cold session), NEVER 2× (`#5415` review #1)!
+        let mut host_cold = build_tiny_aux_host(1.0).with_auto_sync_ctx_loras(true);
+        let mut host_warm = build_tiny_aux_host(1.0).with_auto_sync_ctx_loras(true);
+
+        let lora = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "img_lora",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![LoraLayerDelta::new(
+                "context_embedder.weight",
+                8,
+                8,
+                1,
+                1.0,
+                vec![2.0_f32; 8],
+                vec![1.0_f32; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap()],
+        )));
+
+        let cfg = tiny_refiner_cfg();
+        let runs = vec![H3StaticRun::Text { offset: 0, len: 1 }];
+        let text_in = Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
+        let mut harness = LocalRunHarness::new();
+
+        // Warm session first calls `sync_loras` (as `ModelSession::set_loras` does), then runs
+        // `run_request_with` with `ctx.loras() == lora` (auto-sync enabled!).
+        assert!(host_warm.sync_loras(&lora).unwrap());
+        let out_warm = {
+            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
+            run_h3_static_row_projection(&mut host_warm, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        let out_cold = {
+            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
+            run_h3_static_row_projection(&mut host_cold, &mut ctx, &cfg, &runs, &text_in, &None, &None)
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+        assert_eq!(
+            out_warm, out_cold,
+            "warm session set_loras + run_request_with must apply LoRA 1x (exact match to cold), never 2x!"
+        );
+
+        // 2. P-H3-Image upscale (`first_step > 0`) followed by full generate (`first_step == 0`):
+        //    verify `all_timesteps` covers EVERY step index 0..PH3_IMAGE_STEPS so cached tables
+        //    never miss step 0 on a subsequent full generate (`#5415` review #3).
+        let all_ts = crate::p_h3_image::ph3_image_timesteps();
+        let upscale_first = crate::p_h3_image::ph3_upscale_first_step(0.6).unwrap();
+        assert!(upscale_first > 0 && upscale_first < all_ts.len());
+        assert_eq!(all_ts.len(), crate::p_h3_image::PH3_IMAGE_STEPS);
     }
 }

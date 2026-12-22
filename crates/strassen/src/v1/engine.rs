@@ -2164,6 +2164,15 @@ impl Engine {
         None
     }
 
+    /// Measured fixed CUDA runtime/cuBLAS workspace bytes owned by this engine (`0` on CPU).
+    pub fn cuda_workspace_overhead_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return c.cublas_workspace.bytes() as u64;
+        }
+        0
+    }
+
     /// Number of cached cuBLASLt matmul plans (`0` on CPU).
     pub fn cublas_cached_plans(&self) -> usize {
         #[cfg(feature = "cuda")]

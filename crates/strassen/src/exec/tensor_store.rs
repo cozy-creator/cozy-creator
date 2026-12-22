@@ -364,6 +364,8 @@ pub struct DeviceTensorStore {
     resident_tensor_bytes: u64,
     host_ram_tier_bytes: u64,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
+    #[cfg(feature = "cuda")]
+    readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
 }
 
 impl Default for DeviceTensorStore {
@@ -401,6 +403,8 @@ impl DeviceTensorStore {
             resident_tensor_bytes: 0,
             host_ram_tier_bytes: 0,
             host_ram_budget,
+            #[cfg(feature = "cuda")]
+            readback_staging: std::sync::Mutex::new(None),
         }
     }
 
@@ -1056,8 +1060,45 @@ impl DeviceTensorStore {
                 })?;
                 let mut out = vec![0u8; len];
                 if !out.is_empty() {
-                    buf.download_sync(&mut out, cuda.compute_stream())
-                        .map_err(|e| map_cuda_store_err("readback_cuda_dtoh", entry.byte_len, e))?;
+                    const PINNED_READBACK_THRESHOLD: usize = 1024 * 1024;
+                    const PINNED_READBACK_CHUNK: usize = 32 * 1024 * 1024;
+                    let stream = cuda.compute_stream();
+                    let mut used_pinned = false;
+                    if len >= PINNED_READBACK_THRESHOLD
+                        && let Ok(mut guard) = self.readback_staging.lock()
+                    {
+                        let want = len.min(PINNED_READBACK_CHUNK);
+                        if guard.as_ref().is_none_or(|b| b.len() < want) {
+                            *guard = None;
+                            if let Ok(Some(buf_pinned)) =
+                                crate::cuda_ffi::PinnedHostBuf::try_alloc_zeroed_budgeted(
+                                    cuda.driver_arc(),
+                                    want,
+                                    &self.host_ram_budget,
+                                )
+                            {
+                                *guard = Some(buf_pinned);
+                            }
+                        }
+                        if let Some(pinned) = guard.as_mut() {
+                            let mut off = 0usize;
+                            while off < len {
+                                let n = (len - off).min(pinned.len());
+                                buf.download_at_sync(off, &mut pinned.as_mut_slice()[..n], stream)
+                                    .map_err(|e| {
+                                        map_cuda_store_err("readback_cuda_dtoh_pinned", n as u64, e)
+                                    })?;
+                                out[off..off + n].copy_from_slice(&pinned.as_slice()[..n]);
+                                off += n;
+                            }
+                            used_pinned = true;
+                        }
+                    }
+                    if !used_pinned {
+                        buf.download_sync(&mut out, stream).map_err(|e| {
+                            map_cuda_store_err("readback_cuda_dtoh", entry.byte_len, e)
+                        })?;
+                    }
                 }
                 Ok((out, true))
             }
@@ -1106,6 +1147,10 @@ impl DeviceTensorStore {
         self.states.clear();
         self.resident_tensor_bytes = 0;
         self.host_ram_tier_bytes = 0;
+        #[cfg(feature = "cuda")]
+        if let Ok(mut guard) = self.readback_staging.lock() {
+            *guard = None;
+        }
         self.generation
     }
 

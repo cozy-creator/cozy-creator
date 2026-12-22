@@ -1059,7 +1059,7 @@ impl MinimaxH3Session {
             &req_pairs,
             DType::Bf16,
         )
-        .map_err(|e| ModelError::Execution(e.to_string()))?;
+        .map_err(|e| e.into_model_error())?;
         self.precomputed_adaln = Some(CachedPrecomputedAdaln {
             adapter_epoch: epoch,
             req_t_bits,
@@ -1261,7 +1261,31 @@ fn resolve_reference_image_grid(raw_w: u32, raw_h: u32, short_edge: u32) -> Resu
 }
 
 fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
-    ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2)
+    let cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+    let media_info = strassen::author::MediaInfo {
+        kind: strassen::author::MediaKind::Image,
+        width: w,
+        height: h,
+        frames: 1,
+        fps: 0.0,
+        sample_fps: None,
+        frame_times: Vec::new(),
+        samples: 0,
+        sample_rate: 0,
+        channels: 3,
+    };
+    strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &media_info)
+        .map(|layout| {
+            layout
+                .pieces
+                .iter()
+                .map(|p| match p {
+                    strassen::author::MediaPiece::Span { rows, .. } => *rows as usize,
+                    strassen::author::MediaPiece::Delimiter(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or_else(|_| ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2))
 }
 
 fn reference_video_vision_tokens(
@@ -1270,6 +1294,7 @@ fn reference_video_vision_tokens(
     num_frames: usize,
     source_fps: f64,
 ) -> usize {
+    let cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
     let media_info = strassen::author::MediaInfo {
         kind: strassen::author::MediaKind::Video,
         width: w,
@@ -1282,10 +1307,21 @@ fn reference_video_vision_tokens(
         sample_rate: 0,
         channels: 3,
     };
-    let pair_count = strassen_llm::qwen3_vl::sample_video_pairs(&media_info, H3_QWEN_VIDEO_SAMPLE_FPS)
-        .map(|pairs| pairs.len())
-        .unwrap_or_else(|_| num_frames.div_ceil(12).max(1).div_ceil(2));
-    pair_count * reference_image_vision_tokens(w, h)
+    strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &media_info)
+        .map(|layout| {
+            layout
+                .pieces
+                .iter()
+                .map(|p| match p {
+                    strassen::author::MediaPiece::Span { rows, .. } => *rows as usize,
+                    strassen::author::MediaPiece::Delimiter(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or_else(|_| {
+            let pair_count = num_frames.div_ceil(12).max(1).div_ceil(2);
+            pair_count * reference_image_vision_tokens(w, h)
+        })
 }
 
 fn resolve_reference_image_short_edge(
@@ -1789,10 +1825,7 @@ fn encode_visual_condition_on_session(
                 Some(CONDITION_POSTERIOR_SEED),
             )
             .await
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "h3_vae_encode_condition".into(),
-                detail: e.to_string(),
-            })
+            .map_err(|e| e.into_author_error("h3_vae_encode_condition"))
         })
     })?;
     Ok((out.1, out.0))
@@ -3699,7 +3732,7 @@ pub fn execute_minimax_h3_on_session(
             let provenance = RenderProvenance::new(model_manifest, turbo_manifest)
                 .map_err(|e| ModelError::Execution(e.to_string()))?
                 .to_json_string()
-                .map_err(|e| ModelError::Execution(e.to_string()))?;
+                .map_err(|e| e.into_model_error())?;
             if let Ok(Some(exported)) = export_context(
                 &video_ncthw_f32,
                 [1, v_channels, f_lat, h_lat, w_lat],
@@ -4908,64 +4941,39 @@ mod tests {
 
     #[test]
     fn reference_video_admission_budget_matches_qwen3_vl_layout_rows() {
-        let mut cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig {
-            in_channels: 3,
-            patch_size: 16,
-            temporal_patch_size: 2,
-            spatial_merge_size: 2,
-            hidden_size: 64,
-            out_hidden_size: 128,
-            depth: 1,
-            num_heads: 2,
-            intermediate_size: 128,
-            num_position_embeddings: 64,
-            layer_norm_eps: 1e-6,
-            rope_theta: 10_000.0,
-            rope_sections: None,
-            deepstack_visual_indexes: vec![],
-            min_pixels: 32 * 32,
-            max_pixels: 1024 * 1024,
-            image_mean: [0.5; 3],
-            image_std: [0.5; 3],
-            vision_start_token_id: strassen_llm::qwen3_vl::DEFAULT_VISION_START_ID,
-            vision_end_token_id: strassen_llm::qwen3_vl::DEFAULT_VISION_END_ID,
-            image_pad_token_id: strassen_llm::qwen3_vl::DEFAULT_IMAGE_PAD_ID,
-            video_pad_token_id: strassen_llm::qwen3_vl::DEFAULT_VIDEO_PAD_ID,
-            video_sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS),
-            has_pre_ln: false,
-            has_post_ln: true,
-            use_gelu_erf: true,
-        };
-        cfg.max_pixels = 2048 * 2048;
+        let mut cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+        cfg.video_sample_fps = Some(H3_QWEN_VIDEO_SAMPLE_FPS);
 
-        for (frames, expected_pairs) in [(24u32, 1usize), (25u32, 2usize), (36u32, 2usize)] {
-            let info = MediaInfo {
-                kind: MediaKind::Video,
-                width: 128,
-                height: 128,
-                frames,
-                fps: 24.0,
-                sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS as f32),
-                frame_times: (0..frames).map(|i| f64::from(i) / 24.0).collect(),
-                samples: 0,
-                sample_rate: 0,
-                channels: 3,
-            };
-            let layout = strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &info).unwrap();
-            let layout_rows: usize = layout
-                .pieces
-                .iter()
-                .filter_map(|p| match p {
-                    strassen::author::MediaPiece::Span { rows, .. } => Some(*rows as usize),
-                    _ => None,
-                })
-                .sum();
-            let admission_rows = reference_video_vision_tokens(128, 128, frames as usize, 24.0);
-            assert_eq!(admission_rows, expected_pairs * 16);
-            assert_eq!(
-                admission_rows, layout_rows,
-                "admission row budget must match Qwen3-VL layout rows for {frames} frames @ 24fps"
-            );
+        for (w, h, expected_rows_per_pair) in [(128u32, 128u32, 64usize), (512u32, 512u32, 256usize)] {
+            for (frames, expected_pairs) in [(24u32, 1usize), (25u32, 2usize), (36u32, 2usize)] {
+                let info = MediaInfo {
+                    kind: MediaKind::Video,
+                    width: w,
+                    height: h,
+                    frames,
+                    fps: 24.0,
+                    sample_fps: Some(H3_QWEN_VIDEO_SAMPLE_FPS as f32),
+                    frame_times: (0..frames).map(|i| f64::from(i) / 24.0).collect(),
+                    samples: 0,
+                    sample_rate: 0,
+                    channels: 3,
+                };
+                let layout = strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &info).unwrap();
+                let layout_rows: usize = layout
+                    .pieces
+                    .iter()
+                    .filter_map(|p| match p {
+                        strassen::author::MediaPiece::Span { rows, .. } => Some(*rows as usize),
+                        _ => None,
+                    })
+                    .sum();
+                let admission_rows = reference_video_vision_tokens(w, h, frames as usize, 24.0);
+                assert_eq!(admission_rows, expected_pairs * expected_rows_per_pair);
+                assert_eq!(
+                    admission_rows, layout_rows,
+                    "admission row budget must match Qwen3-VL layout rows for {w}x{h} {frames}f @ 24fps"
+                );
+            }
         }
     }
 
@@ -5142,5 +5150,77 @@ mod tests {
             assert_eq!(attempts, 1, "cancel must NEVER retry");
             assert_eq!(resets, 0, "cancel must NEVER reset/restart writer");
         }
+    }
+
+    #[test]
+    fn codex_64x64_reference_layout_sizing_matches_qwen3_vl_min_pixels() {
+        // 64x64 input upscales to `min_pixels = 65_536` (256x256 -> 64 merged tokens, NOT 4!).
+        assert_eq!(reference_image_vision_tokens(64, 64), 64);
+        assert_eq!(reference_video_vision_tokens(64, 64, 24, 24.0), 64);
+        assert_eq!(reference_video_vision_tokens(64, 64, 25, 24.0), 128);
+    }
+
+    #[test]
+    fn reference_memo_keys_distinguish_checkpoint_dtype_geometry_seed_and_pixels() {
+        let mut memo = H3ReferenceMemo::default_bounded();
+        let base = H3ReferenceMemoKey {
+            vae_identity: "sha256:vae-a".to_owned(),
+            device_kind: "cuda",
+            encoder_dtype: "fp16",
+            num_frames: 24,
+            height: 768,
+            width: 1344,
+            v_channels: 24,
+            seed: 42,
+            pixels_sha256: [1u8; 32],
+        };
+        memo.insert(base.clone(), [1, 24, 6, 48, 84], vec![1.25; 8]);
+        assert!(memo.get(&base).is_some(), "exact key must hit");
+
+        let mut diff_vae = base.clone();
+        diff_vae.vae_identity = "sha256:vae-b".to_owned();
+        assert!(memo.get(&diff_vae).is_none(), "distinct checkpoint must miss");
+
+        let mut diff_dtype = base.clone();
+        diff_dtype.encoder_dtype = "bf16";
+        assert!(memo.get(&diff_dtype).is_none(), "distinct dtype must miss");
+
+        let mut diff_seed = base.clone();
+        diff_seed.seed = 43;
+        assert!(memo.get(&diff_seed).is_none(), "distinct seed must miss");
+
+        let mut diff_pix = base.clone();
+        diff_pix.pixels_sha256 = [2u8; 32];
+        assert!(memo.get(&diff_pix).is_none(), "distinct pixels must miss");
+    }
+
+    #[test]
+    fn minimax_h3_error_preserves_typed_oom_and_cancellation_for_image_decode_retry() {
+        let oom = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Exec(
+            strassen::exec::ExecError::OutOfMemory {
+                location: "h3_image_tile".to_owned(),
+                requested_bytes: 512 << 20,
+                available_bytes: 128 << 20,
+            },
+        ));
+        let ae = oom.into_author_error("h3_image_vae_decode");
+        assert!(matches!(
+            ae,
+            strassen::author::AuthorError::Exec(strassen::exec::ExecError::OutOfMemory { .. })
+        ));
+        let me = crate::MinimaxH3Error::Author(ae).into_model_error();
+        assert!(matches!(
+            me,
+            ModelError::Strassen(ref err) if crate::checkpoints::is_vram_oom_error(err)
+        ));
+
+        let cancel = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Cancelled);
+        assert!(matches!(
+            cancel.into_author_error("h3_image_vae_decode"),
+            strassen::author::AuthorError::Cancelled
+        ));
+        let cancel_m = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Cancelled)
+            .into_model_error();
+        assert!(matches!(cancel_m, ModelError::Cancelled));
     }
 }

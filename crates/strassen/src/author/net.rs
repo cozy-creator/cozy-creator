@@ -893,6 +893,12 @@ impl<'p> Net<'p> {
     /// Return a scoped [`Net`] bound to a named checkpoint weight slot (e.g., `net.slot("control")?`,
     /// `net.slot("base")?`) with a fresh empty key prefix, sharing the exact same recording graph
     /// and memory plan!
+    /// Current logical weight slot name bound to this scoped [`Ops`]/[`Net`] builder.
+    #[inline]
+    pub fn slot_name(&self) -> &str {
+        &self.slot
+    }
+
     pub fn slot(&self, slot: impl AsRef<str>) -> AuthorResult<Net<'p>> {
         let slot_name = slot.as_ref();
         if !self.sink.has_slot(slot_name) {
@@ -1544,6 +1550,35 @@ impl<'p> Net<'p> {
         groups: usize,
         bias_mode: BiasMode,
     ) -> AuthorResult<Value<'p>> {
+        let weight_key = format!("{name}.weight");
+        self.conv2d_grouped_with_weight_key(
+            name,
+            &weight_key,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            groups,
+            bias_mode,
+        )
+    }
+
+    /// Grouped 2D convolution referencing an explicit relative `weight_key` (e.g. stock llama.cpp
+    /// `v.patch_embd.weight.1` whose tensor name does not end with `.weight`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_grouped_with_weight_key(
+        &self,
+        name: &str,
+        weight_key: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         if x_desc.shape.len() != 4 {
             return Err(AuthorError::InvalidShape {
@@ -1594,7 +1629,7 @@ impl<'p> Net<'p> {
         )?;
 
         let weight = {
-            let full = self.full_key(&format!("{name}.weight"));
+            let full = self.full_key(weight_key);
             let meta = self.sink.resolve_weight(&self.slot, &full)?;
             let expected_4d = [out_channels, in_channels / groups, kernel[0], kernel[1]];
             let accept_3d_conv1d = groups == in_channels
