@@ -2033,22 +2033,24 @@ impl VideoWriterInner {
         let reservations = std::mem::take(&mut self.chunk_reservations);
         self.buffered_bytes = 0;
         let write_res = (|| -> AuthorResult<()> {
-            let file = self.ensure_spool()?;
+            self.ensure_spool()?;
+            let file = self.spool_file.as_mut().expect("spool file initialized");
+            let spooled_offset = &mut self.spooled_offset;
+            let spooled_entries = &mut self.spooled_entries;
             for frame in &frames {
                 let bytes = frame.bytes();
                 file.write_all(bytes).map_err(|e| AuthorError::InvalidOp {
                     op: "VideoWriter::flush_chunk".into(),
                     detail: format!("failed to write video spool chunk: {e}"),
                 })?;
-                let offset = self.spooled_offset;
-                self.spooled_offset = self
-                    .spooled_offset
+                let offset = *spooled_offset;
+                *spooled_offset = spooled_offset
                     .checked_add(bytes.len() as u64)
                     .ok_or_else(|| AuthorError::InvalidShape {
                         op: "VideoWriter::flush_chunk".into(),
                         detail: "video spool offset overflow".into(),
                     })?;
-                self.spooled_entries.push(VideoFrameEntry {
+                spooled_entries.push(VideoFrameEntry {
                     offset,
                     byte_len: bytes.len(),
                     desc: frame.desc().clone(),
@@ -2491,7 +2493,7 @@ impl Default for ArtifactStore {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
-            host_budget: global_pinned_host_budget(),
+            host_budget: Arc::clone(global_pinned_host_budget()),
             video_chunk_bytes: DEFAULT_VIDEO_CHUNK_BYTES,
         }
     }

@@ -5123,47 +5123,88 @@ impl LiveExecBackend {
                     let padded_multi_batch = b > 1 && (sq != phys_sq || sk != phys_sk);
                     let q_b_bytes = (phys_sq as usize) * (qs as usize) * eb;
                     let kv_b_bytes = (phys_sk as usize) * (kvs as usize) * eb;
-                    let run_batches =
-                        |mut launch: impl FnMut(u64, u64, u64, u64, i32) -> crate::Result<()>|
-                         -> crate::Result<()> {
-                            if padded_multi_batch {
-                                for bi in 0..(b as usize) {
-                                    launch(
-                                        q_p + (bi * q_b_bytes) as u64,
-                                        k_p + (bi * kv_b_bytes) as u64,
-                                        v_p + (bi * kv_b_bytes) as u64,
-                                        o_p + (bi * q_b_bytes) as u64,
-                                        1,
-                                    )?;
-                                }
-                                Ok(())
-                            } else {
-                                launch(q_p, k_p, v_p, o_p, b)
+                    fn run_batches_impl<F>(
+                        padded_multi_batch: bool,
+                        b: i32,
+                        q_p: u64,
+                        k_p: u64,
+                        v_p: u64,
+                        o_p: u64,
+                        q_b_bytes: usize,
+                        kv_b_bytes: usize,
+                        mut launch: F,
+                    ) -> crate::Result<()>
+                    where
+                        F: FnMut(u64, u64, u64, u64, i32) -> crate::Result<()>,
+                    {
+                        if padded_multi_batch {
+                            for bi in 0..(b as usize) {
+                                launch(
+                                    q_p + (bi * q_b_bytes) as u64,
+                                    k_p + (bi * kv_b_bytes) as u64,
+                                    v_p + (bi * kv_b_bytes) as u64,
+                                    o_p + (bi * q_b_bytes) as u64,
+                                    1,
+                                )?;
                             }
-                        };
+                            Ok(())
+                        } else {
+                            launch(q_p, k_p, v_p, o_p, b)
+                        }
+                    }
                     match kernel_id {
-                        "flash_attention_d128_causal" => run_batches(|qp, kp, vp, op, bi| {
-                            cuda.ops().flash_sdpa_d128_causal(
-                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale,
-                                stream,
-                            )
-                        }),
-                        "flash_attention_bf16" => run_batches(|qp, kp, vp, op, bi| {
-                            cuda.ops().flash_sdpa_bf16(
-                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs, scale,
-                                stream,
-                            )
-                        }),
+                        "flash_attention_d128_causal" => run_batches_impl(
+                            padded_multi_batch,
+                            b,
+                            q_p,
+                            k_p,
+                            v_p,
+                            o_p,
+                            q_b_bytes,
+                            kv_b_bytes,
+                            |qp, kp, vp, op, bi| {
+                                cuda.ops().flash_sdpa_d128_causal(
+                                    qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs,
+                                    scale, stream,
+                                )
+                            },
+                        ),
+                        "flash_attention_bf16" => run_batches_impl(
+                            padded_multi_batch,
+                            b,
+                            q_p,
+                            k_p,
+                            v_p,
+                            o_p,
+                            q_b_bytes,
+                            kv_b_bytes,
+                            |qp, kp, vp, op, bi| {
+                                cuda.ops().flash_sdpa_bf16(
+                                    qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs,
+                                    scale, stream,
+                                )
+                            },
+                        ),
                         "attention_int8_mma" => {
                             let (wp, wl) = ws_arg.ok_or_else(|| {
                                 Error::Config("attention_int8_mma requires workspace slice".into())
                             })?;
-                            run_batches(|qp, kp, vp, op, bi| {
-                                cuda.ops().attn_int8_dense_bf16(
-                                    qp, kp, vp, op, None, wp, wl, bi, h, sq, sk, head_dim, qs, kvs,
-                                    kvs, qs, scale, None, None, stream,
-                                )
-                            })
+                            run_batches_impl(
+                                padded_multi_batch,
+                                b,
+                                q_p,
+                                k_p,
+                                v_p,
+                                o_p,
+                                q_b_bytes,
+                                kv_b_bytes,
+                                |qp, kp, vp, op, bi| {
+                                    cuda.ops().attn_int8_dense_bf16(
+                                        qp, kp, vp, op, None, wp, wl, bi, h, sq, sk, head_dim, qs,
+                                        kvs, kvs, qs, scale, None, None, stream,
+                                    )
+                                },
+                            )
                         }
                         "cuda_backend::single_head_sdpa_tiled_bf16"
                         | "cuda_backend::single_head_sdpa_tiled_f16" => {

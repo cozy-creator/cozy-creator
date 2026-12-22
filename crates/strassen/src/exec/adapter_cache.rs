@@ -770,20 +770,31 @@ fn bake_dense_lora_cuda(
     let owned_wf32;
     let owned_raw;
     let (up_buf, down_buf, delta_buf, w_f32_buf, raw_buf) = if let Some(sc) = scratch {
-        let check_sc = |opt: Option<&DeviceBuf>, need: usize, name: &str| {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| {
-                ctx_err(format!(
+        fn check_sc<'a>(
+            opt: Option<&'a DeviceBuf>,
+            need: usize,
+            name: &str,
+            ctx_name: &str,
+        ) -> Result<&'a DeviceBuf, ExecError> {
+            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
+                context: ctx_name.to_owned(),
+                detail: format!(
                     "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ))
+                ),
             })
-        };
+        }
         (
-            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up")?,
-            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down")?,
-            check_sc(sc.delta_buf.as_ref(), f32_bytes, "delta")?,
-            check_sc(sc.w_f32_buf.as_ref(), f32_bytes, "w_f32")?,
+            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up", &ctx_name)?,
+            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down", &ctx_name)?,
+            check_sc(sc.delta_buf.as_ref(), f32_bytes, "delta", &ctx_name)?,
+            check_sc(sc.w_f32_buf.as_ref(), f32_bytes, "w_f32", &ctx_name)?,
             if dtype != DType::F32 {
-                Some(check_sc(sc.raw_buf.as_ref(), expected_bytes, "raw")?)
+                Some(check_sc(
+                    sc.raw_buf.as_ref(),
+                    expected_bytes,
+                    "raw",
+                    &ctx_name,
+                )?)
             } else {
                 None
             },
@@ -943,18 +954,29 @@ fn bake_int8_convrot_lora_cuda(
     let owned_src;
     let owned_dst;
     let (up_buf, down_buf, src_buf, dst_buf) = if let Some(sc) = scratch {
-        let check_sc = |opt: Option<&DeviceBuf>, need: usize, name: &str| {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| {
-                ctx_err(format!(
+        fn check_sc<'a>(
+            opt: Option<&'a DeviceBuf>,
+            need: usize,
+            name: &str,
+            ctx_name: &str,
+        ) -> Result<&'a DeviceBuf, ExecError> {
+            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
+                context: ctx_name.to_owned(),
+                detail: format!(
                     "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ))
+                ),
             })
-        };
+        }
         (
-            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up")?,
-            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down")?,
-            check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed")?,
-            check_sc(sc.dst_packed_buf.as_ref(), packed_bytes, "dst_packed")?,
+            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up", &ctx_name)?,
+            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down", &ctx_name)?,
+            check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
+            check_sc(
+                sc.dst_packed_buf.as_ref(),
+                packed_bytes,
+                "dst_packed",
+                &ctx_name,
+            )?,
         )
     } else {
         owned_up = alloc(up_bytes.len())?;

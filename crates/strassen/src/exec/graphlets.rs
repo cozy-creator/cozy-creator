@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, SlotId};
+use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, SlotId, WeightRef};
 use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
 use crate::v1::engine::{GraphSlotKey, GraphSlotLease};

@@ -259,7 +259,9 @@ fn lineage_for_scalar_i64(v: i64) -> [u8; 32] {
 fn lineage_for_compute_output(key: &ReusableResultKey, output_idx: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"strassen.lineage.compute/1:");
-    h.update(&key.graph_fingerprint.0);
+    for word in &key.graph_fingerprint.0 {
+        h.update(&word.to_le_bytes());
+    }
     h.update(&key.weight_source_id.to_le_bytes());
     h.update(&key.weight_revision.to_le_bytes());
     h.update(&key.adapter_digest);
@@ -1305,21 +1307,29 @@ impl<'r> Request<'r> {
         &mut self,
         output: EncodedHostOutput,
     ) -> AuthorResult<Encoded<'r>> {
-        let cond_digest = output.meta.conditioning_digest.as_bytes().to_vec();
-        let hidden_lin =
-            lineage_for_host_tensor("encoded.hidden", &output.hidden, Some(&cond_digest));
+        let cond_digest = output.meta.conditioning_digest;
+        let hidden_lin = lineage_for_host_tensor(
+            "encoded.hidden",
+            &output.hidden,
+            Some(cond_digest.as_slice()),
+        );
         let hidden_rec = self.host.borrow_mut().import_host_tensor(output.hidden)?;
         let hidden = self.wrap_tensor(hidden_rec, Some(hidden_lin));
         let mut layers = Vec::with_capacity(output.layers.len());
         for (idx, layer) in output.layers.into_iter().enumerate() {
             let tag = format!("encoded.layer.{idx}");
-            let layer_lin = lineage_for_host_tensor(&tag, &layer, Some(&cond_digest));
+            let layer_lin =
+                lineage_for_host_tensor(&tag, &layer, Some(cond_digest.as_slice()));
             let layer_rec = self.host.borrow_mut().import_host_tensor(layer)?;
             layers.push(self.wrap_tensor(layer_rec, Some(layer_lin)));
         }
         let mask = match output.mask {
             Some(m) => {
-                let lin = lineage_for_host_tensor("encoded.mask", &m, Some(&cond_digest));
+                let lin = lineage_for_host_tensor(
+                    "encoded.mask",
+                    &m,
+                    Some(cond_digest.as_slice()),
+                );
                 let rec = self.host.borrow_mut().import_host_tensor(m)?;
                 Some(self.wrap_tensor(rec, Some(lin)))
             }
@@ -1327,7 +1337,11 @@ impl<'r> Request<'r> {
         };
         let pooled = match output.pooled {
             Some(p) => {
-                let lin = lineage_for_host_tensor("encoded.pooled", &p, Some(&cond_digest));
+                let lin = lineage_for_host_tensor(
+                    "encoded.pooled",
+                    &p,
+                    Some(cond_digest.as_slice()),
+                );
                 let rec = self.host.borrow_mut().import_host_tensor(p)?;
                 Some(self.wrap_tensor(rec, Some(lin)))
             }
@@ -2183,16 +2197,17 @@ impl<'r> Request<'r> {
                 self.release_ephemeral(&ephemeral);
                 run_res?
             };
-            Ok(outs
-                .into_iter()
-                .enumerate()
-                .map(|(idx, rec)| {
-                    let out_lin = cache_key
-                        .as_ref()
-                        .map(|k| lineage_for_compute_output(k, idx));
-                    self.wrap_tensor(rec, out_lin)
-                })
-                .collect())
+            Ok::<Vec<Tensor<'r>>, AuthorError>(
+                outs.into_iter()
+                    .enumerate()
+                    .map(|(idx, rec)| {
+                        let out_lin = cache_key
+                            .as_ref()
+                            .map(|k| lineage_for_compute_output(k, idx));
+                        self.wrap_tensor(rec, out_lin)
+                    })
+                    .collect(),
+            )
         })();
         let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, cache_key, cache_hit) {
             (Ok(ts), Some(key), false) => self.host.borrow().reusable_commit_queue().map(|q| {

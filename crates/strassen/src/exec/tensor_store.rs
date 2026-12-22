@@ -1274,7 +1274,7 @@ impl DeviceTensorStore {
         apply_write_slice_runs_transactional(
             &mut copy_ctx,
             &runs,
-            |(base, undo), _, undo_off, dst_off, len| {
+            |(base, undo), _, undo_off, dst_off, len| -> Result<(), ExecError> {
                 let src = base
                     .get(dst_off..dst_off + len)
                     .ok_or_else(|| ExecError::Backend {
