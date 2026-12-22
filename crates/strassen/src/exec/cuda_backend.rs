@@ -3363,7 +3363,7 @@ impl ExecBackend for LiveExecBackend {
                         .buf
                         .ptr_at(cursor + len)
                         .map_err(|e| map_strassen_err("weight_h2d_ggml_tail", 0, e))?;
-                    cuda.driver()
+                    cuda.driver_arc()
                         .memset_d8_on_stream(tail_ptr, 0, extra_tail, cuda.copy_stream())
                         .map_err(|e| {
                             map_strassen_err("weight_h2d_ggml_tail_zero", extra_tail as u64, e)
