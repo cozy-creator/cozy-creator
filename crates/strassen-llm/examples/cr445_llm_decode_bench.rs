@@ -336,6 +336,11 @@ fn resolve_budget(
 }
 
 fn detect_git_sha() -> String {
+    if let Ok(sha) = std::env::var("CR445_GIT_SHA")
+        && !sha.trim().is_empty()
+    {
+        return sha.trim().to_owned();
+    }
     std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()

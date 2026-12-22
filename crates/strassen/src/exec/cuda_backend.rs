@@ -604,6 +604,10 @@ struct CudaExecState {
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<PinnedWeightBuf>,
+    /// Bit-exact BF16 copies of pinned `F32` RMSNorm weights whose low 16 mantissa bits are all
+    /// zero (zero precision loss; enables `residual_rms_norm_adaln_bf16` & `rms_norm_bf16` on
+    /// GGUF `Q8_0`/`Q4_K` decode, `cr-445`).
+    pinned_bf16_norm_weights: BTreeMap<WeightKey, DeviceBuf>,
     pinned_epoch: u64,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
@@ -676,6 +680,7 @@ impl CudaExecState {
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
+            pinned_bf16_norm_weights: BTreeMap::new(),
             pinned_epoch: 1,
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -3255,6 +3260,11 @@ impl LiveExecBackend {
                 .as_ref()
                 .and_then(|s| s.pinned.get(key).map(PinnedWeightBuf::ptr))
         };
+        let has_bf16_norm_weight = |key: &WeightKey| -> bool {
+            self.cuda_state
+                .as_ref()
+                .is_some_and(|s| s.pinned_bf16_norm_weights.contains_key(key))
+        };
         let opt = analyze_cuda_schedule_range(
             graph,
             plan,
@@ -3269,6 +3279,7 @@ impl LiveExecBackend {
             has_fused_add_rmsnorm_bf16,
             &direct_inputs,
             &pinned_ptr,
+            &has_bf16_norm_weight,
         );
         if let Some(state) = self.cuda_state.as_mut() {
             state.f32_val_ptrs.clear();
@@ -3595,7 +3606,13 @@ impl LiveExecBackend {
                         if let Ok(mut guard) = state.pending_act_prologue.lock() {
                             *guard = None;
                         }
-                        if !matches!(node.op, OpKind::Reshape { .. } | OpKind::Slice { .. }) {
+                        if !matches!(
+                            node.op,
+                            OpKind::Reshape { .. }
+                                | OpKind::Slice { .. }
+                                | OpKind::BlockEnter(_)
+                                | OpKind::BlockExit(_)
+                        ) {
                             if let Ok(mut guard) = state.cached_ggml_q8_1.lock() {
                                 *guard = None;
                             }
@@ -3918,22 +3935,62 @@ impl LiveExecBackend {
             None => (None, GgmlType::F32),
         };
         let q8_ptr = q8_buf.ptr();
-        let dst_norm_opt = ar_plan.write_norm_to_attn.then(|| f32_s.attn_ptr());
-        cuda.ops()
-            .ggml_add_rms_norm_q8_1(
-                res_ptr,
-                sub_ptr,
-                w_ptr,
-                w_ty.as_raw(),
-                ar_plan.eps,
-                false,
-                rows as i32,
-                dim as i32,
-                q8_ptr,
-                dst_norm_opt,
-                stream,
-            )
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let norm_tmp = f32_s.attn_ptr();
+        if w_ty == GgmlType::F32
+            && f32_s.attn_bytes >= ((rows * dim * 4) as u64)
+            && cuda
+                .ops()
+                .add_f32_inplace(res_ptr, sub_ptr, (rows * dim) as i64, stream)
+                .is_ok()
+        {
+            cuda.ops()
+                .rmsnorm_fp32(
+                    res_ptr,
+                    w_ptr,
+                    norm_tmp,
+                    rows as i64,
+                    dim as i32,
+                    ar_plan.eps,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            if !ar_plan.write_norm_to_attn {
+                let padded_k = GgmlType::padded_k(dim);
+                cuda.ops()
+                    .ggml_quantize_q8_1(
+                        norm_tmp,
+                        GgmlType::F32.as_raw(),
+                        q8_ptr,
+                        dim as i64,
+                        dim as i64,
+                        (rows * dim) as i64,
+                        (rows * dim) as i64,
+                        padded_k as i64,
+                        rows as i64,
+                        1,
+                        1,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            }
+        } else {
+            let dst_norm_opt = ar_plan.write_norm_to_attn.then_some(norm_tmp);
+            cuda.ops()
+                .ggml_add_rms_norm_q8_1(
+                    res_ptr,
+                    sub_ptr,
+                    w_ptr,
+                    w_ty.as_raw(),
+                    ar_plan.eps,
+                    false,
+                    rows as i32,
+                    dim as i32,
+                    q8_ptr,
+                    dst_norm_opt,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        }
         if let Ok(mut guard) = state.cached_ggml_q8_1.lock() {
             if ar_plan.write_norm_to_attn {
                 *guard = None;
@@ -4042,7 +4099,10 @@ impl LiveExecBackend {
             Ok((node, input_slices.as_slice(), output_slices.as_slice(), *weight_slot))
         };
 
-        let launch_rms = |op_idx: usize, stream: crate::cuda_ffi::StreamHandle| -> Result<(), ExecError> {
+        let launch_rms = |op_idx: usize,
+                          inplace_override: Option<CuDevicePtr>,
+                          stream: crate::cuda_ffi::StreamHandle|
+         -> Result<(), ExecError> {
             let (node, ins, outs, w_slot) = fetch_op(op_idx)?;
             let OpKind::RmsNorm { eps, weight } = &node.op else {
                 unreachable!();
@@ -4057,8 +4117,14 @@ impl LiveExecBackend {
                 detail: e.to_string(),
             })?;
             let rows = (numel / dim) as i64;
-            let x_ptr = resolve_val_ptr(ins[0].0, &ins[0].1, &node.name)?;
-            let out_ptr = resolve_val_ptr(outs[0].0, &outs[0].1, &node.name)?;
+            let (x_ptr, out_ptr) = if let Some(p) = inplace_override {
+                (p, p)
+            } else {
+                (
+                    resolve_val_ptr(ins[0].0, &ins[0].1, &node.name)?,
+                    resolve_val_ptr(outs[0].0, &outs[0].1, &node.name)?,
+                )
+            };
             let w_ptr = match weight {
                 Some(w) => Some(resolve_cuda_weight_ptr(state, w, w_slot)?),
                 None => None,
@@ -4118,7 +4184,10 @@ impl LiveExecBackend {
             .map_err(|e| map_strassen_err(&node.name, 0, e))
         };
 
-        let launch_rope = |op_idx: usize, stream: crate::cuda_ffi::StreamHandle| -> Result<(), ExecError> {
+        let launch_rope = |op_idx: usize,
+                           inplace_override: Option<CuDevicePtr>,
+                           stream: crate::cuda_ffi::StreamHandle|
+         -> Result<(), ExecError> {
             let (node, ins, outs, _) = fetch_op(op_idx)?;
             let OpKind::RopePos {
                 head_dim: r_hd,
@@ -4146,9 +4215,15 @@ impl LiveExecBackend {
                 context: node.name.clone(),
                 detail: format!("CUDA RopePos unsupported dtype {eff_dt}"),
             })?;
-            let x_ptr = resolve_val_ptr(ins[0].0, &ins[0].1, &node.name)?;
+            let (x_ptr, out_ptr) = if let Some(p) = inplace_override {
+                (p, p)
+            } else {
+                (
+                    resolve_val_ptr(ins[0].0, &ins[0].1, &node.name)?,
+                    resolve_val_ptr(outs[0].0, &outs[0].1, &node.name)?,
+                )
+            };
             let pos_ptr = resolve_val_ptr(ins[1].0, &ins[1].1, &node.name)?;
-            let out_ptr = resolve_val_ptr(outs[0].0, &outs[0].1, &node.name)?;
             let batch = x_desc.shape[0] as i32;
             let seq = x_desc.shape[1] as i32;
             let n_heads = x_desc.shape[2] as i32;
@@ -4263,6 +4338,31 @@ impl LiveExecBackend {
         let q_src_f32 = if q_is_f32 { q_ptr } else { q_f32_ws };
         let dst_f32_ptr = out_f32_opt.unwrap_or(dst_f32_ws);
 
+        // When Q/K/V live contiguously in `fused_out_scratch` (BF16/FP16 Pass F1), run QK-Norm
+        // and RoPE in-place inside `fused_out_scratch` so `[K_rot | V]` stay contiguous and merge
+        // `cast(k)` + `cast(v)` into ONE `cast_dtype` launch (bit-exact, zero arena traffic!).
+        let mut q_inplace_ptr = None;
+        let mut k_inplace_ptr = None;
+        let mut merge_kv_cast = false;
+        if pqk.inplace_qk_in_scratch && !q_is_f32 && !k_is_f32 && !v_is_f32 && *head_dim <= 256 {
+            let (_, qn_ins, _, _) = fetch_op(pqk.op_qn)?;
+            let (_, kn_ins, _, _) = fetch_op(pqk.op_kn)?;
+            if let (Some(&qp), Some(&kp)) = (
+                state.scratch_val_ptrs.get(&qn_ins[0].0),
+                state.scratch_val_ptrs.get(&kn_ins[0].0),
+            ) {
+                q_inplace_ptr = Some(qp);
+                k_inplace_ptr = Some(kp);
+                if kp.saturating_add((kv_numel * eb) as u64) == v_new_ptr
+                    && kv_numel * 4 == kv_f32_b
+                {
+                    merge_kv_cast = true;
+                }
+            }
+        }
+        let q_cast_src = q_inplace_ptr.unwrap_or(q_ptr);
+        let k_cast_src = k_inplace_ptr.unwrap_or(k_new_ptr);
+
         // Fork `copy_stream` from `compute_stream` (100% legal inside CUDA Graph capture!).
         fork_ev
             .record(compute_stream)
@@ -4273,17 +4373,23 @@ impl LiveExecBackend {
 
         // Parallel branch A (`copy_stream`): attn_k_norm -> rope(k) -> [cast k,v] -> kv_scatter.
         let kv_branch_res: Result<(), ExecError> = (|| {
-            launch_rms(pqk.op_kn, copy_stream)?;
-            launch_rope(pqk.op_kr, copy_stream)?;
-            if !k_is_f32 {
+            launch_rms(pqk.op_kn, k_inplace_ptr, copy_stream)?;
+            launch_rope(pqk.op_kr, k_inplace_ptr, copy_stream)?;
+            if merge_kv_cast {
                 cuda.ops()
-                    .cast_dtype(k_new_ptr, k_f32_ws, kv_numel as i64, q_code, 0, copy_stream)
+                    .cast_dtype(k_cast_src, k_f32_ws, (2 * kv_numel) as i64, q_code, 0, copy_stream)
                     .map_err(|e| map_strassen_err(&attn_node.name, 0, e))?;
-            }
-            if !v_is_f32 {
-                cuda.ops()
-                    .cast_dtype(v_new_ptr, v_f32_ws, kv_numel as i64, q_code, 0, copy_stream)
-                    .map_err(|e| map_strassen_err(&attn_node.name, 0, e))?;
+            } else {
+                if !k_is_f32 {
+                    cuda.ops()
+                        .cast_dtype(k_cast_src, k_f32_ws, kv_numel as i64, q_code, 0, copy_stream)
+                        .map_err(|e| map_strassen_err(&attn_node.name, 0, e))?;
+                }
+                if !v_is_f32 {
+                    cuda.ops()
+                        .cast_dtype(v_new_ptr, v_f32_ws, kv_numel as i64, q_code, 0, copy_stream)
+                        .map_err(|e| map_strassen_err(&attn_node.name, 0, e))?;
+                }
             }
             cuda.ops()
                 .ggml_kv_scatter(
@@ -4310,11 +4416,11 @@ impl LiveExecBackend {
 
         // Parallel branch B (`compute_stream`): attn_q_norm -> rope(q) -> [cast q] -> set_kv_max.
         let q_branch_res: Result<(CuDevicePtr, CuDevicePtr), ExecError> = (|| {
-            launch_rms(pqk.op_qn, compute_stream)?;
-            launch_rope(pqk.op_qr, compute_stream)?;
+            launch_rms(pqk.op_qn, q_inplace_ptr, compute_stream)?;
+            launch_rope(pqk.op_qr, q_inplace_ptr, compute_stream)?;
             if !q_is_f32 {
                 cuda.ops()
-                    .cast_dtype(q_ptr, q_f32_ws, q_numel as i64, q_code, 0, compute_stream)
+                    .cast_dtype(q_cast_src, q_f32_ws, q_numel as i64, q_code, 0, compute_stream)
                     .map_err(|e| map_strassen_err(&attn_node.name, 0, e))?;
             }
             let (mask_f16_ptr, kv_max_ptr, skip_set_kv_max) = if let Some(meta_buf) =
@@ -4476,6 +4582,19 @@ impl LiveExecBackend {
             .ptr_at(ar_plan.norm_out_slice.offset as usize)
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         let w_ptr = match &ar_plan.weight {
+            Some(w) if w.encoding == WeightEncoding::F32 => Some(
+                state
+                    .pinned_bf16_norm_weights
+                    .get(&w.scoped_cache_key())
+                    .map(DeviceBuf::ptr)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "fused BF16 Add+RmsNorm missing bit-exact BF16 view for {}",
+                            w.key
+                        ),
+                    })?,
+            ),
             Some(w) => Some(resolve_cuda_weight_ptr(state, w, ar_plan.norm_weight_slot)?),
             None => None,
         };
@@ -4573,20 +4692,55 @@ impl LiveExecBackend {
         };
         let q8_ptr = q8_buf.ptr();
         if let Some(x_f32) = x_f32_opt {
-            cuda.ops()
-                .ggml_rms_norm_q8_1(
-                    x_f32,
-                    w_ptr,
-                    w_ty.as_raw(),
-                    eps.to_f32(),
-                    false,
-                    rows as i32,
-                    dim as i32,
-                    q8_ptr,
-                    None,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            if w_ty == GgmlType::F32
+                && let Some(f32_s) = state.f32_decode_scratch.as_ref()
+                && f32_s.attn_bytes >= ((rows * dim * 4) as u64)
+            {
+                let norm_tmp = f32_s.attn_ptr();
+                let padded_k = GgmlType::padded_k(dim);
+                cuda.ops()
+                    .rmsnorm_fp32(
+                        x_f32,
+                        w_ptr,
+                        norm_tmp,
+                        rows as i64,
+                        dim as i32,
+                        eps.to_f32(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                cuda.ops()
+                    .ggml_quantize_q8_1(
+                        norm_tmp,
+                        GgmlType::F32.as_raw(),
+                        q8_ptr,
+                        dim as i64,
+                        dim as i64,
+                        (rows * dim) as i64,
+                        (rows * dim) as i64,
+                        padded_k as i64,
+                        rows as i64,
+                        1,
+                        1,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            } else {
+                cuda.ops()
+                    .ggml_rms_norm_q8_1(
+                        x_f32,
+                        w_ptr,
+                        w_ty.as_raw(),
+                        eps.to_f32(),
+                        false,
+                        rows as i32,
+                        dim as i32,
+                        q8_ptr,
+                        None,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            }
         } else {
             let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| ExecError::Backend {
                 context: node.name.clone(),
@@ -5508,6 +5662,7 @@ struct ParallelQkAttnPlan {
     op_kn: usize,
     op_qr: usize,
     op_kr: usize,
+    inplace_qk_in_scratch: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -5559,6 +5714,7 @@ fn analyze_cuda_schedule_range(
     has_fused_add_rmsnorm_bf16: bool,
     direct_inputs: &BTreeSet<ValId>,
     pinned_ptr: &dyn Fn(&WeightKey) -> Option<CuDevicePtr>,
+    has_bf16_norm_weight: &dyn Fn(&WeightKey) -> bool,
 ) -> ScheduleOptPlan {
     let mut opt = ScheduleOptPlan::default();
     let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
@@ -6546,10 +6702,21 @@ fn analyze_cuda_schedule_range(
             if !matches!(in_d.dtype, DType::Bf16 | DType::F32) {
                 continue;
             }
-            if let Some(w) = weight
-                && weight_dtype(w).ok().and_then(GgmlType::from_dtype).is_none()
-            {
-                continue;
+            if let Some(w) = weight {
+                if weight_dtype(w).ok().and_then(GgmlType::from_dtype).is_none() {
+                    continue;
+                }
+                // When a bit-exact BF16 norm weight + `residual_rms_norm_adaln_bf16` are available,
+                // Pass F5 (`1.3–2.0 µs`) + `quantize_q8_1<bf16>` (`0.68 µs`) is 3× faster than
+                // scalar `grouped_rms_norm_q8_1` (`4.1–8.1 µs`).
+                if has_fused_add_rmsnorm_bf16
+                    && in_d.dtype == DType::Bf16
+                    && (w.encoding == WeightEncoding::Bf16
+                        || (w.encoding == WeightEncoding::F32
+                            && has_bf16_norm_weight(&w.scoped_cache_key())))
+                {
+                    continue;
+                }
             }
             let Some(&dim) = in_d.shape.last() else {
                 continue;
@@ -6978,10 +7145,17 @@ fn analyze_cuda_schedule_range(
                     if lin_conflict {
                         break;
                     }
-                    // Find next non-skipped op after `cur_add`; require no non-ComputeNode barriers.
+                    // Find next active compute op after `cur_add`, skipping zero-copy skipped ops
+                    // and pure metadata markers (`BlockEnter` / `BlockExit`), while still stopping
+                    // at any `WeightH2D` / `WaitCopyReady` streaming barrier.
                     let mut op_norm = cur_add + 1;
                     let mut barrier = false;
-                    while op_norm < end_op && opt.skip_ops.contains(&op_norm) {
+                    while op_norm < end_op
+                        && (opt.skip_ops.contains(&op_norm)
+                            || get_compute(op_norm).is_some_and(|(n, _, _, _, _)| {
+                                matches!(n.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_))
+                            }))
+                    {
                         op_norm += 1;
                     }
                     if op_norm >= end_op
@@ -7157,9 +7331,15 @@ fn analyze_cuda_schedule_range(
             if add_d.dtype != DType::Bf16 {
                 continue;
             }
-            // Advance past zero-copy skipped ops ONLY (never past WeightH2D / WaitCopyReady).
+            // Advance past zero-copy skipped ops and pure metadata `BlockEnter`/`BlockExit`
+            // markers ONLY (never past `WeightH2D` / `WaitCopyReady` streaming barriers!).
             let mut op_norm = idx + 1;
-            while op_norm < end_op && opt.skip_ops.contains(&op_norm) {
+            while op_norm < end_op
+                && (opt.skip_ops.contains(&op_norm)
+                    || get_compute(op_norm).is_some_and(|(n, _, _, _, _)| {
+                        matches!(n.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_))
+                    }))
+            {
                 op_norm += 1;
             }
             if !in_range(op_norm)
@@ -7183,7 +7363,9 @@ fn analyze_cuda_schedule_range(
                 continue;
             }
             if let Some(w) = weight
-                && w.encoding != WeightEncoding::Bf16
+                && !(w.encoding == WeightEncoding::Bf16
+                    || (w.encoding == WeightEncoding::F32
+                        && has_bf16_norm_weight(&w.scoped_cache_key())))
             {
                 continue;
             }
@@ -7393,6 +7575,15 @@ fn analyze_cuda_schedule_range(
             if !disjoint {
                 continue;
             }
+            let inplace_qk_in_scratch = !q_f32
+                && !k_f32
+                && scratch_vals.contains(&ins_qn[0].0)
+                && scratch_vals.contains(&ins_kn[0].0)
+                && scratch_vals.contains(&v_val)
+                && single_cons(ins_qn[0].0, op_qn)
+                && single_cons(ins_kn[0].0, op_kn)
+                && matches!(n_qn.op, OpKind::RmsNorm { weight: Some(ref w), .. } if weight_dtype(w).ok() == Some(aq_d.dtype))
+                && matches!(n_kn.op, OpKind::RmsNorm { weight: Some(ref w), .. } if weight_dtype(w).ok() == Some(aq_d.dtype));
             opt.skip_ops.insert(op_qn);
             opt.skip_ops.insert(op_kn);
             opt.skip_ops.insert(op_qr);
@@ -7404,6 +7595,7 @@ fn analyze_cuda_schedule_range(
                     op_kn,
                     op_qr,
                     op_kr,
+                    inplace_qk_in_scratch,
                 },
             );
         }
@@ -9397,6 +9589,7 @@ impl LiveExecBackend {
                 }
                 if clear_pinned {
                     state.pinned.clear();
+                    state.pinned_bf16_norm_weights.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_path = None;
                 }
@@ -10415,6 +10608,9 @@ impl LiveExecBackend {
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_path = None;
             let evicted: BTreeSet<WeightKey> = evicted.into_iter().collect();
+            state
+                .pinned_bf16_norm_weights
+                .retain(|k, _| !evicted.contains(k));
             let retired = state.captured_plans.retire_referencing_keys(&evicted);
             if !retired.is_empty() {
                 self.engine.destroy_graph_slots(&retired);
@@ -10915,6 +11111,24 @@ impl LiveExecBackend {
             }
             Ok(out_entries)
         })();
+        let mut f32_rmsnorm_keys: BTreeSet<WeightKey> = BTreeSet::new();
+        if plan.residency_mode == ResidencyMode::FullResident {
+            for op in &plan.schedule {
+                if let ScheduleOp::ComputeNode { node_id, .. } = op
+                    && let Some(node) = graph.node(*node_id)
+                    && let OpKind::RmsNorm {
+                        weight: Some(w), ..
+                    } = &node.op
+                    && w.encoding == WeightEncoding::F32
+                    && w.bytes >= 4
+                    && w.bytes <= 65_536
+                    && w.bytes.is_multiple_of(4)
+                {
+                    f32_rmsnorm_keys.insert(w.scoped_cache_key());
+                }
+            }
+        }
+        let mut pending_bf16_norms: Vec<(WeightKey, DeviceBuf)> = Vec::new();
         let pending = if slab_pending.is_ok() {
             pinned::stage_missing(
                 &missing_keys,
@@ -10952,6 +11166,33 @@ impl LiveExecBackend {
                             uploaded_kind = H2dTransferKind::Pageable;
                         }
                         stats.record_dma_outcome(out);
+                        // If this small F32 RMSNorm weight is 100% bit-exact BF16 (low 16 bits
+                        // all zero, e.g. Qwen3 GGUF upcast from BF16), also pin a tiny BF16 copy
+                        // so `residual_rms_norm_adaln_bf16` & `rms_norm_bf16` run losslessly.
+                        if f32_rmsnorm_keys.contains(key)
+                            && data.len().is_multiple_of(4)
+                            && data.chunks_exact(4).all(|c| c[0] == 0 && c[1] == 0)
+                        {
+                            let mut bf16_bytes = Vec::with_capacity(data.len() / 2);
+                            for c in data.chunks_exact(4) {
+                                bf16_bytes.push(c[2]);
+                                bf16_bytes.push(c[3]);
+                            }
+                            let bf16_alloc = bf16_bytes.len().max(256);
+                            if let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
+                                Arc::clone(&driver),
+                                device,
+                                bf16_alloc,
+                                copy_stream,
+                            ) {
+                                let _ = bf16_buf.record_stream(compute_stream);
+                                if dma_ring.upload_bytes(&bf16_buf, 0, &bf16_bytes, None).is_ok() {
+                                    stats.total_device_allocations =
+                                        stats.total_device_allocations.saturating_add(1);
+                                    pending_bf16_norms.push((key.clone(), bf16_buf));
+                                }
+                            }
+                        }
                     }
                     if extra_tail > 0 {
                         let tail_ptr = buf
@@ -10996,6 +11237,9 @@ impl LiveExecBackend {
             state.pinned.insert(key, buf, alloc_bytes);
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_path = None;
+        }
+        for (key, bf16_buf) in pending_bf16_norms {
+            state.pinned_bf16_norm_weights.insert(key, bf16_buf);
         }
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;
@@ -11230,6 +11474,24 @@ impl LiveExecBackend {
                 {
                     if rows == 0 {
                         return Ok(());
+                    }
+                    if in_desc.dtype == DType::Bf16
+                        && w.encoding == WeightEncoding::F32
+                        && let Some(bf16_w) =
+                            state.pinned_bf16_norm_weights.get(&w.scoped_cache_key())
+                    {
+                        return cuda
+                            .ops()
+                            .rms_norm_bf16(
+                                x_ptr,
+                                Some(bf16_w.ptr()),
+                                out_ptr,
+                                rows,
+                                dim as i32,
+                                eps.to_f32(),
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e));
                     }
                     let w_dt = weight_dtype(w)?;
                     let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| {
@@ -23943,11 +24205,10 @@ mod cr444_runtime_safety_tests {
     fn argmax_cpu_ref_tie_break_and_all_nan_sentinel() {
         let store = Arc::new(CheckpointWeightStore::new());
         let budget = HardwareBudget {
-            sm_arch: SmArch::Sm120,
             usable_vram_bytes: 8 * 1024 * 1024,
-            pinned_host_budget_bytes: 8 * 1024 * 1024,
-            h2d_bandwidth_gbps: 20.0,
-            compute_tflops_bf16: 50.0,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
             block_compute_ms_hint: 1.0,
         };
         let x_f32_desc = TensorDesc::contiguous(vec![1, 1, 6], DType::F32);
