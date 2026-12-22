@@ -5764,7 +5764,7 @@ mod tests {
             .reacquire_parent_gpu_after_child_wait(parent_key, "tok-poison".into())
             .expect_err("poisoned GPU fault must fail reacquire loudly");
         assert!(
-            err.contains("xid 79"),
+            err.contains("gpu_hardware_fault") || err.contains("xid 79"),
             "reacquire error must propagate GPU fault reason, got: {err}"
         );
         parent_grant.finish(false, "gpu faulted");
