@@ -134,13 +134,14 @@ pub trait WeightByteSource: Send + Sync {
         self.load_weight_readonly_arc(&weight.slot, &weight.key)
     }
 
-    /// Optional pre-opened direct file slice `(file, offset, length)` so `PinnedDmaRing` can
-    /// stream GGUF/safetensors weights straight from OS page cache into pinned DMA buffers via
-    /// `pread` without per-tensor `File::open` or intermediate `Vec<u8>` heap copies.
-    fn load_weight_file_slice_for_ref(
+    /// Optional pre-opened direct file slices `[(file, offset, length), ...]` so `PinnedDmaRing`
+    /// can stream GGUF/safetensors/TensorFS weights (including multi-chunk tensors!) straight from
+    /// OS page cache into pinned DMA buffers via `pread` without per-tensor `File::open` or
+    /// intermediate `Vec<u8>` heap copies.
+    fn load_weight_file_slices_for_ref(
         &self,
         _weight: &WeightRef,
-    ) -> Result<Option<(Arc<std::fs::File>, u64, usize)>, ExecError> {
+    ) -> Result<Option<Vec<(Arc<std::fs::File>, u64, usize)>>, ExecError> {
         Ok(None)
     }
 
@@ -166,10 +167,9 @@ pub trait WeightByteSource: Send + Sync {
 enum LoadedWeightBytes {
     ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
     Owned(Vec<u8>),
-    FileSlice {
-        file: Arc<std::fs::File>,
-        offset: u64,
-        length: usize,
+    FileSlices {
+        spans: Vec<(Arc<std::fs::File>, u64, usize)>,
+        total_len: usize,
     },
 }
 #[cfg(feature = "cuda")]
@@ -179,7 +179,7 @@ impl LoadedWeightBytes {
         match self {
             Self::ReadonlyArc(a) => (**a).as_ref().len(),
             Self::Owned(v) => v.len(),
-            Self::FileSlice { length, .. } => *length,
+            Self::FileSlices { total_len, .. } => *total_len,
         }
     }
 
@@ -197,11 +197,23 @@ impl LoadedWeightBytes {
         match self {
             Self::ReadonlyArc(a) => dma_ring.upload_bytes(dst, dst_offset, (**a).as_ref(), None),
             Self::Owned(v) => dma_ring.upload_bytes(dst, dst_offset, v.as_slice(), None),
-            Self::FileSlice {
-                file,
-                offset,
-                length,
-            } => dma_ring.upload_file_slice(dst, dst_offset, file.as_ref(), *offset, *length, None),
+            Self::FileSlices { spans, .. } => {
+                let mut agg = DmaUploadOutcome::default();
+                let mut off = dst_offset;
+                for (file, file_off, length) in spans {
+                    let o = dma_ring.upload_file_slice(dst, off, file.as_ref(), *file_off, *length, None)?;
+                    if agg.kind.is_none() {
+                        agg.kind = o.kind;
+                    }
+                    agg.bytes = agg.bytes.saturating_add(o.bytes);
+                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
+                    agg.pinned_ring_bytes = agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
+                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
+                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
+                    off += *length;
+                }
+                Ok(agg)
+            }
         }
     }
 }
@@ -220,12 +232,9 @@ fn load_weight_for_dma_ref(
     } else if let Some(src) = weight_source {
         if let Some(arc) = src.load_weight_readonly_arc_for_ref(weight)? {
             LoadedWeightBytes::ReadonlyArc(arc)
-        } else if let Some((file, offset, length)) = src.load_weight_file_slice_for_ref(weight)? {
-            LoadedWeightBytes::FileSlice {
-                file,
-                offset,
-                length,
-            }
+        } else if let Some(spans) = src.load_weight_file_slices_for_ref(weight)? {
+            let total_len: usize = spans.iter().map(|(_, _, l)| *l).sum();
+            LoadedWeightBytes::FileSlices { spans, total_len }
         } else {
             LoadedWeightBytes::Owned(src.load_weight_bytes_for_ref(weight)?)
         }

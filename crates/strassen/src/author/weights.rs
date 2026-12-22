@@ -2390,10 +2390,10 @@ impl WeightByteSource for CheckpointWeightStore {
         )
     }
 
-    fn load_weight_file_slice_for_ref(
+    fn load_weight_file_slices_for_ref(
         &self,
         weight: &WeightRef,
-    ) -> Result<Option<(Arc<File>, u64, usize)>, ExecError> {
+    ) -> Result<Option<Vec<(Arc<File>, u64, usize)>>, ExecError> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = st.get(&weight.slot, &weight.key) else {
             return Ok(None);
@@ -2418,7 +2418,7 @@ impl WeightByteSource for CheckpointWeightStore {
                 offset,
                 length,
                 ..
-            } => Ok(Some((Arc::clone(file), *offset, *length))),
+            } => Ok(Some(vec![(Arc::clone(file), *offset, *length)])),
             EntrySource::RawLocation {
                 checkpoint,
                 location,
@@ -2427,44 +2427,52 @@ impl WeightByteSource for CheckpointWeightStore {
                     return Ok(None);
                 }
                 let spans = checkpoint.header().spans(location);
-                if spans.len() != 1 {
+                if spans.is_empty() {
                     return Ok(None);
                 }
-                let span = spans[0];
-                let Ok(len_usize) = usize::try_from(span.length) else {
-                    return Ok(None);
-                };
-                let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
-                if let Some(f) = self
-                    .chunk_file_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                {
-                    return Ok(Some((Arc::clone(f), span.start, len_usize)));
+                let mut out = Vec::with_capacity(spans.len());
+                for span in spans {
+                    let Ok(len_usize) = usize::try_from(span.length) else {
+                        return Ok(None);
+                    };
+                    let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
+                    let cached = self
+                        .chunk_file_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&cache_key)
+                        .cloned();
+                    let file = if let Some(f) = cached {
+                        f
+                    } else {
+                        let path = checkpoint.chunk_path(span.chunk);
+                        let expected_chunk_len = checkpoint
+                            .header()
+                            .chunks
+                            .get(span.chunk)
+                            .map(|c| c.length);
+                        let Ok(f) = File::open(&path) else {
+                            return Ok(None);
+                        };
+                        let Ok(meta) = f.metadata() else {
+                            return Ok(None);
+                        };
+                        if expected_chunk_len.is_some_and(|exp| meta.len() != exp) {
+                            return Ok(None);
+                        }
+                        let arc_f = Arc::new(f);
+                        let mut cache = self
+                            .chunk_file_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache
+                            .entry(cache_key)
+                            .or_insert_with(|| Arc::clone(&arc_f));
+                        arc_f
+                    };
+                    out.push((file, span.start, len_usize));
                 }
-                let path = checkpoint.chunk_path(span.chunk);
-                let expected_chunk_len = checkpoint
-                    .header()
-                    .chunks
-                    .get(span.chunk)
-                    .map(|c| c.length);
-                let Ok(file) = File::open(&path) else {
-                    return Ok(None);
-                };
-                let Ok(meta) = file.metadata() else {
-                    return Ok(None);
-                };
-                if expected_chunk_len.is_some_and(|exp| meta.len() != exp) {
-                    return Ok(None);
-                }
-                let file = Arc::new(file);
-                let mut cache = self
-                    .chunk_file_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cache.entry(cache_key).or_insert_with(|| Arc::clone(&file));
-                Ok(Some((file, span.start, len_usize)))
+                Ok(Some(out))
             }
             _ => Ok(None),
         }
