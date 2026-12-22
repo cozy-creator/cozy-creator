@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch and Sigstore-verify `KERNEL-PINS-<hash12>.toml` for `scripts/kernel-input-hash.sh`,
-# and validate it against `kernels.toml` (`cr-404`, `cl-1446`). Fails closed on any mismatch.
+# and validate it against `csrc/include/strassen_kernels_abi.h` (`cr-404`, `cr-440`, `cl-1446`). Fails closed on any mismatch.
 set -euo pipefail
 
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: $0 <out-pins-toml> [linux-x86_64|all]" >&2; exit 2; }

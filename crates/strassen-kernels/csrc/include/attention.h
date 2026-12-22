@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-// Kernel execution mode for `StrassenAttnDesc::mode` (values verified against `kernels.toml`).
+// Kernel execution mode for `StrassenAttnDesc::mode` (values verified against `strassen_kernels_abi.h`).
 typedef enum StrassenAttnMode {
     STRASSEN_ATTN_INT8_DENSE = 0,  // Class A (sm_80/86/89/120/121): INT8 QK + INT8 PV dense
     STRASSEN_ATTN_SOL_INT8 = 1,    // Class A (sm_80/86/89/120/121): INT8 QK + INT8 PV Sol sparse
