@@ -2582,40 +2582,41 @@ impl Reactor {
             };
             host_credit = host_ram_credit_bytes;
             vram_budget = vram_budget_bytes;
-            if !self.core.has_suspended_parent_on_gpu(&gpu)
-                && let Some(w) = self
+            if !self.core.has_suspended_parent_on_gpu(&gpu) {
+                if let Some(w) = self
                     .workers
                     .get(&gpu)
                     .filter(|w| w.incarnation == worker_incarnation)
-            {
-                if let Some(client) = w.client.clone() {
-                    let nccl_bootstrap = (world_size > 1).then(|| NcclBootstrap {
-                        comm_id: comm_id.unwrap_or(0),
-                        comm_generation: comm_generation.unwrap_or(0),
-                        gang_gpus: rank_gang.clone(),
-                        ordered_physical_ranks: ordered_physical_ranks.clone(),
-                        rank,
-                        world_size,
-                        unique_id_b64: unique_id_b64.clone(),
-                    });
-                    ranks.push(DispatchedRank {
-                        client,
-                        pid: w.pid,
-                        root_path: w.root_path.clone(),
-                        hello: w.hello.clone(),
-                        job_id,
-                        attempt_id,
-                        scope_id,
-                        rank,
-                        world_size,
-                        gang_gpus: rank_gang,
-                        ordered_physical_ranks: ordered_physical_ranks.clone(),
-                        comm_id,
-                        comm_generation,
-                        nccl_bootstrap,
-                        host_ram_credit_bytes,
-                        vram_budget_bytes,
-                    });
+                {
+                    if let Some(client) = w.client.clone() {
+                        let nccl_bootstrap = (world_size > 1).then(|| NcclBootstrap {
+                            comm_id: comm_id.unwrap_or(0),
+                            comm_generation: comm_generation.unwrap_or(0),
+                            gang_gpus: rank_gang.clone(),
+                            ordered_physical_ranks: ordered_physical_ranks.clone(),
+                            rank,
+                            world_size,
+                            unique_id_b64: unique_id_b64.clone(),
+                        });
+                        ranks.push(DispatchedRank {
+                            client,
+                            pid: w.pid,
+                            root_path: w.root_path.clone(),
+                            hello: w.hello.clone(),
+                            job_id,
+                            attempt_id,
+                            scope_id,
+                            rank,
+                            world_size,
+                            gang_gpus: rank_gang,
+                            ordered_physical_ranks: ordered_physical_ranks.clone(),
+                            comm_id,
+                            comm_generation,
+                            nccl_bootstrap,
+                            host_ram_credit_bytes,
+                            vram_budget_bytes,
+                        });
+                    }
                 }
             }
         }

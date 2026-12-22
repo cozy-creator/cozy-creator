@@ -159,12 +159,12 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
             return Err(err);
         }
         if active.waiters == 0 {
-            if let Some(ref before_release) = self.on_before_release
-                && let Err(reason) = before_release()
-            {
-                return Err(AuthorError::ResourceExhausted(format!(
-                    "gpu_release pre-drain failed: {reason}"
-                )));
+            if let Some(ref before_release) = self.on_before_release {
+                if let Err(reason) = before_release() {
+                    return Err(AuthorError::ResourceExhausted(format!(
+                        "gpu_release pre-drain failed: {reason}"
+                    )));
+                }
             }
             let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
             let rx = self.demux.register(seq).ok_or_else(|| {
@@ -250,10 +250,10 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
                 Ok(ans) => {
                     if let Err(reason) = parse_gpu_reacquire_answer(ans) {
                         Self::record_reacquire_failure(&reacquire_error, reason);
-                    } else if let Some(ref after_reacquire) = on_after_reacquire
-                        && let Err(reason) = after_reacquire()
-                    {
-                        Self::record_reacquire_failure(&reacquire_error, reason);
+                    } else if let Some(ref after_reacquire) = on_after_reacquire {
+                        if let Err(reason) = after_reacquire() {
+                            Self::record_reacquire_failure(&reacquire_error, reason);
+                        }
                     }
                 }
                 Err(_) => {
