@@ -2503,12 +2503,12 @@ mod tests {
         .unwrap();
         refused(&g);
 
-        // A BF16 weight materialized as F32 would be copied at twice its size.
+        // A BF16 weight read as F32 is converted, not copied at twice its size.
         let g = Net::record(&[("x", f32_desc(&[225, 2]))], &r, |net, x| {
             net.add(x[0], net.weight_tensor("table", &[225, 2], DType::F32)?)
         })
         .unwrap();
-        assert!(refused(&g).contains("reads f32"));
+        bind_on_sm120(&g).unwrap();
 
         // 2 x 4 windows of 8x8 on a 16x16 grid, but the input holds 4 windows.
         let g = Net::record(&[("x", bf16(&[4, 64, 8]))], &r, |net, x| {

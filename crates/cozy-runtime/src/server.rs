@@ -227,6 +227,10 @@ struct DitLoadedPlan {
 #[derive(Clone, Debug)]
 struct LlmTe {
     binding: TeBinding,
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
     servable: bool,
 }
 
@@ -5643,24 +5647,6 @@ impl ExecutorSession {
         );
         let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
 
-        // A prompt the plugin declares for encoding on an LLM-encoded construction that no native
-        // encoder can serve is refused here, before any GPU work (cr-445).
-        if prepared_app.call.invocation.text_pre_encode.is_some()
-            && self
-                .constructions
-                .get(&invoke.construction)
-                .and_then(|c| c.llm_te.as_ref())
-                .is_some_and(|te| !te.servable)
-        {
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            return Ok(typed_invoke_refusal(
-                invoke.request_id,
-                LlmUnavailable::CODE,
-                LlmUnavailable.to_string(),
-                t0,
-            ));
-        }
-
         // Resolve staged inputs BEFORE VRAM pressure planning so family-specific geometry
         // estimators (e.g. Ideogram 4.6's snapped 32px-per-token reference geometry) can probe
         // actual reference dimensions instead of falling back to output-dimension upper bounds.
@@ -6048,6 +6034,23 @@ impl ExecutorSession {
                 gang_guard,
             )) = admitted_regime_and_guard
             {
+                // A prompt no native encoder can serve is refused before idle models are evicted
+                // for it (cr-445).
+                if prepared_app.call.invocation.text_pre_encode.is_some()
+                    && self
+                        .constructions
+                        .get(&invoke.construction)
+                        .and_then(|c| c.llm_te.as_ref())
+                        .is_some_and(|te| !te.servable)
+                {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(typed_invoke_refusal(
+                        invoke.request_id,
+                        LlmUnavailable::CODE,
+                        LlmUnavailable.to_string(),
+                        t0,
+                    ));
+                }
                 if let Err(err) = self.relieve_vram_pressure_for_invoke(
                     &invoke.construction,
                     &target_devs,
