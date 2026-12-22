@@ -17,8 +17,8 @@ use cozy_eval::metrics::clip::NativeClipScorer;
 use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
 use cozy_eval::metrics::face_id::{NativeFaceIdScorer, discover_face_id_weights};
 use cozy_eval::metrics::vlm_judge::{
-    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
-    VlmRubricPreset, validate_vlm_machine, validate_vlm_target,
+    DEFAULT_VLM_BATCH_SIZE, MAX_VLM_BATCH_SIZE, VLM_JUDGE_UNAVAILABLE, VlmJudgeBackend,
+    VlmRubricPreset,
 };
 use cozy_eval::{EvalError, Result};
 
@@ -87,42 +87,21 @@ impl SuiteArgs {
     }
 }
 
-/// Shared VLM judge backend arguments used by `score`, `arena`, and `prompt-expander`.
+/// Shared VLM judge arguments used by `score`, `bench` and `prompt-expander`.
 #[derive(Debug, Args)]
 pub(crate) struct VlmBackendArgs {
-    /// Target Cozy machine for native batched `cozy run qwen3.6/ask` VLM judging (e.g. `kakeru`, `local`).
+    /// Cozy machine to run the VLM judge on (refused: no judge backend until the native judge lands).
     #[arg(long)]
     pub(crate) vlm_machine: Option<String>,
-    /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (`qwen3.6/ask`, `qwen3.5/ask`, `qwen3/ask`, or future `qwen4/ask`).
-    #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
-    pub(crate) vlm_target: String,
+    /// OpenAI-compatible judge endpoint (refused: no judge backend until the native judge lands).
+    #[arg(long)]
+    pub(crate) vlm_url: Option<String>,
     /// VLM evaluation rubric preset (`viescore`, `vlm-reward-rubric`, `vlm-aesthetic-rubric`).
     #[arg(long, default_value = "viescore")]
     pub(crate) vlm_preset: String,
-    /// Prompts packed per `cozy run <vlm-target>` call when using `--vlm-machine` (clamped `1..=16`).
-    #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
+    /// Prompts packed per judge call (clamped `1..=16`).
+    #[arg(long, default_value_t = DEFAULT_VLM_BATCH_SIZE)]
     pub(crate) vlm_batch_size: usize,
-    /// Retired bypass flag (fails loudly: VLM judging must run via `--vlm-machine` (`cozy run`) or `--vlm-url`).
-    #[arg(long, hide = true)]
-    pub(crate) vlm_socket: Option<PathBuf>,
-    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
-    #[arg(long, hide = true, value_name = "PATH_OR_DIGEST")]
-    pub(crate) vlm_snapshot: Option<PathBuf>,
-    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
-    #[arg(long, hide = true, value_name = "PATH")]
-    pub(crate) vlm_store: Option<PathBuf>,
-    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
-    #[arg(long, hide = true, value_name = "NAME")]
-    pub(crate) vlm_component: Option<String>,
-    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
-    #[arg(long, hide = true)]
-    pub(crate) vlm_devices: Option<String>,
-    /// OpenAI-compatible HTTP base URL for VIEScore VLM judging (e.g. `http://127.0.0.1:8080/v1`).
-    #[arg(long)]
-    pub(crate) vlm_url: Option<String>,
-    /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
-    #[arg(long)]
-    pub(crate) vlm_api_key: Option<String>,
 }
 
 impl VlmBackendArgs {
@@ -131,63 +110,16 @@ impl VlmBackendArgs {
     }
 
     pub(crate) fn clamped_batch_size(&self) -> usize {
-        self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE)
+        self.vlm_batch_size.clamp(1, MAX_VLM_BATCH_SIZE)
     }
 
-    pub(crate) fn validate_retired_flags(&self) -> Result<()> {
-        for (flag, is_set) in [
-            ("--vlm-socket", self.vlm_socket.is_some()),
-            ("--vlm-snapshot", self.vlm_snapshot.is_some()),
-            ("--vlm-store", self.vlm_store.is_some()),
-            ("--vlm-component", self.vlm_component.is_some()),
-            ("--vlm-devices", self.vlm_devices.is_some()),
-        ] {
-            if is_set {
-                return Err(EvalError::Config(format!(
-                    "`{flag}` has been retired: VLM judging must run through `cozy run` (`--vlm-machine`) or `--vlm-url`, never direct `cozy-llama` IPC sockets."
-                )));
-            }
+    /// Resolve the judge backend. `implicit` marks commands that judge by default. Any requested
+    /// judge is refused before GPU work so scores are never silently dropped.
+    pub(crate) fn connect(&self, implicit: bool) -> Result<Option<Box<dyn VlmJudgeBackend>>> {
+        if implicit || self.vlm_machine.is_some() || self.vlm_url.is_some() {
+            return Err(EvalError::Judge(VLM_JUDGE_UNAVAILABLE.into()));
         }
-        Ok(())
-    }
-
-    pub(crate) fn connect(
-        self,
-        cozy_bin: PathBuf,
-        project_dir: Option<PathBuf>,
-        vlm_model: String,
-        fallback_machine: Option<String>,
-    ) -> Result<Option<CozyLlamaJudge>> {
-        self.validate_retired_flags()?;
-        let vlm_machine = if self.vlm_machine.is_none() && self.vlm_url.is_none() {
-            fallback_machine
-        } else {
-            self.vlm_machine
-        };
-        if vlm_machine.is_some() && self.vlm_url.is_some() {
-            return Err(EvalError::Config(
-                "specify at most one of --vlm-machine or --vlm-url".into(),
-            ));
-        }
-
-        let clamped_vlm_batch = self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
-        if let Some(vlm_mach) = vlm_machine {
-            validate_vlm_machine(&vlm_mach)?;
-            validate_vlm_target(&self.vlm_target)?;
-            let proj_dir =
-                project_dir.unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
-            Ok(Some(
-                CozyLlamaJudge::from_cozy_run(cozy_bin, vlm_mach, self.vlm_target, proj_dir)
-                    .with_batch_size(clamped_vlm_batch),
-            ))
-        } else if let Some(url) = self.vlm_url {
-            let key = self
-                .vlm_api_key
-                .or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
-            Ok(Some(CozyLlamaJudge::from_openai_http(url, vlm_model, key)))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 }
 

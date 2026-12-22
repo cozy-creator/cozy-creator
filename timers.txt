@@ -131,7 +131,6 @@ crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#3 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#4 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
-crates/cozy-eval/src/metrics/vlm_judge.rs | CozyLlamaJudge::complete_via_http | timeout | timeout | b | caller-configured cozy-eval VLM judge HTTP request timeout
 crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_arm3_box_scoped_with_rewriter | instant_deadline | timeout_secs | b | caller-configured cozy-eval prompt rewriter budget
 crates/cozy-eval/src/prompt_expander.rs | build_calcifer_http_client | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | elapsed_cmp | 250ms | n | liveness sampling cadence while running eval command

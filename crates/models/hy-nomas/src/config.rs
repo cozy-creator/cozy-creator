@@ -65,7 +65,7 @@ pub const HY_NOMAS_TEXT_EMBED_DIM: usize = 3584;
 /// 0-based `l_out` layer index for `Qwen2.5-VL-7B` `hidden_states[-3]` (`28 - 3 = 25`,
 /// `skip_layer = 2`, pre-final-norm).
 pub const HY_NOMAS_QWEN25_VL_LAYER_OUT: usize = 25;
-/// Exclusive decoder layer count cap for `cozy-llama` early exit (`l_out-25` requires `max_layer = 26`).
+/// Exclusive decoder layer count cap for text-encoder early exit (`l_out-25` requires `max_layer = 26`).
 pub const HY_NOMAS_QWEN25_VL_MAX_LAYER: usize = HY_NOMAS_QWEN25_VL_LAYER_OUT + 1;
 /// Exact Qwen2.5-VL BPE token count of the system prompt prefix
 /// (`<|im_start|>system\n{HY_NOMAS_SYSTEM_PROMPT_VIDEO_JSON}<|im_end|>\n<|im_start|>user\n`,

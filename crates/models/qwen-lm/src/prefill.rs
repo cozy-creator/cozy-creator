@@ -463,8 +463,8 @@ impl LayerCapture {
 /// - [`HiddenStatePacking::ConcatLastDim`]: `[1, S, L * D]` with layout `(t, l, d)`
 ///   (`out[t * (L * D) + l * D + d] = layer[l][t * D + d]`).
 /// - [`HiddenStatePacking::GemmaInterleaved`]: `[1, S, D * L]` with layout `(t, d, l)`
-///   (`out[t * (D * L) + d * L + l] = layer[l][t * D + d]`), matching `cozy-llama`'s
-///   `pack_gemma_hidden_states_raw` and Diffusers LTX-2.5 / Ideogram 4.6 bit-for-bit!
+///   (`out[t * (D * L) + d * L + l] = layer[l][t * D + d]`), matching Diffusers LTX-2.5 /
+///   Ideogram 4.6 bit-for-bit.
 pub(crate) fn pack_hidden_states(
     ctx: &StepCtx,
     per_layer_states: &[(String, Tensor)],
@@ -605,7 +605,7 @@ mod tests {
         let inter_v = ctx.to_host_f32(&inter).unwrap();
         assert_ne!(concat_v, inter_v, "GemmaInterleaved must interleave by (d, l), not concat (l, d)");
 
-        // Reference formula matching `crates/llm/src/engine.rs::pack_gemma_hidden_states_raw`:
+        // Reference interleaved packing formula:
         // `out[t * (D * L) + d * L + l] = layer[l][t * D + d]`.
         let l_cnt = 3usize;
         for t in 0..s {

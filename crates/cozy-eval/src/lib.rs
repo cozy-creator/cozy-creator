@@ -150,21 +150,17 @@ pub use metrics::video::{
     extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
 };
 pub use metrics::vlm_judge::{
-    CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
-    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_RETRIES, DEFAULT_VLM_MAX_SIDE,
-    DEFAULT_VLM_MAX_TOKENS, MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict,
-    ScoredWithComponents, VieScore, VieScoreJudge, VlmAestheticRubricScore, VlmBackend,
-    VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest, VlmRewardRubricScore,
-    VlmRubricPreset,
-    build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_pairwise_prompt,
+    DEFAULT_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, MAX_VLM_BATCH_SIZE,
+    PairwiseChoice, PairwiseVerdict, ScoredWithComponents, VLM_JUDGE_UNAVAILABLE, VieScore,
+    VieScoreJudge, VlmAestheticRubricScore, VlmBatchItem, VlmBatchMedia, VlmImage,
+    VlmJudgeBackend, VlmRequest, VlmRewardRubricScore, VlmRubricPreset, build_pairwise_prompt,
     build_pairwise_prompt_with_refs, build_rubric_prompt, build_rubric_prompt_with_refs,
     build_viescore_prompt, build_viescore_prompt_with_refs, build_vlm_aesthetic_rubric_prompt,
     build_vlm_aesthetic_rubric_prompt_with_refs, build_vlm_reward_rubric_prompt,
     build_vlm_reward_rubric_prompt_with_refs, is_scene_reference_item, normalize_pair_for_arena,
-    parse_cozy_run_texts, parse_pairwise_verdict, parse_rubric_response,
-    parse_rubric_response_with_components, parse_viescore_response,
-    parse_vlm_aesthetic_rubric_response, parse_vlm_reward_rubric_response, strip_think_blocks,
-    validate_vlm_machine, validate_vlm_target,
+    parse_pairwise_verdict, parse_rubric_response, parse_rubric_response_with_components,
+    parse_viescore_response, parse_vlm_aesthetic_rubric_response,
+    parse_vlm_reward_rubric_response, strip_think_blocks,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,

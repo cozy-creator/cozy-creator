@@ -69,7 +69,7 @@ use crate::ref2va::DeterministicNormalRng;
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
 use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 
-/// Canonical Qwen3-VL layer-50 (`l_out-49`) extraction constants matching `llm_client.rs`.
+/// Canonical Qwen3-VL layer-50 (`l_out-49`) text-encoder extraction constants.
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
 const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 

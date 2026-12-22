@@ -110,7 +110,7 @@ impl QwenArch {
     }
 
     /// Whether this architecture uses zero-centered `(1 + weight)` RMSNorm scaling.
-    /// Gemma-4 uses standard `weight` RMSNorm (matching `crates/llm/src/loader.rs`).
+    /// Gemma-4 uses standard `weight` RMSNorm.
     pub const fn uses_zero_centered_rmsnorm(self) -> bool {
         matches!(self, Self::Qwen35 | Self::Qwen35Moe | Self::Qwen4Exp)
     }

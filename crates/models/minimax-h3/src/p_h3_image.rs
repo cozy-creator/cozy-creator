@@ -623,8 +623,8 @@ impl TextConnector {
         Ok(bound)
     }
 
-    /// Forward over concatenated BF16 hidden states `[seq_len, input_dim]` (as returned directly by
-    /// `cozy-llama` multi-layer extraction), executing the `[seq_len - 1, input_dim] @ proj^T`
+    /// Forward over concatenated BF16 hidden states `[seq_len, input_dim]` (as returned by
+    /// multi-layer text-encoder extraction), executing the `[seq_len - 1, input_dim] @ proj^T`
     /// FP32 matmul on CUDA `cuBLASLt` when `ctx.engine().is_cuda()`, or falling back cleanly to the
     /// exact CPU reference on CPU engines.
     pub fn forward_concat_bf16_on_ctx(
@@ -1670,7 +1670,7 @@ pub const PH3_UPSAMPLER_EDIT_MAX_TOKENS: u32 = 4096;
 pub const PH3_UPSAMPLER_TEMPERATURE: f32 = 0.0;
 pub const PH3_UPSAMPLER_TOP_P: f32 = 1.0;
 pub const PH3_UPSAMPLER_STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
-/// Multimodal placeholder marker consumed by `cozy-llama` (`mtmd`).
+/// Multimodal placeholder marker (llama.cpp `mtmd` convention).
 pub const PH3_UPSAMPLER_MEDIA_MARKER: &str = "<__media__>";
 
 const PH3_UPSAMPLER_ASPECT_RATIOS: [(&str, f64); 7] = [
