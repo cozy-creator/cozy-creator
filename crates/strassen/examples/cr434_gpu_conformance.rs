@@ -5708,6 +5708,264 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
         teardown_rounds += 1;
     }
 
+    // 11d. Codex #5419 review item #2 LIVE 1-GPU control:
+    //      Real CUDA GPU parent holds the sole GPU lane, spawns a real CUDA GPU child that emits
+    //      its first progress event and STAYS LIVE ON THE SAME GPU until explicitly cancelled.
+    //      Verify: (a) `events.next()` returns event #1 WITHOUT blocking in GPU reacquire while
+    //      child still holds the GPU, (b) parent inspects event #1 in host code and explicitly
+    //      cancels the live child, (c) next device access lazily reacquires the GPU and runs real
+    //      CUDA compute cleanly, and (d) a subsequent clean GPU child admission succeeds!
+    let mut live_1gpu_event_cancel_ok = false;
+    let mut live_1gpu_subsequent_child_ok = false;
+    let mut live_1gpu_child_still_live_on_first_event = false;
+    let mut live_1gpu_child_steps_before_cancel = 0usize;
+    if is_cuda {
+        use std::sync::Condvar;
+        struct ExclusiveSingleGpu {
+            owner: Mutex<Option<&'static str>>,
+            cv: Condvar,
+        }
+        impl ExclusiveSingleGpu {
+            fn acquire(&self, who: &'static str) {
+                let mut g = self.owner.lock().unwrap();
+                while g.is_some() {
+                    g = self.cv.wait(g).unwrap();
+                }
+                *g = Some(who);
+            }
+            fn release(&self) {
+                let mut g = self.owner.lock().unwrap();
+                *g = None;
+                self.cv.notify_all();
+            }
+            fn current_owner(&self) -> Option<&'static str> {
+                *self.owner.lock().unwrap()
+            }
+        }
+        struct SingleGpuWaitPermit(Arc<ExclusiveSingleGpu>);
+        impl ChildWaitPermit for SingleGpuWaitPermit {
+            fn suspend_for_child_wait(&self) -> AuthorResult<strassen::author::PermitReleaseGuard> {
+                self.0.release();
+                let lane = Arc::clone(&self.0);
+                Ok(strassen::author::PermitReleaseGuard::new(move || {
+                    lane.acquire("parent")
+                }))
+            }
+        }
+        struct LiveCudaChildDispatcher {
+            engine: Arc<Engine>,
+            lane: Arc<ExclusiveSingleGpu>,
+            steps_counter: Arc<AtomicUsize>,
+        }
+        impl ChildDispatcher for LiveCudaChildDispatcher {
+            fn submit(
+                &self,
+                id: u64,
+                _module: &str,
+                export: &str,
+                payload: String,
+                cancel: CancelToken,
+            ) -> AuthorResult<PendingChild> {
+                let (p, c) = PendingChild::channel(id, cancel.clone(), || {});
+                let engine = Arc::clone(&self.engine);
+                let lane = Arc::clone(&self.lane);
+                let steps_counter = Arc::clone(&self.steps_counter);
+                let stay_live = export == "live_until_cancel";
+                std::thread::spawn(move || {
+                    lane.acquire("child");
+                    let val: f32 = serde_json::from_str(&payload).unwrap_or(1.0);
+                    let run_gpu_add = |x_val: f32| -> Result<f32, String> {
+                        let mut backend = LiveExecBackend::with_config_cuda(
+                            Arc::clone(&engine),
+                            LiveBackendConfig {
+                                enable_cuda_graphs: false,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let desc = TensorDesc::contiguous(vec![1, 16], DType::F32);
+                        let graph = Ops::record(
+                            &[("x", desc.clone())],
+                            &MemoryWeightResolver::new(),
+                            |ops, xs| ops.add(xs[0], xs[0]),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let plan = compile_plan_for(&graph, &backend, &default_budget(64 << 20))
+                            .map_err(|e| e.to_string())?
+                            .primary()
+                            .ok_or("empty child plan")?
+                            .clone();
+                        let x_bytes =
+                            encode_f32_slice(&[x_val; 16], DType::F32).map_err(|e| e.to_string())?;
+                        let out = backend
+                            .execute_plan_with_graph_capture(
+                                &graph,
+                                &plan,
+                                &BTreeMap::from([(graph.inputs[0], x_bytes)]),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let vals = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32)
+                            .map_err(|e| e.to_string())?;
+                        Ok(vals[0])
+                    };
+
+                    if stay_live {
+                        match run_gpu_add(val) {
+                            Ok(_) => {
+                                steps_counter.fetch_add(1, Ordering::AcqRel);
+                                c.push_event(strassen::author::ChildEvent::Progress {
+                                    step: 1,
+                                    total: 10,
+                                    message: "live_cuda_step_1".into(),
+                                });
+                                // Keep running real GPU work on the sole GPU until parent cancels!
+                                while !cancel.is_cancelled() {
+                                    let _ = run_gpu_add(val);
+                                    steps_counter.fetch_add(1, Ordering::AcqRel);
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                lane.release();
+                                c.complete(Err(AuthorError::ChildCancelled {
+                                    operation: OperationId::new("live_gpu", "live_until_cancel"),
+                                    child_id: id,
+                                }));
+                            }
+                            Err(e) => {
+                                lane.release();
+                                c.complete(Err(AuthorError::ChildDispatch {
+                                    code: "child_gpu_err".into(),
+                                    detail: e,
+                                }));
+                            }
+                        }
+                    } else {
+                        let res = run_gpu_add(val);
+                        lane.release();
+                        match res {
+                            Ok(v) => c.complete(Ok(serde_json::to_string(&v).unwrap())),
+                            Err(e) => c.complete(Err(AuthorError::ChildDispatch {
+                                code: "child_gpu_err".into(),
+                                detail: e,
+                            })),
+                        }
+                    }
+                });
+                Ok(p)
+            }
+        }
+
+        const LIVE_GPU_CHILD: Operation<f32, f32> = Operation::new("live_gpu", "live_until_cancel");
+        const CLEAN_GPU_CHILD: Operation<f32, f32> = Operation::new("live_gpu", "clean_add");
+
+        let (eng, _) = open_engine(false, true)?;
+        let lane = Arc::new(ExclusiveSingleGpu {
+            owner: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let steps_counter = Arc::new(AtomicUsize::new(0));
+        let disp: Arc<dyn ChildDispatcher> = Arc::new(LiveCudaChildDispatcher {
+            engine: Arc::clone(&eng),
+            lane: Arc::clone(&lane),
+            steps_counter: Arc::clone(&steps_counter),
+        });
+        let permit: Arc<dyn ChildWaitPermit> = Arc::new(SingleGpuWaitPermit(Arc::clone(&lane)));
+        lane.acquire("parent");
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut sess = build_author_session(
+            &eng,
+            true,
+            false,
+            default_budget(64 << 20),
+            "live_1gpu_event_cancel",
+            1101,
+            store,
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_child_dispatcher(disp)
+            .with_wait_permit(permit);
+
+        let (parent_after_cancel_val, next_child_val, owner_at_first_event) =
+            with_request(&mut host, |req| {
+                block_on(async {
+                    // 1. Parent runs initial real GPU compute while holding the sole GPU.
+                    let x0 = req
+                        .import(HostTensor::from_f32(&[2.0_f32; 16], [1, 16])?)?;
+                    let y0 = req.compute(&x0, |ops, v| ops.add(v, v)).await?;
+                    let y0_host = req.read(&y0).await?;
+                    let y0_vals = y0_host.to_f32_vec()?;
+                    if (y0_vals[0] - 4.0).abs() > 1e-4 {
+                        return Err(AuthorError::InvalidOp {
+                            op: "parent_pre".into(),
+                            detail: format!("expected 4.0, got {}", y0_vals[0]),
+                        });
+                    }
+
+                    // 2. Spawn live GPU child that stays on GPU 0 until explicitly cancelled.
+                    let child = req.spawn(LIVE_GPU_CHILD, 5.0_f32);
+                    let mut evs = child.events();
+                    let first = evs.next().await?;
+                    if !matches!(
+                        first,
+                        Some(strassen::author::ChildEvent::Progress { step: 1, .. })
+                    ) {
+                        return Err(AuthorError::InvalidOp {
+                            op: "first_event".into(),
+                            detail: format!("expected Progress step 1, got {first:?}"),
+                        });
+                    }
+                    // Capture owner right after `events.next()` returns (MUST still be "child"!).
+                    let owner_now = lane.current_owner();
+                    // Host-only parent code explicitly cancels the live GPU child!
+                    child.cancel();
+                    drop(evs);
+                    drop(child);
+
+                    // 3. Next parent device access lazily reacquires GPU 0 once cancelled child
+                    //    exits, and executes real CUDA compute cleanly!
+                    let x1 = req
+                        .import(HostTensor::from_f32(&[3.5_f32; 16], [1, 16])?)?;
+                    let y1 = req.compute(&x1, |ops, v| ops.add(v, v)).await?;
+                    let y1_vals = req.read(&y1).await?.to_f32_vec()?;
+
+                    // 4. Subsequent clean GPU child admission succeeds on the same 1 GPU!
+                    let next_val = req.spawn(CLEAN_GPU_CHILD, 6.0_f32).await?;
+                    Ok((y1_vals[0], next_val, owner_now))
+                })
+            })
+            .map_err(|e| format!("live 1-GPU event-cancel control failed: {e}"))?;
+
+        if owner_at_first_event != Some("child") {
+            return Err(format!(
+                "expected child to still hold 1 GPU when events.next() returned first event, got owner={owner_at_first_event:?}"
+            ));
+        }
+        if (parent_after_cancel_val - 7.0).abs() > 1e-4 {
+            return Err(format!(
+                "parent GPU resume compute expected 7.0, got {parent_after_cancel_val}"
+            ));
+        }
+        if (next_child_val - 12.0).abs() > 1e-4 {
+            return Err(format!(
+                "subsequent GPU child expected 12.0, got {next_child_val}"
+            ));
+        }
+        if lane.current_owner() != Some("parent") {
+            return Err(format!(
+                "parent must hold 1-GPU grant after subsequent child, got {:?}",
+                lane.current_owner()
+            ));
+        }
+        live_1gpu_child_still_live_on_first_event = true;
+        live_1gpu_child_steps_before_cancel = steps_counter.load(Ordering::Acquire);
+        live_1gpu_event_cancel_ok = true;
+        live_1gpu_subsequent_child_ok = true;
+        drop(host);
+        drop(sess);
+        lane.release();
+        drop(eng);
+    }
+
     let mut open_refusals = Vec::new();
     let status = if is_cuda {
         CaseStatus::Passed
@@ -5726,7 +5984,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
         },
         kernels_used: vec!["cuda_backend::elementwise".to_owned()],
         reference:
-            "ChildWaitPermit / gpu_release / NoGrantHeld / double-release refusal + #5369 teardown"
+            "ChildWaitPermit / gpu_release / NoGrantHeld / double-release refusal + #5369 teardown + live 1-GPU event-cancel"
                 .to_owned(),
         result: serde_json::json!({
             "children_slot_outcomes": outcomes,
@@ -5740,6 +5998,10 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
             "deviceless_no_grant_held_ok": deviceless_ok,
             "multi_gpu_gang_refused": gang_refused,
             "clean_teardown_reopen_rounds": teardown_rounds,
+            "live_1gpu_child_still_live_on_first_event": live_1gpu_child_still_live_on_first_event,
+            "live_1gpu_child_steps_before_cancel": live_1gpu_child_steps_before_cancel,
+            "live_1gpu_event_cancel_ok": live_1gpu_event_cancel_ok,
+            "live_1gpu_subsequent_child_ok": live_1gpu_subsequent_child_ok,
         }),
         peak_vram_plan_bytes: last_plan_vram,
         peak_vram_nvml_bytes: last_nvml,

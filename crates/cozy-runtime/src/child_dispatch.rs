@@ -95,6 +95,7 @@ pub fn parse_gpu_reacquire_answer(ans: Answer) -> Result<(), String> {
 #[derive(Default)]
 struct ActiveSuspension {
     waiters: usize,
+    deferred_reacquire: bool,
     grant_token: Option<String>,
 }
 
@@ -147,6 +148,115 @@ impl IpcGpuReleasePermit {
             *g = Some(reason);
         }
     }
+
+    fn release_locked(&self, active: &mut ActiveSuspension) -> AuthorResult<()> {
+        if active.waiters > 0 || active.deferred_reacquire {
+            return Ok(());
+        }
+        if let Some(ref before_release) = self.on_before_release {
+            if let Err(reason) = before_release() {
+                return Err(AuthorError::ResourceExhausted(format!(
+                    "gpu_release pre-drain failed: {reason}"
+                )));
+            }
+        }
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        let rx = self.demux.register(seq).ok_or_else(|| {
+            AuthorError::ResourceExhausted(
+                "cannot suspend GPU parent for child wait: IPC demux closed".to_owned(),
+            )
+        })?;
+        if let Err(err) = self
+            .sink
+            .send_frame(&json!({ "event": "request", "seq": seq, "kind": "gpu_release" }))
+        {
+            self.demux.cancel_waiter(seq);
+            return Err(AuthorError::ResourceExhausted(format!(
+                "gpu_release IPC send failed: {err}"
+            )));
+        }
+        let ans = rx.recv().map_err(|_| {
+            AuthorError::ResourceExhausted(
+                "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
+            )
+        })?;
+        match parse_gpu_release_answer(ans) {
+            GpuReleaseResponse::NoGrantHeld => {
+                active.grant_token = None;
+            }
+            GpuReleaseResponse::Released { grant_token } => {
+                active.grant_token = Some(grant_token);
+            }
+            GpuReleaseResponse::Refused { reason } => {
+                if reason.contains("multi-GPU")
+                    || reason.contains("unsupported")
+                    || reason.contains("not yet supported")
+                {
+                    return Err(AuthorError::Unsupported {
+                        op: "gpu_release".into(),
+                        detail: reason,
+                    });
+                }
+                return Err(AuthorError::ResourceExhausted(reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn reacquire_token(
+        sink: &Arc<dyn FrameSink>,
+        demux: &Arc<AnswerDemux>,
+        request_seq: &Arc<AtomicU64>,
+        reacquire_error: &Arc<Mutex<Option<String>>>,
+        on_after_reacquire: Option<&Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+        grant_token: String,
+    ) {
+        let rseq = request_seq.fetch_add(1, Ordering::Relaxed);
+        let Some(rx) = demux.register(rseq) else {
+            Self::record_reacquire_failure(
+                reacquire_error,
+                "gpu_reacquire IPC demux closed".to_owned(),
+            );
+            return;
+        };
+        if let Err(err) = sink.send_frame(&json!({
+            "event": "request",
+            "seq": rseq,
+            "kind": "gpu_reacquire",
+            "grant_token": grant_token,
+        })) {
+            demux.cancel_waiter(rseq);
+            Self::record_reacquire_failure(
+                reacquire_error,
+                format!("gpu_reacquire IPC send failed: {err}"),
+            );
+            return;
+        }
+        match rx.recv() {
+            Ok(ans) => {
+                if let Err(reason) = parse_gpu_reacquire_answer(ans) {
+                    Self::record_reacquire_failure(reacquire_error, reason);
+                } else if let Some(after_reacquire) = on_after_reacquire {
+                    if let Err(reason) = after_reacquire() {
+                        Self::record_reacquire_failure(reacquire_error, reason);
+                    }
+                }
+            }
+            Err(_) => {
+                Self::record_reacquire_failure(
+                    reacquire_error,
+                    "gpu_reacquire IPC channel closed before engine acknowledged reacquire"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for IpcGpuReleasePermit {
+    fn drop(&mut self) {
+        let _ = self.ensure_device_ready();
+    }
 }
 
 impl ChildWaitPermit for IpcGpuReleasePermit {
@@ -158,55 +268,8 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         if let Some(err) = self.reacquire_error() {
             return Err(err);
         }
-        if active.waiters == 0 {
-            if let Some(ref before_release) = self.on_before_release {
-                if let Err(reason) = before_release() {
-                    return Err(AuthorError::ResourceExhausted(format!(
-                        "gpu_release pre-drain failed: {reason}"
-                    )));
-                }
-            }
-            let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-            let rx = self.demux.register(seq).ok_or_else(|| {
-                AuthorError::ResourceExhausted(
-                    "cannot suspend GPU parent for child wait: IPC demux closed".to_owned(),
-                )
-            })?;
-            if let Err(err) = self
-                .sink
-                .send_frame(&json!({ "event": "request", "seq": seq, "kind": "gpu_release" }))
-            {
-                self.demux.cancel_waiter(seq);
-                return Err(AuthorError::ResourceExhausted(format!(
-                    "gpu_release IPC send failed: {err}"
-                )));
-            }
-            let ans = rx.recv().map_err(|_| {
-                AuthorError::ResourceExhausted(
-                    "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
-                )
-            })?;
-            match parse_gpu_release_answer(ans) {
-                GpuReleaseResponse::NoGrantHeld => {
-                    active.grant_token = None;
-                }
-                GpuReleaseResponse::Released { grant_token } => {
-                    active.grant_token = Some(grant_token);
-                }
-                GpuReleaseResponse::Refused { reason } => {
-                    if reason.contains("multi-GPU")
-                        || reason.contains("unsupported")
-                        || reason.contains("not yet supported")
-                    {
-                        return Err(AuthorError::Unsupported {
-                            op: "gpu_release".into(),
-                            detail: reason,
-                        });
-                    }
-                    return Err(AuthorError::ResourceExhausted(reason));
-                }
-            }
-        }
+        self.release_locked(&mut active)?;
+        active.deferred_reacquire = false;
         active.waiters = active.waiters.saturating_add(1);
         drop(active);
 
@@ -219,52 +282,57 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         Ok(PermitReleaseGuard::new(move || {
             let mut g = active_arc.lock().unwrap_or_else(|e| e.into_inner());
             g.waiters = g.waiters.saturating_sub(1);
-            if g.waiters > 0 {
+            if g.waiters > 0 || g.deferred_reacquire {
                 return;
             }
             let Some(grant_token) = g.grant_token.take() else {
                 return;
             };
-            let rseq = request_seq.fetch_add(1, Ordering::Relaxed);
-            let Some(rx) = demux.register(rseq) else {
-                Self::record_reacquire_failure(
-                    &reacquire_error,
-                    "gpu_reacquire IPC demux closed".to_owned(),
-                );
-                return;
-            };
-            if let Err(err) = sink.send_frame(&json!({
-                "event": "request",
-                "seq": rseq,
-                "kind": "gpu_reacquire",
-                "grant_token": grant_token,
-            })) {
-                demux.cancel_waiter(rseq);
-                Self::record_reacquire_failure(
-                    &reacquire_error,
-                    format!("gpu_reacquire IPC send failed: {err}"),
-                );
-                return;
-            }
-            match rx.recv() {
-                Ok(ans) => {
-                    if let Err(reason) = parse_gpu_reacquire_answer(ans) {
-                        Self::record_reacquire_failure(&reacquire_error, reason);
-                    } else if let Some(ref after_reacquire) = on_after_reacquire {
-                        if let Err(reason) = after_reacquire() {
-                            Self::record_reacquire_failure(&reacquire_error, reason);
-                        }
-                    }
-                }
-                Err(_) => {
-                    Self::record_reacquire_failure(
-                        &reacquire_error,
-                        "gpu_reacquire IPC channel closed before engine acknowledged reacquire"
-                            .to_owned(),
+            Self::reacquire_token(
+                &sink,
+                &demux,
+                &request_seq,
+                &reacquire_error,
+                on_after_reacquire.as_ref(),
+                grant_token,
+            );
+        }))
+    }
+
+    fn suspend_until_device_access(&self) -> AuthorResult<()> {
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        self.release_locked(&mut active)?;
+        active.deferred_reacquire = true;
+        Ok(())
+    }
+
+    fn ensure_device_ready(&self) -> AuthorResult<()> {
+        {
+            let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if g.deferred_reacquire && g.waiters == 0 {
+                g.deferred_reacquire = false;
+                if let Some(grant_token) = g.grant_token.take() {
+                    Self::reacquire_token(
+                        &self.sink,
+                        &self.demux,
+                        &self.request_seq,
+                        &self.reacquire_error,
+                        self.on_after_reacquire.as_ref(),
+                        grant_token,
                     );
                 }
             }
-        }))
+        }
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn reacquire_error(&self) -> Option<AuthorError> {
@@ -1177,5 +1245,52 @@ mod tests {
             .expect("poisoned reacquire hook must latch error");
         assert!(matches!(poison, AuthorError::ResourceExhausted(ref m) if m.contains("poisoned")));
         assert!(permit.suspend_for_child_wait().is_err());
+    }
+
+    #[test]
+    fn ipc_gpu_release_permit_lazy_event_wait_allows_cancel_before_reacquire() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let release_count = Arc::new(AtomicUsize::new(0));
+        let reacquire_count = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&release_count);
+        let ac = Arc::clone(&reacquire_count);
+        let sink = MockSink::new(Arc::clone(&demux), move |frame| {
+            let s = frame["seq"].as_u64().unwrap();
+            match frame["kind"].as_str().unwrap() {
+                "gpu_release" => {
+                    rc.fetch_add(1, Ordering::AcqRel);
+                    let mut a = Answer::ok(s);
+                    a.state = "released".into();
+                    a.result = "gpu-grant-lazy".into();
+                    Some(a)
+                }
+                "gpu_reacquire" => {
+                    ac.fetch_add(1, Ordering::AcqRel);
+                    let mut a = Answer::ok(s);
+                    a.state = "reacquired".into();
+                    a.result = "gpu-grant-lazy".into();
+                    Some(a)
+                }
+                _ => None,
+            }
+        });
+        let permit = IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        // Repeated lazy event waits share ONE release and do NOT reacquire yet.
+        permit.suspend_until_device_access().unwrap();
+        permit.suspend_until_device_access().unwrap();
+        assert_eq!(release_count.load(Ordering::Acquire), 1);
+        assert_eq!(reacquire_count.load(Ordering::Acquire), 0);
+
+        // Next device access triggers exactly ONE reacquire.
+        permit.ensure_device_ready().unwrap();
+        assert_eq!(reacquire_count.load(Ordering::Acquire), 1);
+        // Subsequent ensure_device_ready() while already holding grant is a no-op.
+        permit.ensure_device_ready().unwrap();
+        assert_eq!(reacquire_count.load(Ordering::Acquire), 1);
     }
 }

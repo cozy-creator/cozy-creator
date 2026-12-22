@@ -5327,6 +5327,49 @@ impl Pool {
                     "evicted idle GPU resident state before standalone execution (released_permanent={released_perm})"
                 ));
             }
+            // Codex #5419 review item #3: if a permanent worker is parked on this GPU (so
+            // `evict_idle_for_grant` cannot evict its live state/resident weights), verify real
+            // physical free VRAM fits the child's required VRAM floor before spawning a doomed
+            // standalone worker; otherwise refuse cleanly at this safe point!
+            if let Some(gpu) = g.gang_gpus.first() {
+                if self.is_permanent_gpu_active(gpu) {
+                    let required_vram = if uses_custom_gpu {
+                        incoming_bytes
+                    } else {
+                        g.vram_budget_bytes
+                            .max(incoming_bytes.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES))
+                    };
+                    let overlays = self.scheduler.gpu_status_overlays();
+                    let shortfall = self.vram_shortfall_on_gpu(
+                        gpu,
+                        start,
+                        None,
+                        required_vram,
+                        &overlays,
+                    );
+                    if shortfall.is_some_and(|s| s > 0) {
+                        let free_str = overlays
+                            .get(gpu)
+                            .filter(|ov| ov.telemetry_reported)
+                            .map(|ov| ov.nvml_free_bytes)
+                            .or_else(|| {
+                                self.devices
+                                    .get(start)
+                                    .and_then(|d| d.memory.as_ref())
+                                    .and_then(|m| m.free())
+                            })
+                            .unwrap_or(0);
+                        drop(grant);
+                        return Err(io::Error::other(Refused {
+                            code: "insufficient_vram_while_parent_parked".into(),
+                            detail: format!(
+                                "GPU {gpu} has a parked parent holding live VRAM ({free_str} B free < {required_vram} B required; shortfall={} B)",
+                                shortfall.unwrap_or(0)
+                            ),
+                        }));
+                    }
+                }
+            }
         }
         let cancellation = Mutex::new(None::<Cancellation>);
         let stops = |cancel: Cancellation| {

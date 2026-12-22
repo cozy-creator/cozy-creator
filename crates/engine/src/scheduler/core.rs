@@ -691,12 +691,39 @@ impl Core {
         let mut v: Vec<(u32, PhysicalGpuId)> = self.gpus.iter().map(|(id, r)| (r.ordinal, id.clone())).collect();
         v.sort(); v.into_iter().map(|(_, id)| id).collect()
     }
+    /// Physical free VRAM genuinely available on a GPU whose permanent worker is parked inside a
+    /// parent `on_invoke`. Because the parked worker cannot service `release_constructions`
+    /// (`gpu_service.rs:2059`), NEVER add `r.reclaimable` to `nvml_free` while parked.
+    fn parked_gpu_free_vram(&self, gpu: &PhysicalGpuId) -> u64 {
+        let Some(r) = self.gpus.get(gpu) else {
+            return 0;
+        };
+        let free = match r.nvml_free {
+            Some(f) => f,
+            None => r
+                .total_vram
+                .saturating_sub(r.pinned.saturating_add(r.reclaimable)),
+        };
+        if r.total_vram > 0 {
+            free.min(r.total_vram)
+        } else {
+            free
+        }
+    }
+    fn avail_vram_for_gpu(&self, gpu: &PhysicalGpuId) -> u64 {
+        if self.has_suspended_parent_on_gpu(gpu) {
+            self.parked_gpu_free_vram(gpu)
+        } else {
+            self.gpus.get(gpu).map_or(0, GpuRecord::avail_vram)
+        }
+    }
     fn fitting_gpus(&self, spec: &JobSpec, idle_only: bool) -> Vec<PhysicalGpuId> {
         self.ordered_gpus().into_iter().filter(|g| {
             let r = &self.gpus[g];
             let idle = matches!(r.state, GpuState::Healthy { .. }) || matches!(r.state, GpuState::DrainingForGang { target_job } if target_job == spec.id);
-            let vram = r.total_vram >= spec.per_rank_vram_bytes && (!matches!(r.state, GpuState::Healthy { .. }) || r.avail_vram() >= spec.per_rank_vram_bytes);
-            if idle_only { r.registered && idle && vram && r.avail_vram() >= spec.per_rank_vram_bytes && !self.aborting_init_gpus.contains_key(g) } else { r.is_live() && vram }
+            let avail = self.avail_vram_for_gpu(g);
+            let vram = r.total_vram >= spec.per_rank_vram_bytes && (!matches!(r.state, GpuState::Healthy { .. }) || avail >= spec.per_rank_vram_bytes);
+            if idle_only { r.registered && idle && vram && avail >= spec.per_rank_vram_bytes && !self.aborting_init_gpus.contains_key(g) } else { r.is_live() && vram }
         }).collect()
     }
     fn gpu_score(&self, gpu: &PhysicalGpuId, spec: &JobSpec) -> (bool, bool, bool, i64) {
@@ -735,20 +762,56 @@ impl Core {
             }
         }
     }
-    /// Waiting for our own parked caller to join the child's gang cannot
-    /// progress. Count busy but otherwise capable ranks as possible so an
-    /// ordinary queue delay never triggers this refusal.
-    fn child_needs_parked_rank(&self, spec: &JobSpec) -> bool {
-        if spec.priority != JobPriority::Child
-            || !spec.caller_id.is_some_and(|id| self.is_parent_suspended(id)) {
-            return false;
+    /// Detect a child job that CANNOT make progress while its own parent is parked awaiting it:
+    /// 1. Multi-rank gang (`width >= 2`) requiring the parked parent's rank (Codex #5428).
+    /// 2. Single-rank child whose `per_rank_vram_bytes` exceeds the real physical free VRAM on
+    ///    the parked parent's GPU (`parked_gpu_free_vram`, never counting un-evictable
+    ///    `reclaimable`) when no other live GPU can fit it (Codex #5419 review item #3).
+    ///
+    /// Count busy but otherwise capable ranks as possible so an ordinary queue delay never
+    /// triggers this refusal.
+    fn child_blocked_by_parked_parent(&self, spec: &JobSpec) -> Option<String> {
+        if spec.priority != JobPriority::Child {
+            return None;
         }
+        let caller = spec.caller_id?;
+        let sp = self.parent_suspended.get(&caller)?;
         let widths = self.effective_widths(spec);
-        if widths.is_empty() || widths.contains(&1) { return false; }
-        let capable: Vec<_> = self.gpus.iter()
-            .filter(|(_, r)| !r.gpu_faulted && r.total_vram >= spec.per_rank_vram_bytes)
-            .map(|(gpu, _)| gpu.clone()).collect();
-        !widths.iter().any(|&w| self.find_best_gang_subset(w as usize, &capable, spec).is_some())
+        if widths.is_empty() {
+            return None;
+        }
+        if !widths.contains(&1) {
+            let capable: Vec<_> = self
+                .gpus
+                .iter()
+                .filter(|(_, r)| !r.gpu_faulted && r.total_vram >= spec.per_rank_vram_bytes)
+                .map(|(gpu, _)| gpu.clone())
+                .collect();
+            if !widths
+                .iter()
+                .any(|&w| self.find_best_gang_subset(w as usize, &capable, spec).is_some())
+            {
+                return Some("child gang requires a parked parent worker".into());
+            }
+            return None;
+        }
+        let other_gpu_capable = self.gpus.iter().any(|(gpu, r)| {
+            *gpu != sp.gpu
+                && !r.gpu_faulted
+                && r.total_vram >= spec.per_rank_vram_bytes
+                && (!self.has_suspended_parent_on_gpu(gpu)
+                    || self.parked_gpu_free_vram(gpu) >= spec.per_rank_vram_bytes)
+        });
+        if !other_gpu_capable {
+            let free = self.parked_gpu_free_vram(&sp.gpu);
+            if free < spec.per_rank_vram_bytes {
+                return Some(format!(
+                    "insufficient free VRAM on parked parent GPU {}: child requires {} B, only {} B free while parent holds live VRAM",
+                    sp.gpu, spec.per_rank_vram_bytes, free
+                ));
+            }
+        }
+        None
     }
 
     fn planned_width(&self, spec: &JobSpec, widths: &[u32]) -> u32 {
@@ -1119,8 +1182,8 @@ impl Core {
             while let Some(job_id) = self.next_candidate(at, &tried) {
                 let spec = self.queued[&job_id].spec.clone();
                 let Some(gang) = self.choose_immediate_placement(&spec) else {
-                    if self.child_needs_parked_rank(&spec) {
-                        self.abort_queued_job(at, job_id, "child gang requires a parked parent worker", cmds);
+                    if let Some(reason) = self.child_blocked_by_parked_parent(&spec) {
+                        self.abort_queued_job(at, job_id, reason, cmds);
                         continue;
                     }
                     if spec.priority == JobPriority::Interactive && self.effective_widths(&spec).contains(&1) {
@@ -2053,5 +2116,82 @@ mod tests {
         let reacq_ok = cc.apply(Tick(45), Event::ParentGpuReacquireRequested { job_id: JobId(30), grant_token: "tok-cc".into() });
         assert!(reacq_ok.iter().any(|cmd| matches!(cmd, Command::ParentGpuReacquired { job_id: JobId(30), .. })));
         assert!(matches!(cc.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(30), .. })));
+    }
+
+    #[test]
+    fn parked_parent_vram_headroom_refuses_oversized_child_and_admits_subsequent_job() {
+        // Codex #5419 item #3: 1 GPU (24 GiB). Parent holds live pinned VRAM leaving only 6 GiB
+        // free, PLUS 12 GiB marked reclaimable on the parked permanent worker (which cannot be
+        // evicted while parked!). A 10 GiB child MUST be refused at a safe point (never admitted
+        // onto 6 GiB free VRAM and never deadlocked!), a 4 GiB child fits and completes, and
+        // once the parent finishes and frees VRAM, a subsequent 10 GiB admission succeeds cleanly.
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 32);
+        assert_eq!(
+            dispatched(&c.apply(Tick(1), Event::SubmitJob(job(1, JobPriority::Normal, "parent", vec![1])))),
+            vec![JobId(1)]
+        );
+        // Report realistic post-reclaim residency: 6 GiB NVML free, 6 GiB pinned, 12 GiB reclaimable
+        // on the parked permanent worker (which cannot be evicted while parent is suspended!).
+        let _ = c.apply(
+            Tick(2),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 6 * GIB,
+                    varena_pinned_bytes: 6 * GIB,
+                    varena_reclaimable_bytes: 12 * GIB,
+                    ..GpuResidency::default()
+                },
+            },
+        );
+        let rel = c.apply(Tick(3), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t-vram".into() });
+        assert!(rel.iter().any(|cmd| matches!(cmd, Command::ParentGpuReleaseAck { ok: true, .. })));
+
+        // Oversized child (10 GiB > 6 GiB real free, even though 6 + 12 = 18 GiB!) is refused!
+        let mut big_child = job(2, JobPriority::Child, "big-child", vec![1]);
+        big_child.caller_id = Some(JobId(1));
+        big_child.per_rank_vram_bytes = 10 * GIB;
+        let big_cmds = c.apply(Tick(4), Event::SubmitJob(big_child));
+        assert!(
+            big_cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::FailJob { job_id: JobId(2), reason } if reason.contains("insufficient free VRAM")
+            )),
+            "oversized child must be refused cleanly, got {big_cmds:?}"
+        );
+        assert!(dispatched(&big_cmds).is_empty());
+
+        // Smaller child (4 GiB <= 6 GiB real free) fits and completes cleanly!
+        let mut small_child = job(3, JobPriority::Child, "small-child", vec![1]);
+        small_child.caller_id = Some(JobId(1));
+        small_child.per_rank_vram_bytes = 4 * GIB;
+        assert_eq!(dispatched(&c.apply(Tick(5), Event::SubmitJob(small_child))), vec![JobId(3)]);
+        let _ = c.apply(Tick(6), Event::JobFinished { job_id: JobId(3), ok: true, detail: String::new() });
+
+        // Parent reacquires and finishes, releasing its VRAM -> subsequent 10 GiB job succeeds!
+        let reacq = c.apply(Tick(7), Event::ParentGpuReacquireRequested { job_id: JobId(1), grant_token: "t-vram".into() });
+        assert!(reacq.iter().any(|cmd| matches!(cmd, Command::ParentGpuReacquired { job_id: JobId(1), .. })));
+        let _ = c.apply(Tick(8), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let _ = c.apply(
+            Tick(9),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 22 * GIB,
+                    varena_pinned_bytes: 0,
+                    varena_reclaimable_bytes: 0,
+                    ..GpuResidency::default()
+                },
+            },
+        );
+        let mut next_big = job(4, JobPriority::Normal, "next-10g", vec![1]);
+        next_big.per_rank_vram_bytes = 10 * GIB;
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(next_big))), vec![JobId(4)]);
     }
 }
