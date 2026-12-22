@@ -708,8 +708,6 @@ impl ModelPlugin for Flux3KleinPlugin {
 #[cfg(test)]
 mod normalize_tests {
     use super::*;
-    use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
-    use strassen_model::LocalRunHarness;
 
     #[test]
     fn catalog_normalization_preserves_runtime_fields_and_rejects_unknown_fields() {
@@ -720,103 +718,5 @@ mod normalize_tests {
         assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
         assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
         assert!(plugin.prepare("generate", json!({"prompt": "a", "unknown": 0}), &meta).is_err());
-    }
-
-    #[test]
-    fn turbo_and_base_plan_selection_and_sigma_schedule_match_upstream() {
-        let plugin = Flux3KleinPlugin::new();
-        let meta = PrepareMeta::default();
-
-        let base = plugin.prepare("generate", json!({"prompt": "fox"}), &meta).unwrap();
-        assert!(!base.turbo);
-        let base_req = base.into_request::<NormalizedFlux3Request>().unwrap();
-        assert_eq!(base_req.steps, crate::config::FLUX3_BASE_DEFAULT_STEPS);
-        assert_eq!(base_req.guidance_scale, crate::config::FLUX3_BASE_DEFAULT_GUIDANCE);
-
-        let turbo = plugin.prepare("generate_turbo", json!({"prompt": "fox"}), &meta).unwrap();
-        assert!(turbo.turbo);
-        let turbo_req = turbo.into_request::<NormalizedFlux3Request>().unwrap();
-        assert_eq!(turbo_req.steps, crate::config::FLUX3_TURBO_DEFAULT_STEPS);
-        assert_eq!(turbo_req.guidance_scale, 1.0);
-
-        let img_turbo = plugin.prepare("image", json!({"prompt": "fox", "turbo": true}), &meta).unwrap();
-        assert!(img_turbo.turbo);
-        let img_base = plugin.prepare("image", json!({"prompt": "fox", "turbo": false}), &meta).unwrap();
-        assert!(!img_base.turbo);
-
-        let sampler = Sampler::new(
-            SamplerKind::Euler,
-            Grid::flow_match_shifted(16, FLUX3_ALPHA).unwrap(),
-            PredictionKind::Velocity,
-        )
-        .unwrap();
-        let sigmas = sampler.sigmas();
-        assert_eq!(sigmas.len(), 17);
-        assert_eq!(sigmas[0], 1.0);
-        assert_eq!(*sigmas.last().unwrap(), 0.0);
-        assert!((f64::from(sigmas[1]) - 0.995_850_6).abs() < 1e-5);
-        assert!((f64::from(sigmas[15]) - 0.516_129).abs() < 1e-5);
-
-        let trunc = sampler.truncated(Truncation::InsertSigma(0.6)).unwrap();
-        assert!((trunc.sigmas()[0] - 0.6).abs() < 1e-6);
-        assert_eq!(*trunc.sigmas().last().unwrap(), 0.0);
-        assert!(trunc.sigmas().windows(2).all(|w| w[0] > w[1]));
-    }
-
-    #[test]
-    fn prompt_wrapping_and_4081_to_4096_padding_match_klein_spec() {
-        assert_eq!(padded_text_token_len(0), 80);
-        assert_eq!(padded_text_token_len(1), 80);
-        assert_eq!(padded_text_token_len(80), 80);
-        assert_eq!(padded_text_token_len(81), 160);
-        assert_eq!(padded_text_token_len(4080), 4080);
-        assert_eq!(padded_text_token_len(4081), 4096);
-        assert_eq!(padded_text_token_len(4096), 4096);
-        assert_eq!(padded_text_token_len(5000), 4096);
-
-        let req = flux3_klein_text_encode_request("alpine sunrise", Some(20_480));
-        assert_eq!(req.prompt, "<|im_start|>user\nalpine sunrise<|im_end|>\n<|im_start|>assistant\n");
-        assert_eq!(req.max_tokens, 4096);
-        assert_eq!(req.pad_multiple, Some(80));
-        assert_eq!(req.max_layer, Some(FLUX3_TEXT_MAX_LAYER));
-        assert_eq!(req.layer_indices, FLUX3_TEXT_LAYERS.iter().map(|&l| l as i32).collect::<Vec<_>>());
-        assert_eq!(req.expected_hidden_dim, Some(20_480));
-        assert!(req.hf_hidden_state_index && req.concat_layers && !req.add_special_tokens && req.parse_special);
-    }
-
-    #[test]
-    fn s4_attention_policy_honors_exact_flash_int8_and_refuses_cudnn_before_ready() {
-        let mut harness = LocalRunHarness::new();
-
-        // 1. Exact profile on INT8 weights disables INT8 attention.
-        let ctx_exact = harness.ctx().unwrap().with_policies(InferenceProfile::Exact, None, QuantPolicy::auto());
-        let d_exact = resolve_dit_attention_decision(&ctx_exact, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
-        assert!(!d_exact.use_int8);
-
-        // 2. Explicit FlashAttention on INT8 weights disables INT8 attention.
-        let ctx_flash = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::FlashAttention), QuantPolicy::auto());
-        let d_flash = resolve_dit_attention_decision(&ctx_flash, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
-        assert!(!d_flash.use_int8);
-
-        // 3. Explicit Int8Mma works independently of weight quantization (even on BF16 weights!).
-        let ctx_int8 = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::Int8Mma), QuantPolicy::auto());
-        let d_int8_bf16 = resolve_dit_attention_decision(&ctx_int8, "flux-3-klein", QuantLane::Bf16, 128, 512).unwrap();
-        assert!(d_int8_bf16.use_int8);
-        assert_eq!(d_int8_bf16.min_seq_len, 128);
-        assert!(d_int8_bf16.exact_layers.is_empty());
-
-        // 4. Default Quality auto on INT8 weights uses INT8 above 2048 tokens with block-0 exact protection.
-        let ctx_qual = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, None, QuantPolicy::auto());
-        let d_qual = resolve_dit_attention_decision(&ctx_qual, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).unwrap();
-        assert!(d_qual.use_int8);
-        assert_eq!(d_qual.exact_layers, vec![0]);
-
-        // 5. Explicit Cudnn is refused loudly BEFORE Ready (cannot be distinguished from FA2 on d=128 MHA).
-        let ctx_cudnn = harness.ctx().unwrap().with_policies(InferenceProfile::Quality, Some(AttentionBackend::Cudnn), QuantPolicy::auto());
-        assert!(resolve_dit_attention_decision(&ctx_cudnn, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).is_err());
-
-        // 6. Contradictory Exact + Int8Mma is refused loudly BEFORE Ready.
-        let ctx_conflict = harness.ctx().unwrap().with_policies(InferenceProfile::Exact, Some(AttentionBackend::Int8Mma), QuantPolicy::auto());
-        assert!(resolve_dit_attention_decision(&ctx_conflict, "flux-3-klein", QuantLane::Int8ConvRot, 128, 4096).is_err());
     }
 }

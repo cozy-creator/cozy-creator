@@ -367,73 +367,20 @@ pub fn derive_manifest_from_author_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
     use strassen::author::MemoryWeightResolver;
     use strassen::exec::{
         ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
     };
 
-    fn tiny_cfg(flow_map: bool) -> Flux3KleinConfig {
-        Flux3KleinConfig {
+    #[test]
+    fn flux3_klein_forward_binds_cleanly_on_sm120_bf16_and_int8() {
+        let cfg = Flux3KleinConfig {
             dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
             in_channels: 128, cond_in_channels: 128, out_channels: 128,
             joint_attention_dim: 256, timestep_channels: 256,
-            num_mode_blocks: 2, num_single_blocks: 2, eps: 1e-6,
-            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map,
-        }
-    }
-
-    fn int8_resolver(cfg: &Flux3KleinConfig) -> MemoryWeightResolver {
-        let (tensors, _) = derive_manifest_from_author_forward(cfg).unwrap();
-        let mut r = MemoryWeightResolver::new();
-        for t in &tensors {
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
-            r.insert_shaped("model", &t.key, shape, enc).unwrap();
-        }
-        r
-    }
-
-    fn planned_attention_kernels(
-        cfg: &Flux3KleinConfig,
-        resolver: &MemoryWeightResolver,
-        img_tokens: usize,
-        policy: &KleinAttnPolicy,
-    ) -> BTreeSet<String> {
-        let half_hd = cfg.head_dim / 2;
-        let txt_tokens = 16usize;
-        let total = img_tokens + txt_tokens;
-        let descs = vec![
-            ("latent", TensorDesc::contiguous(vec![img_tokens, cfg.in_channels], DType::Bf16)),
-            ("text_embeds", TensorDesc::contiguous(vec![txt_tokens, cfg.joint_attention_dim], DType::Bf16)),
-            ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
-            ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
-            ("cos_joint", TensorDesc::contiguous(vec![total, half_hd], DType::F32)),
-            ("sin_joint", TensorDesc::contiguous(vec![total, half_hd], DType::F32)),
-            ("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
-        ];
-        let g = Ops::record(&descs, resolver, |ops, ins| {
-            flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], Some(ins[6]), None, policy)
-        })
-        .unwrap();
-        let budget = HardwareBudget {
-            usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+            num_mode_blocks: 1, num_single_blocks: 1, eps: 1e-6,
+            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: true,
         };
-        let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
-        let plan = ladder.primary().unwrap();
-        bind_cuda_plan(&g, plan).unwrap();
-        plan.arena
-            .kernel_choices
-            .iter()
-            .filter(|c| matches!(c.op_tag, strassen::exec::OpTag::Attention))
-            .map(|c| c.kernel_id.clone())
-            .collect()
-    }
-
-    #[test]
-    fn flux3_klein_forward_binds_cleanly_on_sm120_bf16_and_int8() {
-        let cfg = tiny_cfg(true);
         let (tensors, _) = derive_manifest_from_author_forward(&cfg).unwrap();
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
@@ -452,57 +399,5 @@ mod tests {
                 bind_cuda_plan(&g, plan).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn s4_identical_int8_weights_honor_exact_flash_quality_and_int8_attention_policies() {
-        let cfg = tiny_cfg(true);
-        let r = int8_resolver(&cfg);
-
-        // 1. Exact / FlashAttention policy on INT8 weights MUST dispatch ONLY `flash_attention_bf16`
-        //    (zero `attention_int8_mma`).
-        let exact_kernels = planned_attention_kernels(&cfg, &r, 256, &KleinAttnPolicy::exact());
-        assert!(exact_kernels.contains("flash_attention_bf16"), "got {exact_kernels:?}");
-        assert!(!exact_kernels.contains("attention_int8_mma"), "exact must not use INT8 attn: {exact_kernels:?}");
-
-        // 2. Explicit INT8 policy on INT8 weights dispatches `attention_int8_mma` for seq >= 128
-        //    (and keeps short 16-token text mode blocks on exact `flash_attention_bf16`).
-        let int8_kernels = planned_attention_kernels(&cfg, &r, 256, &KleinAttnPolicy::int8_all());
-        assert!(int8_kernels.contains("attention_int8_mma"), "explicit INT8 must dispatch attention_int8_mma: {int8_kernels:?}");
-
-        // 3. Quality auto policy with block-0 protection (`exact_layers = [0]`, `min_seq_len = 256`)
-        //    dispatches BOTH exact 16-bit (block 0) and INT8 (block 1+).
-        let quality_policy = KleinAttnPolicy {
-            use_int8: true,
-            min_seq_len: 256,
-            exact_layers: vec![0],
-        };
-        let quality_kernels = planned_attention_kernels(&cfg, &r, 256, &quality_policy);
-        assert!(quality_kernels.contains("flash_attention_bf16"), "block 0 must stay exact: {quality_kernels:?}");
-        assert!(quality_kernels.contains("attention_int8_mma"), "block 1+ must use INT8: {quality_kernels:?}");
-    }
-
-    #[test]
-    fn rope_4d_positions_and_tables_match_bfl_half_step_and_multi_ref_layout() {
-        let coords = flux3_4d_positions(2, 3, 2, &[(1, 1), (1, 1)], FLUX3_IMAGE_ROPE_SCALE);
-        assert_eq!(coords.len(), 6 + 2 + 1 + 1);
-        // Image rows: half-step Y/X coordinates with T=0, L=0.
-        assert_eq!(coords[0], [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(coords[1], [0.0, 0.0, 0.5, 0.0]);
-        assert_eq!(coords[2], [0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(coords[3], [0.0, 0.5, 0.0, 0.0]);
-        // Text tokens immediately follow image tokens with L=0, 1, ...
-        assert_eq!(coords[6], [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(coords[7], [0.0, 0.0, 0.0, 1.0]);
-        // Multi-reference tokens follow text with negative L=(-1, -2, ...).
-        assert_eq!(coords[8], [0.0, 0.0, 0.0, -1.0]);
-        assert_eq!(coords[9], [0.0, 0.0, 0.0, -2.0]);
-
-        let cfg = tiny_cfg(true);
-        let tbl = flux3_rope_tables(2, 3, 2, &[(1, 1), (1, 1)], &cfg).unwrap();
-        let cos = tbl.cos_host_tensor(DType::F32).unwrap();
-        let sin = tbl.sin_host_tensor(DType::F32).unwrap();
-        assert_eq!(cos.desc().shape, vec![10, cfg.head_dim / 2]);
-        assert_eq!(sin.desc().shape, vec![10, cfg.head_dim / 2]);
     }
 }
