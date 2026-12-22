@@ -37,7 +37,9 @@ pub use author::{
 };
 pub use exec::{
     CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
-    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing,
+    PlanLadder, ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue,
+    StagePrefetchReport,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

@@ -9,6 +9,7 @@
 pub mod check;
 pub mod cuda_backend;
 mod cuda_bind;
+pub mod dma_stage;
 pub mod executor;
 pub mod graph;
 pub mod kernels;
@@ -17,6 +18,12 @@ pub mod planner;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{
     CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
+};
+pub use dma_stage::{
+    DEFAULT_PINNED_DMA_SLOT_BYTES, DEFAULT_PREFETCH_VRAM_RESERVE_BYTES, DmaUploadKind,
+    DmaUploadOutcome, DmaUploadTelemetry, HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES,
+    PINNED_DMA_RING_SLOTS, PinnedDmaConfig, PinnedDmaRing, PrefetchStepOutcome, StagePrefetchItem,
+    StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
