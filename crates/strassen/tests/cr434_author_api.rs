@@ -1579,7 +1579,8 @@ fn ops_slot_with_applies_only_requested_adapter_subset() {
                 .compute(&x, |ops, v| {
                     let full = ops.slot("dit")?.linear("proj", v, 1)?;
                     let sub = ops.slot_with("dit", &set_only_a)?.linear("proj", v, 1)?;
-                    ops.sub(full, sub)
+                    let neg_sub = ops.scale(sub, -1.0)?;
+                    ops.add(full, neg_sub)
                 })
                 .await?;
 
@@ -2135,8 +2136,10 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
                 let v = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
-                req.sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
-                    .await
+                let _y = req
+                    .sample(x, &sampler, &v, |_ops, _cur, _st, vv| Ok(vv))
+                    .await?;
+                Ok::<(), AuthorError>(())
             })
         })
         .unwrap_err();
@@ -2742,7 +2745,8 @@ fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
         let err = with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[1.0, 2.0], [1, 2])?).await?;
-                req.compute(&x, |ops, xv| ops.scale(xv, 2.0)).await
+                let _y = req.compute(&x, |ops, xv| ops.scale(xv, 2.0)).await?;
+                Ok::<(), AuthorError>(())
             })
         })
         .expect_err("poisoned GPU reacquire permit must refuse subsequent compute");

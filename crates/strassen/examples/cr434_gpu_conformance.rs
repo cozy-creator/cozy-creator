@@ -318,7 +318,7 @@ impl CompileTracker {
         if self.ready_entered {
             self.compiles_after_ready = self.compiles_after_ready.saturating_add(1);
         }
-        compile_plan_for(graph, backend, budget)
+        Ok(compile_plan_for(graph, backend, budget)?)
     }
 
     fn compiles_after_ready(&self) -> u64 {
@@ -2629,12 +2629,12 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     }
     let sh_prec = PrecisionReq::exact_dense()
         .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16));
-    let mut sh_attn = Attn::new(1, 1, sh_hd);
-    sh_attn.approx = Approx::MayApproximate {
-        protect_layers: false,
-        protect_steps: false,
-    };
     let g_sh = Ops::record(&sh_inputs, &MemoryWeightResolver::new(), |ops, ins| {
+        let mut sh_attn = Attn::new(1, 1, sh_hd);
+        sh_attn.approx = Approx::MayApproximate {
+            protect_layers: false,
+            protect_steps: false,
+        };
         ops.with_precision(sh_prec)
             .attention(ins[0], &[(ins[1], ins[2])], &sh_attn)
     })
