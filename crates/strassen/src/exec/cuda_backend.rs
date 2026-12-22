@@ -2989,7 +2989,10 @@ impl LiveExecBackend {
                                 let chosen_ws = state
                                     .quant_act_scratch
                                     .as_ref()
-                                    .filter(|b| b.bytes() as u64 >= need)
+                                    .filter(|b| {
+                                        uses_dedicated_quant_scratch(kernel_id)
+                                            && b.bytes() as u64 >= need
+                                    })
                                     .map(|b| (b.ptr(), b.bytes() as u64))
                                     .or_else(|| {
                                         workspace_slice
@@ -7087,10 +7090,7 @@ impl LiveExecBackend {
                     kernel_id,
                     ..
                 } = op
-                    && matches!(
-                        kernel_id.as_str(),
-                        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8"
-                    )
+                    && uses_dedicated_quant_scratch(kernel_id)
                     && let Some(node) = graph.node(*node_id)
                     && let OpKind::Linear { in_features, .. } = &node.op
                     && let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
@@ -7106,7 +7106,7 @@ impl LiveExecBackend {
             0
         };
         let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let need_quant_realloc = if plan.residency_mode != ResidencyMode::FullResident {
+        let need_quant_realloc = if required_quant_scratch == 0 {
             cur_quant_scratch > 0
         } else {
             cur_quant_scratch < required_quant_scratch
@@ -7727,7 +7727,7 @@ impl LiveExecBackend {
                     } else {
                         None
                     };
-                    let scratch_ws = if uses_act_quant {
+                    let scratch_ws = if uses_dedicated_quant_scratch(kernel_id) {
                         act_quant_layout(rows, *in_features).and_then(|(_, need)| {
                             state
                                 .quant_act_scratch
@@ -13595,6 +13595,13 @@ fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
         .checked_mul(k as u64)?
         .checked_next_multiple_of(QUANT_PART_ALIGN)?;
     Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
+}
+
+/// Ada cuBLASLt FP8 already reserves both the activation and the F32 result
+/// in the arena. Only the legacy lanes may borrow a separate quant buffer.
+#[cfg(feature = "cuda")]
+fn uses_dedicated_quant_scratch(kernel_id: &str) -> bool {
+    matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma")
 }
 
 /// Workspace layout for Ada `sm_89` native `cublaslt_matmul_fp8`:
