@@ -761,6 +761,10 @@ pub struct Video {
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     byte_grant: Option<String>,
+    /// Optional explicit per-frame timestamps in microseconds (`len == frame_count` when present),
+    /// preserving real clip timing when frames were pre-sampled (`cr-445`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frame_times_us: Vec<u64>,
 }
 
 impl Video {
@@ -801,7 +805,45 @@ impl Video {
             content_digest,
             byte_len,
             byte_grant,
+            frame_times_us: Vec::new(),
         })
+    }
+
+    /// Attach explicit per-frame timestamps in seconds (must be empty or match `frame_count`).
+    pub fn with_frame_times_secs(mut self, times_secs: &[f64]) -> AuthorResult<Self> {
+        if !times_secs.is_empty() && times_secs.len() != self.frame_count as usize {
+            return Err(AuthorError::InvalidOp {
+                op: "Video::with_frame_times_secs".into(),
+                detail: format!(
+                    "frame_times len {} != frame_count {}",
+                    times_secs.len(),
+                    self.frame_count
+                ),
+            });
+        }
+        let mut us = Vec::with_capacity(times_secs.len());
+        for (i, &t) in times_secs.iter().enumerate() {
+            if !t.is_finite() || t < 0.0 {
+                return Err(AuthorError::InvalidOp {
+                    op: "Video::with_frame_times_secs".into(),
+                    detail: format!("non-finite or negative frame_times[{i}]={t}"),
+                });
+            }
+            us.push((t * 1_000_000.0).round() as u64);
+        }
+        if let Some(&last_us) = us.last() {
+            self.duration_ms = self.duration_ms.max(last_us / 1000);
+        }
+        self.frame_times_us = us;
+        Ok(self)
+    }
+
+    /// Explicit per-frame timestamps in seconds when attached (empty for uniform `fps` clips).
+    pub fn frame_times_secs(&self) -> Vec<f64> {
+        self.frame_times_us
+            .iter()
+            .map(|&us| (us as f64) * 1e-6)
+            .collect()
     }
 
     #[inline]
@@ -2825,11 +2867,49 @@ impl ArtifactStore {
         frames: Vec<HostTensor>,
         audio: Option<Audio>,
     ) -> AuthorResult<Video> {
+        self.register_video_with_timestamps(spec, frames, &[], audio)
+    }
+
+    /// Register streamed video frames + explicit per-frame timestamps (seconds) + optional audio
+    /// as a disk-spooled immutable [`Video`] artifact (`cr-445`), folding timestamps into the
+    /// content digest so clips with different timing never collide in multimodal prefix caches.
+    pub fn register_video_with_timestamps(
+        &mut self,
+        spec: &VideoSpec,
+        frames: Vec<HostTensor>,
+        frame_times_secs: &[f64],
+        audio: Option<Audio>,
+    ) -> AuthorResult<Video> {
+        if !frame_times_secs.is_empty() && frame_times_secs.len() != frames.len() {
+            return Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::register_video_with_timestamps".into(),
+                detail: format!(
+                    "frame_times len {} != frames len {}",
+                    frame_times_secs.len(),
+                    frames.len()
+                ),
+            });
+        }
+        let mut frame_times_us = Vec::with_capacity(frame_times_secs.len());
+        for (i, &t) in frame_times_secs.iter().enumerate() {
+            if !t.is_finite() || t < 0.0 {
+                return Err(AuthorError::InvalidOp {
+                    op: "ArtifactStore::register_video_with_timestamps".into(),
+                    detail: format!("non-finite or negative frame_times[{i}]={t}"),
+                });
+            }
+            frame_times_us.push((t * 1_000_000.0).round() as u64);
+        }
         let (path, mut file) = VideoSpool::create_empty_file()?;
         let mut h = Sha256::new();
         h.update(spec.media_type.as_bytes());
         h.update(&spec.width.to_le_bytes());
         h.update(&spec.height.to_le_bytes());
+        h.update(&spec.fps.num.to_le_bytes());
+        h.update(&spec.fps.den.to_le_bytes());
+        for &us in &frame_times_us {
+            h.update(&us.to_le_bytes());
+        }
         let mut entries = Vec::with_capacity(frames.len());
         let mut offset = 0u64;
         for f in &frames {
@@ -2860,7 +2940,12 @@ impl ArtifactStore {
             entries,
             total_bytes: offset,
         };
-        self.register_video_spool(spec, spool, digest, audio)
+        let video = self.register_video_spool(spec, spool, digest, audio)?;
+        if frame_times_secs.is_empty() {
+            Ok(video)
+        } else {
+            video.with_frame_times_secs(frame_times_secs)
+        }
     }
 
     /// Register a waveform [`HostTensor`] as an immutable [`Audio`] artifact.

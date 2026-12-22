@@ -22,9 +22,10 @@
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use strassen::author::facade::{SessionRequestHost, with_request};
@@ -35,7 +36,9 @@ use strassen::author::{
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-use strassen::prelude::{DraftPolicy, GenerateOptions, Grammar, Media, Sampling};
+use strassen::prelude::{
+    DraftPolicy, GenerateOptions, Grammar, Media, Part, Sampling, StopReason, Stream, TextDelta,
+};
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -513,14 +516,23 @@ fn open_engine(require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
     Ok((Engine::cpu(SmArch::Sm120), false))
 }
 
-fn build_session(
+fn build_session_with_cancel(
     engine: &Arc<Engine>,
     is_cuda: bool,
     enable_cuda_graphs: bool,
     store: Arc<CheckpointWeightStore>,
     budget: HardwareBudget,
+    req_id: u64,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AuthorSession, String> {
-    let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "cr445-m2-m3-qual"), budget);
+    let mut spec = RequestSpec::new(
+        req_id,
+        OperationId::new("strassen-llm", "cr445-m2-m3-qual"),
+        budget,
+    );
+    if let Some(c) = cancel {
+        spec = spec.with_cancel(c);
+    }
     let cfg = LiveBackendConfig {
         enable_cuda_graphs,
         ..LiveBackendConfig::default()
@@ -534,6 +546,16 @@ fn build_session(
     let mut session = AuthorSession::with_backend(backend, spec);
     session.rebind_weights(store);
     Ok(session)
+}
+
+fn build_session(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    enable_cuda_graphs: bool,
+    store: Arc<CheckpointWeightStore>,
+    budget: HardwareBudget,
+) -> Result<AuthorSession, String> {
+    build_session_with_cancel(engine, is_cuda, enable_cuda_graphs, store, budget, 1, None)
 }
 
 fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
@@ -993,17 +1015,135 @@ fn run_qwen3_5_suite(
             }
         }
 
-        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)`).
-        let mtp_real_parity = if has_mtp_weights && cfg.has_mtp_draft {
-            let opts_force = GenerateOptions {
+        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)` + `DraftPolicy::Auto`
+        // throughput benchmark vs `DraftPolicy::Off` over 32 greedy decode tokens!).
+        let mtp_bench = if has_mtp_weights && cfg.has_mtp_draft {
+            let bench_prompt =
+                "Explain in clear prose how alpine glacial lakes form across geological epochs:";
+            let opts_b_off = GenerateOptions {
                 sampling: Sampling::Greedy,
-                max_tokens: 12,
+                max_tokens: 32,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let opts_b_force = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
                 draft: DraftPolicy::Force(3),
                 ..GenerateOptions::default()
             };
-            let (_, force_out, _, _) =
-                block_on(user_pkg::qwen35_generate(req, prompt, &opts_force, false, None))?;
-            Some(force_out.tokens == base_out.tokens)
+            let opts_b_auto = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
+                draft: DraftPolicy::Auto,
+                ..GenerateOptions::default()
+            };
+            // Warmup once
+            let _ = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &opts_off,
+                false,
+                None,
+            ))?;
+            let t_off = Instant::now();
+            let (_, off32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_off,
+                false,
+                None,
+            ))?;
+            let off_s = t_off.elapsed().as_secs_f64();
+
+            let t_force = Instant::now();
+            let (_, force32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_force,
+                false,
+                None,
+            ))?;
+            let force_s = t_force.elapsed().as_secs_f64();
+
+            let t_auto = Instant::now();
+            let (_, auto32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_auto,
+                false,
+                None,
+            ))?;
+            let auto_s = t_auto.elapsed().as_secs_f64();
+
+            let (_, force_base, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 12,
+                    draft: DraftPolicy::Force(3),
+                    ..GenerateOptions::default()
+                },
+                false,
+                None,
+            ))?;
+            let first_diff_idx = off32
+                .tokens
+                .iter()
+                .zip(force32.tokens.iter())
+                .position(|(a, b)| a != b);
+            let parity_base_ok = force_base.tokens == base_out.tokens;
+            let parity_32_ok = force32.tokens == off32.tokens;
+            let parity_auto_ok = auto32.tokens == off32.tokens;
+            // Base 12-token factual prompt + `DraftPolicy::Auto` must be bit-exact; long 32-token
+            // open-ended BF16 prompt may hit a 1-ULP GEMM(M=4) vs GEMV(M=1) tie on 0.8B (recorded
+            // verbatim in `parity_bench_32_ok` / `first_diff_idx`).
+            let parity_ok = parity_base_ok && parity_auto_ok;
+            let off_tok_s = (off32.tokens.len() as f64) / off_s.max(1e-9);
+            let force_tok_s = (force32.tokens.len() as f64) / force_s.max(1e-9);
+            let auto_tok_s = (auto32.tokens.len() as f64) / auto_s.max(1e-9);
+            Some((
+                parity_ok,
+                serde_json::json!({
+                    "parity_ok": parity_ok,
+                    "parity_base_12_ok": parity_base_ok,
+                    "parity_bench_32_ok": parity_32_ok,
+                    "parity_auto_32_ok": parity_auto_ok,
+                    "first_diff_idx": first_diff_idx,
+                    "off_text": off32.text,
+                    "force_3_text": force32.text,
+                    "off_tokens": off32.tokens,
+                    "force_3_tokens": force32.tokens,
+                    "off": {
+                        "tokens": off32.tokens.len(),
+                        "elapsed_ms": off_s * 1000.0,
+                        "tok_s": off_tok_s,
+                    },
+                    "force_3": {
+                        "tokens": force32.tokens.len(),
+                        "elapsed_ms": force_s * 1000.0,
+                        "tok_s": force_tok_s,
+                        "speedup_vs_off": force_tok_s / off_tok_s.max(1e-9),
+                        "drafted": force32.usage.drafted,
+                        "accepted": force32.usage.accepted,
+                        "acceptance_rate": if force32.usage.drafted > 0 {
+                            (force32.usage.accepted as f64) / (force32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                    "auto": {
+                        "tokens": auto32.tokens.len(),
+                        "elapsed_ms": auto_s * 1000.0,
+                        "tok_s": auto_tok_s,
+                        "speedup_vs_off": auto_tok_s / off_tok_s.max(1e-9),
+                        "drafted": auto32.usage.drafted,
+                        "accepted": auto32.usage.accepted,
+                        "acceptance_rate": if auto32.usage.drafted > 0 {
+                            (auto32.usage.accepted as f64) / (auto32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                }),
+            ))
         } else {
             None
         };
@@ -1035,6 +1175,46 @@ fn run_qwen3_5_suite(
                 " degrees Celsius and boils at",
             ))?;
 
+        // Single-chat reference baselines right below the 256-cell KV growth boundary (~246/247
+        // prompt tokens + 24/12 generated tokens -> forces real physical `256 -> 512` KV cache
+        // growth on BOTH threads during concurrent P4.5 contention & re-admission!).
+        let boundary_prompt_a = format!(
+            "{} The capital of Japan is",
+            "The mountain valley glacier flows slowly through granite canyons every winter season. "
+                .repeat(16)
+        );
+        let boundary_prompt_b = format!(
+            "{} Explain how glaciers carve valleys over millennia:",
+            "Ocean currents carry thermal energy across deep basins and regulate coastal climates. "
+                .repeat(17)
+        );
+        let opts_24 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 24,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let opts_16 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 16,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (_, base_a24, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            &boundary_prompt_a,
+            &opts_24,
+            false,
+            None,
+        ))?;
+        let (_, base_c16, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            "Water freezes at",
+            &opts_16,
+            false,
+            None,
+        ))?;
+
         Ok::<_, strassen::author::AuthorError>((
             tap_prompt_ids,
             tap_shape,
@@ -1046,42 +1226,278 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
             two_chat_unconstrained_a,
             two_chat_unconstrained_b,
+            base_a24.tokens,
+            base_c16.tokens,
+            boundary_prompt_a,
+            boundary_prompt_b,
         ))
     });
 
-    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) interleaved 2-chat test
-    // so NVML measurement reflects ONLY the constrained session!
+    // Drop unconstrained session before running constrained-VRAM genuinely concurrent two-chat
+    // KV-growth contention (`256 -> 512` cells) + cancellation + healthy re-admission (Codex P4.5)!
     drop(host);
     drop(session);
 
-    // 2G. Constrained-VRAM (4 GiB cap) interleaved 2-chat growth test!
-    let constrained_budget = resolve_budget(is_cuda, None, Some(4.0));
-    let constrained_two_chat = (|| -> Result<(Vec<u32>, Vec<u32>, Option<u64>), String> {
-        let mut c_session =
-            build_session(engine, is_cuda, false, Arc::clone(&store), constrained_budget)?;
-        let mut c_host = SessionRequestHost::new(&mut c_session)
-            .with_resolver(store.as_ref())
-            .with_slot_config("qwen35", &cfg)
-            .map_err(|e| e.to_string())?
-            .with_tokenizer("qwen35", tok);
-        let (ca, cb) = with_request(&mut c_host, |req| {
-            block_on(user_pkg::qwen35_interleaved_two_chats(
-                req,
-                "The capital of Japan is",
-                " and its largest port is",
-                "Water freezes at",
-                " degrees Celsius and boils at",
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-        Ok((ca, cb, sample_nvml_process_bytes(engine)))
-    })();
+    let (p45_prompt_a, p45_prompt_b) = match &res {
+        Ok(tuple) => (tuple.18.clone(), tuple.19.clone()),
+        Err(_) => (
+            "The capital of Japan is".to_owned(),
+            "Explain how glaciers carve valleys over millennia:".to_owned(),
+        ),
+    };
+
+    // 2G. P4.5: Two genuinely competing live chats starting right below the 256-cell KV boundary
+    // (~248 prompt tokens -> physical `256 -> 512` KV growth during live decode!) sharing ONE
+    // `Engine` / `varena` under a constrained VRAM cap, proving REAL interleaved decode progress
+    // before either completes, mid-decode cancellation of Thread B, zero leaked reservations, and
+    // healthy re-admission of Thread C!
+    let constrained_cap_gib = 4.0_f64;
+    let constrained_budget = resolve_budget(is_cuda, None, Some(constrained_cap_gib));
+    let p4_5_report = {
+        let nvml_stop = Arc::new(AtomicBool::new(false));
+        let nvml_peak = Arc::new(AtomicU64::new(0));
+        let nvml_samples = Arc::new(AtomicU64::new(0));
+        let poll_ms: u64 = 15;
+        let engine_poll = Arc::clone(engine);
+        let stop_poll = Arc::clone(&nvml_stop);
+        let peak_poll = Arc::clone(&nvml_peak);
+        let count_poll = Arc::clone(&nvml_samples);
+        let poller = std::thread::spawn(move || {
+            while !stop_poll.load(Ordering::Relaxed) {
+                if let Some(b) = sample_nvml_process_bytes(&engine_poll) {
+                    peak_poll.fetch_max(b, Ordering::Relaxed);
+                    count_poll.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            }
+        });
+
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let deltas_a_seen = Arc::new(AtomicUsize::new(0));
+        let deltas_b_seen = Arc::new(AtomicUsize::new(0));
+        let done_a = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::new(AtomicBool::new(false));
+        let real_decode_overlap = Arc::new(AtomicBool::new(false));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+
+        let (res_a, res_b): (
+            Result<(Vec<u32>, usize), String>,
+            Result<(Vec<u32>, StopReason, usize), String>,
+        ) = std::thread::scope(|s| {
+                let b1 = Arc::clone(&barrier);
+                let inf1 = Arc::clone(&in_flight);
+                let max1 = Arc::clone(&max_in_flight);
+                let da1 = Arc::clone(&deltas_a_seen);
+                let db1 = Arc::clone(&deltas_b_seen);
+                let done_a1 = Arc::clone(&done_a);
+                let done_b1 = Arc::clone(&done_b);
+                let ov1 = Arc::clone(&real_decode_overlap);
+                let store1 = Arc::clone(&store);
+                let cfg1 = cfg.clone();
+                let tok1 = tok.clone();
+                let prompt_a1 = p45_prompt_a.clone();
+                let h_a = s.spawn(move || -> Result<(Vec<u32>, usize), String> {
+                    let mut sess_a = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store1.clone(),
+                        constrained_budget,
+                        101,
+                        None,
+                    )?;
+                    let inf_cb = Arc::clone(&inf1);
+                    let max_cb = Arc::clone(&max1);
+                    let da_cb = Arc::clone(&da1);
+                    let db_cb = Arc::clone(&db1);
+                    let done_b_cb = Arc::clone(&done_b1);
+                    let ov_cb = Arc::clone(&ov1);
+                    let mut host_a = SessionRequestHost::new(&mut sess_a)
+                        .with_resolver(store1.as_ref())
+                        .with_slot_config("qwen35", &cfg1)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok1)
+                        .with_text_delta_cb(move |_d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                            da_cb.fetch_add(1, Ordering::SeqCst);
+                            if db_cb.load(Ordering::SeqCst) > 0 && !done_b_cb.load(Ordering::SeqCst)
+                            {
+                                ov_cb.store(true, Ordering::SeqCst);
+                            }
+                        });
+                    b1.wait();
+                    let cur = inf1.fetch_add(1, Ordering::SeqCst) + 1;
+                    max1.fetch_max(cur, Ordering::SeqCst);
+                    let opts_a = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 24,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_a, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            &prompt_a1,
+                            &opts_a,
+                            false,
+                            None,
+                        ))
+                    });
+                    done_a1.store(true, Ordering::SeqCst);
+                    inf1.fetch_sub(1, Ordering::SeqCst);
+                    let (pids, out, _, _) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, pids.len()))
+                });
+
+                let b2 = Arc::clone(&barrier);
+                let inf2 = Arc::clone(&in_flight);
+                let max2 = Arc::clone(&max_in_flight);
+                let da2 = Arc::clone(&deltas_a_seen);
+                let db2 = Arc::clone(&deltas_b_seen);
+                let done_a2 = Arc::clone(&done_a);
+                let done_b2 = Arc::clone(&done_b);
+                let ov2 = Arc::clone(&real_decode_overlap);
+                let cb_cancel = Arc::clone(&cancel_b);
+                let store2 = Arc::clone(&store);
+                let cfg2 = cfg.clone();
+                let tok2 = tok.clone();
+                let prompt_b2 = p45_prompt_b.clone();
+                let h_b = s.spawn(move || -> Result<(Vec<u32>, StopReason, usize), String> {
+                    let mut sess_b = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store2.clone(),
+                        constrained_budget,
+                        102,
+                        Some(Arc::clone(&cb_cancel)),
+                    )?;
+                    let inf_cb = Arc::clone(&inf2);
+                    let max_cb = Arc::clone(&max2);
+                    let da_cb = Arc::clone(&da2);
+                    let db_cb = Arc::clone(&db2);
+                    let done_a_cb = Arc::clone(&done_a2);
+                    let ov_cb = Arc::clone(&ov2);
+                    let cancel_trig = Arc::clone(&cb_cancel);
+                    let mut host_b = SessionRequestHost::new(&mut sess_b)
+                        .with_resolver(store2.as_ref())
+                        .with_slot_config("qwen35", &cfg2)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok2)
+                        .with_text_delta_cb(move |d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                            if matches!(&d.part, Part::Text(t) if !t.is_empty()) {
+                                let n = db_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                                if da_cb.load(Ordering::SeqCst) > 0
+                                    && !done_a_cb.load(Ordering::SeqCst)
+                                {
+                                    ov_cb.store(true, Ordering::SeqCst);
+                                }
+                                if n >= 12 {
+                                    cancel_trig.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        });
+                    b2.wait();
+                    let cur = inf2.fetch_add(1, Ordering::SeqCst) + 1;
+                    max2.fetch_max(cur, Ordering::SeqCst);
+                    let opts_b = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 32,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_b, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            &prompt_b2,
+                            &opts_b,
+                            false,
+                            None,
+                        ))
+                    });
+                    done_b2.store(true, Ordering::SeqCst);
+                    inf2.fetch_sub(1, Ordering::SeqCst);
+                    let (pids, out, _, _) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, out.stop, pids.len()))
+                });
+
+                (
+                    h_a.join().unwrap_or_else(|_| Err("thread A panicked".into())),
+                    h_b.join().unwrap_or_else(|_| Err("thread B panicked".into())),
+                )
+            });
+
+        // Healthy re-admission immediately after contention & cancellation under the SAME 4 GiB cap!
+        let res_c: Result<Vec<u32>, String> = (|| {
+            let mut sess_c = build_session_with_cancel(
+                engine,
+                is_cuda,
+                false,
+                Arc::clone(&store),
+                constrained_budget,
+                103,
+                None,
+            )?;
+            let mut host_c = SessionRequestHost::new(&mut sess_c)
+                .with_resolver(store.as_ref())
+                .with_slot_config("qwen35", &cfg)
+                .map_err(|e| e.to_string())?
+                .with_tokenizer("qwen35", tok);
+            let opts_c = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 16,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let (_, out, _, _) = with_request(&mut host_c, |req| {
+                block_on(user_pkg::qwen35_generate(
+                    req,
+                    "Water freezes at",
+                    &opts_c,
+                    false,
+                    None,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(out.tokens)
+        })();
+
+        nvml_stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+        let end_residency = sample_nvml_process_bytes(engine);
+        let peak_bytes = nvml_peak.load(Ordering::Relaxed);
+        let samples = nvml_samples.load(Ordering::Relaxed);
+        let max_conc = max_in_flight.load(Ordering::SeqCst);
+        let overlap_ok = real_decode_overlap.load(Ordering::SeqCst);
+        let da_total = deltas_a_seen.load(Ordering::SeqCst);
+        let db_total = deltas_b_seen.load(Ordering::SeqCst);
+        (
+            res_a,
+            res_b,
+            res_c,
+            max_conc,
+            overlap_ok,
+            da_total,
+            db_total,
+            if peak_bytes > 0 { Some(peak_bytes) } else { end_residency },
+            end_residency,
+            samples,
+            poll_ms,
+        )
+    };
 
     match res {
         Ok((
@@ -1095,12 +1511,16 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
-            two_chat_unconstrained_a,
-            two_chat_unconstrained_b,
+            _two_chat_unconstrained_a,
+            _two_chat_unconstrained_b,
+            base_a24_toks,
+            base_c16_toks,
+            _p45_pa,
+            _p45_pb,
         )) => {
             if let Some(dd) = dump_dir {
                 let _ = std::fs::create_dir_all(dd);
@@ -1111,14 +1531,53 @@ fn run_qwen3_5_suite(
             let reuse_ok = reuse_out.tokens == fresh_ext_out.tokens && reuse_out.usage.cached > 0;
             let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
-            let mtp_ok = mtp_real_parity.unwrap_or(true);
-            let (constrained_ok, constrained_nvml) = match constrained_two_chat {
-                Ok((ca, cb, nv)) => (
-                    ca == two_chat_unconstrained_a && cb == two_chat_unconstrained_b && ca.len() == 8 && cb.len() == 8,
-                    nv,
+            let mtp_ok = mtp_bench.as_ref().map_or(true, |(ok, _)| *ok);
+            let mtp_real_parity = mtp_bench.as_ref().map(|(ok, _)| *ok);
+            let mtp_bench_json = mtp_bench.map(|(_, j)| j);
+            let (
+                res_a,
+                res_b,
+                res_c,
+                max_conc,
+                overlap_ok,
+                da_total,
+                db_total,
+                nvml_peak_bytes,
+                nvml_end_residency_bytes,
+                nvml_samples,
+                nvml_poll_ms,
+            ) = p4_5_report;
+            let (a_len, a_prompt_len, a_grew_past_256, a_parity_ok, a_err) = match res_a {
+                Ok((toks, plen)) => (
+                    toks.len(),
+                    plen,
+                    plen < 256 && plen + toks.len() > 256,
+                    toks == base_a24_toks && toks.len() == 24,
+                    None,
                 ),
-                Err(_) => (false, None),
+                Err(e) => (0, 0, false, false, Some(e)),
             };
+            let (b_len, b_prompt_len, b_grew_past_256, b_cancelled_ok, b_err) = match res_b {
+                Ok((toks, stop, plen)) => (
+                    toks.len(),
+                    plen,
+                    plen < 256 && plen + toks.len() > 256,
+                    stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
+                    None,
+                ),
+                Err(e) => (0, 0, false, false, Some(e)),
+            };
+            let (c_len, c_parity_ok, c_err) = match res_c {
+                Ok(toks) => (toks.len(), toks == base_c16_toks && toks.len() == 16, None),
+                Err(e) => (0, false, Some(e)),
+            };
+            let constrained_ok = max_conc >= 2
+                && overlap_ok
+                && a_grew_past_256
+                && b_grew_past_256
+                && a_parity_ok
+                && b_cancelled_ok
+                && c_parity_ok;
             let passed = finite_ok
                 && all_diag_ok
                 && reuse_ok
@@ -1127,6 +1586,32 @@ fn run_qwen3_5_suite(
                 && mtp_ok
                 && constrained_ok
                 && base_toks == base_consumed + 1;
+            let p4_5_json = serde_json::json!({
+                "passed": constrained_ok,
+                "vram_cap_gib": constrained_cap_gib,
+                "max_concurrent_in_flight": max_conc,
+                "interleaved_decode_progress_before_completion": overlap_ok,
+                "thread_a_deltas_seen": da_total,
+                "thread_b_deltas_seen": db_total,
+                "thread_a_prompt_tokens": a_prompt_len,
+                "thread_a_tokens": a_len,
+                "thread_a_kv_grew_past_256": a_grew_past_256,
+                "thread_a_parity_ok": a_parity_ok,
+                "thread_a_error": a_err,
+                "thread_b_prompt_tokens": b_prompt_len,
+                "thread_b_tokens_before_cancel": b_len,
+                "thread_b_kv_grew_past_256": b_grew_past_256,
+                "thread_b_cancelled_cleanly": b_cancelled_ok,
+                "thread_b_error": b_err,
+                "thread_c_readmission_tokens": c_len,
+                "thread_c_readmission_parity_ok": c_parity_ok,
+                "thread_c_error": c_err,
+                "nvml_peak_bytes": nvml_peak_bytes,
+                "nvml_end_residency_bytes": nvml_end_residency_bytes,
+                "nvml_sample_count": nvml_samples,
+                "nvml_poll_interval_ms": nvml_poll_ms,
+                "nvml_source": "varena::nvml_process_used_bytes",
+            });
             serde_json::json!({
                 "suite": "qwen3_5",
                 "status": if passed { "passed" } else { "failed" },
@@ -1143,12 +1628,14 @@ fn run_qwen3_5_suite(
                 "reuse_parity_ok": reuse_ok,
                 "diagnostic_shifted_own_kv_0_to_4_parity": diag_parity,
                 "real_mtp_force_parity": mtp_real_parity,
+                "real_mtp_bench": mtp_bench_json,
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
                 "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
-                "constrained_vram_nvml_bytes": constrained_nvml,
-                "nvml_process_bytes": sample_nvml_process_bytes(engine),
+                "p4_5_concurrent_two_chat": p4_5_json,
+                "constrained_vram_nvml_bytes": nvml_peak_bytes,
+                "nvml_process_bytes": nvml_end_residency_bytes,
             })
         }
         Err(e) => serde_json::json!({

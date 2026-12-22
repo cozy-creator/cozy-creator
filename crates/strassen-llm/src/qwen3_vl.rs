@@ -217,6 +217,102 @@ impl Qwen3VlVisionConfig {
     pub fn effective_video_fps(&self) -> f64 {
         self.video_sample_fps.unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
     }
+
+    /// Parse optional `vision_config` from a HuggingFace root `config.json` object (shared by
+    /// both Qwen3-VL and Qwen3.5 multimodal checkpoints).
+    pub fn from_hf_root_json(
+        root_obj: &serde_json::Map<String, serde_json::Value>,
+        text_hidden_size: usize,
+    ) -> AuthorResult<Option<Self>> {
+        let Some(v_obj) = root_obj
+            .get("vision_config")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Ok(None);
+        };
+        let req_usize = |key: &str| -> AuthorResult<usize> {
+            let v = v_obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
+                    detail: format!("HF vision_config missing integer '{key}'"),
+                })?;
+            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
+                op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
+                detail: format!("HF vision_config '{key}'={v} overflows usize"),
+            })
+        };
+        let opt_usize = |key: &str| -> Option<usize> {
+            v_obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+        };
+        let deepstack_visual_indexes: Vec<usize> = v_obj
+            .get("deepstack_visual_indexes")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let use_gelu_erf = v_obj
+            .get("hidden_act")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s == "gelu");
+        let v_cfg = Self {
+            in_channels: opt_usize("in_channels")
+                .or_else(|| opt_usize("in_chans"))
+                .unwrap_or(3),
+            patch_size: opt_usize("patch_size").unwrap_or(16),
+            temporal_patch_size: opt_usize("temporal_patch_size").unwrap_or(2),
+            spatial_merge_size: opt_usize("spatial_merge_size").unwrap_or(2),
+            hidden_size: req_usize("hidden_size")?,
+            out_hidden_size: opt_usize("out_hidden_size").unwrap_or(text_hidden_size),
+            depth: req_usize("depth")?,
+            num_heads: req_usize("num_heads")?,
+            intermediate_size: req_usize("intermediate_size")?,
+            num_position_embeddings: opt_usize("num_position_embeddings").unwrap_or(2304),
+            layer_norm_eps: v_obj
+                .get("layer_norm_eps")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1e-6) as f32,
+            rope_theta: v_obj
+                .get("rope_theta")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(10_000.0) as f32,
+            rope_sections: None,
+            deepstack_visual_indexes,
+            min_pixels: default_min_pixels(),
+            max_pixels: default_max_pixels(),
+            image_mean: default_image_mean(),
+            image_std: default_image_std(),
+            vision_start_token_id: root_obj
+                .get("vision_start_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
+            vision_end_token_id: root_obj
+                .get("vision_end_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
+            image_pad_token_id: root_obj
+                .get("image_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
+            video_pad_token_id: root_obj
+                .get("video_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
+            video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+            use_gelu_erf,
+            has_pre_ln: false,
+            has_post_ln: true,
+        };
+        v_cfg.validate()?;
+        Ok(Some(v_cfg))
+    }
 }
 
 /// Validated Qwen3-VL text decoder configuration (`SlotConfig`).
@@ -248,6 +344,10 @@ pub struct Qwen3VlConfig {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub deepstack_layers: usize,
+    /// Optional maximum context window (`max_position_embeddings` / `context_length`) enforced
+    /// upfront before prefill & KV allocation (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_embeddings: Option<usize>,
     /// Optional bundled vision tower config (read by [`vl_layout`] / [`vision_tower`] when the
     /// slot config wraps both text and vision sections).
     #[serde(default)]
@@ -348,79 +448,16 @@ impl Qwen3VlConfig {
             })
             .unwrap_or(false);
 
-        let vision = if let Some(v_obj) = root_obj
-            .get("vision_config")
-            .and_then(serde_json::Value::as_object)
-        {
-            let deepstack_visual_indexes: Vec<usize> = v_obj
-                .get("deepstack_visual_indexes")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let use_gelu_erf = v_obj
-                .get("hidden_act")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s == "gelu");
-            let v_cfg = Qwen3VlVisionConfig {
-                in_channels: opt_usize(v_obj, "in_channels").unwrap_or(3),
-                patch_size: opt_usize(v_obj, "patch_size").unwrap_or(16),
-                temporal_patch_size: opt_usize(v_obj, "temporal_patch_size").unwrap_or(2),
-                spatial_merge_size: opt_usize(v_obj, "spatial_merge_size").unwrap_or(2),
-                hidden_size: req_usize(v_obj, "hidden_size")?,
-                out_hidden_size: opt_usize(v_obj, "out_hidden_size").unwrap_or(hidden_size),
-                depth: req_usize(v_obj, "depth")?,
-                num_heads: req_usize(v_obj, "num_heads")?,
-                intermediate_size: req_usize(v_obj, "intermediate_size")?,
-                num_position_embeddings: opt_usize(v_obj, "num_position_embeddings")
-                    .unwrap_or(2304),
-                layer_norm_eps: v_obj
-                    .get("layer_norm_eps")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(1e-6) as f32,
-                rope_theta: v_obj
-                    .get("rope_theta")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(10_000.0) as f32,
-                rope_sections: None,
-                deepstack_visual_indexes,
-                min_pixels: default_min_pixels(),
-                max_pixels: default_max_pixels(),
-                image_mean: default_image_mean(),
-                image_std: default_image_std(),
-                vision_start_token_id: root_obj
-                    .get("vision_start_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
-                vision_end_token_id: root_obj
-                    .get("vision_end_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
-                image_pad_token_id: root_obj
-                    .get("image_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
-                video_pad_token_id: root_obj
-                    .get("video_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
-                video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
-                use_gelu_erf,
-                has_pre_ln: false,
-                has_post_ln: true,
-            };
-            v_cfg.validate()?;
-            Some(v_cfg)
-        } else {
-            None
-        };
+        let vision = Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
 
         let deepstack_layers = vision
             .as_ref()
             .map_or(0, |v| v.deepstack_visual_indexes.len());
+        let max_position_embeddings = opt_usize(text_obj, "max_position_embeddings")
+            .or_else(|| opt_usize(root_obj, "max_position_embeddings"))
+            .or_else(|| opt_usize(text_obj, "context_length"))
+            .or_else(|| opt_usize(text_obj, "max_seq_len"))
+            .filter(|&n| n > 0);
         let cfg = Self {
             vocab_size,
             output_vocab_size: None,
@@ -436,6 +473,7 @@ impl Qwen3VlConfig {
             mrope_sections,
             tie_word_embeddings,
             deepstack_layers,
+            max_position_embeddings,
             vision,
         };
         cfg.validate()?;
@@ -626,17 +664,22 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         ((0..m.frames).collect(), m.frame_times.clone())
     } else {
         let source_fps = f64::from(m.fps);
+        let eff_sample_fps = m
+            .sample_fps
+            .map(f64::from)
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .unwrap_or(sample_fps);
         if !source_fps.is_finite()
             || source_fps <= 0.0
-            || !sample_fps.is_finite()
-            || sample_fps <= 0.0
+            || !eff_sample_fps.is_finite()
+            || eff_sample_fps <= 0.0
         {
             return Err(AuthorError::InvalidOp {
                 op: "qwen3_vl::sample_video_pairs".into(),
-                detail: format!("invalid video fps source={source_fps} sample={sample_fps}"),
+                detail: format!("invalid video fps source={source_fps} sample={eff_sample_fps}"),
             });
         }
-        let stride = source_fps / sample_fps;
+        let stride = source_fps / eff_sample_fps;
         let mut idx_out = Vec::new();
         let mut cursor = 0.0_f64;
         loop {
@@ -656,8 +699,11 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         if idx_out.is_empty() {
             idx_out.push(0);
         }
-        let ts_out: Vec<f64> = (0..idx_out.len())
-            .map(|i| (i as f64) / sample_fps)
+        // Compute true clip timestamps from each sampled frame's index and real source FPS
+        // (NEVER assuming uniform sample_fps spacing when source_fps/sample_fps is fractional).
+        let ts_out: Vec<f64> = idx_out
+            .iter()
+            .map(|&idx| f64::from(idx) / source_fps)
             .collect();
         (idx_out, ts_out)
     };
@@ -840,8 +886,12 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
             };
 
             let mut pieces = Vec::with_capacity(pairs.len() * 3);
-            for (g_idx, pair) in pairs.iter().enumerate() {
+            for pair in &pairs {
                 pieces.push(MediaPiece::Delimiter(vec![c.vision_start_token_id]));
+                // Each video temporal pair is emitted as its own delimited chunk whose `next_pos`
+                // in the host template ALREADY advances past prior pairs and `<X.X seconds>`
+                // timestamps (`cr-445`), so `t_index` within each 1-pair chunk is 0 (zero extra
+                // `+g_idx` M-RoPE offset!).
                 pieces.push(MediaPiece::Span {
                     source: SourceRange {
                         start: u64::from(pair.frame_0),
@@ -849,7 +899,7 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
                         times: vec![pair.time_0, pair.time_1],
                     },
                     transform: transform.clone(),
-                    positions: build_group_mrope_positions(g_idx as i32, merged_h, merged_w),
+                    positions: build_group_mrope_positions(0, merged_h, merged_w),
                     rows: rows_per_pair,
                 });
                 pieces.push(MediaPiece::Delimiter(vec![c.vision_end_token_id]));
@@ -1005,14 +1055,26 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
     } else {
         let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
             "v.patch_embd.0"
-        } else {
+        } else if o.has_weight("v.patch_embd.weight") {
             "v.patch_embd"
-        };
-        let conv1_key = if o.has_weight("v.patch_embd.1.weight") {
-            "v.patch_embd.1"
         } else {
-            conv0_key
+            return Err(AuthorError::InvalidOp {
+                op: "qwen3_vl::vision_tower".into(),
+                detail: "missing vision patch embedding kernel (`v.patch_embd.weight` or `v.patch_embd.0.weight`)".into(),
+            });
         };
+        // Require the matching second temporal kernel for split 4D Conv2d checkpoints (normalized
+        // from stock `llama.cpp b13235` `v.patch_embd.weight.1` -> `v.patch_embd.1.weight` at
+        // import); refuse an incomplete pair loudly instead of silently applying kernel 0 twice!
+        if !o.has_weight("v.patch_embd.1.weight") {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen3_vl::vision_tower".into(),
+                detail: format!(
+                    "incomplete split 4D vision patch embedding pair: found `{conv0_key}.weight` but missing second temporal kernel `v.patch_embd.1.weight` (alias of `v.patch_embd.weight.1`)"
+                ),
+            });
+        }
+        let conv1_key = "v.patch_embd.1";
         let e0 = o.conv2d_grouped(
             conv0_key,
             f0,
@@ -1597,6 +1659,7 @@ mod tests {
             height: 128,
             frames: 1,
             fps: 0.0,
+            sample_fps: None,
             frame_times: vec![0.0],
             samples: 0,
             sample_rate: 0,
@@ -1636,6 +1699,7 @@ mod tests {
             height: 128,
             frames: 25,
             fps: 24.0,
+            sample_fps: Some(2.0),
             frame_times: vec![],
             samples: 0,
             sample_rate: 0,
@@ -1650,6 +1714,48 @@ mod tests {
 
         let vlayout = vl_layout_with_config(&cfg, &clip).unwrap();
         assert_eq!(vlayout.pieces.len(), 6); // 2 pairs x (start, span, end)
+        for piece in &vlayout.pieces {
+            if let MediaPiece::Span { positions, .. } = piece {
+                assert!(
+                    positions.temporal.iter().all(|&t| t == 0),
+                    "per-pair relative M-RoPE temporal offset must be 0 (no extra +g_idx drift)"
+                );
+            }
+        }
+
+        // 5-minute (300s) / 24 fps clip sampled at 2 fps preserves true timestamps up to ~300s
+        // (and zero extra M-RoPE pair offset on pair 299!).
+        let five_min_clip = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames: 300 * 24,
+            fps: 24.0,
+            sample_fps: Some(2.0),
+            frame_times: vec![],
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let five_min_pairs = sample_video_pairs(&five_min_clip, 2.0).unwrap();
+        assert_eq!(five_min_pairs.len(), 300);
+        assert!((five_min_pairs.first().unwrap().midpoint_time - 0.25).abs() < 1e-6);
+        assert!(
+            five_min_pairs.last().unwrap().midpoint_time >= 299.0,
+            "5-min clip must reach ~300s, got {}",
+            five_min_pairs.last().unwrap().midpoint_time
+        );
+        let five_min_layout = vl_layout_with_config(&cfg, &five_min_clip).unwrap();
+        let last_span = five_min_layout
+            .pieces
+            .iter()
+            .rev()
+            .find_map(|p| match p {
+                MediaPiece::Span { positions, .. } => Some(positions),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last_span.temporal.iter().all(|&t| t == 0));
     }
 
     #[test]

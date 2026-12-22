@@ -1011,7 +1011,15 @@ impl DeviceTensorStore {
                 if expected_len > 0 {
                     cuda.dtod_async(dst_ptr, buf.ptr(), expected_len)
                         .map_err(|e| {
-                            map_cuda_store_err("copy_device_input_dtod", expected_len as u64, e)
+                            map_cuda_store_err(
+                                &format!(
+                                    "copy_device_input_dtod(dst=0x{dst_ptr:x},src=0x{:x},buf_bytes={},len={expected_len})",
+                                    buf.ptr(),
+                                    buf.bytes()
+                                ),
+                                expected_len as u64,
+                                e,
+                            )
                         })?;
                 }
                 Ok(expected_len as u64)

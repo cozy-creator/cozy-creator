@@ -1042,6 +1042,8 @@ impl LiveExecBackend {
                     .engine
                     .cuda_inner()
                     .map_err(|e| map_strassen_err("host_ram_tier_evict", handle.byte_len(), e))?;
+                cuda.bind_thread_context()
+                    .map_err(|e| map_strassen_err("host_ram_tier_evict_ctx", 0, e))?;
                 self.tensor_store.evict_to_host_ram_cuda(cuda, &handle)?
             } else {
                 self.tensor_store.evict_to_host_ram_cpu(&handle)?
@@ -1140,10 +1142,13 @@ impl LiveExecBackend {
     ) -> Result<Option<crate::exec::tensor_store::SliceUndoRegion>, ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("in_place_write_slice", update.byte_len(), e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("in_place_write_slice_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             return self.tensor_store.in_place_write_slice_cuda(
                 cuda,
                 slot_id,
@@ -1168,9 +1173,13 @@ impl LiveExecBackend {
     ) -> Result<(), ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| {
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine.cuda_inner().map_err(|e| {
                 map_strassen_err("restore_undo_region", undo.undo_bytes() as u64, e)
             })?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("restore_undo_region_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             return self.tensor_store.restore_undo_region_cuda(cuda, undo);
         }
         self.tensor_store.restore_undo_region_cpu(undo)
@@ -1569,6 +1578,19 @@ impl LiveExecBackend {
         allow_graph_capture: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         self.check_cuda_required("execute_plan_with_bindings")?;
+        #[cfg(feature = "cuda")]
+        let _exec_engine = Arc::clone(&self.engine);
+        #[cfg(feature = "cuda")]
+        let _exec_guard = if _exec_engine.is_cuda() {
+            let cuda = _exec_engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("execute_plan_with_bindings", 0, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("execute_plan_with_bindings_ctx", 0, e))?;
+            Some(cuda.lock_exec_stream())
+        } else {
+            None
+        };
         let resolved_rank = self.resolve_ulysses_topology(graph)?;
         let has_distributed_ulysses = resolved_rank.is_distributed()
             && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
@@ -1763,7 +1785,20 @@ impl LiveExecBackend {
                 for &inp_val in &graph.inputs {
                     let slice = &plan.arena.value_slices[&inp_val];
                     match &inputs[&inp_val] {
-                        ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                        ExecInput::Host(bytes) => {
+                            if bytes.len() == 8
+                                && graph
+                                    .value_desc(inp_val)
+                                    .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                                && let Some(state) = self.cuda_state.as_ref()
+                                && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                            {
+                                let mut raw = [0u8; 8];
+                                raw.copy_from_slice(bytes);
+                                guard.insert(inp_val, i64::from_le_bytes(raw));
+                            }
+                            self.write_input(slice, bytes)?;
+                        }
                         ExecInput::Device(handle) => {
                             let desc = graph.value_desc(inp_val).ok_or_else(|| {
                                 ExecError::Backend {
@@ -1815,7 +1850,20 @@ impl LiveExecBackend {
         for &inp_val in &graph.inputs {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
-                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Host(bytes) => {
+                    if bytes.len() == 8
+                        && graph
+                            .value_desc(inp_val)
+                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                        && let Some(state) = self.cuda_state.as_ref()
+                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                    {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(bytes);
+                        guard.insert(inp_val, i64::from_le_bytes(raw));
+                    }
+                    self.write_input(slice, bytes)?;
+                }
                 ExecInput::Device(handle) => {
                     let desc = graph
                         .value_desc(inp_val)
@@ -2120,7 +2168,20 @@ impl LiveExecBackend {
         for &inp_val in &graph.inputs {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
-                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Host(bytes) => {
+                    if bytes.len() == 8
+                        && graph
+                            .value_desc(inp_val)
+                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                        && let Some(state) = self.cuda_state.as_ref()
+                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                    {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(bytes);
+                        guard.insert(inp_val, i64::from_le_bytes(raw));
+                    }
+                    self.write_input(slice, bytes)?;
+                }
                 ExecInput::Device(handle) => {
                     let desc = graph
                         .value_desc(inp_val)
@@ -5126,10 +5187,13 @@ impl ExecBackend for LiveExecBackend {
         let (out, was_resident) = {
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
-                let cuda = self
-                    .engine
+                let exec_engine = Arc::clone(&self.engine);
+                let cuda = exec_engine
                     .cuda_inner()
                     .map_err(|e| map_strassen_err("readback_tensor", handle.byte_len(), e))?;
+                cuda.bind_thread_context()
+                    .map_err(|e| map_strassen_err("readback_tensor_ctx", 0, e))?;
+                let _exec_guard = cuda.lock_exec_stream();
                 self.tensor_store.readback_cuda(cuda, handle)?
             } else {
                 self.tensor_store.readback_cpu(handle)?
@@ -5200,10 +5264,13 @@ impl ExecBackend for LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("import_tensor", declared, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("import_tensor_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if bytes.is_empty() {
                 0
             } else {
@@ -5360,10 +5427,13 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("alloc_zeroed_tensor_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
             match DeviceBuf::alloc_on_stream(
                 cuda.driver_arc(),
@@ -5418,6 +5488,9 @@ impl LiveExecBackend {
         self.declined_captures.clear();
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
+            if let Ok(cuda) = self.engine.cuda_inner() {
+                let _ = cuda.bind_thread_context();
+            }
             if let Some(state) = self.cuda_state.as_mut()
                 && let Some(mut ring) = state.dma_ring.take()
             {
@@ -6414,8 +6487,19 @@ impl LiveExecBackend {
         const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
         let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
-        let can_retain_cross_plan = self.retain_pinned_within_budget
+        // Decouple pinned-weight retention from oversized prior-plan arena retention (`cr-445`):
+        // on a 16 GiB card, a large prefill arena should shrink cleanly for decode without
+        // forcing pinned weights to be evicted and reloaded between plans/turns!
+        let can_retain_pinned = self.retain_pinned_within_budget
             && usable_budget_bytes > 0
+            && state
+                .pinned
+                .total_bytes()
+                .saturating_add(missing_bytes)
+                .saturating_add(required_arena_bytes as u64)
+                .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
+                <= usable_budget_bytes;
+        let can_retain_cross_plan = can_retain_pinned
             && state
                 .pinned
                 .total_bytes()
@@ -6425,8 +6509,8 @@ impl LiveExecBackend {
                 <= usable_budget_bytes;
 
         // 1. Hold exactly this plan's reservations (#5331), unless cross-plan retention is enabled
-        //    and all pinned weights + missing weights + arena fit comfortably within VRAM budget.
-        if !can_retain_cross_plan && state.pinned.keys_any(|k| !required_keys.contains(k)) {
+        //    and all pinned weights + missing weights + required arena fit within VRAM budget.
+        if !can_retain_pinned && state.pinned.keys_any(|k| !required_keys.contains(k)) {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);

@@ -87,6 +87,13 @@ pub struct Qwen35Config {
     /// Note: `ssm_norm` in GDN is ALWAYS plain `w`, never zero-centered.
     #[serde(default)]
     pub zero_centered_rmsnorm: bool,
+    /// Whether Gated DeltaNet Q/K heads expand via HuggingFace grouped `repeat_interleave`
+    /// (`v_head / (Hv / Hk)`, `true` for raw HF / HF-keyed `.cozytensors` checkpoints where
+    /// `Hv > Hk`, e.g. Qwen3.5-9B `Hk=16, Hv=32` and 27B `Hk=16, Hv=48`) vs GGML interleaved
+    /// modulo (`v_head % Hk`, `false` for `llama.cpp`-converted GGUF files where
+    /// `_LinearAttentionVReorderBase` already permuted V/Z/A/B/out_proj heads).
+    #[serde(default)]
+    pub gdn_repeat_interleave: bool,
     /// Causal depthwise Conv1d kernel size for Gated DeltaNet (default `4`, history `keep = 3`).
     #[serde(default = "default_conv_kernel")]
     pub conv_kernel: usize,
@@ -104,6 +111,13 @@ pub struct Qwen35Config {
     /// Optional NextN table/head/d2t overrides.
     #[serde(default)]
     pub nextn: Option<Qwen35NextnConfig>,
+    /// Optional maximum context window (`max_position_embeddings` / `context_length`) enforced
+    /// upfront before prefill & KV allocation (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_embeddings: Option<usize>,
+    /// Optional bundled Qwen3.5 multimodal vision tower config (shares Qwen3-VL ViT).
+    #[serde(default)]
+    pub vision: Option<crate::qwen3_vl::Qwen3VlVisionConfig>,
 }
 
 impl Qwen35Config {
@@ -235,6 +249,17 @@ impl Qwen35Config {
             })
             .unwrap_or(0);
         let has_mtp_draft = mtp_layers > 0;
+        let max_position_embeddings = opt_usize("max_position_embeddings")
+            .or_else(|| {
+                root_obj
+                    .get("max_position_embeddings")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+            })
+            .or_else(|| opt_usize("context_length"))
+            .or_else(|| opt_usize("max_seq_len"))
+            .filter(|&n| n > 0);
+        let vision = crate::qwen3_vl::Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
 
         let cfg = Self {
             vocab_size,
@@ -251,6 +276,7 @@ impl Qwen35Config {
             intermediate_size,
             rms_norm_eps,
             zero_centered_rmsnorm: true,
+            gdn_repeat_interleave: true,
             conv_kernel,
             delta_net_k_heads,
             delta_net_v_heads,
@@ -258,6 +284,8 @@ impl Qwen35Config {
             tie_word_embeddings,
             has_mtp_draft,
             nextn: None,
+            max_position_embeddings,
+            vision,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -359,6 +387,9 @@ impl Qwen35Config {
                     self.vocab_size
                 ),
             });
+        }
+        if let Some(ref v) = self.vision {
+            v.validate()?;
         }
         Ok(())
     }
@@ -619,16 +650,37 @@ fn gdn_body<'g>(
     let q_norm = b.scale(b.rms_norm("gdn_q_norm", q_heads, eps_over_d)?, inv_sqrt_d)?;
     let k_norm = b.scale(b.rms_norm("gdn_k_norm", k_heads, eps_over_d)?, inv_sqrt_d)?;
 
+    // HF Qwen3.5 grouped value attention (`modeling_qwen3_5.py:370`) repeats each Q/K head across
+    // `Hv / Hk` consecutive V heads (`h_k = h_v / ratio`), whereas GGML `gated_delta_net` indexes
+    // `h_k = h_v % Hk` (relying on GGUF conversion permuting V/Z/A/B/out_proj). Expanding Q/K
+    // via rank-3 `reshape -> expand -> reshape` makes `Hv == Hk` inside `kv.delta_net` so both
+    // CPU and CUDA (`ggml_gdn` / `ggml_gdn_mma`) match HF weights bit-for-bit!
+    let (q_gdn, k_gdn) = if c.gdn_repeat_interleave && hv > hk {
+        let ratio = hv / hk;
+        let flat_k = batch * seq_len * hk;
+        let q_rep = b.reshape(
+            b.expand(b.reshape(q_norm, [flat_k, 1, d])?, &[flat_k, ratio, d])?,
+            [batch, seq_len, hv, d],
+        )?;
+        let k_rep = b.reshape(
+            b.expand(b.reshape(k_norm, [flat_k, 1, d])?, &[flat_k, ratio, d])?,
+            [batch, seq_len, hv, d],
+        )?;
+        (q_rep, k_rep)
+    } else {
+        (q_norm, k_norm)
+    };
+
     let gate_3d = b.reshape(gate, [batch, seq_len, hv])?;
     let beta_3d = b.reshape(beta, [batch, seq_len, hv])?;
 
-    // 6. Gated DeltaNet recurrent attention (`y = S'^T q / sqrt(d)` with `h % Hk` head map).
+    // 6. Gated DeltaNet recurrent attention (`y = S'^T q / sqrt(d)`).
     let y = kv.delta_net(
         b,
         layer,
         &DeltaNet {
-            q: q_norm,
-            k: k_norm,
+            q: q_gdn,
+            k: k_gdn,
             v: v_heads,
             gate: gate_3d,
             beta: beta_3d,
@@ -894,6 +946,8 @@ pub fn forward<'g>(
             let u = b.add(x, a)?;
             let post_norm_key = if b.has_weight("attn_post_norm.weight") {
                 "attn_post_norm"
+            } else if b.has_weight("post_attention_norm.weight") {
+                "post_attention_norm"
             } else {
                 "ffn_norm"
             };
@@ -1002,6 +1056,8 @@ pub fn draft_forward<'g>(
         let u = b.add(x, gated_full_attn(&b, 0, attn_in, p, kv, &c)?)?;
         let post_norm_key = if b.has_weight("attn_post_norm.weight") {
             "attn_post_norm"
+        } else if b.has_weight("post_attention_norm.weight") {
+            "post_attention_norm"
         } else {
             "ffn_norm"
         };
@@ -1034,6 +1090,8 @@ pub fn draft_forward<'g>(
             let u = b.add(x, gated_full_attn(b, 0, attn_in, p, kv, &c)?)?;
             let post_norm_key = if b.has_weight("attn_post_norm.weight") {
                 "attn_post_norm"
+            } else if b.has_weight("post_attention_norm.weight") {
+                "post_attention_norm"
             } else {
                 "ffn_norm"
             };
@@ -1081,10 +1139,14 @@ pub fn draft_forward<'g>(
     Ok(LmOut { logits, hidden })
 }
 
-/// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk with `ShiftedOwnKv` NextN draft).
+/// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk + multimodal vision tower
+/// + `ShiftedOwnKv` NextN draft).
 pub const MODEL: Lm = Lm {
     forward,
-    media: None,
+    media: Some(MediaModel {
+        layout: crate::qwen3_vl::vl_layout,
+        encode: crate::qwen3_vl::vision_tower,
+    }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
@@ -1134,6 +1196,7 @@ mod tests {
             intermediate_size: 6144,
             rms_norm_eps: 1e-6,
             zero_centered_rmsnorm: false,
+            gdn_repeat_interleave: false,
             conv_kernel: 4,
             delta_net_k_heads: 16,
             delta_net_v_heads: 32,
@@ -1148,12 +1211,14 @@ mod tests {
                 d2t_key: None,
                 d2t_is_delta: true,
             }),
+            max_position_embeddings: Some(262_144),
+            vision: None,
         }
     }
 
     #[test]
     fn qwen35_model_export_and_hybrid_layer_schedule() {
-        assert!(MODEL.media.is_none());
+        assert!(MODEL.media.is_some());
         let draft = MODEL.draft.expect("Qwen3.5 must export ShiftedOwnKv draft");
         assert_eq!(draft.mode, DraftMode::ShiftedOwnKv);
 
