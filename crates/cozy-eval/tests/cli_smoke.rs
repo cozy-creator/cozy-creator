@@ -606,9 +606,8 @@ fn cli_vlm_judge_requests_and_dishonest_rubric_presets_fail_loudly() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // cozy-llama judging and judge-by-default runs without `--vlm-url` refuse before any work.
+    // Judge-by-default runs without `--vlm-url` refuse before any work.
     for argv in [
-        vec!["score", "--vlm-machine", "kakeru", "--no-sheets"],
         vec![
             "bench",
             "rc",

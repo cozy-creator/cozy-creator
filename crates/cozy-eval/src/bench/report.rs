@@ -2124,7 +2124,7 @@ function renderArmCard(label, rec) {
   --gpu rtx-5090 \\
   --models qwen-image-2,flux-2 \\
   --warm-repeats 2 \\
-  --vlm-machine &lt;vlm-pod&gt; \\
+  --vlm-url &lt;openai-compatible-url&gt; \\
   --cache-dir &lt;cache-dir&gt; \\
   --out &lt;reports-dir&gt;/kernel-matrix</pre>
       <p class="sub">Default runs in Tabs 2–4 are isolated from kernel-sweep cache entries. Quality floors for Data-Driven Winner badges: Exact drift check <code>SSIM &ge; 0.995</code>; Lossy quality floor <code>SSIM &ge; 0.85</code> and <code>VIEScore &Delta; &ge; -0.3</code>.</p>

@@ -90,9 +90,6 @@ impl SuiteArgs {
 /// Shared VLM judge arguments used by `score`, `bench` and `prompt-expander`.
 #[derive(Debug, Args)]
 pub(crate) struct VlmBackendArgs {
-    /// Retired: `cozy run` judging went through cozy-llama (deleted). Fails loudly; use `--vlm-url`.
-    #[arg(long, hide = true)]
-    pub(crate) vlm_machine: Option<String>,
     /// OpenAI-compatible judge endpoint run separately, e.g. stock `llama-server` at `http://127.0.0.1:8080/v1`.
     #[arg(long)]
     pub(crate) vlm_url: Option<String>,
@@ -117,21 +114,13 @@ impl VlmBackendArgs {
     }
 
     /// Build the `--vlm-url` judge for `vlm_model`. Commands that judge by default pass
-    /// `required`; they and `--vlm-machine` refuse before any GPU work when no judge can be built,
-    /// so scores are never silently dropped.
+    /// `required` and refuse before any GPU work when no judge can be built, so scores are never
+    /// silently dropped.
     pub(crate) fn connect(
         &self,
         required: bool,
         vlm_model: &str,
     ) -> Result<Option<Box<dyn VlmJudgeBackend>>> {
-        let unavailable = || {
-            EvalError::Judge(format!(
-                "{VLM_JUDGE_UNAVAILABLE}; point `--vlm-url` at an OpenAI-compatible server (e.g. stock llama-server)"
-            ))
-        };
-        if self.vlm_machine.is_some() {
-            return Err(unavailable());
-        }
         match &self.vlm_url {
             Some(url) => {
                 let key = self
@@ -142,7 +131,9 @@ impl VlmBackendArgs {
                     Box::new(HttpVlmJudge::new(url, vlm_model, key));
                 Ok(Some(judge))
             }
-            None if required => Err(unavailable()),
+            None if required => Err(EvalError::Judge(format!(
+                "{VLM_JUDGE_UNAVAILABLE}; point `--vlm-url` at an OpenAI-compatible server (e.g. stock llama-server)"
+            ))),
             None => Ok(None),
         }
     }
