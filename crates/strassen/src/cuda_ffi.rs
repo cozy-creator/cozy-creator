@@ -2207,6 +2207,59 @@ impl DeviceBuf {
             .map_err(varena_bridge::map_varena_err)
     }
 
+    /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of `src[..len]` into `self[byte_offset..]` on
+    /// `stream`, fenced by `done_event` inside a safe [`PinnedH2DTransfer`] guard (`cr-429`).
+    pub fn upload_pinned_async(&self, byte_offset: usize, src: PinnedHostBuf, len: usize, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {
+        if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes) || len > src.len() || stream.raw().is_null() {
+            return Err(Error::Kernel("DeviceBuf::upload_pinned_async invalid bounds or stream".into()));
+        }
+        if len == 0 {
+            return Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: true });
+        }
+        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
+        let _ctx = self.driver.push_context(done_event.context)?;
+        // SAFETY: Bounds/stream validated; `PinnedH2DTransfer` keeps `src` pinned until `done_event` completes.
+        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, src.as_ptr().cast(), len, stream.raw())?; }
+        if let Err(err) = done_event.record(stream) { let _ = self.driver.synchronize_stream(stream); return Err(err); }
+        Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: false })
+    }
+
+    /// Zero-copy read-only H2D DMA (`cuMemHostRegister_v2(READ_ONLY | PORTABLE)` +
+    /// `cuMemcpyHtoDAsync_v2` + `SyncEvent` fence + `cuMemHostUnregister`) for a page-aligned slice.
+    pub fn try_upload_registered_readonly(&self, byte_offset: usize, data: &[u8], stream: StreamHandle, done_event: &SyncEvent, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Result<bool> {
+        const PAGE: usize = 4096;
+        if byte_offset.checked_add(data.len()).is_none_or(|e| e > self.bytes) || stream.raw().is_null() {
+            return Err(Error::Kernel("DeviceBuf::try_upload_registered_readonly invalid bounds or stream".into()));
+        }
+        if data.is_empty() { return Ok(true); }
+        if data.len() < PAGE || !(data.as_ptr() as usize).is_multiple_of(PAGE) { return Ok(false); }
+        let Some(charge) = data.len().checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else { return Ok(false); };
+        let Some((_budget_res, host_pin)) = budget.try_reserve_live_for_alloc(charge) else { return Ok(false); };
+        let _ctx = self.driver.push_context(done_event.context)?;
+        // SAFETY: `data` stays mapped for this call; `Unreg` syncs & unregisters on every exit path.
+        let ok = unsafe { self.driver.mem_host_register_readonly(data.as_ptr().cast(), data.len()) }.unwrap_or(false);
+        drop(host_pin);
+        if !ok { return Ok(false); }
+        struct Unreg<'a> { drv: &'a CudaDriver, ptr: *const c_void, stream: StreamHandle, active: bool }
+        impl Drop for Unreg<'_> {
+            fn drop(&mut self) {
+                if self.active { let _ = self.drv.synchronize_stream(self.stream); }
+                // SAFETY: `self.ptr` was registered above and all referencing DMA is synchronized.
+                let _ = unsafe { self.drv.mem_host_unregister(self.ptr) };
+            }
+        }
+        let mut unreg = Unreg { drv: &self.driver, ptr: data.as_ptr().cast(), stream, active: false };
+        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
+        // SAFETY: `data` is registered read-only and bounds/stream are validated; `unreg` guards cleanup.
+        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, data.as_ptr().cast(), data.len(), stream.raw())?; }
+        unreg.active = true;
+        done_event.record(stream)?;
+        done_event.synchronize()?;
+        unreg.active = false;
+        drop(unreg);
+        Ok(true)
+    }
+
     #[inline]
     pub(crate) fn driver(&self) -> &Arc<CudaDriver> {
         &self.driver
@@ -2221,6 +2274,47 @@ impl Drop for DeviceBuf {
             }
             self.ptr = 0;
         }
+    }
+}
+
+/// RAII guard for an in-flight async H2D DMA from a [`PinnedHostBuf`] fenced by a [`SyncEvent`].
+#[must_use = "dropping PinnedH2DTransfer synchronizes DMA before freeing pinned host memory"]
+pub struct PinnedH2DTransfer {
+    driver: Arc<CudaDriver>,
+    stream: StreamHandle,
+    buf: Option<PinnedHostBuf>,
+    event: Option<SyncEvent>,
+    synced: bool,
+}
+
+impl PinnedH2DTransfer {
+    pub fn wait_on(&self, consumer_stream: StreamHandle) -> Result<()> {
+        if let Some(ev) = &self.event { ev.wait_on(consumer_stream)?; }
+        Ok(())
+    }
+
+    pub fn wait_reclaim(mut self) -> Result<(PinnedHostBuf, SyncEvent)> {
+        if !self.synced {
+            let res = match &self.event { Some(ev) => ev.synchronize(), None => Ok(()) };
+            if res.is_err() { let _ = self.driver.synchronize_stream(self.stream); }
+            self.synced = true;
+            res?;
+        }
+        let buf = self.buf.take().ok_or_else(|| Error::Kernel("PinnedH2DTransfer missing buf".into()))?;
+        let ev = self.event.take().ok_or_else(|| Error::Kernel("PinnedH2DTransfer missing event".into()))?;
+        Ok((buf, ev))
+    }
+}
+
+impl Drop for PinnedH2DTransfer {
+    fn drop(&mut self) {
+        let _ctx = self.event.as_ref().and_then(|ev| self.driver.push_context(ev.context).ok());
+        if !self.synced {
+            if self.event.as_ref().is_some_and(|ev| ev.synchronize().is_err()) { let _ = self.driver.synchronize_stream(self.stream); }
+            self.synced = true;
+        }
+        self.buf = None;
+        self.event = None;
     }
 }
 
@@ -14802,6 +14896,74 @@ impl StrassenConvVaeOps {
         Ok(())
     }
 
+    /// `(nhwc_scratch, workspace)` bytes cuDNN 9 needs for this BF16 NCHW Conv2d, or `None` when
+    /// cuDNN is not loaded or declines the shape. Builds (then reuses) the cached cuDNN plan and
+    /// allocates nothing, so preparation can size a planned workspace with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_cudnn_bytes(
+        &self,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+    ) -> Option<(usize, usize)> {
+        let cudnn = self.sidecar.cudnn().filter(|_| self.cudnn_conv2d_ready)?;
+        cudnn.conv2d_bf16_ex?;
+        let i = |v: usize| c_int::try_from(v).ok();
+        let (ws, scratch) = query_cudnn_conv2d_ws_bytes(
+            cudnn, false, i(n)?, i(c_in)?, i(h_in)?, i(w_in)?, i(c_out)?, i(kernel[0])?,
+            i(kernel[1])?, i(stride[0])?, i(stride[1])?, i(pad[0])?, i(pad[1])?, 1, 1, false,
+        )?;
+        Some((scratch, ws))
+    }
+
+    /// One cuDNN 9 BF16 NCHW Conv2d launch on caller-planned scratch and workspace (sized by
+    /// [`Self::conv2d_bf16_cudnn_bytes`]); never allocates. `Ok(false)` when cuDNN is absent or
+    /// declines the shape, so the caller can fall back; buffers found too small are an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_cudnn_planned(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+        scratch: &impl DeviceMemView,
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(cudnn) = self.sidecar.cudnn().filter(|_| self.cudnn_conv2d_ready) else {
+            return Ok(false);
+        };
+        let Some(func_ex) = cudnn.conv2d_bf16_ex else {
+            return Ok(false);
+        };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        // SAFETY: Caller supplies valid NCHW BF16 buffers and live, disjoint scratch and
+        // workspace slices on `stream`; the sidecar checks both sizes before launching.
+        let rc = unsafe {
+            func_ex(
+                x as *const c_void, weight as *const c_void, out as *mut c_void,
+                n as c_int, c_in as c_int, h_in as c_int, w_in as c_int, c_out as c_int,
+                kernel[0] as c_int, kernel[1] as c_int, stride[0] as c_int, stride[1] as c_int,
+                pad[0] as c_int, pad[1] as c_int, 1, 1,
+                scratch.ptr() as *mut c_void, scratch.bytes(),
+                workspace.ptr() as *mut c_void, workspace.bytes(), stream.raw(),
+            )
+        };
+        classify_cudnn_try_outcome("cudnn_conv2d_bf16_ex", CudnnLaunchResult::Status(rc))
+    }
+
     /// BF16 2D convolution on NCHW tensors: uses cuDNN 9 Tensor Core Conv2d whenever available,
     /// falling back seamlessly to strip-tiled `im2col` + `cuBLASLt`.
     #[allow(clippy::too_many_arguments)]
@@ -17225,7 +17387,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_bf16_ex(
@@ -17284,7 +17446,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_f16_ex(
@@ -17344,7 +17506,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_ex_impl(
@@ -17406,7 +17568,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_ex_impl(
@@ -17466,7 +17628,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         if batch <= 0

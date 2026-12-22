@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
+use strassen::author::{ChildDispatcher, ChildWaitPermit};
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use tensorfs::store::{Checkpoint, ObjectFetcher};
@@ -257,6 +258,8 @@ pub struct RunCtx<'a> {
     process_group: Option<Arc<strassen::engine::ProcessGroup>>,
     te_binding: Option<&'a TeBinding>,
     scratch_base: Option<&'a Path>,
+    child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -278,8 +281,13 @@ impl<'a> RunCtx<'a> {
             process_group: None,
             te_binding: None,
             scratch_base: None,
+            child_dispatcher: None,
+            wait_permit: None,
         }
     }
+
+    pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.child_dispatcher = Some(d); self }
+    pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
 
     pub fn with_scratch_base(mut self, base: &'a Path) -> Self {
         self.scratch_base = Some(base);
@@ -341,6 +349,9 @@ impl<'a> RunCtx<'a> {
     pub fn te_binding(&self) -> Option<&'a TeBinding> {
         self.te_binding
     }
+
+    #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
+    #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
 
     /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
     /// scratch/spool root (automatically removed on drop).

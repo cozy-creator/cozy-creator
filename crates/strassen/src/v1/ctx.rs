@@ -1254,7 +1254,7 @@ impl StepCtx {
                         &st.caller_live_slots,
                     ) {
                         Ok(l) => l,
-                        Err(err) => { self.capturing.store(false, Ordering::Release); st.failed = true; return Err(err); }
+                        Err(err) => { self.capturing.store(false, Ordering::Release); st.failed = true; return Err(err.into_error()); }
                     };
                     match cuda.begin_capture_segment(next_lease.slot_idx) {
                         Ok(guard) => { st.varena_guard = guard; st.slot_leases.push(next_lease); st.current_slot = Some(next_lease.slot_idx); st.segment_open = true; }

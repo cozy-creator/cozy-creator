@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use strassen::prelude::*;
+use strassen::{Engine, Result, SmArch, StepCtx, WeightLoader};
 
 /// Encode a tiny `.safetensors` binary buffer containing F32 tensors.
 fn build_safetensors_f32(tensors: &[(&str, &[usize], &[f32])]) -> Vec<u8> {

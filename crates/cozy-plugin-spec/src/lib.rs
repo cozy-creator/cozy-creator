@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod assets;
 mod error;
 mod output;
 mod spec;
@@ -20,6 +21,10 @@ extern crate self as cozy_plugin_spec;
 
 pub use cozy_inputs_derive::ModelInputs;
 
+pub use crate::assets::{
+    AssetEntry, AssetError, MEDIA_TYPE_JSON, MEDIA_TYPE_TEXT, PackageAssetBundle, json_asset,
+    text_asset,
+};
 pub use crate::error::{LlmUnavailable, SchemaError};
 pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,
@@ -34,7 +39,9 @@ pub use crate::spec::{
     RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, ToolDeclSpec,
     WeightsOutputSpec, entrypoint_spec,
 };
-pub use crate::traits::{__private, FlattenInputs, ModelInputs};
+pub use crate::traits::{
+    __private, FlattenInputs, InputFieldSchema, ModelInputs, RuntimeFieldSpec,
+};
 pub use crate::types::{
     AspectRatio, CanvasInput, ImageFormat, MediaKind, PromptInput, PromptReference,
     ResolvedStagedMedia, StagedInputs, StagedMedia,

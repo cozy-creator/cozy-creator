@@ -14,8 +14,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, PrecisionEffects,
-    PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    WeightFidelity,
 };
 use crate::kernels::SmArch;
 
@@ -129,6 +130,11 @@ impl SmMask {
     pub const ALL: Self = Self(Self::ALL_CUDA.0 | Self::CPU_REF.0);
     /// `kernels.toml` SM list of the INT8 `mma.sync` kernels (no INT8 tensor cores on sm103).
     pub const INT8_MMA: Self = Self(Self::ALL_CUDA.0 & !Self::SM103.0);
+    /// `kernels.toml` SM list of `gemm_fp8_tma`.
+    pub const FP8_TMA: Self =
+        Self(Self::SM90.0 | Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
+    /// `kernels.toml` SM list of `gemm_nvfp4` (Blackwell).
+    pub const NVFP4: Self = Self(Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -227,6 +233,8 @@ impl EncodingMatch {
 pub enum HeadDimConstraint {
     Any,
     OneOf(&'static [i32]),
+    Max(i32),
+    Range { min: i32, max: i32 },
 }
 
 impl HeadDimConstraint {
@@ -237,7 +245,34 @@ impl HeadDimConstraint {
             (Self::OneOf(dims), Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| dims.contains(&d))
             }
-            (Self::OneOf(_), None) => false,
+            (Self::Max(hi), Some(actual)) => {
+                i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi)
+            }
+            (Self::Range { min, max }, Some(actual)) => {
+                i32::try_from(actual).is_ok_and(|d| d >= min && d <= max)
+            }
+            (_, None) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::OneOf(a), Self::OneOf(b)) => a.iter().any(|x| b.contains(x)),
+            (Self::OneOf(xs), Self::Max(hi)) | (Self::Max(hi), Self::OneOf(xs)) => {
+                xs.iter().any(|&x| x > 0 && x <= hi)
+            }
+            (Self::OneOf(xs), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::OneOf(xs)) => {
+                xs.iter().any(|&x| x >= min && x <= max)
+            }
+            (Self::Max(a), Self::Max(b)) => a > 0 && b > 0,
+            (Self::Max(hi), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::Max(hi)) => min <= hi && max >= 1,
+            (Self::Range { min: a0, max: a1 }, Self::Range { min: b0, max: b1 }) => {
+                a0 <= b1 && b0 <= a1
+            }
         }
     }
 }
@@ -280,6 +315,7 @@ pub struct KernelRow {
     pub layouts: LayoutMask,
     pub encoding: EncodingMatch,
     pub head_dim: HeadDimConstraint,
+    pub supports_gqa: bool,
     pub effects: PrecisionEffects,
     pub workspace: WorkspaceRule,
     pub capture_safe: bool,
@@ -311,6 +347,8 @@ pub struct CandidateRejection {
 /// Unified planning error across kernel selection, liveness arena allocation, and residency planning.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
+    #[error("request canceled during planning")]
+    Cancelled,
     #[error(
         "kernel selection refused at node {node_id} ('{node_name}', op={op_tag}, shapes={shapes:?}, target={target}, encoding={encoding:?}): {detail}"
     )]
@@ -361,6 +399,13 @@ pub enum PlanError {
 
 const EXACT: PrecisionEffects = PrecisionEffects::EXACT_DENSE_F32;
 
+const fn half_prob_attention(accumulation: Accumulation) -> PrecisionEffects {
+    PrecisionEffects {
+        accumulation,
+        ..EXACT
+    }
+}
+
 const fn exact_sparsity(sparsity: Sparsity) -> PrecisionEffects {
     PrecisionEffects { sparsity, ..EXACT }
 }
@@ -369,6 +414,20 @@ const fn int8_attention(sparsity: Sparsity) -> PrecisionEffects {
     PrecisionEffects {
         operand_quant: OperandQuant::Int8,
         sparsity,
+        ..EXACT
+    }
+}
+
+/// A quantized-weight GEMM: `operand` is what it quantizes the activation to.
+const fn quant_linear(
+    operand_quant: OperandQuant,
+    weight_fidelity: WeightFidelity,
+    accumulation: Accumulation,
+) -> PrecisionEffects {
+    PrecisionEffects {
+        operand_quant,
+        weight_fidelity,
+        accumulation,
         ..EXACT
     }
 }
@@ -386,6 +445,7 @@ const BASE: KernelRow = KernelRow {
     layouts: LayoutMask::DENSE,
     encoding: EncodingMatch::None,
     head_dim: HeadDimConstraint::Any,
+    supports_gqa: false,
     effects: EXACT,
     workspace: WorkspaceRule::Zero,
     capture_safe: true,
@@ -406,6 +466,23 @@ const fn attention(kernel_id: &'static str, sm_mask: SmMask, activation: DTypeMa
 #[rustfmt::skip]
 const fn cublaslt(kernel_id: &'static str, activation: DTypeMask, w: WeightEncoding) -> KernelRow {
     KernelRow { kernel_id, source: KernelSource::CublasLt, op_tag: OpTag::Linear, activation, encoding: EncodingMatch::Exact(w), workspace: CUBLASLT_WORKSPACE, ..BASE }
+}
+
+/// Linear of a BF16 activation over a weight packed per [`WeightEncoding::quant_layout`].
+#[rustfmt::skip]
+const fn quant_gemm(kernel_id: &'static str, sm_mask: SmMask, w: WeightEncoding, effects: PrecisionEffects, workspace: WorkspaceRule) -> KernelRow {
+    KernelRow { kernel_id, op_tag: OpTag::Linear, sm_mask, activation: DTypeMask::BF16, encoding: EncodingMatch::Exact(w), effects, workspace, ..BASE }
+}
+
+/// The registry kernel the CUDA backend runs first to quantize a quantized GEMM's activation into
+/// the row's workspace (`Prepared { query }` names it): `gemm_int8_mma` and `gemm_fp8_tma` read
+/// the quantized activation, `gemm_nvfp4` quantizes inside.
+pub fn input_quantizer(kernel_id: &str) -> Option<&'static str> {
+    match kernel_id {
+        "gemm_int8_mma" => Some("quantize_int8_hadamard"),
+        "gemm_fp8_tma" => Some("quantize_fp8_rowwise"),
+        _ => None,
+    }
 }
 
 #[rustfmt::skip]
@@ -431,11 +508,20 @@ const fn conv2d(kernel_id: &'static str, activation: DTypeMask, w: EncodingMatch
 const BF16: DTypeMask = DTypeMask::BF16;
 const F16: DTypeMask = DTypeMask::F16;
 const F32: DTypeMask = DTypeMask::F32;
+const BF16_F32: DTypeMask = DTypeMask(DTypeMask::BF16.0 | DTypeMask::F32.0);
+const HALF: DTypeMask = DTypeMask(DTypeMask::BF16.0 | DTypeMask::F16.0);
 const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
+const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
+const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
+    operand_quant: OperandQuant::Int8,
+    weight_fidelity: WeightFidelity::Int8,
+    accumulation: Accumulation::I32,
+    ..EXACT
+};
 
 /// Every row names a real implementation; see `every_kernel_row_matches_kernels_toml`.
 #[rustfmt::skip]
@@ -451,14 +537,24 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
+    // Quantized lanes, W8A8 and (on sm_120/121) W4A4; `gemm_nvfp4` keeps BF16 activations on sm_100/103.
+    quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
+    quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
+    quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
-    // The CUDA backend launches the FA2 kernels at head_dim 128 only; other head dims go to cuDNN.
+    // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
+    // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
+    // (such as VAE attention) routes to dedicated tiled rows (`single_head_sdpa_tiled_*`) that
+    // compute scores/softmax in F32 then cast probabilities to BF16/F16 before `P @ V` (so their
+    // declared `accumulation` is honestly `Bf16` / `F16`, NOT `EXACT`).
     attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
     attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
-    attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Range { min: 257, max: 4096 }, half_prob_attention(Accumulation::Bf16), WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Range { min: 257, max: 4096 }, half_prob_attention(Accumulation::F16), WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
@@ -478,10 +574,15 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_layer_norm", OpTag::LayerNorm, EXACT),
     cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
     cpu("cpu_ref_linear", OpTag::Linear, EXACT),
+    cpu("cpu_ref_modulate", OpTag::Modulate, EXACT),
     cpu("cpu_ref_modulate_linear", OpTag::ModulateLinear, EXACT),
-    cpu("cpu_ref_attention", OpTag::Attention, EXACT),
-    cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)),
-    cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)),
+    cpu("cpu_ref_gate_residual", OpTag::GateResidual, EXACT),
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention", OpTag::Attention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention", OpTag::MaskedAttention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_causal", OpTag::MaskedAttention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_block_sparse", OpTag::MaskedAttention, exact_sparsity(Sparsity::BlockSparse)) },
     cpu("cpu_ref_rope", OpTag::RoPE, EXACT),
     cpu("cpu_ref_qk_norm_rope", OpTag::QkNormRope, EXACT),
     cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
@@ -491,31 +592,56 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_cast", OpTag::Cast, EXACT),
     cpu("cpu_ref_reshape", OpTag::Reshape, EXACT),
     cpu("cpu_ref_slice", OpTag::Slice, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice_at", OpTag::SliceAt, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_write_slice", OpTag::WriteSlice, EXACT) },
     cpu("cpu_ref_concat", OpTag::Concat, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_pad", OpTag::Pad, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..cpu("cpu_ref_upsample_nearest_2x", OpTag::UpsampleNearest2x, EXACT) },
     // Ops `CudaExecBackend` lowers without a registry-named row yet.
     backend("cuda_backend::elementwise", OpTag::Elementwise, NO_W),
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "quick_gelu_workspace_bytes" }, ..backend("cuda_backend::quick_gelu", OpTag::QuickGelu, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::expand", OpTag::Expand, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "scale_by_workspace_bytes" }, ..backend("cuda_backend::scale_by", OpTag::ScaleBy, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_dense", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: EXACT, workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_causal", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::Causal), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_block", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::BlockSparse), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { capture_safe: false, ..backend("cuda_backend::timestep_embedding", OpTag::TimestepEmbedding, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::tap", OpTag::Tap, NO_W) },
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
     KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: INT8_MOD_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_INT8) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::slice_at", OpTag::SliceAt, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::write_slice", OpTag::WriteSlice, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::pad", OpTag::Pad, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..backend("cuda_backend::upsample_nearest_2x", OpTag::UpsampleNearest2x, NO_W) },
     backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
     // F32 conv2d has no cuDNN registry slot; the backend lowers it with a workspace.
     KernelRow { activation: F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "cudnn_conv2d_workspace_bytes" }, ..backend("cuda_backend::conv2d_f32", OpTag::Conv2d, W_F32) },
-    backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::Any),
+    // Vision lowerings: activation and weight domains are what each kernel reads; `cuda_bind`
+    // checks the operand shapes and the encodings these rows cannot express.
+    backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::DenseFloat),
     backend("cuda_backend::permute", OpTag::Permute, NO_W),
     backend("cuda_backend::pixel_shuffle", OpTag::PixelShuffle, NO_W),
     backend("cuda_backend::pad_2d", OpTag::Pad2d, NO_W),
-    backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, EncodingMatch::Any),
+    backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, W_F32),
     backend("cuda_backend::adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, NO_W),
     backend("cuda_backend::interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, NO_W),
-    backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W),
-    backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W),
-    backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W),
-    backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::Any),
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W) },
+    // Strip-tiled im2col + cuBLASLt: its im2col and output strips come from a planned workspace.
+    KernelRow { activation: BF16_F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "deform_conv2d_im2col_bytes" }, ..backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::DenseFloat) },
     backend("cuda_backend::mul_spatial_gate", OpTag::MulSpatialGate, NO_W),
-    backend("cuda_backend::l2_normalize_rows", OpTag::L2NormalizeRows, NO_W),
-    backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W),
-    backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::Any),
-    backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W),
+    KernelRow { activation: F32, ..backend("cuda_backend::l2_normalize_rows", OpTag::L2NormalizeRows, NO_W) },
+    KernelRow { activation: F32, ..backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W) },
+    KernelRow { activation: F32, ..backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::DenseFloat) },
+    KernelRow { activation: F32, ..backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W) },
     cpu("cpu_ref_weight_const", OpTag::WeightConst, EXACT),
     cpu("cpu_ref_permute", OpTag::Permute, EXACT),
     cpu("cpu_ref_pixel_shuffle", OpTag::PixelShuffle, EXACT),
@@ -532,6 +658,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_bmm_nt", OpTag::BmmNT, EXACT),
     cpu("cpu_ref_scale_softmax_rows", OpTag::ScaleSoftmaxRows, EXACT),
     cpu("cpu_ref_aim_gate_fuse", OpTag::AimGateFuse, EXACT),
+    cpu("cpu_ref_quick_gelu", OpTag::QuickGelu, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_expand", OpTag::Expand, EXACT) },
+    cpu("cpu_ref_scale_by", OpTag::ScaleBy, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
+    cpu("cpu_ref_moe", OpTag::Moe, EXACT),
+    cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -560,14 +694,21 @@ pub fn select_kernel_from_table(
     // Dtype and layout come from the primary input; auxiliary inputs (RoPE cos/sin tables) differ.
     let primary = input_descs.first();
     let head_dim = match &node.op {
-        OpKind::Attention(params) => Some(params.head_dim),
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
+            Some(params.head_dim)
+        }
         OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
+    let is_gqa = matches!(
+        &node.op,
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. }
+            if params.kv_heads != params.heads
+    );
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
-        OpKind::Attention(params) => {
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
             let mask_sparsity = params.mask.required_sparsity().mask();
             req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
         }
@@ -585,6 +726,7 @@ pub fn select_kernel_from_table(
             || !candidate.sm_mask.contains(target)
             || !candidate.encoding.matches(encoding)
             || !candidate.head_dim.matches(head_dim)
+            || (is_gqa && !candidate.supports_gqa)
             || !primary.is_none_or(|d| {
                 candidate.activation.contains(d.dtype) && candidate.layouts.contains(d.layout)
             })
@@ -673,6 +815,7 @@ pub fn resolve_workspaces(
     mut query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
 ) -> Result<(), PlanError> {
     for choice in choices.iter_mut().filter(|c| c.workspace_bytes.is_none()) {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
@@ -697,6 +840,7 @@ pub fn select_kernels_for_graph_with_table(
 ) -> Result<Vec<KernelChoice>, PlanError> {
     let mut choices = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         let mut input_descs = Vec::with_capacity(node.inputs.len());
         for &val_id in &node.inputs {
             let desc = graph.value_desc(val_id).ok_or_else(|| {
@@ -851,14 +995,24 @@ mod tests {
                         .into_iter()
                         .filter(|&dt| row.activation.contains(dt))
                         .collect();
+                    // An int8/fp8 GEMM reads the activation its quantizer writes into the row's
+                    // workspace, so the row's input is the quantizer's.
+                    let input = match input_quantizer(id) {
+                        Some(quantizer) => {
+                            let query = WorkspaceRule::Prepared { query: quantizer };
+                            assert_eq!(row.workspace, query, "'{id}' workspace");
+                            &reg[quantizer]
+                        }
+                        None => e,
+                    };
                     if !floats.is_empty() {
                         let ok = inputs.iter().all(|dt| floats.contains(dt));
                         assert!(ok, "'{id}' reads {inputs:?}, registry domain {floats:?}");
-                    } else if !e.domain.is_empty() {
+                    } else if !input.domain.is_empty() {
                         let [dt] = inputs[..] else {
                             panic!("'{id}' must declare one input dtype, got {inputs:?}");
                         };
-                        match (e.first_arg.as_deref(), dt) {
+                        match (input.first_arg.as_deref(), dt) {
                             (Some("*const c_void"), _) => {
                                 let c_type = match dt {
                                     DType::Bf16 => "__nv_bfloat16",
@@ -868,7 +1022,7 @@ mod tests {
                                 let path = format!(
                                     "{}/../strassen-kernels/csrc/{}",
                                     env!("CARGO_MANIFEST_DIR"),
-                                    e.unit
+                                    input.unit
                                 );
                                 let src = std::fs::read_to_string(&path)
                                     .unwrap_or_else(|err| panic!("{path}: {err}"));
@@ -920,11 +1074,17 @@ mod tests {
                         id.starts_with("cuda_backend::"),
                         "'{id}' must not look like a kernel"
                     );
-                    assert_eq!(row.sm_mask, SmMask::ALL_CUDA);
-                    // A backend lowering must not shadow a registry row for the same op and dtype.
+                    let expected_sm = if row.encoding == W_INT8 {
+                        SmMask::INT8_MMA
+                    } else {
+                        SmMask::ALL_CUDA
+                    };
+                    assert_eq!(row.sm_mask, expected_sm, "'{id}' SM mask");
+                    // A backend lowering must not shadow a registry row for the same op, dtype, and head_dim.
                     let shadows = |r: &&KernelRow| {
                         matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)
                             && r.op_tag == row.op_tag
+                            && r.head_dim.overlaps(row.head_dim)
                             && dtypes
                                 .iter()
                                 .any(|&d| r.activation.contains(d) && row.activation.contains(d))
@@ -1051,5 +1211,50 @@ mod tests {
         let arena = &ladder.primary().expect("tier 0").arena;
         assert_eq!(arena.kernel_choices[0].workspace_bytes, Some(QUERIED));
         assert_eq!(arena.workspace_slices[&graph.nodes[0].id].len, QUERIED);
+    }
+
+    #[test]
+    fn single_head_sdpa_tiled_honestly_declares_half_probability_precision_not_exact() {
+        use crate::exec::graph::AccumulationMask;
+
+        let bf16_row = KERNEL_TABLE
+            .iter()
+            .find(|r| r.kernel_id == "cuda_backend::single_head_sdpa_tiled_bf16")
+            .expect("single_head_sdpa_tiled_bf16 row");
+        let f16_row = KERNEL_TABLE
+            .iter()
+            .find(|r| r.kernel_id == "cuda_backend::single_head_sdpa_tiled_f16")
+            .expect("single_head_sdpa_tiled_f16 row");
+        assert_ne!(bf16_row.effects, PrecisionEffects::EXACT_DENSE_F32);
+        assert_ne!(f16_row.effects, PrecisionEffects::EXACT_DENSE_F32);
+        assert_eq!(bf16_row.effects.accumulation, Accumulation::Bf16);
+        assert_eq!(f16_row.effects.accumulation, Accumulation::F16);
+
+        // Strict exact F32-accumulation contract MUST refuse half-cast probability rows!
+        let exact_bf16 = attention_graph(DType::Bf16, 512, AttentionMask::Dense, PrecisionReq::exact_dense());
+        assert!(matches!(
+            select_kernels_for_graph(&exact_bf16, ExecTarget::Sm120),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+        let exact_f16 = attention_graph(DType::Fp16, 512, AttentionMask::Dense, PrecisionReq::exact_dense());
+        assert!(matches!(
+            select_kernels_for_graph(&exact_f16, ExecTarget::Sm120),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+
+        // Explicitly permitting BF16 / F16 probability precision selects the honest row.
+        let allow_bf16 = PrecisionReq::exact_dense()
+            .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16));
+        let g_bf16 = attention_graph(DType::Bf16, 512, AttentionMask::Dense, allow_bf16);
+        let c_bf16 = select_kernels_for_graph(&g_bf16, ExecTarget::Sm120).unwrap();
+        assert_eq!(c_bf16[0].kernel_id, "cuda_backend::single_head_sdpa_tiled_bf16");
+        assert_eq!(c_bf16[0].effects.accumulation, Accumulation::Bf16);
+
+        let allow_f16 = PrecisionReq::exact_dense()
+            .with_accumulation(AccumulationMask::F32.union(AccumulationMask::F16));
+        let g_f16 = attention_graph(DType::Fp16, 512, AttentionMask::Dense, allow_f16);
+        let c_f16 = select_kernels_for_graph(&g_f16, ExecTarget::Sm120).unwrap();
+        assert_eq!(c_f16[0].kernel_id, "cuda_backend::single_head_sdpa_tiled_f16");
+        assert_eq!(c_f16[0].effects.accumulation, Accumulation::F16);
     }
 }

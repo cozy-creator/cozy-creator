@@ -1452,8 +1452,10 @@ pub enum Request {
     ChildPoll(ChildPoll),
     ChildCancel(ChildCancel),
     ChildForget(ChildForget),
-    /// A deviceless root's GPUs end (`Context.release_gpus()`).
+    /// A parent releasing its GPU lane/grant while parked awaiting a child (`cr-444` Spec #5).
     GpuRelease(GpuRelease),
+    /// A parent reacquiring its previously released GPU lane/grant after a child wait resumes.
+    GpuReacquire(GpuReacquire),
     /// A hint about a future call: Engine may prepare its weights.
     ModelPrefetch(ModelPrefetch),
     /// A model this call reads now: Engine fetches what of it isn't here before every other download, and answers once
@@ -1515,9 +1517,17 @@ pub struct ChildForget {
     pub call_index: u64,
 }
 
-/// A deviceless root giving up its GPUs; it has no fields.
+/// A parent giving up its GPU lane/grant while suspended awaiting a child; it has no fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuRelease {}
+
+/// Reacquire a parent GPU grant previously released via [`GpuRelease`] (`cr-444` Spec #5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuReacquire {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grant_token: String,
+}
 
 /// A future call's callee and its model choices, for Engine to prepare.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1624,6 +1634,7 @@ impl Request {
             "child_cancel" => Request::ChildCancel(one(fields)?),
             "child_forget" => Request::ChildForget(one(fields)?),
             "gpu_release" => Request::GpuRelease(one(fields)?),
+            "gpu_reacquire" => Request::GpuReacquire(one(fields)?),
             "model_prefetch" => Request::ModelPrefetch(one(fields)?),
             "model_need" => Request::ModelNeed(one(fields)?),
             "publish" => Request::Publish(one(fields)?),

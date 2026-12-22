@@ -52,12 +52,26 @@ pub fn emit_rgb8_image(
     seed: Option<u64>,
     prompt: Option<String>,
 ) -> Result<ImageArtifact> {
+    emit_rgb8_image_with_taps(ctx, rgb, width, height, format, seed, prompt, ImageTaps::First)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_rgb8_image_with_taps(
+    ctx: &mut RunCtx<'_>,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    seed: Option<u64>,
+    prompt: Option<String>,
+    taps: ImageTaps,
+) -> Result<ImageArtifact> {
     if ctx.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
     let bytes = image::encode_image_rgb(rgb, width, height, format_for(format)?)?;
     let artifact = ctx.emit_image(bytes, format, width, height, seed, prompt)?;
-    tap_image(ctx, rgb, width, height, 3, ImageTaps::First);
+    tap_image(ctx, rgb, width, height, 3, taps);
     Ok(artifact)
 }
 

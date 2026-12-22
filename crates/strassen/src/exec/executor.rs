@@ -18,18 +18,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
-    DType, ElementwiseOp, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc, ValId, WeightRef,
+    DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
+    ValId, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
-    tiled_tensor_desc,
+    ArenaSlice, CompiledPlan, EventId, HardwareBudget, PlanLadder, ResidencyMode, RowTile,
+    ScheduleOp, SlotRef, tiled_tensor_desc,
+};
+use crate::exec::tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 /// Typed execution failure surface.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExecError {
+    #[error("request canceled during execution")]
+    Cancelled,
     #[error("schedule verification failed before execution: {0}")]
     CheckFailed(#[from] CheckError),
     #[error(
@@ -65,6 +71,25 @@ pub enum ExecError {
         attempted: usize,
         last_error: String,
     },
+    #[error(
+        "CUDA execution required at {context}, but backend target is {actual_target} ({detail})"
+    )]
+    CudaRequired {
+        context: String,
+        actual_target: ExecTarget,
+        detail: String,
+    },
+    #[error("tensor value {tensor_id} (gen {handle_generation}) lost: {reason}")]
+    ValueLost {
+        tensor_id: u64,
+        handle_generation: u64,
+        live_generation: u64,
+        reason: String,
+    },
+    #[error("invalid tensor binding at {context}: {detail}")]
+    InvalidTensorBinding { context: String, detail: String },
+    #[error("unsupported execution configuration at {context}: {detail}")]
+    Unsupported { context: String, detail: String },
 }
 
 /// Output bytes and execution receipt returned by [`execute_plan`].
@@ -98,9 +123,27 @@ pub trait ExecBackend {
         })
     }
 
+    /// Verify that bound weight sources support all encoded weight layouts (`Int8`, `Fp8`,
+    /// `NvFp4`) referenced by `graph` before planning completes (`review-5400-ulysses-kernels` S4).
+    fn validate_weight_sources(&self, _graph: &OpGraph) -> Result<(), PlanError> {
+        Ok(())
+    }
+
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
+
+    /// Pre-allocate or reserve surviving device output buffers BEFORE `Ready` (before
+    /// `allocations_since_ready` / `StreamAllocWitness` snapshots) so `retain_device_output`
+    /// performs zero allocations after `Ready` (`cr-444` Standards #2/#4, `review-5400-exec` S4).
+    fn prepare_device_outputs(
+        &mut self,
+        _graph: &OpGraph,
+        _plan: &CompiledPlan,
+        _output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(), ExecError> {
+        Ok(())
+    }
 
     /// Count of device/arena allocations performed since the `Ready` boundary.
     fn allocations_since_ready(&self) -> u64;
@@ -150,6 +193,104 @@ pub trait ExecBackend {
 
     /// Drain in-flight work and release all ephemeral arena and staging buffers before retry/exit.
     fn drain_and_release_ephemeral(&mut self);
+
+    /// Drain in-flight work and release ephemeral arena/staging buffers while keeping shared
+    /// immutable pinned weights warm (`cr-434` §6 rule 6: canceling one borrower must not evict
+    /// shared immutable weights). Defaults to [`Self::drain_and_release_ephemeral`].
+    fn drain_ephemeral_keep_pinned(&mut self) {
+        self.drain_and_release_ephemeral();
+    }
+
+    /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
+    fn calibrate_budget(
+        &self,
+        _fp: Option<GraphFingerprint>,
+        base: HardwareBudget,
+    ) -> HardwareBudget {
+        base
+    }
+
+    fn begin_run_telemetry(&mut self) {}
+    fn record_host_output_readback(&mut self, _bytes: u64) {}
+
+    fn validate_device_input(
+        &self,
+        _expected_desc: &TensorDesc,
+        _expected_bytes: u64,
+        _handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        unsupported_device_tensors("validate_device_input")
+    }
+
+    fn copy_device_input(
+        &mut self,
+        _slice: &ArenaSlice,
+        _expected_desc: &TensorDesc,
+        _handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        unsupported_device_tensors("copy_device_input")
+    }
+
+    fn retain_device_output(
+        &mut self,
+        _val_id: ValId,
+        _slice: &ArenaSlice,
+        _desc: &TensorDesc,
+    ) -> Result<DeviceTensorId, ExecError> {
+        unsupported_device_tensors("retain_device_output")
+    }
+
+    fn retain_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        unsupported_device_tensors("retain_device_tensor")
+    }
+
+    fn release_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        unsupported_device_tensors("release_device_tensor")
+    }
+
+    fn readback_device_tensor(&mut self, _handle: &DeviceTensorId) -> Result<Vec<u8>, ExecError> {
+        unsupported_device_tensors("readback_device_tensor")
+    }
+
+    fn import_device_tensor(
+        &mut self,
+        _desc: TensorDesc,
+        _bytes: &[u8],
+    ) -> Result<DeviceTensorId, ExecError> {
+        unsupported_device_tensors("import_device_tensor")
+    }
+
+    /// Execute one verified [`CompiledPlan`] with mixed host/device bindings.
+    ///
+    /// Defaults to the canonical eager walker [`execute_plan_inner`]; backends with CUDA Graph or
+    /// streaming graphlet capture override this so [`OomStepDownRunner`] is the single recovery
+    /// loop for both eager and captured runs (`cr-444` Standards #4, `review-5400-exec` S9).
+    ///
+    /// When `allow_graph_capture` is `false` (default for legacy [`OomStepDownRunner::run`],
+    /// `L1`), backends MUST execute eagerly without capturing whole-plan CUDA graphs or streaming
+    /// graphlets.
+    fn execute_bound_plan(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+        allow_graph_capture: bool,
+    ) -> Result<BoundExecOutput, ExecError>
+    where
+        Self: Sized,
+    {
+        let _ = allow_graph_capture;
+        execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
+    }
+}
+
+fn unsupported_device_tensors<T>(context: &str) -> Result<T, ExecError> {
+    Err(ExecError::Backend {
+        context: context.to_owned(),
+        detail: "backend does not support device-resident tensors".to_owned(),
+    })
 }
 
 /// Execute a single [`CompiledPlan`] after verifying its two-stream schedule, asserting zero
@@ -160,20 +301,57 @@ pub fn execute_plan<B: ExecBackend>(
     backend: &mut B,
     inputs: &BTreeMap<ValId, Vec<u8>>,
 ) -> Result<ExecOutput, ExecError> {
+    let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+        .iter()
+        .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+        .collect();
+    let bound_outputs = BTreeMap::new();
+    let out = execute_plan_inner(graph, plan, backend, &bound_inputs, &bound_outputs, false)?;
+    Ok(ExecOutput {
+        outputs: out.host_outputs,
+        residency_mode: out.residency_mode,
+        allocations_during_run: out.allocations_during_run,
+        check_receipt: out.check_receipt,
+    })
+}
+
+/// Execute a single [`CompiledPlan`] accepting mixed host and backend-owned device inputs
+/// ([`ExecInput`]) and retaining requested outputs directly on device ([`ExecOutputBinding`])
+/// with zero per-step host round-trips and repeated-output alias refcounting (`cr-434` §6).
+pub fn execute_plan_with_bindings<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+) -> Result<BoundExecOutput, ExecError> {
+    execute_plan_inner(graph, plan, backend, inputs, output_bindings, true)
+}
+
+pub(crate) fn execute_plan_inner<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    build_ordered: bool,
+) -> Result<BoundExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
     let check_receipt = verify_schedule(graph, plan)?;
 
-    // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
+    // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
+    //    before prepare() mutates warm backend state. Refuse device bindings on tiled tiers
+    //    rather than silently round-tripping through host RAM (`review-5400-exec` S6).
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
-        let Some(bytes) = inputs.get(&inp_val) else {
+        let Some(input) = inputs.get(&inp_val) else {
             return Err(ExecError::MissingInput(inp_val));
         };
+        let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+            context: format!("input {inp_val}"),
+            detail: "missing value descriptor".to_owned(),
+        })?;
         let expected_u64 = if is_tiled {
-            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "missing value descriptor".to_owned(),
-            })?;
             desc.byte_len().map_err(|e| ExecError::Backend {
                 context: format!("input {inp_val}"),
                 detail: e.to_string(),
@@ -187,23 +365,50 @@ pub fn execute_plan<B: ExecBackend>(
             })?;
             slice.len
         };
-        let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
-            context: format!("input {inp_val}"),
-            detail: "input length exceeds usize".to_owned(),
-        })?;
-        if bytes.len() != expected {
-            return Err(ExecError::ByteLengthMismatch {
-                context: format!("input {inp_val}"),
-                expected,
-                actual: bytes.len(),
-            });
+        match input {
+            ExecInput::Host(bytes) => {
+                let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {
+                    context: format!("input {inp_val}"),
+                    detail: "input length exceeds usize".to_owned(),
+                })?;
+                if bytes.len() != expected {
+                    return Err(ExecError::ByteLengthMismatch {
+                        context: format!("input {inp_val}"),
+                        expected,
+                        actual: bytes.len(),
+                    });
+                }
+            }
+            ExecInput::Device(handle) => {
+                if is_tiled {
+                    return Err(ExecError::Unsupported {
+                        context: format!("ActivationStriped input {inp_val}"),
+                        detail: "device-resident inputs are unsupported on ActivationStriped tiers (refusing silent host readback)".to_owned(),
+                    });
+                }
+                backend.validate_device_input(desc, expected_u64, handle)?;
+            }
+        }
+    }
+    if is_tiled {
+        for out_val in graph.unique_outputs() {
+            if output_bindings.get(&out_val).copied() == Some(ExecOutputBinding::Device) {
+                return Err(ExecError::Unsupported {
+                    context: format!("ActivationStriped output {out_val}"),
+                    detail: "device-resident outputs are unsupported on ActivationStriped tiers (refusing silent host round-trip)".to_owned(),
+                });
+            }
         }
     }
 
-    // 3. Provision physical backing (`Preparing -> Ready`).
+    // 3. Reset per-run transfer counters, provision physical backing, and pre-reserve surviving
+    //    device output buffers (`Preparing -> Ready`).
+    backend.begin_run_telemetry();
     backend.prepare(graph, plan)?;
+    backend.prepare_device_outputs(graph, plan, output_bindings)?;
 
-    // 4. Upload external inputs (untiled) OR pre-allocate host output buffers (physically tiled).
+    // 4. Sample Ready baseline BEFORE any input copy (`review-5400-exec` S4) and bind inputs.
+    let allocs_before = backend.allocations_since_ready();
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
         for out_val in graph.unique_outputs() {
@@ -223,14 +428,21 @@ pub fn execute_plan<B: ExecBackend>(
         }
     } else {
         for &inp_val in &graph.inputs {
-            let bytes = &inputs[&inp_val];
             let slice = &plan.arena.value_slices[&inp_val];
-            backend.write_input(slice, bytes)?;
+            match &inputs[&inp_val] {
+                ExecInput::Host(bytes) => backend.write_input(slice, bytes)?,
+                ExecInput::Device(handle) => {
+                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing value descriptor".to_owned(),
+                    })?;
+                    backend.copy_device_input(slice, desc, handle)?;
+                }
+            }
         }
     }
 
     // 5. Run the exact checked schedule with zero unplanned allocations permitted.
-    let allocs_before = backend.allocations_since_ready();
     let mut active_tile: Option<RowTile> = None;
 
     for op in &plan.schedule {
@@ -257,7 +469,15 @@ pub fn execute_plan<B: ExecBackend>(
                 ..
             } => {
                 active_tile = Some(*tile);
-                let host = inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))?;
+                let host: &[u8] = match inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))? {
+                    ExecInput::Host(bytes) => bytes,
+                    ExecInput::Device(_) => {
+                        return Err(ExecError::Unsupported {
+                            context: format!("TileInputRead({val_id})"),
+                            detail: "device-resident inputs are unsupported on ActivationStriped tiers".to_owned(),
+                        });
+                    }
+                };
                 let start = usize::try_from(*host_byte_offset).map_err(|_| ExecError::Backend {
                     context: format!("TileInputRead({val_id})"),
                     detail: "host_byte_offset exceeds usize".to_owned(),
@@ -364,6 +584,7 @@ pub fn execute_plan<B: ExecBackend>(
                 ..
             } => {
                 let chunk = backend.read_output(slice)?;
+                backend.record_host_output_readback(chunk.len() as u64);
                 let dst_buf = tiled_outputs.get_mut(val_id).ok_or_else(|| ExecError::Backend {
                     context: format!("TileOutputWrite({val_id})"),
                     detail: "missing pre-allocated tiled host output buffer".to_owned(),
@@ -397,35 +618,154 @@ pub fn execute_plan<B: ExecBackend>(
         }
     }
 
+    // 6. Export declared graph outputs into host buffers and/or pre-allocated device buffers.
+    let (host_outputs, device_outputs, ordered_outputs) = export_bound_outputs(
+        graph,
+        plan,
+        backend,
+        output_bindings,
+        is_tiled.then_some(tiled_outputs),
+        build_ordered,
+    )?;
+
+    // 7. Enforce zero unplanned allocations across the ENTIRE Ready -> output-export window!
     let allocs_after = backend.allocations_since_ready();
     let unplanned = allocs_after.saturating_sub(allocs_before);
     if unplanned > 0 {
+        release_exported_device_outputs(backend, &device_outputs, &ordered_outputs);
         return Err(ExecError::UnplannedAllocation { count: unplanned });
     }
 
-    // 6. Read declared graph outputs from their planned arena slices (or tiled host output map).
-    let outputs = if is_tiled {
-        tiled_outputs
-    } else {
-        let mut out = BTreeMap::new();
-        for out_val in graph.unique_outputs() {
-            let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
-                ExecError::Backend {
-                    context: format!("output {out_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                }
-            })?;
-            out.insert(out_val, backend.read_output(slice)?);
-        }
-        out
-    };
-
-    Ok(ExecOutput {
-        outputs,
+    Ok(BoundExecOutput {
+        ordered_outputs,
+        host_outputs,
+        device_outputs,
         residency_mode: plan.residency_mode,
         allocations_during_run: unplanned,
         check_receipt,
     })
+}
+
+pub(crate) fn release_exported_device_outputs<B: ExecBackend>(
+    backend: &mut B,
+    device_outputs: &BTreeMap<ValId, DeviceTensorId>,
+    ordered_outputs: &[BoundOutputValue],
+) {
+    let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for item in ordered_outputs {
+        if let BoundOutputValue::Device(h) = item {
+            *counts.entry(h.id()).or_insert(0) += 1;
+        }
+    }
+    for handle in device_outputs.values() {
+        let n = counts.get(&handle.id()).copied().unwrap_or(1);
+        for _ in 0..n {
+            let _ = backend.release_device_tensor(handle);
+        }
+    }
+}
+
+pub(crate) fn export_bound_outputs<B: ExecBackend>(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    backend: &mut B,
+    output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    mut tiled_outputs: Option<BTreeMap<ValId, Vec<u8>>>,
+    build_ordered: bool,
+) -> Result<
+    (
+        BTreeMap<ValId, Vec<u8>>,
+        BTreeMap<ValId, DeviceTensorId>,
+        Vec<BoundOutputValue>,
+    ),
+    ExecError,
+> {
+    let mut host_outputs = BTreeMap::new();
+    let mut device_outputs = BTreeMap::new();
+    let mut ordered_outputs = if build_ordered {
+        Vec::with_capacity(graph.outputs.len())
+    } else {
+        Vec::new()
+    };
+
+    let res: Result<(), ExecError> = (|| {
+        for out_val in graph.unique_outputs() {
+            let binding = output_bindings
+                .get(&out_val)
+                .copied()
+                .unwrap_or(ExecOutputBinding::Host);
+            let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
+                context: format!("output {out_val}"),
+                detail: "missing value descriptor".to_owned(),
+            })?;
+            match binding {
+                ExecOutputBinding::Host => {
+                    let bytes = if let Some(ref mut tiled) = tiled_outputs {
+                        tiled.remove(&out_val).ok_or_else(|| ExecError::Backend {
+                            context: format!("output {out_val}"),
+                            detail: "missing tiled output buffer".to_owned(),
+                        })?
+                    } else {
+                        let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("output {out_val}"),
+                                detail: "missing planned arena slice".to_owned(),
+                            }
+                        })?;
+                        let b = backend.read_output(slice)?;
+                        backend.record_host_output_readback(b.len() as u64);
+                        b
+                    };
+                    host_outputs.insert(out_val, bytes);
+                }
+                ExecOutputBinding::Device => {
+                    let handle = if let Some(ref mut tiled) = tiled_outputs {
+                        let bytes = tiled.remove(&out_val).ok_or_else(|| ExecError::Backend {
+                            context: format!("output {out_val}"),
+                            detail: "missing tiled output buffer".to_owned(),
+                        })?;
+                        backend.import_device_tensor(desc.clone(), &bytes)?
+                    } else {
+                        let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("output {out_val}"),
+                                detail: "missing planned arena slice".to_owned(),
+                            }
+                        })?;
+                        backend.retain_device_output(out_val, slice, desc)?
+                    };
+                    device_outputs.insert(out_val, handle);
+                }
+            }
+        }
+
+        if build_ordered {
+            let mut seen_device = BTreeSet::new();
+            for &out_val in &graph.outputs {
+                if let Some(handle) = device_outputs.get(&out_val) {
+                    if !seen_device.insert(out_val) {
+                        backend.retain_device_tensor(handle)?;
+                    }
+                    ordered_outputs.push(BoundOutputValue::Device(handle.clone()));
+                } else if let Some(bytes) = host_outputs.get(&out_val) {
+                    ordered_outputs.push(BoundOutputValue::Host(bytes.clone()));
+                } else {
+                    return Err(ExecError::Backend {
+                        context: format!("output {out_val}"),
+                        detail: "missing exported output".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        release_exported_device_outputs(backend, &device_outputs, &ordered_outputs);
+        return Err(err);
+    }
+
+    Ok((host_outputs, device_outputs, ordered_outputs))
 }
 
 /// Outcome of one tier attempt in [`OomStepDownRunner`].
@@ -459,20 +799,149 @@ pub struct StepDownReceipt {
 /// Runs tier 0 (fastest feasible residency plan) first; if `ExecError::OutOfMemory` occurs at
 /// preparation or at a step/block boundary, cleanly drains ephemeral buffers and steps down to
 /// progressively tighter residency tiers until execution succeeds or the ladder is exhausted.
-pub struct OomStepDownRunner;
+///
+/// `allow_graph_capture` defaults to `false` (eager execution) for legacy [`Self::run`] (`L1`)
+/// so offloaded models never unexpectedly capture whole-plan graphs or streaming graphlets unless
+/// explicitly opted in via [`Self::with_graph_capture`], [`Self::run_with_graph_capture`], or
+/// [`Self::run_with_bindings`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OomStepDownRunner {
+    pub allow_graph_capture: bool,
+}
 
 impl OomStepDownRunner {
+    /// Construct a runner with `allow_graph_capture = false` (eager by default, `L1`).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            allow_graph_capture: false,
+        }
+    }
+
+    /// Explicitly opt into (or out of) whole-plan / streaming CUDA Graph capture on this runner.
+    #[inline]
+    pub const fn with_graph_capture(mut self, allow_graph_capture: bool) -> Self {
+        self.allow_graph_capture = allow_graph_capture;
+        self
+    }
+
+    /// Execute `ladder` with host-only inputs. Defaults to eager (`allow_graph_capture = false`,
+    /// `L1`) so legacy callers never trigger unplanned CUDA graph/graphlet capture.
     pub fn run<B: ExecBackend>(
         graph: &OpGraph,
         ladder: &PlanLadder,
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        Self::new().run_host(graph, ladder, backend, inputs)
+    }
+
+    /// Execute `ladder` with host-only inputs and an explicit `allow_graph_capture` opt-in (`L1`).
+    pub fn run_with_graph_capture<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+        allow_graph_capture: bool,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        Self::new()
+            .with_graph_capture(allow_graph_capture)
+            .run_host(graph, ladder, backend, inputs)
+    }
+
+    /// Execute `ladder` with host-only inputs honoring `self.allow_graph_capture`.
+    pub fn run_host<B: ExecBackend>(
+        &self,
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+            .iter()
+            .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+            .collect();
+        let (out, receipt) = Self::run_inner(
+            graph,
+            ladder,
+            backend,
+            &bound_inputs,
+            &BTreeMap::new(),
+            false,
+            false,
+            self.allow_graph_capture,
+        )?;
+        Ok((
+            ExecOutput {
+                outputs: out.host_outputs,
+                residency_mode: out.residency_mode,
+                allocations_during_run: out.allocations_during_run,
+                check_receipt: out.check_receipt,
+            },
+            receipt,
+        ))
+    }
+
+    /// Execute `ladder` with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s,
+    /// stepping down cleanly on [`ExecError::OutOfMemory`] while preserving surviving
+    /// device-resident tensors across retries (`cr-434` §6 & §7) and explicitly opting into
+    /// CUDA Graph / streaming graphlet capture when enabled on `backend`.
+    pub fn run_with_bindings<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        Self::new()
+            .with_graph_capture(true)
+            .run_bound(graph, ladder, backend, inputs, output_bindings)
+    }
+
+    /// Execute `ladder` with mixed host/device bindings honoring `self.allow_graph_capture`.
+    pub fn run_bound<B: ExecBackend>(
+        &self,
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        Self::run_inner(
+            graph,
+            ladder,
+            backend,
+            inputs,
+            output_bindings,
+            true,
+            true,
+            self.allow_graph_capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+        keep_pinned_on_non_oom: bool,
+        allow_graph_capture: bool,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
 
         for (tier_index, plan) in ladder.plans.iter().enumerate() {
-            match execute_plan(graph, plan, backend, inputs) {
+            match backend.execute_bound_plan(
+                graph,
+                plan,
+                inputs,
+                output_bindings,
+                build_ordered,
+                allow_graph_capture,
+            ) {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -480,13 +949,15 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::Succeeded,
                     });
-                    let receipt = StepDownReceipt {
-                        winning_tier_index: tier_index,
-                        winning_mode: plan.residency_mode,
-                        step_downs: tier_index,
-                        attempts,
-                    };
-                    return Ok((output, receipt));
+                    return Ok((
+                        output,
+                        StepDownReceipt {
+                            winning_tier_index: tier_index,
+                            winning_mode: plan.residency_mode,
+                            step_downs: tier_index,
+                            attempts,
+                        },
+                    ));
                 }
                 Err(ExecError::OutOfMemory {
                     location,
@@ -506,7 +977,11 @@ impl OomStepDownRunner {
                     backend.drain_and_release_ephemeral();
                 }
                 Err(non_oom) => {
-                    backend.drain_and_release_ephemeral();
+                    if keep_pinned_on_non_oom {
+                        backend.drain_ephemeral_keep_pinned();
+                    } else {
+                        backend.drain_and_release_ephemeral();
+                    }
                     return Err(non_oom);
                 }
             }
@@ -1163,12 +1638,347 @@ impl ExecBackend for CpuRefBackend {
                         }
                         ElementwiseOp::Sigmoid => 1.0_f32 / (1.0_f32 + (-a).exp()),
                         ElementwiseOp::TwoSigmoid => 2.0_f32 / (1.0_f32 + (-a).exp()),
-                        ElementwiseOp::GeluErf => {
-                            let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-                            0.5_f32 * a * (1.0_f32 + (c * (a + 0.044_715_f32 * a * a * a)).tanh())
+                        ElementwiseOp::GeluErf => gelu_erf(a),
+                        ElementwiseOp::Clamp { min, max } => {
+                            let lo = min.to_f32();
+                            let hi = max.to_f32();
+                            if a < lo {
+                                lo
+                            } else if a > hi {
+                                hi
+                            } else {
+                                a
+                            }
+                        }
+                        ElementwiseOp::ScaleBy => {
+                            let s = read_elem_f32(
+                                &self.arena,
+                                input_slices[1].1.offset as usize,
+                                0,
+                                input_descs[1].dtype,
+                            )?;
+                            a * s
                         }
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;
+                }
+                Ok(())
+            }
+            OpKind::QuickGelu => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.arena, in_off, i, in_desc.dtype)?;
+                    let gate = if in_desc.dtype == DType::Bf16 {
+                        bf16_bits_to_f32(f32_to_bf16_bits(a * 1.702_f32))
+                    } else {
+                        a * 1.702_f32
+                    };
+                    let sig = 1.0_f32 / (1.0_f32 + (-gate).exp());
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, a * sig)?;
+                }
+                Ok(())
+            }
+            OpKind::ScaleBy => {
+                let x_desc = input_descs[0];
+                let s_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let x_off = input_slices[0].1.offset as usize;
+                let s_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let s = read_elem_f32(&self.arena, s_off, 0, s_desc.dtype)?;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.arena, x_off, i, x_desc.dtype)?;
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, a * s)?;
+                }
+                Ok(())
+            }
+            OpKind::Expand { target_shape } => {
+                let in_desc = input_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let eb = in_desc.dtype.byte_size();
+                let out_rank = target_shape.len();
+                let in_rank = in_desc.shape.len();
+                let pad = out_rank.saturating_sub(in_rank);
+                let mut in_strides = vec![1usize; in_rank];
+                for d in (0..in_rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_desc.shape[d + 1];
+                }
+                let out_numel: usize = target_shape.iter().product();
+                for lin in 0..out_numel {
+                    let mut rem = lin;
+                    let mut src_idx = 0usize;
+                    for d in (0..out_rank).rev() {
+                        let dim = target_shape[d];
+                        let coord = rem % dim;
+                        rem /= dim;
+                        if d >= pad {
+                            let id = d - pad;
+                            let in_dim = in_desc.shape[id];
+                            let sc = if in_dim == 1 { 0 } else { coord };
+                            src_idx += sc * in_strides[id];
+                        }
+                    }
+                    let s_byte = in_off + src_idx * eb;
+                    let d_byte = out_off + lin * eb;
+                    self.arena.copy_within(s_byte..s_byte + eb, d_byte);
+                }
+                Ok(())
+            }
+            OpKind::ShardSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let out_bytes = output_slices[0].1.len as usize;
+                self.arena[out_off..out_off + out_bytes].fill(0);
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let copy_len = (*global_len).min(in_axis).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + o * in_axis * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::GatherSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let copy_len = (*global_len).min(in_axis).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + o * in_axis * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                use crate::exec::graph::{FfnAct, MoeExpertWeights, RouterScore};
+                let router_score = &router.score;
+                let renormalize = &router.renorm;
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let tokens = numel / (*in_features).max(1);
+                let rw_bytes = resolve_weight_slice(
+                    &self.pinned_weights,
+                    &self.staged_slots,
+                    router_weight,
+                    weight_slot,
+                )?;
+                let rw_dt = weight_dtype(router_weight)?;
+                let rb_pair = match router_bias {
+                    Some(b) => Some((
+                        resolve_weight_slice(
+                            &self.pinned_weights,
+                            &self.staged_slots,
+                            b,
+                            weight_slot,
+                        )?,
+                        weight_dtype(b)?,
+                    )),
+                    None => None,
+                };
+                let run_ffn = |ew: &MoeExpertWeights, x_tok: &[f32]| -> Result<Vec<f32>, ExecError> {
+                    let up_b = resolve_weight_slice(
+                        &self.pinned_weights,
+                        &self.staged_slots,
+                        &ew.up_proj,
+                        weight_slot,
+                    )?;
+                    let up_dt = weight_dtype(&ew.up_proj)?;
+                    let dn_b = resolve_weight_slice(
+                        &self.pinned_weights,
+                        &self.staged_slots,
+                        &ew.down_proj,
+                        weight_slot,
+                    )?;
+                    let dn_dt = weight_dtype(&ew.down_proj)?;
+                    let gate_pair = match &ew.gate_proj {
+                        Some(gw) => Some((
+                            resolve_weight_slice(
+                                &self.pinned_weights,
+                                &self.staged_slots,
+                                gw,
+                                weight_slot,
+                            )?,
+                            weight_dtype(gw)?,
+                        )),
+                        None => None,
+                    };
+                    let mut mid = vec![0.0_f32; *hidden];
+                    for h in 0..*hidden {
+                        let w_row = h * *in_features;
+                        let mut up_v = 0.0_f32;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            up_v += xv * read_elem_f32(up_b, 0, w_row + k, up_dt)?;
+                        }
+                        mid[h] = match act {
+                            FfnAct::SwiGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                (gv / (1.0_f32 + (-gv).exp())) * up_v
+                            }
+                            FfnAct::GeGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "GeGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                gelu_erf(gv) * up_v
+                            }
+                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
+                            FfnAct::Gelu => {
+                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
+                                0.5_f32
+                                    * up_v
+                                    * (1.0_f32
+                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
+                            }
+                            FfnAct::GeluErf => gelu_erf(up_v),
+                            FfnAct::Relu2 => {
+                                let r = up_v.max(0.0_f32);
+                                r * r
+                            }
+                        };
+                    }
+                    let mut out_tok = vec![0.0_f32; *in_features];
+                    for (o, dst) in out_tok.iter_mut().enumerate() {
+                        let w_row = o * *hidden;
+                        let mut acc = 0.0_f32;
+                        for (h, &mv) in mid.iter().enumerate() {
+                            acc += mv * read_elem_f32(dn_b, 0, w_row + h, dn_dt)?;
+                        }
+                        *dst = acc;
+                    }
+                    Ok(out_tok)
+                };
+
+                let mut x_tok = vec![0.0_f32; *in_features];
+                let mut logits = vec![0.0_f32; *experts];
+                let mut scores = vec![0.0_f32; *experts];
+                let mut out_all = vec![0.0_f32; tokens * *in_features];
+                for t in 0..tokens {
+                    let base = t * *in_features;
+                    for (k, dst) in x_tok.iter_mut().enumerate() {
+                        *dst = read_elem_f32(&self.arena, in_off, base + k, in_desc.dtype)?;
+                    }
+                    for e in 0..*experts {
+                        let mut acc = match rb_pair {
+                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, bdt)?,
+                            None => 0.0_f32,
+                        };
+                        let w_row = e * *in_features;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            acc += xv * read_elem_f32(rw_bytes, 0, w_row + k, rw_dt)?;
+                        }
+                        logits[e] = acc;
+                    }
+                    match router_score {
+                        RouterScore::Softmax => {
+                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut sum = 0.0_f32;
+                            for (e, &l) in logits.iter().enumerate() {
+                                let v = (l - max_l).exp();
+                                scores[e] = v;
+                                sum += v;
+                            }
+                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+                            for s in &mut scores {
+                                *s *= inv;
+                            }
+                        }
+                        RouterScore::Sigmoid => {
+                            for (e, &l) in logits.iter().enumerate() {
+                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
+                            }
+                        }
+                    }
+                    let mut order: Vec<usize> = (0..*experts).collect();
+                    order.sort_by(|&a, &b| {
+                        scores[b]
+                            .total_cmp(&scores[a])
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut chosen: Vec<(usize, f32)> = order
+                        .into_iter()
+                        .take(*top_k)
+                        .map(|e| (e, scores[e]))
+                        .collect();
+                    if *renormalize {
+                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+                        if sum > 0.0 {
+                            for (_, w) in &mut chosen {
+                                *w /= sum;
+                            }
+                        }
+                    }
+                    let acc_slice = &mut out_all[base..base + *in_features];
+                    for &(e, w) in &chosen {
+                        let e_out = run_ffn(&expert_weights[e], &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
+                            *dst += w * v;
+                        }
+                    }
+                    for sw in shared_weights {
+                        let s_out = run_ffn(sw, &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
+                            *dst += v;
+                        }
+                    }
+                }
+                for (i, &val) in out_all.iter().enumerate() {
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, val)?;
                 }
                 Ok(())
             }
@@ -1187,7 +1997,63 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
-            OpKind::Reshape { .. } => {
+            OpKind::TimestepEmbedding {
+                dim,
+                scale,
+                cos_first,
+                shift,
+                max_period,
+                round_input,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let batch = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let half = *dim / 2;
+                let denom = (half as f64 - f64::from(shift.to_f32())).max(1.0);
+                let log_period = f64::from(max_period.to_f32().max(1.0)).ln();
+                let sc = scale.to_f32();
+                for b in 0..batch {
+                    let raw = read_elem_f32(&self.arena, in_off, b, in_desc.dtype)?;
+                    let t_eff = if *round_input {
+                        let q = bf16_bits_to_f32(f32_to_bf16_bits(raw));
+                        bf16_bits_to_f32(f32_to_bf16_bits(q * sc))
+                    } else {
+                        raw * sc
+                    };
+                    let base = b * *dim;
+                    for i in 0..half {
+                        let freq = (-log_period * (i as f64) / denom).exp();
+                        let angle = f64::from(t_eff) * freq;
+                        let s = angle.sin() as f32;
+                        let c = angle.cos() as f32;
+                        let (first, second) = if *cos_first { (c, s) } else { (s, c) };
+                        write_elem_f32(&mut self.arena, out_off, base + i, out_desc.dtype, first)?;
+                        write_elem_f32(
+                            &mut self.arena,
+                            out_off,
+                            base + half + i,
+                            out_desc.dtype,
+                            second,
+                        )?;
+                    }
+                    if *dim % 2 == 1 {
+                        write_elem_f32(
+                            &mut self.arena,
+                            out_off,
+                            base + *dim - 1,
+                            out_desc.dtype,
+                            0.0,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Tap { .. } | OpKind::Reshape { .. } => {
                 let in_slice = input_slices[0].1;
                 let out_slice = output_slices[0].1;
                 let len = in_slice.len as usize;
@@ -1245,6 +2111,42 @@ impl ExecBackend for CpuRefBackend {
         self.free_events.clear();
         self.fault_injector.inject_oom_once_at_node = None;
         self.drain_count += 1;
+    }
+}
+
+/// Exact `GELU(approximate="none")`, `0.5 x (1 + erf(x / sqrt(2)))`, evaluated in f64.
+pub(crate) fn gelu_erf(x: f32) -> f32 {
+    let x = f64::from(x);
+    (0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2))) as f32
+}
+
+/// `erf(x)` to f64 precision: Maclaurin series up to |x| = 2.5, continued fraction beyond.
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.0;
+    }
+    if ax <= 2.5 {
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1..=50 {
+            term *= -x2 / (n as f64);
+            let add = term / ((2 * n + 1) as f64);
+            sum += add;
+            if add.abs() < 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else {
+        let mut cf = 0.0_f64;
+        for k in (1..=48).rev() {
+            cf = (0.5 * (k as f64)) / (ax + cf);
+        }
+        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
+        sign * (1.0 - erfc)
     }
 }
 
@@ -1372,6 +2274,7 @@ mod tests {
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
                 head_dim: HeadDimConstraint::Any,
+                supports_gqa: false,
                 effects: PrecisionEffects::EXACT_DENSE_F32,
                 workspace: WorkspaceRule::Zero,
                 capture_safe: true,
@@ -1386,6 +2289,7 @@ mod tests {
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Exact(WeightEncoding::F32),
                 head_dim: HeadDimConstraint::Any,
+                supports_gqa: false,
                 effects: PrecisionEffects::EXACT_DENSE_F32,
                 workspace: WorkspaceRule::Zero,
                 capture_safe: true,
@@ -1400,6 +2304,7 @@ mod tests {
                 sm_mask: SmMask::CPU_REF,
                 encoding: EncodingMatch::Any,
                 head_dim: HeadDimConstraint::Any,
+                supports_gqa: false,
                 effects: PrecisionEffects::EXACT_DENSE_F32,
                 workspace: WorkspaceRule::Zero,
                 capture_safe: true,
@@ -2091,6 +2996,7 @@ mod tests {
             sm_mask: SmMask::ALL_CUDA,
             encoding: EncodingMatch::None,
             head_dim: HeadDimConstraint::Any,
+            supports_gqa: false,
             effects: PrecisionEffects {
                 operand_quant: OperandQuant::Full,
                 weight_fidelity: WeightFidelity::Exact,
@@ -2825,5 +3731,178 @@ mod tests {
             err_m5_leaf,
             CheckError::MissingGraphNode { node_id: NodeId(0) }
         );
+    }
+
+    /// Both CPU backends run `GeluErf` in the exact erf form; the reference backend used the tanh
+    /// approximation, off by up to 4.7e-4 near x = -2.7. References are x * Phi(x) in f64.
+    #[test]
+    fn cpu_ref_gelu_erf_matches_the_exact_erf_form() {
+        use crate::author::{MemoryWeightResolver, Net};
+        let cases: [(f32, f64); 6] = [
+            (1.0, 0.841_344_746_068_542_9),
+            (-1.0, -0.158_655_253_931_457_07),
+            (-2.7, -0.009_360_829_268_209_82),
+            (2.0, 1.954_499_736_103_641_6),
+            (-0.5, -0.154_268_769_362_993_44),
+            (4.0, 3.999_873_315_032_667_5),
+        ];
+        let desc = TensorDesc::contiguous(vec![cases.len()], DType::F32);
+        let graph = Net::record(&[("x", desc)], &MemoryWeightResolver::new(), |net, x| {
+            net.gelu_erf(x[0])
+        })
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let xs: Vec<f32> = cases.iter().map(|c| c.0).collect();
+        let inputs = BTreeMap::from([(graph.inputs[0], f32_to_bytes(&xs))]);
+        let plan = ladder.primary().unwrap();
+        let cpu_ref = execute_plan(&graph, plan, &mut CpuRefBackend::new(), &inputs).unwrap();
+        let mut live = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm120));
+        let live = execute_plan(&graph, plan, &mut live, &inputs).unwrap();
+        for out in [cpu_ref, live] {
+            let got = &out.outputs[&graph.outputs[0]];
+            for (i, (x, want)) in cases.iter().enumerate() {
+                let y = f32::from_le_bytes(got[4 * i..4 * i + 4].try_into().unwrap());
+                assert!(
+                    (f64::from(y) - want).abs() < 1e-6,
+                    "GELU({x}) = {y}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oom_step_down_runner_defaults_to_eager_and_requires_explicit_capture_opt_in() {
+        // L1 regression test: legacy `OomStepDownRunner::run` MUST default to eager
+        // (`allow_graph_capture == false`, `captures == 0`), while `run_with_graph_capture(..., true)`
+        // and `run_with_bindings(...)` opt into capture explicitly.
+        struct CaptureProbeBackend {
+            inner: CpuRefBackend,
+            captures: usize,
+            eager_runs: usize,
+        }
+
+        impl ExecBackend for CaptureProbeBackend {
+            fn target(&self) -> ExecTarget {
+                self.inner.target()
+            }
+            fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+                self.inner.prepare(graph, plan)
+            }
+            fn allocations_since_ready(&self) -> u64 {
+                self.inner.allocations_since_ready()
+            }
+            fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+                self.inner.write_input(slice, bytes)
+            }
+            fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+                self.inner.read_output(slice)
+            }
+            fn weight_h2d(
+                &mut self,
+                slot: SlotRef,
+                weights: &[WeightRef],
+                bytes: u64,
+            ) -> Result<(), ExecError> {
+                self.inner.weight_h2d(slot, weights, bytes)
+            }
+            fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.signal_copy_ready(event, slot)
+            }
+            fn wait_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.wait_copy_ready(event, slot)
+            }
+            fn execute_node(
+                &mut self,
+                node: &OpNode,
+                kernel_id: &str,
+                input_descs: &[&TensorDesc],
+                input_slices: &[(ValId, ArenaSlice)],
+                output_descs: &[&TensorDesc],
+                output_slices: &[(ValId, ArenaSlice)],
+                workspace_slice: Option<&ArenaSlice>,
+                weight_slot: Option<SlotRef>,
+            ) -> Result<(), ExecError> {
+                self.inner.execute_node(
+                    node,
+                    kernel_id,
+                    input_descs,
+                    input_slices,
+                    output_descs,
+                    output_slices,
+                    workspace_slice,
+                    weight_slot,
+                )
+            }
+            fn signal_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.signal_copy_free(event, slot)
+            }
+            fn wait_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.wait_copy_free(event, slot)
+            }
+            fn terminal_join(&mut self, drain_events: &[EventId]) -> Result<(), ExecError> {
+                self.inner.terminal_join(drain_events)
+            }
+            fn drain_and_release_ephemeral(&mut self) {
+                self.inner.drain_and_release_ephemeral();
+            }
+            fn execute_bound_plan(
+                &mut self,
+                graph: &OpGraph,
+                plan: &CompiledPlan,
+                inputs: &BTreeMap<ValId, ExecInput<'_>>,
+                output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+                build_ordered: bool,
+                allow_graph_capture: bool,
+            ) -> Result<BoundExecOutput, ExecError> {
+                if allow_graph_capture {
+                    self.captures += 1;
+                } else {
+                    self.eager_runs += 1;
+                }
+                execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
+            }
+        }
+
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let y = gb.rms_norm("norm", x, 1e-6, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let host_in = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let inputs = BTreeMap::from([(x, host_in.clone())]);
+
+        let mut probe = CaptureProbeBackend {
+            inner: CpuRefBackend::new(),
+            captures: 0,
+            eager_runs: 0,
+        };
+        assert!(!OomStepDownRunner::default().allow_graph_capture);
+        OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+        assert_eq!(probe.captures, 0, "OomStepDownRunner::run must default to eager");
+        assert_eq!(probe.eager_runs, 1);
+
+        OomStepDownRunner::run_with_graph_capture(&graph, &ladder, &mut probe, &inputs, true)
+            .unwrap();
+        assert_eq!(probe.captures, 1);
+
+        let bound_in = BTreeMap::from([(x, ExecInput::Host(host_in.as_slice()))]);
+        OomStepDownRunner::run_with_bindings(&graph, &ladder, &mut probe, &bound_in, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(probe.captures, 2, "run_with_bindings must opt into capture");
     }
 }

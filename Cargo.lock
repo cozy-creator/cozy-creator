@@ -4370,11 +4370,14 @@ dependencies = [
 name = "strassen"
 version = "0.30.0-dev"
 dependencies = [
+ "cozy-inputs-derive",
+ "cozy-plugin-spec",
  "cozytensors",
  "libloading 0.9.0",
  "serde",
  "serde_json",
  "strassen-kernels",
+ "strassen-media",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",

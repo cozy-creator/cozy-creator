@@ -1,0 +1,1420 @@
+//! Host-owned `cr-434` / `cr-444` execution bridge (`HostAuthorSession`) connecting [`RunCtx`]
+//! to lifetime-branded [`strassen::prelude::Request<'r>`] via generative [`with_request`]
+//! without exposing `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder` to
+//! model code.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::Thread;
+
+use serde::Serialize;
+use strassen::Engine;
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::{
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
+    ComputeHost, EncodedHostOutput, HostTensor, LayerPack, OperationId, OperationRegistry,
+    RequestSpec, Taps, Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
+};
+use strassen::exec::{
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
+};
+use strassen::prelude::{DType, Request, TensorDesc};
+use strassen::tokenizer::Tokenizer;
+
+use crate::ctx::RunCtx;
+use crate::error::{ModelError, Result};
+use crate::preview::PreviewFrame;
+use crate::text_encoder::{
+    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
+};
+use crate::weights::{VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY};
+
+const CTX_LORA_ADAPTER_NAME: &str = "__ctx_loras__";
+const DEFAULT_TEXT_ROLE: &str = "text_encoder";
+const CPU_TEST_DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const UNMEASURED_PCIE_H2D_GBPS: f64 = 16.0;
+const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
+
+/// Parking waker replacing busy-spin polling in `block_on` (`review-5400-author.md` S4).
+struct ThreadWake(Thread);
+
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+fn map_author_error(err: AuthorError) -> ModelError {
+    match err {
+        AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled) => ModelError::Cancelled,
+        // Child-local cancel MUST NOT be conflated with parent request cancellation (R-A S9).
+        AuthorError::ChildCancelled { call_index } => {
+            ModelError::Execution(format!("child operation {call_index} cancelled"))
+        }
+        AuthorError::Strassen(e) => ModelError::from(e),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
+    let meta_cap = ctx.invoke_meta().vram_cap_bytes.filter(|&b| b > 0);
+    let res_cap = ctx
+        .weights()
+        .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .filter(|&b| b > 0);
+    match (meta_cap, res_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn build_real_budget(
+    ctx: &RunCtx<'_>,
+    engine: &Engine,
+    vram_cap_bytes: Option<u64>,
+    steps_hint: usize,
+) -> Result<HardwareBudget> {
+    let ctx_grant = ctx
+        .weights()
+        .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .filter(|&b| b > 0);
+    let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
+    let live_free = engine
+        .mem_info()
+        .map(|(free, _total)| free)
+        .filter(|&b| b > 0);
+
+    let raw_usable = match ctx_grant.or(engine_budget).or(live_free) {
+        Some(bytes) => bytes,
+        None if engine.is_cuda() => {
+            return Err(ModelError::Execution(
+                "cannot resolve real GPU VRAM grant: RunCtx grant, Engine::vram_budget_bytes(), and Engine::mem_info() all reported 0"
+                    .into(),
+            ));
+        }
+        None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
+    };
+
+    let usable_vram_bytes = match vram_cap_bytes {
+        Some(cap) if cap > 0 => raw_usable.min(cap),
+        _ => raw_usable,
+    };
+    Ok(HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+        steps: steps_hint.max(1),
+        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+    })
+}
+
+fn derive_request_id(meta_id: Option<&str>, fallback: u64) -> u64 {
+    let Some(raw) = meta_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.max(1);
+    };
+    if let Ok(parsed) = raw.parse::<u64>()
+        && parsed != 0
+    {
+        return parsed;
+    }
+    // Stable FNV-1a 64-bit hash for opaque UUID / string request IDs from Engine/Calcifer.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn operation_label_from_ctx(ctx: &RunCtx<'_>) -> Option<(String, String)> {
+    let meta = ctx.invoke_meta();
+    match (
+        meta.operation_package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        meta.operation_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(pkg), Some(op)) => Some((pkg.to_owned(), op.to_owned())),
+        (Some(pkg), None) => Some((pkg.to_owned(), "invoke".to_owned())),
+        (None, Some(op)) => Some(("strassen".to_owned(), op.to_owned())),
+        (None, None) => {
+            let v = meta.variant_name.trim();
+            (!v.is_empty()).then(|| (v.to_owned(), "invoke".to_owned()))
+        }
+    }
+}
+
+fn text_output_to_encoded_host(
+    role: &str,
+    backend_id: &str,
+    spec: &TextEncode<'_>,
+    out: TextEncodeOutput,
+) -> AuthorResult<EncodedHostOutput> {
+    let hidden = if let Some(bf16_bytes) = out.hidden_states_bf16 {
+        HostTensor::from_raw(
+            TensorDesc::contiguous(out.shape.clone(), DType::Bf16),
+            bf16_bytes,
+        )?
+    } else {
+        HostTensor::from_f32(&out.hidden_states, out.shape.clone())?
+    };
+
+    let mask = match out.attention_mask {
+        Some(ref mask_bytes) => Some(HostTensor::from_raw(
+            TensorDesc::contiguous(vec![1, mask_bytes.len()], DType::U8),
+            mask_bytes.clone(),
+        )?),
+        None => None,
+    };
+
+    let pooled = match out.pooled {
+        Some(ref pooled_vals) => Some(HostTensor::from_f32(
+            pooled_vals,
+            vec![1, pooled_vals.len()],
+        )?),
+        None => None,
+    };
+
+    let image_spans = out
+        .image_pad_mask
+        .as_deref()
+        .map(TextMeta::spans_from_image_pad_mask)
+        .unwrap_or_default();
+
+    let token_count = out.token_count;
+    let mut kinds = Vec::with_capacity(token_count);
+    for idx in 0..token_count {
+        let is_pad = out
+            .attention_mask
+            .as_deref()
+            .and_then(|m| m.get(idx))
+            .is_some_and(|&v| v == 0);
+        let is_vision = out
+            .image_pad_mask
+            .as_deref()
+            .and_then(|m| m.get(idx))
+            .copied()
+            .unwrap_or(false);
+        let kind = if is_pad {
+            TokenKind::Pad
+        } else if is_vision {
+            TokenKind::Vision
+        } else {
+            TokenKind::Text
+        };
+        kinds.push(kind);
+    }
+
+    let meta = TextMeta {
+        token_count,
+        effective_prompt: spec.text.to_owned(),
+        image_spans,
+        kinds,
+        image_pad_mask: out.image_pad_mask,
+        reference_digests: spec.reference_digests(),
+        conditioning_digest: spec.conditioning_digest(role, backend_id),
+        backend_id: backend_id.to_owned(),
+    };
+
+    Ok(EncodedHostOutput {
+        hidden,
+        layers: Vec::new(),
+        mask,
+        pooled,
+        meta,
+    })
+}
+
+fn build_text_encode_request(
+    spec: &TextEncode<'_>,
+    template: Option<&TextEncodeRequest>,
+    artifacts: &ArtifactStore,
+) -> AuthorResult<TextEncodeRequest> {
+    let mut req = match template {
+        Some(tpl) => {
+            let mut cloned = tpl.clone();
+            cloned.prompt = spec.text.to_owned();
+            if let Some(max_tok) = spec.max_tokens {
+                cloned.max_tokens = max_tok as usize;
+            }
+            cloned
+        }
+        None => TextEncodeRequest::new(spec.text, spec.max_tokens.map_or(0, |m| m as usize)),
+    };
+
+    req.add_special_tokens = spec.special.add_special;
+    req.parse_special = spec.special.parse_special;
+    req.drop_idx = spec.drop_prefix as usize;
+    if let Some(pad_to) = spec.pad_to {
+        req.pad_multiple = Some(pad_to as usize);
+    }
+
+    match spec.template {
+        Template::Raw => {
+            req.system_prompt = None;
+        }
+        Template::Chat { system, .. } => {
+            if let Some(sys) = system {
+                req.system_prompt = Some(sys.to_owned());
+            }
+        }
+    }
+
+    match &spec.taps {
+        Taps::Final => {}
+        Taps::FinalNorm => {
+            req.include_final_norm = true;
+            req.pre_final_norm = false;
+        }
+        Taps::PreFinalNorm => {
+            req.pre_final_norm = true;
+            req.include_final_norm = false;
+        }
+        Taps::Layers { ids, pack } => {
+            req.layer_indices = ids.clone();
+            match pack {
+                LayerPack::Concat => {
+                    req.concat_layers = true;
+                }
+                LayerPack::Stack => {
+                    req.concat_layers = false;
+                }
+                LayerPack::Interleaved => {
+                    req.concat_layers = true;
+                    req.packing = Some("gemma_interleaved".into());
+                }
+            }
+        }
+    }
+
+    // Resolve ordered reference handles through ArtifactStore preserving exact index order!
+    if !spec.images.is_empty() {
+        req.return_image_pad_mask = true;
+        let mut rgb_images = Vec::with_capacity(spec.images.len());
+        let mut ref_media = Vec::with_capacity(spec.images.len());
+        for img in spec.images {
+            let host_img = artifacts.resolve_image(img)?;
+            let rgb = host_img.to_rgb8()?;
+            let mut rgb_entry =
+                TextEncodeRgbImage::validated(host_img.width(), host_img.height(), rgb).map_err(
+                    |e| AuthorError::InvalidOp {
+                        op: "Request::encode_text".into(),
+                        detail: e.to_string(),
+                    },
+                )?;
+            rgb_entry.id = Some(img.artifact_id().to_owned());
+            ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
+            rgb_images.push(rgb_entry);
+        }
+        req.images = rgb_images;
+        req.references = ref_media;
+    }
+
+    Ok(req)
+}
+
+/// Scoped bridge exposing [`RunCtx::text_encoder`] as a role-bound [`TextEncoderRole`] preserving
+/// exact ordered references, masks, pooled states, and image spans (`cr-444` Spec #2, A10).
+struct RunCtxTextEncoderRole<'a> {
+    service: &'a dyn TextEncoderService,
+    template: Option<TextEncodeRequest>,
+    backend_id: String,
+}
+
+impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
+    fn backend_id(&self) -> &str {
+        &self.backend_id
+    }
+
+    fn encode(
+        &self,
+        role: &str,
+        spec: &TextEncode<'_>,
+        artifacts: &ArtifactStore,
+    ) -> AuthorResult<EncodedHostOutput> {
+        let enc_req = build_text_encode_request(spec, self.template.as_ref(), artifacts)?;
+        let out = self.service.encode(&enc_req).map_err(|e| match e {
+            ModelError::Cancelled => AuthorError::Cancelled,
+            other => AuthorError::InvalidOp {
+                op: "Request::encode_text".into(),
+                detail: other.to_string(),
+            },
+        })?;
+        text_output_to_encoded_host(role, &self.backend_id, spec, out)
+    }
+
+    fn encode_batch(
+        &self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+        artifacts: &ArtifactStore,
+    ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        let mut reqs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            reqs.push(build_text_encode_request(
+                spec,
+                self.template.as_ref(),
+                artifacts,
+            )?);
+        }
+        let outs = self.service.encode_batch(&reqs).map_err(|e| match e {
+            ModelError::Cancelled => AuthorError::Cancelled,
+            other => AuthorError::InvalidOp {
+                op: "Request::encode_texts".into(),
+                detail: other.to_string(),
+            },
+        })?;
+        if outs.len() != specs.len() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::encode_texts".into(),
+                detail: format!(
+                    "text encoder returned {} outputs for {} requests",
+                    outs.len(),
+                    specs.len()
+                ),
+            });
+        }
+        specs
+            .iter()
+            .zip(outs)
+            .map(|(spec, out)| text_output_to_encoded_host(role, &self.backend_id, spec, out))
+            .collect()
+    }
+}
+
+/// Host-owned execution session stored inside a model's [`crate::ModelSession`] (`cr-434`/`cr-444`).
+///
+/// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], and [`ArtifactStore`]
+/// so models run end-to-end through [`Request<'r>`] with **zero** direct access to
+/// `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
+pub struct HostAuthorSession {
+    session: AuthorSession,
+    store: Arc<CheckpointWeightStore>,
+    artifacts: Arc<Mutex<ArtifactStore>>,
+    baked_cache: Arc<BakedWeightCache>,
+    default_slot: String,
+    text_encoder_roles: BTreeSet<String>,
+    custom_text_roles: BTreeMap<String, Arc<dyn TextEncoderRole>>,
+    slot_configs: BTreeMap<String, serde_json::Value>,
+    tokenizers: BTreeMap<String, Tokenizer>,
+    declared_roles: BTreeSet<String>,
+    role_adapters: BTreeMap<String, Vec<String>>,
+    next_request_id: u64,
+    /// Explicit active `ctx.loras()` fingerprint (`None` before initial open sync so reopening a
+    /// new session with no adapters on a reused store ALWAYS clears prior overlays & invalidates
+    /// backend bindings; `cr-444` P0-1).
+    active_adapter_fingerprint: Option<[u8; 32]>,
+    text_encode_template: Option<TextEncodeRequest>,
+    text_backend_id: String,
+}
+
+impl HostAuthorSession {
+    /// Open a live CUDA-backed [`HostAuthorSession`] from `ctx` and `store`.
+    ///
+    /// - Enforces `require_cuda = true` (loudly refusing non-CUDA engines per `MF10`).
+    /// - Resolves the real VRAM grant from `RunCtx` / `Engine` (refusing unknown 0-byte grants
+    ///   on CUDA instead of fabricating 24 GiB).
+    /// - Attaches `ctx.process_group()` when running under distributed Ulysses SP.
+    /// - Enables CUDA Graphs, per-block Streaming Graphlets, and [`PinnedDmaConfig::default`].
+    /// - Wires a bounded [`BakedWeightCache`] (with pre-Ready GPU LoRA baking on CUDA) onto `store`.
+    pub fn open(ctx: &RunCtx<'_>, store: Arc<CheckpointWeightStore>) -> Result<Self> {
+        Self::open_inner(ctx, store, true)
+    }
+
+    fn open_inner(
+        ctx: &RunCtx<'_>,
+        store: Arc<CheckpointWeightStore>,
+        require_cuda: bool,
+    ) -> Result<Self> {
+        let engine = Arc::clone(ctx.engine());
+        let vram_cap_bytes = resolve_vram_cap(ctx);
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: true,
+            oom_limit_bytes: vram_cap_bytes,
+        };
+        let mut backend = if require_cuda {
+            LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
+                .map_err(|e| ModelError::Execution(e.to_string()))?
+        } else {
+            LiveExecBackend::with_config(Arc::clone(&engine), config)
+        };
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        if let Some(pg) = ctx.process_group() {
+            backend.set_process_group(Some(Arc::clone(pg)));
+        }
+
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+
+        let budget = build_real_budget(ctx, &engine, vram_cap_bytes, 1)?;
+        let request_id = derive_request_id(ctx.invoke_meta().request_id.as_deref(), 1);
+        let mut spec =
+            RequestSpec::new(request_id, OperationId::new("strassen", "session"), budget)
+                .with_cancel_token(ctx.cancel_token());
+        if let Some(ref raw_id) = ctx.invoke_meta().request_id {
+            spec = spec.with_engine_request_id(raw_id.clone());
+        }
+        if let Some((pkg, op)) = operation_label_from_ctx(ctx) {
+            spec = spec.with_operation_label(pkg, op);
+        }
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+
+        let mut host = Self {
+            session,
+            store,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            baked_cache,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: None,
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+        };
+        let _ = host.sync_ctx_loras(ctx)?;
+        Ok(host)
+    }
+
+    /// Borrow the underlying [`CheckpointWeightStore`].
+    #[inline]
+    pub fn store(&self) -> &Arc<CheckpointWeightStore> {
+        &self.store
+    }
+
+    /// Borrow the host-owned [`ArtifactStore`] for staging input artifacts and reading outputs.
+    #[inline]
+    pub fn artifact_store(&self) -> &Arc<Mutex<ArtifactStore>> {
+        &self.artifacts
+    }
+
+    /// Configure the default weight slot name used by `Ops<'g>` recordings inside [`Self::run_request`].
+    pub fn with_default_slot(mut self, slot: impl Into<String>) -> Self {
+        self.default_slot = slot.into();
+        self
+    }
+
+    /// Update the default weight slot name used by `Ops<'g>` recordings inside [`Self::run_request`].
+    pub fn set_default_slot(&mut self, slot: impl Into<String>) {
+        self.default_slot = slot.into();
+    }
+
+    /// Bind an additional text-encoder role name to `RunCtx::text_encoder()`.
+    pub fn with_text_encoder_role_name(mut self, role: impl Into<String>) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.text_encoder_roles.insert(role);
+        self
+    }
+
+    /// Bind a custom [`TextEncoderRole`] implementation for `role`.
+    pub fn with_custom_text_role<E: TextEncoderRole + 'static>(
+        mut self,
+        role: impl Into<String>,
+        encoder: E,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.custom_text_roles.insert(role, Arc::new(encoder));
+        self
+    }
+
+    /// Set the canonical backend identity recorded in [`TextMeta::backend_id`] and conditioning
+    /// cache digests (e.g. `"cozy-llama"`, `"strassen-llm"`).
+    pub fn with_text_backend_id(mut self, backend_id: impl Into<String>) -> Self {
+        self.text_backend_id = backend_id.into();
+        self
+    }
+
+    /// Bind a typed slot configuration returned by `req.config::<C>(role)?`.
+    pub fn with_slot_config<C: Serialize>(
+        mut self,
+        role: impl Into<String>,
+        cfg: &C,
+    ) -> Result<Self> {
+        let val = serde_json::to_value(cfg)
+            .map_err(|e| ModelError::InvalidInput(format!("slot config serialize failed: {e}")))?;
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.slot_configs.insert(role, val);
+        Ok(self)
+    }
+
+    /// Bind a [`Tokenizer`] returned by `req.tokenizer(role)?` and `req.tokenize(role, ...)`.
+    pub fn with_tokenizer(mut self, role: impl Into<String>, tokenizer: Tokenizer) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.tokenizers.insert(role, tokenizer);
+        self
+    }
+
+    /// Declare an active slot role so `req.has_role(role)` returns `true`.
+    pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
+        self.declared_roles.insert(role.into());
+        self
+    }
+
+    /// Declare adapter names available on `role` for `req.adapter_set(role, names)?`.
+    pub fn with_role_adapters(
+        mut self,
+        role: impl Into<String>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.role_adapters
+            .insert(role, names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configure an optional [`TextEncodeRequest`] template merged with [`TextEncode`] calls.
+    pub fn with_text_encode_template(mut self, template: TextEncodeRequest) -> Self {
+        self.text_encode_template = Some(template);
+        self
+    }
+
+    /// Update or clear the [`TextEncodeRequest`] template merged with [`TextEncode`] calls.
+    pub fn set_text_encode_template(&mut self, template: Option<TextEncodeRequest>) {
+        self.text_encode_template = template;
+    }
+
+    /// Replace all active adapter overlays on this session's weight store.
+    pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
+        self.session.set_adapters(overlay).map_err(map_author_error)
+    }
+
+    /// Push or update a named adapter overlay on this session's weight store.
+    pub fn push_adapter(
+        &mut self,
+        name: impl Into<String>,
+        overlay: impl Into<AdapterOverlay>,
+    ) -> Result<u64> {
+        self.session
+            .push_adapter(name, overlay)
+            .map_err(map_author_error)
+    }
+
+    /// Remove a named adapter overlay from this session's weight store.
+    pub fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
+        self.session.remove_adapter(name).map_err(map_author_error)
+    }
+
+    /// Clear all active adapter overlays, reset cached baked LoRA entries for this store, and
+    /// invalidate backend weight bindings.
+    pub fn clear_adapters(&mut self) -> u64 {
+        let digest = self.store.clear_adapters();
+        self.session.rebind_weights(Arc::clone(&self.store));
+        self.active_adapter_fingerprint = None;
+        digest
+    }
+
+    /// Execute an async `cr-434` / `cr-444` model body through a fresh generative [`Request<'r>`].
+    ///
+    /// Automatically:
+    /// - Resolves the real VRAM grant from `RunCtx` / `Engine` clamped by `vram_cap_bytes`.
+    /// - Syncs `ctx.process_group()` (Ulysses SP), `ctx.loras()`, `ctx.cancel_token()`,
+    ///   `ctx.child_dispatcher()`, `ctx.wait_permit()`, `ctx.text_encoder()`, previews, and progress.
+    /// - Settles request scratch (releasing ephemeral arena/staging buffers and request tensors)
+    ///   on success, ordinary error, AND cancellation while keeping reusable pinned weights warm
+    ///   (`cr-444` Standards #2).
+    pub fn run_request<T, F>(&mut self, ctx: &mut RunCtx<'_>, steps_hint: usize, f: F) -> Result<T>
+    where
+        F: for<'a, 'r> FnOnce(
+            &'a mut Request<'r>,
+        ) -> Pin<Box<dyn Future<Output = AuthorResult<T>> + 'a>>,
+    {
+        self.run_request_with(ctx, steps_hint, &(), |req, _| f(req))
+    }
+
+    /// Dispatch a registered `#[entrypoint]` operation through [`OperationRegistry`] using the
+    /// host-sealed `DispatchToken` and a fresh generative [`Request<'r>`] (`cr-444` Spec #1).
+    pub fn run_operation(
+        &mut self,
+        ctx: &mut RunCtx<'_>,
+        registry: &OperationRegistry,
+        package: &str,
+        name: &str,
+        expected_schema_hash: Option<u64>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let token = self.session.dispatch_token();
+        self.run_request_with(
+            ctx,
+            1,
+            &(
+                registry,
+                token,
+                package,
+                name,
+                expected_schema_hash,
+                payload,
+            ),
+            |req, (reg, tok, pkg, op, hash, body)| {
+                reg.dispatch(tok, pkg, op, *hash, req, body.clone())
+            },
+        )
+    }
+
+    /// Like [`Self::run_request`], also forwarding a borrowed environment reference `env` into the
+    /// request closure with zero cloning.
+    pub fn run_request_with<'env, E, T, F>(
+        &mut self,
+        ctx: &mut RunCtx<'_>,
+        steps_hint: usize,
+        env: &'env E,
+        f: F,
+    ) -> Result<T>
+    where
+        E: ?Sized,
+        F: for<'a, 'r> FnOnce(
+            &'a mut Request<'r>,
+            &'a E,
+        ) -> Pin<Box<dyn Future<Output = AuthorResult<T>> + 'a>>,
+    {
+        if ctx.is_cancelled() {
+            self.session.drain_ephemeral_keep_pinned();
+            return Err(ModelError::Cancelled);
+        }
+
+        let adapter_switched = self.sync_ctx_loras(ctx)?;
+
+        let engine = Arc::clone(ctx.engine());
+        let vram_cap_bytes = resolve_vram_cap(ctx);
+        let cancel_token = ctx.cancel_token();
+        let child_dispatcher = ctx.child_dispatcher().cloned();
+        let wait_permit = ctx.wait_permit().cloned();
+        let process_group = ctx.process_group().cloned();
+        let raw_request_id = ctx.invoke_meta().request_id.clone();
+        let op_label = operation_label_from_ctx(ctx);
+        let bound_weight_slots: Vec<String> = ctx
+            .weights()
+            .slot_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        {
+            let backend = self.session.backend_mut();
+            backend.config_mut().oom_limit_bytes = vram_cap_bytes;
+            backend.set_process_group(process_group);
+        }
+
+        let budget = build_real_budget(ctx, &engine, vram_cap_bytes, steps_hint)?;
+
+        let fallback_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let request_id = derive_request_id(raw_request_id.as_deref(), fallback_id);
+        let mut spec = RequestSpec::new(request_id, OperationId::new("strassen", "invoke"), budget)
+            .with_cancel_token(cancel_token);
+        if let Some(raw_id) = raw_request_id {
+            spec = spec.with_engine_request_id(raw_id);
+        }
+        if let Some((pkg, op)) = op_label {
+            spec = spec.with_operation_label(pkg, op);
+        }
+        self.session.set_request_spec(spec);
+
+        let default_slot = self.default_slot.clone();
+        let text_template = self.text_encode_template.clone();
+        let text_backend_id = self.text_backend_id.clone();
+        let text_encoder_roles = self.text_encoder_roles.clone();
+        let custom_text_roles = self.custom_text_roles.clone();
+        let slot_configs = self.slot_configs.clone();
+        let tokenizers = self.tokenizers.clone();
+        let declared_roles = self.declared_roles.clone();
+        let role_adapters = self.role_adapters.clone();
+        let artifacts = Arc::clone(&self.artifacts);
+
+        let res = {
+            let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
+            let wants_previews = sink.wants_previews();
+            let sink_cell = RefCell::new((sink, 0usize, 0usize));
+
+            let mut host = SessionRequestHost::new(&mut self.session)
+                .with_default_slot(default_slot)
+                .with_artifact_store(artifacts)
+                .with_progress_cb(|step, total, _msg| {
+                    let mut guard = sink_cell.borrow_mut();
+                    guard.1 = step;
+                    guard.2 = total;
+                    guard.0.on_progress(step, total, None);
+                });
+
+            if wants_previews {
+                host = host.with_preview_sink(|artifact, store| {
+                    let (width, height, rgb8) = store.resolve_preview_rgb8(artifact)?;
+                    let mut guard = sink_cell.borrow_mut();
+                    let (step, total_steps) = (guard.1, guard.2);
+                    guard.0.on_preview(PreviewFrame {
+                        step,
+                        total_steps,
+                        width,
+                        height,
+                        rgb8,
+                    });
+                    Ok(())
+                });
+            }
+
+            for role in bound_weight_slots {
+                host = host.with_declared_role(role);
+            }
+            for role in declared_roles {
+                host = host.with_declared_role(role);
+            }
+            for role in text_encoder_roles {
+                host = host.with_text_role_scoped(
+                    role,
+                    RunCtxTextEncoderRole {
+                        service: text_encoder,
+                        template: text_template.clone(),
+                        backend_id: text_backend_id.clone(),
+                    },
+                );
+            }
+            for (role, enc) in custom_text_roles {
+                host = host.with_text_role_arc(role, enc);
+            }
+            for (role, cfg) in slot_configs {
+                host = host.with_slot_config_json(role, cfg);
+            }
+            for (role, tok) in tokenizers {
+                host = host.with_tokenizer(role, tok);
+            }
+            for (role, names) in role_adapters {
+                host = host.with_role_adapters(role, names);
+            }
+            if let Some(dispatcher) = child_dispatcher {
+                host = host.with_child_dispatcher(dispatcher);
+            }
+            if let Some(permit) = wait_permit {
+                host = host.with_wait_permit(permit);
+            }
+
+            with_request(&mut host, |req| block_on(f(req, env)))
+        };
+
+        // Settle request scratch (arena, staging, request handles) unconditionally on success,
+        // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
+        self.session.drain_ephemeral_keep_pinned();
+        // A8: if this request switched adapters and then failed (e.g. during pre-Ready adapter
+        // baking), invalidate `active_adapter_fingerprint` and clear the broken overlay so the
+        // next request ALWAYS reconciles cleanly instead of silently running the failed adapter!
+        if adapter_switched && res.is_err() {
+            self.store.clear_adapters();
+            self.session.rebind_weights(Arc::clone(&self.store));
+            self.active_adapter_fingerprint = None;
+        }
+        res.map_err(map_author_error)
+    }
+
+    /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving
+    /// warm pinned weights (`cr-434` §6 rule 6).
+    pub fn drain_for_yield(&mut self) {
+        self.session.drain_ephemeral_keep_pinned();
+    }
+
+    /// Release all GPU backing (arena, staging slots, pinned weights) and clear the baked LoRA
+    /// host cache on full session eviction / VRAM release.
+    pub fn drain_all_for_release(&mut self) {
+        self.session.drain_ephemeral();
+        self.baked_cache.invalidate_source(self.store.source_id());
+    }
+
+    /// Number of pinned weights currently resident on device.
+    #[inline]
+    pub fn resident_pinned_weight_count(&self) -> usize {
+        self.session.backend().resident_pinned_weight_count()
+    }
+
+    /// Snapshot of the host [`BakedWeightCache`] telemetry.
+    pub fn baked_cache_stats(&self) -> strassen::exec::BakedWeightCacheStats {
+        self.baked_cache.stats()
+    }
+
+    /// Active request spec recorded on the underlying [`AuthorSession`] (host diagnostics only).
+    #[inline]
+    pub fn active_request_spec(&self) -> &RequestSpec {
+        self.session.request_spec()
+    }
+
+    /// Synchronize `ctx.loras()` onto `self.store` atomically (`A8`). Returns `Ok(true)` if the
+    /// active adapter state changed on this call.
+    fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<bool> {
+        let loras = ctx.loras();
+        let incoming_fp = compute_lora_set_digest(loras);
+        let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
+
+        // On initial session open (or after a rolled-back failed switch when fingerprint is `None`),
+        // always reset any leftover overlays on a reused store even when both initial and incoming
+        // epochs are zero (`cr-444` P0-1, `A8`).
+        if self.active_adapter_fingerprint.is_none() {
+            if is_empty {
+                self.store.clear_adapters();
+                self.session.rebind_weights(Arc::clone(&self.store));
+            } else {
+                self.store.clear_adapters();
+                if let Err(err) = self.push_adapter(
+                    CTX_LORA_ADAPTER_NAME,
+                    AdapterOverlay::from_lora_set(Arc::clone(loras)),
+                ) {
+                    self.active_adapter_fingerprint = None;
+                    self.session.rebind_weights(Arc::clone(&self.store));
+                    return Err(err);
+                }
+            }
+            self.active_adapter_fingerprint = Some(incoming_fp);
+            return Ok(true);
+        }
+
+        if self.active_adapter_fingerprint == Some(incoming_fp) {
+            return Ok(false);
+        }
+
+        let res = if is_empty {
+            let r = self.remove_adapter(CTX_LORA_ADAPTER_NAME).map(|_| ());
+            self.session.rebind_weights(Arc::clone(&self.store));
+            r
+        } else {
+            self.push_adapter(
+                CTX_LORA_ADAPTER_NAME,
+                AdapterOverlay::from_lora_set(Arc::clone(loras)),
+            )
+            .map(|_| ())
+        };
+        if let Err(err) = res {
+            // A8: CheckpointWeightStore rolled back atomically; ALSO clear our cached fingerprint
+            // and rebind weights so the next request ALWAYS re-applies cleanly and never silently
+            // renders the failed adapter.
+            self.active_adapter_fingerprint = None;
+            self.session.rebind_weights(Arc::clone(&self.store));
+            return Err(err);
+        }
+        self.active_adapter_fingerprint = Some(incoming_fp);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctx::{InvokeMeta, LocalRunHarness, NoopProgressSink};
+    use crate::text_encoder::TextEncoderService;
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::prelude::{ImageEncode, TextEncode};
+
+    struct MultimodalEchoEncoder;
+
+    impl TextEncoderService for MultimodalEchoEncoder {
+        fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
+            // Encode prompt + ordered reference digests/widths deterministically so swapping
+            // reference[0] and reference[1] changes both hidden states and image_pad_mask!
+            let ref_sig: f32 = req
+                .images
+                .iter()
+                .enumerate()
+                .map(|(idx, img)| ((idx + 1) as f32) * (f32::from(img.rgb[0]) + 1.0))
+                .sum();
+            let hidden = vec![1.0 + ref_sig, 2.0, 3.0, 4.0];
+            let image_pad_mask = if req.images.is_empty() {
+                None
+            } else {
+                let mut m = vec![false];
+                for _ in &req.images {
+                    m.push(true);
+                    m.push(true);
+                    m.push(false);
+                }
+                Some(m)
+            };
+            let tok_len = image_pad_mask.as_ref().map_or(1, Vec::len);
+            Ok(TextEncodeOutput {
+                hidden_states: hidden,
+                hidden_states_bf16: None,
+                shape: vec![1, 4],
+                attention_mask: Some(vec![1u8; tok_len]),
+                image_pad_mask,
+                pooled: Some(vec![0.5, 0.25]),
+                token_count: tok_len,
+            })
+        }
+    }
+
+    #[test]
+    fn open_refuses_cpu_engine_loudly_per_mf10() {
+        let mut harness = LocalRunHarness::new();
+        let ctx = harness.ctx().unwrap();
+        let store = Arc::new(CheckpointWeightStore::new());
+        let err = match HostAuthorSession::open(&ctx, store) {
+            Ok(_) => panic!("HostAuthorSession::open must loudly refuse non-CUDA engines"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("CUDA execution required"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn host_author_session_preserves_multimodal_conditioning_reference_order_real_identity_previews_and_clears_reopened_overlays()
+     {
+        let mut harness = LocalRunHarness::new().with_text_encoder(MultimodalEchoEncoder);
+        harness.weights.insert_resource(
+            VRAM_BUDGET_BYTES_RESOURCE_KEY,
+            Arc::new(128 * 1024 * 1024u64),
+        );
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        store
+            .insert_f32("model", "proj.weight", [4, 4], &eye)
+            .unwrap();
+
+        let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            variant_name: "base".into(),
+            vram_cap_bytes: Some(96 * 1024 * 1024),
+            invoke_unbound: BTreeMap::new(),
+            request_id: Some("req-998877".into()),
+            operation_package: Some("_/probe".into()),
+            operation_name: Some("generate".into()),
+        });
+        let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
+
+        // Register 2 distinct immutable Image handles in the host ArtifactStore.
+        let (img_a, img_b) = {
+            let mut art = host.artifact_store().lock().unwrap();
+            let a = art.register_image_rgb8(2, 2, vec![10u8; 12]).unwrap();
+            let b = art.register_image_rgb8(2, 2, vec![200u8; 12]).unwrap();
+            (a, b)
+        };
+
+        let (res_ab, res_ba, res_empty, preview_ok) = host
+            .run_request_with(
+                &mut ctx,
+                4,
+                &(img_a.clone(), img_b.clone()),
+                |req, (a, b)| {
+                    Box::pin(async move {
+                        let refs_ab = [a.clone(), b.clone()];
+                        let enc_ab = req
+                            .encode_text(
+                                "text_encoder",
+                                &TextEncode::chat("a fox with refs").with_images(&refs_ab),
+                            )
+                            .await?;
+                        let mask_ab = req
+                            .readback(enc_ab.mask.as_ref().expect("mask preserved"))
+                            .await?;
+                        let pooled_ab = req
+                            .readback(enc_ab.pooled.as_ref().expect("pooled preserved"))
+                            .await?;
+                        let hidden_ab = req
+                            .compute(&enc_ab.hidden, |ops, x| ops.linear("proj", x, 4))
+                            .await?;
+                        let hidden_ab_rb = req.readback(&hidden_ab).await?;
+
+                        let refs_ba = [b.clone(), a.clone()];
+                        let enc_ba = req
+                            .encode_text(
+                                "text_encoder",
+                                &TextEncode::chat("a fox with refs").with_images(&refs_ba),
+                            )
+                            .await?;
+                        let hidden_ba_rb = req.readback(&enc_ba.hidden).await?;
+
+                        // Empty prompt & zero-reference run must still succeed cleanly.
+                        let enc_empty = req
+                            .encode_text("text_encoder", &TextEncode::raw(""))
+                            .await?;
+
+                        // RecordingProgressSink wants_previews() == true -> preview succeeds!
+                        assert!(req.preview_available());
+                        let px = req
+                            .import(HostTensor::from_f32(&[0.0; 12], [1, 3, 2, 2])?)
+                            .await?;
+                        let prev_img = req.image(&px, &ImageEncode::png()).await?;
+                        req.preview(&prev_img)?;
+
+                        Ok((
+                            (
+                                hidden_ab_rb.to_f32()?,
+                                mask_ab.bytes().to_vec(),
+                                pooled_ab.to_f32()?,
+                                enc_ab.meta,
+                            ),
+                            (hidden_ba_rb.to_f32()?, enc_ba.meta),
+                            enc_empty.meta,
+                            true,
+                        ))
+                    })
+                },
+            )
+            .unwrap();
+
+        assert!(preview_ok);
+        // Request scratch settled on success while pinned weight stays warm!
+        assert_eq!(host.resident_pinned_weight_count(), 1);
+        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
+        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
+
+        // Request scratch also settles on ordinary error while keeping pinned weight warm.
+        let err_res: Result<HostTensor> = host.run_request(&mut ctx, 4, |req| {
+            Box::pin(async move {
+                let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                let _ = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                Err(AuthorError::InvalidOp {
+                    op: "test_fail".into(),
+                    detail: "intentional error".into(),
+                })
+            })
+        });
+        assert!(err_res.is_err());
+        assert_eq!(host.resident_pinned_weight_count(), 1);
+        assert_eq!(host.session.backend().allocated_arena_bytes(), 0);
+        assert_eq!(host.session.tensor_store().live_tensor_count(), 0);
+
+        // Real grant clamped by vram_cap_bytes (96 MiB < 128 MiB), NOT hardcoded 24 GiB!
+        assert_eq!(
+            host.active_request_spec().hw_budget.usable_vram_bytes,
+            96 * 1024 * 1024
+        );
+        assert_eq!(
+            host.active_request_spec().engine_request_id.as_deref(),
+            Some("req-998877")
+        );
+        assert_eq!(
+            host.active_request_spec().operation_display(),
+            "_/probe.generate"
+        );
+        // Mask, pooled, image_spans, and ordered reference digests preserved!
+        assert_eq!(res_ab.1.len(), 7);
+        assert_eq!(res_ab.2, vec![0.5, 0.25]);
+        assert_eq!(res_ab.3.image_spans.len(), 2);
+        assert_eq!(res_ab.3.reference_digests.len(), 2);
+        // Swapping reference [0] and [1] changes hidden, reference_digests, AND conditioning_digest!
+        assert_ne!(res_ab.0[0], res_ba.0[0]);
+        assert_ne!(res_ab.3.reference_digests, res_ba.1.reference_digests);
+        assert_ne!(res_ab.3.conditioning_digest, res_ba.1.conditioning_digest);
+        // Empty prompt / zero references has empty image_spans & reference_digests.
+        assert!(res_empty.image_spans.is_empty());
+        assert!(res_empty.reference_digests.is_empty());
+
+        // Verify adapter push uses BakedWeightCache and updates output deterministically.
+        let layer = LoraLayerDelta::new(
+            "proj",
+            4,
+            4,
+            1,
+            1.0,
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let loras = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "boost",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![layer],
+        )));
+        host.push_adapter("boost", loras).unwrap();
+        let boosted = host
+            .run_request(&mut ctx, 4, |req| {
+                Box::pin(async move {
+                    let enc = req
+                        .encode_text("text_encoder", &TextEncode::raw("boost"))
+                        .await?;
+                    let y = req
+                        .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))
+                        .await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(boosted.to_f32().unwrap(), vec![2.0, 2.0, 3.0, 4.0]);
+        assert!(host.baked_cache_stats().bakes >= 1);
+        drop(host);
+
+        // Reopen Session B on the SAME store with empty ctx.loras() (both initial & incoming epochs 0):
+        // MUST clear Session A's overlay and produce unadapted base output [1, 2, 3, 4]!
+        let mut host_b = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
+        let clean = host_b
+            .run_request(&mut ctx, 4, |req| {
+                Box::pin(async move {
+                    let enc = req
+                        .encode_text("text_encoder", &TextEncode::raw("clean session b"))
+                        .await?;
+                    let y = req
+                        .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))
+                        .await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            clean.to_f32().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            "reopening session B with no adapters must clear prior session A overlay"
+        );
+        drop(ctx);
+        assert_eq!(harness.sink.previews.len(), 1);
+        assert_eq!(
+            (
+                harness.sink.previews[0].width,
+                harness.sink.previews[0].height
+            ),
+            (2, 2)
+        );
+    }
+
+    #[test]
+    fn preview_refuses_explicitly_when_host_sink_disables_previews() {
+        let engine = strassen::Engine::cpu(strassen::SmArch::Sm89);
+        let step_ctx =
+            strassen::StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let weights = crate::weights::WeightSlots::new();
+        let staged = cozy_plugin_spec::StagedInputs::default();
+        let mut sink = NoopProgressSink;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let te = MultimodalEchoEncoder;
+        let mut ctx = RunCtx::new(
+            Arc::clone(&engine),
+            step_ctx,
+            &weights,
+            &te,
+            &staged,
+            &mut sink,
+            crate::oracle::TapRecorder::disabled(),
+            None,
+            cancel,
+        );
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut host = HostAuthorSession::open_inner(&ctx, store, false).unwrap();
+        let img = host
+            .artifact_store()
+            .lock()
+            .unwrap()
+            .register_image_rgb8(2, 2, vec![42u8; 12])
+            .unwrap();
+        let outcome = host
+            .run_request_with(&mut ctx, 1, &img, |req, img| {
+                Box::pin(async move {
+                    assert!(!req.preview_available());
+                    // offer_preview is a no-op when previews are off.
+                    req.offer_preview(&(), |_ops, ()| {
+                        Err(AuthorError::InvalidOp {
+                            op: "should_not_run".into(),
+                            detail: "offer_preview ran when preview_available == false".into(),
+                        })
+                    })?;
+                    // explicit req.preview must return Unsupported (NEVER silent Ok!).
+                    let err = req.preview(img).unwrap_err();
+                    Ok(matches!(err, AuthorError::Unsupported { .. }))
+                })
+            })
+            .unwrap();
+        assert!(
+            outcome,
+            "explicit preview must return AuthorError::Unsupported"
+        );
+    }
+
+    #[test]
+    fn parking_block_on_wakes_cleanly_and_child_cancelled_never_cancels_parent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // 1. Verify parking `block_on` parks the thread until woken by a background thread.
+        struct DelayedReady {
+            ready: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+        }
+        impl Future for DelayedReady {
+            type Output = u32;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+                if self.ready.load(Ordering::Acquire) {
+                    return Poll::Ready(77);
+                }
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.ready.load(Ordering::Acquire) {
+                    Poll::Ready(77)
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let (r2, w2) = (Arc::clone(&ready), Arc::clone(&waker_slot));
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            r2.store(true, Ordering::Release);
+            if let Some(w) = w2.lock().unwrap().take() {
+                w.wake();
+            }
+        });
+        assert_eq!(
+            block_on(DelayedReady {
+                ready,
+                waker: waker_slot
+            }),
+            77
+        );
+        t.join().unwrap();
+
+        // 2. ChildCancelled must NOT map to ModelError::Cancelled (only parent Cancelled does).
+        assert!(matches!(
+            map_author_error(AuthorError::Cancelled),
+            ModelError::Cancelled
+        ));
+        assert!(matches!(
+            map_author_error(AuthorError::ChildCancelled { call_index: 3 }),
+            ModelError::Execution(ref msg) if msg.contains("child operation 3 cancelled")
+        ));
+    }
+
+    #[test]
+    fn failed_lora_switch_rolls_back_and_subsequent_request_renders_requested_lora_cleanly() {
+        // A8: Request 1 (LoRA A) -> Request 2 (failing LoRA B) -> Request 3 (LoRA A)
+        // must render A cleanly (and Request 4 empty renders base).
+        let mut harness = LocalRunHarness::new().with_text_encoder(MultimodalEchoEncoder);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        store
+            .insert_f32("model", "proj.weight", [4, 4], &eye)
+            .unwrap();
+
+        let fmt = LoraFormat::StandardLora;
+        let lora_a = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "lora_a",
+            fmt,
+            1.0,
+            vec![
+                LoraLayerDelta::new(
+                    "proj",
+                    4,
+                    4,
+                    1,
+                    1.0,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![5.0, 0.0, 0.0, 0.0],
+                    None,
+                    fmt,
+                )
+                .unwrap(),
+            ],
+        )));
+        // Failing LoRA B has invalid output dimension [3, 4] vs checkpoint [4, 4].
+        let lora_b_bad = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "lora_b_bad",
+            fmt,
+            1.0,
+            vec![
+                LoraLayerDelta::new(
+                    "proj",
+                    4,
+                    3,
+                    1,
+                    1.0,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![100.0, 0.0, 0.0],
+                    None,
+                    fmt,
+                )
+                .unwrap(),
+            ],
+        )));
+
+        let mut ctx_open = harness.ctx().unwrap();
+        let mut host = HostAuthorSession::open_inner(&ctx_open, Arc::clone(&store), false).unwrap();
+        drop(ctx_open);
+
+        let run_once = |host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>| -> Result<Vec<f32>> {
+            let out = host.run_request(ctx, 1, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })?;
+            Ok(out.to_f32().unwrap())
+        };
+
+        // Request 1: LoRA A -> [1 + 5, 2, 3, 4] = [6, 2, 3, 4].
+        let mut ctx_a1 = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
+        assert_eq!(
+            run_once(&mut host, &mut ctx_a1).unwrap(),
+            vec![6.0, 2.0, 3.0, 4.0]
+        );
+        drop(ctx_a1);
+
+        // Request 2: failing LoRA B -> MUST fail and roll back cleanly.
+        let mut ctx_b = harness.ctx().unwrap().with_loras(Arc::clone(&lora_b_bad));
+        assert!(run_once(&mut host, &mut ctx_b).is_err());
+        drop(ctx_b);
+
+        // Request 3: LoRA A -> MUST re-apply and render A cleanly ([6, 2, 3, 4]).
+        let mut ctx_a2 = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
+        assert_eq!(
+            run_once(&mut host, &mut ctx_a2).unwrap(),
+            vec![6.0, 2.0, 3.0, 4.0]
+        );
+        drop(ctx_a2);
+
+        // Request 4: empty adapters -> renders unadapted base ([1, 2, 3, 4]).
+        let mut ctx_empty = harness.ctx().unwrap();
+        assert_eq!(
+            run_once(&mut host, &mut ctx_empty).unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+    }
+}
