@@ -145,6 +145,10 @@ An entrypoint can run a host loop and call shared stages. Planning must never re
 
 For the first Qwen Image slice, prove a change in one weight name or projection shape affects both planning and execution. Keep failure diagnostics, block residency sizes, timing limits and copy fences when [retiring the second block description](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-424-retire-shadow-block-graphs.md). Run an edit and a prefix-reuse control. Preserve existing paths for unmigrated models. Migrate a multi-GPU model only with 2- and 4-GPU parity against its current path. See [cr-402](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-402-strassen-v2-core-and-model-plugin-api.md) and [cr-423](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-423-model-owned-catalog.md).
 
+### Result reuse at submission (cr-442)
+
+Use `req.reusable().compute(...)`, `req.reusable().compute_many(...)` or `req.reusable().encode_text(...)` to select the native result cache for a single call. Unmarked calls skip lookup and publication. Compute stages submit on the calling worker. The returned handle joins their result. Weight residency remains independent, and language model sessions retain their separate prefix opt-in.
+
 ### Resolving a native package and its checkpoint
 
 Keep public package identity, the chosen callable, stored weights and binary identity separate. The typed public schema is normalized once for binding and description. An explicit native selection names a permitted implementation. Use the current catalog and its slot declarations for unambiguous native transformer bindings. A mismatched primary weight set must refuse before execution. Preserve special handling for shared trunks and separately supplied companion models until each role has its own binding test. Raw checkpoint inspection and unidentified imports still need recognition logic. Never use a foreign class string or an arbitrary repository URL as authority to load executable code.

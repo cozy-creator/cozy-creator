@@ -14,7 +14,7 @@
 //!   - Constant O(1) live tensors across 1, 2, 30 advances + `#[derive(Bindings)]` + `slice_at` / `write_slice`
 //!   - `NoiseSpec`/`NoiseStream` (all 4 `Rng` + `draw_order`), role-scoped `TextEncode`/`Encoded`,
 //!     immutable artifact handles + `TensorSpace`, `TilePlan` + `req.tile_map`, `preview_available()`,
-//!     `Pending::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
+//!     `Request::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
 //!     single `CancelToken` ancestry on `RequestSpec::child()`, and `Child::events()` / `ChildCancelled`.
 
 #![forbid(unsafe_code)]
@@ -176,12 +176,11 @@ mod sample_pkg {
         a: Generate,
         b: Generate,
     ) -> Result<(Vec<Tensor<'r>>, TensorArtifact)> {
-        let refs = r
+        let refs = r.reusable()
             .compute_many(&input, |ops, x| {
                 let y = ops.linear("key", x, 4)?;
                 Ok(vec![y, y])
             })
-            .reusable()
             .await?;
         let first = r.spawn(GENERATE, a);
         let second = r.spawn(GENERATE, b);
@@ -652,9 +651,8 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let v_err = state.version();
             let final_t = state.finish();
             // Mutable State output lacks pure cross-request lineage -> `.reusable()` fails cleanly!
-            let reuse_err = req
+            let reuse_err = req.reusable()
                 .compute(&final_t, |ops, v| ops.scale(v, 1.0))
-                .reusable()
                 .await
                 .unwrap_err();
             assert!(matches!(reuse_err, AuthorError::MissingLineage { .. }));
@@ -677,12 +675,19 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         0
     );
 
-    // 3. Rolled-back tentative output from `reuse_err` was released on drop, AND direct
-    //    device-resident readback of a REAL computed output (never a trivial import-then-readback,
-    //    `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
-    let aborted_id = host.last_graph_output_backings()[0].1.clone();
+    // 3. `reuse_err` refused `MissingLineage` before launching a wasted graph (1 Heun sample +
+    //    2 advance steps == 3 total graph runs), finished state handles release on reclaim, AND
+    //    direct device-resident readback of a REAL computed output (never a trivial
+    //    import-then-readback, `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
+    assert_eq!(
+        host.run_io_history().len(),
+        3,
+        "MissingLineage must refuse before launching a wasted graph"
+    );
+    host.reclaim_dropped();
+    let released_id = host.last_graph_output_backings()[0].1.clone();
     assert!(matches!(
-        host.session_mut().readback_tensor(&aborted_id),
+        host.session_mut().readback_tensor(&released_id),
         Err(AuthorError::Exec(ExecError::ValueLost { .. }))
     ));
     with_request(&mut host, |req| {
@@ -869,6 +874,7 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
         shift: 3.0,
     };
     let mut host = SessionRequestHost::new(&mut session)
+        .with_host_budget(varena::PinnedHostBudget::with_limit(1024))
         .with_text_role("text_encoder", StubTextRole)
         .with_slot_config("dit", &cfg)
         .unwrap()
@@ -924,12 +930,11 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
             // A10: role-scoped TextEncode + ordered reference swap invalidation!
             let ab = [Media::Image(img_a.clone()), Media::Image(img_b.clone())];
             let ba = [Media::Image(img_b.clone()), Media::Image(img_a.clone())];
-            let e_ab = req
+            let e_ab = req.reusable()
                 .encode_text(
                     "text_encoder",
                     &TextEncode::chat(&sample_pkg::STUB_LM, "hi").with_media(&ab),
                 )
-                .reusable()
                 .await?;
             let e_ba = req
                 .encode_text(
@@ -1637,7 +1642,7 @@ fn ops_slot_with_applies_only_requested_adapter_subset() {
 }
 
 #[test]
-fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
+fn request_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
     // A15 / cr-434 Q5: real bounded engine-owned `.reusable()` caching across requests,
     // invalidating on changed input OR changed adapter, while refusing unkeyed mutable state.
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
@@ -1654,9 +1659,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1677,9 +1681,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1702,9 +1705,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[5.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1729,9 +1731,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
