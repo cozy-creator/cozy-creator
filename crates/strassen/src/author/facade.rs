@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cozytensors::sha256::Sha256;
@@ -211,10 +211,6 @@ impl<'r> Tensor<'r> {
     #[allow(dead_code)]
     pub(crate) fn backing_id(&self) -> u64 {
         self.backing_id
-    }
-    #[inline]
-    pub(crate) fn has_lineage(&self) -> bool {
-        self.lineage_digest.is_some()
     }
     #[inline]
     pub(crate) fn lineage_digest(&self) -> Option<[u8; 32]> {
@@ -1525,7 +1521,42 @@ impl SampleRecordedCase {
     }
 }
 
+/// A one-call opt-in to cross-request lookup and publication (`cr-442`).
+///
+/// Selecting reuse before submission keeps independent `compute`/`compute_many` stages eager
+/// and guarantees unmarked calls (including native `encode_text`) never hit or publish shared
+/// cross-request cache entries.
+#[must_use]
+pub struct Reusable<'a, 'r>(&'a mut Request<'r>);
+
+impl<'r> Reusable<'_, 'r> {
+    pub fn compute<I, F>(self, inputs: &I, f: F) -> Pending<'r, Tensor<'r>>
+    where
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+    {
+        self.0.submit_one(inputs, f, true)
+    }
+
+    pub fn compute_many<I, F>(self, inputs: &I, f: F) -> Pending<'r, Vec<Tensor<'r>>>
+    where
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        Pending::ready(self.0.submit_many("Request::compute_many", inputs, f, true))
+    }
+
+    pub fn encode_text(self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
+        self.0.submit_text(role, spec, true)
+    }
+}
+
 impl<'r> Request<'r> {
+    /// Enable engine-owned cross-request result lookup & publication for ONE operation before
+    /// submitting it (`cr-442`).
+    pub fn reusable(&mut self) -> Reusable<'_, 'r> {
+        Reusable(self)
+    }
     #[inline]
     fn wrap_tensor_raw(
         request_id: u64,
@@ -2101,7 +2132,15 @@ impl<'r> Request<'r> {
     /// through the shared `AuthorSession` (`Engine` + `varena`) unless a host test-double
     /// `TextEncoderRole` override is explicitly bound on `role`.
     pub fn encode_text(&mut self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
-        let mut reusable_commit: Option<(ReusableResultKey, Vec<u64>)> = None;
+        self.submit_text(role, spec, false)
+    }
+
+    fn submit_text(
+        &mut self,
+        role: &str,
+        spec: &TextEncode<'_>,
+        reusable: bool,
+    ) -> Pending<'r, Encoded<'r>> {
         let res = (|| {
             self.check_cancelled()?;
             if role.trim().is_empty() {
@@ -2124,25 +2163,28 @@ impl<'r> Request<'r> {
                 let drop_queue = Arc::clone(&self.drop_queue);
                 let mut h = self.host.borrow_mut();
                 h.reclaim_dropped_handles();
-                let (encoded, commit) =
-                    execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
+                let (encoded, commit) = execute_encode_text(
+                    &mut **h,
+                    role,
+                    spec,
+                    reusable,
+                    move |rec, lineage_digest| {
                         Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
-                    })?;
-                reusable_commit = commit;
+                    },
+                )?;
+                if reusable
+                    && let Some(record) = commit
+                    && let Some(q) = h.reusable_commit_queue()
+                {
+                    if let Ok(mut queue) = q.lock() {
+                        queue.push(record);
+                    }
+                    h.flush_reusable_commits();
+                }
                 Ok(encoded)
             }
         })();
-        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, reusable_commit) {
-            (Ok(_), Some((key, hids))) => self.host.borrow().reusable_commit_queue().map(|q| {
-                Box::new(move || {
-                    if let Ok(mut guard) = q.lock() {
-                        guard.push((key, hids));
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            }),
-            _ => None,
-        };
-        Pending::ready_with_reusable_hook(res, None, on_reusable)
+        Pending::ready(res)
     }
 
     /// Encode a batch of prompts in one text-encoder session window (`f0fb08ccc` §4).
@@ -2179,11 +2221,8 @@ impl<'r> Request<'r> {
                 h.reclaim_dropped_handles();
                 let mut encoded = Vec::with_capacity(specs.len());
                 for spec in specs {
-                    let (enc, _) = execute_encode_text(
-                        &mut **h,
-                        role,
-                        spec,
-                        |rec, lineage_digest| {
+                    let (enc, _) =
+                        execute_encode_text(&mut **h, role, spec, false, |rec, lineage_digest| {
                             Self::wrap_tensor_raw(
                                 req_id,
                                 req_nonce,
@@ -2191,8 +2230,7 @@ impl<'r> Request<'r> {
                                 rec,
                                 lineage_digest,
                             )
-                        },
-                    )?;
+                        })?;
                     encoded.push(enc);
                 }
                 Ok(encoded)
@@ -2395,317 +2433,186 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
-    /// Record synchronously and submit a single-output device computation (`API-REVISION.md` A7/A17).
-    ///
-    /// Cache lookup and storage occur ONLY when the caller explicitly opts in via `.reusable()`
-    /// before awaiting (`AUDIT.md` P1-7).
+    /// Record synchronously and eagerly submit a single-output device computation
+    /// (`API-REVISION.md` A7/A17, `cr-442`). Opt in to cross-request reuse before submission via
+    /// `req.reusable().compute(...)`.
     pub fn compute<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Tensor<'r>>
     where
         I: Bindings<'r>,
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
-        let mut lineage_error = None;
-        let prepared = (|| -> AuthorResult<(
-            OpGraph,
-            Vec<BoundInput<'r>>,
-            Vec<ResolvedDynamicInput>,
-            Option<Vec<[u8; 32]>>,
-        )> {
-            self.check_cancelled()?;
-            self.host.borrow_mut().reclaim_dropped_handles();
-            let bound = self.collect_bound_inputs("Request::compute", inputs)?;
-            let mut input_lineage: Option<Vec<[u8; 32]>> = bound
-                .iter()
-                .map(|b| match b {
-                    BoundInput::Tensor(t) => t.lineage_digest(),
-                    BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
-                    BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
-                    BoundInput::TokensI32(ids) => Some(lineage_for_tokens_i32(ids)),
-                })
-                .collect();
-            if input_lineage.is_none() {
-                lineage_error = Some(
-                    "compute input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
-                        .to_owned(),
-                );
-            }
-            let names: Vec<String> = (0..bound.len()).map(|i| format!("in_{i}")).collect();
-            let descs: Vec<(&str, TensorDesc)> = names
-                .iter()
-                .zip(&bound)
-                .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
-                .collect();
-            let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
-            let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
-            let graph = {
-                let h = self.host.borrow();
-                Ops::record_multi_with_context(
-                    h.default_weight_slot(),
-                    h.ulysses_rank(),
-                    &descs,
-                    h.weight_resolver(),
-                    h.slot_configs_map(),
-                    |ops, vals| {
-                        let mut ctx = BindContext::new(
-                            vals,
-                            Some(ops.input_recorder()),
-                            Some(Rc::clone(&dynamic_sink)),
-                        );
-                        let bound_vals = inputs.bind_values(&mut ctx);
-                        let out = f(ops, bound_vals)?;
-                        *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
-                        Ok(vec![out])
-                    },
-                )?
-            };
-            let resolved_dynamic = collect_ordered_dynamic_inputs(
-                "Request::compute",
-                &graph,
-                descs.len(),
-                &dynamic_sink.borrow(),
-                &auto_i64.borrow(),
-            )?;
-            if let Some(ref mut digests) = input_lineage {
-                for item in &resolved_dynamic {
-                    digests.push(lineage_for_dynamic_input(item));
-                }
-            }
-            Ok((graph, bound, resolved_dynamic, input_lineage))
-        })();
+        self.submit_one(inputs, f, false)
+    }
 
-        let (graph, bound, resolved_dynamic, input_lineage) = match prepared {
-            Ok(p) => p,
-            Err(err) => return Pending::ready_with_lineage(Err(err), lineage_error),
-        };
-        let host = Rc::clone(&self.host);
-        let request_id = self.request_id;
-        let request_nonce = self.request_nonce;
-        let drop_queue = Arc::clone(&self.drop_queue);
-        Pending::deferred(lineage_error, move |reusable| {
-            {
-                let h = host.borrow();
-                if h.is_cancelled() {
-                    return Err(AuthorError::Cancelled);
-                }
-                if let Some(err) = h.wait_permit_error() {
-                    return Err(err);
-                }
-            }
-            host.borrow_mut().reclaim_dropped_handles();
-            let cache_key = input_lineage.map(|input_lineage_digests| {
-                let (weight_source_id, weight_revision, adapter_digest) =
-                    host.borrow_mut().reusable_weight_context();
-                ReusableResultKey {
-                    graph_fingerprint: graph.fingerprint,
-                    input_lineage_digests,
-                    weight_source_id,
-                    weight_revision,
-                    adapter_digest,
-                }
-            });
-            let mut cache_hit = false;
-            let outs = if reusable
-                && let Some(ref key) = cache_key
-                && let Some(hit_outs) = host.borrow_mut().lookup_reusable_handles(key)?
-            {
-                cache_hit = true;
-                hit_outs
-            } else {
-                let (mut handles, mut ephemeral) = materialize_bound_handles_raw(&host, &bound)?;
-                materialize_dynamic_inputs_raw(
-                    &host,
-                    &resolved_dynamic,
-                    &mut handles,
-                    &mut ephemeral,
-                )?;
-                let run_res = host.borrow_mut().run_graph_handles(&graph, &handles);
-                release_ephemeral_raw(&host, &ephemeral);
-                run_res?
-            };
-            let first = outs
-                .into_iter()
+    fn submit_one<I, F>(&mut self, inputs: &I, f: F, reusable: bool) -> Pending<'r, Tensor<'r>>
+    where
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+    {
+        let outputs = self.submit_many(
+            "Request::compute",
+            inputs,
+            |ops, v| Ok(vec![f(ops, v)?]),
+            reusable,
+        );
+        Pending::ready(outputs.and_then(|outs| {
+            outs.into_iter()
                 .next()
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "Request::compute".into(),
                     detail: "recorded computation produced zero outputs".into(),
-                })?;
-            let out_lineage = cache_key.as_ref().map(|k| lineage_for_compute_output(k, 0));
-            let t = Self::wrap_tensor_raw(
-                request_id,
-                request_nonce,
-                &drop_queue,
-                first,
-                out_lineage,
-            );
-            if reusable
-                && !cache_hit
-                && let Some(key) = cache_key
-            {
-                let commit_q = host.borrow().reusable_commit_queue();
-                if let Some(q) = commit_q {
-                    if let Ok(mut guard) = q.lock() {
-                        guard.push((key, vec![t.handle_id]));
-                    }
-                    host.borrow_mut().flush_reusable_commits();
-                }
-            }
-            Ok(t)
-        })
+                })
+        }))
     }
 
-    /// Record synchronously and submit a multi-output device computation preserving aliases
-    /// (`API-REVISION.md` A7/A17).
-    ///
-    /// Cache lookup and storage occur ONLY when the caller explicitly opts in via `.reusable()`
-    /// before awaiting (`AUDIT.md` P1-7).
+    /// Record synchronously and eagerly submit a multi-output device computation preserving
+    /// aliases (`API-REVISION.md` A7/A17, `cr-442`). Opt in to cross-request reuse before
+    /// submission via `req.reusable().compute_many(...)`.
     pub fn compute_many<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Vec<Tensor<'r>>>
     where
         I: Bindings<'r>,
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
     {
-        let mut lineage_error = None;
-        let prepared = (|| -> AuthorResult<(
-            OpGraph,
-            Vec<BoundInput<'r>>,
-            Vec<ResolvedDynamicInput>,
-            Option<Vec<[u8; 32]>>,
-        )> {
-            self.check_cancelled()?;
-            self.host.borrow_mut().reclaim_dropped_handles();
-            let bound = self.collect_bound_inputs("Request::compute_many", inputs)?;
-            let mut input_lineage: Option<Vec<[u8; 32]>> = bound
-                .iter()
-                .map(|b| match b {
-                    BoundInput::Tensor(t) => t.lineage_digest(),
-                    BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
-                    BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
-                    BoundInput::TokensI32(ids) => Some(lineage_for_tokens_i32(ids)),
-                })
-                .collect();
-            if input_lineage.is_none() {
-                lineage_error = Some(
-                    "compute_many input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
-                        .to_owned(),
-                );
-            }
-            let names: Vec<String> = (0..bound.len()).map(|i| format!("in_{i}")).collect();
-            let descs: Vec<(&str, TensorDesc)> = names
-                .iter()
-                .zip(&bound)
-                .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
-                .collect();
-            let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
-            let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
-            let graph = {
-                let h = self.host.borrow();
-                Ops::record_multi_with_context(
-                    h.default_weight_slot(),
-                    h.ulysses_rank(),
-                    &descs,
-                    h.weight_resolver(),
-                    h.slot_configs_map(),
-                    |ops, vals| {
-                        let mut ctx = BindContext::new(
-                            vals,
-                            Some(ops.input_recorder()),
-                            Some(Rc::clone(&dynamic_sink)),
-                        );
-                        let bound_vals = inputs.bind_values(&mut ctx);
-                        let outs = f(ops, bound_vals)?;
-                        *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
-                        Ok(outs)
-                    },
-                )?
-            };
-            let resolved_dynamic = collect_ordered_dynamic_inputs(
-                "Request::compute_many",
-                &graph,
-                descs.len(),
-                &dynamic_sink.borrow(),
-                &auto_i64.borrow(),
-            )?;
-            if let Some(ref mut digests) = input_lineage {
-                for item in &resolved_dynamic {
-                    digests.push(lineage_for_dynamic_input(item));
-                }
-            }
-            Ok((graph, bound, resolved_dynamic, input_lineage))
-        })();
+        Pending::ready(self.submit_many("Request::compute_many", inputs, f, false))
+    }
 
-        let (graph, bound, resolved_dynamic, input_lineage) = match prepared {
-            Ok(p) => p,
-            Err(err) => return Pending::ready_with_lineage(Err(err), lineage_error),
-        };
-        let host = Rc::clone(&self.host);
-        let request_id = self.request_id;
-        let request_nonce = self.request_nonce;
-        let drop_queue = Arc::clone(&self.drop_queue);
-        Pending::deferred(lineage_error, move |reusable| {
-            {
-                let h = host.borrow();
-                if h.is_cancelled() {
-                    return Err(AuthorError::Cancelled);
-                }
-                if let Some(err) = h.wait_permit_error() {
-                    return Err(err);
-                }
-            }
-            host.borrow_mut().reclaim_dropped_handles();
-            let cache_key = input_lineage.map(|input_lineage_digests| {
-                let (weight_source_id, weight_revision, adapter_digest) =
-                    host.borrow_mut().reusable_weight_context();
-                ReusableResultKey {
-                    graph_fingerprint: graph.fingerprint,
-                    input_lineage_digests,
-                    weight_source_id,
-                    weight_revision,
-                    adapter_digest,
-                }
+    fn submit_many<I, F>(
+        &mut self,
+        op_name: &'static str,
+        inputs: &I,
+        f: F,
+        reusable: bool,
+    ) -> AuthorResult<Vec<Tensor<'r>>>
+    where
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        self.check_cancelled()?;
+        self.host.borrow_mut().reclaim_dropped_handles();
+        let bound = self.collect_bound_inputs(op_name, inputs)?;
+        let mut input_lineage: Option<Vec<[u8; 32]>> = bound
+            .iter()
+            .map(|b| match b {
+                BoundInput::Tensor(t) => t.lineage_digest(),
+                BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
+                BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
+                BoundInput::TokensI32(ids) => Some(lineage_for_tokens_i32(ids)),
+            })
+            .collect();
+        if reusable && input_lineage.is_none() {
+            return Err(AuthorError::MissingLineage {
+                op: "Request::reusable".into(),
+                detail: format!(
+                    "{op_name} input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
+                ),
             });
-            let mut cache_hit = false;
-            let outs = if reusable
-                && let Some(ref key) = cache_key
-                && let Some(hit_outs) = host.borrow_mut().lookup_reusable_handles(key)?
-            {
-                cache_hit = true;
-                hit_outs
-            } else {
-                let (mut handles, mut ephemeral) = materialize_bound_handles_raw(&host, &bound)?;
-                materialize_dynamic_inputs_raw(
-                    &host,
-                    &resolved_dynamic,
-                    &mut handles,
-                    &mut ephemeral,
-                )?;
-                let run_res = host.borrow_mut().run_graph_handles(&graph, &handles);
-                release_ephemeral_raw(&host, &ephemeral);
-                run_res?
-            };
-            let ts: Vec<Tensor<'r>> = outs
-                .into_iter()
-                .enumerate()
-                .map(|(idx, rec)| {
-                    let out_lin = cache_key
-                        .as_ref()
-                        .map(|k| lineage_for_compute_output(k, idx));
-                    Self::wrap_tensor_raw(request_id, request_nonce, &drop_queue, rec, out_lin)
-                })
-                .collect();
-            if reusable
-                && !cache_hit
-                && let Some(key) = cache_key
-            {
-                let commit_q = host.borrow().reusable_commit_queue();
-                if let Some(q) = commit_q {
-                    let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
-                    if let Ok(mut guard) = q.lock() {
-                        guard.push((key, hids));
-                    }
-                    host.borrow_mut().flush_reusable_commits();
-                }
+        }
+        let names: Vec<String> = (0..bound.len()).map(|i| format!("in_{i}")).collect();
+        let descs: Vec<(&str, TensorDesc)> = names
+            .iter()
+            .zip(&bound)
+            .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
+            .collect();
+        let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
+        let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
+        let graph = {
+            let h = self.host.borrow();
+            Ops::record_multi_with_context(
+                h.default_weight_slot(),
+                h.ulysses_rank(),
+                &descs,
+                h.weight_resolver(),
+                h.slot_configs_map(),
+                |ops, vals| {
+                    let mut ctx = BindContext::new(
+                        vals,
+                        Some(ops.input_recorder()),
+                        Some(Rc::clone(&dynamic_sink)),
+                    );
+                    let bound_vals = inputs.bind_values(&mut ctx);
+                    let outs = f(ops, bound_vals)?;
+                    *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
+                    Ok(outs)
+                },
+            )?
+        };
+        let resolved_dynamic = collect_ordered_dynamic_inputs(
+            op_name,
+            &graph,
+            descs.len(),
+            &dynamic_sink.borrow(),
+            &auto_i64.borrow(),
+        )?;
+        if let Some(ref mut digests) = input_lineage {
+            for item in &resolved_dynamic {
+                digests.push(lineage_for_dynamic_input(item));
             }
-            Ok(ts)
-        })
+        }
+        let cache_key = input_lineage.map(|input_lineage_digests| {
+            let (weight_source_id, weight_revision, adapter_digest) =
+                self.host.borrow_mut().reusable_weight_context();
+            ReusableResultKey {
+                graph_fingerprint: graph.fingerprint,
+                input_lineage_digests,
+                weight_source_id,
+                weight_revision,
+                adapter_digest,
+            }
+        });
+        let hit = if reusable {
+            let key = cache_key.as_ref().ok_or_else(|| AuthorError::MissingLineage {
+                op: "Request::reusable".into(),
+                detail: format!("{op_name} input lacks verifiable content lineage"),
+            })?;
+            self.host.borrow_mut().lookup_reusable_handles(key)?
+        } else {
+            None
+        };
+        let cache_hit = hit.is_some();
+        let outs = if let Some(hit_outs) = hit {
+            hit_outs
+        } else {
+            let (mut handles, mut ephemeral) = materialize_bound_handles_raw(&self.host, &bound)?;
+            materialize_dynamic_inputs_raw(
+                &self.host,
+                &resolved_dynamic,
+                &mut handles,
+                &mut ephemeral,
+            )?;
+            let run_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
+            release_ephemeral_raw(&self.host, &ephemeral);
+            run_res?
+        };
+        let ts: Vec<Tensor<'r>> = outs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rec)| {
+                let out_lin = cache_key
+                    .as_ref()
+                    .map(|k| lineage_for_compute_output(k, idx));
+                Self::wrap_tensor_raw(
+                    self.request_id,
+                    self.request_nonce,
+                    &self.drop_queue,
+                    rec,
+                    out_lin,
+                )
+            })
+            .collect();
+        if reusable
+            && !cache_hit
+            && let Some(key) = cache_key
+        {
+            let commit_q = self.host.borrow().reusable_commit_queue();
+            if let Some(q) = commit_q {
+                let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
+                if let Ok(mut guard) = q.lock() {
+                    guard.push((key, hids));
+                }
+                self.host.borrow_mut().flush_reusable_commits();
+            }
+        }
+        Ok(ts)
     }
 
     /// Execute a declared deterministic ND [`TilePlan`] over `x` with declared [`Window`] blending
@@ -2726,8 +2633,6 @@ impl<'r> Request<'r> {
     where
         F: for<'g> FnMut(&Ops<'g>, Value<'g>) -> AuthorResult<Value<'g>>,
     {
-        let lineage_error = (!x.has_lineage())
-            .then(|| "tile_map input lacks verifiable content lineage".to_owned());
         let res = (|| {
             self.check_cancelled()?;
             self.host.borrow_mut().reclaim_dropped_handles();
@@ -2980,7 +2885,7 @@ impl<'r> Request<'r> {
                 }
             }
         })();
-        Pending::ready_with_lineage(res, lineage_error)
+        Pending::ready(res)
     }
 
     /// Initialize an exclusive transactional versioned [`State<'r, S>`] backed directly by
@@ -3143,6 +3048,47 @@ impl<'r> Request<'r> {
             });
         }
 
+        // Pre-build the lineage-stripped replacement state BEFORE mutating any live slot so
+        // publishing after commit is infallible and a rebuild error can never leave partial writes.
+        let cleared_tensors: Vec<Tensor<'r>> = state_tensors
+            .iter()
+            .map(|t| {
+                let mut c = t.clone();
+                c.lineage_digest = None;
+                c
+            })
+            .collect();
+        let mut cursor = 0;
+        let cleared_state = state
+            .current
+            .rebuild_from_tensors(&cleared_tensors, &mut cursor)?;
+        drop(cleared_tensors);
+
+        // Attempt EVERY undo in reverse order; if ANY restore fails, retire/cancel the entire
+        // attempt and surface BOTH the original failure and the restore failure so no copy
+        // fallback can ever read a partially restored source (`cr-447`, Codex #5423 item 4).
+        let undo_writes = |undos: Vec<SliceUndoRegion>, cause: Option<&AuthorError>| {
+            let mut host = self.host.borrow_mut();
+            let mut first_failure = None;
+            for region in undos.into_iter().rev() {
+                if let Err(err) = host.restore_undo_region(region) {
+                    first_failure.get_or_insert(err);
+                }
+            }
+            if let Some(err) = first_failure {
+                host.cancel_token().cancel();
+                let original = cause.map_or_else(
+                    || "in-place write declined".into(),
+                    ToString::to_string,
+                );
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::advance(rollback)".into(),
+                    detail: format!("{original}. Could not restore state: {err}"),
+                });
+            }
+            Ok(())
+        };
+
         // Apply every in-place slice write, collecting minimal SliceUndoRegions.
         let mut undos = Vec::with_capacity(plans.len());
         for plan in &plans {
@@ -3156,18 +3102,14 @@ impl<'r> Request<'r> {
             match write_res {
                 Ok(Some(undo)) => undos.push(undo),
                 Ok(None) => {
-                    // Host declined in-place (e.g., aliased backing); restore prior undos & COW.
-                    let mut h = self.host.borrow_mut();
-                    for u in undos.into_iter().rev() {
-                        let _ = h.restore_undo_region(u);
-                    }
+                    // Host declined in-place (e.g., aliased backing); restore EVERY prior undo.
+                    // If any restore fails, `undo_writes` retires the attempt and returns `Err`
+                    // (NEVER falling back to COW copy from a partially restored source!).
+                    undo_writes(undos, None)?;
                     return Ok(None);
                 }
                 Err(err) => {
-                    let mut h = self.host.borrow_mut();
-                    for u in undos.into_iter().rev() {
-                        let _ = h.restore_undo_region(u);
-                    }
+                    undo_writes(undos, Some(&err))?;
                     return Err(err);
                 }
             }
@@ -3183,24 +3125,8 @@ impl<'r> Request<'r> {
         let commit_res = self.host.borrow_mut().commit_state_group(&updates, None);
         match commit_res {
             Ok(versions) => {
-                // P0-1 (`AUDIT.md`): clear stale pre-mutation content lineage on every state
-                // tensor after in-place write_slice so `state.finish()` / `state.snapshot()`
-                // can never hit a stale `.reusable()` cache entry from before the mutation!
-                let cleared_tensors: Vec<Tensor<'r>> = state_tensors
-                    .iter()
-                    .map(|t| {
-                        let mut c = t.clone();
-                        c.lineage_digest = None;
-                        c
-                    })
-                    .collect();
-                let mut cursor = 0;
-                if let Ok(cleared_state) = state
-                    .current
-                    .rebuild_from_tensors(&cleared_tensors, &mut cursor)
-                {
-                    state.current = cleared_state;
-                }
+                // Infallible publish of pre-built lineage-stripped state.
+                state.current = cleared_state;
                 if let Some(&v) = versions.first() {
                     state.version = v;
                 }
@@ -3208,11 +3134,7 @@ impl<'r> Request<'r> {
                 Ok(Some(()))
             }
             Err(err) => {
-                // Restore EVERY written slice region from undo backup before returning Err!
-                let mut h = self.host.borrow_mut();
-                for u in undos.into_iter().rev() {
-                    let _ = h.restore_undo_region(u);
-                }
+                undo_writes(undos, Some(&err))?;
                 Err(err)
             }
         }
@@ -4380,6 +4302,10 @@ pub struct SessionRequestHost<'a> {
     capture_prefill_logits: bool,
     last_prefill_logits: Option<Vec<f32>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
+    fail_in_place_write: Arc<Mutex<Option<(usize, bool)>>>,
+    in_place_write_calls: usize,
+    fail_restore_undo: Arc<Mutex<Option<usize>>>,
+    restore_undo_calls: Arc<AtomicUsize>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
@@ -4419,6 +4345,10 @@ impl<'a> SessionRequestHost<'a> {
             capture_prefill_logits: false,
             last_prefill_logits: None,
             fail_commit_slot: Arc::new(Mutex::new(None)),
+            fail_in_place_write: Arc::new(Mutex::new(None)),
+            in_place_write_calls: 0,
+            fail_restore_undo: Arc::new(Mutex::new(None)),
+            restore_undo_calls: Arc::new(AtomicUsize::new(0)),
             stage_cb: None,
             progress_cb: None,
             preview_sink: None,
@@ -4704,6 +4634,24 @@ impl<'a> SessionRequestHost<'a> {
     pub fn fail_commit_injector(&self) -> Arc<Mutex<Option<usize>>> {
         Arc::clone(&self.fail_commit_slot)
     }
+
+    /// Return a shared handle that arms a one-shot fault on the `call_idx`-th
+    /// `in_place_write_slice` call (`return_err == false` simulates a host decline `Ok(None)`;
+    /// `return_err == true` returns `Err(AuthorError::InvalidOp)`).
+    #[doc(hidden)]
+    pub fn fail_in_place_write_injector(&self) -> Arc<Mutex<Option<(usize, bool)>>> {
+        Arc::clone(&self.fail_in_place_write)
+    }
+
+    /// Return a shared handle that injects an error on the `undo_idx`-th `restore_undo_region`
+    /// call (0-based across the host's lifetime) alongside the counter of attempted restores.
+    #[doc(hidden)]
+    pub fn fail_restore_undo_injector(&self) -> (Arc<Mutex<Option<usize>>>, Arc<AtomicUsize>) {
+        (
+            Arc::clone(&self.fail_restore_undo),
+            Arc::clone(&self.restore_undo_calls),
+        )
+    }
     /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
     pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
         self.handles.get(&handle_id)
@@ -4792,6 +4740,44 @@ impl<'a> SessionRequestHost<'a> {
     /// Explicitly drain queued dropped [`Tensor<'r>`] and [`State<'r, S>`] handles right now.
     pub fn reclaim_dropped(&mut self) {
         <Self as RequestHost>::reclaim_dropped_handles(self);
+    }
+
+    fn relieve_vram_for_external_text_role(&mut self, required_vram_bytes: u64) {
+        let pinned = self.session.backend().resident_pinned_bytes();
+        let arena = self.session.backend().allocated_arena_bytes() as u64;
+        if pinned == 0 && arena == 0 {
+            return;
+        }
+        let engine = Arc::clone(self.session.backend().engine());
+        if !engine.is_cuda() {
+            return;
+        }
+        let Some((used, total)) = engine.mem_info() else {
+            return;
+        };
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const RESERVE: u64 = 1536 * 1024 * 1024;
+        let free = total.saturating_sub(used);
+        let desired_free = if required_vram_bytes > 0 {
+            required_vram_bytes
+                .saturating_add(RESERVE)
+                .min(total.saturating_sub(RESERVE))
+                .max(2 * GIB)
+        } else {
+            (total / 2).min(4 * GIB)
+        };
+        if free < desired_free {
+            self.session.drain_ephemeral();
+            engine.release_ephemeral_buffers();
+            let _ = engine.flush_pending_persistent_vram();
+            tracing::info!(
+                free_before_mib = free >> 20,
+                desired_free_mib = desired_free >> 20,
+                released_pinned_mib = pinned >> 20,
+                released_arena_mib = arena >> 20,
+                "SessionRequestHost reclaimed idle session weights before external text encoder"
+            );
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -5434,13 +5420,66 @@ impl RequestHost for SessionRequestHost<'_> {
                 detail: format!("unknown state {state_id}"),
             })?
             .slot_id;
+        let call_idx = self.in_place_write_calls;
+        self.in_place_write_calls = self.in_place_write_calls.saturating_add(1);
+        let injected = self
+            .fail_in_place_write
+            .lock()
+            .ok()
+            .and_then(|mut g| match *g {
+                Some((target_idx, return_err)) if target_idx == call_idx => {
+                    g.take();
+                    Some(return_err)
+                }
+                _ => None,
+            });
+        if let Some(return_err) = injected {
+            if return_err {
+                return Err(AuthorError::InvalidOp {
+                    op: "in_place_write_slice".into(),
+                    detail: format!("injected in-place write failure on slot call {call_idx}"),
+                });
+            }
+            return Ok(None);
+        }
         // Max unaliased refs in DeviceTensorStore = 2 (1 for `self.handles`, 1 for `StateSlot`).
-        self.session
-            .in_place_write_slice(slot_id, expected_version, &update_dev, axis_starts, 2)
+        let result = self.session
+            .in_place_write_slice(slot_id, expected_version, &update_dev, axis_starts, 2);
+        // A partial write can lose the target before the caller receives its undo.
+        // Invalidate the attempt here, including when called by native KV updates (`cr-447`).
+        if matches!(
+            &result,
+            Err(AuthorError::Exec(crate::exec::ExecError::ValueLost { .. }))
+        ) {
+            self.cancel_token.cancel();
+        }
+        result
     }
 
     fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
-        self.session.restore_undo_region(undo)
+        let attempt_idx = self.restore_undo_calls.fetch_add(1, Ordering::AcqRel);
+        let fail_injected = self
+            .fail_restore_undo
+            .lock()
+            .ok()
+            .is_some_and(|mut g| {
+                if *g == Some(attempt_idx) {
+                    g.take();
+                    true
+                } else {
+                    false
+                }
+            });
+        if fail_injected {
+            self.cancel_token.cancel();
+            return Err(AuthorError::InvalidOp {
+                op: "restore_undo_region".into(),
+                detail: format!("injected undo restore failure on undo attempt {attempt_idx}"),
+            });
+        }
+        self.session
+            .restore_undo_region(undo)
+            .inspect_err(|_| self.cancel_token.cancel())
     }
 
     fn encode_text_role(
@@ -5449,6 +5488,15 @@ impl RequestHost for SessionRequestHost<'_> {
         spec: &TextEncode<'_>,
     ) -> AuthorResult<EncodedHostOutput> {
         self.reclaim_dropped_handles();
+        let req_vram = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })?
+            .as_role()
+            .required_vram_bytes();
+        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)
@@ -5465,6 +5513,15 @@ impl RequestHost for SessionRequestHost<'_> {
         specs: &[TextEncode<'_>],
     ) -> AuthorResult<Vec<EncodedHostOutput>> {
         self.reclaim_dropped_handles();
+        let req_vram = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })?
+            .as_role()
+            .required_vram_bytes();
+        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)

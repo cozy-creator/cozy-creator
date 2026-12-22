@@ -1533,3 +1533,37 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
     assert!(host.llm_stats().last_prefill_tokens > 0);
     assert_eq!(host.llm_stats().last_decode_steps, 3);
 }
+
+#[test]
+fn unmarked_encoder_calls_bypass_a_populated_entry() {
+    let cfg = default_qwen3_config();
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen3_weights(&store, "text_encoder", &cfg, false);
+    let mut session = cpu_session(store, None);
+    for (iteration, expected_hits) in [0, 0, 0, 1].into_iter().enumerate() {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_slot_config("text_encoder", &cfg)
+            .unwrap()
+            .with_tokenizer("text_encoder", make_tokenizer());
+        with_request(&mut host, |req| {
+            block_on(async {
+                let spec = TextEncode::chat(&qwen3::MODEL, "alpine lake")
+                    .with_taps(Taps::single(Tap::FinalNorm));
+                match iteration {
+                    0 | 3 => drop(req.reusable().encode_text("text_encoder", &spec).await?),
+                    1 => drop(req.encode_text("text_encoder", &spec).await?),
+                    _ => drop(req.encode_texts("text_encoder", &[spec]).await?),
+                }
+                strassen::prelude::Result::Ok(())
+            })
+        })
+        .unwrap();
+        drop(host);
+        assert_eq!(
+            session.reusable_cache_hits(),
+            expected_hits,
+            "call {iteration}"
+        );
+        assert_eq!(session.reusable_cache_misses(), 1, "call {iteration}");
+    }
+}

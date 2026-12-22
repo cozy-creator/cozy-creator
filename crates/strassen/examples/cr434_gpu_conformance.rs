@@ -6516,8 +6516,8 @@ mod author_prelude_pkg {
     ) -> Result<Vec<f32>> {
         let x = req.import(x_host).await?;
         let y = req
-            .compute(&x, |ops, v| ops.linear("reus_proj", v, out_features))
             .reusable()
+            .compute(&x, |ops, v| ops.linear("reus_proj", v, out_features))
             .await?;
         req.readback(&y).await?.to_f32()
     }

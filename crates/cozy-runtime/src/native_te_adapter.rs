@@ -293,6 +293,18 @@ impl ResolvedNativeTeSource {
         }
     }
 
+    /// Approximate on-disk / device weight footprint (bytes) for pre-encode VRAM headroom sizing.
+    pub fn approx_weight_bytes(&self) -> u64 {
+        match self {
+            Self::Cozytensors { checkpoint, .. } => checkpoint
+                .header()
+                .objects()
+                .map(|o| o.length)
+                .fold(0u64, u64::saturating_add),
+            Self::GgufFile { path, .. } => std::fs::metadata(path).map_or(0, |m| m.len()),
+        }
+    }
+
     /// Load a live [`StrassenNativeTeService`] inside `engine`'s `varena` budget.
     pub fn load_service(
         &self,
@@ -1165,10 +1177,20 @@ impl StrassenNativeTeService {
         let Some((used, total)) = self.engine.mem_info() else {
             return;
         };
+        let dev = self.engine.device_ordinal();
         let free = total.saturating_sub(used);
-        let desired_free = self.mounted.approx_weight_bytes.clamp(2 * GIB, 4 * GIB);
+        let desired_free = self
+            .mounted
+            .approx_weight_bytes
+            .saturating_add(1536 * MIB)
+            .min(total.saturating_sub(1536 * MIB))
+            .max(2 * GIB);
         if free < desired_free {
             crate::media_io::release_engine_ephemera_only(&self.engine);
+            // Reclaim idle image/model weights registered via `varena` WarmCache hooks (including
+            // `HostAuthorSession` pinned DiT/VAE weights) BEFORE sizing `resolve_te_hardware_budget`.
+            let _ = crate::gpu_residency::ensure_free_vram(dev, desired_free);
+            let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
             let free_after = self
                 .engine
                 .mem_info()
@@ -1176,12 +1198,13 @@ impl StrassenNativeTeService {
             if free_after < 2 * GIB {
                 tracing::info!(
                     free_mib = free_after / MIB,
+                    desired_free_mib = desired_free / MIB,
                     approx_te_mib = self.mounted.approx_weight_bytes / MIB,
                     "StrassenNativeTeService reclaiming idle DiT VMM weights before tight-VRAM text encode"
                 );
                 let _ = self.engine.release_cudnn_scratch();
                 let _ = self.engine.reclaim_own_vmm_weights();
-                let _ = crate::gpu_residency::trim_gpu_fast(self.engine.device_ordinal());
+                let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
             }
         }
     }
@@ -2065,6 +2088,12 @@ impl TextEncoderService for NativeTeAdapter<'_> {
 
     fn supports_layer_extraction(&self) -> bool {
         true
+    }
+
+    fn estimated_vram_bytes(&self) -> u64 {
+        self.resolved_source
+            .as_ref()
+            .map_or(0, ResolvedNativeTeSource::approx_weight_bytes)
     }
 }
 

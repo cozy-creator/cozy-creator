@@ -36,7 +36,10 @@ pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, decode_checkpoint_tensor_f32,
     load_checkpoint_lora_component, load_composed_checkpoint_loras, load_peft_lora_from_checkpoint,
 };
-pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
+pub use crate::author_host::{
+    DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
+    VramHighWaterMonitor, mount_hf_llm_checkpoint_slot,
+};
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
     EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, RecordingProgressSink,

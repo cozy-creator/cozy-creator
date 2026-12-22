@@ -188,6 +188,16 @@ impl PluginRegistry {
                 .register(entry)
                 .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))?;
         }
+        if let Err(err) = crate::describe::verify_spec_matches_operations(spec, &self.operations) {
+            return Err(PluginHostError::Model(ModelError::Execution(err)));
+        }
+        for &comp in package.companion_specs {
+            if let Err(err) =
+                crate::describe::verify_spec_matches_operations(comp, &self.operations)
+            {
+                return Err(PluginHostError::Model(ModelError::Execution(err)));
+            }
+        }
         for key in keys {
             self.lookup.insert(key, spec.id);
         }
@@ -716,6 +726,14 @@ impl WarmEntrypointSession {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
         Some(self.host.has_mapped_gpu_weights())
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn take_vram_telemetry(
+        &mut self,
+        request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        self.host.take_vram_telemetry_for_request(request_id)
     }
 }
 
@@ -1794,6 +1812,10 @@ impl PluginHost {
                 let empty_staged = PluginStagedInputs::new();
                 let tap_recorder = strassen_model::TapRecorder::disabled();
                 let active_loras = Arc::clone(&lease.active_loras);
+                let vram_monitor = strassen_model::VramHighWaterMonitor::start(
+                    Arc::clone(&primary_engine),
+                    strassen_model::DEFAULT_VRAM_SAMPLING_INTERVAL_MS,
+                );
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),
                     step_ctx,
@@ -1805,6 +1827,7 @@ impl PluginHost {
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )
+                .with_vram_monitor(&vram_monitor)
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(

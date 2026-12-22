@@ -13,6 +13,7 @@ mod bindings;
 mod codegen;
 mod entrypoint;
 mod types;
+mod wire_schema;
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, ItemFn, parse_macro_input};
@@ -47,6 +48,17 @@ pub fn derive_strassen_model_inputs(input: TokenStream) -> TokenStream {
 pub fn derive_bindings(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match bindings::expand_bindings(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Derive exact field-level [`strassen::author::registry::WireSchema`] for structured record
+/// inputs/outputs used in `#[entrypoint]` signatures (invariant under Rust struct renames).
+#[proc_macro_derive(WireSchema, attributes(wire))]
+pub fn derive_wire_schema(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match wire_schema::expand_wire_schema(input) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

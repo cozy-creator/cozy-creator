@@ -342,6 +342,7 @@ pub struct RunCtx<'a> {
     emitted_sidecars: Vec<EmittedSidecar>,
     work_dir: Option<PathBuf>,
     vram_reliever: Option<&'a dyn VramReliever>,
+    vram_monitor: Option<&'a crate::author_host::VramHighWaterMonitor>,
     ulysses: Option<UlyssesContext>,
     lora_loader: Option<&'a dyn LoraLoader>,
     invoke_meta: InvokeMeta,
@@ -388,6 +389,7 @@ impl<'a> RunCtx<'a> {
             emitted_sidecars: Vec::new(),
             work_dir: None,
             vram_reliever: None,
+            vram_monitor: None,
             ulysses: None,
             lora_loader: None,
             invoke_meta: InvokeMeta::default(),
@@ -399,6 +401,21 @@ impl<'a> RunCtx<'a> {
     pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
         self.work_dir = Some(work_dir.into());
         self
+    }
+
+    /// Attach a single host-scoped high-water VRAM monitor spanning this invocation (`cr-449`).
+    pub fn with_vram_monitor(
+        mut self,
+        monitor: &'a crate::author_host::VramHighWaterMonitor,
+    ) -> Self {
+        self.vram_monitor = Some(monitor);
+        self
+    }
+
+    /// Borrow the invocation-scoped high-water VRAM monitor, if attached.
+    #[inline]
+    pub fn vram_monitor(&self) -> Option<&'a crate::author_host::VramHighWaterMonitor> {
+        self.vram_monitor
     }
 
     /// Borrow the host-managed scratch working directory, if attached.

@@ -545,30 +545,13 @@ fn classify_answer(
     }
 }
 
-impl ChildDispatcher for IpcChildDispatcher {
-    fn submit(
+impl IpcChildDispatcher {
+    fn submit_wire(
         &self,
         call_index: u64,
         op_module: &str,
         op_export: &str,
-        payload_json: String,
-        child_cancel: CancelToken,
-    ) -> AuthorResult<PendingChild> {
-        self.submit_checked(
-            call_index,
-            op_module,
-            op_export,
-            0,
-            payload_json,
-            child_cancel,
-        )
-    }
-
-    fn submit_checked(
-        &self,
-        call_index: u64,
-        op_module: &str,
-        op_export: &str,
+        typed: bool,
         schema_hash: u64,
         payload_json: String,
         child_cancel: CancelToken,
@@ -593,10 +576,13 @@ impl ChildDispatcher for IpcChildDispatcher {
             "payload": serving_payload,
             "progress_label": format!("{op_module}:{op_export}")
         });
-        if schema_hash != 0
-            && let Some(obj) = frame.as_object_mut()
-        {
-            obj.insert("schema_hash".into(), json!(format!("{schema_hash:016x}")));
+        if let Some(obj) = frame.as_object_mut() {
+            if typed {
+                obj.insert("typed".into(), json!(true));
+            }
+            if schema_hash != 0 {
+                obj.insert("schema_hash".into(), json!(format!("{schema_hash:016x}")));
+            }
         }
         if let Err(err) = self.sink.send_frame(&frame) {
             self.demux.cancel_waiter(seq);
@@ -719,6 +705,47 @@ impl ChildDispatcher for IpcChildDispatcher {
             return Err(dispatch_err("child_watcher_spawn_failed", e.to_string()));
         }
         Ok(pending)
+    }
+}
+
+impl ChildDispatcher for IpcChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.submit_wire(
+            call_index,
+            op_module,
+            op_export,
+            false,
+            0,
+            payload_json,
+            child_cancel,
+        )
+    }
+
+    fn submit_checked(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        schema_hash: u64,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.submit_wire(
+            call_index,
+            op_module,
+            op_export,
+            true,
+            schema_hash,
+            payload_json,
+            child_cancel,
+        )
     }
 
     fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
@@ -1141,31 +1168,35 @@ mod tests {
         }
         assert!(pending.is_settled(), "checked child must complete");
 
-        let pending_unchecked = disp
-            .submit_checked(
+        let pending_untyped = disp
+            .submit(
                 1,
                 "_/flux.3-klein",
                 "generate_turbo",
-                0,
                 r#"{"prompt":"hi"}"#.into(),
                 cancel.child(),
             )
-            .expect("submit_checked(0) succeeds");
+            .expect("legacy untyped submit succeeds");
         for _ in 0..200 {
-            if pending_unchecked.is_settled() {
+            if pending_untyped.is_settled() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(pending_unchecked.is_settled(), "unchecked child must complete");
+        assert!(pending_untyped.is_settled(), "untyped child must complete");
 
         let frames = sink.frames.lock().unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["kind"], "child_call");
+        assert_eq!(frames[0]["typed"], true);
         assert_eq!(frames[0]["schema_hash"], "0123456789abcdef");
         assert!(
+            frames[1].get("typed").is_none(),
+            "legacy untyped submit must omit wire typed flag"
+        );
+        assert!(
             frames[1].get("schema_hash").is_none(),
-            "zero schema_hash must omit wire schema_hash field"
+            "legacy untyped submit must omit wire schema_hash field"
         );
     }
 }

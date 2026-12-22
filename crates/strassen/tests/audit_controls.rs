@@ -73,8 +73,7 @@ fn p0_1_in_place_write_slice_clears_stale_lineage() {
     with_request(&mut host, |req| {
         let initial = make_f32_tensor(req, vec![1, 4], &[1.0, 2.0, 3.0, 4.0]);
         let cached = ready(
-            req.compute(&initial, |ops, x| ops.scale(x, 2.0))
-                .reusable(),
+            req.reusable().compute(&initial, |ops, x| ops.scale(x, 2.0)),
         )
         .unwrap();
         let cached_vals = ready(req.readback(&cached)).unwrap().to_f32().unwrap();
@@ -92,12 +91,11 @@ fn p0_1_in_place_write_slice_clears_stale_lineage() {
         let mutated_vals = ready(req.readback(&mutated)).unwrap().to_f32().unwrap();
         assert_eq!(mutated_vals, vec![10.0, 20.0, 3.0, 4.0]);
 
-        // Mutated state tensor MUST NOT carry pre-mutation lineage into `.reusable()`.
+        // Mutated state tensor MUST NOT carry pre-mutation lineage into `req.reusable()`.
         let err = ready(
-            req.compute(&mutated, |ops, x| ops.scale(x, 2.0))
-                .reusable(),
+            req.reusable().compute(&mutated, |ops, x| ops.scale(x, 2.0)),
         )
-        .expect_err("in-place mutated state tensor must reject .reusable() with MissingLineage");
+        .expect_err("in-place mutated state tensor must reject req.reusable() with MissingLineage");
         assert!(
             matches!(err, AuthorError::MissingLineage { .. }),
             "expected MissingLineage, got {err:?}"
@@ -132,12 +130,12 @@ fn p0_2_tile_map_lineage_includes_computation_and_accum() {
         for accum in [Accum::F32, Accum::F64] {
             let plan = TilePlan::approximate("t", vec![tile.clone()], accum);
             let t2 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 2.0))).unwrap();
-            let y2 = ready(req.compute(&t2, |ops, v| ops.scale(v, 1.0)).reusable()).unwrap();
+            let y2 = ready(req.reusable().compute(&t2, |ops, v| ops.scale(v, 1.0))).unwrap();
             let v2 = ready(req.readback(&y2)).unwrap().to_f32().unwrap();
             assert_eq!(v2, vec![2.0, 4.0, 6.0, 8.0]);
 
             let t3 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 3.0))).unwrap();
-            let y3 = ready(req.compute(&t3, |ops, v| ops.scale(v, 1.0)).reusable()).unwrap();
+            let y3 = ready(req.reusable().compute(&t3, |ops, v| ops.scale(v, 1.0))).unwrap();
             let v3 = ready(req.readback(&y3)).unwrap().to_f32().unwrap();
             assert_eq!(
                 v3,
@@ -250,35 +248,159 @@ fn p1_6_sampler_table_rejects_reserved_double_underscore_prefix() {
 // ============================================================================
 
 #[test]
-fn p1_7_unmarked_compute_bypasses_prior_reusable_cache() {
+fn p1_7_unmarked_compute_bypasses_prior_reusable_cache_and_stays_eager_on_reverse_join() {
     let mut session = cpu_session();
     let mut host = SessionRequestHost::new(&mut session);
-    let runs_after = with_request(&mut host, |req| {
+    with_request(&mut host, |req| {
         let x = make_f32_tensor(req, vec![1, 4], &[1.0, 2.0, 3.0, 4.0]);
-        let a = ready(req.compute(&x, |ops, v| ops.scale(v, 2.0)).reusable()).unwrap();
+        let a = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
         assert_eq!(
             ready(req.readback(&a)).unwrap().to_f32().unwrap(),
             vec![2.0, 4.0, 6.0, 8.0]
         );
-        // Unmarked call MUST NOT hit cache (runs graph again).
-        let b = ready(req.compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
+        // Submit TWO independent computes BEFORE awaiting either and join in REVERSE order:
+        // both must execute eagerly at submission time (not deferred to poll), and unmarked
+        // compute must bypass the populated reusable cache entry!
+        let p_first = req.compute(&x, |ops, v| ops.scale(v, 2.0));
+        let p_second = req.compute(&x, |ops, v| ops.scale(v, 3.0));
+        let second = ready(p_second).unwrap();
+        let first = ready(p_first).unwrap();
         assert_eq!(
-            ready(req.readback(&b)).unwrap().to_f32().unwrap(),
+            ready(req.readback(&second)).unwrap().to_f32().unwrap(),
+            vec![3.0, 6.0, 9.0, 12.0]
+        );
+        assert_eq!(
+            ready(req.readback(&first)).unwrap().to_f32().unwrap(),
             vec![2.0, 4.0, 6.0, 8.0]
         );
-        // Marked call MUST hit cache (does NOT add another graph run).
-        let c = ready(req.compute(&x, |ops, v| ops.scale(v, 2.0)).reusable()).unwrap();
+        // Pre-submit opted-in call MUST hit cache (does NOT add another graph run).
+        let c = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
         assert_eq!(
             ready(req.readback(&c)).unwrap().to_f32().unwrap(),
             vec![2.0, 4.0, 6.0, 8.0]
         );
     });
-    let _ = runs_after;
     assert_eq!(
         host.run_io_history().len(),
-        2,
-        "expected exactly 2 graph runs (1st reusable miss + 2nd unmarked bypass; 3rd reusable hit)"
+        3,
+        "expected exactly 3 graph runs (reusable miss + two eager unmarked stages; 4th reusable hit)"
     );
+}
+
+// ============================================================================
+// Item 4 (`cr-447` / Codex #5423): Atomic in-place state restore — inject failed
+// 2nd slot + failed undo; must attempt EVERY undo, forbid copy fallback, and
+// retire/cancel the attempt preserving both original and restore errors.
+// ============================================================================
+
+#[test]
+fn in_place_state_failed_second_slot_with_undo_error_retires_attempt_without_copy_fallback() {
+    // Subcase A: 2nd slot write returns Err AND slot 1 undo fails -> must surface BOTH errors,
+    // keep version unchanged, attempt every undo, and cancel/retire the attempt.
+    {
+        let mut session = cpu_session();
+        let mut host = SessionRequestHost::new(&mut session);
+        let fail_write = host.fail_in_place_write_injector();
+        let (fail_undo, undo_attempts) = host.fail_restore_undo_injector();
+        with_request(&mut host, |req| {
+            let s0 = make_f32_tensor(req, vec![4], &[1.0, 2.0, 3.0, 4.0]);
+            let s1 = make_f32_tensor(req, vec![4], &[10.0, 20.0, 30.0, 40.0]);
+            let s2 = make_f32_tensor(req, vec![4], &[100.0, 200.0, 300.0, 400.0]);
+            let mut st = ready(req.state((s0, s1, s2))).unwrap();
+            let v0 = st.version();
+            let u0 = make_f32_tensor(req, vec![1], &[9.0]);
+            let u1 = make_f32_tensor(req, vec![1], &[90.0]);
+            let u2 = make_f32_tensor(req, vec![1], &[900.0]);
+
+            // Slot 0 and slot 1 succeed in-place; slot 2 (call index 2) fails with Err;
+            // first undo (attempt 0, slot 1) fails -> slot 0 undo (attempt 1) MUST STILL RUN!
+            *fail_write.lock().unwrap() = Some((2, true));
+            *fail_undo.lock().unwrap() = Some(0);
+
+            let err = ready(req.advance(&mut st, &(u0, u1, u2), |ops, (a, b, c), (ua, ub, uc)| {
+                let na = ops.write_slice(a, &[(0, Index::Const(1))], ua)?;
+                let nb = ops.write_slice(b, &[(0, Index::Const(1))], ub)?;
+                let nc = ops.write_slice(c, &[(0, Index::Const(1))], uc)?;
+                Ok((na, nb, nc))
+            }))
+            .expect_err("failed 2nd/3rd slot with failed undo must return Err");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("injected in-place write failure"),
+                "must preserve original write error, got: {msg}"
+            );
+            assert!(
+                msg.contains("Could not restore state")
+                    && msg.contains("injected undo restore failure"),
+                "must preserve restore failure error, got: {msg}"
+            );
+            assert_eq!(st.version(), v0, "version must not advance on failed rollback");
+            assert_eq!(
+                undo_attempts.load(std::sync::atomic::Ordering::Acquire),
+                2,
+                "must attempt EVERY undo in reverse order even after the first undo fails"
+            );
+
+            // Attempt must now be retired/cancelled: any subsequent operation fails with Cancelled!
+            let follow_up = ready(req.compute(&st.snapshot().0, |ops, x| ops.scale(x, 1.0)));
+            assert!(
+                matches!(follow_up, Err(AuthorError::Cancelled)),
+                "attempt must be retired/cancelled after failed restore, got: {follow_up:?}"
+            );
+        });
+    }
+
+    // Subcase B: 2nd slot is declined (`Ok(None)`) AND slot 1 undo fails -> MUST NOT fall back
+    // to COW copy from the partially restored source; must return Err and retire the attempt!
+    {
+        let mut session = cpu_session();
+        let mut host = SessionRequestHost::new(&mut session);
+        let fail_write = host.fail_in_place_write_injector();
+        let (fail_undo, undo_attempts) = host.fail_restore_undo_injector();
+        with_request(&mut host, |req| {
+            let s0 = make_f32_tensor(req, vec![4], &[1.0, 2.0, 3.0, 4.0]);
+            let s1 = make_f32_tensor(req, vec![4], &[10.0, 20.0, 30.0, 40.0]);
+            let mut st = ready(req.state((s0, s1))).unwrap();
+            let v0 = st.version();
+            let u0 = make_f32_tensor(req, vec![1], &[9.0]);
+            let u1 = make_f32_tensor(req, vec![1], &[90.0]);
+
+            // Slot 0 writes in-place; slot 1 (call index 1) declines (`Ok(None)`);
+            // slot 0 undo (attempt 0) fails -> MUST return Err (zero COW fallback!).
+            *fail_write.lock().unwrap() = Some((1, false));
+            *fail_undo.lock().unwrap() = Some(0);
+
+            let err = ready(req.advance(&mut st, &(u0, u1), |ops, (a, b), (ua, ub)| {
+                let na = ops.write_slice(a, &[(0, Index::Const(1))], ua)?;
+                let nb = ops.write_slice(b, &[(0, Index::Const(1))], ub)?;
+                Ok((na, nb))
+            }))
+            .expect_err("declined 2nd slot with failed undo must refuse COW copy fallback");
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("in-place write declined")
+                    && msg.contains("Could not restore state"),
+                "must report decline + restore failure, got: {msg}"
+            );
+            assert_eq!(st.version(), v0, "version must not advance via COW fallback");
+            assert_eq!(
+                undo_attempts.load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+            let follow_up = ready(req.compute(&st.snapshot().0, |ops, x| ops.scale(x, 1.0)));
+            assert!(
+                matches!(follow_up, Err(AuthorError::Cancelled)),
+                "attempt must be retired/cancelled after failed restore on decline, got: {follow_up:?}"
+            );
+        });
+        assert_eq!(
+            host.run_io_history().len(),
+            0,
+            "zero COW fallback graph runs may execute after a failed undo restore"
+        );
+    }
 }
 
 // ============================================================================
@@ -548,6 +670,223 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     .expect("wrapped Engine result envelope must decode via output_selector");
     assert_eq!((decoded_img.width(), decoded_img.height()), (1024, 1024));
     assert_eq!(decoded_img.media_type(), "image/webp");
+}
+
+// ============================================================================
+// Item 1 (`Codex #5423`): Exact wire schema identity for all I/O types —
+// result-only change (u64 vs String vs u32), bound/element change on Bounded,
+// WireSchema record field change, and Rust-only struct rename invariance!
+// ============================================================================
+
+mod wire_id_u64 {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "render")]
+    pub struct Generate {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn render(_req: &mut Request<'_>, input: Generate) -> Result<u64> {
+        Ok(input.seed)
+    }
+}
+
+mod wire_id_string {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "render")]
+    pub struct Generate {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn render(_req: &mut Request<'_>, input: Generate) -> Result<String> {
+        Ok(input.seed.to_string())
+    }
+}
+
+mod wire_id_u32_renamed_input {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "render")]
+    pub struct RenamedGenerate {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn render(_req: &mut Request<'_>, input: RenamedGenerate) -> Result<u64> {
+        Ok(input.seed)
+    }
+}
+
+mod wire_id_bounded_img_4 {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "batch")]
+    pub struct BatchReq {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Image, 4>> {
+        Bounded::try_from_vec(Vec::new())
+    }
+}
+
+mod wire_id_bounded_img_8 {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "batch")]
+    pub struct BatchReq {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Image, 8>> {
+        Bounded::try_from_vec(Vec::new())
+    }
+}
+
+mod wire_id_bounded_audio_4 {
+    use strassen::prelude::*;
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "batch")]
+    pub struct BatchReq {
+        pub seed: Seed,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Audio, 4>> {
+        Bounded::try_from_vec(Vec::new())
+    }
+}
+
+mod wire_id_record_a {
+    use serde::{Deserialize, Serialize};
+    use strassen::prelude::*;
+
+    #[derive(Debug, Serialize, Deserialize, WireSchema)]
+    pub struct OutputAlpha {
+        pub score: f32,
+        pub items: Bounded<u32, 4>,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputAlpha> {
+        Ok(OutputAlpha {
+            score: x as f32,
+            items: Bounded::try_from_vec(vec![x])?,
+        })
+    }
+}
+
+mod wire_id_record_renamed {
+    use serde::{Deserialize, Serialize};
+    use strassen::prelude::*;
+
+    #[derive(Debug, Serialize, Deserialize, WireSchema)]
+    pub struct OutputBeta {
+        pub score: f32,
+        pub items: Bounded<u32, 4>,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputBeta> {
+        Ok(OutputBeta {
+            score: x as f32,
+            items: Bounded::try_from_vec(vec![x])?,
+        })
+    }
+}
+
+mod wire_id_record_mutated_bound {
+    use serde::{Deserialize, Serialize};
+    use strassen::prelude::*;
+
+    #[derive(Debug, Serialize, Deserialize, WireSchema)]
+    pub struct OutputAlpha {
+        pub score: f32,
+        pub items: Bounded<u32, 8>,
+    }
+
+    #[entrypoint(package = "demo")]
+    async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputAlpha> {
+        Ok(OutputAlpha {
+            score: x as f32,
+            items: Bounded::try_from_vec(vec![x])?,
+        })
+    }
+}
+
+#[test]
+fn exact_wire_schema_identity_distinguishes_results_bounds_and_records_while_preserving_renames() {
+    // 1. Result-only type change (`Result<u64>` vs `Result<String>`, exact Codex repro!):
+    let u64_desc = wire_id_u64::render_descriptor();
+    let str_desc = wire_id_string::render_descriptor();
+    assert_ne!(
+        wire_id_u64::RENDER.schema_hash(),
+        wire_id_string::RENDER.schema_hash(),
+        "changing Result<u64> to Result<String> MUST mutate schema_hash"
+    );
+    assert_ne!(
+        u64_desc.to_package_function_json(),
+        str_desc.to_package_function_json(),
+        "descriptors for Result<u64> and Result<String> MUST NOT be identical"
+    );
+    assert_eq!(
+        u64_desc.to_package_function_json()["result"]["schema"],
+        serde_json::json!({ "type": "uint", "bits": 64 })
+    );
+    assert_eq!(
+        str_desc.to_package_function_json()["result"]["schema"],
+        serde_json::json!({ "type": "string" })
+    );
+
+    // 2. Rust-only input struct rename (`Generate` -> `RenamedGenerate`) preserves BOTH hash & JSON!
+    assert_eq!(
+        wire_id_u64::RENDER.schema_hash(),
+        wire_id_u32_renamed_input::RENDER.schema_hash(),
+        "Rust-only input struct rename must preserve schema_hash"
+    );
+
+    // 3. Bounded list bound change (`Bounded<Image, 4>` vs `Bounded<Image, 8>`) & element-type
+    //    change (`Bounded<Image, 4>` vs `Bounded<Audio, 4>`) all produce distinct hashes & schemas!
+    let img4 = wire_id_bounded_img_4::batch_descriptor();
+    let img8 = wire_id_bounded_img_8::batch_descriptor();
+    let aud4 = wire_id_bounded_audio_4::batch_descriptor();
+    assert_ne!(img4.schema_hash, img8.schema_hash, "changing max_items 4 -> 8 MUST mutate schema_hash");
+    assert_ne!(img4.schema_hash, aud4.schema_hash, "changing Bounded<Image, 4> -> Bounded<Audio, 4> MUST mutate schema_hash");
+    assert_ne!(img8.schema_hash, aud4.schema_hash);
+    assert_eq!(img4.output_selector, Some("images"));
+    assert_eq!(aud4.output_selector, Some("audios"));
+    assert_eq!(
+        img4.to_package_function_json()["result"]["schema"],
+        serde_json::json!({ "list": { "asset": "image" }, "max_items": 4 })
+    );
+    assert_eq!(
+        img8.to_package_function_json()["result"]["schema"],
+        serde_json::json!({ "list": { "asset": "image" }, "max_items": 8 })
+    );
+
+    // 4. WireSchema output record: Rust-only struct rename preserves schema_hash; nested bound
+    //    change inside a record field mutates schema_hash!
+    assert_eq!(
+        wire_id_record_a::INSPECT.schema_hash(),
+        wire_id_record_renamed::INSPECT.schema_hash(),
+        "Rust-only rename of WireSchema output record must preserve schema_hash"
+    );
+    assert_ne!(
+        wire_id_record_a::INSPECT.schema_hash(),
+        wire_id_record_mutated_bound::INSPECT.schema_hash(),
+        "mutating a nested Bounded limit inside a WireSchema record must change schema_hash"
+    );
 }
 
 // ============================================================================

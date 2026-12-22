@@ -1,37 +1,167 @@
-//! `--describe` (cr-426): every package this runtime's migrated `#[entrypoint]` crates serve,
-//! read from their static declarations only. It starts no device and reads no weights,
-//! environment or network.
+//! `--describe` (cr-426, `Codex #5423` item 2): every package this runtime's migrated
+//! `#[entrypoint]` crates serve, verified against their single generated `OperationDescriptor`
+//! so description and dispatch always agree on wire fields, output kind, and `schema_hash`.
+//! Starts no device and reads no weights, environment, or network.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cozy_plugin_spec::ModelSpec;
+use cozy_plugin_spec::{ModelSpec, OutputKind};
 use serde_json::{Value, json};
-use strassen::author::OperationRegistry;
+use strassen::author::{OperationDescriptor, OperationOutputKind, OperationRegistry};
 
 use crate::plugin_host::PluginRegistry;
 
 pub(crate) const FORMAT: &str = "cozy.describe/1";
 
-/// A package's `cozy.package/1` interface (what a `.wasm` `describe()` returns), enriched with
-/// each registered `#[entrypoint]`'s wire compatibility `schema_hash` so `Engine::calls` verifies
-/// caller/callee wire compatibility before admission, plus built-in lookup metadata.
-fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
-    let mut interface = spec.to_package_manifest_json();
+fn output_kind_matches(spec_output: OutputKind, desc_output: OperationOutputKind) -> bool {
+    match spec_output {
+        OutputKind::Image => desc_output == OperationOutputKind::Image,
+        OutputKind::Video => desc_output == OperationOutputKind::Video,
+        OutputKind::Audio => desc_output == OperationOutputKind::Audio,
+        OutputKind::Text => desc_output == OperationOutputKind::Text,
+        OutputKind::Json => matches!(
+            desc_output,
+            OperationOutputKind::Json | OperationOutputKind::Structured
+        ),
+    }
+}
+
+/// Verify that `spec` (catalog metadata) and `operations` (registered `#[entrypoint]` dispatch
+/// descriptors) agree 1-for-1 on function names, wire input fields (`name`, `required`, `aliases`,
+/// `default`), output kind, and single generated `schema_hash` (`Codex #5423` item 2).
+///
+/// Returns the verified map of `entrypoint_name -> OperationDescriptor` so `entry()` stamps the
+/// exact single descriptor hash without ever pairing a drifting catalog projection with a
+/// separately generated identity.
+pub(crate) fn verify_spec_matches_operations(
+    spec: &ModelSpec,
+    operations: &OperationRegistry,
+) -> Result<BTreeMap<String, OperationDescriptor>, String> {
     let canonical = spec.canonical_package_name();
+    let mut verified = BTreeMap::new();
+    let mut expected_names = BTreeSet::new();
+
+    for ep in spec.entrypoints {
+        expected_names.insert(ep.name);
+        let reg = operations
+            .get(spec.id, ep.name)
+            .or_else(|| operations.get(&canonical, ep.name))
+            .ok_or_else(|| {
+                format!(
+                    "describe/dispatch mismatch for `{}`: spec entrypoint `{}` has no registered #[entrypoint]",
+                    spec.id, ep.name
+                )
+            })?;
+        let desc = (reg.descriptor)();
+        let reg_hash = reg.schema_hash();
+        if desc.schema_hash == 0 || desc.schema_hash != reg_hash {
+            return Err(format!(
+                "describe/dispatch mismatch for `{}.{}`: invalid or divergent schema_hash ({:#018x} vs {:#018x})",
+                spec.id, ep.name, desc.schema_hash, reg_hash
+            ));
+        }
+        if !output_kind_matches(ep.output, desc.output_kind) {
+            return Err(format!(
+                "describe/dispatch mismatch for `{}.{}`: spec output kind {:?} != #[entrypoint] output kind {:?}",
+                spec.id, ep.name, ep.output, desc.output_kind
+            ));
+        }
+        let desc_fields = desc
+            .input_schema
+            .get("fields")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "describe/dispatch mismatch for `{}.{}`: #[entrypoint] input_schema is missing `fields` array",
+                    spec.id, ep.name
+                )
+            })?;
+        if ep.fields.len() != desc_fields.len() {
+            return Err(format!(
+                "describe/dispatch mismatch for `{}.{}`: spec declares {} input fields but #[entrypoint] declares {}",
+                spec.id,
+                ep.name,
+                ep.fields.len(),
+                desc_fields.len()
+            ));
+        }
+        for (idx, (spec_f, desc_f)) in ep.fields.iter().zip(desc_fields.iter()).enumerate() {
+            let desc_name = desc_f.get("name").and_then(Value::as_str).unwrap_or("");
+            if spec_f.name != desc_name {
+                return Err(format!(
+                    "describe/dispatch mismatch for `{}.{}` field #{idx}: spec `{}` != #[entrypoint] `{desc_name}`",
+                    spec.id, ep.name, spec_f.name
+                ));
+            }
+            let desc_req = desc_f
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if spec_f.required != desc_req {
+                return Err(format!(
+                    "describe/dispatch mismatch for `{}.{}` field `{}`: spec required={} != #[entrypoint] required={desc_req}",
+                    spec.id, ep.name, spec_f.name, spec_f.required
+                ));
+            }
+            let spec_aliases: Vec<&str> = spec_f.aliases.to_vec();
+            let desc_aliases: Vec<&str> = desc_f
+                .get("aliases")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if spec_aliases != desc_aliases {
+                return Err(format!(
+                    "describe/dispatch mismatch for `{}.{}` field `{}`: spec aliases {:?} != #[entrypoint] aliases {:?}",
+                    spec.id, ep.name, spec_f.name, spec_aliases, desc_aliases
+                ));
+            }
+            if let Some(raw_ty) = spec_f.type_json
+                && let Ok(spec_ty) = serde_json::from_str::<Value>(raw_ty)
+                && desc_f.get("type") != Some(&spec_ty)
+            {
+                return Err(format!(
+                    "describe/dispatch mismatch for `{}.{}` field `{}`: spec type_json diverges from #[entrypoint]",
+                    spec.id, ep.name, spec_f.name
+                ));
+            }
+        }
+        verified.insert(ep.name.to_owned(), desc);
+    }
+
+    // Reject orphaned #[entrypoint] registrations on this package missing from spec.
+    for desc in operations.descriptors() {
+        if (desc.package == spec.id || desc.package == canonical)
+            && !expected_names.contains(desc.name)
+        {
+            return Err(format!(
+                "describe/dispatch mismatch for `{}`: registered #[entrypoint] `{}` is absent from spec",
+                spec.id, desc.name
+            ));
+        }
+    }
+
+    Ok(verified)
+}
+
+/// A package's `cozy.package/1` interface verified against its registered `#[entrypoint]`
+/// descriptors, stamping the single verified `schema_hash` shared by description, caller
+/// `Operation` constants, and runtime dispatch.
+fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
+    let verified = verify_spec_matches_operations(spec, operations)
+        .unwrap_or_else(|e| panic!("fatal package descriptor divergence: {e}"));
+    let mut interface = spec.to_package_manifest_json();
     if let Some(funcs) = interface.get_mut("functions").and_then(Value::as_array_mut) {
         for func in funcs {
             let Some(name) = func.get("name").and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
-            let reg = operations
-                .get(spec.id, &name)
-                .or_else(|| operations.get(&canonical, &name));
-            if let Some(reg) = reg
-                && let Some(obj) = func.as_object_mut()
-            {
+            let desc = verified
+                .get(&name)
+                .unwrap_or_else(|| panic!("verified descriptor missing for `{}.{name}`", spec.id));
+            if let Some(obj) = func.as_object_mut() {
                 obj.insert(
                     "schema_hash".into(),
-                    Value::String(format!("{:016x}", reg.schema_hash())),
+                    Value::String(format!("{:016x}", desc.schema_hash)),
                 );
             }
         }
@@ -78,11 +208,13 @@ pub(crate) fn document(registry: &PluginRegistry) -> String {
 #[cfg(test)]
 mod tests {
     use api::builtins::BuiltinRuntime;
+    use cozy_plugin_spec::{ModelInputs as _, PromptingSpec, RuntimeKind, entrypoint_spec};
+    use strassen::prelude::{Image, ModelInputs, Request, entrypoint};
 
     use super::*;
 
     #[test]
-    fn describe_matches_registered_entrypoint_packages_and_stamps_wire_schema_hashes() {
+    fn describe_matches_registered_entrypoint_packages_and_shares_single_schema_hash() {
         let registry = PluginRegistry::default_builtin();
         let described = document(&registry);
         let parsed: Value =
@@ -101,7 +233,13 @@ mod tests {
         let klein_funcs = klein["interface"]["functions"]
             .as_array()
             .expect("klein functions");
-        for op in ["generate", "generate_turbo", "image", "upscale"] {
+        let expected_ops: [(&str, u64); 4] = [
+            ("generate", flux_3_klein::GENERATE.schema_hash()),
+            ("generate_turbo", flux_3_klein::GENERATE_TURBO.schema_hash()),
+            ("image", flux_3_klein::IMAGE.schema_hash()),
+            ("upscale", flux_3_klein::UPSCALE.schema_hash()),
+        ];
+        for (op, caller_hash) in expected_ops {
             let func = klein_funcs
                 .iter()
                 .find(|f| f["name"] == op)
@@ -114,7 +252,11 @@ mod tests {
                 .operations()
                 .get("_/flux.3-klein", op)
                 .expect("registered in OperationRegistry");
-            assert_eq!(hash, format!("{:016x}", reg.schema_hash()));
+            let desc = (reg.descriptor)();
+            // Description, OperationRegistry dispatch, and caller Operation constant ALL agree!
+            assert_eq!(desc.schema_hash, reg.schema_hash());
+            assert_eq!(desc.schema_hash, caller_hash);
+            assert_eq!(hash, format!("{:016x}", caller_hash));
         }
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring
@@ -152,5 +294,57 @@ mod tests {
             );
             assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
         }
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "render")]
+    struct SpecInputsA {
+        prompt: String,
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "render")]
+    struct EntrypointInputsB {
+        prompt: String,
+        steps: u32,
+    }
+
+    #[entrypoint(package = "_/drift-probe")]
+    async fn render(_req: &mut Request<'_>, _args: EntrypointInputsB) -> strassen::AuthorResult<Image> {
+        Err(strassen::AuthorError::Unsupported("stub".into()))
+    }
+
+    #[test]
+    fn verify_spec_matches_operations_rejects_divergent_catalog_projection() {
+        static DRIFT_EPS: &[cozy_plugin_spec::EntrypointSpec] =
+            &[entrypoint_spec::<SpecInputsA>(OutputKind::Image)];
+        static DRIFT_SPEC: ModelSpec = ModelSpec {
+            id: "_/drift-probe",
+            aliases: &[],
+            release: "0.1.0",
+            revision: 1,
+            updated_at: "2026-12-22T00:00:00Z",
+            title: "Drift Probe",
+            summary: "Divergent spec negative control",
+            runtime: RuntimeKind::Strassen,
+            family: "drift-probe",
+            application: "drift_probe:app",
+            entrypoints: DRIFT_EPS,
+            slots: &[],
+            parallel_degrees: &[1],
+            canvas: None,
+            prompting: PromptingSpec::NONE,
+            prompting_profiles: &[],
+            recipes: &[],
+            retired_fields: &[],
+        };
+        let mut ops = OperationRegistry::new();
+        ops.register(&RENDER_REGISTRATION).unwrap();
+        let err = verify_spec_matches_operations(&DRIFT_SPEC, &ops)
+            .expect_err("drifting catalog spec MUST be rejected instead of stamped with mismatched hash");
+        assert!(
+            err.contains("describe/dispatch mismatch"),
+            "unexpected error: {err}"
+        );
     }
 }
