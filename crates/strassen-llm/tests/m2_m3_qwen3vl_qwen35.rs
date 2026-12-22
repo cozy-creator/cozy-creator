@@ -2980,7 +2980,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             );
         }
         assert_eq!(
-            host.llm_stats().graphs_recorded,
+            host.llm_stats().graph_recordings,
             0,
             "unsupported JSON schemas must refuse BEFORE recording/running any graph"
         );
@@ -3204,15 +3204,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             .with_slot_config("qwen35", &cfg)
             .unwrap()
             .with_tokenizer("qwen35", tok.clone())
-            .with_speculative_repair_fault(|stage| {
-                if stage == "kv_growth_oom" {
-                    Err(AuthorError::ResourceExhausted(
-                        "simulated KV growth refusal at 256->512 boundary".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
+            .with_speculative_repair_fault("kv_growth_oom");
         // 253 prompt tokens -> commits 3 tokens inside bucket 256, then step 4 attempts 256->512 growth!
         let long_prompt = vec!["hello"; 253].join(" ");
         let cap_out = with_request(&mut host_kv, |req| {

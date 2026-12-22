@@ -4954,6 +4954,11 @@ impl RequestHost for SessionRequestHost<'_> {
             && guard.is_some_and(|target| target == stage)
         {
             *guard = None;
+            if stage == "kv_growth_oom" {
+                return Err(AuthorError::ResourceExhausted(format!(
+                    "injected KV cache growth refusal at stage '{stage}'"
+                )));
+            }
             return Err(AuthorError::InvalidOp {
                 op: format!("speculative_repair({stage})"),
                 detail: format!("injected speculative repair failure at stage '{stage}'"),
