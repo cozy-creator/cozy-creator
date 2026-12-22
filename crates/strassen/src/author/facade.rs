@@ -2839,7 +2839,7 @@ impl<'r> Request<'r> {
         }
         if bound_inputs.iter().any(|b| match b {
             BoundInput::Tensor(t) => state_backing_ids.contains(&t.backing_id()),
-            BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => false,
+            BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) | BoundInput::TokensI32(_) => false,
         }) {
             return Ok(None);
         }
