@@ -96,6 +96,39 @@ fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
     }
 }
 
+fn build_engine_budget(
+    engine: &Engine,
+    vram_cap_bytes: Option<u64>,
+    steps_hint: usize,
+) -> Result<HardwareBudget> {
+    let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
+    let live_free = engine
+        .mem_info()
+        .map(|(free, _total)| free)
+        .filter(|&b| b > 0);
+    let raw_usable = match engine_budget.or(live_free) {
+        Some(bytes) => bytes,
+        None if engine.is_cuda() => {
+            return Err(ModelError::Execution(
+                "cannot resolve real GPU VRAM grant: Engine::vram_budget_bytes() and Engine::mem_info() both reported 0"
+                    .into(),
+            ));
+        }
+        None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
+    };
+    let usable_vram_bytes = match vram_cap_bytes {
+        Some(cap) if cap > 0 => raw_usable.min(cap),
+        _ => raw_usable,
+    };
+    Ok(HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+        steps: steps_hint.max(1),
+        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+    })
+}
+
 fn build_real_budget(
     ctx: &RunCtx<'_>,
     engine: &Engine,
@@ -480,38 +513,12 @@ impl HostAuthorSession {
         store: Arc<CheckpointWeightStore>,
         vram_cap_bytes: Option<u64>,
     ) -> Result<Self> {
-        let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
-        let live_free = engine
-            .mem_info()
-            .map(|(free, _total)| free)
-            .filter(|&b| b > 0);
-        let raw_usable = match engine_budget.or(live_free) {
-            Some(bytes) => bytes,
-            None if engine.is_cuda() => {
-                return Err(ModelError::Execution(
-                    "cannot resolve real GPU VRAM grant: Engine::vram_budget_bytes() and Engine::mem_info() both reported 0"
-                        .into(),
-                ));
-            }
-            None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
-        };
-        let usable_vram_bytes = match vram_cap_bytes {
-            Some(cap) if cap > 0 => raw_usable.min(cap),
-            _ => raw_usable,
-        };
-        let budget = HardwareBudget {
-            usable_vram_bytes,
-            vram_cap_bytes,
-            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
-            steps: 1,
-            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
-        };
+        let budget = build_engine_budget(&engine, vram_cap_bytes, 1)?;
         let config = LiveBackendConfig {
             enable_cuda_graphs: true,
             oom_limit_bytes: vram_cap_bytes,
         };
-        let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
-            .map_err(|e| ModelError::Execution(e.to_string()))?;
+        let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
 
         let baked_cache = Arc::new(BakedWeightCache::default());
