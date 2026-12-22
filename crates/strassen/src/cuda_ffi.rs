@@ -4355,6 +4355,78 @@ impl CublasLt {
         self.linear_bf16_strided(x, k, w, k, y, n, m, n, k, workspace, stream)
     }
 
+    /// Row-major BF16->F32 Tensor Core projection `Y_f32[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T`
+    /// (`CUDA_R_16BF`, `CUDA_R_32F` output, `CUBLAS_COMPUTE_32F`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_to_f32(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasDataType::F32,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major FP16->F32 Tensor Core projection `Y_f32[M, N] = X_fp16[M, K] @ W_fp16[N, K]^T`
+    /// (`CUDA_R_16F`, `CUDA_R_32F` output, `CUBLAS_COMPUTE_32F`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp16_to_f32(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasDataType::F32,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
     /// Strided row-major BF16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` where rows of
     /// `X`, `W`, `Y` are spaced by `x_stride`, `w_stride`, `y_stride` elements respectively.
     #[allow(clippy::too_many_arguments)]

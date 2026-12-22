@@ -17,15 +17,17 @@ use std::thread::Thread;
 
 use serde::Serialize;
 use strassen::Engine;
+use strassen::adapter::LoraSet;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
-    ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media, OperationId, OperationRegistry,
-    RequestSpec, Tap, Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
+    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
+    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
+    TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
-    PinnedDmaConfig, compute_lora_set_digest,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
+    LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
@@ -40,7 +42,7 @@ use crate::preview::PreviewFrame;
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
 };
-use crate::weights::{VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY};
+use crate::weights::{VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
 const CTX_LORA_ADAPTER_NAME: &str = "__ctx_loras__";
 const DEFAULT_TEXT_ROLE: &str = "text_encoder";
@@ -368,6 +370,7 @@ fn build_text_encode_request(
     }
     if !layer_indices.is_empty() {
         req.layer_indices = layer_indices;
+        req.hf_hidden_state_index = false;
         match spec.taps.pack {
             LayerPack::Concat => {
                 req.concat_layers = true;
@@ -492,6 +495,63 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
     }
 }
 
+/// Mount a HuggingFace-style `.cozytensors` LLM / VLM text-encoder component into `store` under
+/// `slot` (with HF LLM aliases and without `lm_head`), returning `(config_json_bytes, Tokenizer)`
+/// when the checkpoint carries an extractable transformer component, `config.json`, and
+/// `tokenizer.json`.
+pub fn mount_hf_llm_checkpoint_slot(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    ckpt: &Arc<tensorfs::store::Checkpoint>,
+) -> Option<(Vec<u8>, Tokenizer)> {
+    let comp = ckpt
+        .header()
+        .component(slot)
+        .or_else(|| ckpt.header().component("text_encoder"))
+        .or_else(|| ckpt.header().component("model"))
+        .or_else(|| {
+            ckpt.components().iter().find(|c| {
+                c.tensors
+                    .iter()
+                    .any(|t| t.key.contains("layers.0.") || t.key.contains("blk.0."))
+            })
+        })?;
+    let cfg_bytes = comp
+        .assets
+        .keys()
+        .find(|k| *k == "config.json" || k.ends_with("/config.json"))
+        .and_then(|k| ckpt.asset(&comp.name, k).ok())
+        .or_else(|| serde_json::to_vec(&comp.config).ok())?;
+    let mut tok_bytes = None;
+    let mut tok_cfg_bytes = None;
+    for c in std::iter::once(comp).chain(ckpt.components().iter().filter(|c| c.name != comp.name)) {
+        for key in c.assets.keys() {
+            if tok_bytes.is_none()
+                && (key == "tokenizer.json" || key.ends_with("/tokenizer.json"))
+            {
+                tok_bytes = ckpt.asset(&c.name, key).ok();
+            }
+            if tok_cfg_bytes.is_none()
+                && (key == "tokenizer_config.json" || key.ends_with("/tokenizer_config.json"))
+            {
+                tok_cfg_bytes = ckpt.asset(&c.name, key).ok();
+            }
+        }
+    }
+    let mut tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes?).ok()?;
+    if let Some(ref cfg_b) = tok_cfg_bytes {
+        tok = tok.with_hf_tokenizer_config_json(cfg_b).ok()?;
+    }
+    store
+        .mount(
+            CheckpointMount::new(slot, Arc::clone(ckpt), &comp.name)
+                .with_hf_llm_aliases()
+                .without_lm_head(),
+        )
+        .ok()?;
+    Some((cfg_bytes, tok))
+}
+
 /// Host-owned execution session stored inside a model's [`crate::ModelSession`] (`cr-434`/`cr-444`).
 ///
 /// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], and [`ArtifactStore`]
@@ -584,12 +644,6 @@ impl HostAuthorSession {
 
     /// Open a live CUDA-backed [`HostAuthorSession`] directly from `(engine, vram_cap_bytes, store)`
     /// inside `ModelPlugin::load_session` (where `&RunCtx` is not yet constructed).
-    ///
-    /// Clears any leftover overlays on `store`, attaches a bounded [`BakedWeightCache`] wired to
-    /// `engine` (enabling native GPU `lora_bake_int8_convrot`), and enables CUDA Graphs +
-    /// [`PinnedDmaConfig::default`]. Per-request VRAM grants, cancellation tokens, and `ctx.loras()`
-    /// are synchronized on every [`Self::run_request_with`] call without wiping model-managed named
-    /// adapters (such as PDD / Turbo overlays).
     pub fn open_for_engine(
         engine: Arc<Engine>,
         vram_cap_bytes: Option<u64>,
@@ -639,6 +693,31 @@ impl HostAuthorSession {
         })
     }
 
+    /// Open a live CUDA-backed [`HostAuthorSession`] from `(engine, weights, store)` inside
+    /// [`crate::ModelPlugin::load_session`], reading VRAM cap/budget resources from `weights`.
+    pub fn open_for_session(
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let cap = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v)
+            .filter(|&b| b > 0);
+        Self::open_for_engine(engine, cap, store)
+    }
+
+    /// Borrow the owning [`Engine`] for [`crate::ModelSession::engines`].
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        self.session.backend().engine()
+    }
+
+    /// Unique non-marker kernel IDs executed across plans in this session.
+    #[inline]
+    pub fn executed_kernels(&self) -> &BTreeSet<String> {
+        self.session.executed_kernels()
+    }
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
@@ -803,6 +882,13 @@ impl HostAuthorSession {
         let role = role.into();
         self.declared_roles.insert(role.clone());
         self.text_encoder_roles.insert(role);
+        self
+    }
+
+    /// Remove `role` from the `RunCtx::text_encoder()` bridge so `req.encode_text(role, ...)`
+    /// executes natively on-device via the linked `strassen::prelude::Lm` (e.g. `qwen3_vl`).
+    pub fn without_text_encoder_role(mut self, role: &str) -> Self {
+        self.text_encoder_roles.remove(role);
         self
     }
 
@@ -1114,6 +1200,7 @@ impl HostAuthorSession {
         let cancel_token = ctx.cancel_token();
         let child_dispatcher = ctx.child_dispatcher().cloned();
         let wait_permit = ctx.wait_permit().cloned();
+        let yield_gate = ctx.yield_gate().cloned();
         let process_group = ctx.process_group().cloned();
         let raw_request_id = ctx.invoke_meta().request_id.clone();
         let op_label = operation_label_from_ctx(ctx);
@@ -1164,6 +1251,12 @@ impl HostAuthorSession {
             let mut host = SessionRequestHost::new(&mut self.session)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
+                .with_stage_cb(|stage| {
+                    let mut guard = sink_cell.borrow_mut();
+                    guard.0.on_stage(stage);
+                    guard.3.clear();
+                    guard.3.push_str(stage);
+                })
                 .with_progress_cb(|step, total, msg| {
                     let mut guard = sink_cell.borrow_mut();
                     if !msg.is_empty() && guard.3 != msg {
@@ -1177,6 +1270,9 @@ impl HostAuthorSession {
                         guard.0.on_progress(step, total, None);
                     }
                 });
+            if let Some(gate) = yield_gate {
+                host = host.with_yield_gate(gate);
+            }
 
             if wants_previews {
                 host = host.with_preview_sink(|artifact, store| {
@@ -1287,10 +1383,18 @@ impl HostAuthorSession {
         self.session.request_spec()
     }
 
+    /// Synchronize an explicit [`LoraSet`] onto `self.store` atomically (for `ModelSession::set_loras`).
+    pub fn sync_loras(&mut self, loras: &Arc<LoraSet>) -> Result<bool> {
+        self.sync_lora_set(loras)
+    }
+
     /// Synchronize `ctx.loras()` onto `self.store` atomically (`A8`). Returns `Ok(true)` if the
     /// active adapter state changed on this call.
     fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<bool> {
-        let loras = ctx.loras();
+        self.sync_lora_set(ctx.loras())
+    }
+
+    fn sync_lora_set(&mut self, loras: &Arc<LoraSet>) -> Result<bool> {
         let incoming_fp = compute_lora_set_digest(loras);
         let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
 

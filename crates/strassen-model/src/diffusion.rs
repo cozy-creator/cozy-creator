@@ -97,6 +97,81 @@ impl SupportedPolicies {
             },
         }
     }
+
+    /// Native checkpoint quantization lane policy for `CheckpointWeightStore`-backed models
+    /// preserving pre-quantized `Int8ConvRot`, `Fp8Rowwise`, `Nvfp4`, `Bf16`, or `Fp16` weights
+    /// with zero CPU dequantization (`#5355`, `#5365`, `#5367`).
+    pub const fn for_native_checkpoint_lane(workload: ModelWorkload, lane: QuantLane) -> Self {
+        let base = Self {
+            workload,
+            active_lane: lane,
+            allowed_attention_backends: &[
+                AttentionBackend::Auto,
+                AttentionBackend::Cudnn,
+                AttentionBackend::FlashAttention,
+                AttentionBackend::Fp16Accum,
+                AttentionBackend::Int8Mma,
+            ],
+            allows_lossy_profile_attention: true,
+            ..Self::exact_dense_bf16()
+        };
+        match lane {
+            QuantLane::Bf16 => base,
+            QuantLane::Fp16 => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceFp16],
+                allowed_layer_override_lanes: &[QuantLane::Fp16],
+                ..base
+            },
+            QuantLane::Int8ConvRot => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceInt8],
+                allowed_layer_override_lanes: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
+            QuantLane::Fp8Rowwise => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceFp8],
+                allowed_layer_override_lanes: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
+                ..base
+            },
+            QuantLane::Nvfp4 => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceNvfp4],
+                allowed_layer_override_lanes: &[QuantLane::Nvfp4, QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
+            _ => Self { allowed_quant_preferences: &[], allowed_layer_override_lanes: &[], ..base },
+        }
+    }
+}
+
+/// Detect the dominant native quantization lane of a `cozytensors/1` checkpoint [`tensorfs::format::Component`].
+pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> QuantLane {
+    let (mut has_nvfp4, mut has_fp8, mut has_int8, mut has_f16) = (false, false, false, false);
+    for t in &component.tensors {
+        match &t.body {
+            tensorfs::format::Body::Encoded { .. } => match tensorfs::ExecLayout::validate_canonical(t) {
+                Ok(tensorfs::ExecLayout::Nvfp4) => has_nvfp4 = true,
+                Ok(tensorfs::ExecLayout::Fp8Rowwise) => has_fp8 = true,
+                Ok(tensorfs::ExecLayout::Int8ConvRot) => has_int8 = true,
+                _ => {}
+            },
+            tensorfs::format::Body::Data(_) => match &t.dtype {
+                tensorfs::format::Dtype::F8_E4M3 => has_fp8 = true,
+                tensorfs::format::Dtype::I8 => has_int8 = true,
+                tensorfs::format::Dtype::F16 => has_f16 = true,
+                _ => {}
+            },
+        }
+    }
+    if has_nvfp4 {
+        QuantLane::Nvfp4
+    } else if has_fp8 {
+        QuantLane::Fp8Rowwise
+    } else if has_int8 {
+        QuantLane::Int8ConvRot
+    } else if has_f16 {
+        QuantLane::Fp16
+    } else {
+        QuantLane::Bf16
+    }
 }
 
 fn unsupported_policy(model: &str, setting: &str, detail: impl std::fmt::Display) -> ModelError {
@@ -805,6 +880,66 @@ pub fn planar_f32_neg1_pos1_to_rgba8(
         return Err(ModelError::Execution(format!(
             "decoded RGBA has {}/{} non-finite values",
             stats.non_finite, stats.elements
+        )));
+    }
+    Ok(rgba)
+}
+
+/// Fast single-pass planar `[-1, 1]` BF16 CHW (`[C, H, W]` little-endian bytes) to packed RGBA8
+/// conversion via a 64 KiB LUT (avoids allocating and scanning an intermediate `Vec<f32>`).
+pub fn planar_bf16_neg1_pos1_to_rgba8(
+    raw_bf16: &[u8],
+    channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    require_dims("planar_bf16_neg1_pos1_to_rgba8", width, height)?;
+    if channels < 3 {
+        return Err(ModelError::Execution(format!("decoded BF16 expects >= 3 channels, got {channels}")));
+    }
+    let plane = (width as usize).saturating_mul(height as usize);
+    let need_bytes = channels.saturating_mul(plane).saturating_mul(2);
+    if raw_bf16.len() < need_bytes {
+        return Err(ModelError::Execution(format!(
+            "decoded BF16 byte length {} < expected {need_bytes} ({channels}x{height}x{width})",
+            raw_bf16.len()
+        )));
+    }
+    static BF16_TO_U8: std::sync::OnceLock<[u8; 65536]> = std::sync::OnceLock::new();
+    let lut = BF16_TO_U8.get_or_init(|| {
+        let mut t = [0u8; 65536];
+        for (bits, slot) in t.iter_mut().enumerate() {
+            let f = f32::from_bits((bits as u32) << 16);
+            *slot = if f.is_finite() {
+                (((f.clamp(-1.0, 1.0) + 1.0) * 127.5).round()) as u8
+            } else {
+                0
+            };
+        }
+        t
+    });
+    let plane_bytes = plane * 2;
+    let r_plane = &raw_bf16[..plane_bytes];
+    let g_plane = &raw_bf16[plane_bytes..2 * plane_bytes];
+    let b_plane = &raw_bf16[2 * plane_bytes..3 * plane_bytes];
+    let mut non_finite = 0usize;
+    let mut rgba = vec![255u8; plane * 4];
+    for i in 0..plane {
+        let off = i * 2;
+        let rb = u16::from_le_bytes([r_plane[off], r_plane[off + 1]]);
+        let gb = u16::from_le_bytes([g_plane[off], g_plane[off + 1]]);
+        let bb = u16::from_le_bytes([b_plane[off], b_plane[off + 1]]);
+        if (rb & 0x7f80) == 0x7f80 || (gb & 0x7f80) == 0x7f80 || (bb & 0x7f80) == 0x7f80 {
+            non_finite += 1;
+        }
+        let dst = i * 4;
+        rgba[dst] = lut[rb as usize];
+        rgba[dst + 1] = lut[gb as usize];
+        rgba[dst + 2] = lut[bb as usize];
+    }
+    if non_finite > 0 {
+        return Err(ModelError::Execution(format!(
+            "decoded BF16 RGBA has {non_finite}/{plane} non-finite pixels"
         )));
     }
     Ok(rgba)

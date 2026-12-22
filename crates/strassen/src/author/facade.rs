@@ -61,6 +61,7 @@ use crate::exec::tensor_store::{
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
+use crate::v1::yield_gate::StepYieldGate;
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
@@ -1251,7 +1252,13 @@ pub trait RequestHost {
         })
     }
 
+    fn on_stage(&mut self, _stage: &str) {}
+
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
+
+    fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
+        Ok(false)
+    }
 
     fn preview_available(&self) -> bool {
         false
@@ -1623,8 +1630,20 @@ impl<'r> Request<'r> {
         Ok(())
     }
 
+    pub fn stage(&mut self, stage: &str) {
+        self.host.borrow_mut().on_stage(stage);
+    }
+
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
         self.host.borrow_mut().on_progress(step, total, message);
+    }
+
+    /// Cooperative cancellation + optional Tier-2 [`StepYieldGate`] boundary check between steps.
+    pub fn maybe_yield(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
+        self.check_cancelled()?;
+        self.host
+            .borrow_mut()
+            .maybe_yield_step(step_idx, total_steps)
     }
 
     /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
@@ -1981,6 +2000,7 @@ impl<'r> Request<'r> {
     /// through the shared `AuthorSession` (`Engine` + `varena`) unless a host test-double
     /// `TextEncoderRole` override is explicitly bound on `role`.
     pub fn encode_text(&mut self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
+        let mut reusable_commit: Option<(ReusableResultKey, Vec<u64>)> = None;
         let res = (|| {
             self.check_cancelled()?;
             if role.trim().is_empty() {
@@ -2003,12 +2023,25 @@ impl<'r> Request<'r> {
                 let drop_queue = Arc::clone(&self.drop_queue);
                 let mut h = self.host.borrow_mut();
                 h.reclaim_dropped_handles();
-                execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
-                    Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
-                })
+                let (encoded, commit) =
+                    execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
+                        Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
+                    })?;
+                reusable_commit = commit;
+                Ok(encoded)
             }
         })();
-        Pending::ready(res)
+        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, reusable_commit) {
+            (Ok(_), Some((key, hids))) => self.host.borrow().reusable_commit_queue().map(|q| {
+                Box::new(move || {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, hids));
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            }),
+            _ => None,
+        };
+        Pending::ready_with_reusable_hook(res, None, on_reusable)
     }
 
     /// Encode a batch of prompts in one text-encoder session window (`f0fb08ccc` §4).
@@ -2045,7 +2078,7 @@ impl<'r> Request<'r> {
                 h.reclaim_dropped_handles();
                 let mut encoded = Vec::with_capacity(specs.len());
                 for spec in specs {
-                    encoded.push(execute_encode_text(
+                    let (enc, _) = execute_encode_text(
                         &mut **h,
                         role,
                         spec,
@@ -2058,7 +2091,8 @@ impl<'r> Request<'r> {
                                 lineage_digest,
                             )
                         },
-                    )?);
+                    )?;
+                    encoded.push(enc);
                 }
                 Ok(encoded)
             }
@@ -3859,6 +3893,7 @@ fn resolve_sample_table(
 // SessionRequestHost
 // ============================================================================
 
+type StageFn<'a> = Box<dyn FnMut(&str) + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
 type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a>;
 
@@ -3893,6 +3928,7 @@ pub struct SessionRequestHost<'a> {
     cancel_token: CancelToken,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     artifacts: Arc<Mutex<ArtifactStore>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
@@ -3912,6 +3948,7 @@ pub struct SessionRequestHost<'a> {
     capture_prefill_logits: bool,
     last_prefill_logits: Option<Vec<f32>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
+    stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     tap_sink: Option<TapSink>,
@@ -3928,6 +3965,7 @@ impl<'a> SessionRequestHost<'a> {
             cancel_token,
             child_dispatcher: None,
             wait_permit: None,
+            yield_gate: None,
             artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
@@ -3947,6 +3985,7 @@ impl<'a> SessionRequestHost<'a> {
             capture_prefill_logits: false,
             last_prefill_logits: None,
             fail_commit_slot: Arc::new(Mutex::new(None)),
+            stage_cb: None,
             progress_cb: None,
             preview_sink: None,
             tap_sink: None,
@@ -4159,11 +4198,24 @@ impl<'a> SessionRequestHost<'a> {
         self.session.dispatch_token()
     }
 
+    pub fn with_stage_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&str) + 'a,
+    {
+        self.stage_cb = Some(Box::new(f));
+        self
+    }
+
     pub fn with_progress_cb<F>(mut self, f: F) -> Self
     where
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.progress_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
         self
     }
 
@@ -5271,10 +5323,43 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Arc::clone(&self.artifacts))
     }
 
+    fn on_stage(&mut self, stage: &str) {
+        if let Some(cb) = self.stage_cb.as_mut() {
+            cb(stage);
+        }
+    }
+
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(step, total, message);
         }
+    }
+
+    fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
+        if self.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        if step_idx.saturating_add(1) >= total_steps {
+            return Ok(false);
+        }
+        let Some(gate) = self.yield_gate.as_ref().cloned() else {
+            return Ok(false);
+        };
+        let cancel_flag = self.cancel_token.local_flag();
+        let yielded = gate.maybe_yield_at_step_boundary_with(
+            step_idx,
+            Some(cancel_flag.as_ref()),
+            self.session,
+            |sess| {
+                sess.drain_ephemeral_keep_pinned();
+                Ok(0)
+            },
+            |_| Ok(()),
+        )?;
+        if self.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        Ok(yielded)
     }
 
     fn preview_available(&self) -> bool {

@@ -1,9 +1,7 @@
 //! FLUX.3 Image Klein domain configuration, `DitArchitecture`, `D8` 4081->4096 prompt padding,
-//! quantization lane expert policy, and alpha-shifted sampling regime resolution (`flux-3-klein`).
+//! and quantization lane policy (`flux-3-klein`).
 
 #![forbid(unsafe_code)]
-
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
@@ -51,116 +49,43 @@ pub fn padded_text_token_len(real_tokens: usize) -> usize {
         .min(FLUX3_MAX_TEXT_TOKENS)
 }
 
-/// Exact FLUX.3 Klein alpha-shifted schedule (`alpha * t / (1 + (alpha - 1) * t)` over
-/// `linspace(1.0, 0.0, steps + 1)`).
-pub fn alpha_shift_schedule(steps: usize, alpha: f64) -> Vec<f64> {
-    strassen::diffusion::TimestepSchedule::shifted_rational(steps, alpha).into_sigmas()
-}
-
-/// Reusable FLUX.3 alpha-shifted timestep schedule builder (`alpha = 16.0` by default).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Flux3AlphaSchedule {
-    pub alpha: f64,
-}
-
-impl Default for Flux3AlphaSchedule {
-    fn default() -> Self {
-        Self { alpha: FLUX3_DEFAULT_ALPHA }
-    }
-}
-
-impl Flux3AlphaSchedule {
-    pub fn new(alpha: f64) -> Self { Self { alpha } }
-    pub fn sigmas(&self, steps: usize) -> Vec<f64> { alpha_shift_schedule(steps, self.alpha) }
-}
-
 /// Exact structural hyperparameters of `Flux3Transformer2DModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flux3KleinConfig {
-    pub dim: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub mlp_ratio: f32,
-    pub in_channels: usize,
-    pub cond_in_channels: usize,
-    pub out_channels: usize,
-    pub joint_attention_dim: usize,
-    pub timestep_channels: usize,
-    pub num_mode_blocks: usize,
-    pub num_single_blocks: usize,
-    pub eps: f32,
-    pub rope_theta: f64,
-    pub axes_dims_rope: [usize; 4],
-    pub flow_map: bool,
+    pub dim: usize, pub num_heads: usize, pub head_dim: usize, pub mlp_ratio: f32,
+    pub in_channels: usize, pub cond_in_channels: usize, pub out_channels: usize,
+    pub joint_attention_dim: usize, pub timestep_channels: usize,
+    pub num_mode_blocks: usize, pub num_single_blocks: usize,
+    pub eps: f32, pub rope_theta: f64, pub axes_dims_rope: [usize; 4], pub flow_map: bool,
 }
 
 impl Flux3KleinConfig {
     pub fn distilled() -> Self {
         Self {
-            dim: 3072,
-            num_heads: 24,
-            head_dim: 128,
-            mlp_ratio: 3.0,
-            in_channels: 128,
-            cond_in_channels: 128,
-            out_channels: 128,
-            joint_attention_dim: 20_480,
-            timestep_channels: 256,
-            num_mode_blocks: 5,
-            num_single_blocks: 28,
-            eps: FLUX3_NORM_EPS,
-            rope_theta: FLUX3_ROPE_THETA,
-            axes_dims_rope: FLUX3_ROPE_AXES_DIMS,
-            flow_map: true,
+            dim: 3072, num_heads: 24, head_dim: 128, mlp_ratio: 3.0,
+            in_channels: 128, cond_in_channels: 128, out_channels: 128,
+            joint_attention_dim: 20_480, timestep_channels: 256,
+            num_mode_blocks: 5, num_single_blocks: 28, eps: FLUX3_NORM_EPS,
+            rope_theta: FLUX3_ROPE_THETA, axes_dims_rope: FLUX3_ROPE_AXES_DIMS, flow_map: true,
         }
     }
-
-    pub fn base() -> Self {
-        Self { flow_map: false, ..Self::distilled() }
-    }
-
+    pub fn base() -> Self { Self { flow_map: false, ..Self::distilled() } }
     #[inline]
     pub fn ff_inner_dim(&self) -> usize {
-        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 {
-            return 0;
-        }
-        ((self.dim as f64) * f64::from(self.mlp_ratio)).round() as usize
+        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 { 0 } else { ((self.dim as f64) * f64::from(self.mlp_ratio)).round() as usize }
     }
-
     #[inline]
-    pub fn total_blocks(&self) -> usize {
-        3 * self.num_mode_blocks + self.num_single_blocks
-    }
+    pub fn total_blocks(&self) -> usize { 3 * self.num_mode_blocks + self.num_single_blocks }
 
     pub fn validate(&self) -> strassen::Result<()> {
-        let err = |msg: String| Err(strassen::Error::Config(msg));
-        if self.dim == 0 || self.num_heads == 0 || self.head_dim == 0 {
-            return err(format!("Flux3KleinConfig dim/heads/head_dim must be non-zero ({}/{}/{})", self.dim, self.num_heads, self.head_dim));
-        }
-        if self.num_heads.checked_mul(self.head_dim) != Some(self.dim) {
-            return err(format!("Flux3KleinConfig dim ({}) != num_heads ({}) * head_dim ({})", self.dim, self.num_heads, self.head_dim));
-        }
-        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 || self.ff_inner_dim() == 0 {
-            return err(format!("Flux3KleinConfig mlp_ratio ({}) must be finite and positive", self.mlp_ratio));
-        }
-        if self.in_channels == 0 || self.cond_in_channels == 0 || self.out_channels == 0 || self.joint_attention_dim == 0 {
-            return err("Flux3KleinConfig channel/context dims must be non-zero".into());
-        }
-        if self.timestep_channels == 0 || !self.timestep_channels.is_multiple_of(2) {
-            return err(format!("Flux3KleinConfig timestep_channels ({}) must be even and non-zero", self.timestep_channels));
-        }
-        if self.num_mode_blocks == 0 || self.num_single_blocks == 0 {
-            return err("Flux3KleinConfig block counts must be non-zero".into());
-        }
-        if !self.eps.is_finite() || self.eps <= 0.0 || !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
-            return err("Flux3KleinConfig eps and rope_theta must be finite and positive".into());
-        }
-        if self.axes_dims_rope.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
-            || self.axes_dims_rope.iter().sum::<usize>() != self.head_dim
-        {
-            return err(format!("Flux3KleinConfig axes_dims_rope {:?} invalid for head_dim {}", self.axes_dims_rope, self.head_dim));
-        }
-        Ok(())
+        let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(strassen::Error::Config(msg.to_owned())) };
+        check(self.dim > 0 && self.num_heads > 0 && self.head_dim > 0 && self.num_heads.checked_mul(self.head_dim) == Some(self.dim), "invalid Flux3KleinConfig dim/num_heads/head_dim")?;
+        check(self.mlp_ratio.is_finite() && self.mlp_ratio > 0.0 && self.ff_inner_dim() > 0, "invalid Flux3KleinConfig mlp_ratio")?;
+        check(self.in_channels > 0 && self.cond_in_channels > 0 && self.out_channels > 0 && self.joint_attention_dim > 0, "invalid Flux3KleinConfig channel/context dims")?;
+        check(self.timestep_channels > 0 && self.timestep_channels.is_multiple_of(2), "invalid Flux3KleinConfig timestep_channels")?;
+        check(self.num_mode_blocks > 0 && self.num_single_blocks > 0, "invalid Flux3KleinConfig block counts")?;
+        check(self.eps.is_finite() && self.eps > 0.0 && self.rope_theta.is_finite() && self.rope_theta > 0.0, "invalid Flux3KleinConfig eps/rope_theta")?;
+        check(self.axes_dims_rope.iter().all(|&d| d > 0 && d.is_multiple_of(2)) && self.axes_dims_rope.iter().sum::<usize>() == self.head_dim, "invalid Flux3KleinConfig axes_dims_rope")
     }
 
     fn matches_canonical_dims(&self) -> bool {
@@ -256,9 +181,7 @@ pub fn looks_like_flux3_klein_component(component: &Component) -> bool {
         && insp.has_tensor("single_transformer_blocks.0.attn.to_q.weight")
 }
 
-/// FLUX.3 Klein quantization expert policy (`quantize.py`):
-/// - `x_embedders.*`, `timestep_embedder.*`, `target_timestep_embedder.*`, `proj_out`, and Q/K norms stay BF16.
-/// - 4-bit lanes apply to the 43 DiT block linears; shared modulations/`context_embedder`/`norm_out` stay INT8.
+/// FLUX.3 Klein quantization expert policy (`quantize.py`).
 pub fn flux3_klein_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     if matches!(checkpoint_lane, QuantLane::Bf16 | QuantLane::Fp16) {
         return checkpoint_lane;
@@ -283,17 +206,6 @@ pub fn flux3_klein_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLa
     QuantLane::Bf16
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Flux3KleinRegime { Base, Distilled }
-
-impl Flux3KleinRegime {
-    #[inline] pub const fn from_config(cfg: &Flux3KleinConfig) -> Self { if cfg.flow_map { Self::Distilled } else { Self::Base } }
-    #[inline] pub const fn default_steps(self) -> usize { match self { Self::Base => FLUX3_BASE_DEFAULT_STEPS, Self::Distilled => FLUX3_TURBO_DEFAULT_STEPS } }
-    #[inline] pub const fn max_steps(self) -> usize { match self { Self::Base => FLUX3_BASE_MAX_STEPS, Self::Distilled => FLUX3_TURBO_MAX_STEPS } }
-    #[inline] pub const fn default_guidance(self) -> Option<f32> { match self { Self::Base => Some(FLUX3_BASE_DEFAULT_GUIDANCE), Self::Distilled => None } }
-}
-
 pub fn default_steps(variant: &str, turbo: bool) -> usize {
     if turbo || variant.contains("distilled") || variant.contains("turbo") { FLUX3_TURBO_DEFAULT_STEPS } else { FLUX3_BASE_DEFAULT_STEPS }
 }
@@ -302,139 +214,31 @@ pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
     if turbo || variant.contains("distilled") || variant.contains("turbo") { 1.0 } else { FLUX3_BASE_DEFAULT_GUIDANCE }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Flux3KleinEndpoint { Generate, GenerateTurbo, Image, Upscale }
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Flux3KleinSamplingPlan {
-    pub regime: Flux3KleinRegime,
-    pub steps: usize,
-    pub guidance: Option<f32>,
-    pub use_cfg: bool,
-    pub use_condition_cache: bool,
-    pub use_flow_map: bool,
-    pub warnings: Vec<String>,
-}
-
-pub fn resolve_sampling_plan(
-    cfg: &Flux3KleinConfig,
-    steps_override: Option<usize>,
-    guidance_override: Option<f32>,
-) -> Flux3KleinSamplingPlan {
-    let regime = Flux3KleinRegime::from_config(cfg);
-    let mut warnings = Vec::new();
-    let steps = match steps_override {
-        Some(s) => {
-            let clamped = s.clamp(1, regime.max_steps());
-            if clamped != s {
-                warnings.push(format!("steps clamped from {s} to {clamped} (valid range 1..={})", regime.max_steps()));
-            }
-            clamped
-        }
-        None => regime.default_steps(),
-    };
-    let guidance = match regime {
-        Flux3KleinRegime::Distilled => {
-            if guidance_override.is_some() {
-                warnings.push("ignored: FLUX.3 Klein distilled flow-map takes no guidance".into());
-            }
-            None
-        }
-        Flux3KleinRegime::Base => {
-            let raw = guidance_override.unwrap_or(FLUX3_BASE_DEFAULT_GUIDANCE);
-            let clamped = if raw.is_finite() { raw.clamp(1.0, FLUX3_MAX_GUIDANCE) } else { FLUX3_BASE_DEFAULT_GUIDANCE };
-            if (clamped - raw).abs() > f32::EPSILON || !raw.is_finite() {
-                warnings.push(format!("guidance clamped from {raw} to {clamped} (valid range 1.0..={FLUX3_MAX_GUIDANCE})"));
-            }
-            Some(clamped)
-        }
-    };
-    Flux3KleinSamplingPlan {
-        regime,
-        steps,
-        guidance,
-        use_cfg: matches!(regime, Flux3KleinRegime::Base) && guidance.is_some_and(|g| g > 1.0),
-        use_condition_cache: !cfg.flow_map,
-        use_flow_map: cfg.flow_map,
-        warnings,
-    }
-}
-
-pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> strassen::Result<Vec<f64>> {
-    strassen::diffusion::truncate_schedule_for_denoise(timesteps, denoise)
-}
-
-pub fn verify_manifest_bijection(
-    model: &Flux3KleinModel,
-    canonical: &BTreeMap<String, Vec<u64>>,
-) -> strassen::Result<()> {
-    strassen::weights::verify_manifest_bijection(
-        "FLUX.3 Klein",
-        &model.expected_tensors(),
-        canonical.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
-    )?;
-    Ok(())
-}
-
-pub fn parse_family_manifest_json(
-    family_json_str: &str,
-    flow_map: bool,
-) -> strassen::Result<BTreeMap<String, Vec<u64>>> {
-    let mut out = strassen::weights::parse_family_component_keys(family_json_str, "transformer")?;
-    if !flow_map {
-        let doc: serde_json::Value = serde_json::from_str(family_json_str)?;
-        if let Some(arr) = doc["components"]["transformer"]["optional"].as_array() {
-            for k in arr.iter().filter_map(serde_json::Value::as_str) {
-                out.remove(k);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// FLUX.3 Klein `DitArchitecture` descriptor whose manifest & block groups derive directly from
-/// one recording of [`crate::model::flux3_klein_forward`].
+/// FLUX.3 Klein `DitArchitecture` descriptor whose manifest derives from [`crate::model::flux3_klein_forward`].
 #[derive(Debug, Clone)]
-pub struct Flux3KleinModel {
-    pub config: Flux3KleinConfig,
-}
+pub struct Flux3KleinModel { pub config: Flux3KleinConfig }
 
 impl Flux3KleinModel {
     pub fn new(config: Flux3KleinConfig) -> strassen::Result<Self> { config.validate()?; Ok(Self { config }) }
     pub fn distilled() -> Self { Self { config: Flux3KleinConfig::distilled() } }
     pub fn base() -> Self { Self { config: Flux3KleinConfig::base() } }
     pub fn from_component(component: &Component) -> strassen::Result<Self> { Self::new(Flux3KleinConfig::from_component(component)?) }
-
-    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").0
-    }
-
-    pub fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").1
-    }
-
+    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> { derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").0 }
+    pub fn block_groups(&self) -> Vec<BlockGroupSpec> { derive_manifest_from_author_forward(&self.config).expect("validated Flux3KleinConfig").1 }
+    pub fn component_name(&self) -> &'static str { "transformer" }
     pub fn variant_name(&self) -> String {
         if self.config.matches_canonical_dims() {
             if self.config.flow_map { "flux-3-klein-distilled".into() } else { "flux-3-klein-base".into() }
         } else {
-            format!(
-                "flux-3-klein-custom-{}m-{}s-d{}-{}",
-                self.config.num_mode_blocks,
-                self.config.num_single_blocks,
-                self.config.dim,
-                if self.config.flow_map { "flow" } else { "base" }
-            )
+            format!("flux-3-klein-custom-{}m-{}s-d{}-{}", self.config.num_mode_blocks, self.config.num_single_blocks, self.config.dim, if self.config.flow_map { "flow" } else { "base" })
         }
     }
-
-    pub fn component_name(&self) -> &'static str { "transformer" }
 }
 
 impl DitArchitecture for Flux3KleinModel {
     fn family(&self) -> &'static str { "flux3-klein" }
-    fn variant_name(&self) -> String { Flux3KleinModel::variant_name(self) }
-    fn component_name(&self) -> &'static str { Flux3KleinModel::component_name(self) }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> { Flux3KleinModel::expected_tensors(self) }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> { Flux3KleinModel::block_groups(self) }
+    fn variant_name(&self) -> String { Self::variant_name(self) }
+    fn component_name(&self) -> &'static str { Self::component_name(self) }
+    fn expected_tensors(&self) -> Vec<ExpectedTensor> { Self::expected_tensors(self) }
+    fn block_groups(&self) -> Vec<BlockGroupSpec> { Self::block_groups(self) }
 }

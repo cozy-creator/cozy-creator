@@ -72,8 +72,8 @@ use crate::v1::engine::{Engine, ProcessGroup};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
-    CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch, GgmlMmvqLaunch,
-    GgmlRopeLaunch, PinnedHostBuf, SyncEvent,
+    CozyInt8Prologue, CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch,
+    GgmlMmvqLaunch, GgmlRopeLaunch, PinnedHostBuf, SyncEvent,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::delta_net::DeltaNetCudaPlan;
@@ -431,6 +431,28 @@ mod graph_lease_tests {
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy)]
+struct CachedQuantAct {
+    is_int8: bool,
+    x_val: ValId,
+    x_ptr: CuDevicePtr,
+    x_len: u64,
+    m: usize,
+    k: usize,
+    ws_ptr: CuDevicePtr,
+    ws_need: u64,
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    a_len > 0
+        && b_len > 0
+        && a_start < b_start.saturating_add(b_len)
+        && b_start < a_start.saturating_add(a_len)
+}
+
+#[cfg(feature = "cuda")]
 struct WarmGraphFastEntry {
     graph_fingerprint: crate::exec::graph::GraphFingerprint,
     prepared_exec_generation: u64,
@@ -530,8 +552,19 @@ struct CudaExecState {
     /// graph inputs before CUDA Graph replay (`cr-445`).
     scalar_staging: Option<PinnedHostBuf>,
     scalar_staging_cursor: usize,
+    /// Persistent 64 KiB pinned host staging buffer for zero-sync async H2D of small `<= 4 KiB`
+    /// imported tensors (e.g. per-step timestep embeddings), reset only after `sync_compute()`.
+    import_staging: Option<PinnedHostBuf>,
+    import_staging_cursor: usize,
     /// Per-run direct CUDA VAs for `ExecInput::DeviceDirect` inputs (unaliased persistent KV).
     direct_device_input_ptrs: BTreeMap<ValId, CuDevicePtr>,
+    /// Dedicated non-arena scratch buffer for quantized INT8/FP8 activations (`q`, `scales`),
+    /// allocated in `prepare()` under `FullResident` so `CachedQuantAct` and fused
+    /// `Modulate -> gemm_int8_mma` never suffer arena output overlap misses.
+    quant_act_scratch: Option<DeviceBuf>,
+    /// Intra-schedule reusable quantized INT8/FP8 activation cache (e.g., shared `normed` across
+    /// `to_q`/`to_k`/`to_v`/`ff.linear_in`), invalidated on any overlapping write.
+    cached_quant_act: Option<CachedQuantAct>,
 }
 
 #[cfg(feature = "cuda")]
@@ -558,7 +591,11 @@ impl CudaExecState {
             pending_act_prologue: std::sync::Mutex::new(None),
             scalar_staging: None,
             scalar_staging_cursor: 0,
+            import_staging: None,
+            import_staging_cursor: 0,
             direct_device_input_ptrs: BTreeMap::new(),
+            quant_act_scratch: None,
+            cached_quant_act: None,
         }
     }
 }
@@ -821,11 +858,15 @@ impl LiveExecBackend {
                 if let Some(state) = self.cuda_state.as_mut() {
                     state.prepared_outputs.clear();
                     state.direct_device_input_ptrs.clear();
+                    state.scalar_staging_cursor = 0;
+                    state.import_staging_cursor = 0;
+                    state.cached_quant_act = None;
                     state.alloc_witness = None;
                 }
                 self.cost_tracker.clear_in_flight();
                 self.inject_oom_once_at_node = None;
                 self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+                self.sync_tensor_store_stats();
                 return;
             }
         }
@@ -1043,6 +1084,9 @@ impl LiveExecBackend {
         if self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
+            if let Some(state) = self.cuda_state.as_mut() {
+                state.import_staging_cursor = 0;
+            }
         }
         let next_gen = self.tensor_store.invalidate_generation();
         self.sync_tensor_store_stats();
@@ -1659,7 +1703,7 @@ impl LiveExecBackend {
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
                 match inputs.get(&inp_val) {
-                    Some(ExecInput::Host(_)) | Some(ExecInput::Device(_)) => {}
+                    Some(ExecInput::Host(_) | ExecInput::Device(_)) => {}
                     Some(ExecInput::DeviceDirect(handle)) => {
                         if let Some(desc) = graph.value_desc(inp_val)
                             && let Some(slice) = plan.arena.value_slices.get(&inp_val)
@@ -1713,13 +1757,12 @@ impl LiveExecBackend {
                     match &inputs[&inp_val] {
                         ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
                         ExecInput::Device(handle) => {
-                            let desc =
-                                graph
-                                    .value_desc(inp_val)
-                                    .ok_or_else(|| ExecError::Backend {
-                                        context: format!("input {inp_val}"),
-                                        detail: "missing value descriptor".to_owned(),
-                                    })?;
+                            let desc = graph.value_desc(inp_val).ok_or_else(|| {
+                                ExecError::Backend {
+                                    context: format!("input {inp_val}"),
+                                    detail: "missing value descriptor".to_owned(),
+                                }
+                            })?;
                             self.copy_device_input(slice, desc, handle)?;
                         }
                         ExecInput::DeviceDirect(_) => {}
@@ -1834,8 +1877,10 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
             cuda.launch_graph(slot_idx)
                 .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
+            if compute_t0.is_some() {
+                cuda.sync_compute_stream()
+                    .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
+            }
             if let Some(state) = self.cuda_state.as_mut() {
                 let mut d_hash: u64 = 0xcbf29ce484222325;
                 for &v in &graph.inputs {
@@ -2651,7 +2696,8 @@ impl LiveExecBackend {
         start_op: usize,
         end_op: usize,
     ) -> Result<(), ExecError> {
-        if let Some(state) = self.cuda_state.as_ref() {
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.cached_quant_act = None;
             if let Ok(mut guard) = state.last_act_quant.lock() {
                 *guard = None;
             }
@@ -2659,6 +2705,30 @@ impl LiveExecBackend {
                 *guard = None;
             }
         }
+        let (quant_scratch_bytes, direct_inputs) = self
+            .cuda_state
+            .as_ref()
+            .map(|s| {
+                (
+                    s.quant_act_scratch.as_ref().map_or(0u64, |b| b.bytes() as u64),
+                    s.direct_device_input_ptrs.keys().copied().collect::<BTreeSet<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        let has_prologue_quant = self
+            .engine
+            .cuda_inner()
+            .ok()
+            .is_some_and(|c| c.ops().has_int8_convrot());
+        let opt = analyze_cuda_schedule_range(
+            graph,
+            plan,
+            start_op,
+            end_op,
+            quant_scratch_bytes,
+            has_prologue_quant,
+            &direct_inputs,
+        );
         let mut use_counts: BTreeMap<ValId, usize> = BTreeMap::new();
         for node in &graph.nodes {
             for &v in &node.inputs {
@@ -2667,9 +2737,12 @@ impl LiveExecBackend {
         }
         let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
         let mut fused_prologues = 0usize;
-        let res = (|| {
+        let run_res: Result<(), ExecError> = (|| {
             for (rel_idx, op) in plan.schedule[start_op..end_op].iter().enumerate() {
-                let sched_idx = start_op + rel_idx;
+                let op_idx = start_op + rel_idx;
+                if opt.skip_ops.contains(&op_idx) {
+                    continue;
+                }
                 if let ScheduleOp::ComputeNode {
                     node_id,
                     kernel_id,
@@ -2702,22 +2775,128 @@ impl LiveExecBackend {
                             }
                         })?);
                     }
+                    let resolved_inputs: Vec<(ValId, ArenaSlice)> = input_slices
+                        .iter()
+                        .map(|&(v, s)| (v, opt.alias_slice.get(&v).copied().unwrap_or(s)))
+                        .collect();
+                    let resolved_outputs: Vec<(ValId, ArenaSlice)> = output_slices
+                        .iter()
+                        .map(|&(v, s)| (v, opt.alias_slice.get(&v).copied().unwrap_or(s)))
+                        .collect();
+
+                    // Fused path 1: Modulate(LayerNorm|RmsNorm) -> INT8 Hadamard quantize into scratch.
+                    if let Some(&target_val) = opt.fused_mod_quant.get(&op_idx) {
+                        if let Some(state) = self.cuda_state.as_ref() {
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        let shift_segs = opt.segmented_broadcast.get(&node.inputs[1]).map(Vec::as_slice);
+                        let scale_segs = opt.segmented_broadcast.get(&node.inputs[2]).map(Vec::as_slice);
+                        self.exec_fused_modulate_int8_quant(
+                            node,
+                            target_val,
+                            &input_descs,
+                            &resolved_inputs,
+                            shift_segs,
+                            scale_segs,
+                        )?;
+                        fused_prologues += 1;
+                        continue;
+                    }
+
+                    // Fused path 2: GroupNorm + Silu (`apply_silu = true`) directly into Silu's output.
+                    if let Some(&silu_out_slice) = opt.fused_gn_silu.get(&op_idx) {
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        self.exec_fused_group_norm_silu(
+                            node,
+                            &input_descs,
+                            &resolved_inputs,
+                            silu_out_slice,
+                            *weight_slot,
+                        )?;
+                        continue;
+                    }
+
+                    // Fused path 3: `linear_in` split into contiguous `[gate | up]` halves for SwiGLU prologue.
+                    if let Some(&ff) = opt.split_linear_in.get(&op_idx) {
+                        self.exec_split_int8_linear_in(
+                            node,
+                            ff,
+                            &input_descs,
+                            &resolved_inputs,
+                            &resolved_outputs,
+                            workspace_slice.as_ref(),
+                            *weight_slot,
+                        )?;
+                        continue;
+                    }
+
+                    // Fused path 4: SwiGLU prologue (`ACT_SWIGLU`, `up != null`) + `gemm_int8_mma`.
+                    if let Some(&(h_slice, rows, ff)) = opt.swiglu_linear_out.get(&op_idx) {
+                        self.exec_swiglu_int8_linear_out(
+                            node,
+                            h_slice,
+                            rows,
+                            ff,
+                            &resolved_outputs,
+                            workspace_slice.as_ref(),
+                            *weight_slot,
+                        )?;
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        fused_prologues += 1;
+                        continue;
+                    }
+
+                    // Fused path 4b: Segmented `GateResidual(Linear)` reading `[1, D]` per-segment
+                    // gates directly from L1 cache without materializing `[S, D]` Expand+Concat.
+                    if matches!(node.op, OpKind::GateResidual { mode: GateMode::Linear })
+                        && input_descs.len() >= 3
+                        && input_descs[0].dtype == DType::Bf16
+                        && input_descs[2].dtype == DType::Bf16
+                        && let Some(gate_segs) = opt.segmented_broadcast.get(&node.inputs[2])
+                    {
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        self.exec_segmented_gate_residual(
+                            node,
+                            &input_descs,
+                            &resolved_inputs,
+                            &resolved_outputs,
+                            gate_segs,
+                        )?;
+                        continue;
+                    }
+
+                    // Fused path 5 (Pilot 2): general Modulate/SiluMul prologue fusion (handles
+                    // shift: None Modulate, FP8 rowwise, and standalone SiluMul -> quantized Linear).
                     if matches!(node.op, OpKind::Modulate { .. } | OpKind::SiluMul)
                         && let Some(pending) = self.try_fuse_act_prologue(
                             graph,
                             plan,
-                            sched_idx,
+                            op_idx,
                             end_op,
                             &use_counts,
                             &graph_outputs,
                             node,
                             &input_descs,
-                            input_slices,
-                            output_slices,
+                            &resolved_inputs,
+                            &resolved_outputs,
                         )
                     {
                         fused_prologues += 1;
-                        if let Some(state) = self.cuda_state.as_ref() {
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
                             if let Ok(mut guard) = state.last_act_quant.lock() {
                                 *guard = None;
                             }
@@ -2741,12 +2920,96 @@ impl LiveExecBackend {
                         node,
                         kernel_id,
                         &input_descs,
-                        input_slices,
+                        &resolved_inputs,
                         &output_descs,
-                        output_slices,
+                        &resolved_outputs,
                         workspace_slice.as_ref(),
                         *weight_slot,
                     )?;
+                    // Maintain intra-schedule quantized activation reuse cache safely across ops.
+                    if let Some(state) = self.cuda_state.as_mut()
+                        && let Some(arena) = state.arena.as_ref()
+                    {
+                        let slice_range = |s: &ArenaSlice| -> Option<(u64, u64)> {
+                            arena.ptr_at(s.offset as usize).ok().map(|p| (p, s.len))
+                        };
+                        let is_quant_cacheable = matches!(
+                            (&node.op, kernel_id.as_str()),
+                            (
+                                OpKind::Linear { .. },
+                                "gemm_int8_mma" | "gemm_fp8_tma"
+                            )
+                        );
+                        if is_quant_cacheable
+                            && let OpKind::Linear { in_features, .. } = &node.op
+                            && let Some((x_ptr, x_len)) = slice_range(&resolved_inputs[0].1)
+                            && let Some((out_ptr, out_len)) = slice_range(&resolved_outputs[0].1)
+                            && let Ok(numel) = input_descs[0].numel()
+                            && let Some((_, need)) =
+                                act_quant_layout(numel / (*in_features).max(1), *in_features)
+                        {
+                            let x_val = resolved_inputs[0].0;
+                            let rows = numel / (*in_features).max(1);
+                            let is_int8 = kernel_id == "gemm_int8_mma";
+                            let hit = state.cached_quant_act.is_some_and(|c| {
+                                c.is_int8 == is_int8
+                                    && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
+                                    && c.m == rows
+                                    && c.k == *in_features
+                                    && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+                            });
+                            if !hit {
+                                let chosen_ws = state
+                                    .quant_act_scratch
+                                    .as_ref()
+                                    .filter(|b| b.bytes() as u64 >= need)
+                                    .map(|b| (b.ptr(), b.bytes() as u64))
+                                    .or_else(|| {
+                                        workspace_slice
+                                            .as_ref()
+                                            .and_then(|s| slice_range(s))
+                                            .filter(|&(_, l)| l >= need)
+                                    });
+                                state.cached_quant_act = chosen_ws.map(|(ws_ptr, _)| CachedQuantAct {
+                                    is_int8,
+                                    x_val,
+                                    x_ptr,
+                                    x_len,
+                                    m: rows,
+                                    k: *in_features,
+                                    ws_ptr,
+                                    ws_need: need,
+                                });
+                            }
+                            if let Some(c) = state.cached_quant_act {
+                                let clobbered = resolved_outputs.iter().any(|(_, os)| {
+                                    slice_range(os).is_none_or(|(op, ol)| {
+                                        (c.x_ptr != 0 && ranges_overlap(op, ol, c.x_ptr, c.x_len))
+                                            || ranges_overlap(op, ol, c.ws_ptr, c.ws_need)
+                                    })
+                                });
+                                if clobbered {
+                                    state.cached_quant_act = None;
+                                }
+                            }
+                        } else if let Some(c) = state.cached_quant_act {
+                            let clobbered_out = resolved_outputs.iter().any(|(_, os)| {
+                                slice_range(os).is_none_or(|(op, ol)| {
+                                    (c.x_ptr != 0 && ranges_overlap(op, ol, c.x_ptr, c.x_len))
+                                        || ranges_overlap(op, ol, c.ws_ptr, c.ws_need)
+                                })
+                            });
+                            let clobbered_ws = workspace_slice.as_ref().is_some_and(|ws_s| {
+                                slice_range(ws_s).is_none_or(|(wp, wl)| {
+                                    (c.x_ptr != 0 && ranges_overlap(wp, wl, c.x_ptr, c.x_len))
+                                        || ranges_overlap(wp, wl, c.ws_ptr, c.ws_need)
+                                })
+                            });
+                            if clobbered_out || clobbered_ws {
+                                state.cached_quant_act = None;
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -2758,7 +3021,8 @@ impl LiveExecBackend {
                 "LiveExecBackend fused CozyInt8Prologue ops into quantized GEMMs"
             );
         }
-        if let Some(state) = self.cuda_state.as_ref() {
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.cached_quant_act = None;
             if let Ok(mut guard) = state.last_act_quant.lock() {
                 *guard = None;
             }
@@ -2766,8 +3030,1009 @@ impl LiveExecBackend {
                 *guard = None;
             }
         }
-        res
+        run_res
     }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fused_modulate_int8_quant(
+        &mut self,
+        node: &OpNode,
+        target_val: ValId,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        shift_segs: Option<&[(ArenaSlice, usize)]>,
+        scale_segs: Option<&[(ArenaSlice, usize)]>,
+    ) -> Result<(), ExecError> {
+        let OpKind::Modulate { eps, norm_kind, .. } = &node.op else {
+            unreachable!();
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let scratch = state.quant_act_scratch.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing quant_act_scratch".to_owned(),
+        })?;
+        let in_desc = input_descs[0];
+        let dim = *in_desc.shape.last().unwrap_or(&1);
+        let rows = in_desc.numel().map_err(|e| ExecError::Backend {
+            context: node.name.clone(),
+            detail: e.to_string(),
+        })? / dim.max(1);
+        let scale_rows = input_descs[2].numel().map_err(|e| ExecError::Backend {
+            context: node.name.clone(),
+            detail: e.to_string(),
+        })? / dim.max(1);
+        let rows_per_entry = if scale_rows <= 1 {
+            rows.max(1) as i32
+        } else {
+            (rows / scale_rows).max(1) as i32
+        };
+        let stride = if scale_rows > 1 { dim as i64 } else { 0 };
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let shift_ptr = arena
+            .ptr_at(input_slices[1].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let scale_ptr = arena
+            .ptr_at(input_slices[2].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let (scales_at, need) = act_quant_layout(rows, dim).ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "fused_modulate_int8_quant size overflow".to_owned(),
+        })?;
+        let q_ptr = scratch.ptr();
+        let s_ptr = q_ptr + scales_at;
+        let norm_code = match norm_kind {
+            NormKind::LayerNorm => CozyInt8Prologue::NORM_LAYER,
+            NormKind::RmsNorm => CozyInt8Prologue::NORM_RMS,
+        };
+        if let (Some(shs), Some(scs)) = (shift_segs, scale_segs)
+            && shs.len() == scs.len()
+            && shs.iter().zip(scs.iter()).all(|(a, b)| a.1 == b.1)
+            && shs.iter().map(|s| s.1).sum::<usize>() == rows
+        {
+            let mut row_off = 0usize;
+            for (&(sh_sl, seg_rows), &(sc_sl, _)) in shs.iter().zip(scs.iter()) {
+                if seg_rows == 0 {
+                    continue;
+                }
+                let sh_p = arena
+                    .ptr_at(sh_sl.offset as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let sc_p = arena
+                    .ptr_at(sc_sl.offset as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let prologue = CozyInt8Prologue {
+                    scale: sc_p as *const std::ffi::c_void,
+                    shift: sh_p as *const std::ffi::c_void,
+                    scale_stride: 0,
+                    shift_stride: 0,
+                    rows_per_entry: seg_rows as i32,
+                    norm: norm_code,
+                    eps: eps.to_f32(),
+                    activation: CozyInt8Prologue::ACT_NONE,
+                    up: std::ptr::null(),
+                };
+                cuda.ops()
+                    .rotate_quantize_prologue(
+                        x_ptr + (row_off * dim * 2) as u64,
+                        false,
+                        q_ptr + (row_off * dim) as u64,
+                        s_ptr + (row_off * 4) as u64,
+                        seg_rows as i32,
+                        dim as i32,
+                        &prologue,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                row_off += seg_rows;
+            }
+        } else {
+            let prologue = CozyInt8Prologue {
+                scale: scale_ptr as *const std::ffi::c_void,
+                shift: shift_ptr as *const std::ffi::c_void,
+                scale_stride: stride,
+                shift_stride: stride,
+                rows_per_entry,
+                norm: norm_code,
+                eps: eps.to_f32(),
+                activation: CozyInt8Prologue::ACT_NONE,
+                up: std::ptr::null(),
+            };
+            cuda.ops()
+                .rotate_quantize_prologue(
+                    x_ptr,
+                    false,
+                    q_ptr,
+                    s_ptr,
+                    rows as i32,
+                    dim as i32,
+                    &prologue,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        }
+        state.cached_quant_act = Some(CachedQuantAct {
+            is_int8: true,
+            x_val: target_val,
+            x_ptr: 0,
+            x_len: 0,
+            m: rows,
+            k: dim,
+            ws_ptr: q_ptr,
+            ws_need: need,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn exec_segmented_gate_residual(
+        &mut self,
+        node: &OpNode,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        output_slices: &[(ValId, ArenaSlice)],
+        gate_segs: &[(ArenaSlice, usize)],
+    ) -> Result<(), ExecError> {
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let x_desc = input_descs[0];
+        let dim = *x_desc.shape.last().unwrap_or(&1);
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let y_ptr = arena
+            .ptr_at(input_slices[1].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_ptr = arena
+            .ptr_at(output_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let mut row_off = 0usize;
+        for &(g_sl, seg_rows) in gate_segs {
+            if seg_rows == 0 {
+                continue;
+            }
+            let byte_off = (row_off * dim * 2) as u64;
+            let g_ptr = arena
+                .ptr_at(g_sl.offset as usize)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            cuda.ops()
+                .fused_gate_residual_bf16(
+                    out_ptr + byte_off,
+                    x_ptr + byte_off,
+                    y_ptr + byte_off,
+                    Some(g_ptr),
+                    seg_rows as i64,
+                    dim as i32,
+                    seg_rows as i64,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            row_off += seg_rows;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn exec_fused_group_norm_silu(
+        &mut self,
+        node: &OpNode,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        out_slice: ArenaSlice,
+        weight_slot: Option<SlotRef>,
+    ) -> Result<(), ExecError> {
+        let OpKind::GroupNorm { groups, eps, weight, bias } = &node.op else {
+            unreachable!();
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let in_desc = input_descs[0];
+        let batch = in_desc.shape[0];
+        let channels = in_desc.shape[1];
+        let hw: usize = in_desc.shape[2..].iter().product::<usize>().max(1);
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_ptr = arena
+            .ptr_at(out_slice.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let w_ptr = match weight {
+            Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
+            None => None,
+        };
+        let b_ptr = match bias {
+            Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
+            None => None,
+        };
+        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "CUDA GroupNorm requires conv_vae sidecar ops".to_owned(),
+        })?;
+        match in_desc.dtype {
+            DType::Bf16 => cv.group_norm_bf16(
+                x_ptr, w_ptr, b_ptr, out_ptr, batch, channels, hw, *groups, eps.to_f32(), true, stream,
+            ),
+            DType::Fp16 => cv.group_norm_f16(
+                x_ptr, w_ptr, b_ptr, out_ptr, batch, channels, hw, *groups, eps.to_f32(), true, stream,
+            ),
+            dt => Err(Error::Unsupported(format!("CUDA GroupNorm+Silu on {dt}"))),
+        }
+        .map_err(|e| map_strassen_err(&node.name, 0, e))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_split_int8_linear_in(
+        &mut self,
+        node: &OpNode,
+        ff: usize,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        output_slices: &[(ValId, ArenaSlice)],
+        workspace_slice: Option<&ArenaSlice>,
+        weight_slot: Option<SlotRef>,
+    ) -> Result<(), ExecError> {
+        let OpKind::Linear { in_features, out_features, weight, .. } = &node.op else {
+            unreachable!();
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let rows = input_descs[0].numel().map_err(|e| ExecError::Backend {
+            context: node.name.clone(),
+            detail: e.to_string(),
+        })? / (*in_features).max(1);
+        let x_val = input_slices[0].0;
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_ptr = arena
+            .ptr_at(output_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_len = output_slices[0].1.len;
+        let w_base = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+        let layout = weight
+            .encoding
+            .quant_layout(&[*out_features, *in_features])
+            .ok_or_else(|| ExecError::Backend {
+                context: node.name.clone(),
+                detail: "missing int8 quant_layout".to_owned(),
+            })?;
+        let w_ptr = w_base + layout.offset("weight").ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing weight part".to_owned(),
+        })?;
+        let ws_ptr = w_base + layout.offset("scale").ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing scale part".to_owned(),
+        })?;
+        let (scales_at, need) = act_quant_layout(rows, *in_features).ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "split_linear_in act_quant_layout overflow".to_owned(),
+        })?;
+        let cached = state.cached_quant_act.filter(|c| {
+            c.is_int8
+                && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
+                && c.m == rows
+                && c.k == *in_features
+                && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+        });
+        let (q_ptr, s_ptr, skip_quant) = match cached {
+            Some(c) => (c.ws_ptr, c.ws_ptr + scales_at, true),
+            None => {
+                let base = state
+                    .quant_act_scratch
+                    .as_ref()
+                    .filter(|b| b.bytes() as u64 >= need)
+                    .map(DeviceBuf::ptr)
+                    .or_else(|| {
+                        workspace_slice
+                            .and_then(|s| (s.len >= need).then(|| arena.ptr_at(s.offset as usize).ok()).flatten())
+                    })
+                    .ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "split_linear_in missing quant workspace".to_owned(),
+                    })?;
+                (base, base + scales_at, false)
+            }
+        };
+        let ops = cuda.ops();
+        let sms = self.engine.sm_count();
+        let gemm_ws = cuda.cublas_workspace();
+        if !skip_quant {
+            ops.int8_rotate_quantize(x_ptr, q_ptr, s_ptr, rows as i32, *in_features as i32, None, stream)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        }
+        let half_out_bytes = (rows * ff * 2) as u64;
+        // Half 0 (gate): rows 0..ff of W -> [rows, ff] contiguous at out_ptr.
+        ops.int8_mma_sync_gemm_with_bias(
+            q_ptr, w_ptr, s_ptr, ws_ptr, None, out_ptr, ff as i64, false,
+            rows as i32, ff as i32, *in_features as i32, sms, -1, gemm_ws, stream,
+        ).map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        // Half 1 (up): rows ff..2*ff of W -> [rows, ff] contiguous at out_ptr + half_out_bytes.
+        ops.int8_mma_sync_gemm_with_bias(
+            q_ptr,
+            w_ptr + (ff * *in_features) as u64,
+            s_ptr,
+            ws_ptr + (ff * 4) as u64,
+            None,
+            out_ptr + half_out_bytes,
+            ff as i64,
+            false,
+            rows as i32,
+            ff as i32,
+            *in_features as i32,
+            sms,
+            -1,
+            gemm_ws,
+            stream,
+        ).map_err(|e| map_strassen_err(&node.name, 0, e))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_swiglu_int8_linear_out(
+        &mut self,
+        node: &OpNode,
+        h_slice: ArenaSlice,
+        rows: usize,
+        ff: usize,
+        output_slices: &[(ValId, ArenaSlice)],
+        workspace_slice: Option<&ArenaSlice>,
+        weight_slot: Option<SlotRef>,
+    ) -> Result<(), ExecError> {
+        let OpKind::Linear { out_features, weight, bias, .. } = &node.op else {
+            unreachable!();
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let h_ptr = arena
+            .ptr_at(h_slice.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let up_ptr = h_ptr + (rows * ff * 2) as u64;
+        let out_ptr = arena
+            .ptr_at(output_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let w_base = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+        let b_ptr = match bias {
+            Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
+            None => None,
+        };
+        let layout = weight
+            .encoding
+            .quant_layout(&[*out_features, ff])
+            .ok_or_else(|| ExecError::Backend {
+                context: node.name.clone(),
+                detail: "missing int8 quant_layout".to_owned(),
+            })?;
+        let w_ptr = w_base + layout.offset("weight").ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing weight part".to_owned(),
+        })?;
+        let ws_ptr = w_base + layout.offset("scale").ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing scale part".to_owned(),
+        })?;
+        let (scales_at, need) = act_quant_layout(rows, ff).ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "swiglu_linear_out act_quant_layout overflow".to_owned(),
+        })?;
+        let q_base = state
+            .quant_act_scratch
+            .as_ref()
+            .filter(|b| b.bytes() as u64 >= need)
+            .map(DeviceBuf::ptr)
+            .or_else(|| {
+                workspace_slice
+                    .and_then(|s| (s.len >= need).then(|| arena.ptr_at(s.offset as usize).ok()).flatten())
+            })
+            .ok_or_else(|| ExecError::Backend {
+                context: node.name.clone(),
+                detail: "swiglu_linear_out missing quant workspace".to_owned(),
+            })?;
+        let prologue = CozyInt8Prologue {
+            activation: CozyInt8Prologue::ACT_SWIGLU,
+            up: up_ptr as *const std::ffi::c_void,
+            ..CozyInt8Prologue::default()
+        };
+        let ops = cuda.ops();
+        ops.rotate_quantize_prologue(
+            h_ptr, false, q_base, q_base + scales_at, rows as i32, ff as i32, &prologue, stream,
+        ).map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        ops.int8_mma_sync_gemm_with_bias(
+            q_base, w_ptr, q_base + scales_at, ws_ptr, b_ptr, out_ptr, *out_features as i64, false,
+            rows as i32, *out_features as i32, ff as i32, self.engine.sm_count(), -1,
+            cuda.cublas_workspace(), stream,
+        ).map_err(|e| map_strassen_err(&node.name, 0, e))
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct ScheduleOptPlan {
+    skip_ops: BTreeSet<usize>,
+    alias_slice: BTreeMap<ValId, ArenaSlice>,
+    fused_mod_quant: BTreeMap<usize, ValId>,
+    fused_gn_silu: BTreeMap<usize, ArenaSlice>,
+    split_linear_in: BTreeMap<usize, usize>,
+    swiglu_linear_out: BTreeMap<usize, (ArenaSlice, usize, usize)>,
+    segmented_broadcast: BTreeMap<ValId, Vec<(ArenaSlice, usize)>>,
+}
+
+#[cfg(feature = "cuda")]
+fn analyze_cuda_schedule_range(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    start_op: usize,
+    end_op: usize,
+    quant_scratch_bytes: u64,
+    has_prologue_quant: bool,
+    direct_inputs: &BTreeSet<ValId>,
+) -> ScheduleOptPlan {
+    let mut opt = ScheduleOptPlan::default();
+    let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
+
+    let mut producer: BTreeMap<ValId, usize> = BTreeMap::new();
+    let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
+    let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
+
+    // Scan the FULL schedule so cross-segment consumers (streaming graphlets under tight VRAM
+    // caps) are always accounted for and values live across segment boundaries are never skipped.
+    for (idx, op) in plan.schedule.iter().enumerate() {
+        if let ScheduleOp::ComputeNode { node_id, .. } = op
+            && let Some(node) = graph.node(*node_id)
+        {
+            for &v in &node.inputs {
+                consumers.entry(v).or_default().push(idx);
+                last_use.entry(v).and_modify(|e| *e = (*e).max(idx)).or_insert(idx);
+            }
+            for &v in &node.outputs {
+                producer.insert(v, idx);
+                if graph_outputs.contains(&v) {
+                    last_use.insert(v, plan.schedule.len());
+                }
+            }
+        }
+    }
+    let in_range = |op_i: usize| op_i >= start_op && op_i < end_op;
+
+    let get_compute = |idx: usize| -> Option<(&OpNode, &str, &[(ValId, ArenaSlice)], &[(ValId, ArenaSlice)], Option<&ArenaSlice>)> {
+        let ScheduleOp::ComputeNode {
+            node_id,
+            kernel_id,
+            input_slices,
+            output_slices,
+            workspace_slice,
+            ..
+        } = plan.schedule.get(idx)?
+        else {
+            return None;
+        };
+        let node = graph.node(*node_id)?;
+        Some((node, kernel_id.as_str(), input_slices.as_slice(), output_slices.as_slice(), workspace_slice.as_ref()))
+    };
+
+    let slice_overlaps_op_writes = |slice: ArenaSlice, op_idx: usize, skip: &BTreeSet<usize>, gn_silu: &BTreeMap<usize, ArenaSlice>, mod_quant: &BTreeMap<usize, ValId>| -> bool {
+        if skip.contains(&op_idx) || mod_quant.contains_key(&op_idx) {
+            return false;
+        }
+        let Some((_, _, _, outs, ws)) = get_compute(op_idx) else {
+            return false;
+        };
+        if let Some(&gn_out) = gn_silu.get(&op_idx) {
+            return ranges_overlap(slice.offset, slice.len, gn_out.offset, gn_out.len);
+        }
+        if outs.iter().any(|(_, os)| ranges_overlap(slice.offset, slice.len, os.offset, os.len)) {
+            return true;
+        }
+        ws.is_some_and(|w| ranges_overlap(slice.offset, slice.len, w.offset, w.len))
+    };
+
+    // Pass A: Fused `linear_in(Int8) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> linear_out(Int8)`.
+    if has_prologue_quant {
+        for idx in start_op..end_op {
+            let Some((node_out, k_out, _, outs_out, ws_out)) = get_compute(idx) else { continue };
+            if k_out != "gemm_int8_mma" { continue; }
+            let OpKind::Linear { in_features: ff, .. } = &node_out.op else { continue };
+            let ff = *ff;
+            if ff == 0 || !ff.is_multiple_of(256) || ff > 32_768 { continue; }
+            let act_val = node_out.inputs[0];
+            if graph_outputs.contains(&act_val) || consumers.get(&act_val).map_or(0, Vec::len) != 1 { continue; }
+            let Some(&op_silu) = producer.get(&act_val) else { continue };
+            if !in_range(op_silu) { continue; }
+            let Some((node_silu, _, _, _, _)) = get_compute(op_silu) else { continue };
+            if !matches!(node_silu.op, OpKind::SiluMul) || node_silu.inputs.len() != 2 { continue; }
+            let (gate_val, up_val) = (node_silu.inputs[0], node_silu.inputs[1]);
+            if graph_outputs.contains(&gate_val) || graph_outputs.contains(&up_val)
+                || consumers.get(&gate_val).map_or(0, Vec::len) != 1
+                || consumers.get(&up_val).map_or(0, Vec::len) != 1
+            { continue; }
+            let (Some(&op_s0), Some(&op_s1)) = (producer.get(&gate_val), producer.get(&up_val)) else { continue };
+            if !in_range(op_s0) || !in_range(op_s1) { continue; }
+            let (Some((n0, _, _, _, _)), Some((n1, _, _, _, _))) = (get_compute(op_s0), get_compute(op_s1)) else { continue };
+            let (OpKind::Slice { axis: 1, start: 0, len: l0 }, OpKind::Slice { axis: 1, start: s1, len: l1 }) = (&n0.op, &n1.op) else { continue };
+            if *l0 != ff || *s1 != ff || *l1 != ff || n0.inputs[0] != n1.inputs[0] { continue; }
+            let h_val = n0.inputs[0];
+            if graph_outputs.contains(&h_val) || consumers.get(&h_val).map_or(0, Vec::len) != 2 { continue; }
+            let Some(h_desc) = graph.value_desc(h_val) else { continue };
+            if h_desc.dtype != DType::Bf16 || h_desc.shape.len() != 2 || h_desc.shape[1] != 2 * ff { continue; }
+            let rows = h_desc.shape[0];
+            let Some((_, need)) = act_quant_layout(rows, ff) else { continue };
+            let Some(&op_lin_in) = producer.get(&h_val) else { continue };
+            if !in_range(op_lin_in) { continue; }
+            let Some((node_in, k_in, _, outs_in, _)) = get_compute(op_lin_in) else { continue };
+            if k_in != "gemm_int8_mma" { continue; }
+            let OpKind::Linear { out_features: out_in, weight: w_in, bias: None, .. } = &node_in.op else { continue };
+            if *out_in != 2 * ff || w_in.encoding != WeightEncoding::Int8 { continue; }
+            let h_slice = outs_in[0].1;
+            // Ensure `op_lin_out`'s output (and arena workspace if quant_act_scratch is unavailable,
+            // e.g. under tight streaming VRAM caps) never overlaps `h_slice` while reading `[gate|up]`.
+            let use_scratch = quant_scratch_bytes >= need;
+            let has_safe_ws = use_scratch
+                || ws_out.is_some_and(|w| {
+                    w.len >= need && !ranges_overlap(h_slice.offset, h_slice.len, w.offset, w.len)
+                });
+            let out_overlaps_h = outs_out
+                .iter()
+                .any(|(_, os)| ranges_overlap(h_slice.offset, h_slice.len, os.offset, os.len));
+            if !has_safe_ws || out_overlaps_h { continue; }
+            let mut safe = true;
+            for mid in (op_lin_in + 1)..idx {
+                if mid == op_s0 || mid == op_s1 || mid == op_silu { continue; }
+                if slice_overlaps_op_writes(h_slice, mid, &opt.skip_ops, &opt.fused_gn_silu, &opt.fused_mod_quant) {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe { continue; }
+            opt.split_linear_in.insert(op_lin_in, ff);
+            opt.skip_ops.insert(op_s0);
+            opt.skip_ops.insert(op_s1);
+            opt.skip_ops.insert(op_silu);
+            opt.swiglu_linear_out.insert(idx, (h_slice, rows, ff));
+        }
+    }
+
+    // Pass B: Fused `Modulate(LayerNorm|RmsNorm, no weight/bias) -> [Reshape] -> gemm_int8_mma+`.
+    if has_prologue_quant && quant_scratch_bytes > 0 {
+        for idx in start_op..end_op {
+            if opt.skip_ops.contains(&idx) { continue; }
+            let Some((node_mod, _, _, _, _)) = get_compute(idx) else { continue };
+            let OpKind::Modulate { norm_kind: NormKind::LayerNorm | NormKind::RmsNorm, zero_centered: false, weight: None, bias: None, .. } = &node_mod.op else { continue };
+            if node_mod.inputs.len() != 3 { continue; }
+            let (Some(x_d), Some(sh_d), Some(sc_d)) = (
+                graph.value_desc(node_mod.inputs[0]),
+                graph.value_desc(node_mod.inputs[1]),
+                graph.value_desc(node_mod.inputs[2]),
+            ) else { continue };
+            if x_d.dtype != DType::Bf16 || sh_d.dtype != DType::Bf16 || sc_d.dtype != DType::Bf16 { continue; }
+            let Some(&dim) = x_d.shape.last() else { continue };
+            if dim == 0 || !dim.is_multiple_of(256) || dim > 32_768 { continue; }
+            let (Ok(x_n), Ok(sh_n), Ok(sc_n)) = (x_d.numel(), sh_d.numel(), sc_d.numel()) else { continue };
+            let (rows, sh_rows, sc_rows) = (x_n / dim, sh_n / dim, sc_n / dim);
+            if sh_rows != sc_rows || sc_rows == 0 || !rows.is_multiple_of(sc_rows) { continue; }
+            let Some((_, need)) = act_quant_layout(rows, dim) else { continue };
+            if quant_scratch_bytes < need { continue; }
+            let mod_out = node_mod.outputs[0];
+            if graph_outputs.contains(&mod_out) { continue; }
+            let (effective_val, skip_r) = match consumers.get(&mod_out).map(Vec::as_slice) {
+                Some(&[op_r]) if in_range(op_r) => {
+                    if let Some((nr, _, _, _, _)) = get_compute(op_r)
+                        && matches!(nr.op, OpKind::Reshape { .. })
+                        && !graph_outputs.contains(&nr.outputs[0])
+                    {
+                        (nr.outputs[0], Some(op_r))
+                    } else {
+                        (mod_out, None)
+                    }
+                }
+                _ => (mod_out, None),
+            };
+            let Some(eff_cons) = consumers.get(&effective_val) else { continue };
+            if eff_cons.is_empty() || !eff_cons.iter().all(|&c| in_range(c)) { continue; }
+            let all_int8_lin = eff_cons.iter().all(|&c| {
+                get_compute(c).is_some_and(|(cn, ck, _, _, _)| {
+                    ck == "gemm_int8_mma"
+                        && cn.inputs.first() == Some(&effective_val)
+                        && matches!(cn.op, OpKind::Linear { in_features, .. } if in_features == dim)
+                        && graph.value_desc(effective_val).and_then(|d| d.numel().ok()).is_some_and(|n| n / dim == rows)
+                })
+            });
+            if !all_int8_lin { continue; }
+            let max_c = *eff_cons.iter().max().unwrap_or(&idx);
+            let mut scratch_clean = true;
+            for mid in (idx + 1)..=max_c {
+                if Some(mid) == skip_r || eff_cons.contains(&mid) || opt.skip_ops.contains(&mid) {
+                    continue;
+                }
+                if opt.fused_mod_quant.contains_key(&mid) || opt.swiglu_linear_out.contains_key(&mid) {
+                    scratch_clean = false;
+                    break;
+                }
+                if let Some((_, ck, _, _, _)) = get_compute(mid)
+                    && matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma")
+                {
+                    scratch_clean = false;
+                    break;
+                }
+            }
+            if !scratch_clean { continue; }
+            opt.fused_mod_quant.insert(idx, effective_val);
+            if let Some(r) = skip_r {
+                opt.skip_ops.insert(r);
+            }
+        }
+    }
+
+    // Pass C: Fused `GroupNorm -> Silu` (`apply_silu = true`).
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx) { continue; }
+        let Some((node_gn, _, _, _, _)) = get_compute(idx) else { continue };
+        if !matches!(node_gn.op, OpKind::GroupNorm { .. }) { continue; }
+        let Some(in_d) = graph.value_desc(node_gn.inputs[0]) else { continue };
+        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16) { continue; }
+        let gn_out = node_gn.outputs[0];
+        if graph_outputs.contains(&gn_out) { continue; }
+        let Some(&[op_silu]) = consumers.get(&gn_out).map(Vec::as_slice) else { continue };
+        if !in_range(op_silu) || opt.skip_ops.contains(&op_silu) { continue; }
+        let Some((node_silu, _, _, outs_silu, _)) = get_compute(op_silu) else { continue };
+        if !matches!(node_silu.op, OpKind::Elementwise(ElementwiseOp::Silu))
+            || node_silu.inputs.first() != Some(&gn_out)
+        { continue; }
+        let silu_out_slice = outs_silu[0].1;
+        let mut safe = true;
+        for mid in (idx + 1)..op_silu {
+            if slice_overlaps_op_writes(silu_out_slice, mid, &opt.skip_ops, &opt.fused_gn_silu, &opt.fused_mod_quant) {
+                safe = false;
+                break;
+            }
+            if let Some((_, _, ins_m, _, _)) = get_compute(mid)
+                && !opt.skip_ops.contains(&mid)
+                && ins_m.iter().any(|(_, s)| ranges_overlap(silu_out_slice.offset, silu_out_slice.len, s.offset, s.len))
+            {
+                safe = false;
+                break;
+            }
+        }
+        if !safe { continue; }
+        opt.fused_gn_silu.insert(idx, silu_out_slice);
+        opt.skip_ops.insert(op_silu);
+    }
+
+    // Pass D: Zero-copy `Reshape` / contiguous `outer == 1` `Slice` + In-place `QkNormRope`.
+    // Track every ValId aliased to a byte range so in-place QkNormRope checks live readers soundly.
+    let mut active_slice_of: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
+    for op in &plan.schedule {
+        if let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op {
+            for &(v, s) in input_slices { active_slice_of.entry(v).or_insert(s); }
+            for &(v, s) in output_slices { active_slice_of.entry(v).or_insert(s); }
+        }
+    }
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx)
+            || opt.fused_mod_quant.contains_key(&idx)
+            || opt.fused_gn_silu.contains_key(&idx)
+            || opt.split_linear_in.contains_key(&idx)
+            || opt.swiglu_linear_out.contains_key(&idx)
+        {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else { continue };
+        match &node.op {
+            OpKind::Reshape { .. } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) { continue; }
+                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op { continue; }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(src, mid, &opt.skip_ops, &opt.fused_gn_silu, &opt.fused_mod_quant)
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
+            OpKind::Slice { axis, start, len } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) { continue; }
+                let Some(in_d) = graph.value_desc(in_val) else { continue };
+                let outer: usize = in_d.shape[..*axis].iter().product();
+                if outer != 1 { continue; }
+                let inner: usize = in_d.shape[*axis + 1..].iter().product();
+                let eb = in_d.dtype.byte_size();
+                let x_off = (*start * inner * eb) as u64;
+                let width = (*len * inner * eb) as u64;
+                if !x_off.is_multiple_of(256) { continue; }
+                let base = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let src = ArenaSlice {
+                    offset: base.offset + x_off,
+                    len: width,
+                    align: base.align,
+                    first_def: outs[0].1.first_def,
+                    last_use: outs[0].1.last_use,
+                };
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op { continue; }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(src, mid, &opt.skip_ops, &opt.fused_gn_silu, &opt.fused_mod_quant)
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
+            OpKind::QkNormRope { .. } => {
+                for slot in 0..2 {
+                    let (in_val, out_val) = (ins[slot].0, outs[slot].0);
+                    if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) { continue; }
+                    let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[slot].1);
+                    let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                    if lu >= end_op { continue; }
+                    // Safe to mutate `src` in-place iff no later non-skipped op reads any other
+                    // value overlapping `src` and no op in (idx+1..=lu) writes over `src`.
+                    let other_reader = ((idx + 1)..plan.schedule.len()).any(|mid| {
+                        if opt.skip_ops.contains(&mid) { return false; }
+                        let Some((_, _, m_ins, _, _)) = get_compute(mid) else { return false };
+                        m_ins.iter().any(|&(mv, ms)| {
+                            if mv == out_val || producer.get(&mv).is_some_and(|&p| p > idx) {
+                                return false;
+                            }
+                            let eff = active_slice_of.get(&mv).copied().unwrap_or(ms);
+                            ranges_overlap(src.offset, src.len, eff.offset, eff.len)
+                        })
+                    });
+                    if other_reader { continue; }
+                    let clobbered = ((idx + 1)..=lu).any(|mid| {
+                        slice_overlaps_op_writes(src, mid, &opt.skip_ops, &opt.fused_gn_silu, &opt.fused_mod_quant)
+                    });
+                    if !clobbered {
+                        opt.alias_slice.insert(out_val, src);
+                        active_slice_of.insert(out_val, src);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass E: Segmented row-broadcast elimination for `Concat(axis=0)` of `Expand([1, D] -> [N, D])`
+    // (including nested `Concat` for B=2 CFG). Skips materializing `[S, D]` modulation buffers and
+    // streams `[1, D]` segment parameters directly from L1 cache in fused Modulate & GateResidual.
+    struct SegCand {
+        op_idx: usize,
+        dim: usize,
+        segs: Vec<(usize, ArenaSlice, usize)>, // (src_producer_op, src_slice_1xD, seg_rows)
+        is_concat: bool,
+    }
+    let mut seg_cands: BTreeMap<ValId, SegCand> = BTreeMap::new();
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx) {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else { continue };
+        match &node.op {
+            OpKind::Expand { target_shape: shape }
+                if shape.len() == 2 && ins.len() == 1 && outs.len() == 1 =>
+            {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || direct_inputs.contains(&in_val) {
+                    continue;
+                }
+                let Some(in_d) = graph.value_desc(in_val) else { continue };
+                if in_d.dtype != DType::Bf16
+                    || in_d.shape.len() != 2
+                    || in_d.shape[0] != 1
+                    || in_d.shape[1] != shape[1]
+                    || shape[0] == 0
+                {
+                    continue;
+                }
+                let src_sl = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let src_prod = producer.get(&in_val).copied().unwrap_or(0);
+                seg_cands.insert(
+                    out_val,
+                    SegCand {
+                        op_idx: idx,
+                        dim: shape[1],
+                        segs: vec![(src_prod, src_sl, shape[0])],
+                        is_concat: false,
+                    },
+                );
+            }
+            OpKind::Concat { axis: 0 } if !ins.is_empty() && outs.len() == 1 => {
+                let out_val = outs[0].0;
+                if graph_outputs.contains(&out_val) {
+                    continue;
+                }
+                let Some(out_d) = graph.value_desc(out_val) else { continue };
+                if out_d.dtype != DType::Bf16 || out_d.shape.len() != 2 {
+                    continue;
+                }
+                let dim = out_d.shape[1];
+                let mut flat = Vec::new();
+                let mut all_ok = true;
+                for &(in_val, _) in ins {
+                    let Some(c) = seg_cands.get(&in_val) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if c.dim != dim {
+                        all_ok = false;
+                        break;
+                    }
+                    flat.extend_from_slice(&c.segs);
+                }
+                let total_rows: usize = flat.iter().map(|s| s.2).sum();
+                if all_ok && total_rows == out_d.shape[0] {
+                    seg_cands.insert(
+                        out_val,
+                        SegCand {
+                            op_idx: idx,
+                            dim,
+                            segs: flat,
+                            is_concat: true,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seg_cands.is_empty() {
+        let mut valid_seg: BTreeSet<ValId> = seg_cands
+            .iter()
+            .filter_map(|(&v, c)| c.is_concat.then_some(v))
+            .collect();
+        // Also check base slice non-clobbering up to each candidate's last use.
+        valid_seg.retain(|&v| {
+            let c = &seg_cands[&v];
+            let lu = last_use.get(&v).copied().unwrap_or(c.op_idx);
+            if lu >= end_op {
+                return false;
+            }
+            let all_cons_in_range = consumers
+                .get(&v)
+                .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|&op| in_range(op)));
+            if !all_cons_in_range {
+                return false;
+            }
+            c.segs.iter().all(|&(src_prod, src_sl, _)| {
+                !((src_prod + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src_sl,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                    )
+                })
+            })
+        });
+        // Fixpoint: keep only candidates whose EVERY consumer supports segmented broadcast.
+        loop {
+            let prev_len = valid_seg.len();
+            let snapshot = valid_seg.clone();
+            valid_seg.retain(|&v| {
+                let my_segs = &seg_cands[&v].segs;
+                let Some(cs) = consumers.get(&v) else { return false };
+                cs.iter().all(|&op_c| {
+                    if opt.skip_ops.contains(&op_c) {
+                        return true;
+                    }
+                    let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else { return false };
+                    if opt.fused_mod_quant.contains_key(&op_c) && cn.inputs.len() == 3 {
+                        if cn.inputs[1] != v && cn.inputs[2] != v {
+                            return false;
+                        }
+                        let other = if cn.inputs[1] == v { cn.inputs[2] } else { cn.inputs[1] };
+                        snapshot.contains(&other)
+                            && seg_cands[&other].segs.len() == my_segs.len()
+                            && seg_cands[&other]
+                                .segs
+                                .iter()
+                                .zip(my_segs.iter())
+                                .all(|(a, b)| a.2 == b.2)
+                    } else if matches!(cn.op, OpKind::GateResidual { mode: GateMode::Linear })
+                        && cn.inputs.len() >= 3
+                        && cn.inputs[2] == v
+                        && graph.value_desc(cn.inputs[0]).is_some_and(|d| d.dtype == DType::Bf16)
+                    {
+                        true
+                    } else if matches!(cn.op, OpKind::Concat { axis: 0 })
+                        && c_outs.first().is_some_and(|(ov, _)| snapshot.contains(ov))
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+            if valid_seg.len() == prev_len {
+                break;
+            }
+        }
+        // Commit validated segmented broadcasts & skip their Concat + dead Expand producers.
+        for &v in &valid_seg {
+            let c = &seg_cands[&v];
+            opt.segmented_broadcast.insert(
+                v,
+                c.segs.iter().map(|&(_, sl, rows)| (sl, rows)).collect(),
+            );
+            opt.skip_ops.insert(c.op_idx);
+        }
+        for (&v, c) in &seg_cands {
+            if !c.is_concat
+                && !graph_outputs.contains(&v)
+                && consumers
+                    .get(&v)
+                    .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|op| opt.skip_ops.contains(op)))
+            {
+                opt.skip_ops.insert(c.op_idx);
+            }
+        }
+    }
+
+    opt
 }
 
 /// Bytes of the plan's `ActivationArena` reservation, refusing an arena that outgrows it.
@@ -4488,8 +5753,51 @@ impl ExecBackend for LiveExecBackend {
             ) {
                 Ok(buf) => {
                     if !bytes.is_empty() {
-                        buf.upload_sync(bytes, cuda.compute_stream())
-                            .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                        const IMPORT_STAGING_CAP: usize = 64 * 1024;
+                        let mut uploaded_async = false;
+                        if bytes.len() <= 4096 {
+                            let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+                            if state.import_staging.is_none()
+                                && let Ok(pinned) = PinnedHostBuf::alloc_zeroed(
+                                    cuda.driver_arc(),
+                                    IMPORT_STAGING_CAP,
+                                )
+                            {
+                                state.import_staging = Some(pinned);
+                            }
+                            if state
+                                .import_staging
+                                .as_ref()
+                                .is_some_and(|p| state.import_staging_cursor + bytes.len() > p.len())
+                                && cuda.sync_compute_stream().is_ok()
+                            {
+                                state.import_staging_cursor = 0;
+                            }
+                            let cursor = state.import_staging_cursor;
+                            if let Some(pinned) = state.import_staging.as_mut()
+                                && cursor.saturating_add(bytes.len()) <= pinned.len()
+                            {
+                                pinned.as_mut_slice()[cursor..cursor + bytes.len()]
+                                    .copy_from_slice(bytes);
+                                buf.upload_at_from_pinned_async(
+                                    0,
+                                    pinned,
+                                    cursor,
+                                    bytes.len(),
+                                    cuda.compute_stream(),
+                                )
+                                .map_err(|e| {
+                                    map_strassen_err("import_tensor_h2d_async", declared, e)
+                                })?;
+                                state.import_staging_cursor =
+                                    cursor.saturating_add(bytes.len()).next_multiple_of(16);
+                                uploaded_async = true;
+                            }
+                        }
+                        if !uploaded_async {
+                            buf.upload_sync(bytes, cuda.compute_stream())
+                                .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                        }
                     }
                     let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
                     self.stats.total_device_allocations =
@@ -4654,6 +5962,9 @@ impl LiveExecBackend {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             if let Some(state) = self.cuda_state.as_mut() {
+                state.import_staging_cursor = 0;
+            }
+            if let Some(state) = self.cuda_state.as_mut() {
                 retire_graphs(&self.engine, state, true);
                 state.prepared_exec_generation =
                     state.prepared_exec_generation.wrapping_add(1).max(1);
@@ -4663,6 +5974,7 @@ impl LiveExecBackend {
                 state.prepared_outputs.clear();
                 state.alloc_witness = None;
                 state.arena = None;
+                state.quant_act_scratch = None;
                 if clear_pinned {
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
@@ -5762,6 +7074,58 @@ impl LiveExecBackend {
             }
         }
 
+        // 2b. Dedicated non-arena quantized-activation scratch under FullResident so INT8/FP8
+        //     activation quantize reuse and fused AdaLN->INT8 never suffer arena overlap misses.
+        let required_quant_scratch: usize = if plan.residency_mode == ResidencyMode::FullResident {
+            let mut max_need: u64 = 0;
+            for op in &plan.schedule {
+                if let ScheduleOp::ComputeNode {
+                    node_id,
+                    kernel_id,
+                    ..
+                } = op
+                    && matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma")
+                    && let Some(node) = graph.node(*node_id)
+                    && let OpKind::Linear { in_features, .. } = &node.op
+                    && let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+                    && let Ok(numel) = in_desc.numel()
+                    && let Some((_, need)) =
+                        act_quant_layout(numel / (*in_features).max(1), *in_features)
+                {
+                    max_need = max_need.max(need);
+                }
+            }
+            usize::try_from(max_need).unwrap_or(0)
+        } else {
+            0
+        };
+        let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
+        let need_quant_realloc = if plan.residency_mode != ResidencyMode::FullResident {
+            cur_quant_scratch > 0
+        } else {
+            cur_quant_scratch < required_quant_scratch
+        };
+        if need_quant_realloc {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_quant_scratch_sync", 0, e))?;
+            retire_graphs(&self.engine, state, true);
+            exec_layout_changed = true;
+            self.stats.captured_graph_count = 0;
+            state.quant_act_scratch = None;
+            if required_quant_scratch > 0 {
+                if let Ok(buf) = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&driver),
+                    device,
+                    required_quant_scratch,
+                    compute_stream,
+                ) {
+                    state.quant_act_scratch = Some(buf);
+                    self.stats.total_device_allocations =
+                        self.stats.total_device_allocations.saturating_add(1);
+                }
+            }
+        }
+
         // 3. Stage missing pinned weights one at a time through PinnedDmaRing (<= 128 MiB host
         //    RAM, #5375, #5379 cancellation, atomic publish).
         let missing_keys: Vec<(WeightKey, u64)> = required_pinned
@@ -6317,15 +7681,57 @@ impl LiveExecBackend {
                     .map_err(|e| map_strassen_err(&node.name, 0, e));
                 }
                 if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4") {
-                    let ws = match workspace_slice {
-                        Some(s) => Some((ptr_of(s)?, s.len)),
-                        None => None,
+                    let x_val = input_slices[0].0;
+                    let out_len = output_slices[0].1.len;
+                    let cached_hit = if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma") {
+                        let is_int8 = kernel_id == "gemm_int8_mma";
+                        state.cached_quant_act.filter(|c| {
+                            c.is_int8 == is_int8
+                                && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
+                                && c.m == rows
+                                && c.k == *in_features
+                                && !ranges_overlap(out_ptr, out_len, c.ws_ptr, c.ws_need)
+                        })
+                    } else {
+                        None
+                    };
+                    let scratch_ws = if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma") {
+                        act_quant_layout(rows, *in_features).and_then(|(_, need)| {
+                            state
+                                .quant_act_scratch
+                                .as_ref()
+                                .filter(|b| b.bytes() as u64 >= need)
+                                .map(|b| (b.ptr(), b.bytes() as u64))
+                        })
+                    } else {
+                        None
+                    };
+                    let (ws, skip_quantize) = match cached_hit {
+                        Some(c) => (Some((c.ws_ptr, c.ws_need)), true),
+                        None => (
+                            match scratch_ws {
+                                Some(s) => Some(s),
+                                None => match workspace_slice {
+                                    Some(s) => Some((ptr_of(s)?, s.len)),
+                                    None => None,
+                                },
+                            },
+                            false,
+                        ),
                     };
                     let is_fp8 = kernel_id == "gemm_fp8_tma";
                     let x_end = x_ptr.saturating_add(input_slices[0].1.len);
                     let out_end = out_ptr.saturating_add(output_slices[0].1.len);
-                    let mut prequantized: Option<(CuDevicePtr, CuDevicePtr)> = None;
-                    if kernel_id != "gemm_nvfp4"
+                    let mut prequantized: Option<(CuDevicePtr, CuDevicePtr)> = if skip_quantize {
+                        cached_hit.and_then(|c| {
+                            act_quant_layout(rows, *in_features)
+                                .map(|(scales_at, _)| (c.ws_ptr, c.ws_ptr + scales_at))
+                        })
+                    } else {
+                        None
+                    };
+                    if prequantized.is_none()
+                        && kernel_id != "gemm_nvfp4"
                         && let Ok(mut guard) = state.last_act_quant.lock()
                         && let Some(cached) = *guard
                     {
@@ -6344,7 +7750,8 @@ impl LiveExecBackend {
                         }
                     }
                     let mut active_prologue: Option<PendingActPrologue> = None;
-                    if kernel_id != "gemm_nvfp4"
+                    if prequantized.is_none()
+                        && kernel_id != "gemm_nvfp4"
                         && let Ok(mut guard) = state.pending_act_prologue.lock()
                         && let Some(mut pend) = *guard
                     {
@@ -7084,22 +8491,38 @@ impl LiveExecBackend {
                                 )
                             },
                         ),
-                        "flash_attention_bf16" => run_batches_impl(
-                            padded_multi_batch,
-                            b,
-                            q_p,
-                            k_p,
-                            v_p,
-                            o_p,
-                            q_b_bytes,
-                            kv_b_bytes,
-                            |qp, kp, vp, op, bi| {
-                                cuda.ops().flash_sdpa_bf16(
-                                    qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs, qs,
-                                    scale, stream,
-                                )
-                            },
-                        ),
+                        "flash_attention_bf16" => {
+                            let use_fp16acc = matches!(
+                                self.engine.arch(),
+                                crate::kernels::SmArch::Sm86
+                                    | crate::kernels::SmArch::Sm89
+                                    | crate::kernels::SmArch::Sm120
+                                    | crate::kernels::SmArch::Sm121
+                            ) && cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                            run_batches_impl(
+                                padded_multi_batch,
+                                b,
+                                q_p,
+                                k_p,
+                                v_p,
+                                o_p,
+                                q_b_bytes,
+                                kv_b_bytes,
+                                |qp, kp, vp, op, bi| {
+                                    if use_fp16acc {
+                                        cuda.ops().flash_sdpa_bf16_fp16acc(
+                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
+                                            qs, scale, stream,
+                                        )
+                                    } else {
+                                        cuda.ops().flash_sdpa_bf16(
+                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
+                                            qs, scale, stream,
+                                        )
+                                    }
+                                },
+                            )
+                        }
                         "attention_int8_mma" => {
                             let (wp, wl) = ws_arg.ok_or_else(|| {
                                 Error::Config("attention_int8_mma requires workspace slice".into())
@@ -7211,45 +8634,40 @@ impl LiveExecBackend {
                                     "single_head_sdpa_tiled workspace {ws_len} B < needed {need} B"
                                 )));
                             }
-                            let q_f32 = ws_base;
-                            let k_f32 = q_f32 + q_f32_bytes as u64;
-                            let scores_f32 = k_f32 + k_f32_bytes as u64;
+                            let scores_f32 = ws_base + (q_f32_bytes + k_f32_bytes) as u64;
                             let probs_low = scores_f32 + scores_f32_bytes as u64;
                             for bi in 0..b_sz {
                                 let qb_ptr = q_p + (bi * q_stride_s * hd * eb) as u64;
                                 let kb_ptr = k_p + (bi * k_stride_s * hd * eb) as u64;
                                 let vb_ptr = v_p + (bi * k_stride_s * hd * eb) as u64;
                                 let ob_ptr = o_p + (bi * q_stride_s * hd * eb) as u64;
-                                cuda.ops().cast_dtype(
-                                    kb_ptr,
-                                    k_f32,
-                                    (sk_u * hd) as i64,
-                                    src_code,
-                                    0,
-                                    stream,
-                                )?;
                                 for q0 in (0..sq_u).step_by(bq) {
                                     let tile_q = (sq_u - q0).min(bq);
                                     let qt_ptr = qb_ptr + (q0 * hd * eb) as u64;
                                     let ot_ptr = ob_ptr + (q0 * hd * eb) as u64;
-                                    cuda.ops().cast_dtype(
-                                        qt_ptr,
-                                        q_f32,
-                                        (tile_q * hd) as i64,
-                                        src_code,
-                                        0,
-                                        stream,
-                                    )?;
-                                    cuda.cublas().linear_f32(
-                                        q_f32,
-                                        k_f32,
-                                        scores_f32,
-                                        tile_q,
-                                        sk_u,
-                                        hd,
-                                        cuda.cublas_workspace(),
-                                        stream,
-                                    )?;
+                                    match q_desc.dtype {
+                                        DType::Bf16 => cuda.cublas().linear_bf16_to_f32(
+                                            qt_ptr,
+                                            kb_ptr,
+                                            scores_f32,
+                                            tile_q,
+                                            sk_u,
+                                            hd,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        DType::Fp16 => cuda.cublas().linear_fp16_to_f32(
+                                            qt_ptr,
+                                            kb_ptr,
+                                            scores_f32,
+                                            tile_q,
+                                            sk_u,
+                                            hd,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        _ => unreachable!(),
+                                    }
                                     cuda.ops().scale_f32_inplace(
                                         scores_f32,
                                         scale,
@@ -8106,10 +9524,14 @@ impl LiveExecBackend {
                 let qw_ptr = resolve_cuda_weight_ptr(state, q_weight, weight_slot)?;
                 let kw_ptr = resolve_cuda_weight_ptr(state, k_weight, weight_slot)?;
 
-                cuda.dtod_async(q_out, q_ptr, input_slices[0].1.len as usize)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                cuda.dtod_async(k_out, k_ptr, input_slices[1].1.len as usize)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if q_out != q_ptr {
+                    cuda.dtod_async(q_out, q_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                if k_out != k_ptr {
+                    cuda.dtod_async(k_out, k_ptr, input_slices[1].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
 
                 let q_stride = (*heads * *head_dim) as i64;
                 let k_stride = (*kv_heads * *head_dim) as i64;
@@ -9436,6 +10858,9 @@ impl LiveExecBackend {
             OpKind::Reshape { .. } => {
                 let src_ptr = ptr_of(&input_slices[0].1)?;
                 let dst_ptr = ptr_of(&output_slices[0].1)?;
+                if dst_ptr == src_ptr {
+                    return Ok(());
+                }
                 cuda.dtod_async(dst_ptr, src_ptr, input_slices[0].1.len as usize)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
             }

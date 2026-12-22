@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -329,21 +330,21 @@ pub struct Tokenizer {
     normalizer: Option<NormalizerStep>,
     pre_tokenizer: PreTokenizerStep,
     decoder_mode: DecoderMode,
-    vocab: HashMap<String, u32>,
-    id_to_token: HashMap<u32, String>,
+    vocab: Arc<HashMap<String, u32>>,
+    id_to_token: Arc<HashMap<u32, String>>,
     /// Interned BPE symbol table so `apply_bpe` runs in `O(N log N)` with zero String cloning.
-    bpe_sym_to_id: HashMap<String, u32>,
-    bpe_id_to_sym: Vec<String>,
+    bpe_sym_to_id: Arc<HashMap<String, u32>>,
+    bpe_id_to_sym: Arc<Vec<String>>,
     /// Interned merge rules: `(left_sym_id, right_sym_id) -> (rank, merged_sym_id)`.
-    bpe_merges: HashMap<(u32, u32), (usize, u32)>,
-    unigram: Option<UnigramModel>,
+    bpe_merges: Arc<HashMap<(u32, u32), (usize, u32)>>,
+    unigram: Option<Arc<UnigramModel>>,
     /// Added tokens matched against raw text BEFORE normalization (`special || !normalized`).
-    added_raw: Vec<AddedToken>,
+    added_raw: Arc<Vec<AddedToken>>,
     /// Added tokens matched against normalized text AFTER normalization (`!special && normalized`).
-    added_normalized: Vec<AddedToken>,
+    added_normalized: Arc<Vec<AddedToken>>,
     /// All added token IDs (bypass byte-level/metaspace decoding to preserve verbatim content).
-    added_token_ids: HashSet<u32>,
-    special_token_ids: HashSet<u32>,
+    added_token_ids: Arc<HashSet<u32>>,
+    special_token_ids: Arc<HashSet<u32>>,
     special: SpecialTokens,
     continuing_subword_prefix: String,
     end_of_word_suffix: Option<String>,
@@ -352,7 +353,7 @@ pub struct Tokenizer {
     default_max_length: Option<usize>,
     chat_template: Option<String>,
     byte_encoder: [char; 256],
-    byte_decoder: HashMap<char, u8>,
+    byte_decoder: Arc<HashMap<char, u8>>,
 }
 
 impl Tokenizer {
@@ -446,7 +447,7 @@ impl Tokenizer {
                 && let Some(&id) = self.vocab.get(&tok_str)
             {
                 *slot = Some((tok_str, id));
-                self.special_token_ids.insert(id);
+                Arc::make_mut(&mut self.special_token_ids).insert(id);
             }
         }
 
@@ -460,7 +461,7 @@ impl Tokenizer {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if is_special && self.id_to_token.get(&id).map(String::as_str) == Some(content) {
-                        self.special_token_ids.insert(id);
+                        Arc::make_mut(&mut self.special_token_ids).insert(id);
                     }
                 }
             }
@@ -869,16 +870,16 @@ impl Tokenizer {
             normalizer,
             pre_tokenizer,
             decoder_mode,
-            vocab,
-            id_to_token,
-            bpe_sym_to_id,
-            bpe_id_to_sym,
-            bpe_merges,
-            unigram,
-            added_raw,
-            added_normalized,
-            added_token_ids,
-            special_token_ids,
+            vocab: Arc::new(vocab),
+            id_to_token: Arc::new(id_to_token),
+            bpe_sym_to_id: Arc::new(bpe_sym_to_id),
+            bpe_id_to_sym: Arc::new(bpe_id_to_sym),
+            bpe_merges: Arc::new(bpe_merges),
+            unigram: unigram.map(Arc::new),
+            added_raw: Arc::new(added_raw),
+            added_normalized: Arc::new(added_normalized),
+            added_token_ids: Arc::new(added_token_ids),
+            special_token_ids: Arc::new(special_token_ids),
             special,
             continuing_subword_prefix,
             end_of_word_suffix,
@@ -887,7 +888,7 @@ impl Tokenizer {
             default_max_length,
             chat_template: None,
             byte_encoder,
-            byte_decoder,
+            byte_decoder: Arc::new(byte_decoder),
         })
     }
 
@@ -1193,16 +1194,16 @@ impl Tokenizer {
             normalizer,
             pre_tokenizer,
             decoder_mode,
-            vocab,
-            id_to_token,
-            bpe_sym_to_id,
-            bpe_id_to_sym,
-            bpe_merges,
-            unigram,
-            added_raw,
-            added_normalized: Vec::new(),
-            added_token_ids,
-            special_token_ids,
+            vocab: Arc::new(vocab),
+            id_to_token: Arc::new(id_to_token),
+            bpe_sym_to_id: Arc::new(bpe_sym_to_id),
+            bpe_id_to_sym: Arc::new(bpe_id_to_sym),
+            bpe_merges: Arc::new(bpe_merges),
+            unigram: unigram.map(Arc::new),
+            added_raw: Arc::new(added_raw),
+            added_normalized: Arc::new(Vec::new()),
+            added_token_ids: Arc::new(added_token_ids),
+            special_token_ids: Arc::new(special_token_ids),
             special,
             continuing_subword_prefix: String::new(),
             end_of_word_suffix: None,
@@ -1211,7 +1212,7 @@ impl Tokenizer {
             default_max_length: None,
             chat_template: meta.chat_template.clone(),
             byte_encoder,
-            byte_decoder,
+            byte_decoder: Arc::new(byte_decoder),
         })
     }
 
@@ -1243,16 +1244,16 @@ impl Tokenizer {
             normalizer: None,
             pre_tokenizer: PreTokenizerStep::WhitespaceSplit,
             decoder_mode: DecoderMode::Plain,
-            vocab,
-            id_to_token,
-            bpe_sym_to_id: HashMap::new(),
-            bpe_id_to_sym: Vec::new(),
-            bpe_merges: HashMap::new(),
+            vocab: Arc::new(vocab),
+            id_to_token: Arc::new(id_to_token),
+            bpe_sym_to_id: Arc::new(HashMap::new()),
+            bpe_id_to_sym: Arc::new(Vec::new()),
+            bpe_merges: Arc::new(HashMap::new()),
             unigram: None,
-            added_raw: Vec::new(),
-            added_normalized: Vec::new(),
-            added_token_ids: HashSet::new(),
-            special_token_ids,
+            added_raw: Arc::new(Vec::new()),
+            added_normalized: Arc::new(Vec::new()),
+            added_token_ids: Arc::new(HashSet::new()),
+            special_token_ids: Arc::new(special_token_ids),
             special,
             continuing_subword_prefix: String::new(),
             end_of_word_suffix: None,
@@ -1261,7 +1262,7 @@ impl Tokenizer {
             default_max_length: None,
             chat_template: None,
             byte_encoder,
-            byte_decoder,
+            byte_decoder: Arc::new(byte_decoder),
         }
     }
 
@@ -4079,7 +4080,7 @@ mod tests {
             "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
             "model": {
                 "type": "BPE",
-                "vocab": qwen_tok.vocab,
+                "vocab": &*qwen_tok.vocab,
                 "merges": [
                     ["1", "9"], ["19", "2"], ["192", "0"],
                     ["H", "e"], ["He", "l"], ["Hel", "l"], ["Hell", "o"], ["\"", "Hello"],
