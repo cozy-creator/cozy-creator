@@ -302,21 +302,16 @@ impl NativeDiscovery {
 
     /// Select the native Rust executor binary for a resolved [`NativeFamily`] (`#4734`).
     ///
-    /// Unimplemented LLM packages (`qwen4`, `qwen3.6`, `gemma4`) are refused with
-    /// `llm_unavailable` before any download or GPU work; native `strassen-llm` packages
-    /// (`qwen3.5`, `qwen3`) route onto the embedded `cozy __cozy_runtime` worker (`cr-445`).
+    /// LLM packages are refused with `llm_unavailable` before any download or GPU work.
     pub(crate) fn select_family(
         &self,
         package: &str,
         family: NativeFamily,
     ) -> Result<NativeExecutor, NativeRefusal> {
-        family
-            .runtime()
-            .servable(package, None)
-            .map_err(|why| NativeRefusal {
-                code: api::error::LlmUnavailable::CODE,
-                detail: why.to_string(),
-            })?;
+        family.runtime().servable().map_err(|why| NativeRefusal {
+            code: api::error::LlmUnavailable::CODE,
+            detail: why.to_string(),
+        })?;
         match self.runtime_bin.clone()? {
             Some(resolved) => Ok(resolved.into_strassen_executor()),
             None => Err(missing_embedded_runtime_refusal(
@@ -673,9 +668,6 @@ mod tests {
         let anima_manifest = api::builtins::find("_/anima").unwrap().interface_value();
         let ltx_manifest = api::builtins::find("_/ltx-2.5").unwrap().interface_value();
         let qwen3_manifest = api::builtins::find("_/qwen3").unwrap().interface_value();
-        let qwen35_manifest = api::builtins::find("_/qwen3.5").unwrap().interface_value();
-        let qwen36_manifest = api::builtins::find("_/qwen3.6").unwrap().interface_value();
-        let qwen4_manifest = api::builtins::find("_/qwen4").unwrap().interface_value();
         let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
         let future_cozy = serde_json::json!({
             "format": "cozy.package/1",
@@ -683,9 +675,7 @@ mod tests {
             "cozy": ">=99.0.0"
         });
 
-        // 1. Unified multi-call `cozy` routes Strassen + native strassen-llm (`qwen3.5`, `qwen3`)
-        //    packages onto `cozy __cozy_runtime`; unimplemented LLM packages (`qwen4`, `qwen3.6`)
-        //    refuse early with `llm_unavailable`.
+        // 1. Unified multi-call `cozy` routes by manifest `family`; LLM packages refuse early.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
         };
@@ -702,19 +692,7 @@ mod tests {
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select_for_manifest("_/qwen3.5", &qwen35_manifest).unwrap(),
-            NativeExecutor::StrassenMultiCall(cozy.clone())
-        );
-        assert_eq!(
-            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap(),
-            NativeExecutor::StrassenMultiCall(cozy.clone())
-        );
-        assert_eq!(
-            unified.select_for_manifest("_/qwen3.6", &qwen36_manifest).unwrap_err().code,
-            api::error::LlmUnavailable::CODE
-        );
-        assert_eq!(
-            unified.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
+            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
             api::error::LlmUnavailable::CODE
         );
         assert_eq!(
@@ -737,11 +715,7 @@ mod tests {
             "native_executor_missing"
         );
         assert_eq!(
-            missing.select_for_manifest("_/qwen3.5", &qwen35_manifest).unwrap_err().code,
-            "native_executor_missing"
-        );
-        assert_eq!(
-            missing.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
+            missing.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
             api::error::LlmUnavailable::CODE
         );
     }

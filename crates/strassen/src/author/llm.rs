@@ -35,6 +35,7 @@ use crate::author::facade::{
     HandleRecord, Request, RequestHost, SharedHost, Tensor, lineage_for_host_tensor,
     lineage_for_llm_encoded,
 };
+use crate::exec::ExecError;
 use crate::author::host_tensor::HostTensor;
 use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
 use crate::author::needs::SlotConfig;
@@ -161,10 +162,72 @@ impl PartialEq for Lm {
 impl Eq for Lm {}
 
 impl Lm {
+    /// Full implementation identity hashing `forward`, `media` (`layout` + `encode`), and `draft`
+    /// (`run` + `mode`) so two declarations sharing text forward math with different vision towers
+    /// or draft heads never collide (`cr-445` / Codex P2).
     #[inline]
     pub(crate) fn semantic_id(&self) -> usize {
-        self.forward as usize
+        let mut h = Sha256::new();
+        h.update(b"strassen.llm.semantic_id/2:");
+        h.update(&(self.forward as usize as u64).to_le_bytes());
+        match self.media {
+            Some(m) => {
+                h.update(&[1]);
+                h.update(&(m.layout as usize as u64).to_le_bytes());
+                h.update(&(m.encode as usize as u64).to_le_bytes());
+            }
+            None => h.update(&[0]),
+        }
+        match self.draft {
+            Some(d) => {
+                h.update(&[1]);
+                h.update(&(d.run as usize as u64).to_le_bytes());
+                let mode_tag: u8 = match d.mode {
+                    DraftMode::ShiftedOwnKv => 1,
+                };
+                h.update(&[mode_tag]);
+            }
+            None => h.update(&[0]),
+        }
+        let d = h.finish();
+        u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) as usize
     }
+}
+
+/// Single authoritative 4-plane M-RoPE packer (`[T, H, W, T]`) shared across full prefill,
+/// incremental `Tokens::push` / `Tokens::extend` / `push_generated_id`, fast CUDA-Graph decode,
+/// lockstep decode, and speculative verify/rollback so plane 4 is 100% consistent across every
+/// stage (aligning with `#5418` and HF Qwen3-VL / Qwen3.5).
+#[inline]
+fn pack_mrope_planes(t: &[i32], h: &[i32], w: &[i32]) -> Vec<i32> {
+    let n = t.len();
+    let mut flat = Vec::with_capacity(4 * n);
+    flat.extend_from_slice(t);
+    flat.extend_from_slice(h);
+    flat.extend_from_slice(w);
+    flat.extend_from_slice(t);
+    flat
+}
+
+#[inline]
+fn pack_mrope_1d_slice(pos_1d: &[i32]) -> Vec<i32> {
+    let n = pos_1d.len();
+    let mut flat = Vec::with_capacity(4 * n);
+    for _ in 0..4 {
+        flat.extend_from_slice(pos_1d);
+    }
+    flat
+}
+
+#[inline]
+fn pack_mrope_1tok_bytes(pos: i32) -> [u8; 16] {
+    let p = pos.to_le_bytes();
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&p);
+    out[4..8].copy_from_slice(&p);
+    out[8..12].copy_from_slice(&p);
+    out[12..16].copy_from_slice(&p);
+    out
 }
 
 /// Output of [`ForwardFn`] / [`DraftFn`].
@@ -994,7 +1057,14 @@ impl<'g> Kv<'g> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Media {
     Image(Image),
-    Video { video: Video, fps: f32 },
+    Video {
+        video: Video,
+        /// Target conditioning sampling rate in frames per second (separate from source `video.fps()`).
+        fps: f32,
+        /// Optional explicit per-frame source timestamps in seconds (`len == video.frame_count()`
+        /// when present; empty falls back to `video.frame_times_secs()` or uniform `i / video.fps()`).
+        frame_times: Vec<f64>,
+    },
     Audio(Audio),
 }
 
@@ -1002,15 +1072,25 @@ impl Media {
     /// Stable content digest for reference lineage and conditioning/prefix cache keys.
     ///
     /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds `fps`
-    /// into video digests so changing video sampling FPS invalidates cached conditioning/KV.
+    /// and any explicit `frame_times` into video digests so changing video timing invalidates
+    /// cached conditioning/KV.
     pub fn content_digest(&self) -> [u8; 32] {
         match self {
             Self::Image(img) => img.content_digest(),
-            Self::Video { video, fps } => {
+            Self::Video {
+                video,
+                fps,
+                frame_times,
+            } => {
                 let mut h = Sha256::new();
-                h.update(b"strassen.media.video/1:");
+                h.update(b"strassen.media.video/2:");
                 h.update(&video.content_digest());
                 h.update(&fps.to_bits().to_le_bytes());
+                h.update(&(frame_times.len() as u64).to_le_bytes());
+                for &t in frame_times {
+                    let norm = if t == 0.0 { 0.0_f64 } else { t };
+                    h.update(&norm.to_bits().to_le_bytes());
+                }
                 h.finish()
             }
             Self::Audio(audio) => audio.content_digest(),
@@ -1275,10 +1355,8 @@ impl Tokens {
             for ax in 0..4 {
                 rebuilt[ax * new_len..ax * new_len + old_len]
                     .copy_from_slice(&mr[ax * old_len..(ax + 1) * old_len]);
-                if ax < 3 {
-                    for (offset, _) in ids.iter().enumerate() {
-                        rebuilt[ax * new_len + old_len + offset] = next_pos + offset as i32;
-                    }
+                for (offset, _) in ids.iter().enumerate() {
+                    rebuilt[ax * new_len + old_len + offset] = next_pos + offset as i32;
                 }
             }
             *mr = rebuilt;
@@ -1337,7 +1415,7 @@ impl Tokens {
             let new_len = self.ids.len();
             let other_len = other.ids.len();
             let mut rebuilt = vec![0i32; 4 * new_len];
-            for ax in 0..3 {
+            for ax in 0..4 {
                 if let Some(ref mr) = self.mrope_positions {
                     rebuilt[ax * new_len..ax * new_len + base_idx]
                         .copy_from_slice(&mr[ax * base_idx..(ax + 1) * base_idx]);
@@ -1377,9 +1455,7 @@ impl Tokens {
             for ax in 0..4 {
                 rebuilt[ax * new_len..ax * new_len + old_len]
                     .copy_from_slice(&mr[ax * old_len..(ax + 1) * old_len]);
-                if ax < 3 {
-                    rebuilt[ax * new_len + old_len] = next_pos;
-                }
+                rebuilt[ax * new_len + old_len] = next_pos;
             }
             *mr = rebuilt;
         }
@@ -3101,13 +3177,7 @@ pub(crate) fn render_chat_template(
 
     sync_text_mrope(&positions, &mut mrope_t, &mut mrope_h, &mut mrope_w);
     let mrope_positions = if !media_spans.is_empty() {
-        let n = ids.len();
-        let mut flat = Vec::with_capacity(4 * n);
-        flat.extend_from_slice(&mrope_t);
-        flat.extend_from_slice(&mrope_h);
-        flat.extend_from_slice(&mrope_w);
-        flat.resize(4 * n, 0);
-        Some(flat)
+        Some(pack_mrope_planes(&mrope_t, &mrope_h, &mrope_w))
     } else {
         None
     };
@@ -3144,9 +3214,18 @@ fn media_to_info(media: &Media) -> MediaInfo {
             sample_rate: 0,
             channels: 3,
         },
-        Media::Video { video, fps } => {
+        Media::Video {
+            video,
+            fps,
+            frame_times,
+        } => {
             let source_fps = video.fps().as_f64() as f32;
             let requested_sample_fps = (*fps > 0.0 && fps.is_finite()).then_some(*fps);
+            let effective_times = if !frame_times.is_empty() {
+                frame_times.clone()
+            } else {
+                video.frame_times_secs()
+            };
             MediaInfo {
                 kind: MediaKind::Video,
                 width: video.width(),
@@ -3158,7 +3237,7 @@ fn media_to_info(media: &Media) -> MediaInfo {
                     *fps
                 },
                 sample_fps: requested_sample_fps,
-                frame_times: video.frame_times_secs(),
+                frame_times: effective_times,
                 samples: 0,
                 sample_rate: 0,
                 channels: 3,
@@ -3254,11 +3333,12 @@ fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> Aut
             Ok(())
         }
         Grammar::JsonSchema(schema_str) => {
-            let _: serde_json::Value =
+            let schema: serde_json::Value =
                 serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
                     op: "Grammar::JsonSchema".into(),
                     detail: format!("invalid JSON schema: {e}"),
                 })?;
+            validate_json_schema_supported(&schema, "$")?;
             Ok(())
         }
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
@@ -3354,6 +3434,145 @@ fn apply_grammar_mask(
     }
 }
 
+/// Validate upfront BEFORE prefill that a JSON schema uses ONLY the exact constraint subset
+/// enforced consistently by `validate_json_schema_value` (Codex review #3). Any unsupported
+/// keyword (`$ref`, `$defs`, `oneOf`, `anyOf`, `allOf`, `not`, `pattern`, `format`, `multipleOf`,
+/// `uniqueItems`, etc.) is refused loudly with `AuthorError::Unsupported` before any GPU work.
+fn validate_json_schema_supported(schema: &serde_json::Value, path: &str) -> AuthorResult<()> {
+    let obj = schema.as_object().ok_or_else(|| AuthorError::InvalidOp {
+        op: "Grammar::JsonSchema".into(),
+        detail: format!("JSON schema at '{path}' must be an object"),
+    })?;
+    const SUPPORTED_KEYS: &[&str] = &[
+        "type",
+        "enum",
+        "const",
+        "properties",
+        "required",
+        "additionalProperties",
+        "minProperties",
+        "maxProperties",
+        "items",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        // Inert documentation/annotation metadata keys:
+        "$schema",
+        "$id",
+        "title",
+        "description",
+        "default",
+        "examples",
+    ];
+    for (k, v) in obj {
+        if !SUPPORTED_KEYS.contains(&k.as_str()) {
+            return Err(AuthorError::Unsupported {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!(
+                    "unsupported JSON schema keyword '{k}' at '{path}'; refusing before generation"
+                ),
+            });
+        }
+        match k.as_str() {
+            "type" => {
+                let valid_ty = |s: &str| {
+                    matches!(
+                        s,
+                        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+                    )
+                };
+                let ok = match v {
+                    serde_json::Value::String(s) => valid_ty(s),
+                    serde_json::Value::Array(arr) if !arr.is_empty() => {
+                        arr.iter().all(|x| x.as_str().is_some_and(valid_ty))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Grammar::JsonSchema".into(),
+                        detail: format!("invalid 'type' constraint at '{path}'"),
+                    });
+                }
+            }
+            "properties" => {
+                let props = v.as_object().ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Grammar::JsonSchema".into(),
+                    detail: format!("'properties' at '{path}' must be an object"),
+                })?;
+                for (pk, pv) in props {
+                    validate_json_schema_supported(pv, &format!("{path}.properties.{pk}"))?;
+                }
+            }
+            "additionalProperties" => {
+                if !v.is_boolean() {
+                    validate_json_schema_supported(v, &format!("{path}.additionalProperties"))?;
+                }
+            }
+            "items" => {
+                validate_json_schema_supported(v, &format!("{path}.items"))?;
+            }
+            "required" => {
+                let req = v.as_array().ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Grammar::JsonSchema".into(),
+                    detail: format!("'required' at '{path}' must be an array of strings"),
+                })?;
+                if !req.iter().all(serde_json::Value::is_string) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Grammar::JsonSchema".into(),
+                        detail: format!("'required' at '{path}' entries must be strings"),
+                    });
+                }
+            }
+            "enum" => {
+                if v.as_array().is_none_or(Vec::is_empty) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Grammar::JsonSchema".into(),
+                        detail: format!("'enum' at '{path}' must be a non-empty array"),
+                    });
+                }
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                if v.as_f64().is_none_or(|f| !f.is_finite()) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Grammar::JsonSchema".into(),
+                        detail: format!("'{k}' at '{path}' must be a finite number"),
+                    });
+                }
+            }
+            "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
+            | "maxProperties" => {
+                if v.as_u64().is_none() {
+                    return Err(AuthorError::InvalidOp {
+                        op: "Grammar::JsonSchema".into(),
+                        detail: format!("'{k}' at '{path}' must be a non-negative integer"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn json_value_matches_type(value: &serde_json::Value, expected_type: &str) -> bool {
+    match expected_type {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
 fn validate_json_schema_value(
     value: &serde_json::Value,
     schema: &serde_json::Value,
@@ -3362,25 +3581,29 @@ fn validate_json_schema_value(
     let Some(obj) = schema.as_object() else {
         return Ok(());
     };
-    if let Some(expected_type) = obj.get("type").and_then(serde_json::Value::as_str) {
-        let ok = match expected_type {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "number" => value.is_number(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            _ => true,
+    if let Some(ty_val) = obj.get("type") {
+        let ok = match ty_val {
+            serde_json::Value::String(expected) => json_value_matches_type(value, expected),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|expected| json_value_matches_type(value, expected)),
+            _ => false,
         };
         if !ok {
             return Err(AuthorError::InvalidOp {
                 op: "Grammar::JsonSchema".into(),
-                detail: format!(
-                    "JSON value at '{path}' does not match schema type '{expected_type}'"
-                ),
+                detail: format!("JSON value at '{path}' does not match schema type {ty_val}"),
             });
         }
+    }
+    if let Some(const_val) = obj.get("const")
+        && value != const_val
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "Grammar::JsonSchema".into(),
+            detail: format!("JSON value at '{path}' does not equal schema const"),
+        });
     }
     if let Some(enum_vals) = obj.get("enum").and_then(serde_json::Value::as_array)
         && !enum_vals.iter().any(|e| e == value)
@@ -3390,7 +3613,105 @@ fn validate_json_schema_value(
             detail: format!("JSON value at '{path}' not in schema enum"),
         });
     }
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count() as u64;
+        if let Some(min_l) = obj.get("minLength").and_then(serde_json::Value::as_u64)
+            && char_len < min_l
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON string at '{path}' length {char_len} < minLength {min_l}"),
+            });
+        }
+        if let Some(max_l) = obj.get("maxLength").and_then(serde_json::Value::as_u64)
+            && char_len > max_l
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON string at '{path}' length {char_len} > maxLength {max_l}"),
+            });
+        }
+    }
+    if let Some(num) = value.as_f64() {
+        if let Some(min_v) = obj.get("minimum").and_then(serde_json::Value::as_f64)
+            && num < min_v
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON number at '{path}' ({num}) < minimum {min_v}"),
+            });
+        }
+        if let Some(max_v) = obj.get("maximum").and_then(serde_json::Value::as_f64)
+            && num > max_v
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON number at '{path}' ({num}) > maximum {max_v}"),
+            });
+        }
+        if let Some(emin) = obj
+            .get("exclusiveMinimum")
+            .and_then(serde_json::Value::as_f64)
+            && num <= emin
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON number at '{path}' ({num}) <= exclusiveMinimum {emin}"),
+            });
+        }
+        if let Some(emax) = obj
+            .get("exclusiveMaximum")
+            .and_then(serde_json::Value::as_f64)
+            && num >= emax
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON number at '{path}' ({num}) >= exclusiveMaximum {emax}"),
+            });
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        let len = arr.len() as u64;
+        if let Some(min_i) = obj.get("minItems").and_then(serde_json::Value::as_u64)
+            && len < min_i
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON array at '{path}' length {len} < minItems {min_i}"),
+            });
+        }
+        if let Some(max_i) = obj.get("maxItems").and_then(serde_json::Value::as_u64)
+            && len > max_i
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON array at '{path}' length {len} > maxItems {max_i}"),
+            });
+        }
+        if let Some(item_schema) = obj.get("items") {
+            for (idx, elem) in arr.iter().enumerate() {
+                validate_json_schema_value(elem, item_schema, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
     if let Some(val_obj) = value.as_object() {
+        let len = val_obj.len() as u64;
+        if let Some(min_p) = obj.get("minProperties").and_then(serde_json::Value::as_u64)
+            && len < min_p
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON object at '{path}' has {len} keys < minProperties {min_p}"),
+            });
+        }
+        if let Some(max_p) = obj.get("maxProperties").and_then(serde_json::Value::as_u64)
+            && len > max_p
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: format!("JSON object at '{path}' has {len} keys > maxProperties {max_p}"),
+            });
+        }
         if let Some(req) = obj.get("required").and_then(serde_json::Value::as_array) {
             for r in req {
                 if let Some(k) = r.as_str()
@@ -3403,19 +3724,19 @@ fn validate_json_schema_value(
                 }
             }
         }
-        if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
-            for (k, v) in val_obj {
-                if let Some(sub) = props.get(k) {
-                    validate_json_schema_value(v, sub, &format!("{path}.{k}"))?;
-                } else if obj
-                    .get("additionalProperties")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false)
-                {
+        let props = obj.get("properties").and_then(serde_json::Value::as_object);
+        let addl = obj.get("additionalProperties");
+        for (k, v) in val_obj {
+            if let Some(sub) = props.and_then(|p| p.get(k)) {
+                validate_json_schema_value(v, sub, &format!("{path}.{k}"))?;
+            } else if let Some(addl_v) = addl {
+                if addl_v.as_bool() == Some(false) {
                     return Err(AuthorError::InvalidOp {
                         op: "Grammar::JsonSchema".into(),
                         detail: format!("JSON object at '{path}' has disallowed property '{k}'"),
                     });
+                } else if addl_v.is_object() {
+                    validate_json_schema_value(v, addl_v, &format!("{path}.{k}"))?;
                 }
             }
         }
@@ -3608,6 +3929,11 @@ fn longest_partial_suffix(buf: &str, markers: &[&str]) -> usize {
 #[derive(Clone)]
 struct StreamAccumulator {
     in_thinking: bool,
+    /// True ONLY at turn start (before any non-whitespace visible text has been emitted and when
+    /// thinking was not already closed by `generation_prefix`, i.e. `Reasoning::Off`). Once any
+    /// visible answer text starts or a thinking block closes, literal `<think>` later in text
+    /// passes through verbatim as normal `Part::Text` (Claude review #3).
+    allow_thinking_open: bool,
     utf8_pending: Vec<u8>,
     holdback: String,
     stop_strings: Vec<String>,
@@ -3620,10 +3946,12 @@ struct StreamAccumulator {
 
 impl StreamAccumulator {
     fn new(generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
-        let in_thinking =
-            generation_prefix.contains("<think>") && !generation_prefix.contains("</think>");
+        let already_closed = generation_prefix.contains("</think>");
+        let in_thinking = generation_prefix.contains("<think>") && !already_closed;
+        let allow_thinking_open = !in_thinking && !already_closed;
         Self {
             in_thinking,
+            allow_thinking_open,
             utf8_pending: Vec::new(),
             holdback: String::new(),
             stop_strings,
@@ -3649,6 +3977,9 @@ impl StreamAccumulator {
             return;
         }
         if !is_thinking {
+            if !chunk.trim().is_empty() {
+                self.allow_thinking_open = false;
+            }
             self.visible_text.push_str(chunk);
         }
         let (part_index, byte_offset) = match self.parts.last_mut() {
@@ -3700,15 +4031,27 @@ impl StreamAccumulator {
                 if let Some(pos) = rest.find("</think>") {
                     self.emit_chunk(&rest[..pos], true, host.as_deref_mut());
                     self.in_thinking = false;
+                    self.allow_thinking_open = false;
                     rest = &rest[pos + "</think>".len()..];
                 } else {
                     self.emit_chunk(rest, true, host.as_deref_mut());
                     break;
                 }
-            } else if let Some(pos) = rest.find("<think>") {
-                self.emit_chunk(&rest[..pos], false, host.as_deref_mut());
-                self.in_thinking = true;
-                rest = &rest[pos + "<think>".len()..];
+            } else if self.allow_thinking_open
+                && let Some(pos) = rest.find("<think>")
+            {
+                let before = &rest[..pos];
+                if before.trim().is_empty() && self.visible_text.trim().is_empty() {
+                    self.emit_chunk(before, false, host.as_deref_mut());
+                    self.in_thinking = true;
+                    self.allow_thinking_open = false;
+                    rest = &rest[pos + "<think>".len()..];
+                } else {
+                    // Visible non-whitespace text preceded `<think>`, so treat `<think>` literally!
+                    self.allow_thinking_open = false;
+                    self.emit_chunk(rest, false, host.as_deref_mut());
+                    break;
+                }
             } else {
                 self.emit_chunk(rest, false, host.as_deref_mut());
                 break;
@@ -3769,10 +4112,14 @@ impl StreamAccumulator {
             return Some(matched);
         }
 
-        // Compute safe commit boundary holding partial stop-string and `<think>`/`</think>` tails.
+        // Compute safe commit boundary holding partial stop-string and active thinking tag tails.
         let mut markers: Vec<&str> = self.stop_strings.iter().map(String::as_str).collect();
-        markers.push("<think>");
-        markers.push("</think>");
+        if self.allow_thinking_open {
+            markers.push("<think>");
+        }
+        if self.in_thinking {
+            markers.push("</think>");
+        }
         let hold = longest_partial_suffix(&self.holdback, &markers);
         let commit_len = self.holdback.len().saturating_sub(hold);
         if commit_len > 0 {
@@ -4397,11 +4744,8 @@ fn encode_media_spans_on_device(
             let patches_per_pair = (grid.height * grid.width) as usize;
             let mut layout = SeqLayout::new();
             for pair_idx in 0..n_pairs {
-                layout = layout.seg(
-                    format!("vision_pair_{pair_idx}"),
-                    patches_per_pair,
-                    SegKind::Isolated,
-                );
+                let seg_name = format!("vision_pair_{pair_idx}");
+                layout = layout.seg(&seg_name, patches_per_pair, SegKind::Isolated);
             }
             layout
         };
@@ -4779,12 +5123,7 @@ fn build_raw_tokens_with_media(
         mrope_w.push(0);
         next_pos = 1;
     }
-    let n = ids.len();
-    let mut mrope_flat = Vec::with_capacity(4 * n);
-    mrope_flat.extend_from_slice(&mrope_t);
-    mrope_flat.extend_from_slice(&mrope_h);
-    mrope_flat.extend_from_slice(&mrope_w);
-    mrope_flat.resize(4 * n, 0);
+    let mrope_flat = pack_mrope_planes(&mrope_t, &mrope_h, &mrope_w);
 
     Ok(Tokens::from_parts(
         ids,
@@ -5395,6 +5734,7 @@ where
     let mut grew_any = false;
     for l in &mut session.kv_layers {
         if l.cap < needed_cap {
+            host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
             grew_any = true;
             let new_desc = TensorDesc::new(
                 vec![1, needed_cap, l.kv_heads, l.head_dim],
@@ -5988,10 +6328,7 @@ where
 
     let tok_bytes = (token_id as i32).to_le_bytes();
     let pos_1d = pos_val.to_le_bytes();
-    let mut pos_4d = [0u8; 16];
-    pos_4d[0..4].copy_from_slice(&pos_1d);
-    pos_4d[4..8].copy_from_slice(&pos_1d);
-    pos_4d[8..12].copy_from_slice(&pos_1d);
+    let pos_4d = pack_mrope_1tok_bytes(pos_val);
     let out_row_bytes = 0i32.to_le_bytes();
     let ord_bytes = (cursor as i32).to_le_bytes();
     let pl_bytes = (cursor as i64).to_le_bytes();
@@ -6904,6 +7241,39 @@ fn config_has_recurrent_layers(cfg_json: &serde_json::Value) -> bool {
     })
 }
 
+/// Returns `true` when an error represents physical KV-cache / VRAM exhaustion during decode
+/// growth (convertible into `StopReason::Capacity` preserving already-committed tokens!).
+#[inline]
+fn is_kv_capacity_err(err: &AuthorError) -> bool {
+    matches!(
+        err,
+        AuthorError::ResourceExhausted { .. } | AuthorError::Exec(ExecError::OutOfMemory { .. })
+    )
+}
+
+fn binding_config_tokenizer_digest(cfg_json: &serde_json::Value, tok: &Tokenizer) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.llm.binding/2:");
+    h.update(&config_json_digest(cfg_json));
+    h.update(&(tok.vocab_size() as u64).to_le_bytes());
+    let sp = tok.special_tokens();
+    if let Some((s, id)) = sp.bos {
+        h.update(b"bos:");
+        h.update(s.as_bytes());
+        h.update(&id.to_le_bytes());
+    }
+    if let Some((s, id)) = sp.eos {
+        h.update(b"eos:");
+        h.update(s.as_bytes());
+        h.update(&id.to_le_bytes());
+    }
+    if let Some(ct) = tok.chat_template() {
+        h.update(b"tpl:");
+        h.update(ct.as_bytes());
+    }
+    h.finish()
+}
+
 struct ActiveDecodeState {
     tok: Tokenizer,
     config_digest: [u8; 32],
@@ -6989,18 +7359,57 @@ pub(crate) fn start_generate<'s, 'r>(
         let cfg_json = h.slot_config_json(&session.role)?;
         let max_ctx = configured_max_context_len(&cfg_json);
         let has_recurrent_cfg = config_has_recurrent_layers(&cfg_json);
+        // Upfront context-limit enforcement (Claude review #6): refuse when `prompt + max_tokens`
+        // exceeds the model's declared context limit BEFORE touching KV or GPU!
         if let Some(limit) = max_ctx
-            && (prompt.len() > limit || (prompt.len() == limit && opts.max_tokens > 0))
+            && (prompt.len() > limit
+                || prompt.len().saturating_add(opts.max_tokens as usize) > limit)
         {
             return Err(AuthorError::InvalidOp {
                 op: "Request::generate".into(),
                 detail: format!(
-                    "context_length_exceeded: prompt length ({} tokens) exceeds model context limit ({limit} tokens)",
-                    prompt.len()
+                    "context_length_exceeded: prompt ({}) + max_tokens ({}) exceeds model context limit ({limit})",
+                    prompt.len(),
+                    opts.max_tokens
                 ),
             });
         }
-        let config_digest = config_json_digest(&cfg_json);
+        // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
+        // refuse missing draft heads or unsupported multimodal speculation cleanly without touching
+        // any prior session state!
+        let has_active_filter = opts.grammar.is_some() || h.has_logit_filter();
+        if !has_active_filter
+            && let DraftPolicy::Force(k) = opts.draft
+            && k > 0
+        {
+            let Some(Draft {
+                mode: DraftMode::ShiftedOwnKv,
+                ..
+            }) = model.draft
+            else {
+                return Err(AuthorError::Unsupported {
+                    op: "Request::generate(DraftPolicy::Force)".into(),
+                    detail: "model does not declare a ShiftedOwnKv draft head".into(),
+                });
+            };
+            if cfg_json
+                .get("has_mtp_draft")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return Err(AuthorError::Unsupported {
+                    op: "Request::generate(DraftPolicy::Force)".into(),
+                    detail: "checkpoint config declares has_mtp_draft=false; no draft head available".into(),
+                });
+            }
+            if !prompt.media_spans().is_empty() {
+                return Err(AuthorError::Unsupported {
+                    op: "Request::generate(DraftPolicy::Force)".into(),
+                    detail: "speculative ShiftedOwnKv drafting on multimodal prompts is not yet qualified; use DraftPolicy::Off".into(),
+                });
+            }
+        }
+        let config_digest = binding_config_tokenizer_digest(&cfg_json, &tok);
         let model_ptr = model.semantic_id();
 
         if let Some(prev_ptr) = session.model_ptr
@@ -7147,8 +7556,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default until
                     // proven faster; forced draft (`DraftPolicy::Force(k)` /
                     // `diagnostic_draft_rounds`) is diagnostic-only!
-                    // Under explicit grammar constraints, stay strictly lockstep.
-                    let force_draft_k: usize = if self.opts.grammar.is_some() {
+                    // Whenever ANY grammar or stateful host logit filter is active, stay strictly
+                    // lockstep so uncommitted speculative groups can never mutate filter cursors!
+                    let has_any_filter = self.opts.grammar.is_some() || host.has_logit_filter();
+                    let force_draft_k: usize = if has_any_filter {
                         0
                     } else {
                         match self.opts.draft {
@@ -7156,7 +7567,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             DraftPolicy::Off | DraftPolicy::Auto => 0,
                         }
                     };
-                    let use_speculative = self.opts.grammar.is_none()
+                    let use_speculative = !has_any_filter
                         && (force_draft_k > 0 || !self.session.diagnostic_draft_rounds.is_empty());
                     let real_shifted_draft: Option<DraftFn> = if force_draft_k > 0
                         && let Some(Draft {
@@ -7168,6 +7579,22 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     } else {
                         None
                     };
+
+                    // Snapshot the caller's exact pre-call session state so ANY failure during
+                    // prefix restore, prefill, or draft catch-up rolls back atomically (Codex P4.3)!
+                    let snap_consumed = self.session.consumed;
+                    let snap_history = self.session.history.clone();
+                    let snap_pending = self.session.pending_token;
+                    let snap_model_ptr = self.session.model_ptr;
+                    let snap_config_digest = self.session.config_digest;
+                    let snap_weights_rev = self.session.weights_revision;
+                    let snap_adapter_digest = self.session.adapter_digest;
+                    let snap_conv = self.session.conv_histories.clone();
+                    let snap_gdn = self.session.gdn_states.clone();
+                    let snap_draft_consumed = self.session.draft_consumed;
+                    let snap_last_carry = self.session.last_target_carry.clone();
+
+                    let mut run_init_tx = || -> AuthorResult<Option<Generated>> {
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
                     //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
@@ -7525,6 +7952,26 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     }
                     self.phase = GeneratePhase::Decoding(Box::new(st));
                     Ok(None)
+                    };
+                    match run_init_tx() {
+                        Ok(res) => Ok(res),
+                        Err(err) => {
+                            // Atomic prefill/catch-up rollback: leave caller's prior session state
+                            // completely intact!
+                            self.session.consumed = snap_consumed;
+                            self.session.history = snap_history;
+                            self.session.pending_token = snap_pending;
+                            self.session.model_ptr = snap_model_ptr;
+                            self.session.config_digest = snap_config_digest;
+                            self.session.weights_revision = snap_weights_rev;
+                            self.session.adapter_digest = snap_adapter_digest;
+                            self.session.conv_histories = snap_conv;
+                            self.session.gdn_states = snap_gdn;
+                            self.session.draft_consumed = snap_draft_consumed;
+                            self.session.last_target_carry = snap_last_carry;
+                            Err(err)
+                        }
+                    }
                 })();
 
                 match init_res {
@@ -7558,7 +8005,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 .last()
                                 .unwrap_or(&(decode_cursor as i32));
                             let decode_t0 = Instant::now();
-                            let fast_logits = try_run_lm_decode_fast(
+                            let fast_res = try_run_lm_decode_fast(
                                 host,
                                 self.session,
                                 model,
@@ -7568,37 +8015,60 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 st.prompt_has_mrope,
                                 decode_cursor,
                                 &wrap_tensor,
-                            )?;
-                            let logits = if let Some(fl) = fast_logits {
-                                fl
-                            } else {
-                                let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
-                                    vec![decode_pos, decode_pos, decode_pos, 0]
-                                } else {
-                                    vec![decode_pos]
-                                };
-                                run_lm_forward_step(
-                                    host,
-                                    self.session,
-                                    model,
-                                    st.config_digest,
-                                    &[prev_tok],
-                                    &dec_pos_slice,
-                                    st.prompt_has_mrope,
-                                    decode_cursor,
-                                    &[0],
-                                    None,
-                                    true,
-                                    false,
-                                    false,
-                                    None,
-                                    &wrap_tensor,
-                                )?
-                                .logits
-                                .ok_or_else(|| AuthorError::InvalidOp {
-                                    op: "Request::generate".into(),
-                                    detail: "decode step produced no logits".into(),
-                                })?
+                            );
+                            let logits = match fast_res {
+                                Ok(Some(fl)) => fl,
+                                Ok(None) => {
+                                    let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
+                                        pack_mrope_1d_slice(&[decode_pos])
+                                    } else {
+                                        vec![decode_pos]
+                                    };
+                                    match run_lm_forward_step(
+                                        host,
+                                        self.session,
+                                        model,
+                                        st.config_digest,
+                                        &[prev_tok],
+                                        &dec_pos_slice,
+                                        st.prompt_has_mrope,
+                                        decode_cursor,
+                                        &[0],
+                                        None,
+                                        true,
+                                        false,
+                                        false,
+                                        None,
+                                        &wrap_tensor,
+                                    ) {
+                                        Ok(step_out) => step_out.logits.ok_or_else(|| {
+                                            AuthorError::InvalidOp {
+                                                op: "Request::generate".into(),
+                                                detail: "decode step produced no logits".into(),
+                                            }
+                                        })?,
+                                        Err(e)
+                                            if is_kv_capacity_err(&e)
+                                                && !st.generated_tokens.is_empty() =>
+                                        {
+                                            return Ok(Some(StopReason::Capacity {
+                                                resource: "kv_cache".into(),
+                                                retryable: true,
+                                            }));
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Err(e)
+                                    if is_kv_capacity_err(&e)
+                                        && !st.generated_tokens.is_empty() =>
+                                {
+                                    return Ok(Some(StopReason::Capacity {
+                                        resource: "kv_cache".into(),
+                                        retryable: true,
+                                    }));
+                                }
+                                Err(e) => return Err(e),
                             };
                             st.decode_us =
                                 st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
@@ -7634,10 +8104,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         if st.eos_ids.contains(&next_tok) {
                             return Ok(Some(StopReason::Eos));
                         }
+                        // Final commit-or-cancel decision BEFORE visible publication (Codex P4.3):
+                        // if cancelled during mask/selection, discard uncommitted token cleanly.
+                        if host.is_cancelled() {
+                            return Ok(Some(StopReason::Cancelled));
+                        }
 
+                        // Run fallible filter commit BEFORE mutating history or emitting deltas!
+                        host.on_token_committed(next_tok)?;
                         st.generated_tokens.push(next_tok);
                         self.session.history.push_generated_id(next_tok, TokenKind::Text);
-                        host.on_token_committed(next_tok)?;
                         self.session.pending_token = Some(next_tok);
                         if st.ttft_us.is_none() {
                             st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
@@ -7660,6 +8136,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         if let Some(matched) = matched_stop {
                             return Ok(Some(StopReason::StopString(matched)));
+                        }
+                        // If cancellation fired INSIDE the visible callback AFTER publication,
+                        // preserve the just-delivered token and stop cleanly now!
+                        if host.is_cancelled() {
+                            return Ok(Some(StopReason::Cancelled));
                         }
                         *step_idx += 1;
                         if *step_idx >= self.opts.max_tokens {
@@ -7707,11 +8188,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             if st.eos_ids.contains(&first_tok) {
                                 return Ok(Some(StopReason::Eos));
                             }
+                            // Final commit-or-cancel decision before publishing first anchor!
+                            if host.is_cancelled() {
+                                return Ok(Some(StopReason::Cancelled));
+                            }
+                            host.on_token_committed(first_tok)?;
                             st.generated_tokens.push(first_tok);
                             self.session
                                 .history
                                 .push_generated_id(first_tok, TokenKind::Text);
-                            host.on_token_committed(first_tok)?;
                             self.session.pending_token = Some(first_tok);
                             st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
                             let piece_bytes =
@@ -7732,6 +8217,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
                             if let Some(s) = matched_stop {
                                 return Ok(Some(StopReason::StopString(s)));
+                            }
+                            if host.is_cancelled() {
+                                return Ok(Some(StopReason::Cancelled));
                             }
                             if st.generated_tokens.len() >= max_tok {
                                 return Ok(Some(StopReason::MaxTokens));
@@ -7843,9 +8331,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let k = proposals.len();
                         st.drafted_total = st.drafted_total.saturating_add(k as u32);
 
-                        // 2. Snapshot pre-round recurrent states for atomic rollback on rejection OR
-                        //    repair error, and execute target verify forward `[anchor, d1..dk]`.
+                        // 2. Snapshot ALL pre-round session state for ONE atomic verify /
+                        //    selection / repair transaction (Codex P4.3): any error in verify,
+                        //    masking, selection, recurrent rollback, or draft repair rolls back
+                        //    cleanly so ZERO partial state or callbacks escape!
                         let pre_c = self.session.consumed;
+                        let pre_draft_c = self.session.draft_consumed;
+                        let pre_last_carry = self.session.last_target_carry.clone();
                         let has_recurrent = !self.session.conv_histories.is_empty()
                             || !self.session.gdn_states.is_empty();
                         let saved_conv = if has_recurrent {
@@ -7870,123 +8362,129 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             .unwrap_or(&(pre_c as i32));
                         let verify_pos_1d: Vec<i32> = (0..=k).map(|j| base_pos + j as i32).collect();
                         let verify_pos: Vec<i32> = if st.prompt_has_mrope {
-                            let mut p4 = Vec::with_capacity(4 * (1 + k));
-                            for _ in 0..3 {
-                                p4.extend_from_slice(&verify_pos_1d);
-                            }
-                            p4.resize(4 * (1 + k), 0);
-                            p4
+                            pack_mrope_1d_slice(&verify_pos_1d)
                         } else {
                             verify_pos_1d.clone()
                         };
                         let out_rows: Vec<i32> = (0..=k as i32).collect();
 
-                        let decode_t0 = Instant::now();
-                        let verify_out = run_lm_forward_step(
-                            host,
-                            self.session,
-                            model,
-                            st.config_digest,
-                            &verify_ids,
-                            &verify_pos,
-                            st.prompt_has_mrope,
-                            pre_c,
-                            &out_rows,
-                            None,
-                            true,
-                            real_shifted_draft.is_some(),
-                            real_shifted_draft.is_some(),
-                            None,
-                            &wrap_tensor,
-                        )?;
-                        st.decode_us =
-                            st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
-                        st.decode_steps = st.decode_steps.saturating_add(1);
-
-                        let all_logits =
-                            verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
-                                op: "Request::generate(speculative)".into(),
-                                detail: "verify forward produced no logits".into(),
-                            })?;
-                        let vocab = all_logits.len() / (1 + k);
-
-                        // 3. Pure decision pass on scratch state: ZERO mutations to
-                        //    `session.history`, ZERO `host.on_token_committed`, and ZERO
-                        //    `host.emit_text_delta` until ALL fallible repairs succeed (`P4.3`)!
-                        let mut probe_history_ids = self.session.history.ids().to_vec();
-                        let mut probe_stream = st.stream_acc.clone();
-                        let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
-                        let mut matched = 0usize;
-                        let mut correction_or_bonus: Option<u32> = None;
-                        let mut terminated_on_match: Option<StopReason> = None;
-
-                        for j in 0..k {
-                            let mut row_logits = all_logits[j * vocab..(j + 1) * vocab].to_vec();
-                            let target_tok = select_next_token(
+                        let round_tx: AuthorResult<(
+                            Vec<u32>,
+                            usize,
+                            Option<u32>,
+                            Option<StopReason>,
+                            Option<(usize, Option<Tensor<'r>>)>,
+                        )> = (|| {
+                            let decode_t0 = Instant::now();
+                            let verify_out = run_lm_forward_step(
                                 host,
-                                &mut row_logits,
-                                &probe_history_ids,
-                                &self.opts,
-                                &st.tok,
-                                &probe_stream.visible_text,
-                                probe_stream.in_thinking,
-                                self.session.rng_branch,
-                                (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                                self.session,
+                                model,
+                                st.config_digest,
+                                &verify_ids,
+                                &verify_pos,
+                                st.prompt_has_mrope,
+                                pre_c,
+                                &out_rows,
+                                None,
+                                true,
+                                real_shifted_draft.is_some(),
+                                real_shifted_draft.is_some(),
+                                None,
+                                &wrap_tensor,
                             )?;
-                            if target_tok == proposals[j] {
-                                if self.opts.stop_tokens.as_slice().contains(&target_tok) {
-                                    terminated_on_match = Some(StopReason::StopToken(target_tok));
+                            st.decode_us =
+                                st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+                            st.decode_steps = st.decode_steps.saturating_add(1);
+
+                            let all_logits =
+                                verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate(speculative)".into(),
+                                    detail: "verify forward produced no logits".into(),
+                                })?;
+                            let vocab = all_logits.len() / (1 + k);
+
+                            // 3. Pure decision pass on scratch state: ZERO mutations to
+                            //    `session.history`, ZERO `host.on_token_committed`, and ZERO
+                            //    `host.emit_text_delta` until ALL fallible repairs succeed (`P4.3`)!
+                            let mut probe_history_ids = self.session.history.ids().to_vec();
+                            let mut probe_stream = st.stream_acc.clone();
+                            let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
+                            let mut matched = 0usize;
+                            let mut correction_or_bonus: Option<u32> = None;
+                            let mut terminated_on_match: Option<StopReason> = None;
+
+                            for j in 0..k {
+                                let mut row_logits =
+                                    all_logits[j * vocab..(j + 1) * vocab].to_vec();
+                                let target_tok = select_next_token(
+                                    host,
+                                    &mut row_logits,
+                                    &probe_history_ids,
+                                    &self.opts,
+                                    &st.tok,
+                                    &probe_stream.visible_text,
+                                    probe_stream.in_thinking,
+                                    self.session.rng_branch,
+                                    (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                                )?;
+                                if target_tok == proposals[j] {
+                                    if self.opts.stop_tokens.as_slice().contains(&target_tok) {
+                                        terminated_on_match =
+                                            Some(StopReason::StopToken(target_tok));
+                                        break;
+                                    }
+                                    if st.eos_ids.contains(&target_tok) {
+                                        terminated_on_match = Some(StopReason::Eos);
+                                        break;
+                                    }
+                                    matched += 1;
+                                    tentative_accepted.push(target_tok);
+                                    probe_history_ids.push(target_tok);
+                                    let piece_bytes =
+                                        st.tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
+                                            st.tok
+                                                .id_to_token(target_tok)
+                                                .unwrap_or("")
+                                                .as_bytes()
+                                                .to_vec()
+                                        });
+                                    if let Some(s) = probe_stream.push_bytes(&piece_bytes, None) {
+                                        terminated_on_match = Some(StopReason::StopString(s));
+                                        break;
+                                    }
+                                    if st.generated_tokens.len() + tentative_accepted.len()
+                                        >= max_tok
+                                    {
+                                        terminated_on_match = Some(StopReason::MaxTokens);
+                                        break;
+                                    }
+                                } else {
+                                    correction_or_bonus = Some(target_tok);
                                     break;
                                 }
-                                if st.eos_ids.contains(&target_tok) {
-                                    terminated_on_match = Some(StopReason::Eos);
-                                    break;
-                                }
-                                matched += 1;
-                                tentative_accepted.push(target_tok);
-                                probe_history_ids.push(target_tok);
-                                let piece_bytes =
-                                    st.tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
-                                        st.tok
-                                            .id_to_token(target_tok)
-                                            .unwrap_or("")
-                                            .as_bytes()
-                                            .to_vec()
-                                    });
-                                if let Some(s) = probe_stream.push_bytes(&piece_bytes, None) {
-                                    terminated_on_match = Some(StopReason::StopString(s));
-                                    break;
-                                }
-                                if st.generated_tokens.len() + tentative_accepted.len() >= max_tok {
-                                    terminated_on_match = Some(StopReason::MaxTokens);
-                                    break;
-                                }
-                            } else {
-                                correction_or_bonus = Some(target_tok);
-                                break;
                             }
-                        }
 
-                        if terminated_on_match.is_none() && matched == k {
-                            let mut bonus_logits = all_logits[k * vocab..(k + 1) * vocab].to_vec();
-                            let bonus_tok = select_next_token(
-                                host,
-                                &mut bonus_logits,
-                                &probe_history_ids,
-                                &self.opts,
-                                &st.tok,
-                                &probe_stream.visible_text,
-                                probe_stream.in_thinking,
-                                self.session.rng_branch,
-                                (st.generated_tokens.len() + tentative_accepted.len()) as u64,
-                            )?;
-                            correction_or_bonus = Some(bonus_tok);
-                        }
+                            if terminated_on_match.is_none() && matched == k {
+                                let mut bonus_logits =
+                                    all_logits[k * vocab..(k + 1) * vocab].to_vec();
+                                let bonus_tok = select_next_token(
+                                    host,
+                                    &mut bonus_logits,
+                                    &probe_history_ids,
+                                    &self.opts,
+                                    &st.tok,
+                                    &probe_stream.visible_text,
+                                    probe_stream.in_thinking,
+                                    self.session.rng_branch,
+                                    (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                                )?;
+                                correction_or_bonus = Some(bonus_tok);
+                            }
 
-                        // 4. Execute ALL fallible state repairs BEFORE any publication, callback,
-                        //    history mutation, or grammar advance (`cr-445` / Codex P4.3)!
-                        let consumed_in_round = 1 + matched;
-                        let repair_res: AuthorResult<Option<(usize, Option<Tensor<'r>>)>> = (|| {
+                            // 4. Execute ALL fallible state repairs BEFORE any publication,
+                            //    callback, history mutation, or grammar advance (`P4.3`)!
+                            let consumed_in_round = 1 + matched;
                             if consumed_in_round < 1 + k
                                 && let (Some(conv_pre), Some(gdn_pre)) =
                                     (saved_conv.as_ref(), saved_gdn.as_ref())
@@ -7996,12 +8494,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 host.maybe_inject_speculative_repair_fault("recurrent_rollback")?;
                                 let accepted_ids = &verify_ids[..consumed_in_round];
                                 let accepted_pos: Vec<i32> = if st.prompt_has_mrope {
-                                    let mut p4 = Vec::with_capacity(4 * consumed_in_round);
-                                    for _ in 0..3 {
-                                        p4.extend_from_slice(&verify_pos_1d[..consumed_in_round]);
-                                    }
-                                    p4.resize(4 * consumed_in_round, 0);
-                                    p4
+                                    pack_mrope_1d_slice(&verify_pos_1d[..consumed_in_round])
                                 } else {
                                     verify_pos_1d[..consumed_in_round].to_vec()
                                 };
@@ -8058,13 +8551,25 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 }
                                 next_draft_state = Some((repair_cur, prev_carry));
                             }
-                            Ok(next_draft_state)
+                            Ok((
+                                tentative_accepted,
+                                consumed_in_round,
+                                correction_or_bonus,
+                                terminated_on_match,
+                                next_draft_state,
+                            ))
                         })();
 
-                        let next_draft_state = match repair_res {
-                            Ok(ds) => ds,
+                        let (
+                            tentative_accepted,
+                            consumed_in_round,
+                            correction_or_bonus,
+                            terminated_on_match,
+                            next_draft_state,
+                        ) = match round_tx {
+                            Ok(v) => v,
                             Err(err) => {
-                                // Roll back recurrent state atomically so ZERO speculative state,
+                                // Roll back ALL round state atomically so ZERO speculative state,
                                 // text deltas, history, or grammar advances escape!
                                 if let Some(conv_pre) = saved_conv {
                                     self.session.conv_histories = conv_pre;
@@ -8073,12 +8578,62 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     self.session.gdn_states = gdn_pre;
                                 }
                                 self.session.consumed = pre_c;
+                                self.session.draft_consumed = pre_draft_c;
+                                self.session.last_target_carry = pre_last_carry;
+                                if is_kv_capacity_err(&err) && !st.generated_tokens.is_empty() {
+                                    return Ok(Some(StopReason::Capacity {
+                                        resource: "kv_cache".into(),
+                                        retryable: true,
+                                    }));
+                                }
                                 return Err(err);
                             }
                         };
 
-                        // 5. ATOMIC COMMIT & PUBLICATION: all repairs succeeded! Now advance
-                        //    cursors, history, grammar commits, and live text deltas together.
+                        // Final commit-or-cancel decision RIGHT BEFORE visible publication (Codex P4.3):
+                        // if cancelled during verification/mask/repair, discard the entire uncommitted
+                        // group and restore prior session cursors/recurrent state!
+                        if host.is_cancelled() {
+                            if let Some(conv_pre) = saved_conv {
+                                self.session.conv_histories = conv_pre;
+                            }
+                            if let Some(gdn_pre) = saved_gdn {
+                                self.session.gdn_states = gdn_pre;
+                            }
+                            self.session.consumed = pre_c;
+                            self.session.draft_consumed = pre_draft_c;
+                            self.session.last_target_carry = pre_last_carry;
+                            return Ok(Some(StopReason::Cancelled));
+                        }
+
+                        // Pre-commit ALL fallible host filter callbacks BEFORE any visible text
+                        // publication so a commit failure on token C in A->B->C leaks ZERO deltas!
+                        let mut commit_toks: Vec<u32> =
+                            Vec::with_capacity(tentative_accepted.len() + 1);
+                        commit_toks.extend_from_slice(&tentative_accepted);
+                        if terminated_on_match.is_none()
+                            && let Some(next_tok) = correction_or_bonus
+                            && !self.opts.stop_tokens.as_slice().contains(&next_tok)
+                            && !st.eos_ids.contains(&next_tok)
+                        {
+                            commit_toks.push(next_tok);
+                        }
+                        for &ct in &commit_toks {
+                            if let Err(err) = host.on_token_committed(ct) {
+                                if let Some(conv_pre) = saved_conv {
+                                    self.session.conv_histories = conv_pre;
+                                }
+                                if let Some(gdn_pre) = saved_gdn {
+                                    self.session.gdn_states = gdn_pre;
+                                }
+                                self.session.consumed = pre_c;
+                                self.session.draft_consumed = pre_draft_c;
+                                self.session.last_target_carry = pre_last_carry;
+                                return Err(err);
+                            }
+                        }
+
+                        // 5. ATOMIC COMMIT & PUBLICATION: all repairs & filter commits succeeded!
                         self.session.consumed = pre_c + consumed_in_round;
                         if let Some((new_draft_cur, new_carry)) = next_draft_state {
                             self.session.draft_consumed = new_draft_cur;
@@ -8091,7 +8646,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             self.session
                                 .history
                                 .push_generated_id(acc_tok, TokenKind::Text);
-                            host.on_token_committed(acc_tok)?;
                             let piece_bytes =
                                 st.tok.decode_token_bytes(acc_tok).unwrap_or_else(|| {
                                     st.tok
@@ -8128,7 +8682,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             self.session
                                 .history
                                 .push_generated_id(next_tok, TokenKind::Text);
-                            host.on_token_committed(next_tok)?;
                             self.session.pending_token = Some(next_tok);
                             let piece_bytes =
                                 st.tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
@@ -8148,6 +8701,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
                             if let Some(s) = matched_stop {
                                 return Ok(Some(StopReason::StopString(s)));
+                            }
+                            if host.is_cancelled() {
+                                return Ok(Some(StopReason::Cancelled));
                             }
                             if st.generated_tokens.len() >= max_tok {
                                 return Ok(Some(StopReason::MaxTokens));

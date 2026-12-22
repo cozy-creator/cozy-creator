@@ -1064,6 +1064,7 @@ impl StrassenNativeTeService {
                         media_items.push(Media::Video {
                             video: video_handle,
                             fps: vid.sample_fps as f32,
+                            frame_times: Vec::new(),
                         });
                     }
                 }

@@ -1102,6 +1102,11 @@ pub trait RequestHost {
     }
     /// Live streaming delta hook invoked immediately as each committed [`TextDelta`] is produced.
     fn emit_text_delta(&mut self, _delta: &TextDelta) {}
+    /// Returns `true` when a stateful host-supplied logit filter is installed (forcing lockstep
+    /// decode until per-proposal speculative filter cloning is implemented).
+    fn has_logit_filter(&self) -> bool {
+        false
+    }
     /// Optional host-supplied logit mask (e.g. token-level `llguidance` JSON-Schema grammar).
     fn apply_logit_filter(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
         Ok(())
@@ -4924,6 +4929,10 @@ impl RequestHost for SessionRequestHost<'_> {
         if let Some(cb) = self.text_delta_cb.as_mut() {
             cb(delta);
         }
+    }
+
+    fn has_logit_filter(&self) -> bool {
+        self.logit_filter.is_some()
     }
 
     fn apply_logit_filter(&mut self, logits: &mut [f32]) -> AuthorResult<()> {

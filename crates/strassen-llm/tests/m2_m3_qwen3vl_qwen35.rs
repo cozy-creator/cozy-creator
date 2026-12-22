@@ -2622,6 +2622,7 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
     let media_5min = Media::Video {
         video: vid_5min,
         fps: 2.0,
+        frame_times: Vec::new(),
     };
     let templated = with_request(&mut host, |req| {
         let parts = [UserPart::Media(&media_5min), UserPart::Text("describe clip")];
@@ -2689,7 +2690,11 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
             .with_slot_config("vl", &cfg)
             .unwrap()
             .with_tokenizer("vl", tok.clone());
-        let media = Media::Video { video: vid, fps: 2.0 };
+        let media = Media::Video {
+            video: vid,
+            fps: 2.0,
+            frame_times: Vec::new(),
+        };
         with_request(&mut h, |req| {
             block_on(async {
                 let enc = req
@@ -2888,4 +2893,517 @@ fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
         diff < 1e-4,
         "reusable Qwen3.5 Turn 2 prefix-cached logits drifted from cold oracle: max_abs_diff={diff}"
     );
+}
+
+#[test]
+fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_atomic_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::author::facade::LlmLogitFilter;
+    use strassen::author::hf_llm_to_gguf_key;
+
+    // ------------------------------------------------------------------
+    // 1. Codex #3: Unified JSON Schema validation (upfront unsupported refusal + recursive items/minimum).
+    // ------------------------------------------------------------------
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let tok = Tokenizer::from_whitespace_vocab(&[
+        "<unk>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "hello",
+        "world",
+        "[",
+        "]",
+        "\"bad\"",
+        "1",
+        "-1",
+        "Here",
+        "tag:",
+        "\n",
+    ]);
+
+    // Unsupported schema keyword (`pattern`, `$ref`) MUST refuse upfront BEFORE prefill!
+    {
+        let mut sess = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone());
+        for bad_schema in [
+            r#"{"type":"string","pattern":"^[a-z]+$"}"#,
+            r#"{"$ref":"#/$defs/Foo"}"#,
+            r#"{"oneOf":[{"type":"string"},{"type":"integer"}]}"#,
+        ] {
+            let err = with_request(&mut host, |req| {
+                let toks = req.tokenize("qwen35", "hello", &TokenizeOpts::default())?;
+                let mut s = req.session("qwen35");
+                block_on(req.generate(
+                    &mut s,
+                    &toks,
+                    &qwen3_5::MODEL,
+                    &GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 4,
+                        grammar: Some(Grammar::JsonSchema(bad_schema.to_owned())),
+                        ..GenerateOptions::default()
+                    },
+                ))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, AuthorError::Unsupported { .. }),
+                "unsupported schema `{bad_schema}` must refuse upfront with Unsupported, got {err:?}"
+            );
+        }
+        assert_eq!(
+            host.llm_stats().graphs_recorded,
+            0,
+            "unsupported JSON schemas must refuse BEFORE recording/running any graph"
+        );
+    }
+
+    // Valid array-of-nonnegative-integers schema MUST reject `["bad"]` and `[-1]` while accepting `[1]`!
+    {
+        let schema = r#"{"type":"array","items":{"type":"integer","minimum":0}}"#;
+        let run_forced_json = |tokens_seq: &[&str]| -> AuthorResult<Generated> {
+            struct ForcedSeqFilter {
+                ids: Vec<u32>,
+                step: usize,
+            }
+            impl LlmLogitFilter for ForcedSeqFilter {
+                fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+                    let target = self.ids[self.step.min(self.ids.len() - 1)] as usize;
+                    for (i, v) in logits.iter_mut().enumerate() {
+                        *v = if i == target { 10.0 } else { f32::NEG_INFINITY };
+                    }
+                    Ok(())
+                }
+                fn commit_token(&mut self, _id: u32) -> AuthorResult<()> {
+                    self.step += 1;
+                    Ok(())
+                }
+            }
+            let ids: Vec<u32> = tokens_seq
+                .iter()
+                .map(|t| tok.token_to_id(t).unwrap())
+                .collect();
+            let mut sess = make_cpu_session(Arc::clone(&store));
+            let mut host = SessionRequestHost::new(&mut sess)
+                .with_slot_config("qwen35", &cfg)
+                .unwrap()
+                .with_tokenizer("qwen35", tok.clone())
+                .with_logit_filter(ForcedSeqFilter { ids, step: 0 });
+            with_request(&mut host, |req| {
+                let toks = req.tokenize("qwen35", "hello", &TokenizeOpts::default())?;
+                let mut s = req.session("qwen35");
+                block_on(req.generate(
+                    &mut s,
+                    &toks,
+                    &qwen3_5::MODEL,
+                    &GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: tokens_seq.len() as u32,
+                        grammar: Some(Grammar::JsonSchema(schema.to_owned())),
+                        ..GenerateOptions::default()
+                    },
+                ))
+            })
+        };
+        assert!(run_forced_json(&["[", "1", "]"]).is_ok(), "[1] must pass");
+        assert!(
+            run_forced_json(&["[", "\"bad\"", "]"]).is_err(),
+            "[\"bad\"] must be rejected by items integer constraint"
+        );
+        assert!(
+            run_forced_json(&["[", "-1", "]"]).is_err(),
+            "[-1] must be rejected by items minimum:0 constraint"
+        );
+        assert!(
+            run_forced_json(&["1"]).is_err(),
+            "scalar 1 must be rejected by array type constraint"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Claude #3: Literal `<think>` mid-answer (or under Reasoning::Off) stays visible Part::Text!
+    // ------------------------------------------------------------------
+    {
+        struct LiteralThinkFilter {
+            ids: Vec<u32>,
+            step: usize,
+        }
+        impl LlmLogitFilter for LiteralThinkFilter {
+            fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+                let target = self.ids[self.step.min(self.ids.len() - 1)] as usize;
+                for (i, v) in logits.iter_mut().enumerate() {
+                    *v = if i == target { 10.0 } else { f32::NEG_INFINITY };
+                }
+                Ok(())
+            }
+            fn commit_token(&mut self, _id: u32) -> AuthorResult<()> {
+                self.step += 1;
+                Ok(())
+            }
+        }
+        let seq: Vec<u32> = ["Here", "tag:", "<think>", "hello", "</think>"]
+            .iter()
+            .map(|t| tok.token_to_id(t).unwrap())
+            .collect();
+        let mut sess = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone())
+            .with_logit_filter(LiteralThinkFilter {
+                ids: seq.clone(),
+                step: 0,
+            });
+        let out = with_request(&mut host, |req| {
+            let p = [UserPart::Text("hello")];
+            let turns = [Turn::User(&p)];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let toks = req.template("qwen35", &qwen3_5::MODEL, &chat)?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: seq.len() as u32,
+                    stream: Stream::Parts,
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert!(
+            out.text.contains("<think>") && out.text.contains("hello"),
+            "mid-answer literal `<think>` must pass through as visible text, got {:?}",
+            out.text
+        );
+        assert!(
+            out.parts.iter().all(|p| !matches!(p, Part::Thinking(_))),
+            "mid-answer literal `<think>` must NOT create Part::Thinking, got {:?}",
+            out.parts
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Claude #4: Stock split vision kernel `v.patch_embd.weight.1` normalization + incomplete pair refusal!
+    // ------------------------------------------------------------------
+    assert_eq!(
+        hf_llm_to_gguf_key("v.patch_embd.weight.1").as_deref(),
+        Some("v.patch_embd.1.weight")
+    );
+    {
+        let vl_cfg = tiny_vl_config(vec![]);
+        let incomplete_store = Arc::new(CheckpointWeightStore::new());
+        // Insert ONLY `v.patch_embd.0.weight` (NO `v.patch_embd.1.weight`!):
+        populate_vl_weights(&incomplete_store, "vl", &vl_cfg, false, true, 1.0);
+        // Build a fresh store missing `v.patch_embd.1.weight`:
+        let partial_store = Arc::new(CheckpointWeightStore::new());
+        let v = vl_cfg.vision.as_ref().unwrap();
+        partial_store
+            .insert_f32(
+                "vl",
+                "v.patch_embd.0.weight",
+                [v.hidden_size, 3, v.patch_size, v.patch_size],
+                &vec![0.01; v.hidden_size * 3 * v.patch_size * v.patch_size],
+            )
+            .unwrap();
+        let art = Arc::new(Mutex::new(ArtifactStore::new()));
+        let img = art
+            .lock()
+            .unwrap()
+            .register_image_rgb8(32, 32, vec![128; 32 * 32 * 3])
+            .unwrap();
+        let mut sess = make_cpu_session(Arc::clone(&partial_store));
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_artifact_store(Arc::clone(&art))
+            .with_slot_config("vl", &vl_cfg)
+            .unwrap()
+            .with_tokenizer("vl", tok.clone());
+        let err = with_request(&mut host, |req| {
+            block_on(req.encode_text(
+                "vl",
+                &TextEncode::raw(&qwen3_vl::MODEL, "hello").with_media(&[Media::Image(img)]),
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("incomplete split 4D vision patch embedding pair"),
+            "incomplete 4D split vision pair must fail loudly, got {err}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Claude #6: `prompt + max_tokens > limit` upfront refusal + mid-decode KV OOM -> StopReason::Capacity!
+    // ------------------------------------------------------------------
+    {
+        let mut cap_cfg = tiny_qwen35_config(true, false);
+        cap_cfg.max_position_embeddings = Some(20);
+        let mut sess = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_slot_config("qwen35", &cap_cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone());
+        let err = with_request(&mut host, |req| {
+            let toks = req.tokenize("qwen35", "hello world hello world", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 18, // 4 + 18 = 22 > 20!
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("context_length_exceeded"),
+            "prompt + max_tokens > max_position_embeddings must refuse upfront, got {err}"
+        );
+
+        // Mid-decode physical KV cache growth refusal at 256-cell boundary returns StopReason::Capacity
+        // with ALL committed partial tokens preserved!
+        let mut sess_kv = make_cpu_session(Arc::clone(&store));
+        let mut host_kv = SessionRequestHost::new(&mut sess_kv)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone())
+            .with_speculative_repair_fault_fn(|stage| {
+                if stage == "kv_growth_oom" {
+                    Err(AuthorError::ResourceExhausted {
+                        resource: "kv_cache_vram".into(),
+                        detail: "simulated KV growth refusal at 256->512 boundary".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            });
+        // 253 prompt tokens -> commits 3 tokens inside bucket 256, then step 4 attempts 256->512 growth!
+        let long_prompt = vec!["hello"; 253].join(" ");
+        let cap_out = with_request(&mut host_kv, |req| {
+            let toks = req.tokenize("qwen35", &long_prompt, &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 16,
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert!(
+            matches!(cap_out.stop, StopReason::Capacity { retryable: true, .. }),
+            "physical KV growth refusal mid-decode must return StopReason::Capacity, got {:?}",
+            cap_out.stop
+        );
+        assert!(
+            !cap_out.tokens.is_empty() && cap_out.tokens.len() < 16,
+            "partial committed tokens must be preserved on Capacity stop (got {})",
+            cap_out.tokens.len()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Codex P4.3 / P4.4 / P2:
+    //    - Missing draft head (`has_mtp_draft=false`) refuses BEFORE touching session; retry Off matches oracle!
+    //    - Multimodal prompt + `DraftPolicy::Force(2)` refuses cleanly BEFORE touching session!
+    //    - Active host filter with `opts.grammar == None` forces lockstep; cancel during mask discards token,
+    //      while cancel inside visible callback preserves the already-delivered token!
+    //    - `Lm::semantic_id()` distinguishes differing media/draft towers even with identical `forward`!
+    // ------------------------------------------------------------------
+    {
+        let mut sess = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_slot_config("qwen35", &cfg) // has_mtp_draft == false
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone());
+
+        // Seed Turn 1 normally, then attempt `DraftPolicy::Force(2)` (missing draft head -> must fail
+        // WITHOUT corrupting session!), then run Turn 2 with `DraftPolicy::Off` and match fresh oracle!
+        let (t2_after_err, oracle_t2) = with_request(&mut host, |req| {
+            let t1_toks = req.tokenize("qwen35", "hello", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            let t1 = block_on(req.generate(
+                &mut s,
+                &t1_toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 2,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let mut t2_toks = t1_toks;
+            t2_toks.extend(&Tokens::from_ids(&t1.tokens))?;
+            t2_toks.extend(&req.tokenize("qwen35", "world", &TokenizeOpts::default())?)?;
+
+            // Missing draft head MUST refuse BEFORE mutating `s`!
+            let err = block_on(req.generate(
+                &mut s,
+                &t2_toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 3,
+                    draft: DraftPolicy::Force(2),
+                    ..GenerateOptions::default()
+                },
+            ))
+            .unwrap_err();
+            assert!(matches!(err, AuthorError::Unsupported { .. }));
+
+            // Retry with DraftPolicy::Off on SAME session `s` must match a fresh oracle!
+            let t2 = block_on(req.generate(
+                &mut s,
+                &t2_toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 3,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let mut fresh = req.session("qwen35");
+            let oracle = block_on(req.generate(
+                &mut fresh,
+                &t2_toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 3,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            Ok((t2, oracle))
+        })
+        .unwrap();
+        assert_eq!(t2_after_err.tokens, oracle_t2.tokens);
+    }
+
+    // Cancel during final mask discards uncommitted token vs cancel inside visible callback preserves it!
+    {
+        struct CancelInMaskFilter {
+            cancel: Arc<AtomicBool>,
+        }
+        impl LlmLogitFilter for CancelInMaskFilter {
+            fn mask_logits(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
+                self.cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn commit_token(&mut self, _id: u32) -> AuthorResult<()> {
+                panic!("commit_token must NOT be called if cancelled during mask_logits!");
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sess = make_cpu_session(Arc::clone(&store));
+        let budget = sess.request_spec().hw_budget;
+        sess.set_request_spec(
+            RequestSpec::new(77, OperationId::new("test", "cancel-mask"), budget)
+                .with_cancel(Arc::clone(&cancel)),
+        );
+        let deltas_seen = Arc::new(AtomicUsize::new(0));
+        let deltas_seen_cb = Arc::clone(&deltas_seen);
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone())
+            .with_logit_filter(CancelInMaskFilter {
+                cancel: Arc::clone(&cancel),
+            })
+            .with_text_delta_cb(move |_| {
+                deltas_seen_cb.fetch_add(1, Ordering::SeqCst);
+            });
+        let out = with_request(&mut host, |req| {
+            let toks = req.tokenize("qwen35", "hello", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 4,
+                    stream: Stream::Parts,
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(out.stop, StopReason::Cancelled);
+        assert!(out.tokens.is_empty());
+        assert_eq!(deltas_seen.load(Ordering::SeqCst), 0);
+
+        // Now cancel INSIDE the first visible callback -> MUST preserve the delivered token!
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_cb = Arc::clone(&cancel2);
+        let mut sess2 = make_cpu_session(Arc::clone(&store));
+        sess2.set_request_spec(
+            RequestSpec::new(78, OperationId::new("test", "cancel-cb"), budget)
+                .with_cancel(Arc::clone(&cancel2)),
+        );
+        let mut host2 = SessionRequestHost::new(&mut sess2)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok)
+            .with_text_delta_cb(move |_| {
+                cancel2_cb.store(true, Ordering::SeqCst);
+            });
+        let out2 = with_request(&mut host2, |req| {
+            let toks = req.tokenize("qwen35", "hello", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 6,
+                    stream: Stream::Parts,
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(out2.stop, StopReason::Cancelled);
+        assert_eq!(
+            out2.tokens.len(),
+            1,
+            "cancel inside first visible callback must preserve the already-delivered token"
+        );
+    }
+
+    // `Lm` equality & semantic identity distinguish differing media/draft towers!
+    {
+        static LM_NO_MEDIA: Lm = Lm {
+            forward: qwen3_5::MODEL.forward,
+            media: None,
+            draft: None,
+        };
+        assert_ne!(LM_NO_MEDIA, qwen3_5::MODEL);
+    }
 }

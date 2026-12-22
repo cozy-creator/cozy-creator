@@ -1055,14 +1055,26 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
     } else {
         let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
             "v.patch_embd.0"
-        } else {
+        } else if o.has_weight("v.patch_embd.weight") {
             "v.patch_embd"
-        };
-        let conv1_key = if o.has_weight("v.patch_embd.1.weight") {
-            "v.patch_embd.1"
         } else {
-            conv0_key
+            return Err(AuthorError::InvalidOp {
+                op: "qwen3_vl::vision_tower".into(),
+                detail: "missing vision patch embedding kernel (`v.patch_embd.weight` or `v.patch_embd.0.weight`)".into(),
+            });
         };
+        // Require the matching second temporal kernel for split 4D Conv2d checkpoints (normalized
+        // from stock `llama.cpp b13235` `v.patch_embd.weight.1` -> `v.patch_embd.1.weight` at
+        // import); refuse an incomplete pair loudly instead of silently applying kernel 0 twice!
+        if !o.has_weight("v.patch_embd.1.weight") {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen3_vl::vision_tower".into(),
+                detail: format!(
+                    "incomplete split 4D vision patch embedding pair: found `{conv0_key}.weight` but missing second temporal kernel `v.patch_embd.1.weight` (alias of `v.patch_embd.weight.1`)"
+                ),
+            });
+        }
+        let conv1_key = "v.patch_embd.1";
         let e0 = o.conv2d_grouped(
             conv0_key,
             f0,

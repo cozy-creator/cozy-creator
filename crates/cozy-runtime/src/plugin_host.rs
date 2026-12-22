@@ -160,8 +160,8 @@ impl PluginRegistry {
             .expect("built-in MinimaxH3ImagePlugin registration must never collide");
         reg.register(minimax_h3::PH3ImagePlugin::new())
             .expect("built-in PH3ImagePlugin registration must never collide");
-        reg.register(crate::native_llm_plugin::StrassenNativeLlmPlugin)
-            .expect("built-in StrassenNativeLlmPlugin registration must never collide");
+        reg.register(qwen_lm::NativeLlmPlugin)
+            .expect("built-in NativeLlmPlugin registration must never collide");
         reg
     }
 

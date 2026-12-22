@@ -4,11 +4,11 @@ use thiserror::Error;
 
 use crate::types::MediaKind;
 
-/// A request needs an LLM or LLM text encoder architecture that is not yet implemented in the
-/// native Strassen LLM runtime (cr-445). Raised before any GPU rental or GPU work; never skip
-/// the requested model or silently fall back.
+/// A request needs an LLM or LLM text encoder architecture that is not yet available in this
+/// runtime. Raised before any GPU rental or GPU work; never skip the requested model or silently
+/// fall back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-#[error("model architecture is not yet supported by the native Strassen LLM runtime (currently supported: Qwen3, Qwen3-VL, Qwen3.5; see cr-445)")]
+#[error("no native LLM runtime is available for this model yet")]
 pub struct LlmUnavailable;
 
 impl LlmUnavailable {

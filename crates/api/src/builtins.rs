@@ -38,29 +38,12 @@ impl BuiltinRuntime {
         }
     }
 
-    /// Whether this build can run `(package, entrypoint)` under this runtime: the one answer
-    /// behind Engine's `llm_unavailable` refusal and Calcifer's prompt-enhancer availability.
-    ///
-    /// Native `strassen-llm` serves `_/qwen3.5` (`ask`, `caption`, `write`, `quantize`) and
-    /// `_/qwen3` (`ask`, `caption`, `write`, `quantize`) on `Qwen3`, `Qwen3-VL`, and `Qwen3.5`
-    /// checkpoints (`cr-445`). Unimplemented LLM families (`_/qwen4`, `_/qwen3.6`, `gemma4`, etc.)
-    /// remain honestly `Err(LlmUnavailable)`.
-    pub fn servable(
-        self,
-        package: &str,
-        entrypoint: Option<&str>,
-    ) -> Result<(), LlmUnavailable> {
+    /// Whether this build can run packages of this runtime: the one answer behind Engine's
+    /// `llm_unavailable` refusal and Calcifer's prompt-enhancer availability.
+    pub const fn servable(self) -> Result<(), LlmUnavailable> {
         match self {
             Self::Strassen => Ok(()),
-            Self::Llm => {
-                let pkg = normalize_package(package);
-                let ep = entrypoint.map(|e| e.trim().to_ascii_lowercase());
-                match (pkg.as_str(), ep.as_deref()) {
-                    ("_/qwen3.5", None | Some("ask" | "caption" | "write" | "quantize")) => Ok(()),
-                    ("_/qwen3", None | Some("ask" | "caption" | "write" | "quantize")) => Ok(()),
-                    _ => Err(LlmUnavailable),
-                }
-            }
+            Self::Llm => Err(LlmUnavailable),
         }
     }
 }
@@ -235,19 +218,12 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     }
 }
 
-/// Whether this build can run the built-in callable `tool_id` (`qwen3.5/ask`, `qwen4/ask`);
-/// a package that isn't built in is Engine's to judge.
+/// Whether this build can run the built-in callable `tool_id` (`qwen4/ask`); a package that isn't
+/// built in is Engine's to judge.
 pub fn servable(tool_id: &str) -> Result<(), LlmUnavailable> {
     let plain = node::plain(tool_id.trim());
-    let (package, entrypoint) = match Published::parse(plain) {
-        Ok(parsed) => (parsed.package, parsed.function),
-        Err(_) => (plain.to_owned(), None),
-    };
-    find(&package).map_or(Ok(()), |builtin| {
-        builtin
-            .runtime
-            .servable(builtin.package, entrypoint.as_deref())
-    })
+    let package = Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package);
+    find(&package).map_or(Ok(()), |builtin| builtin.runtime.servable())
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
@@ -410,26 +386,6 @@ mod tests {
         assert!(tool_of("hidream-o1/generate").is_some());
         assert!(tool_of("_/minimax-h3/generate").is_some());
         assert!(tool_of("orbit").is_some());
-    }
-
-    #[test]
-    fn native_strassen_llm_servable_policy_gates_supported_vs_unimplemented_models() {
-        assert_eq!(servable("qwen3.5/ask"), Ok(()));
-        assert_eq!(servable("_/qwen3.5/ask"), Ok(()));
-        assert_eq!(servable("qwen3.5/caption"), Ok(()));
-        assert_eq!(servable("_/qwen3.5/caption"), Ok(()));
-        assert_eq!(servable("qwen3/ask"), Ok(()));
-        assert_eq!(servable("_/qwen3/ask"), Ok(()));
-        assert_eq!(servable("flux-2/image"), Ok(()));
-        assert_eq!(servable("flux.3-klein/generate_turbo"), Ok(()));
-        assert_eq!(servable("qwen4/ask"), Err(LlmUnavailable));
-        assert_eq!(servable("_/qwen4/ask"), Err(LlmUnavailable));
-        assert_eq!(servable("qwen4/caption"), Err(LlmUnavailable));
-        assert_eq!(servable("qwen3.6/ask"), Err(LlmUnavailable));
-        assert_eq!(
-            BuiltinRuntime::Llm.servable("gemma4", Some("ask")),
-            Err(LlmUnavailable)
-        );
     }
 
     #[test]
