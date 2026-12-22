@@ -958,10 +958,12 @@ fn control_entrypoint_registration_and_no_direct_bypass() {
         .unwrap();
     let mut host = SessionRequestHost::new(&mut session).with_artifact_store(artifacts);
 
+    let token = host.dispatch_token();
     let (raw_echo, typed_echo, rt_img) = with_request(&mut host, |req| {
         block_on(async {
             let raw = reg
                 .dispatch(
+                    &token,
                     "author-probe",
                     "echo",
                     Some(probe_pkg::ECHO.schema_hash()),
@@ -969,9 +971,11 @@ fn control_entrypoint_registration_and_no_direct_bypass() {
                     serde_json::json!(41),
                 )
                 .await?;
-            let typed = reg.dispatch_typed(probe_pkg::ECHO, req, 41u32).await?;
+            let typed = reg
+                .dispatch_typed(&token, probe_pkg::ECHO, req, 41u32)
+                .await?;
             let out_img = reg
-                .dispatch_typed(probe_pkg::ROUNDTRIP_IMAGE, req, img_in.clone())
+                .dispatch_typed(&token, probe_pkg::ROUNDTRIP_IMAGE, req, img_in.clone())
                 .await?;
             Ok::<_, AuthorError>((raw, typed, out_img))
         })

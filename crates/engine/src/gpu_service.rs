@@ -4447,7 +4447,20 @@ impl Pool {
     }
 
     /// Under Option B `NodeScheduler`, deviceless roots do not hold static between-step GPU lanes.
+    ///
+    /// NOTE (`review-5400-delta` A1): this method does NOT yet release an active GPU parent's
+    /// scheduler lane back to `NodeScheduler::Core` or re-admit it after child completion. Until
+    /// real lane suspension is wired here, [`Self::supports_gpu_parent_suspension`] returns
+    /// `false` so `Engine::calls` refuses `Request::GpuRelease` for `degree >= 1` parents loudly
+    /// instead of deadlocking a single-GPU A->B->A call.
     pub(crate) fn release(&self, _engine: &Engine, _root: &RootKey) {}
+
+    /// Whether [`Self::release`] truly suspends an active `degree >= 1` parent's scheduler lane
+    /// and re-acquires it cleanly on resume (`review-5400-delta` A1).
+    #[inline]
+    pub(crate) fn supports_gpu_parent_suspension(&self) -> bool {
+        false
+    }
 
     /// Background page-cache staging & out-of-band `Command::Prewarm` coordination for the next
     /// queued GPU root once the active GPU call has stepped (`stage_queued_next`).

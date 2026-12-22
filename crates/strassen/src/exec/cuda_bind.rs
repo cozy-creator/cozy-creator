@@ -69,6 +69,11 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
         "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::masked_sdpa_dense"
+        | "cuda_backend::masked_sdpa_causal"
+        | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
+        "cuda_backend::timestep_embedding" => (OpTag::TimestepEmbedding, DENSE),
+        "cuda_backend::tap" => (OpTag::Tap, ANY),
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
@@ -831,6 +836,107 @@ fn check_operands(
                 .map_err(|e| e.to_string())?;
             }
             Ok(())
+        }
+        OpKind::MaskedAttention { params: p, extra } => {
+            let expected_ins = 3
+                + usize::from(extra.key_len_input.is_some())
+                + usize::from(extra.bias_input.is_some());
+            arity(ins, outs, expected_ins, 1)?;
+            let [b, sq, h, hd] = bshd(ins[0], "q")?;
+            let [kb, sk, kh, khd] = bshd(ins[1], "k")?;
+            same(ins[1], ins[2], "v vs k")?;
+            same(ins[0], outs[0], "masked_attention output vs q")?;
+            ensure(ins[1].dtype == ins[0].dtype, || {
+                "q and k/v dtypes differ".to_owned()
+            })?;
+            ensure(
+                p.heads > 0
+                    && p.kv_heads > 0
+                    && p.heads.is_multiple_of(p.kv_heads)
+                    && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                || {
+                    format!(
+                        "masked_attention q {:?} / k {:?} disagree with {p:?}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
+            ensure(has_workspace, || {
+                format!("{kernel_id} needs an F32 masked score workspace")
+            })?;
+            if let Some(kl_idx) = extra.key_len_input {
+                ensure(kl_idx < ins.len(), || {
+                    format!("key_len_input index {kl_idx} out of bounds for {}", ins.len())
+                })?;
+                let kl = ins[kl_idx];
+                ensure(
+                    matches!(kl.dtype, DType::I64 | DType::I32)
+                        && (kl.shape.is_empty() || kl.shape == [1] || kl.shape == [b]),
+                    || {
+                        format!(
+                            "masked_attention key_len must be I64/I32 with shape [], [1], or [{b}], got {:?} {}",
+                            kl.shape, kl.dtype
+                        )
+                    },
+                )?;
+            }
+            if let Some((b_idx, b_kind)) = extra.bias_input {
+                ensure(b_idx < ins.len(), || {
+                    format!("bias_input index {b_idx} out of bounds for {}", ins.len())
+                })?;
+                let bd = ins[b_idx];
+                ensure(
+                    matches!(bd.dtype, DType::F32 | DType::Bf16 | DType::Fp16),
+                    || format!("masked_attention bias dtype {} must be float", bd.dtype),
+                )?;
+                match b_kind {
+                    crate::exec::graph::AttnBiasKind::Key => {
+                        let _ = (sq, sk);
+                        ensure(
+                            !bd.shape.is_empty() && bd.shape.len() <= 4,
+                            || format!("Bias::Key rank must be 1..=4, got {:?}", bd.shape),
+                        )?;
+                    }
+                    crate::exec::graph::AttnBiasKind::Segment => {
+                        let nq = extra.q_segments.len();
+                        let nk = extra.k_segments.len();
+                        ensure(
+                            nq > 0
+                                && nk > 0
+                                && bd.shape.len() >= 2
+                                && bd.shape.len() <= 4
+                                && bd.shape[bd.shape.len() - 2] == nq
+                                && bd.shape[bd.shape.len() - 1] == nk,
+                            || {
+                                format!(
+                                    "Bias::Segment expects trailing [{nq}, {nk}], got {:?}",
+                                    bd.shape
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        OpKind::TimestepEmbedding { dim, .. } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(*dim > 0, || "timestep_embedding dim must be > 0".to_owned())?;
+            ensure(
+                matches!(ins[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
+                    && outs[0].dtype == ins[0].dtype
+                    && outs[0].shape.last() == Some(dim),
+                || {
+                    format!(
+                        "timestep_embedding {:?} ({}) -> {:?} ({}) incompatible with dim={dim}",
+                        ins[0].shape, ins[0].dtype, outs[0].shape, outs[0].dtype
+                    )
+                },
+            )
+        }
+        OpKind::Tap { .. } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "tap output")
         }
         OpKind::RoPE { head_dim, .. } => {
             arity(ins, outs, 3, 1)?;

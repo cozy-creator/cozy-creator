@@ -1908,7 +1908,63 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
-            OpKind::Reshape { .. } => {
+            OpKind::TimestepEmbedding {
+                dim,
+                scale,
+                cos_first,
+                shift,
+                max_period,
+                round_input,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let batch = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let half = *dim / 2;
+                let denom = (half as f64 - f64::from(shift.to_f32())).max(1.0);
+                let log_period = f64::from(max_period.to_f32().max(1.0)).ln();
+                let sc = scale.to_f32();
+                for b in 0..batch {
+                    let raw = read_elem_f32(&self.arena, in_off, b, in_desc.dtype)?;
+                    let t_eff = if *round_input {
+                        let q = bf16_bits_to_f32(f32_to_bf16_bits(raw));
+                        bf16_bits_to_f32(f32_to_bf16_bits(q * sc))
+                    } else {
+                        raw * sc
+                    };
+                    let base = b * *dim;
+                    for i in 0..half {
+                        let freq = (-log_period * (i as f64) / denom).exp();
+                        let angle = f64::from(t_eff) * freq;
+                        let s = angle.sin() as f32;
+                        let c = angle.cos() as f32;
+                        let (first, second) = if *cos_first { (c, s) } else { (s, c) };
+                        write_elem_f32(&mut self.arena, out_off, base + i, out_desc.dtype, first)?;
+                        write_elem_f32(
+                            &mut self.arena,
+                            out_off,
+                            base + half + i,
+                            out_desc.dtype,
+                            second,
+                        )?;
+                    }
+                    if *dim % 2 == 1 {
+                        write_elem_f32(
+                            &mut self.arena,
+                            out_off,
+                            base + *dim - 1,
+                            out_desc.dtype,
+                            0.0,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::Tap { .. } | OpKind::Reshape { .. } => {
                 let in_slice = input_slices[0].1;
                 let out_slice = output_slices[0].1;
                 let len = in_slice.len as usize;

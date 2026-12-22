@@ -358,7 +358,7 @@ pub fn plan_graph_ulysses(graph: &OpGraph) -> Result<UlyssesGraphPlan, PlanError
     let (mut peak_comm_scratch_bytes, mut total_local_attention_activation_bytes) = (0u64, 0u64);
 
     for node in &graph.nodes {
-        if let OpKind::Attention(p) = &node.op
+        if let OpKind::Attention(p) | OpKind::MaskedAttention { params: p, .. } = &node.op
             && node.sequence_parallel
         {
             let (Some(&q_id), Some(&k_id)) = (node.inputs.first(), node.inputs.get(1)) else {

@@ -990,6 +990,54 @@ pub struct UlyssesAttnMeta {
     pub global_seq_kv: usize,
 }
 
+/// Segment attention visibility class carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnSegKind {
+    Causal,
+    Block,
+    Dense,
+    Isolated,
+}
+
+/// Additive attention score bias layout carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnBiasKind {
+    Key,
+    Segment,
+}
+
+/// Extended masking, dynamic `key_len`, and additive score `bias` metadata for
+/// [`OpKind::MaskedAttention`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttnExtraMeta {
+    pub q_segments: Vec<(AttnSegKind, usize)>,
+    pub k_segments: Vec<(AttnSegKind, usize)>,
+    /// Index into `node.inputs` holding the runtime valid key-length tensor (`I64` or `I32`).
+    pub key_len_input: Option<usize>,
+    /// Index into `node.inputs` holding the additive score bias tensor plus its [`AttnBiasKind`].
+    pub bias_input: Option<(usize, AttnBiasKind)>,
+}
+
+impl AttnExtraMeta {
+    /// Returns `true` when this metadata requires explicit additive masking/biasing beyond plain
+    /// dense/causal SDPA.
+    #[inline]
+    pub fn needs_mask_or_bias(&self) -> bool {
+        self.key_len_input.is_some()
+            || self.bias_input.is_some()
+            || self
+                .q_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+            || self
+                .k_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+    }
+}
+
 /// FFN activation inside [`OpKind::Moe`] (`A15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1128,6 +1176,7 @@ pub enum OpTag {
     GroupNorm,
     Linear,
     Attention,
+    MaskedAttention,
     RoPE,
     QkNormRope,
     Modulate,
@@ -1171,6 +1220,8 @@ pub enum OpTag {
     ShardSequence,
     GatherSequence,
     Moe,
+    TimestepEmbedding,
+    Tap,
 }
 
 impl OpTag {
@@ -1181,6 +1232,7 @@ impl OpTag {
         Self::GroupNorm,
         Self::Linear,
         Self::Attention,
+        Self::MaskedAttention,
         Self::RoPE,
         Self::QkNormRope,
         Self::Modulate,
@@ -1224,6 +1276,8 @@ impl OpTag {
         Self::ShardSequence,
         Self::GatherSequence,
         Self::Moe,
+        Self::TimestepEmbedding,
+        Self::Tap,
     ];
 
     #[inline]
@@ -1234,6 +1288,7 @@ impl OpTag {
             Self::GroupNorm => "group_norm",
             Self::Linear => "linear",
             Self::Attention => "attention",
+            Self::MaskedAttention => "masked_attention",
             Self::RoPE => "rope",
             Self::QkNormRope => "qk_norm_rope",
             Self::Modulate => "modulate",
@@ -1277,6 +1332,8 @@ impl OpTag {
             Self::ShardSequence => "shard_sequence",
             Self::GatherSequence => "gather_sequence",
             Self::Moe => "moe",
+            Self::TimestepEmbedding => "timestep_embedding",
+            Self::Tap => "tap",
         }
     }
 }
@@ -1314,6 +1371,13 @@ pub enum OpKind {
         bias: Option<WeightRef>,
     },
     Attention(AttentionParams),
+    /// Attention with explicit segment masks (`Causal`/`Block`/`Dense`/`Isolated`), dynamic
+    /// runtime `key_len`, additive score `bias` (`Key`/`Segment`), or block-causal masking
+    /// (`A13` / `review-5400-delta` A3).
+    MaskedAttention {
+        params: AttentionParams,
+        extra: AttnExtraMeta,
+    },
     RoPE {
         head_dim: usize,
         interleaved: bool,
@@ -1555,6 +1619,19 @@ pub enum OpKind {
         expert_weights: Vec<MoeExpertWeights>,
         shared_weights: Vec<MoeExpertWeights>,
     },
+    /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
+    TimestepEmbedding {
+        dim: usize,
+        scale: CanonicalF32,
+        cos_first: bool,
+        shift: CanonicalF32,
+        max_period: CanonicalF32,
+        round_input: bool,
+    },
+    /// Opt-in named activation probe for `cozy-eval` parity (`Ops::tap`).
+    Tap {
+        name: String,
+    },
 }
 
 impl OpKind {
@@ -1566,6 +1643,7 @@ impl OpKind {
             Self::GroupNorm { .. } => OpTag::GroupNorm,
             Self::Linear { .. } => OpTag::Linear,
             Self::Attention(_) => OpTag::Attention,
+            Self::MaskedAttention { .. } => OpTag::MaskedAttention,
             Self::RoPE { .. } => OpTag::RoPE,
             Self::QkNormRope { .. } => OpTag::QkNormRope,
             Self::Modulate { .. } => OpTag::Modulate,
@@ -1609,6 +1687,8 @@ impl OpKind {
             Self::ShardSequence { .. } => OpTag::ShardSequence,
             Self::GatherSequence { .. } => OpTag::GatherSequence,
             Self::Moe { .. } => OpTag::Moe,
+            Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
+            Self::Tap { .. } => OpTag::Tap,
         }
     }
 
@@ -1638,6 +1718,7 @@ impl OpKind {
                 .map(|e| &e.up_proj)
                 .or(Some(router_weight)),
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
@@ -1669,7 +1750,9 @@ impl OpKind {
             | Self::Expand { .. }
             | Self::ScaleBy
             | Self::ShardSequence { .. }
-            | Self::GatherSequence { .. } => None,
+            | Self::GatherSequence { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => None,
         }
     }
 
@@ -1759,6 +1842,7 @@ impl OpKind {
                 }
             }
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
@@ -1790,7 +1874,9 @@ impl OpKind {
             | Self::Expand { .. }
             | Self::ScaleBy
             | Self::ShardSequence { .. }
-            | Self::GatherSequence { .. } => {}
+            | Self::GatherSequence { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => {}
         }
         out
     }
@@ -1820,9 +1906,12 @@ impl OpKind {
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
             | Self::L2NormalizeRows { .. }
-            | Self::Moe { .. } => true,
+            | Self::Moe { .. }
+            | Self::Tap { .. } => true,
             Self::GroupNorm { .. }
             | Self::Attention(_)
+            | Self::MaskedAttention { .. }
+            | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
             | Self::Reshape { .. }
@@ -2105,6 +2194,65 @@ impl CanonicalHasher {
                     Some(s) => {
                         self.write_u8(1);
                         self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+            }
+            OpKind::MaskedAttention { params: p, extra } => {
+                self.write_usize(p.heads);
+                self.write_usize(p.kv_heads);
+                self.write_usize(p.head_dim);
+                match p.mask {
+                    AttentionMask::Dense => self.write_u8(1),
+                    AttentionMask::Causal => self.write_u8(2),
+                    AttentionMask::BlockSparse { block_size } => {
+                        self.write_u8(3);
+                        self.write_usize(block_size);
+                    }
+                    AttentionMask::RowBias => self.write_u8(4),
+                }
+                match p.scale {
+                    Some(s) => {
+                        self.write_u8(1);
+                        self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+                self.write_usize(extra.q_segments.len());
+                for &(k, len) in &extra.q_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                self.write_usize(extra.k_segments.len());
+                for &(k, len) in &extra.k_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                match extra.key_len_input {
+                    Some(idx) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                    }
+                    None => self.write_u8(0),
+                }
+                match extra.bias_input {
+                    Some((idx, kind)) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                        self.write_u8(match kind {
+                            AttnBiasKind::Key => 1,
+                            AttnBiasKind::Segment => 2,
+                        });
                     }
                     None => self.write_u8(0),
                 }
@@ -2486,6 +2634,24 @@ impl CanonicalHasher {
                     self.write_weight_ref(&ew.down_proj);
                 }
             }
+            OpKind::TimestepEmbedding {
+                dim,
+                scale,
+                cos_first,
+                shift,
+                max_period,
+                round_input,
+            } => {
+                self.write_usize(*dim);
+                self.write_u32(scale.to_bits());
+                self.write_u8(u8::from(*cos_first));
+                self.write_u32(shift.to_bits());
+                self.write_u32(max_period.to_bits());
+                self.write_u8(u8::from(*round_input));
+            }
+            OpKind::Tap { name } => {
+                self.write_str(name);
+            }
         }
     }
 
@@ -2540,11 +2706,15 @@ impl OpGraph {
         Ok(cloned)
     }
 
-    /// Returns `true` when any [`OpKind::Attention`] node opts into Ulysses sequence parallelism.
+    /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
     pub fn has_sequence_parallel_attention(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|n| n.sequence_parallel && matches!(n.op, OpKind::Attention(_)))
+        self.nodes.iter().any(|n| {
+            n.sequence_parallel
+                && matches!(
+                    n.op,
+                    OpKind::Attention(_) | OpKind::MaskedAttention { .. }
+                )
+        })
     }
 
     /// Returns `true` when the graph contains any sequence-partitioning op (`ShardSequence` /
