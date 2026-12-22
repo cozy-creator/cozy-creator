@@ -19,10 +19,9 @@ use serde::Serialize;
 use strassen::Engine;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
-    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
-    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
-    TextMeta, TokenKind, WeightSlot,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
+    ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media, OperationId, OperationRegistry,
+    RequestSpec, Tap, Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -301,7 +300,7 @@ fn build_text_encode_request(
         match tap {
             Tap::FinalNorm => saw_final_norm = true,
             Tap::PreFinalNorm => saw_pre_final_norm = true,
-            Tap::BlockOut(i) | Tap::AfterMedia(i) => layer_indices.push(*i as usize),
+            Tap::BlockOut(i) | Tap::AfterMedia(i) => layer_indices.push(*i as i32),
             Tap::Embedding | Tap::Named(_, _) => {}
         }
     }

@@ -970,6 +970,7 @@ pub trait RequestHost {
         (0, 0)
     }
 
+    #[allow(private_interfaces)]
     fn llm_prefix_lookup(
         &mut self,
         _query: &LlmPrefixQuery,
@@ -977,10 +978,12 @@ pub trait RequestHost {
         Ok(None)
     }
 
+    #[allow(private_interfaces)]
     fn llm_prefix_store(&mut self, _input: LlmPrefixStoreInput) -> AuthorResult<()> {
         Ok(())
     }
 
+    #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, _event: LlmStatEvent) {}
 
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
@@ -3873,6 +3876,7 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.weights_revision_pair()
     }
 
+    #[allow(private_interfaces)]
     fn llm_prefix_lookup(
         &mut self,
         query: &LlmPrefixQuery,
@@ -3917,6 +3921,7 @@ impl RequestHost for SessionRequestHost<'_> {
         }))
     }
 
+    #[allow(private_interfaces)]
     fn llm_prefix_store(&mut self, input: LlmPrefixStoreInput) -> AuthorResult<()> {
         self.reclaim_dropped_handles();
         let mut cached_layers = Vec::with_capacity(input.layers.len());
@@ -3983,6 +3988,7 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
+    #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, event: LlmStatEvent) {
         match event {
             LlmStatEvent::GraphRecorded => {
