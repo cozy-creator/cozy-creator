@@ -677,12 +677,19 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         0
     );
 
-    // 3. Rolled-back tentative output from `reuse_err` was released on drop, AND direct
-    //    device-resident readback of a REAL computed output (never a trivial import-then-readback,
-    //    `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
-    let aborted_id = host.last_graph_output_backings()[0].1.clone();
+    // 3. `reuse_err` refused `MissingLineage` before launching a wasted graph (1 Heun sample +
+    //    2 advance steps == 3 total graph runs), finished state handles release on reclaim, AND
+    //    direct device-resident readback of a REAL computed output (never a trivial
+    //    import-then-readback, `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
+    assert_eq!(
+        host.run_io_history().len(),
+        3,
+        "MissingLineage must refuse before launching a wasted graph"
+    );
+    host.reclaim_dropped();
+    let released_id = host.last_graph_output_backings()[0].1.clone();
     assert!(matches!(
-        host.session_mut().readback_tensor(&aborted_id),
+        host.session_mut().readback_tensor(&released_id),
         Err(AuthorError::Exec(ExecError::ValueLost { .. }))
     ));
     with_request(&mut host, |req| {
