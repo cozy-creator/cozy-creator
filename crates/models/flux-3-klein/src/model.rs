@@ -358,11 +358,11 @@ pub fn flux3_klein_cached_step_pair<'g>(
         )?;
         let cond_v = ops.slice(both_v, 0, 0, img_tokens)?;
         let uncond_v = ops.slice(both_v, 0, img_tokens, img_tokens)?;
-        Ok(Preds::both(cond_v, uncond_v))
+        Ok(Preds::joint(cond_v, uncond_v))
     } else {
         let cond_v = run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, use_int8_attn, cfg)?;
         let uncond_v = run_joint_blocks_and_head(ops, img_h, neg_txt, neg_ref_cached, single_mod_img, neg_mod_txt, mod_final, cos_neg, sin_neg, use_int8_attn, cfg)?;
-        Ok(Preds::both(cond_v, uncond_v))
+        Ok(Preds::joint(cond_v, uncond_v))
     }
 }
 

@@ -28,8 +28,8 @@ use strassen::author::{
     TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, HostImage, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
@@ -1050,7 +1050,7 @@ impl HostAuthorSession {
                         if let Some(max_l) = *max_layers {
                             self.slot_configs.insert(
                                 slot.slot_name.clone(),
-                                mounted.config_json_with_depth(max_l),
+                                mounted.config_json_for_depth(max_l),
                             );
                         }
                     } else if let Some(tpl_fn) = fallback_template {
@@ -1557,7 +1557,7 @@ impl HostAuthorSession {
             if let Ok(single) = serde_json::from_value::<Image>(raw_output.clone()) {
                 vec![single]
             } else if let Ok(coll) = serde_json::from_value::<Images>(raw_output.clone()) {
-                coll.items
+                coll.0
             } else if let Ok(list) = serde_json::from_value::<Vec<Image>>(raw_output.clone()) {
                 list
             } else {

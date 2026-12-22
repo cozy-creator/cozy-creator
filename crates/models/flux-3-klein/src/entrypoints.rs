@@ -459,7 +459,7 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
                 .reusable()
                 .await?;
             let neg_branch = (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached);
-            let guided = Guided::cfg(layout.guidance_scale, pos_branch, neg_branch);
+            let guided = Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
             req.sample(init_f32, &sampler, &guided, |ops, x_f32, st, br| {
                 let t_sin = st.tensor("t_sin")?;
                 flux3_klein_cached_step_pair(ops, &cfg, ops.cast(x_f32, DType::Bf16)?, t_sin, br, use_int8_attn)

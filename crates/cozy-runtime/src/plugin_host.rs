@@ -2161,10 +2161,10 @@ mod tests {
     #[entrypoint(package = "_/synthetic-migrated")]
     async fn generate(req: &mut Request<'_>, args: SyntheticInputs) -> strassen::AuthorResult<Image> {
         let SyntheticInputsFields { prompt, steps } = args.into_fields();
-        req.set_output_meta("prompt", prompt);
-        req.set_output_meta("steps", steps);
+        req.set_output_meta("prompt", json!(prompt));
+        req.set_output_meta("steps", json!(steps));
         let img = HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?;
-        req.image_from_host(&img, ImageEncode::Png)
+        req.image_from_host(img, &ImageEncode::png()).await
     }
 
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =
