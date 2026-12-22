@@ -174,7 +174,7 @@ pub enum MediaAttention {
 
 /// Per-layer KV cache residency & aliasing policy passed to [`Kv::attend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Cache {
     Full,
     Sliding(u32),
@@ -1138,7 +1138,7 @@ impl Tokens {
 
 /// Structured assistant output part (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Part {
     Thinking(String),
     Text(String),
@@ -1241,7 +1241,7 @@ impl Default for Penalties {
 
 /// Constrained decoding grammar (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Grammar {
     JsonSchema(String),
     Lark(String),
@@ -1297,7 +1297,7 @@ impl Default for GenerateOptions {
 
 /// Terminal stop reason reported on [`Generated::stop`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum StopReason {
     Eos,
     StopString(String),

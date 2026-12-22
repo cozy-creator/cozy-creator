@@ -4609,17 +4609,7 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn create_zeros(&mut self, desc: TensorDesc) -> AuthorResult<HandleRecord> {
         self.reclaim_dropped_handles();
-        let byte_len =
-            usize::try_from(desc.byte_len()?).map_err(|_| AuthorError::InvalidShape {
-                op: "create_zeros".into(),
-                detail: "byte length overflows usize".into(),
-            })?;
-        let zeros = vec![0u8; byte_len];
-        let dev_id = self.session.import_tensor(desc, &zeros)?;
-        self.transfer_totals.import_bytes = self
-            .transfer_totals
-            .import_bytes
-            .saturating_add(byte_len as u64);
+        let dev_id = self.session.alloc_zeroed_tensor(desc)?;
         Ok(self.register_device_handle(dev_id))
     }
 

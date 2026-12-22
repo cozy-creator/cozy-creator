@@ -3474,12 +3474,12 @@ mod tests {
         let mut chunk = Vec::new();
         let q_off = chunk.len() as u64;
         chunk.extend_from_slice(&q_bytes);
-        while !chunk.len().is_multiple_of(256) {
+        while !chunk.len().is_multiple_of(4096) {
             chunk.push(0);
         }
         let s_off = chunk.len() as u64;
         chunk.extend_from_slice(&scale_bytes);
-        while !chunk.len().is_multiple_of(256) {
+        while !chunk.len().is_multiple_of(4096) {
             chunk.push(0);
         }
         let lm_off = chunk.len() as u64;

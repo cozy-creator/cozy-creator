@@ -238,7 +238,7 @@ mod user_pkg {
         req.template("llm", &qwen3::MODEL, &chat)
     }
 
-    /// Case 2: templated chat via `req.template` -> `req.session("llm").reusable()` ->
+    /// Case 2: templated chat via `req.template` -> `req.session("llm")` ->
     /// `req.generate` with greedy sampling.
     pub(super) async fn run_templated_chat(
         req: &mut Request<'_>,
@@ -246,10 +246,15 @@ mod user_pkg {
         user: &str,
         reasoning: Reasoning,
         opts: &GenerateOptions,
+        reusable: bool,
     ) -> Result<ChatRunOutcome> {
         let prompt = template_chat_tokens(req, system, user, reasoning)?;
         let prompt_ids = prompt.ids().to_vec();
-        let mut session = req.session("llm").reusable();
+        let mut session = if reusable {
+            req.session("llm").reusable()
+        } else {
+            req.session("llm")
+        };
         let mut generating = req.generate(&mut session, &prompt, &qwen3::MODEL, opts);
         let events = generating.drain_events();
         let generated = generating.await?;
@@ -2083,6 +2088,7 @@ fn run_cases_2_and_3_chat_and_prefix(
                 &effective_chat_prompt,
                 cli.reasoning,
                 &opts,
+                true,
             ))
         })
         .map_err(|e| format!("Case 2 templated chat failed: {e}"))?;
@@ -2189,6 +2195,39 @@ fn run_cases_2_and_3_chat_and_prefix(
             0.0
         };
 
+        // Warm steady-state run on a fresh non-reusable session (weights pinned + plans cached,
+        // zero prefix-cache reuse) for apples-to-apples throughput comparison vs `llama-bench`.
+        host.set_capture_prefill_logits(false);
+        host.clear_llm_stats();
+        let warm_out = with_request(&mut host, |req| {
+            block_on(user_pkg::run_templated_chat(
+                req,
+                &cli.system_prompt,
+                &effective_chat_prompt,
+                cli.reasoning,
+                &opts,
+                false,
+            ))
+        })
+        .map_err(|e| format!("Case 2 warm steady-state chat failed: {e}"))?;
+        let warm_stats = host.llm_stats();
+        let warm_tokens_match_cold = warm_out.generated.tokens == out.generated.tokens;
+        let warm_ttft_ms = warm_stats.last_ttft_us as f64 / 1000.0;
+        let warm_prefill_ms = warm_stats.last_prefill_us as f64 / 1000.0;
+        let warm_decode_ms = warm_stats.last_decode_us as f64 / 1000.0;
+        let warm_prefill_tok_s = if warm_stats.last_prefill_us > 0 {
+            (warm_stats.last_prefill_tokens as f64)
+                / (warm_stats.last_prefill_us as f64 / 1_000_000.0)
+        } else {
+            0.0
+        };
+        let warm_decode_tok_s = if warm_stats.last_decode_us > 0 {
+            (warm_stats.last_decode_steps as f64)
+                / (warm_stats.last_decode_us as f64 / 1_000_000.0)
+        } else {
+            0.0
+        };
+
         let top10 = top_k_logits(&prefill_logits, &loaded.tokenizer, 10);
         if let Some(bundle) = dump_bundle.as_mut() {
             bundle.case2_chat_prompt = Some(effective_chat_prompt.clone());
@@ -2246,6 +2285,12 @@ fn run_cases_2_and_3_chat_and_prefix(
                 "decode_ms": decode_ms,
                 "decode_steps": llm_stats.last_decode_steps,
                 "decode_tok_s": decode_tok_s,
+                "warm_ttft_ms": warm_ttft_ms,
+                "warm_prefill_ms": warm_prefill_ms,
+                "warm_prefill_tok_s": warm_prefill_tok_s,
+                "warm_decode_ms": warm_decode_ms,
+                "warm_decode_tok_s": warm_decode_tok_s,
+                "warm_tokens_match_cold": warm_tokens_match_cold,
                 "stream_event_count": out.events.len(),
                 "top_k_prefill_logits": top10,
                 "token_ids": out.generated.tokens,

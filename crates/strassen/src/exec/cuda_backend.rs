@@ -71,7 +71,9 @@ use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::v1::engine::{Engine, ProcessGroup};
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, DeviceMemView, GgmlRopeLaunch, SyncEvent};
+use crate::cuda_ffi::{
+    CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlRopeLaunch, SyncEvent,
+};
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
 #[cfg(any(feature = "cuda", test))]
@@ -436,6 +438,7 @@ struct CudaExecState {
     captured_plans: CapturedGraphCache,
     graphlets: GraphletCache,
     last_residency_mode: Option<ResidencyMode>,
+    cached_i64_scalars: std::sync::Mutex<BTreeMap<ValId, i64>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -455,6 +458,7 @@ impl CudaExecState {
             captured_plans: CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS),
             graphlets: GraphletCache::default(),
             last_residency_mode: None,
+            cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -3401,6 +3405,12 @@ impl ExecBackend for LiveExecBackend {
         self.stats.device_to_device_bytes_last_run = 0;
         self.stats.host_to_device_input_bytes_last_run = 0;
         self.stats.device_to_host_output_bytes_last_run = 0;
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref()
+            && let Ok(mut guard) = state.cached_i64_scalars.lock()
+        {
+            guard.clear();
+        }
         self.sync_tensor_store_stats();
     }
 
@@ -3752,6 +3762,88 @@ impl ExecBackend for LiveExecBackend {
 }
 
 impl LiveExecBackend {
+    /// Allocate a zero-initialized resident device tensor directly on GPU (`cuMemsetD8Async`)
+    /// without allocating host zeros or counting H2D PCIe traffic (`cr-445`).
+    pub fn alloc_zeroed_tensor(&mut self, desc: TensorDesc) -> Result<DeviceTensorId, ExecError> {
+        self.check_cuda_required("alloc_zeroed_tensor")?;
+        let declared = desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
+            context: "alloc_zeroed_tensor".to_owned(),
+            detail: e.to_string(),
+        })?;
+        let byte_len = usize::try_from(declared).map_err(|_| ExecError::InvalidTensorBinding {
+            context: "alloc_zeroed_tensor".to_owned(),
+            detail: "byte length overflows usize".to_owned(),
+        })?;
+        if let Some(limit) = self.config.oom_limit_bytes {
+            if declared > limit {
+                let handle = self
+                    .tensor_store
+                    .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
+                self.stats.host_ram_evictions_total =
+                    self.stats.host_ram_evictions_total.saturating_add(1);
+                self.stats.host_ram_evicted_bytes_total =
+                    self.stats.host_ram_evicted_bytes_total.saturating_add(declared);
+                self.sync_tensor_store_stats();
+                return Ok(handle);
+            }
+            if self.tensor_store.resident_tensor_bytes().saturating_add(declared) > limit {
+                self.enforce_persistent_host_ram_tier(0, declared, &BTreeSet::new())?;
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
+            let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
+            match DeviceBuf::alloc_on_stream(
+                cuda.driver_arc(),
+                cuda.device(),
+                alloc_len,
+                cuda.compute_stream(),
+            ) {
+                Ok(buf) => {
+                    if byte_len > 0 {
+                        cuda.driver_arc()
+                            .memset_d8_on_stream(buf.ptr(), 0, byte_len, cuda.compute_stream())
+                            .map_err(|e| {
+                                map_strassen_err("alloc_zeroed_tensor_memset", declared, e)
+                            })?;
+                    }
+                    let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
+                    self.stats.total_device_allocations =
+                        self.stats.total_device_allocations.saturating_add(1);
+                    self.sync_tensor_store_stats();
+                    return Ok(handle);
+                }
+                Err(Error::OutOfMemory(_)) | Err(Error::ForeignMemoryPressure { .. }) => {
+                    let handle = self
+                        .tensor_store
+                        .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
+                    self.stats.host_ram_evictions_total =
+                        self.stats.host_ram_evictions_total.saturating_add(1);
+                    self.stats.host_ram_evicted_bytes_total =
+                        self.stats.host_ram_evicted_bytes_total.saturating_add(declared);
+                    self.sync_tensor_store_stats();
+                    return Ok(handle);
+                }
+                Err(e) => {
+                    return Err(map_strassen_err(
+                        "alloc_zeroed_tensor_alloc",
+                        alloc_len as u64,
+                        e,
+                    ));
+                }
+            }
+        }
+        let handle = self
+            .tensor_store
+            .insert_cpu_resident(desc, vec![0u8; byte_len])?;
+        self.sync_tensor_store_stats();
+        Ok(handle)
+    }
+
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
         self.declined_captures.clear();
         #[cfg(feature = "cuda")]
@@ -4248,13 +4340,77 @@ impl LiveExecBackend {
                     }
                 };
                 let max_sk = prefix_cap.saturating_add(new_seq).max(1);
+                let max_sk_128 = max_sk.next_multiple_of(128);
                 let cat_half = if *has_prefix && *has_new_kv {
-                    (batch * max_sk * (*kv_heads) * (*head_dim) * eb).next_multiple_of(256) as u64
+                    (batch * max_sk_128 * (*kv_heads) * (*head_dim) * eb).next_multiple_of(256)
+                        as u64
                 } else {
                     0
                 };
                 let cat_bytes = cat_half.saturating_mul(2);
                 let is_f16 = q.dtype == DType::Fp16;
+                let fattn_decode_ws = if batch == 1
+                    && seq_q == 1
+                    && matches!(*head_dim, 64 | 128 | 256)
+                    && matches!(q.dtype, DType::Bf16 | DType::Fp16)
+                    && let Some(kv_gt) = GgmlType::from_dtype(q.dtype)
+                {
+                    let q_f32_b = ((*heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
+                    let mask_f16_b = (max_sk_128 * 2).next_multiple_of(256) as u64;
+                    let meta_b = 512u64;
+                    let row_b = ((*kv_heads) * (*head_dim) * eb) as i64;
+                    let probe = GgmlFattnVecLaunch {
+                        q: 0,
+                        k: 0,
+                        v: 0,
+                        mask: Some(256),
+                        sinks: None,
+                        kv_max: Some(256),
+                        dst: 0,
+                        workspace: None,
+                        workspace_bytes: 0,
+                        q_nb1: (*head_dim * 4) as i64,
+                        q_nb2: (*head_dim * 4) as i64,
+                        q_nb3: (*heads * *head_dim * 4) as i64,
+                        k_nb1: row_b,
+                        k_nb2: (*head_dim * eb) as i64,
+                        k_nb3: (max_sk_128 as i64) * row_b,
+                        v_nb1: row_b,
+                        v_nb2: (*head_dim * eb) as i64,
+                        v_nb3: (max_sk_128 as i64) * row_b,
+                        mask_nb1: (max_sk_128 * 2) as i64,
+                        mask_nb2: 0,
+                        mask_nb3: (max_sk_128 * 2) as i64,
+                        scale: 1.0_f32 / (*head_dim as f32).sqrt(),
+                        max_bias: 0.0,
+                        logit_softcap: 0.0,
+                        head_dim: *head_dim as i32,
+                        type_k: kv_gt.as_raw(),
+                        type_v: kv_gt.as_raw(),
+                        n_q: 1,
+                        n_head_q: *heads as i32,
+                        n_head_kv: *kv_heads as i32,
+                        n_seqs: 1,
+                        kv_capacity: max_sk_128 as i32,
+                        mask_ne1: 1,
+                        mask_ne2: 1,
+                        mask_ne3: 1,
+                        parallel_blocks: 1,
+                    };
+                    let split_ws = cuda
+                        .ops()
+                        .ggml_fattn_vec_workspace_bytes(&probe)
+                        .map(|w| w.workspace_bytes as u64)
+                        .unwrap_or(0)
+                        .next_multiple_of(256);
+                    q_f32_b
+                        .saturating_mul(2)
+                        .saturating_add(mask_f16_b)
+                        .saturating_add(meta_b)
+                        .saturating_add(split_ws)
+                } else {
+                    0
+                };
                 let sdpa_ws = if heads != kv_heads {
                     let b_i = as_i32(batch)?;
                     let sq_i = as_i32(seq_q)?;
@@ -4305,7 +4461,7 @@ impl LiveExecBackend {
                         .unwrap_or(0)
                 };
                 Ok(cat_bytes
-                    .saturating_add(sdpa_ws.next_multiple_of(256))
+                    .saturating_add(sdpa_ws.next_multiple_of(256).max(fattn_decode_ws))
                     .max(256))
             }
             ("attention_workspace_bytes", OpKind::Attention(p)) => {
@@ -8790,8 +8946,6 @@ impl LiveExecBackend {
                 let x_ptr = ptr_of(&input_slices[0].1)?;
                 let pos_ptr = ptr_of(&input_slices[1].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-                cuda.dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 let mode = if pos_desc.shape.len() == 2 && pos_desc.shape[0] == 4 {
                     if *interleaved {
                         GgmlRopeMode::IMRope as i32
@@ -8807,7 +8961,7 @@ impl LiveExecBackend {
                 let s2 = heads * s1;
                 let s3 = seq * s2;
                 let launch = GgmlRopeLaunch {
-                    src: out_ptr,
+                    src: x_ptr,
                     pos: pos_ptr,
                     freq_factors: None,
                     row_indices: None,
@@ -8826,7 +8980,7 @@ impl LiveExecBackend {
                     s2,
                     s3,
                     n_dims: *rot_dim as i32,
-                    n_ctx_orig: 0,
+                    n_ctx_orig: 4096,
                     freq_base: theta.to_f32(),
                     freq_scale: 1.0,
                     ext_factor: 0.0,
@@ -8836,7 +8990,7 @@ impl LiveExecBackend {
                     truncate: true,
                     sections: *sections,
                     set_rows_stride: 0,
-                    inplace: true,
+                    inplace: x_ptr == out_ptr,
                 };
                 cuda.ops()
                     .ggml_rope(&launch, stream)
@@ -8867,196 +9021,369 @@ impl LiveExecBackend {
                 let eff_scale =
                     scale.map_or_else(|| 1.0_f32 / (*head_dim as f32).sqrt(), |s| s.to_f32());
                 let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
+                    let val_id = input_slices[idx].0;
+                    if let Ok(guard) = state.cached_i64_scalars.lock()
+                        && let Some(&cached) = guard.get(&val_id)
+                    {
+                        return usize::try_from(cached).map_err(|_| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("kv_attention negative scalar length {cached}"),
+                        });
+                    }
                     let mut raw = [0u8; 8];
                     arena
                         .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
                         .map_err(|e| map_strassen_err(&node.name, 8, e))?;
                     let v = i64::from_le_bytes(raw);
+                    if let Ok(mut guard) = state.cached_i64_scalars.lock() {
+                        guard.insert(val_id, v);
+                    }
                     usize::try_from(v).map_err(|_| ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!("kv_attention negative scalar length {v}"),
                     })
                 };
-                let (prefix_len, valid_sq, k_ptr_final, v_ptr_final, sk_final, sdpa_ws_view) =
-                    match (*has_prefix, *has_new_kv) {
-                        (false, true) => {
-                            let valid_sq = read_i64_scalar(3)?.min(seq_q);
-                            let k_ptr = ptr_of(&input_slices[1].1)?;
-                            let v_ptr = ptr_of(&input_slices[2].1)?;
-                            let ws_v = match workspace_slice {
-                                Some(ws) if ws.len > 0 => ArenaSliceMemView {
-                                    ptr: ptr_of(ws)?,
-                                    bytes: ws.len as usize,
-                                },
-                                _ => ArenaSliceMemView {
-                                    ptr: cuda.cublas_workspace().ptr(),
-                                    bytes: cuda.cublas_workspace().bytes(),
-                                },
+                let (
+                    prefix_len,
+                    valid_sq,
+                    k_ptr_final,
+                    v_ptr_final,
+                    sk_final,
+                    kv_phys_cap,
+                    sdpa_ws_view,
+                ) = match (*has_prefix, *has_new_kv) {
+                    (false, true) => {
+                        let valid_sq = read_i64_scalar(3)?.min(seq_q);
+                        let k_ptr = ptr_of(&input_slices[1].1)?;
+                        let v_ptr = ptr_of(&input_slices[2].1)?;
+                        let ws_v = match workspace_slice {
+                            Some(ws) if ws.len > 0 => ArenaSliceMemView {
+                                ptr: ptr_of(ws)?,
+                                bytes: ws.len as usize,
+                            },
+                            _ => ArenaSliceMemView {
+                                ptr: cuda.cublas_workspace().ptr(),
+                                bytes: cuda.cublas_workspace().bytes(),
+                            },
+                        };
+                        (0usize, valid_sq, k_ptr, v_ptr, valid_sq, valid_sq, ws_v)
+                    }
+                    (true, false) => {
+                        let p_cap = input_descs[1].shape[1];
+                        let prefix_len = read_i64_scalar(3)?.min(p_cap);
+                        let valid_sq = read_i64_scalar(4)?.min(seq_q);
+                        let k_ptr = ptr_of(&input_slices[1].1)?;
+                        let v_ptr = ptr_of(&input_slices[2].1)?;
+                        let ws_v = match workspace_slice {
+                            Some(ws) if ws.len > 0 => ArenaSliceMemView {
+                                ptr: ptr_of(ws)?,
+                                bytes: ws.len as usize,
+                            },
+                            _ => ArenaSliceMemView {
+                                ptr: cuda.cublas_workspace().ptr(),
+                                bytes: cuda.cublas_workspace().bytes(),
+                            },
+                        };
+                        (prefix_len, valid_sq, k_ptr, v_ptr, prefix_len, p_cap, ws_v)
+                    }
+                    (true, true) => {
+                        let p_cap = input_descs[3].shape[1];
+                        let prefix_len = read_i64_scalar(5)?.min(p_cap);
+                        let valid_sq = read_i64_scalar(6)?.min(seq_q);
+                        let k_new = ptr_of(&input_slices[1].1)?;
+                        let v_new = ptr_of(&input_slices[2].1)?;
+                        let k_pre = ptr_of(&input_slices[3].1)?;
+                        let v_pre = ptr_of(&input_slices[4].1)?;
+                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA KvAttention requires prepared workspace".to_owned(),
+                        })?;
+                        let ws_base = ptr_of(ws)?;
+                        if prefix_len == 0 {
+                            let ws_v = ArenaSliceMemView {
+                                ptr: ws_base,
+                                bytes: ws.len as usize,
                             };
-                            (0usize, valid_sq, k_ptr, v_ptr, valid_sq, ws_v)
-                        }
-                        (true, false) => {
-                            let p_cap = input_descs[1].shape[1];
-                            let prefix_len = read_i64_scalar(3)?.min(p_cap);
-                            let valid_sq = read_i64_scalar(4)?.min(seq_q);
-                            let k_ptr = ptr_of(&input_slices[1].1)?;
-                            let v_ptr = ptr_of(&input_slices[2].1)?;
-                            let ws_v = match workspace_slice {
-                                Some(ws) if ws.len > 0 => ArenaSliceMemView {
-                                    ptr: ptr_of(ws)?,
-                                    bytes: ws.len as usize,
-                                },
-                                _ => ArenaSliceMemView {
-                                    ptr: cuda.cublas_workspace().ptr(),
-                                    bytes: cuda.cublas_workspace().bytes(),
-                                },
-                            };
-                            (prefix_len, valid_sq, k_ptr, v_ptr, prefix_len, ws_v)
-                        }
-                        (true, true) => {
-                            let p_cap = input_descs[3].shape[1];
-                            let prefix_len = read_i64_scalar(5)?.min(p_cap);
-                            let valid_sq = read_i64_scalar(6)?.min(seq_q);
-                            let k_new = ptr_of(&input_slices[1].1)?;
-                            let v_new = ptr_of(&input_slices[2].1)?;
-                            let k_pre = ptr_of(&input_slices[3].1)?;
-                            let v_pre = ptr_of(&input_slices[4].1)?;
-                            let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: "CUDA KvAttention requires prepared workspace".to_owned(),
-                            })?;
-                            let ws_base = ptr_of(ws)?;
-                            if prefix_len == 0 {
-                                let ws_v = ArenaSliceMemView {
-                                    ptr: ws_base,
-                                    bytes: ws.len as usize,
-                                };
-                                (0usize, valid_sq, k_new, v_new, valid_sq, ws_v)
+                            (0usize, valid_sq, k_new, v_new, valid_sq, valid_sq, ws_v)
+                        } else {
+                            let total_sk = prefix_len + valid_sq;
+                            let pad_128 = batch == 1
+                                && valid_sq == 1
+                                && matches!(*head_dim, 64 | 128 | 256)
+                                && matches!(q_desc.dtype, DType::Bf16 | DType::Fp16);
+                            let cat_sk = if pad_128 {
+                                total_sk.next_multiple_of(128)
                             } else {
-                                let total_sk = prefix_len + valid_sq;
-                                let row_bytes = (*kv_heads) * (*head_dim) * eb;
-                                let cat_half = (batch * total_sk * row_bytes).next_multiple_of(256);
-                                let k_cat = ws_base;
-                                let v_cat = ws_base + cat_half as u64;
-                                let sdpa_off = (cat_half * 2) as u64;
-                                let pre_bytes = prefix_len * row_bytes;
-                                let new_bytes = valid_sq * row_bytes;
-                                for bi in 0..batch {
-                                    let dst_b = (bi * total_sk * row_bytes) as u64;
-                                    let pre_b = (bi * p_cap * row_bytes) as u64;
-                                    let new_b = (bi * seq_q * row_bytes) as u64;
-                                    cuda.dtod_async(k_cat + dst_b, k_pre + pre_b, pre_bytes)
-                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                    cuda.dtod_async(
-                                        k_cat + dst_b + pre_bytes as u64,
-                                        k_new + new_b,
-                                        new_bytes,
-                                    )
+                                total_sk
+                            };
+                            let row_bytes = (*kv_heads) * (*head_dim) * eb;
+                            let cat_half = (batch * cat_sk * row_bytes).next_multiple_of(256);
+                            let k_cat = ws_base;
+                            let v_cat = ws_base + cat_half as u64;
+                            let sdpa_off = (cat_half * 2) as u64;
+                            let pre_bytes = prefix_len * row_bytes;
+                            let new_bytes = valid_sq * row_bytes;
+                            let tail_bytes = (cat_sk - total_sk) * row_bytes;
+                            for bi in 0..batch {
+                                let dst_b = (bi * cat_sk * row_bytes) as u64;
+                                let pre_b = (bi * p_cap * row_bytes) as u64;
+                                let new_b = (bi * seq_q * row_bytes) as u64;
+                                cuda.dtod_async(k_cat + dst_b, k_pre + pre_b, pre_bytes)
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                    cuda.dtod_async(v_cat + dst_b, v_pre + pre_b, pre_bytes)
-                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                    cuda.dtod_async(
-                                        v_cat + dst_b + pre_bytes as u64,
-                                        v_new + new_b,
-                                        new_bytes,
-                                    )
+                                cuda.dtod_async(
+                                    k_cat + dst_b + pre_bytes as u64,
+                                    k_new + new_b,
+                                    new_bytes,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                cuda.dtod_async(v_cat + dst_b, v_pre + pre_b, pre_bytes)
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                cuda.dtod_async(
+                                    v_cat + dst_b + pre_bytes as u64,
+                                    v_new + new_b,
+                                    new_bytes,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                if tail_bytes > 0 {
+                                    let tail_off = (total_sk * row_bytes) as u64;
+                                    cuda.driver_arc()
+                                        .memset_d8_on_stream(
+                                            k_cat + dst_b + tail_off,
+                                            0,
+                                            tail_bytes,
+                                            stream,
+                                        )
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                    cuda.driver_arc()
+                                        .memset_d8_on_stream(
+                                            v_cat + dst_b + tail_off,
+                                            0,
+                                            tail_bytes,
+                                            stream,
+                                        )
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 }
-                                let rem = (ws.len as usize).saturating_sub(sdpa_off as usize);
-                                let ws_v = if rem > 0 {
-                                    ArenaSliceMemView {
-                                        ptr: ws_base + sdpa_off,
-                                        bytes: rem,
-                                    }
-                                } else {
-                                    ArenaSliceMemView {
-                                        ptr: cuda.cublas_workspace().ptr(),
-                                        bytes: cuda.cublas_workspace().bytes(),
-                                    }
-                                };
-                                (prefix_len, valid_sq, k_cat, v_cat, total_sk, ws_v)
+                            }
+                            let rem = (ws.len as usize).saturating_sub(sdpa_off as usize);
+                            let ws_v = if rem > 0 {
+                                ArenaSliceMemView {
+                                    ptr: ws_base + sdpa_off,
+                                    bytes: rem,
+                                }
+                            } else {
+                                ArenaSliceMemView {
+                                    ptr: cuda.cublas_workspace().ptr(),
+                                    bytes: cuda.cublas_workspace().bytes(),
+                                }
+                            };
+                            (prefix_len, valid_sq, k_cat, v_cat, total_sk, cat_sk, ws_v)
+                        }
+                    }
+                    (false, false) => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "kv_attention has neither prefix nor new KV".to_owned(),
+                        });
+                    }
+                };
+                let _ = prefix_len;
+                let causal = *mask == AttentionMask::Causal && valid_sq > 1;
+                if valid_sq > 0 && sk_final > 0 {
+                    // Fast single-token decode via vendored GGML `fattn-vec` (ZERO cuDNN plan
+                    // recompilations across dynamic `seq_k = 1, 2, ...`, native BSHD strides!).
+                    let mut ran_fattn = false;
+                    if batch == 1
+                        && valid_sq == 1
+                        && kv_phys_cap.is_multiple_of(128)
+                        && kv_phys_cap >= sk_final
+                        && matches!(*head_dim, 64 | 128 | 256)
+                        && matches!(q_desc.dtype, DType::Bf16 | DType::Fp16)
+                        && let Some(kv_gt) = GgmlType::from_dtype(q_desc.dtype)
+                    {
+                        let q_code = dtype_to_cast_code(q_desc.dtype)?;
+                        let q_numel = (*heads) * (*head_dim);
+                        let q_f32_b = (q_numel * 4).next_multiple_of(256);
+                        let mask_f16_b = (kv_phys_cap * 2).next_multiple_of(256);
+                        let meta_b = 512usize;
+                        let fixed_b = q_f32_b * 2 + mask_f16_b + meta_b;
+                        if sdpa_ws_view.bytes >= fixed_b {
+                            let rem_base = sdpa_ws_view.ptr;
+                            let q_f32_ptr = rem_base;
+                            let dst_f32_ptr = q_f32_ptr + q_f32_b as u64;
+                            let mask_f16_ptr = dst_f32_ptr + q_f32_b as u64;
+                            let d_seq_len_ptr = mask_f16_ptr + mask_f16_b as u64;
+                            let kv_max_ptr = d_seq_len_ptr + 256;
+                            let fattn_ws_ptr = kv_max_ptr + 256;
+                            let fattn_ws_rem = sdpa_ws_view.bytes - fixed_b;
+                            let row_bytes = ((*kv_heads) * (*head_dim) * eb) as i64;
+                            let mut launch = GgmlFattnVecLaunch {
+                                q: q_f32_ptr,
+                                k: k_ptr_final,
+                                v: v_ptr_final,
+                                mask: Some(mask_f16_ptr),
+                                sinks: None,
+                                kv_max: Some(kv_max_ptr),
+                                dst: dst_f32_ptr,
+                                workspace: None,
+                                workspace_bytes: 0,
+                                q_nb1: (*head_dim * 4) as i64,
+                                q_nb2: (*head_dim * 4) as i64,
+                                q_nb3: (q_numel * 4) as i64,
+                                k_nb1: row_bytes,
+                                k_nb2: (*head_dim * eb) as i64,
+                                k_nb3: (kv_phys_cap as i64) * row_bytes,
+                                v_nb1: row_bytes,
+                                v_nb2: (*head_dim * eb) as i64,
+                                v_nb3: (kv_phys_cap as i64) * row_bytes,
+                                mask_nb1: (kv_phys_cap * 2) as i64,
+                                mask_nb2: 0,
+                                mask_nb3: (kv_phys_cap * 2) as i64,
+                                scale: eff_scale,
+                                max_bias: 0.0,
+                                logit_softcap: 0.0,
+                                head_dim: *head_dim as i32,
+                                type_k: kv_gt.as_raw(),
+                                type_v: kv_gt.as_raw(),
+                                n_q: 1,
+                                n_head_q: *heads as i32,
+                                n_head_kv: *kv_heads as i32,
+                                n_seqs: 1,
+                                kv_capacity: kv_phys_cap as i32,
+                                mask_ne1: 1,
+                                mask_ne2: 1,
+                                mask_ne3: 1,
+                                parallel_blocks: 1,
+                            };
+                            if let Ok(ws_info) = cuda.ops().ggml_fattn_vec_workspace_bytes(&launch)
+                                && ws_info.workspace_bytes <= fattn_ws_rem
+                            {
+                                let seq_bytes = (sk_final as i32).to_le_bytes();
+                                for (bi, &b) in seq_bytes.iter().enumerate() {
+                                    cuda.driver_arc()
+                                        .memset_d8_on_stream(
+                                            d_seq_len_ptr + bi as u64,
+                                            b,
+                                            1,
+                                            stream,
+                                        )
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                }
+                                cuda.ops()
+                                    .ggml_set_kv_max(
+                                        d_seq_len_ptr,
+                                        kv_max_ptr,
+                                        Some(mask_f16_ptr),
+                                        1,
+                                        1,
+                                        1,
+                                        kv_phys_cap as i32,
+                                        stream,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                cuda.ops()
+                                    .cast_dtype(
+                                        q_ptr,
+                                        q_f32_ptr,
+                                        q_numel as i64,
+                                        q_code,
+                                        0,
+                                        stream,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                launch.parallel_blocks = ws_info.parallel_blocks;
+                                if ws_info.workspace_bytes > 0 {
+                                    launch.workspace = Some(fattn_ws_ptr);
+                                    launch.workspace_bytes = fattn_ws_rem;
+                                }
+                                cuda.ops()
+                                    .ggml_fattn_vec(&launch, stream)
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                cuda.ops()
+                                    .cast_dtype(
+                                        dst_f32_ptr,
+                                        out_ptr,
+                                        q_numel as i64,
+                                        0,
+                                        q_code,
+                                        stream,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                ran_fattn = true;
                             }
                         }
-                        (false, false) => {
-                            return Err(ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: "kv_attention has neither prefix nor new KV".to_owned(),
-                            });
+                    }
+                    if !ran_fattn {
+                        let qs = (*heads * *head_dim) as i64;
+                        let kvs = (*kv_heads * *head_dim) as i64;
+                        let q_batch_stride = (seq_q as i64) * qs;
+                        let kv_batch_stride = (sk_final as i64) * kvs;
+                        let res = match q_desc.dtype {
+                            DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
+                                cuda.device(),
+                                q_ptr,
+                                k_ptr_final,
+                                v_ptr_final,
+                                out_ptr,
+                                batch as i32,
+                                *heads as i32,
+                                *kv_heads as i32,
+                                valid_sq as i32,
+                                sk_final as i32,
+                                *head_dim as i32,
+                                q_batch_stride,
+                                qs,
+                                kv_batch_stride,
+                                kvs,
+                                kv_batch_stride,
+                                kvs,
+                                q_batch_stride,
+                                qs,
+                                eff_scale,
+                                causal,
+                                false,
+                                &sdpa_ws_view,
+                                stream,
+                            ),
+                            DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
+                                cuda.device(),
+                                q_ptr,
+                                k_ptr_final,
+                                v_ptr_final,
+                                out_ptr,
+                                batch as i32,
+                                *heads as i32,
+                                *kv_heads as i32,
+                                valid_sq as i32,
+                                sk_final as i32,
+                                *head_dim as i32,
+                                q_batch_stride,
+                                qs,
+                                kv_batch_stride,
+                                kvs,
+                                kv_batch_stride,
+                                kvs,
+                                q_batch_stride,
+                                qs,
+                                eff_scale,
+                                causal,
+                                false,
+                                &sdpa_ws_view,
+                                stream,
+                            ),
+                            dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
+                        };
+                        match res {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: format!(
+                                        "cuDNN KvAttention declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={valid_sq}, Sk={sk_final}, D={head_dim})"
+                                    ),
+                                });
+                            }
+                            Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
                         }
-                    };
-                let _ = prefix_len;
-                let causal = *mask == AttentionMask::Causal;
-                if valid_sq > 0 && sk_final > 0 {
-                    let qs = (*heads * *head_dim) as i64;
-                    let kvs = (*kv_heads * *head_dim) as i64;
-                    let q_batch_stride = (seq_q as i64) * qs;
-                    let kv_batch_stride = (sk_final as i64) * kvs;
-                    let res = match q_desc.dtype {
-                        DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
-                            cuda.device(),
-                            q_ptr,
-                            k_ptr_final,
-                            v_ptr_final,
-                            out_ptr,
-                            batch as i32,
-                            *heads as i32,
-                            *kv_heads as i32,
-                            valid_sq as i32,
-                            sk_final as i32,
-                            *head_dim as i32,
-                            q_batch_stride,
-                            qs,
-                            kv_batch_stride,
-                            kvs,
-                            kv_batch_stride,
-                            kvs,
-                            q_batch_stride,
-                            qs,
-                            eff_scale,
-                            causal,
-                            true,
-                            &sdpa_ws_view,
-                            stream,
-                        ),
-                        DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
-                            cuda.device(),
-                            q_ptr,
-                            k_ptr_final,
-                            v_ptr_final,
-                            out_ptr,
-                            batch as i32,
-                            *heads as i32,
-                            *kv_heads as i32,
-                            valid_sq as i32,
-                            sk_final as i32,
-                            *head_dim as i32,
-                            q_batch_stride,
-                            qs,
-                            kv_batch_stride,
-                            kvs,
-                            kv_batch_stride,
-                            kvs,
-                            q_batch_stride,
-                            qs,
-                            eff_scale,
-                            causal,
-                            true,
-                            &sdpa_ws_view,
-                            stream,
-                        ),
-                        dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
-                    };
-                    match res {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Err(ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: format!(
-                                    "cuDNN KvAttention declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={valid_sq}, Sk={sk_final}, D={head_dim})"
-                                ),
-                            });
-                        }
-                        Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
                     }
                 }
                 if valid_sq < seq_q {

@@ -647,6 +647,10 @@ impl AuthorSession {
         Ok(self.backend.import_tensor(desc, bytes)?)
     }
 
+    pub fn alloc_zeroed_tensor(&mut self, desc: TensorDesc) -> AuthorResult<DeviceTensorId> {
+        Ok(self.backend.alloc_zeroed_tensor(desc)?)
+    }
+
     pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<Vec<u8>> {
         Ok(self.backend.readback_tensor(handle)?)
     }
