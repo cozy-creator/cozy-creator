@@ -26,8 +26,8 @@ use crate::exec::graph::{
     TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::PlanError;
-use crate::raw_weights::quant_lane_from_tensor;
 use crate::kernels::QuantLane;
+use crate::raw_weights::quant_lane_from_tensor;
 
 #[cfg(test)]
 mod f32_tests;
@@ -142,7 +142,10 @@ impl WeightMeta {
     }
 
     /// Compute exact encoded byte size for a dense logical `shape` and `encoding`.
-    pub fn from_shape(shape: impl Into<Vec<usize>>, encoding: WeightEncoding) -> AuthorResult<Self> {
+    pub fn from_shape(
+        shape: impl Into<Vec<usize>>,
+        encoding: WeightEncoding,
+    ) -> AuthorResult<Self> {
         let shape = shape.into();
         let numel = checked_shape_numel(&shape, "weight_meta")?;
         let bytes = encoded_bytes_for_numel(numel, encoding)?;
@@ -260,17 +263,19 @@ impl MemoryWeightResolver {
         component: &str,
     ) -> AuthorResult<&mut Self> {
         let slot = slot.into();
-        let comp = header.component(component).ok_or_else(|| {
-            AuthorError::InvalidOp {
+        let comp = header
+            .component(component)
+            .ok_or_else(|| AuthorError::InvalidOp {
                 op: "from_header".to_owned(),
                 detail: format!("checkpoint header missing component '{component}'"),
-            }
-        })?;
+            })?;
         self.slots.insert(slot.clone());
         for t in &comp.tensors {
             let bytes = match &t.body {
                 Body::Data(loc) => loc.length,
-                Body::Encoded { parts, .. } => parts.iter().fold(0u64, |acc, p| acc.saturating_add(p.length)),
+                Body::Encoded { parts, .. } => parts
+                    .iter()
+                    .fold(0u64, |acc, p| acc.saturating_add(p.length)),
             };
             let encoding = match quant_lane_from_tensor(t) {
                 Ok(QuantLane::Bf16) => match t.dtype {
@@ -464,7 +469,11 @@ impl RecordSink for RecordState<'_> {
     }
 
     fn state_desc(&self, state: StateId) -> AuthorResult<TensorDesc> {
-        self.inner.borrow().builder.state_desc(state).cloned()
+        self.inner
+            .borrow()
+            .builder
+            .state_desc(state)
+            .cloned()
             .ok_or(AuthorError::Graph(GraphError::UnknownState(state)))
     }
 
@@ -502,12 +511,12 @@ impl RecordSink for RecordState<'_> {
     }
 }
 
-/// Scoped PyTorch-familiar network recorder (`D19`).
+/// Scoped PyTorch-familiar network math recorder (`cr-434` `Ops<'g>`).
 ///
 /// Supports hierarchical name prefixing (`sub`), block region markers (`block`), multi-checkpoint
 /// composition (`slot`), per-layer precision overrides (`with_precision`), explicit state
 /// versioning (`declare_state`, `state_in`, `state_out`), and named weight-backed tensor ops.
-pub struct Net<'p> {
+pub struct Ops<'p> {
     sink: &'p (dyn RecordSink + 'p),
     slot: String,
     prefix: String,
@@ -515,8 +524,11 @@ pub struct Net<'p> {
     _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
 }
 
-impl<'p> Net<'p> {
-    /// Record a single-output `forward(net, inputs)` into a concrete immutable [`OpGraph`] using
+/// Legacy compatibility alias for unmigrated crates outside `strassen::prelude`.
+pub type Net<'p> = Ops<'p>;
+
+impl<'p> Ops<'p> {
+    /// Record a single-output `forward(ops, inputs)` into a concrete immutable [`OpGraph`] using
     /// the default weight slot (`"model"`).
     pub fn record<F>(
         input_descs: &[(&str, TensorDesc)],
@@ -524,12 +536,12 @@ impl<'p> Net<'p> {
         f: F,
     ) -> AuthorResult<OpGraph>
     where
-        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
+        F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
     {
         Self::record_with_slot(WeightSlot::DEFAULT, input_descs, resolver, f)
     }
 
-    /// Record a single-output `forward(net, inputs)` with an explicit default weight slot name.
+    /// Record a single-output `forward(ops, inputs)` with an explicit default weight slot name.
     pub fn record_with_slot<F>(
         default_slot: impl Into<String>,
         input_descs: &[(&str, TensorDesc)],
@@ -537,26 +549,26 @@ impl<'p> Net<'p> {
         f: F,
     ) -> AuthorResult<OpGraph>
     where
-        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
+        F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
     {
-        Self::record_multi_with_slot(default_slot, input_descs, resolver, move |net, inputs| {
-            Ok(vec![f(net, inputs)?])
+        Self::record_multi_with_slot(default_slot, input_descs, resolver, move |ops, inputs| {
+            Ok(vec![f(ops, inputs)?])
         })
     }
 
-    /// Record a multi-output `forward(net, inputs)` using the default weight slot (`"model"`).
+    /// Record a multi-output `forward(ops, inputs)` using the default weight slot (`"model"`).
     pub fn record_multi<F>(
         input_descs: &[(&str, TensorDesc)],
         resolver: &dyn WeightResolver,
         f: F,
     ) -> AuthorResult<OpGraph>
     where
-        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+        F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
     {
         Self::record_multi_with_slot(WeightSlot::DEFAULT, input_descs, resolver, f)
     }
 
-    /// Record a multi-output `forward(net, inputs)` with an explicit default weight slot name.
+    /// Record a multi-output `forward(ops, inputs)` with an explicit default weight slot name.
     pub fn record_multi_with_slot<F>(
         default_slot: impl Into<String>,
         input_descs: &[(&str, TensorDesc)],
@@ -564,7 +576,7 @@ impl<'p> Net<'p> {
         f: F,
     ) -> AuthorResult<OpGraph>
     where
-        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+        F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
     {
         let state = RecordState {
             resolver,
@@ -585,7 +597,7 @@ impl<'p> Net<'p> {
 
         let output_ids: Vec<ValId> = {
             let sink: &dyn RecordSink = &state;
-            let root = Net {
+            let root = Ops {
                 sink,
                 slot: default_slot.into(),
                 prefix: String::new(),
@@ -610,17 +622,17 @@ impl<'p> Net<'p> {
         Ok(inner.builder.finish()?)
     }
 
-    /// Return a scoped [`Net`] bound to a named checkpoint weight slot (e.g., `net.slot("control")?`,
-    /// `net.slot("base")?`) with a fresh empty key prefix, sharing the exact same recording graph
+    /// Return a scoped [`Ops`] bound to a named checkpoint weight slot (e.g., `ops.slot("control")?`,
+    /// `ops.slot("base")?`) with a fresh empty key prefix, sharing the exact same recording graph
     /// and memory plan!
-    pub fn slot(&self, slot: impl AsRef<str>) -> AuthorResult<Net<'p>> {
+    pub fn slot(&self, slot: impl AsRef<str>) -> AuthorResult<Ops<'p>> {
         let slot_name = slot.as_ref();
         if !self.sink.has_slot(slot_name) {
             return Err(AuthorError::UnknownSlot {
                 slot: slot_name.to_owned(),
             });
         }
-        Ok(Net {
+        Ok(Ops {
             sink: self.sink,
             slot: slot_name.to_owned(),
             prefix: String::new(),
@@ -629,8 +641,8 @@ impl<'p> Net<'p> {
         })
     }
 
-    /// Return a child [`Net`] with `name` appended to the dot-separated key prefix.
-    pub fn sub(&self, name: impl AsRef<str>) -> Net<'p> {
+    /// Return a child [`Ops`] with `name` appended to the dot-separated key prefix.
+    pub fn sub(&self, name: impl AsRef<str>) -> Ops<'p> {
         let segment = name.as_ref();
         let next_prefix = if self.prefix.is_empty() {
             segment.to_owned()
@@ -639,7 +651,7 @@ impl<'p> Net<'p> {
         } else {
             format!("{}.{segment}", self.prefix)
         };
-        Net {
+        Ops {
             sink: self.sink,
             slot: self.slot.clone(),
             prefix: next_prefix,
@@ -648,10 +660,10 @@ impl<'p> Net<'p> {
         }
     }
 
-    /// Return a scoped [`Net`] overriding the default D5 [`PrecisionReq`] for sensitive layers
+    /// Return a scoped [`Ops`] overriding the default D5 [`PrecisionReq`] for sensitive layers
     /// (e.g., outlier projections or exact-F32 attention blocks).
-    pub fn with_precision(&self, req: PrecisionReq) -> Net<'p> {
-        Net {
+    pub fn with_precision(&self, req: PrecisionReq) -> Ops<'p> {
+        Ops {
             sink: self.sink,
             slot: self.slot.clone(),
             prefix: self.prefix.clone(),
@@ -667,7 +679,7 @@ impl<'p> Net<'p> {
         &self,
         idx: usize,
         collection: &str,
-        f: impl FnOnce(&Net<'p>) -> AuthorResult<T>,
+        f: impl FnOnce(&Ops<'p>) -> AuthorResult<T>,
     ) -> AuthorResult<T> {
         let sub_name = if collection.is_empty() {
             idx.to_string()
@@ -681,7 +693,7 @@ impl<'p> Net<'p> {
     pub fn block_named<T>(
         &self,
         name: &str,
-        f: impl FnOnce(&Net<'p>) -> AuthorResult<T>,
+        f: impl FnOnce(&Ops<'p>) -> AuthorResult<T>,
     ) -> AuthorResult<T> {
         let child = self.sub(name);
         let block_label = format!("{}:{}", child.slot, child.prefix);
@@ -740,7 +752,10 @@ impl<'p> Net<'p> {
         kind: StateKind,
         desc: TensorDesc,
     ) -> State<'p> {
-        State { id: self.sink.declare_state(name.into(), kind, desc), _invariant: PhantomData }
+        State {
+            id: self.sink.declare_state(name.into(), kind, desc),
+            _invariant: PhantomData,
+        }
     }
 
     /// Inspect the current version of a declared [`State`].
@@ -751,7 +766,10 @@ impl<'p> Net<'p> {
     /// Capture an explicit [`StateUse`] token for reading `state` at its current version.
     pub fn state_in(&self, state: State<'p>) -> AuthorResult<StateUse> {
         let version = self.state_version(state)?;
-        Ok(StateUse { state: state.id, version })
+        Ok(StateUse {
+            state: state.id,
+            version,
+        })
     }
 
     /// Record an explicit state commit node advancing `state`'s version after producing `value`.
@@ -798,12 +816,7 @@ impl<'p> Net<'p> {
     // ------------------------------------------------------------------------
 
     /// Linear projection `y = x @ W^T` deriving weight key `"{prefix}.{name}.weight"`.
-    pub fn linear(
-        &self,
-        name: &str,
-        x: Value<'p>,
-        out_features: usize,
-    ) -> AuthorResult<Value<'p>> {
+    pub fn linear(&self, name: &str, x: Value<'p>, out_features: usize) -> AuthorResult<Value<'p>> {
         self.linear_impl(name, x, out_features, BiasMode::None)
     }
 
@@ -837,10 +850,13 @@ impl<'p> Net<'p> {
         bias_mode: BiasMode,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
-        let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: self.scoped_op_name(name),
-            detail: "linear requires rank >= 1 input".to_owned(),
-        })?;
+        let in_features = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "linear requires rank >= 1 input".to_owned(),
+            })?;
         let weight = self.resolve_weight_checked(
             &format!("{name}.weight"),
             Some(&[out_features, in_features]),
@@ -900,17 +916,15 @@ impl<'p> Net<'p> {
     }
 
     /// Weighted RMSNorm deriving `"{prefix}.{name}.weight"` and validating `[dim]`.
-    pub fn rms_norm_weighted(
-        &self,
-        name: &str,
-        x: Value<'p>,
-        eps: f32,
-    ) -> AuthorResult<Value<'p>> {
+    pub fn rms_norm_weighted(&self, name: &str, x: Value<'p>, eps: f32) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
-        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: self.scoped_op_name(name),
-            detail: "rms_norm_weighted requires rank >= 1 input".to_owned(),
-        })?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "rms_norm_weighted requires rank >= 1 input".to_owned(),
+            })?;
         self.rms_norm_with_weight(name, &format!("{name}.weight"), &[dim], x, eps)
     }
 
@@ -927,10 +941,13 @@ impl<'p> Net<'p> {
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let op_name = self.scoped_op_name(name);
-        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: op_name.clone(),
-            detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
-        })?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
+            })?;
         let w_numel = checked_shape_numel(weight_shape, &op_name)?;
         if w_numel != dim {
             return Err(AuthorError::InvalidShape {
@@ -968,10 +985,13 @@ impl<'p> Net<'p> {
         affine: bool,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
-        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: self.scoped_op_name(name),
-            detail: "layer_norm requires rank >= 1 input".to_owned(),
-        })?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "layer_norm requires rank >= 1 input".to_owned(),
+            })?;
         let (weight, bias) = if affine {
             let w = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[dim]))?;
             let b = self.resolve_bias(name, dim, BiasMode::Optional)?;
@@ -1107,7 +1127,10 @@ impl<'p> Net<'p> {
                 x_desc.shape[3],
             )
         };
-        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+        if groups == 0
+            || !in_channels.is_multiple_of(groups)
+            || !out_channels.is_multiple_of(groups)
+        {
             return Err(AuthorError::InvalidShape {
                 op: self.scoped_op_name(name),
                 detail: format!(
@@ -1115,8 +1138,20 @@ impl<'p> Net<'p> {
                 ),
             });
         }
-        let h_out = conv_out_dim(h_in, kernel[0], stride[0], padding[0], &self.scoped_op_name(name))?;
-        let w_out = conv_out_dim(w_in, kernel[1], stride[1], padding[1], &self.scoped_op_name(name))?;
+        let h_out = conv_out_dim(
+            h_in,
+            kernel[0],
+            stride[0],
+            padding[0],
+            &self.scoped_op_name(name),
+        )?;
+        let w_out = conv_out_dim(
+            w_in,
+            kernel[1],
+            stride[1],
+            padding[1],
+            &self.scoped_op_name(name),
+        )?;
 
         let weight = self.resolve_weight_checked(
             &format!("{name}.weight"),
@@ -1199,7 +1234,10 @@ impl<'p> Net<'p> {
         }
         let batch = x_desc.shape[0];
         let in_channels = x_desc.shape[1];
-        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+        if groups == 0
+            || !in_channels.is_multiple_of(groups)
+            || !out_channels.is_multiple_of(groups)
+        {
             return Err(AuthorError::InvalidShape {
                 op: self.scoped_op_name(name),
                 detail: format!(
@@ -1458,10 +1496,13 @@ impl<'p> Net<'p> {
             Some(n) => self.scoped_op_name(n),
             None => self.anon_op_name("modulate"),
         };
-        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: op_name.clone(),
-            detail: "modulate requires rank >= 1 input".to_owned(),
-        })?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "modulate requires rank >= 1 input".to_owned(),
+            })?;
         let rows = x_desc.numel()? / dim.max(1);
         let mod_rows = shift_desc.numel()? / dim.max(1);
         if shift_desc.shape != scale_desc.shape
@@ -1475,7 +1516,12 @@ impl<'p> Net<'p> {
                 op: op_name,
                 detail: format!(
                     "modulate incompatible x={:?} ({}), shift={:?} ({}), scale={:?} ({})",
-                    x_desc.shape, x_desc.dtype, shift_desc.shape, shift_desc.dtype, scale_desc.shape, scale_desc.dtype
+                    x_desc.shape,
+                    x_desc.dtype,
+                    shift_desc.shape,
+                    shift_desc.dtype,
+                    scale_desc.shape,
+                    scale_desc.dtype
                 ),
             });
         }
@@ -1522,7 +1568,15 @@ impl<'p> Net<'p> {
         out_features: usize,
         eps: f32,
     ) -> AuthorResult<Value<'p>> {
-        self.modulate_linear_with_norm(x, shift, scale, name, out_features, eps, NormKind::LayerNorm)
+        self.modulate_linear_with_norm(
+            x,
+            shift,
+            scale,
+            name,
+            out_features,
+            eps,
+            NormKind::LayerNorm,
+        )
     }
 
     /// Explicit `cr-428` composite: AdaLN modulation (`LayerNorm` or `RmsNorm`) + Linear projection
@@ -1540,10 +1594,13 @@ impl<'p> Net<'p> {
         norm_kind: NormKind,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
-        let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: self.scoped_op_name(name),
-            detail: "modulate_linear requires rank >= 1 input".to_owned(),
-        })?;
+        let in_features = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "modulate_linear requires rank >= 1 input".to_owned(),
+            })?;
         let weight = self.resolve_weight_checked(
             &format!("{name}.weight"),
             Some(&[out_features, in_features]),
@@ -1600,10 +1657,13 @@ impl<'p> Net<'p> {
                 ),
             });
         }
-        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
-            op: op_name.clone(),
-            detail: "gate_residual requires rank >= 1 input".to_owned(),
-        })?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "gate_residual requires rank >= 1 input".to_owned(),
+            })?;
         let rows = x_desc.numel()? / dim.max(1);
         let gate_rows = gate_desc.numel()? / dim.max(1);
         if gate_desc.dtype != x_desc.dtype
@@ -1677,7 +1737,10 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 4 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("rope requires 4D [B, S, H, D] input, got {:?}", x_desc.shape),
+                detail: format!(
+                    "rope requires 4D [B, S, H, D] input, got {:?}",
+                    x_desc.shape
+                ),
             });
         }
         let head_dim = x_desc.shape[3];
@@ -1800,7 +1863,9 @@ impl<'p> Net<'p> {
             if ax >= rank || seen[ax] {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
-                    detail: format!("permute dims {dims:?} is not a valid permutation of 0..{rank}"),
+                    detail: format!(
+                        "permute dims {dims:?} is not a valid permutation of 0..{rank}"
+                    ),
                 });
             }
             seen[ax] = true;
@@ -1829,13 +1894,18 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 4 || factor == 0 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("pixel_shuffle_2d requires 4D NCHW input and factor >= 1, got {:?}, factor={factor}", x_desc.shape),
+                detail: format!(
+                    "pixel_shuffle_2d requires 4D NCHW input and factor >= 1, got {:?}, factor={factor}",
+                    x_desc.shape
+                ),
             });
         }
-        let r2 = factor.checked_mul(factor).ok_or_else(|| AuthorError::InvalidShape {
-            op: op_name.clone(),
-            detail: "pixel_shuffle factor^2 overflow".to_owned(),
-        })?;
+        let r2 = factor
+            .checked_mul(factor)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "pixel_shuffle factor^2 overflow".to_owned(),
+            })?;
         let [b, c_in, h, w] = [
             x_desc.shape[0],
             x_desc.shape[1],
@@ -1891,7 +1961,9 @@ impl<'p> Net<'p> {
                 .and_then(|v| v.checked_add(after))
                 .ok_or_else(|| AuthorError::InvalidShape {
                     op: op_name.clone(),
-                    detail: format!("pad dimension overflow on axis size {d} + ({before}, {after})"),
+                    detail: format!(
+                        "pad dimension overflow on axis size {d} + ({before}, {after})"
+                    ),
                 })?;
             out_shape.push(grown);
         }
@@ -2012,7 +2084,10 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 4 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("batch_norm_2d requires 4D NCHW input, got {:?}", x_desc.shape),
+                detail: format!(
+                    "batch_norm_2d requires 4D NCHW input, got {:?}",
+                    x_desc.shape
+                ),
             });
         }
         let channels = x_desc.shape[1];
@@ -2027,8 +2102,7 @@ impl<'p> Net<'p> {
         let bias = self.resolve_weight_checked(&key_of("bias"), Some(&[channels]))?;
         let running_mean =
             self.resolve_weight_checked(&key_of("running_mean"), Some(&[channels]))?;
-        let running_var =
-            self.resolve_weight_checked(&key_of("running_var"), Some(&[channels]))?;
+        let running_var = self.resolve_weight_checked(&key_of("running_var"), Some(&[channels]))?;
         let prec = self
             .precision
             .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
@@ -2058,7 +2132,10 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 4 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("adaptive_avg_pool2d_1x1 requires 4D NCHW input, got {:?}", x_desc.shape),
+                detail: format!(
+                    "adaptive_avg_pool2d_1x1 requires 4D NCHW input, got {:?}",
+                    x_desc.shape
+                ),
             });
         }
         let out_desc = TensorDesc::new(
@@ -2202,14 +2279,19 @@ impl<'p> Net<'p> {
         if qkv_desc.shape.len() != 3 || !qkv_desc.shape[2].is_multiple_of(3) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("window_attention expects [B*nW, win_n, 3*C], got {:?}", qkv_desc.shape),
+                detail: format!(
+                    "window_attention expects [B*nW, win_n, 3*C], got {:?}",
+                    qkv_desc.shape
+                ),
             });
         }
         let c = qkv_desc.shape[2] / 3;
         if num_heads == 0 || !c.is_multiple_of(num_heads) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("window_attention channels {c} not divisible by num_heads {num_heads}"),
+                detail: format!(
+                    "window_attention channels {c} not divisible by num_heads {num_heads}"
+                ),
             });
         }
         let mut inputs = vec![qkv.id];
@@ -2262,7 +2344,10 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 3 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("window_unpartition_unshift expects 3D input, got {:?}", x_desc.shape),
+                detail: format!(
+                    "window_unpartition_unshift expects 3D input, got {:?}",
+                    x_desc.shape
+                ),
             });
         }
         let out_desc = TensorDesc::contiguous(vec![batch, h * w, x_desc.shape[2]], x_desc.dtype);
@@ -2311,7 +2396,10 @@ impl<'p> Net<'p> {
         if x_desc.shape.len() != 4 {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("deform_conv2d requires 4D NCHW input, got {:?}", x_desc.shape),
+                detail: format!(
+                    "deform_conv2d requires 4D NCHW input, got {:?}",
+                    x_desc.shape
+                ),
             });
         }
         let [batch, in_channels, h_in, w_in] = [
@@ -2320,10 +2408,15 @@ impl<'p> Net<'p> {
             x_desc.shape[2],
             x_desc.shape[3],
         ];
-        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+        if groups == 0
+            || !in_channels.is_multiple_of(groups)
+            || !out_channels.is_multiple_of(groups)
+        {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("deform_conv2d invalid groups={groups} for {in_channels}->{out_channels}"),
+                detail: format!(
+                    "deform_conv2d invalid groups={groups} for {in_channels}->{out_channels}"
+                ),
             });
         }
         let eff_kh = dilation[0] * (kernel[0].saturating_sub(1)) + 1;
@@ -2424,12 +2517,18 @@ impl<'p> Net<'p> {
     fn check_f32_rows(op: &str, desc: &TensorDesc) -> AuthorResult<()> {
         Self::check_dense_f32(op, "input", desc)?;
         let rows = desc.leading_rows()?;
-        if desc.shape.last().is_none_or(|&cols| i32::try_from(cols).is_err())
+        if desc
+            .shape
+            .last()
+            .is_none_or(|&cols| i32::try_from(cols).is_err())
             || i32::try_from(rows).is_err()
         {
             return Err(AuthorError::InvalidShape {
                 op: op.to_owned(),
-                detail: format!("expected rows and columns in 1..=i32::MAX, got {:?}", desc.shape),
+                detail: format!(
+                    "expected rows and columns in 1..=i32::MAX, got {:?}",
+                    desc.shape
+                ),
             });
         }
         Ok(())
@@ -2471,7 +2570,10 @@ impl<'p> Net<'p> {
         {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("bmm_nt incompatible shapes: a={:?}, b={:?}", a_desc.shape, b_desc.shape),
+                detail: format!(
+                    "bmm_nt incompatible shapes: a={:?}, b={:?}",
+                    a_desc.shape, b_desc.shape
+                ),
             });
         }
         let mut out_shape = a_desc.shape.clone();
@@ -2645,13 +2747,18 @@ impl<'p> Net<'p> {
         if axis >= x_desc.shape.len() {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("slice axis {axis} out of bounds for rank {}", x_desc.shape.len()),
+                detail: format!(
+                    "slice axis {axis} out of bounds for rank {}",
+                    x_desc.shape.len()
+                ),
             });
         }
-        let end = start.checked_add(len).ok_or_else(|| AuthorError::InvalidShape {
-            op: op_name.clone(),
-            detail: "slice start + len overflow".to_owned(),
-        })?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "slice start + len overflow".to_owned(),
+            })?;
         if end > x_desc.shape[axis] {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
@@ -2690,7 +2797,10 @@ impl<'p> Net<'p> {
         if axis >= first.shape.len() {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("concat axis {axis} out of bounds for rank {}", first.shape.len()),
+                detail: format!(
+                    "concat axis {axis} out of bounds for rank {}",
+                    first.shape.len()
+                ),
             });
         }
         let mut total_axis = first.shape[axis];
@@ -2709,18 +2819,17 @@ impl<'p> Net<'p> {
                 if ax != axis && a != b {
                     return Err(AuthorError::InvalidShape {
                         op: op_name,
-                        detail: format!(
-                            "concat non-axis dim mismatch on axis {ax}: {a} != {b}"
-                        ),
+                        detail: format!("concat non-axis dim mismatch on axis {ax}: {a} != {b}"),
                     });
                 }
             }
-            total_axis = total_axis
-                .checked_add(d.shape[axis])
-                .ok_or_else(|| AuthorError::InvalidShape {
-                    op: op_name.clone(),
-                    detail: "concat axis length overflow".to_owned(),
-                })?;
+            total_axis =
+                total_axis
+                    .checked_add(d.shape[axis])
+                    .ok_or_else(|| AuthorError::InvalidShape {
+                        op: op_name.clone(),
+                        detail: "concat axis length overflow".to_owned(),
+                    })?;
         }
         let mut out_shape = first.shape.clone();
         out_shape[axis] = total_axis;
@@ -2772,12 +2881,13 @@ impl<'p> Net<'p> {
         let mut out_shape = x_desc.shape.clone();
         if scatter_axis != gather_axis {
             out_shape[scatter_axis] /= w;
-            out_shape[gather_axis] = out_shape[gather_axis]
-                .checked_mul(w)
-                .ok_or_else(|| AuthorError::InvalidShape {
-                    op: op_name.clone(),
-                    detail: "all_to_all gather dim overflow".to_owned(),
-                })?;
+            out_shape[gather_axis] =
+                out_shape[gather_axis]
+                    .checked_mul(w)
+                    .ok_or_else(|| AuthorError::InvalidShape {
+                        op: op_name.clone(),
+                        detail: "all_to_all gather dim overflow".to_owned(),
+                    })?;
         }
         let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
@@ -2888,18 +2998,11 @@ impl<'p> Net<'p> {
             BiasMode::Required => self
                 .resolve_weight_checked(&bias_key, Some(&[out_dim]))
                 .map(Some),
-            BiasMode::Optional => {
-                self.resolve_optional_weight_checked(&bias_key, Some(&[out_dim]))
-            }
+            BiasMode::Optional => self.resolve_optional_weight_checked(&bias_key, Some(&[out_dim])),
         }
     }
 
-    fn unary_ew(
-        &self,
-        tag: &str,
-        op: ElementwiseOp,
-        x: Value<'p>,
-    ) -> AuthorResult<Value<'p>> {
+    fn unary_ew(&self, tag: &str, op: ElementwiseOp, x: Value<'p>) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let op_name = self.anon_op_name(tag);
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);

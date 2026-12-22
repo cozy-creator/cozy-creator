@@ -32,16 +32,17 @@ pub mod exec;
 pub mod prelude;
 pub mod toolkit;
 
-#[doc(hidden)]
-pub use cozy_plugin_spec;
 pub use author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
     CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
-    ComputeHost, DiffusionRunConfig, ExecReceipt, GateMode, HostTensor, LocalComputeHost,
-    MemoryWeightResolver, NdRopeTables, Net, NormKind, Operation, PendingChild, PermitReleaseGuard,
-    Request, RequestSpec, TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot,
-    run_diffusion_loop, run_tiled_2d,
+    ComputeHost, DiffusionRunConfig, ExecReceipt, GateMode, Guidance, HostTensor, LocalComputeHost,
+    MemoryWeightResolver, NdRope, NdRopeTables, Net, NormKind, NtkByParts, Operation, Ops,
+    PendingChild, PermitReleaseGuard, Request, RequestSpec, RopeAxisSpec, RopeLayout, Sampler,
+    SamplerKind, StepBranch, StepInfo, TargetInfo, Tiled2dConfig, Value, WeightMeta,
+    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
 };
+#[doc(hidden)]
+pub use cozy_plugin_spec;
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
     CachedLoraWeightSource, CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec,
@@ -60,9 +61,7 @@ pub use v1::{
 };
 
 pub use crate::ctx::StepCtx;
-pub use crate::custom_kernel::{
-    CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
-};
+pub use crate::custom_kernel::{CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig};
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
@@ -106,21 +105,25 @@ pub mod internal {
 pub(crate) use crate::internal::metal_ffi;
 #[cfg(feature = "cuda")]
 pub(crate) use crate::internal::{cuda_errors, cuda_ffi, nccl_ffi};
-pub(crate) use crate::internal::{graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights};
+pub(crate) use crate::internal::{
+    graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights,
+};
 
 /// Model declarations, shape metadata and lightweight diagnostics.
 pub mod models {
     pub use crate::internal::models::{
         BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
     };
-    pub use crate::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+    pub use crate::internal::tensor::{
+        LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent,
+    };
 }
 
 /// Kernel selection for model declarations. Raw dispatch stays private to the runtime.
 pub mod kernels {
+    pub(crate) use crate::internal::kernels::*;
     pub use crate::internal::kernels::{BlockKernelOp, QuantLane, SmArch};
     pub use crate::internal::ops::{AttnBackend, BenchWeightLane};
-    pub(crate) use crate::internal::kernels::*;
 }
 
 /// Tokenization shared by model loaders and text encoders.

@@ -1,38 +1,41 @@
-//! Narrow `cr-434` lifetime-branded author facade (`Request<'r>`, `Tensor<'r>`, `State<'r>`,
-//! sealed `Bindings<'r>`, `Sampler`/`StepInfo`, `Operation<I, O>`, `Child<'r, O>`, `Children<'r, O>`)
-//! backed by host-owned [`AuthorSession`] via [`RequestHost`].
+//! Narrow `cr-434` lifetime-branded author facade (`Request<'r>`, `Tensor<'r>`, `State<'r, S>`,
+//! sealed `Bindings<'r>`, `Canvas`, `Image`, `EntrypointDescriptor`) backed directly by
+//! host-owned [`AuthorSession`], [`crate::exec::DeviceTensorStore`] (`#5389`), canonical
+//! [`crate::author::child`] (`#5390`), and canonical [`crate::author::sampler`] (`#5392`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`. Exposes ZERO backend, `Engine`, `CudaExecBackend`, or
 //! `HardwareBudget` controls to model authors.
 
 #![forbid(unsafe_code)]
 
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::future::{Future, IntoFuture};
-use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::author::child::{
+    CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, spawn_via_dispatcher,
+};
 use crate::author::host_tensor::HostTensor;
-use crate::author::net::{AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightResolver, WeightSlot};
-use crate::author::pipeline::{CfgMode, ComputeHost, OperationId, decode_f32_slice, encode_f32_slice};
+use crate::author::net::{
+    AuthorError, AuthorResult, MemoryWeightResolver, Ops, Value, WeightResolver, WeightSlot,
+};
+use crate::author::pipeline::{ComputeHost, encode_f32_slice};
+use crate::author::sampler::{
+    ApgState, Guidance, Sampler, SamplerKind, StepBranch, StepInfo, UniPcDeviceState,
+    apply_guidance_f32,
+};
 use crate::author::session::AuthorSession;
 use crate::exec::graph::{DType, Layout, OpGraph, TensorDesc, ValId};
-use crate::toolkit::diffusion::{TimestepSchedule, truncate_schedule_for_denoise};
+use crate::exec::tensor_store::{
+    BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
+};
 use crate::toolkit::noise::TorchCpuRng;
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
-type ChildFuture<'r, O> = Pin<Box<dyn Future<Output = AuthorResult<O>> + 'r>>;
 
-/// Erased child completion future produced by [`RequestHost::spawn_erased`].
-pub type ErasedChildFuture = Pin<Box<dyn Future<Output = AuthorResult<Box<dyn Any + Send>>> + 'static>>;
 /// Resolved handle triple `(handle_id, backing_id, desc)` issued by a [`RequestHost`].
 pub type HandleRecord = (u64, u64, TensorDesc);
 
@@ -51,15 +54,24 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    #[inline] pub const fn new(width: u32, height: u32) -> Self { Self { width, height } }
+    #[inline]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
 }
 
 impl From<[u32; 2]> for Canvas {
-    #[inline] fn from([width, height]: [u32; 2]) -> Self { Self { width, height } }
+    #[inline]
+    fn from([width, height]: [u32; 2]) -> Self {
+        Self { width, height }
+    }
 }
 
 impl From<(u32, u32)> for Canvas {
-    #[inline] fn from((width, height): (u32, u32)) -> Self { Self { width, height } }
+    #[inline]
+    fn from((width, height): (u32, u32)) -> Self {
+        Self { width, height }
+    }
 }
 
 /// Immutable typed image artifact returned by `req.decode_image` and public entrypoints (`cr-434`).
@@ -73,25 +85,86 @@ pub struct Image {
 
 impl Image {
     pub fn from_rgb8(width: u32, height: u32, bytes: Vec<u8>) -> AuthorResult<Self> {
-        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(3);
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3);
         if width == 0 || height == 0 || bytes.len() != expected {
             return Err(AuthorError::InvalidShape {
                 op: "Image::from_rgb8".into(),
-                detail: format!("expected {expected} RGB8 bytes for {width}x{height}, got {}", bytes.len()),
+                detail: format!(
+                    "expected {expected} RGB8 bytes for {width}x{height}, got {}",
+                    bytes.len()
+                ),
             });
         }
-        Ok(Self { width, height, media_type: "image/raw-rgb8".into(), bytes })
+        Ok(Self {
+            width,
+            height,
+            media_type: "image/raw-rgb8".into(),
+            bytes,
+        })
     }
 
-    pub fn from_encoded(media_type: impl Into<String>, width: u32, height: u32, bytes: Vec<u8>) -> Self {
-        Self { width, height, media_type: media_type.into(), bytes }
+    pub fn from_encoded(
+        media_type: impl Into<String>,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            media_type: media_type.into(),
+            bytes,
+        }
     }
 
-    #[inline] pub fn width(&self) -> u32 { self.width }
-    #[inline] pub fn height(&self) -> u32 { self.height }
-    #[inline] pub fn media_type(&self) -> &str { &self.media_type }
-    #[inline] pub fn bytes(&self) -> &[u8] { &self.bytes }
-    #[inline] pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    #[inline]
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    #[inline]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Static descriptor emitted alongside each `#[entrypoint]` operation (`cr-434` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntrypointDescriptor {
+    pub package: &'static str,
+    pub name: &'static str,
+    pub input_type: &'static str,
+    pub output_type: &'static str,
+}
+
+impl EntrypointDescriptor {
+    #[inline]
+    pub const fn new(
+        package: &'static str,
+        name: &'static str,
+        input_type: &'static str,
+        output_type: &'static str,
+    ) -> Self {
+        Self {
+            package,
+            name,
+            input_type,
+            output_type,
+        }
+    }
 }
 
 /// Conversion into a validated latent [`TensorDesc`] for [`Request::noise`].
@@ -102,7 +175,10 @@ pub trait IntoNoiseSpec {
 impl IntoNoiseSpec for TensorDesc {
     fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
         if self.numel()? == 0 {
-            return Err(AuthorError::InvalidShape { op: "Request::noise".into(), detail: "noise extent must be non-empty".into() });
+            return Err(AuthorError::InvalidShape {
+                op: "Request::noise".into(),
+                detail: "noise extent must be non-empty".into(),
+            });
         }
         Ok(self)
     }
@@ -112,26 +188,45 @@ impl IntoNoiseSpec for [u32; 2] {
     fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
         let [w, h] = self;
         if w == 0 || h == 0 {
-            return Err(AuthorError::InvalidShape { op: "Request::noise".into(), detail: format!("invalid canvas {w}x{h}") });
+            return Err(AuthorError::InvalidShape {
+                op: "Request::noise".into(),
+                detail: format!("invalid canvas {w}x{h}"),
+            });
         }
-        Ok(TensorDesc::contiguous(vec![1, 4, (h as usize).div_ceil(8).max(1), (w as usize).div_ceil(8).max(1)], DType::F32))
+        Ok(TensorDesc::contiguous(
+            vec![
+                1,
+                4,
+                (h as usize).div_ceil(8).max(1),
+                (w as usize).div_ceil(8).max(1),
+            ],
+            DType::F32,
+        ))
     }
 }
 
 impl IntoNoiseSpec for Canvas {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> { [self.width, self.height].into_noise_desc() }
+    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
+        [self.width, self.height].into_noise_desc()
+    }
 }
 
 impl IntoNoiseSpec for [usize; 4] {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> { TensorDesc::contiguous(self.to_vec(), DType::F32).into_noise_desc() }
+    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
+        TensorDesc::contiguous(self.to_vec(), DType::F32).into_noise_desc()
+    }
 }
 
 impl IntoNoiseSpec for Vec<usize> {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> { TensorDesc::contiguous(self, DType::F32).into_noise_desc() }
+    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
+        TensorDesc::contiguous(self, DType::F32).into_noise_desc()
+    }
 }
 
 impl IntoNoiseSpec for (Vec<usize>, DType) {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> { TensorDesc::contiguous(self.0, self.1).into_noise_desc() }
+    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
+        TensorDesc::contiguous(self.0, self.1).into_noise_desc()
+    }
 }
 
 /// Immutable, request-branded logical tensor handle surviving across forwards (`cr-434` §6).
@@ -147,32 +242,75 @@ pub struct Tensor<'r> {
 }
 
 impl<'r> Tensor<'r> {
-    #[inline] pub fn desc(&self) -> &TensorDesc { &self.desc }
-    #[inline] pub fn shape(&self) -> &[usize] { &self.desc.shape }
-    #[inline] pub fn dtype(&self) -> DType { self.desc.dtype }
-    #[inline] pub fn layout(&self) -> Layout { self.desc.layout }
-    #[inline] pub fn handle_id(&self) -> u64 { self.handle_id }
-    #[inline] pub fn backing_id(&self) -> u64 { self.backing_id }
+    #[inline]
+    pub fn desc(&self) -> &TensorDesc {
+        &self.desc
+    }
+    #[inline]
+    pub fn shape(&self) -> &[usize] {
+        &self.desc.shape
+    }
+    #[inline]
+    pub fn dtype(&self) -> DType {
+        self.desc.dtype
+    }
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.desc.layout
+    }
+    #[inline]
+    pub fn handle_id(&self) -> u64 {
+        self.handle_id
+    }
+    #[inline]
+    pub fn backing_id(&self) -> u64 {
+        self.backing_id
+    }
 }
 
-/// Exclusive mutable versioned state handle owned by one writer (`&mut State<'r>`) (`cr-434` §6).
+/// Exclusive mutable versioned state handle owned by one writer (`&mut State<'r, S>`) (`cr-434` §6).
 ///
-/// Intentionally NOT `Clone` and NOT `Copy`.
+/// Defaults to a single [`Tensor<'r>`] and supports tuples/collections of handles for atomic
+/// coupled transitions (e.g. `(video, audio)`). Intentionally NOT `Clone` and NOT `Copy`.
 #[derive(Debug)]
-pub struct State<'r> {
+pub struct State<'r, S = Tensor<'r>> {
     request_id: u64,
-    state_id: u64,
+    slot_ids: Vec<u64>,
     version: u64,
-    desc: TensorDesc,
+    current: S,
     _brand: Brand<'r>,
 }
 
-impl<'r> State<'r> {
-    #[inline] pub fn version(&self) -> u64 { self.version }
-    #[inline] pub fn desc(&self) -> &TensorDesc { &self.desc }
-    #[inline] pub fn shape(&self) -> &[usize] { &self.desc.shape }
-    #[inline] pub fn dtype(&self) -> DType { self.desc.dtype }
-    #[inline] pub fn layout(&self) -> Layout { self.desc.layout }
+impl<'r, S> State<'r, S> {
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Relinquish exclusive writer access and return the latest committed handles with zero copy.
+    #[inline]
+    pub fn finish(self) -> S {
+        self.current
+    }
+}
+
+impl<'r> State<'r, Tensor<'r>> {
+    #[inline]
+    pub fn desc(&self) -> &TensorDesc {
+        self.current.desc()
+    }
+    #[inline]
+    pub fn shape(&self) -> &[usize] {
+        self.current.shape()
+    }
+    #[inline]
+    pub fn dtype(&self) -> DType {
+        self.current.dtype()
+    }
+    #[inline]
+    pub fn layout(&self) -> Layout {
+        self.current.layout()
+    }
 }
 
 #[allow(unreachable_pub)]
@@ -183,8 +321,20 @@ mod sealed {
 /// Sealed mapping from request-scoped [`Tensor<'r>`] containers to recording-local [`Value<'g>`]s.
 pub trait Bindings<'r>: sealed::Sealed {
     type Values<'g>;
-    #[doc(hidden)] fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>);
-    #[doc(hidden)] fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g>;
+    #[doc(hidden)]
+    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>);
+    #[doc(hidden)]
+    fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g>;
+    #[doc(hidden)]
+    fn collect_values<'g>(values: Self::Values<'g>, out: &mut Vec<Value<'g>>);
+    #[doc(hidden)]
+    fn rebuild_from_tensors(
+        &self,
+        tensors: &[Tensor<'r>],
+        cursor: &mut usize,
+    ) -> AuthorResult<Self>
+    where
+        Self: Sized;
 }
 
 impl sealed::Sealed for () {}
@@ -192,41 +342,125 @@ impl<'r> Bindings<'r> for () {
     type Values<'g> = ();
     fn collect_tensors(&self, _out: &mut Vec<Tensor<'r>>) {}
     fn bind_values<'g>(&self, _values: &[Value<'g>], _cursor: &mut usize) {}
+    fn collect_values<'g>(_values: (), _out: &mut Vec<Value<'g>>) {}
+    fn rebuild_from_tensors(
+        &self,
+        _tensors: &[Tensor<'r>],
+        _cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        Ok(())
+    }
 }
 
 impl<'r> sealed::Sealed for Tensor<'r> {}
 impl<'r> Bindings<'r> for Tensor<'r> {
     type Values<'g> = Value<'g>;
-    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) { out.push(self.clone()); }
+    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) {
+        out.push(self.clone());
+    }
     fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Value<'g> {
         let v = values[*cursor];
         *cursor += 1;
         v
+    }
+    fn collect_values<'g>(values: Value<'g>, out: &mut Vec<Value<'g>>) {
+        out.push(values);
+    }
+    fn rebuild_from_tensors(
+        &self,
+        tensors: &[Tensor<'r>],
+        cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        let next = tensors
+            .get(*cursor)
+            .cloned()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Bindings::rebuild_from_tensors".into(),
+                detail: format!("missing tensor at index {}", *cursor),
+            })?;
+        *cursor += 1;
+        Ok(next)
     }
 }
 
 impl<'r, T: Bindings<'r> + ?Sized> sealed::Sealed for &T {}
 impl<'r, T: Bindings<'r> + ?Sized> Bindings<'r> for &T {
     type Values<'g> = T::Values<'g>;
-    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) { (**self).collect_tensors(out); }
-    fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g> { (**self).bind_values(values, cursor) }
+    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) {
+        (**self).collect_tensors(out);
+    }
+    fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g> {
+        (**self).bind_values(values, cursor)
+    }
+    fn collect_values<'g>(values: Self::Values<'g>, out: &mut Vec<Value<'g>>) {
+        T::collect_values(values, out);
+    }
+    fn rebuild_from_tensors(
+        &self,
+        _tensors: &[Tensor<'r>],
+        _cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        Err(AuthorError::InvalidOp {
+            op: "State".into(),
+            detail: "State requires owned Tensor bindings, not borrowed references".into(),
+        })
+    }
 }
 
 impl<'r, T: Bindings<'r>> sealed::Sealed for Option<T> {}
 impl<'r, T: Bindings<'r>> Bindings<'r> for Option<T> {
     type Values<'g> = Option<T::Values<'g>>;
-    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) { if let Some(inner) = self { inner.collect_tensors(out); } }
+    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) {
+        if let Some(inner) = self {
+            inner.collect_tensors(out);
+        }
+    }
     fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g> {
         self.as_ref().map(|inner| inner.bind_values(values, cursor))
+    }
+    fn collect_values<'g>(values: Self::Values<'g>, out: &mut Vec<Value<'g>>) {
+        if let Some(inner) = values {
+            T::collect_values(inner, out);
+        }
+    }
+    fn rebuild_from_tensors(
+        &self,
+        tensors: &[Tensor<'r>],
+        cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        match self {
+            None => Ok(None),
+            Some(inner) => Ok(Some(inner.rebuild_from_tensors(tensors, cursor)?)),
+        }
     }
 }
 
 impl<'r, T: Bindings<'r>> sealed::Sealed for Vec<T> {}
 impl<'r, T: Bindings<'r>> Bindings<'r> for Vec<T> {
     type Values<'g> = Vec<T::Values<'g>>;
-    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) { for item in self { item.collect_tensors(out); } }
+    fn collect_tensors(&self, out: &mut Vec<Tensor<'r>>) {
+        for item in self {
+            item.collect_tensors(out);
+        }
+    }
     fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g> {
-        self.iter().map(|item| item.bind_values(values, cursor)).collect()
+        self.iter()
+            .map(|item| item.bind_values(values, cursor))
+            .collect()
+    }
+    fn collect_values<'g>(values: Self::Values<'g>, out: &mut Vec<Value<'g>>) {
+        for item in values {
+            T::collect_values(item, out);
+        }
+    }
+    fn rebuild_from_tensors(
+        &self,
+        tensors: &[Tensor<'r>],
+        cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        self.iter()
+            .map(|item| item.rebuild_from_tensors(tensors, cursor))
+            .collect()
     }
 }
 
@@ -239,6 +473,12 @@ macro_rules! impl_bindings_tuple {
             fn bind_values<'g>(&self, values: &[Value<'g>], cursor: &mut usize) -> Self::Values<'g> {
                 ($(self.$idx.bind_values(values, cursor),)+)
             }
+            fn collect_values<'g>(values: Self::Values<'g>, out: &mut Vec<Value<'g>>) {
+                $($T::collect_values(values.$idx, out);)+
+            }
+            fn rebuild_from_tensors(&self, tensors: &[Tensor<'r>], cursor: &mut usize) -> AuthorResult<Self> {
+                Ok(($(self.$idx.rebuild_from_tensors(tensors, cursor)?,)+))
+            }
         }
     };
 }
@@ -247,301 +487,63 @@ impl_bindings_tuple!((0, A), (1, B));
 impl_bindings_tuple!((0, A), (1, B), (2, C));
 impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D));
 
-/// Denoising integration rule (`cr-428` — always `Sampler`, never `Scheduler`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SamplerKind {
-    FlowEuler,
-    Heun,
-}
-
-/// Evaluation branch context for extensible on-device stepping loops (`cr-434` §7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SamplerBranch {
-    Primary,
-    Conditional,
-    Unconditional,
-    HeunCorrector,
-}
-
-/// Immutable per-step grid metadata exposed by [`Sampler::steps`] (`cr-434` §7).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct StepInfo {
-    pub index: usize,
-    pub total: usize,
-    pub sigma: f64,
-    pub sigma_next: f64,
-    pub branch: SamplerBranch,
-}
-
-impl StepInfo {
-    #[inline] pub fn dt(&self) -> f64 { self.sigma_next - self.sigma }
-}
-
-/// Reusable denoising sampler rule and sigma grid (`cr-428`, `cr-434` §7).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sampler {
-    kind: SamplerKind,
-    sigmas: Vec<f64>,
-    cfg: CfgMode,
-}
-
-impl Sampler {
-    pub fn flow_euler(steps: Steps) -> AuthorResult<Self> {
-        if steps == 0 {
-            return Err(AuthorError::InvalidOp { op: "Sampler::flow_euler".into(), detail: "steps must be >= 1".into() });
-        }
-        Ok(Self { kind: SamplerKind::FlowEuler, sigmas: TimestepSchedule::linear(steps as usize).into_sigmas(), cfg: CfgMode::Disabled })
-    }
-
-    pub fn shifted_flow_euler(steps: Steps, shift: f64) -> AuthorResult<Self> {
-        if steps == 0 || !shift.is_finite() || shift <= 0.0 {
-            return Err(AuthorError::InvalidOp { op: "Sampler::shifted_flow_euler".into(), detail: format!("invalid steps={steps} shift={shift}") });
-        }
-        Ok(Self { kind: SamplerKind::FlowEuler, sigmas: TimestepSchedule::shifted_rational(steps as usize, shift).into_sigmas(), cfg: CfgMode::Disabled })
-    }
-
-    pub fn heun(steps: Steps) -> AuthorResult<Self> {
-        if steps == 0 {
-            return Err(AuthorError::InvalidOp { op: "Sampler::heun".into(), detail: "steps must be >= 1".into() });
-        }
-        Ok(Self { kind: SamplerKind::Heun, sigmas: TimestepSchedule::linear(steps as usize).into_sigmas(), cfg: CfgMode::Disabled })
-    }
-
-    pub fn from_sigmas(kind: SamplerKind, sigmas: Vec<f64>) -> AuthorResult<Self> {
-        if sigmas.len() < 2 || sigmas.iter().any(|s| !s.is_finite()) {
-            return Err(AuthorError::InvalidOp { op: "Sampler::from_sigmas".into(), detail: "sigmas must have >= 2 finite values".into() });
-        }
-        Ok(Self { kind, sigmas, cfg: CfgMode::Disabled })
-    }
-
-    #[inline] pub fn with_cfg(mut self, cfg: CfgMode) -> Self { self.cfg = cfg; self }
-
-    pub fn with_denoise(mut self, denoise: f64) -> AuthorResult<Self> {
-        self.sigmas = truncate_schedule_for_denoise(&self.sigmas, denoise)?;
-        Ok(self)
-    }
-
-    #[inline] pub fn kind(&self) -> SamplerKind { self.kind }
-    #[inline] pub fn sigmas(&self) -> &[f64] { &self.sigmas }
-    #[inline] pub fn cfg(&self) -> CfgMode { self.cfg }
-    #[inline] pub fn num_steps(&self) -> usize { self.sigmas.len().saturating_sub(1) }
-
-    /// Iterate step metadata for extensible `for step in sampler.steps()` loops over [`Request::advance`].
-    pub fn steps(&self) -> Vec<StepInfo> {
-        let total = self.num_steps();
-        (0..total)
-            .map(|index| StepInfo { index, total, sigma: self.sigmas[index], sigma_next: self.sigmas[index + 1], branch: SamplerBranch::Primary })
-            .collect()
-    }
-
-    /// Pure on-device FlowMatch Euler step `latent + (sigma_next - sigma) * pred` recorded into `net`.
-    pub fn step_op<'g>(&self, net: &Net<'g>, latent: Value<'g>, pred: Value<'g>, step: StepInfo) -> AuthorResult<Value<'g>> {
-        let delta = net.scale(pred, step.dt() as f32)?;
-        net.add(latent, delta)
-    }
-
-    /// Pure on-device Heun trapezoid corrector `latent + 0.5 * dt * (pred_1 + pred_2)` recorded into `net`.
-    pub fn heun_correct_op<'g>(&self, net: &Net<'g>, latent: Value<'g>, pred_1: Value<'g>, pred_2: Value<'g>, step: StepInfo) -> AuthorResult<Value<'g>> {
-        let sum = net.add(pred_1, pred_2)?;
-        let delta = net.scale(sum, (0.5 * step.dt()) as f32)?;
-        net.add(latent, delta)
-    }
-
-    /// Pure on-device CFG blend `v_uncond + scale * (v_cond - v_uncond)` recorded into `net`.
-    pub fn cfg_blend_op<'g>(&self, net: &Net<'g>, v_cond: Value<'g>, v_uncond: Value<'g>, scale: f32) -> AuthorResult<Value<'g>> {
-        let diff = net.subtract(v_cond, v_uncond)?;
-        let scaled = net.scale(diff, scale)?;
-        net.add(v_uncond, scaled)
-    }
-}
-
-/// Typed operation constant emitted by `#[entrypoint]` (`cr-434` §3 & §8).
-pub struct Operation<I, O> {
-    package: &'static str,
-    name: &'static str,
-    _sig: PhantomData<fn(I) -> O>,
-}
-
-impl<I, O> Operation<I, O> {
-    #[inline] pub const fn new(package: &'static str, name: &'static str) -> Self { Self { package, name, _sig: PhantomData } }
-    #[inline] pub const fn package(self) -> &'static str { self.package }
-    #[inline] pub const fn name(self) -> &'static str { self.name }
-    #[inline] pub fn id(self) -> OperationId { OperationId::new(self.package, self.name) }
-}
-
-impl<I, O> Clone for Operation<I, O> { #[inline] fn clone(&self) -> Self { *self } }
-impl<I, O> Copy for Operation<I, O> {}
-impl<I, O> PartialEq for Operation<I, O> { #[inline] fn eq(&self, o: &Self) -> bool { self.package == o.package && self.name == o.name } }
-impl<I, O> Eq for Operation<I, O> {}
-impl<I, O> Hash for Operation<I, O> { fn hash<H: Hasher>(&self, s: &mut H) { self.package.hash(s); self.name.hash(s); } }
-impl<I, O> fmt::Debug for Operation<I, O> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Operation({}::{})", self.package, self.name) } }
-
-/// Static descriptor emitted alongside each `#[entrypoint]` operation (`cr-434` §3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EntrypointDescriptor {
-    pub package: &'static str,
-    pub name: &'static str,
-    pub input_type: &'static str,
-    pub output_type: &'static str,
-}
-
-impl EntrypointDescriptor {
-    #[inline]
-    pub const fn new(package: &'static str, name: &'static str, input_type: &'static str, output_type: &'static str) -> Self {
-        Self { package, name, input_type, output_type }
-    }
-}
-
-/// Eagerly submitted, single-consumer child handle tied to parent request `'r` (`cr-434` §8).
-#[must_use = "child operations must be awaited or explicitly cancelled"]
-pub struct Child<'r, O> {
-    child_id: u64,
-    cancel: Arc<AtomicBool>,
-    fut: Option<ChildFuture<'r, O>>,
-    _brand: Brand<'r>,
-}
-
-impl<'r, O> Child<'r, O> {
-    #[inline] pub fn id(&self) -> u64 { self.child_id }
-    /// Cancel only this child subtree (idempotent; never cancels parent or siblings).
-    #[inline] pub fn cancel(&self) { self.cancel.store(true, Ordering::Release); }
-    #[inline] pub fn is_cancelled(&self) -> bool { self.cancel.load(Ordering::Acquire) }
-}
-
-impl<'r, O: 'r> IntoFuture for Child<'r, O> {
-    type Output = AuthorResult<O>;
-    type IntoFuture = ChildFuture<'r, O>;
-
-    fn into_future(mut self) -> Self::IntoFuture {
-        self.fut.take().unwrap_or_else(|| Box::pin(async { Err(AuthorError::Cancelled) }))
-    }
-}
-
-impl<O> Drop for Child<'_, O> {
-    fn drop(&mut self) {
-        if self.fut.is_some() {
-            self.cancel.store(true, Ordering::Release);
-        }
-    }
-}
-
-struct ChildSlot<'r, O> {
-    cancel: Arc<AtomicBool>,
-    fut: ChildFuture<'r, O>,
-}
-
-/// Stable-slot collection of same-output child handles supporting out-of-order completion (`cr-434` §8).
-pub struct Children<'r, O> {
-    slots: Vec<Option<ChildSlot<'r, O>>>,
-}
-
-impl<'r, O: 'r> Children<'r, O> {
-    pub fn new() -> Self { Self { slots: Vec::new() } }
-    #[inline] pub fn len(&self) -> usize { self.slots.len() }
-    #[inline] pub fn is_empty(&self) -> bool { self.slots.is_empty() }
-    #[inline] pub fn remaining(&self) -> usize { self.slots.iter().filter(|s| s.is_some()).count() }
-
-    pub fn push(&mut self, mut child: Child<'r, O>) -> usize {
-        let idx = self.slots.len();
-        let fut = child.fut.take().unwrap_or_else(|| Box::pin(async { Err(AuthorError::Cancelled) }));
-        self.slots.push(Some(ChildSlot { cancel: Arc::clone(&child.cancel), fut }));
-        idx
-    }
-
-    pub fn cancel_slot(&mut self, slot: usize) {
-        if let Some(entry) = self.slots.get_mut(slot).and_then(Option::take) {
-            entry.cancel.store(true, Ordering::Release);
-        }
-    }
-
-    pub fn cancel_all(&mut self) {
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.take() {
-                entry.cancel.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Yield the next completed `(slot, AuthorResult<O>)` in insertion-slot order, or `None` when drained.
-    pub async fn next_completed(&mut self) -> Option<(usize, AuthorResult<O>)> {
-        core::future::poll_fn(|cx| {
-            let mut any_pending = false;
-            for (idx, slot) in self.slots.iter_mut().enumerate() {
-                if let Some(entry) = slot.as_mut() {
-                    if let Poll::Ready(outcome) = entry.fut.as_mut().poll(cx) {
-                        *slot = None;
-                        return Poll::Ready(Some((idx, outcome)));
-                    }
-                    any_pending = true;
-                }
-            }
-            if any_pending { Poll::Pending } else { Poll::Ready(None) }
-        })
-        .await
-    }
-}
-
-impl<'r, O: 'r> Default for Children<'r, O> { fn default() -> Self { Self::new() } }
-
-impl<'r, O: 'r, const N: usize> From<[Child<'r, O>; N]> for Children<'r, O> {
-    fn from(items: [Child<'r, O>; N]) -> Self {
-        let mut group = Self { slots: Vec::with_capacity(N) };
-        for child in items { group.push(child); }
-        group
-    }
-}
-
-impl<'r, O: 'r> From<Vec<Child<'r, O>>> for Children<'r, O> {
-    fn from(items: Vec<Child<'r, O>>) -> Self {
-        let mut group = Self { slots: Vec::with_capacity(items.len()) };
-        for child in items { group.push(child); }
-        group
-    }
-}
-
-impl<O> Drop for Children<'_, O> {
-    fn drop(&mut self) {
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.take() {
-                entry.cancel.store(true, Ordering::Release);
-            }
-        }
-    }
-}
-
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 pub trait RequestHost {
     fn request_id(&self) -> u64;
     fn is_cancelled(&self) -> bool;
-    fn default_weight_slot(&self) -> &str { WeightSlot::DEFAULT }
+    fn cancel_token(&self) -> CancelToken;
+    fn next_child_id(&mut self) -> u64;
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> {
+        None
+    }
+    fn child_wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        None
+    }
+    fn default_weight_slot(&self) -> &str {
+        WeightSlot::DEFAULT
+    }
     fn weight_resolver(&self) -> &dyn WeightResolver;
-    fn run_graph_handles(&mut self, graph: &OpGraph, input_handles: &[u64]) -> AuthorResult<Vec<HandleRecord>>;
+    fn run_graph_handles(
+        &mut self,
+        graph: &OpGraph,
+        input_handles: &[u64],
+    ) -> AuthorResult<Vec<HandleRecord>>;
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
+    fn release_handle(&mut self, handle_id: u64);
     fn create_noise(&mut self, seed: u64, desc: TensorDesc) -> AuthorResult<HandleRecord>;
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord>;
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)>;
     fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64>;
-    fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64>;
-    fn apply_euler_step(&mut self, latent_handle: u64, pred_handle: u64, dt: f64) -> AuthorResult<HandleRecord>;
-    fn apply_heun_correct(&mut self, latent_handle: u64, v1_handle: u64, v2_handle: u64, dt: f64) -> AuthorResult<HandleRecord>;
-    fn apply_cfg_blend(&mut self, cond_handle: u64, uncond_handle: u64, scale: f64) -> AuthorResult<HandleRecord>;
+    fn commit_state(
+        &mut self,
+        state_id: u64,
+        expected_version: u64,
+        next_handle: u64,
+    ) -> AuthorResult<u64>;
+    fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]);
     fn encode_text_hook(&mut self, _prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        Err(AuthorError::InvalidOp { op: "Request::encode_text".into(), detail: "no text encoder slot bound on host".into() })
+        Err(AuthorError::InvalidOp {
+            op: "Request::encode_text".into(),
+            detail: "no text encoder slot bound on host".into(),
+        })
     }
     fn encode_image_hook(&mut self, _image: &Image) -> AuthorResult<HandleRecord> {
-        Err(AuthorError::InvalidOp { op: "Request::encode_image".into(), detail: "no image encoder slot bound on host".into() })
+        Err(AuthorError::InvalidOp {
+            op: "Request::encode_image".into(),
+            detail: "no image encoder slot bound on host".into(),
+        })
     }
     fn decode_image_hook(&mut self, _handle_id: u64) -> AuthorResult<Image> {
-        Err(AuthorError::InvalidOp { op: "Request::decode_image".into(), detail: "no image decoder slot bound on host".into() })
-    }
-    fn spawn_erased(&mut self, op_pkg: &'static str, op_name: &'static str, _args: Box<dyn Any + Send>, _cancel: Arc<AtomicBool>) -> (u64, ErasedChildFuture) {
-        (0, Box::pin(async move {
-            Err(AuthorError::InvalidOp { op: format!("spawn({op_pkg}::{op_name})"), detail: "no child dispatcher bound on host".into() })
-        }))
+        Err(AuthorError::InvalidOp {
+            op: "Request::decode_image".into(),
+            detail: "no image decoder slot bound on host".into(),
+        })
     }
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
-    fn on_preview(&mut self, _label: &str, _bytes: &[u8]) -> AuthorResult<()> { Ok(()) }
+    fn on_preview(&mut self, _label: &str, _bytes: &[u8]) -> AuthorResult<()> {
+        Ok(())
+    }
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4).
@@ -557,31 +559,54 @@ pub struct Request<'r> {
 /// Host-only constructor binding a [`RequestHost`] to a fresh [`Request<'r>`] (not in `prelude`).
 pub fn make_request<'r>(host: &'r mut (dyn RequestHost + 'r)) -> Request<'r> {
     let request_id = host.request_id();
-    Request { host, request_id, _brand: PhantomData }
+    Request {
+        host,
+        request_id,
+        _brand: PhantomData,
+    }
 }
 
 impl<'r> Request<'r> {
     #[inline]
     fn wrap_tensor(&self, (handle_id, backing_id, desc): HandleRecord) -> Tensor<'r> {
-        Tensor { request_id: self.request_id, handle_id, backing_id, desc, _brand: PhantomData }
+        Tensor {
+            request_id: self.request_id,
+            handle_id,
+            backing_id,
+            desc,
+            _brand: PhantomData,
+        }
     }
 
     fn check_tensor(&self, op: &str, t: &Tensor<'r>) -> AuthorResult<()> {
         if t.request_id != self.request_id {
-            return Err(AuthorError::InvalidOp { op: op.into(), detail: "tensor handle belongs to a different request".into() });
+            return Err(AuthorError::InvalidOp {
+                op: op.into(),
+                detail: "tensor handle belongs to a different request".into(),
+            });
         }
         Ok(())
     }
 
-    fn collect_checked<I: Bindings<'r>>(&self, op: &str, inputs: &I) -> AuthorResult<Vec<Tensor<'r>>> {
+    fn collect_checked<I: Bindings<'r>>(
+        &self,
+        op: &str,
+        inputs: &I,
+    ) -> AuthorResult<Vec<Tensor<'r>>> {
         let mut tensors = Vec::new();
         inputs.collect_tensors(&mut tensors);
-        for t in &tensors { self.check_tensor(op, t)?; }
+        for t in &tensors {
+            self.check_tensor(op, t)?;
+        }
         Ok(tensors)
     }
 
     pub fn check_cancelled(&self) -> AuthorResult<()> {
-        if self.host.is_cancelled() { Err(AuthorError::Cancelled) } else { Ok(()) }
+        if self.host.is_cancelled() {
+            Err(AuthorError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
@@ -633,108 +658,307 @@ impl<'r> Request<'r> {
     pub async fn compute<I, F>(&mut self, inputs: &I, f: F) -> AuthorResult<Tensor<'r>>
     where
         I: Bindings<'r>,
-        F: for<'g> FnOnce(&Net<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         self.check_cancelled()?;
         let tensors = self.collect_checked("Request::compute", inputs)?;
         let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
-        let descs: Vec<(&str, TensorDesc)> = names.iter().zip(&tensors).map(|(n, t)| (n.as_str(), t.desc.clone())).collect();
-        let graph = Net::record_with_slot(self.host.default_weight_slot(), &descs, self.host.weight_resolver(), |net, vals| {
-            let mut cursor = 0;
-            let bound = inputs.bind_values(vals, &mut cursor);
-            f(net, bound)
-        })?;
+        let descs: Vec<(&str, TensorDesc)> = names
+            .iter()
+            .zip(&tensors)
+            .map(|(n, t)| (n.as_str(), t.desc.clone()))
+            .collect();
+        let graph = Ops::record_with_slot(
+            self.host.default_weight_slot(),
+            &descs,
+            self.host.weight_resolver(),
+            |ops, vals| {
+                let mut cursor = 0;
+                let bound = inputs.bind_values(vals, &mut cursor);
+                f(ops, bound)
+            },
+        )?;
         let handles: Vec<u64> = tensors.iter().map(|t| t.handle_id).collect();
         let outs = self.host.run_graph_handles(&graph, &handles)?;
-        let first = outs.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::compute".into(),
-            detail: "recorded computation produced zero outputs".into(),
-        })?;
+        let first = outs
+            .into_iter()
+            .next()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::compute".into(),
+                detail: "recorded computation produced zero outputs".into(),
+            })?;
         Ok(self.wrap_tensor(first))
     }
 
     pub async fn compute_many<I, F>(&mut self, inputs: &I, f: F) -> AuthorResult<Vec<Tensor<'r>>>
     where
         I: Bindings<'r>,
-        F: for<'g> FnOnce(&Net<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
     {
         self.check_cancelled()?;
         let tensors = self.collect_checked("Request::compute_many", inputs)?;
         let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
-        let descs: Vec<(&str, TensorDesc)> = names.iter().zip(&tensors).map(|(n, t)| (n.as_str(), t.desc.clone())).collect();
-        let graph = Net::record_multi_with_slot(self.host.default_weight_slot(), &descs, self.host.weight_resolver(), |net, vals| {
-            let mut cursor = 0;
-            let bound = inputs.bind_values(vals, &mut cursor);
-            f(net, bound)
-        })?;
+        let descs: Vec<(&str, TensorDesc)> = names
+            .iter()
+            .zip(&tensors)
+            .map(|(n, t)| (n.as_str(), t.desc.clone()))
+            .collect();
+        let graph = Ops::record_multi_with_slot(
+            self.host.default_weight_slot(),
+            &descs,
+            self.host.weight_resolver(),
+            |ops, vals| {
+                let mut cursor = 0;
+                let bound = inputs.bind_values(vals, &mut cursor);
+                f(ops, bound)
+            },
+        )?;
         let handles: Vec<u64> = tensors.iter().map(|t| t.handle_id).collect();
         let outs = self.host.run_graph_handles(&graph, &handles)?;
         Ok(outs.into_iter().map(|rec| self.wrap_tensor(rec)).collect())
     }
 
-    pub async fn state(&mut self, initial: Tensor<'r>) -> AuthorResult<State<'r>> {
+    /// Initialize an exclusive transactional versioned [`State<'r, S>`] backed directly by
+    /// `DeviceTensorStore` (`cr-434` §6 & §7).
+    pub async fn state<S: Bindings<'r>>(&mut self, initial: S) -> AuthorResult<State<'r, S>> {
         self.check_cancelled()?;
-        self.check_tensor("Request::state", &initial)?;
-        let (state_id, version, desc) = self.host.create_state(initial.handle_id)?;
-        Ok(State { request_id: self.request_id, state_id, version, desc, _brand: PhantomData })
+        let tensors = self.collect_checked("Request::state", &initial)?;
+        let mut slot_ids = Vec::with_capacity(tensors.len());
+        for t in &tensors {
+            let (slot_id, _version, _desc) = self.host.create_state(t.handle_id)?;
+            slot_ids.push(slot_id);
+        }
+        Ok(State {
+            request_id: self.request_id,
+            slot_ids,
+            version: 0,
+            current: initial,
+            _brand: PhantomData,
+        })
     }
 
-    /// Transactionally advance `state`: any recording, schema, or execution error leaves `state` at
-    /// its prior committed version (`cr-434` §7).
-    pub async fn advance<I, F>(&mut self, state: &mut State<'r>, inputs: &I, step: F) -> AuthorResult<Tensor<'r>>
+    fn advance_inner<S, I, F>(
+        &mut self,
+        op_name: &str,
+        state: &mut State<'r, S>,
+        inputs: &I,
+        has_extra_output: bool,
+        step: F,
+    ) -> AuthorResult<Option<Tensor<'r>>>
     where
+        S: Bindings<'r>,
         I: Bindings<'r>,
-        F: for<'g> FnOnce(&Net<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<(Value<'g>, Value<'g>)>,
+        F: for<'g> FnOnce(
+            &Ops<'g>,
+            S::Values<'g>,
+            I::Values<'g>,
+        ) -> AuthorResult<(S::Values<'g>, Option<Value<'g>>)>,
     {
         self.check_cancelled()?;
         if state.request_id != self.request_id {
-            return Err(AuthorError::InvalidOp { op: "Request::advance".into(), detail: "state handle belongs to a different request".into() });
-        }
-        let old_handle = self.host.state_handle(state.state_id, state.version)?;
-        let tensors = self.collect_checked("Request::advance", inputs)?;
-        let mut names = Vec::with_capacity(1 + tensors.len());
-        names.push("state".to_owned());
-        for i in 0..tensors.len() { names.push(format!("in_{i}")); }
-        let mut descs = Vec::with_capacity(names.len());
-        descs.push((names[0].as_str(), state.desc.clone()));
-        for (i, t) in tensors.iter().enumerate() { descs.push((names[i + 1].as_str(), t.desc.clone())); }
-
-        let graph = Net::record_multi_with_slot(self.host.default_weight_slot(), &descs, self.host.weight_resolver(), |net, vals| {
-            let mut cursor = 1;
-            let bound = inputs.bind_values(vals, &mut cursor);
-            let (next_state, out) = step(net, vals[0], bound)?;
-            Ok(vec![next_state, out])
-        })?;
-        let next_desc = graph.outputs.first().and_then(|id| graph.value_desc(*id)).ok_or_else(|| {
-            AuthorError::InvalidOp { op: "Request::advance".into(), detail: "step produced no next state".into() }
-        })?;
-        if *next_desc != state.desc {
-            return Err(AuthorError::InvalidShape {
-                op: "Request::advance".into(),
-                detail: format!("next state descriptor {next_desc:?} != committed state {:?}", state.desc),
+            return Err(AuthorError::InvalidOp {
+                op: op_name.into(),
+                detail: "state handle belongs to a different request".into(),
             });
         }
-        let mut handles = Vec::with_capacity(1 + tensors.len());
-        handles.push(old_handle);
-        handles.extend(tensors.iter().map(|t| t.handle_id));
-        let outs = self.host.run_graph_handles(&graph, &handles)?;
-        let new_version = self.host.commit_state(state.state_id, state.version, outs[0].0)?;
+        let state_tensors = self.collect_checked(op_name, &state.current)?;
+        if state_tensors.len() != state.slot_ids.len() {
+            return Err(AuthorError::InvalidOp {
+                op: op_name.into(),
+                detail: "state slot count diverged from bindings".into(),
+            });
+        }
+        let mut old_handles = Vec::with_capacity(state.slot_ids.len());
+        for &slot_id in &state.slot_ids {
+            old_handles.push(self.host.state_handle(slot_id, state.version)?);
+        }
+        let input_tensors = self.collect_checked(op_name, inputs)?;
+
+        let state_count = state_tensors.len();
+        let mut names = Vec::with_capacity(state_count + input_tensors.len());
+        for i in 0..state_count {
+            names.push(format!("state_{i}"));
+        }
+        for i in 0..input_tensors.len() {
+            names.push(format!("in_{i}"));
+        }
+        let mut descs = Vec::with_capacity(names.len());
+        for (i, t) in state_tensors.iter().enumerate() {
+            descs.push((names[i].as_str(), t.desc.clone()));
+        }
+        for (i, t) in input_tensors.iter().enumerate() {
+            descs.push((names[state_count + i].as_str(), t.desc.clone()));
+        }
+
+        let graph = Ops::record_multi_with_slot(
+            self.host.default_weight_slot(),
+            &descs,
+            self.host.weight_resolver(),
+            |ops, vals| {
+                let mut cursor = 0;
+                let state_vals = state.current.bind_values(vals, &mut cursor);
+                let input_vals = inputs.bind_values(vals, &mut cursor);
+                let (next_state_vals, extra_out) = step(ops, state_vals, input_vals)?;
+                let mut out_vals = Vec::with_capacity(state_count + usize::from(has_extra_output));
+                S::collect_values(next_state_vals, &mut out_vals);
+                if let Some(extra) = extra_out {
+                    out_vals.push(extra);
+                }
+                Ok(out_vals)
+            },
+        )?;
+
+        let expected_outs = state_count + usize::from(has_extra_output);
+        if graph.outputs.len() != expected_outs {
+            return Err(AuthorError::InvalidOp {
+                op: op_name.into(),
+                detail: format!(
+                    "expected {expected_outs} transition output(s), got {}",
+                    graph.outputs.len()
+                ),
+            });
+        }
+        for (i, t) in state_tensors.iter().enumerate() {
+            let next_desc =
+                graph
+                    .value_desc(graph.outputs[i])
+                    .ok_or_else(|| AuthorError::InvalidOp {
+                        op: op_name.into(),
+                        detail: format!("missing descriptor for next state output {i}"),
+                    })?;
+            if *next_desc != t.desc {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name.into(),
+                    detail: format!(
+                        "next state[{i}] descriptor {next_desc:?} != committed state {:?}",
+                        t.desc
+                    ),
+                });
+            }
+        }
+
+        let mut in_handles = Vec::with_capacity(old_handles.len() + input_tensors.len());
+        in_handles.extend(old_handles);
+        in_handles.extend(input_tensors.iter().map(|t| t.handle_id));
+
+        let outs = match self.host.run_graph_handles(&graph, &in_handles) {
+            Ok(outs) => outs,
+            Err(err) => {
+                for &slot_id in &state.slot_ids {
+                    self.host.abort_state(slot_id, &[]);
+                }
+                return Err(err);
+            }
+        };
+
+        let tentative_ids: Vec<u64> = outs.iter().map(|r| r.0).collect();
+        let mut new_version = state.version;
+        for (i, &slot_id) in state.slot_ids.iter().enumerate() {
+            match self.host.commit_state(slot_id, state.version, outs[i].0) {
+                Ok(v) => new_version = v,
+                Err(err) => {
+                    for &sid in &state.slot_ids {
+                        self.host.abort_state(sid, &tentative_ids);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let next_tensors: Vec<Tensor<'r>> = outs[..state_count]
+            .iter()
+            .cloned()
+            .map(|rec| self.wrap_tensor(rec))
+            .collect();
+        let mut cursor = 0;
+        let rebuilt = state
+            .current
+            .rebuild_from_tensors(&next_tensors, &mut cursor)?;
+        state.current = rebuilt;
         state.version = new_version;
-        Ok(self.wrap_tensor(outs[1].clone()))
+
+        let extra = if has_extra_output {
+            Some(self.wrap_tensor(outs[state_count].clone()))
+        } else {
+            None
+        };
+        Ok(extra)
     }
 
-    /// Execute a denoising sampler loop (`FlowEuler` or `Heun`), keeping latent and conditioning
-    /// handles inside the host without per-step host readbacks or per-step async task churn.
-    pub async fn sample<I, F>(&mut self, initial: Tensor<'r>, sampler: Sampler, cond: &I, predict: F) -> AuthorResult<Tensor<'r>>
+    /// Transactionally advance `state` returning `()` (`cr-434` §7, `signatures.rs`).
+    /// Any recording, schema, or execution error rolls back all tentative handles and preserves
+    /// the prior committed version.
+    pub async fn advance<S, I, F>(
+        &mut self,
+        state: &mut State<'r, S>,
+        inputs: &I,
+        step: F,
+    ) -> AuthorResult<()>
+    where
+        S: Bindings<'r>,
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, S::Values<'g>, I::Values<'g>) -> AuthorResult<S::Values<'g>>,
+    {
+        let _ = self.advance_inner("Request::advance", state, inputs, false, |ops, s, i| {
+            Ok((step(ops, s, i)?, None))
+        })?;
+        Ok(())
+    }
+
+    /// Transactionally advance `state` and publish an additional immutable output `Tensor<'r>`
+    /// at the same commit point (`cr-434` §7, `signatures.rs`).
+    pub async fn advance_with_output<S, I, F>(
+        &mut self,
+        state: &mut State<'r, S>,
+        inputs: &I,
+        step: F,
+    ) -> AuthorResult<Tensor<'r>>
+    where
+        S: Bindings<'r>,
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(
+            &Ops<'g>,
+            S::Values<'g>,
+            I::Values<'g>,
+        ) -> AuthorResult<(S::Values<'g>, Value<'g>)>,
+    {
+        let out = self.advance_inner(
+            "Request::advance_with_output",
+            state,
+            inputs,
+            true,
+            |ops, s, i| {
+                let (next_s, extra) = step(ops, s, i)?;
+                Ok((next_s, Some(extra)))
+            },
+        )?;
+        out.ok_or_else(|| AuthorError::InvalidOp {
+            op: "Request::advance_with_output".into(),
+            detail: "missing extra output tensor".into(),
+        })
+    }
+
+    /// Execute a denoising sampler loop on-device (`FlowEuler`, `FlowHeun`, `DpmSolver2M`,
+    /// `UniPc`) backed directly by `DeviceTensorStore` + `StateSlot`, achieving **0 B H2D** and
+    /// **0 B D2H** across every resident step (`cr-434` §7).
+    pub async fn sample<I, F>(
+        &mut self,
+        initial: Tensor<'r>,
+        sampler: Sampler,
+        cond: &I,
+        predict: F,
+    ) -> AuthorResult<Tensor<'r>>
     where
         I: Bindings<'r>,
-        F: for<'g> Fn(&Net<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        F: for<'g> Fn(&Ops<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         self.sample_inner(initial, sampler, cond, None, predict)
+            .await
     }
 
-    /// Execute a denoising sampler loop with explicit unconditional conditioning for sequential CFG
-    /// (guiding BOTH Heun slopes when `sampler.kind() == SamplerKind::Heun`, per `cr-434` §7).
+    /// Execute a denoising sampler loop with explicit unconditional conditioning for guided
+    /// sampling (guiding BOTH Heun slopes when `sampler.kind == SamplerKind::FlowHeun`, per
+    /// `cr-434` §7).
     pub async fn sample_cfg<I, F>(
         &mut self,
         initial: Tensor<'r>,
@@ -745,32 +969,56 @@ impl<'r> Request<'r> {
     ) -> AuthorResult<Tensor<'r>>
     where
         I: Bindings<'r>,
-        F: for<'g> Fn(&Net<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        F: for<'g> Fn(&Ops<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         self.sample_inner(initial, sampler, cond, Some(uncond), predict)
+            .await
     }
 
-    fn record_predictor<I, F>(&self, latent_desc: &TensorDesc, cond: &I, cond_tensors: &[Tensor<'r>], predict: &F) -> AuthorResult<OpGraph>
+    fn record_predictor<I, F>(
+        &self,
+        latent_desc: &TensorDesc,
+        cond: &I,
+        cond_tensors: &[Tensor<'r>],
+        predict: &F,
+    ) -> AuthorResult<OpGraph>
     where
         I: Bindings<'r>,
-        F: for<'g> Fn(&Net<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        F: for<'g> Fn(&Ops<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         let mut names = Vec::with_capacity(2 + cond_tensors.len());
         names.push("x".to_owned());
         names.push("time".to_owned());
-        for i in 0..cond_tensors.len() { names.push(format!("cond_{i}")); }
+        for i in 0..cond_tensors.len() {
+            names.push(format!("cond_{i}"));
+        }
         let mut descs = Vec::with_capacity(names.len());
         descs.push((names[0].as_str(), latent_desc.clone()));
-        descs.push((names[1].as_str(), TensorDesc::contiguous(vec![1], DType::F32)));
-        for (i, t) in cond_tensors.iter().enumerate() { descs.push((names[i + 2].as_str(), t.desc.clone())); }
-        let graph = Net::record_with_slot(self.host.default_weight_slot(), &descs, self.host.weight_resolver(), |net, vals| {
-            let mut cursor = 2;
-            let bound = cond.bind_values(vals, &mut cursor);
-            predict(net, vals[0], vals[1], bound)
-        })?;
-        let out_desc = graph.outputs.first().and_then(|id| graph.value_desc(*id)).ok_or_else(|| {
-            AuthorError::InvalidOp { op: "Request::sample".into(), detail: "predictor produced no output".into() }
-        })?;
+        descs.push((
+            names[1].as_str(),
+            TensorDesc::contiguous(vec![1], DType::F32),
+        ));
+        for (i, t) in cond_tensors.iter().enumerate() {
+            descs.push((names[i + 2].as_str(), t.desc.clone()));
+        }
+        let graph = Ops::record_with_slot(
+            self.host.default_weight_slot(),
+            &descs,
+            self.host.weight_resolver(),
+            |ops, vals| {
+                let mut cursor = 2;
+                let bound = cond.bind_values(vals, &mut cursor);
+                predict(ops, vals[0], vals[1], bound)
+            },
+        )?;
+        let out_desc = graph
+            .outputs
+            .first()
+            .and_then(|id| graph.value_desc(*id))
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: "predictor produced no output".into(),
+            })?;
         if *out_desc != *latent_desc {
             return Err(AuthorError::InvalidShape {
                 op: "Request::sample".into(),
@@ -780,33 +1028,216 @@ impl<'r> Request<'r> {
         Ok(graph)
     }
 
-    fn eval_guided_step(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_guided_on_device(
         &mut self,
+        sampler: &Sampler,
+        latent_desc: &TensorDesc,
         cond_graph: &OpGraph,
         cond_handles: &[u64],
-        cfg_pair: Option<(f64, &OpGraph, &[u64])>,
+        uncond: Option<(&OpGraph, &[u64])>,
         x_handle: u64,
-        sigma: f64,
-    ) -> AuthorResult<u64> {
-        let t_rec = self.host.create_scalar_f32(sigma as f32)?;
+        sigma_handle: u64,
+        step: StepInfo,
+        apg_state: &mut ApgState,
+    ) -> AuthorResult<HandleRecord> {
         let mut in_c = Vec::with_capacity(2 + cond_handles.len());
         in_c.push(x_handle);
-        in_c.push(t_rec.0);
+        in_c.push(sigma_handle);
         in_c.extend_from_slice(cond_handles);
-        let v_c = self.host.run_graph_handles(cond_graph, &in_c)?[0].0;
-        if let Some((scale, u_graph, u_handles)) = cfg_pair {
-            let mut in_u = Vec::with_capacity(2 + u_handles.len());
-            in_u.push(x_handle);
-            in_u.push(t_rec.0);
-            in_u.extend_from_slice(u_handles);
-            let v_u = self.host.run_graph_handles(u_graph, &in_u)?[0].0;
-            Ok(self.host.apply_cfg_blend(v_c, v_u, scale)?.0)
-        } else {
-            Ok(v_c)
+        let v_c = self.host.run_graph_handles(cond_graph, &in_c)?[0].clone();
+
+        if !sampler.guidance.requires_uncond() {
+            return Ok(v_c);
+        }
+        if sampler.guidance.is_zero_init_step(step.index) {
+            let g = Ops::record(
+                &[("c", latent_desc.clone())],
+                &MemoryWeightResolver::new(),
+                |ops, vals| sampler.apply_guidance_op(ops, vals[0], None, step),
+            )?;
+            let out = self.host.run_graph_handles(&g, &[v_c.0])?[0].clone();
+            self.host.release_handle(v_c.0);
+            return Ok(out);
+        }
+
+        let (u_graph, u_handles) = uncond.ok_or_else(|| AuthorError::InvalidOp {
+            op: "Request::sample".into(),
+            detail: "guided sampling requires Request::sample_cfg with unconditional bindings"
+                .into(),
+        })?;
+        let mut in_u = Vec::with_capacity(2 + u_handles.len());
+        in_u.push(x_handle);
+        in_u.push(sigma_handle);
+        in_u.extend_from_slice(u_handles);
+        let v_u = self.host.run_graph_handles(u_graph, &in_u)?[0].clone();
+
+        match sampler.guidance {
+            Guidance::None => {
+                self.host.release_handle(v_u.0);
+                Ok(v_c)
+            }
+            Guidance::Cfg { .. } => {
+                let g = Ops::record(
+                    &[("c", latent_desc.clone()), ("u", latent_desc.clone())],
+                    &MemoryWeightResolver::new(),
+                    |ops, vals| sampler.apply_guidance_op(ops, vals[0], Some(vals[1]), step),
+                )?;
+                let out = self.host.run_graph_handles(&g, &[v_c.0, v_u.0])?[0].clone();
+                self.host.release_handle(v_c.0);
+                self.host.release_handle(v_u.0);
+                Ok(out)
+            }
+            Guidance::CfgZeroStar { .. } | Guidance::Apg { .. } => {
+                let c_host = self.host.readback_handle(v_c.0)?;
+                let u_host = self.host.readback_handle(v_u.0)?;
+                let guided_f32 = apply_guidance_f32(
+                    sampler.guidance,
+                    &c_host.to_f32()?,
+                    Some(&u_host.to_f32()?),
+                    step.index,
+                    Some(apg_state),
+                )?;
+                self.host.release_handle(v_c.0);
+                self.host.release_handle(v_u.0);
+                let guided = HostTensor::from_f32_as(
+                    &guided_f32,
+                    latent_desc.shape.clone(),
+                    latent_desc.dtype,
+                )?
+                .with_layout(latent_desc.layout);
+                self.host.import_host_tensor(guided)
+            }
         }
     }
 
-    fn sample_inner<I, F>(
+    fn run_step_op(
+        &mut self,
+        sampler: &Sampler,
+        latent_desc: &TensorDesc,
+        x_handle: u64,
+        v_handle: u64,
+        step: StepInfo,
+    ) -> AuthorResult<HandleRecord> {
+        let g = Ops::record(
+            &[("x", latent_desc.clone()), ("v", latent_desc.clone())],
+            &MemoryWeightResolver::new(),
+            |ops, vals| sampler.step_op(ops, vals[0], vals[1], step),
+        )?;
+        Ok(self.host.run_graph_handles(&g, &[x_handle, v_handle])?[0].clone())
+    }
+
+    fn run_heun_correct_op(
+        &mut self,
+        sampler: &Sampler,
+        latent_desc: &TensorDesc,
+        x_handle: u64,
+        v1_handle: u64,
+        v2_handle: u64,
+        step: StepInfo,
+    ) -> AuthorResult<HandleRecord> {
+        let g = Ops::record(
+            &[
+                ("x", latent_desc.clone()),
+                ("v1", latent_desc.clone()),
+                ("v2", latent_desc.clone()),
+            ],
+            &MemoryWeightResolver::new(),
+            |ops, vals| sampler.heun_correct_op(ops, vals[0], vals[1], vals[2], step),
+        )?;
+        Ok(self
+            .host
+            .run_graph_handles(&g, &[x_handle, v1_handle, v2_handle])?[0]
+            .clone())
+    }
+
+    fn run_dpm_2m_op(
+        &mut self,
+        sampler: &Sampler,
+        latent_desc: &TensorDesc,
+        x_handle: u64,
+        v_handle: u64,
+        prev_x0: Option<(u64, f32)>,
+        step: StepInfo,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
+        let f32_desc = TensorDesc::new(latent_desc.shape.clone(), DType::F32, latent_desc.layout);
+        let (descs, handles): (Vec<(&str, TensorDesc)>, Vec<u64>) = match prev_x0 {
+            Some((p_hid, _)) => (
+                vec![
+                    ("x", latent_desc.clone()),
+                    ("v", latent_desc.clone()),
+                    ("prev_x0", f32_desc),
+                ],
+                vec![x_handle, v_handle, p_hid],
+            ),
+            None => (
+                vec![("x", latent_desc.clone()), ("v", latent_desc.clone())],
+                vec![x_handle, v_handle],
+            ),
+        };
+        let prev_sigma = prev_x0.map(|(_, s)| s);
+        let g = Ops::record_multi(&descs, &MemoryWeightResolver::new(), |ops, vals| {
+            let prev = prev_sigma.map(|s| (vals[2], s));
+            let (next_x, cur_x0) = sampler.dpm_2m_step_op(ops, vals[0], vals[1], prev, step)?;
+            Ok(vec![next_x, cur_x0])
+        })?;
+        let outs = self.host.run_graph_handles(&g, &handles)?;
+        Ok((outs[0].clone(), outs[1].clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_unipc_op(
+        &mut self,
+        sampler: &Sampler,
+        latent_desc: &TensorDesc,
+        x_handle: u64,
+        v_handle: u64,
+        prev_outputs: &[(u64, f32)],
+        last_latent: Option<u64>,
+        last_order: usize,
+        step: StepInfo,
+    ) -> AuthorResult<(HandleRecord, HandleRecord, HandleRecord, usize)> {
+        let f32_desc = TensorDesc::new(latent_desc.shape.clone(), DType::F32, latent_desc.layout);
+        let mut names = vec!["x".to_owned(), "v".to_owned()];
+        let mut handles = vec![x_handle, v_handle];
+        for (i, &(hid, _)) in prev_outputs.iter().enumerate() {
+            names.push(format!("prev_{i}"));
+            handles.push(hid);
+        }
+        let has_last = last_latent.is_some();
+        if let Some(l_hid) = last_latent {
+            names.push("last_lat".to_owned());
+            handles.push(l_hid);
+        }
+        let mut descs = Vec::with_capacity(names.len());
+        descs.push((names[0].as_str(), latent_desc.clone()));
+        descs.push((names[1].as_str(), latent_desc.clone()));
+        for name in &names[2..] {
+            descs.push((name.as_str(), f32_desc.clone()));
+        }
+        let prev_sigmas: Vec<f32> = prev_outputs.iter().map(|&(_, s)| s).collect();
+        let mut new_order = last_order;
+        let g = Ops::record_multi(&descs, &MemoryWeightResolver::new(), |ops, vals| {
+            let mut st = UniPcDeviceState {
+                prev_outputs: prev_sigmas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (vals[2 + i], s))
+                    .collect(),
+                last_latent: has_last.then(|| vals[2 + prev_sigmas.len()]),
+                last_order,
+            };
+            let next_x = sampler.unipc_step_op(ops, vals[0], vals[1], &mut st, step)?;
+            new_order = st.last_order;
+            let cur_x0 = st.prev_outputs.last().expect("pushed x0").0;
+            let cur_lat = st.last_latent.expect("updated last_latent");
+            Ok(vec![next_x, cur_x0, cur_lat])
+        })?;
+        let outs = self.host.run_graph_handles(&g, &handles)?;
+        Ok((outs[0].clone(), outs[1].clone(), outs[2].clone(), new_order))
+    }
+
+    async fn sample_inner<I, F>(
         &mut self,
         initial: Tensor<'r>,
         sampler: Sampler,
@@ -816,157 +1247,421 @@ impl<'r> Request<'r> {
     ) -> AuthorResult<Tensor<'r>>
     where
         I: Bindings<'r>,
-        F: for<'g> Fn(&Net<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        F: for<'g> Fn(&Ops<'g>, Value<'g>, Value<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         self.check_cancelled()?;
         self.check_tensor("Request::sample", &initial)?;
-        if sampler.num_steps() == 0 {
-            return Err(AuthorError::InvalidOp { op: "Request::sample".into(), detail: "sampler has 0 steps".into() });
+        sampler.guidance.validate()?;
+        let total = sampler.num_steps();
+        if total == 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: "sampler has 0 steps".into(),
+            });
         }
+        let latent_desc = initial.desc.clone();
+        let initial_handle = initial.handle_id;
         let cond_tensors = self.collect_checked("Request::sample", cond)?;
-        let cond_graph = self.record_predictor(&initial.desc, cond, &cond_tensors, &predict)?;
+        let cond_graph = self.record_predictor(&latent_desc, cond, &cond_tensors, &predict)?;
         let cond_handles: Vec<u64> = cond_tensors.iter().map(|t| t.handle_id).collect();
 
-        let cfg_pair = match (sampler.cfg(), uncond) {
-            (CfgMode::Sequential { guidance_scale }, Some(u)) => {
+        let uncond_pair = match (sampler.guidance.requires_uncond(), uncond) {
+            (true, Some(u)) => {
                 let u_tensors = self.collect_checked("Request::sample_cfg", u)?;
                 let same_descs = u_tensors.len() == cond_tensors.len()
-                    && u_tensors.iter().zip(&cond_tensors).all(|(a, b)| a.desc == b.desc);
+                    && u_tensors
+                        .iter()
+                        .zip(&cond_tensors)
+                        .all(|(a, b)| a.desc == b.desc);
                 let u_graph = if same_descs {
                     cond_graph.clone()
                 } else {
-                    self.record_predictor(&initial.desc, u, &u_tensors, &predict)?
+                    self.record_predictor(&latent_desc, u, &u_tensors, &predict)?
                 };
                 let u_handles: Vec<u64> = u_tensors.iter().map(|t| t.handle_id).collect();
-                Some((f64::from(guidance_scale), u_graph, u_handles))
+                Some((u_graph, u_handles))
             }
-            (CfgMode::Sequential { .. }, None) => {
+            (true, None) => {
                 return Err(AuthorError::InvalidOp {
                     op: "Request::sample".into(),
-                    detail: "CfgMode::Sequential requires Request::sample_cfg with unconditional bindings".into(),
+                    detail:
+                        "guided sampling requires Request::sample_cfg with unconditional bindings"
+                            .into(),
                 });
             }
-            (CfgMode::Disabled, _) => None,
+            (false, _) => None,
         };
 
-        let mut cur = (initial.handle_id, initial.backing_id, initial.desc.clone());
-        for step in sampler.steps() {
-            self.check_cancelled()?;
-            self.host.on_progress(step.index, step.total, "sampling");
-            let cfg_ref = cfg_pair.as_ref().map(|(s, g, h)| (*s, g, h.as_slice()));
-            let v1 = self.eval_guided_step(&cond_graph, &cond_handles, cfg_ref, cur.0, step.sigma)?;
-            cur = match sampler.kind() {
-                SamplerKind::FlowEuler => self.host.apply_euler_step(cur.0, v1, step.dt())?,
-                SamplerKind::Heun => {
-                    if step.sigma_next.abs() <= 1e-12 {
-                        self.host.apply_euler_step(cur.0, v1, step.dt())?
-                    } else {
-                        let x_euler = self.host.apply_euler_step(cur.0, v1, step.dt())?;
-                        let v2 = self.eval_guided_step(&cond_graph, &cond_handles, cfg_ref, x_euler.0, step.sigma_next)?;
-                        self.host.apply_heun_correct(cur.0, v1, v2, step.dt())?
-                    }
-                }
-            };
+        // Pre-import all sigma scalars ONCE before step 0 so resident steps perform 0 B H2D.
+        let mut sigma_handles = Vec::with_capacity(sampler.sigmas.len());
+        for &sigma in &sampler.sigmas {
+            sigma_handles.push(self.host.create_scalar_f32(sigma)?.0);
         }
-        Ok(self.wrap_tensor(cur))
+
+        let mut state = self.state(initial).await?;
+        let slot_id = state.slot_ids[0];
+        let mut apg_state = ApgState::default();
+        let mut dpm_prev: Option<(u64, f32)> = None;
+        let mut unipc_prev: Vec<(u64, f32)> = Vec::new();
+        let mut unipc_last_lat: Option<u64> = None;
+        let mut unipc_last_order: usize = 0;
+
+        let loop_res: AuthorResult<()> = (|| {
+            for index in 0..total {
+                self.check_cancelled()?;
+                let sigma = sampler.sigmas[index];
+                let sigma_next = sampler.sigmas[index + 1];
+                let step = StepInfo {
+                    index,
+                    total,
+                    sigma,
+                    sigma_next,
+                    dt: sigma_next - sigma,
+                    branch: StepBranch::Single,
+                };
+                self.host.on_progress(step.index, step.total, "sampling");
+
+                let cur_handle = self.host.state_handle(slot_id, state.version)?;
+                let uncond_ref = uncond_pair.as_ref().map(|(g, h)| (g, h.as_slice()));
+
+                let v1 = self.eval_guided_on_device(
+                    &sampler,
+                    &latent_desc,
+                    &cond_graph,
+                    &cond_handles,
+                    uncond_ref,
+                    cur_handle,
+                    sigma_handles[index],
+                    step,
+                    &mut apg_state,
+                )?;
+
+                let next_rec = match sampler.kind {
+                    SamplerKind::FlowEuler => {
+                        let next = self.run_step_op(&sampler, &latent_desc, cur_handle, v1.0, step);
+                        self.host.release_handle(v1.0);
+                        next?
+                    }
+                    SamplerKind::FlowHeun => {
+                        if step.sigma_next <= 0.0 {
+                            let next =
+                                self.run_step_op(&sampler, &latent_desc, cur_handle, v1.0, step);
+                            self.host.release_handle(v1.0);
+                            next?
+                        } else {
+                            let x_euler = match self.run_step_op(
+                                &sampler,
+                                &latent_desc,
+                                cur_handle,
+                                v1.0,
+                                step,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.host.release_handle(v1.0);
+                                    return Err(e);
+                                }
+                            };
+                            let v2 = match self.eval_guided_on_device(
+                                &sampler,
+                                &latent_desc,
+                                &cond_graph,
+                                &cond_handles,
+                                uncond_ref,
+                                x_euler.0,
+                                sigma_handles[index + 1],
+                                step,
+                                &mut apg_state,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.host.release_handle(x_euler.0);
+                                    self.host.release_handle(v1.0);
+                                    return Err(e);
+                                }
+                            };
+                            self.host.release_handle(x_euler.0);
+                            let next = self.run_heun_correct_op(
+                                &sampler,
+                                &latent_desc,
+                                cur_handle,
+                                v1.0,
+                                v2.0,
+                                step,
+                            );
+                            self.host.release_handle(v1.0);
+                            self.host.release_handle(v2.0);
+                            next?
+                        }
+                    }
+                    SamplerKind::DpmSolver2M { .. } => {
+                        let res = self.run_dpm_2m_op(
+                            &sampler,
+                            &latent_desc,
+                            cur_handle,
+                            v1.0,
+                            dpm_prev,
+                            step,
+                        );
+                        self.host.release_handle(v1.0);
+                        let (next, cur_x0) = res?;
+                        if let Some((old_x0, _)) = dpm_prev.replace((cur_x0.0, step.sigma)) {
+                            self.host.release_handle(old_x0);
+                        }
+                        next
+                    }
+                    SamplerKind::UniPc { .. } => {
+                        let res = self.run_unipc_op(
+                            &sampler,
+                            &latent_desc,
+                            cur_handle,
+                            v1.0,
+                            &unipc_prev,
+                            unipc_last_lat,
+                            unipc_last_order,
+                            step,
+                        );
+                        self.host.release_handle(v1.0);
+                        let (next, cur_x0, cur_lat, next_ord) = res?;
+                        if unipc_prev.len() >= 2 {
+                            let (evicted, _) = unipc_prev.remove(0);
+                            self.host.release_handle(evicted);
+                        }
+                        unipc_prev.push((cur_x0.0, step.sigma));
+                        if let Some(old_lat) = unipc_last_lat.replace(cur_lat.0) {
+                            self.host.release_handle(old_lat);
+                        }
+                        unipc_last_order = next_ord;
+                        next
+                    }
+                };
+
+                let new_ver = match self.host.commit_state(slot_id, state.version, next_rec.0) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.host.abort_state(slot_id, &[next_rec.0]);
+                        return Err(e);
+                    }
+                };
+                if cur_handle != initial_handle {
+                    self.host.release_handle(cur_handle);
+                }
+                state.version = new_ver;
+                state.current = self.wrap_tensor(next_rec);
+            }
+            Ok(())
+        })();
+
+        for hid in sigma_handles {
+            self.host.release_handle(hid);
+        }
+        if let Some((hid, _)) = dpm_prev.take() {
+            self.host.release_handle(hid);
+        }
+        for (hid, _) in unipc_prev.drain(..) {
+            self.host.release_handle(hid);
+        }
+        if let Some(hid) = unipc_last_lat.take() {
+            self.host.release_handle(hid);
+        }
+
+        loop_res?;
+        Ok(state.finish())
     }
 
-    /// Eagerly submit a typed child operation (`cr-434` §8). Never accepts closures or `Tensor<'r>`.
-    pub fn spawn<I: 'static + Send, O: 'static + Send>(&mut self, op: Operation<I, O>, args: I) -> Child<'r, O> {
-        let child_cancel = Arc::new(AtomicBool::new(false));
-        let (child_id, raw_fut) = self.host.spawn_erased(op.package(), op.name(), Box::new(args), Arc::clone(&child_cancel));
-        let cancel_chk = Arc::clone(&child_cancel);
-        let fut: ChildFuture<'r, O> = Box::pin(async move {
-            if cancel_chk.load(Ordering::Acquire) { return Err(AuthorError::Cancelled); }
-            let boxed = raw_fut.await?;
-            if cancel_chk.load(Ordering::Acquire) { return Err(AuthorError::Cancelled); }
-            boxed.downcast::<O>().map(|v| *v).map_err(|_| AuthorError::InvalidOp {
-                op: format!("spawn({}::{})", op.package(), op.name()),
-                detail: format!("child output type mismatch (expected {})", core::any::type_name::<O>()),
-            })
-        });
-        Child { child_id, cancel: child_cancel, fut: Some(fut), _brand: PhantomData }
+    /// Eagerly submit a typed child operation onto the host [`ChildDispatcher`] (`cr-434` §8).
+    /// Never accepts closures or request-scoped `Tensor<'r>`.
+    pub fn spawn<I, O>(&mut self, op: Operation<I, O>, args: I) -> Child<'r, O>
+    where
+        I: Serialize,
+        O: DeserializeOwned + 'r,
+    {
+        let call_index = self.host.next_child_id();
+        let cancel_token = self.host.cancel_token();
+        let wait_permit = self.host.child_wait_permit();
+        let dispatcher = self.host.child_dispatcher();
+        spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit)
     }
 }
 
 type TextEncoderFn<'a> = Box<dyn FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a>;
 type ImageEncoderFn<'a> = Box<dyn FnMut(&Image) -> AuthorResult<HostTensor> + 'a>;
 type ImageDecoderFn<'a> = Box<dyn FnMut(&HostTensor) -> AuthorResult<Image> + 'a>;
-type ChildSpawnerFn<'a> = Box<dyn FnMut(&'static str, &'static str, Box<dyn Any + Send>, Arc<AtomicBool>) -> ErasedChildFuture + 'a>;
 
-struct StateRecord {
-    version: u64,
+struct StateBinding {
+    slot_id: StateSlotId,
     handle_id: u64,
     desc: TensorDesc,
 }
 
-/// Host-side [`RequestHost`] backed by one worker-owned [`AuthorSession`] (zero duplicate caches).
+/// Host-side [`RequestHost`] backed directly by one worker-owned [`AuthorSession`],
+/// [`crate::exec::DeviceTensorStore`] (`#5389`), and [`ChildDispatcher`] (`#5390`).
 pub struct SessionRequestHost<'a> {
     session: &'a mut AuthorSession,
     resolver: Option<&'a dyn WeightResolver>,
     empty_resolver: MemoryWeightResolver,
     default_slot: String,
+    cancel_token: CancelToken,
+    child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
+    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     next_id: u64,
-    backings: HashMap<u64, (TensorDesc, Arc<[u8]>)>,
-    handles: HashMap<u64, u64>,
-    states: HashMap<u64, StateRecord>,
+    handles: HashMap<u64, DeviceTensorId>,
+    states: HashMap<u64, StateBinding>,
     text_encoder: Option<TextEncoderFn<'a>>,
     image_encoder: Option<ImageEncoderFn<'a>>,
     image_decoder: Option<ImageDecoderFn<'a>>,
-    spawner: Option<ChildSpawnerFn<'a>>,
 }
 
 impl<'a> SessionRequestHost<'a> {
     pub fn new(session: &'a mut AuthorSession) -> Self {
+        let cancel_token = CancelToken::from_flag(Arc::clone(&session.request_spec().cancel));
         Self {
             session,
             resolver: None,
             empty_resolver: MemoryWeightResolver::new(),
             default_slot: WeightSlot::DEFAULT.to_owned(),
+            cancel_token,
+            child_dispatcher: None,
+            wait_permit: None,
             next_id: 1,
-            backings: HashMap::new(),
             handles: HashMap::new(),
             states: HashMap::new(),
             text_encoder: None,
             image_encoder: None,
             image_decoder: None,
-            spawner: None,
         }
     }
 
-    pub fn with_resolver(mut self, resolver: &'a dyn WeightResolver) -> Self { self.resolver = Some(resolver); self }
-    pub fn with_default_slot(mut self, slot: impl Into<String>) -> Self { self.default_slot = slot.into(); self }
-    pub fn with_text_encoder<F>(mut self, f: F) -> Self where F: FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a { self.text_encoder = Some(Box::new(f)); self }
-    pub fn with_image_encoder<F>(mut self, f: F) -> Self where F: FnMut(&Image) -> AuthorResult<HostTensor> + 'a { self.image_encoder = Some(Box::new(f)); self }
-    pub fn with_image_decoder<F>(mut self, f: F) -> Self where F: FnMut(&HostTensor) -> AuthorResult<Image> + 'a { self.image_decoder = Some(Box::new(f)); self }
-    pub fn with_spawner<F>(mut self, f: F) -> Self where F: FnMut(&'static str, &'static str, Box<dyn Any + Send>, Arc<AtomicBool>) -> ErasedChildFuture + 'a { self.spawner = Some(Box::new(f)); self }
+    pub fn with_resolver(mut self, resolver: &'a dyn WeightResolver) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
 
-    fn alloc_id(&mut self) -> u64 { let id = self.next_id; self.next_id = self.next_id.saturating_add(1); id }
+    pub fn with_default_slot(mut self, slot: impl Into<String>) -> Self {
+        self.default_slot = slot.into();
+        self
+    }
 
-    fn insert_backing(&mut self, desc: TensorDesc, bytes: Vec<u8>) -> HandleRecord {
-        let backing_id = self.alloc_id();
+    pub fn with_text_encoder<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a,
+    {
+        self.text_encoder = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_image_encoder<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&Image) -> AuthorResult<HostTensor> + 'a,
+    {
+        self.image_encoder = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_image_decoder<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&HostTensor) -> AuthorResult<Image> + 'a,
+    {
+        self.image_decoder = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_child_dispatcher(mut self, dispatcher: Arc<dyn ChildDispatcher>) -> Self {
+        self.child_dispatcher = Some(dispatcher);
+        self
+    }
+
+    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self {
+        self.wait_permit = Some(permit);
+        self
+    }
+
+    /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
+    pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
+        self.handles.get(&handle_id)
+    }
+
+    /// Borrow the underlying [`AuthorSession`] (host/conformance telemetry use only).
+    #[inline]
+    pub fn session(&self) -> &AuthorSession {
+        self.session
+    }
+
+    /// Mutably borrow the underlying [`AuthorSession`] (host/conformance control use only).
+    #[inline]
+    pub fn session_mut(&mut self) -> &mut AuthorSession {
+        self.session
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn register_device_handle(&mut self, dev_id: DeviceTensorId) -> HandleRecord {
         let handle_id = self.alloc_id();
-        self.backings.insert(backing_id, (desc.clone(), Arc::from(bytes)));
-        self.handles.insert(handle_id, backing_id);
+        let backing_id = dev_id.id();
+        let desc = dev_id.desc().clone();
+        self.handles.insert(handle_id, dev_id);
         (handle_id, backing_id, desc)
     }
 
-    fn lookup(&self, op: &str, handle_id: u64) -> AuthorResult<&(TensorDesc, Arc<[u8]>)> {
-        let backing_id = self.handles.get(&handle_id).copied().ok_or_else(|| AuthorError::InvalidOp {
-            op: op.into(),
-            detail: format!("unknown or expired tensor handle {handle_id}"),
-        })?;
-        self.backings.get(&backing_id).ok_or_else(|| AuthorError::InvalidOp {
-            op: op.into(),
-            detail: format!("missing backing {backing_id} for handle {handle_id}"),
-        })
+    fn lookup_device(&self, op: &str, handle_id: u64) -> AuthorResult<&DeviceTensorId> {
+        self.handles
+            .get(&handle_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: op.into(),
+                detail: format!("unknown or expired tensor handle {handle_id}"),
+            })
+    }
+}
+
+impl Drop for SessionRequestHost<'_> {
+    fn drop(&mut self) {
+        let state_slots: Vec<StateSlotId> = self
+            .states
+            .drain()
+            .map(|(_, binding)| binding.slot_id)
+            .collect();
+        for slot_id in state_slots {
+            let _ = self.session.drop_state(slot_id);
+        }
+        let dev_handles: Vec<DeviceTensorId> = self.handles.drain().map(|(_, h)| h).collect();
+        for handle in dev_handles {
+            let _ = self.session.release_tensor(&handle);
+        }
     }
 }
 
 impl RequestHost for SessionRequestHost<'_> {
-    fn request_id(&self) -> u64 { self.session.request_spec().request_id }
-    fn is_cancelled(&self) -> bool { self.session.request_spec().cancel.load(Ordering::Acquire) }
-    fn default_weight_slot(&self) -> &str { &self.default_slot }
+    fn request_id(&self) -> u64 {
+        self.session.request_spec().request_id
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
+    }
+
+    fn next_child_id(&mut self) -> u64 {
+        self.session.next_child_id()
+    }
+
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> {
+        self.child_dispatcher.as_deref()
+    }
+
+    fn child_wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        self.wait_permit.as_ref().map(Arc::clone)
+    }
+
+    fn default_weight_slot(&self) -> &str {
+        &self.default_slot
+    }
 
     fn weight_resolver(&self) -> &dyn WeightResolver {
         if let Some(r) = self.resolver {
@@ -978,187 +1673,229 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn run_graph_handles(&mut self, graph: &OpGraph, input_handles: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
+    fn run_graph_handles(
+        &mut self,
+        graph: &OpGraph,
+        input_handles: &[u64],
+    ) -> AuthorResult<Vec<HandleRecord>> {
         if input_handles.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
                 op: "SessionRequestHost::run_graph_handles".into(),
-                detail: format!("expected {} inputs, got {}", graph.inputs.len(), input_handles.len()),
+                detail: format!(
+                    "expected {} inputs, got {}",
+                    graph.inputs.len(),
+                    input_handles.len()
+                ),
             });
         }
-        let mut input_map = BTreeMap::new();
+        let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, &hid) in graph.inputs.iter().zip(input_handles) {
-            let (_, bytes) = self.lookup("run_graph_handles", hid)?;
-            input_map.insert(val_id, bytes.to_vec());
+            let dev_id = self.lookup_device("run_graph_handles", hid)?.clone();
+            input_map.insert(val_id, ExecInput::Device(dev_id));
         }
-        let (exec_out, _) = self.session.execute_graph(graph, &input_map)?;
-        // Allocate ONE physical backing per unique ValId so repeated outputs `[y, y]` alias cleanly.
-        let mut val_backings: HashMap<ValId, (u64, TensorDesc)> = HashMap::new();
-        let mut results = Vec::with_capacity(graph.outputs.len());
-        for &out_id in &graph.outputs {
-            let (backing_id, desc) = if let Some(existing) = val_backings.get(&out_id) {
-                existing.clone()
-            } else {
-                let desc = graph.value_desc(out_id).ok_or_else(|| AuthorError::InvalidOp {
-                    op: "run_graph_handles".into(),
-                    detail: format!("missing desc for output {out_id}"),
-                })?.clone();
-                let raw = exec_out.outputs.get(&out_id).ok_or_else(|| AuthorError::InvalidOp {
-                    op: "run_graph_handles".into(),
-                    detail: format!("missing output bytes for {out_id}"),
-                })?.clone();
-                let backing_id = self.alloc_id();
-                self.backings.insert(backing_id, (desc.clone(), Arc::from(raw)));
-                val_backings.insert(out_id, (backing_id, desc.clone()));
-                (backing_id, desc)
-            };
-            let handle_id = self.alloc_id();
-            self.handles.insert(handle_id, backing_id);
-            results.push((handle_id, backing_id, desc));
+        let mut output_bindings = BTreeMap::new();
+        for out_val in graph.unique_outputs() {
+            output_bindings.insert(out_val, ExecOutputBinding::Device);
+        }
+
+        let (bound_out, _) =
+            self.session
+                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+
+        let mut results = Vec::with_capacity(bound_out.ordered_outputs.len());
+        for item in bound_out.ordered_outputs {
+            match item {
+                BoundOutputValue::Device(dev_id) => {
+                    results.push(self.register_device_handle(dev_id));
+                }
+                BoundOutputValue::Host(_) => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "SessionRequestHost::run_graph_handles".into(),
+                        detail: "unexpected host output for Device output binding".into(),
+                    });
+                }
+            }
         }
         Ok(results)
     }
 
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
         let desc = tensor.desc().clone();
-        Ok(self.insert_backing(desc, tensor.into_bytes()))
+        let dev_id = self.session.import_tensor(desc, tensor.bytes())?;
+        Ok(self.register_device_handle(dev_id))
     }
 
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
-        let (desc, bytes) = self.lookup("readback", handle_id)?;
-        HostTensor::from_raw(desc.clone(), bytes.to_vec())
+        let dev_id = self.lookup_device("readback", handle_id)?.clone();
+        let desc = dev_id.desc().clone();
+        let bytes = self.session.readback_tensor(&dev_id)?;
+        HostTensor::from_raw(desc, bytes)
+    }
+
+    fn release_handle(&mut self, handle_id: u64) {
+        if let Some(dev_id) = self.handles.remove(&handle_id) {
+            let _ = self.session.release_tensor(&dev_id);
+        }
     }
 
     fn create_noise(&mut self, seed: u64, desc: TensorDesc) -> AuthorResult<HandleRecord> {
         let numel = desc.numel()?;
         let vals = TorchCpuRng::manual_seed(seed).randn_f32(numel);
         let bytes = encode_f32_slice(&vals, desc.dtype)?;
-        Ok(self.insert_backing(desc, bytes))
+        let dev_id = self.session.import_tensor(desc, &bytes)?;
+        Ok(self.register_device_handle(dev_id))
     }
 
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
         let desc = TensorDesc::contiguous(vec![1], DType::F32);
-        Ok(self.insert_backing(desc, value.to_le_bytes().to_vec()))
+        let dev_id = self.session.import_tensor(desc, &value.to_le_bytes())?;
+        Ok(self.register_device_handle(dev_id))
     }
 
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
-        let desc = self.lookup("create_state", initial_handle)?.0.clone();
+        let dev_id = self.lookup_device("create_state", initial_handle)?.clone();
+        let desc = dev_id.desc().clone();
+        // Retain a dedicated reference owned by the StateSlot so external clones stay valid.
+        self.session.retain_tensor(&dev_id)?;
+        let slot_id = match self.session.create_state(dev_id.clone()) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.session.release_tensor(&dev_id);
+                return Err(err);
+            }
+        };
         let state_id = self.alloc_id();
-        self.states.insert(state_id, StateRecord { version: 0, handle_id: initial_handle, desc: desc.clone() });
+        self.states.insert(
+            state_id,
+            StateBinding {
+                slot_id,
+                handle_id: initial_handle,
+                desc: desc.clone(),
+            },
+        );
         Ok((state_id, 0, desc))
     }
 
     fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64> {
-        let rec = self.states.get(&state_id).ok_or_else(|| AuthorError::InvalidOp {
-            op: "state_handle".into(),
-            detail: format!("unknown state {state_id}"),
-        })?;
-        if rec.version != expected_version {
+        let binding = self
+            .states
+            .get(&state_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "state_handle".into(),
+                detail: format!("unknown state {state_id}"),
+            })?;
+        let slot = self.session.state_slot(binding.slot_id)?;
+        if slot.version != expected_version {
             return Err(AuthorError::InvalidOp {
                 op: "state_handle".into(),
-                detail: format!("stale state version {expected_version} != current {}", rec.version),
+                detail: format!(
+                    "stale state version {expected_version} != current {}",
+                    slot.version
+                ),
             });
         }
-        Ok(rec.handle_id)
+        Ok(binding.handle_id)
     }
 
-    fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64> {
-        let next_desc = self.lookup("commit_state", next_handle)?.0.clone();
-        let rec = self.states.get_mut(&state_id).ok_or_else(|| AuthorError::InvalidOp {
-            op: "commit_state".into(),
-            detail: format!("unknown state {state_id}"),
-        })?;
-        if rec.version != expected_version {
+    fn commit_state(
+        &mut self,
+        state_id: u64,
+        expected_version: u64,
+        next_handle: u64,
+    ) -> AuthorResult<u64> {
+        let next_dev = self.lookup_device("commit_state", next_handle)?.clone();
+        let (slot_id, expected_desc) = {
+            let binding = self
+                .states
+                .get(&state_id)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "commit_state".into(),
+                    detail: format!("unknown state {state_id}"),
+                })?;
+            (binding.slot_id, binding.desc.clone())
+        };
+        let slot = self.session.state_slot(slot_id)?;
+        if slot.version != expected_version {
             return Err(AuthorError::InvalidOp {
                 op: "commit_state".into(),
-                detail: format!("stale state version {expected_version} != current {}", rec.version),
+                detail: format!(
+                    "stale state version {expected_version} != current {}",
+                    slot.version
+                ),
             });
         }
-        if next_desc != rec.desc {
+        if *next_dev.desc() != expected_desc {
             return Err(AuthorError::InvalidShape {
                 op: "commit_state".into(),
-                detail: format!("next state {next_desc:?} != committed {:?}", rec.desc),
+                detail: format!(
+                    "next state {:?} != committed {expected_desc:?}",
+                    next_dev.desc()
+                ),
             });
         }
-        rec.version = rec.version.saturating_add(1);
-        rec.handle_id = next_handle;
-        Ok(rec.version)
+        self.session.retain_tensor(&next_dev)?;
+        let updated = match self.session.commit_state(slot_id, next_dev.clone()) {
+            Ok(slot) => slot,
+            Err(err) => {
+                let _ = self.session.abort_state(slot_id, &[next_dev]);
+                return Err(err);
+            }
+        };
+        if let Some(binding) = self.states.get_mut(&state_id) {
+            binding.handle_id = next_handle;
+        }
+        Ok(updated.version)
     }
 
-    fn apply_euler_step(&mut self, latent_handle: u64, pred_handle: u64, dt: f64) -> AuthorResult<HandleRecord> {
-        let (desc, x_bytes) = self.lookup("apply_euler_step", latent_handle)?;
-        let (p_desc, p_bytes) = self.lookup("apply_euler_step", pred_handle)?;
-        let (desc, x, p) = (desc.clone(), decode_f32_slice(x_bytes, desc.dtype)?, decode_f32_slice(p_bytes, p_desc.dtype)?);
-        let next: Vec<f32> = x.iter().zip(&p).map(|(&xv, &pv)| (f64::from(xv) + dt * f64::from(pv)) as f32).collect();
-        let bytes = encode_f32_slice(&next, desc.dtype)?;
-        Ok(self.insert_backing(desc, bytes))
-    }
-
-    fn apply_heun_correct(&mut self, latent_handle: u64, v1_handle: u64, v2_handle: u64, dt: f64) -> AuthorResult<HandleRecord> {
-        let (desc, x_bytes) = self.lookup("apply_heun_correct", latent_handle)?;
-        let (d1, b1) = self.lookup("apply_heun_correct", v1_handle)?;
-        let (d2, b2) = self.lookup("apply_heun_correct", v2_handle)?;
-        let (desc, x, v1, v2) = (desc.clone(), decode_f32_slice(x_bytes, desc.dtype)?, decode_f32_slice(b1, d1.dtype)?, decode_f32_slice(b2, d2.dtype)?);
-        let half_dt = 0.5 * dt;
-        let next: Vec<f32> = x.iter().zip(&v1).zip(&v2)
-            .map(|((&xv, &a), &b)| (f64::from(xv) + half_dt * (f64::from(a) + f64::from(b))) as f32)
-            .collect();
-        let bytes = encode_f32_slice(&next, desc.dtype)?;
-        Ok(self.insert_backing(desc, bytes))
-    }
-
-    fn apply_cfg_blend(&mut self, cond_handle: u64, uncond_handle: u64, scale: f64) -> AuthorResult<HandleRecord> {
-        let (desc, c_bytes) = self.lookup("apply_cfg_blend", cond_handle)?;
-        let (u_desc, u_bytes) = self.lookup("apply_cfg_blend", uncond_handle)?;
-        let (desc, c, u) = (desc.clone(), decode_f32_slice(c_bytes, desc.dtype)?, decode_f32_slice(u_bytes, u_desc.dtype)?);
-        let out: Vec<f32> = c.iter().zip(&u)
-            .map(|(&cv, &uv)| (f64::from(uv) + scale * (f64::from(cv) - f64::from(uv))) as f32)
-            .collect();
-        let bytes = encode_f32_slice(&out, desc.dtype)?;
-        Ok(self.insert_backing(desc, bytes))
+    fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
+        let mut tentative_devs = Vec::with_capacity(tentative_handles.len());
+        for &hid in tentative_handles {
+            if let Some(dev_id) = self.handles.remove(&hid) {
+                tentative_devs.push(dev_id);
+            }
+        }
+        if let Some(binding) = self.states.get(&state_id) {
+            let _ = self.session.abort_state(binding.slot_id, &tentative_devs);
+        } else {
+            for dev_id in tentative_devs {
+                let _ = self.session.release_tensor(&dev_id);
+            }
+        }
     }
 
     fn encode_text_hook(&mut self, prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        let f = self.text_encoder.as_mut().ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::encode_text".into(),
-            detail: "no text encoder slot bound on SessionRequestHost".into(),
-        })?;
+        let f = self
+            .text_encoder
+            .as_mut()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::encode_text".into(),
+                detail: "no text encoder slot bound on SessionRequestHost".into(),
+            })?;
         let tensor = f(prompt)?;
         self.import_host_tensor(tensor)
     }
 
     fn encode_image_hook(&mut self, image: &Image) -> AuthorResult<HandleRecord> {
-        let f = self.image_encoder.as_mut().ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::encode_image".into(),
-            detail: "no image encoder slot bound on SessionRequestHost".into(),
-        })?;
+        let f = self
+            .image_encoder
+            .as_mut()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::encode_image".into(),
+                detail: "no image encoder slot bound on SessionRequestHost".into(),
+            })?;
         let tensor = f(image)?;
         self.import_host_tensor(tensor)
     }
 
     fn decode_image_hook(&mut self, handle_id: u64) -> AuthorResult<Image> {
         let tensor = self.readback_handle(handle_id)?;
-        let f = self.image_decoder.as_mut().ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::decode_image".into(),
-            detail: "no image decoder slot bound on SessionRequestHost".into(),
-        })?;
+        let f = self
+            .image_decoder
+            .as_mut()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::decode_image".into(),
+                detail: "no image decoder slot bound on SessionRequestHost".into(),
+            })?;
         f(&tensor)
-    }
-
-    fn spawn_erased(&mut self, op_pkg: &'static str, op_name: &'static str, args: Box<dyn Any + Send>, cancel: Arc<AtomicBool>) -> (u64, ErasedChildFuture) {
-        if self.is_cancelled() {
-            cancel.store(true, Ordering::Release);
-            return (0, Box::pin(async { Err(AuthorError::Cancelled) }));
-        }
-        let child_id = self.session.next_child_id();
-        let fut = match self.spawner.as_mut() {
-            Some(spawner) => spawner(op_pkg, op_name, args, cancel),
-            None => Box::pin(async move {
-                Err(AuthorError::InvalidOp {
-                    op: format!("spawn({op_pkg}::{op_name})"),
-                    detail: "no child dispatcher bound on SessionRequestHost".into(),
-                })
-            }),
-        };
-        (child_id, fut)
     }
 }

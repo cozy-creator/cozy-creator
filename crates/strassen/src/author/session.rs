@@ -19,10 +19,17 @@ use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
-use crate::exec::executor::{ExecBackend, ExecOutput, OomStepDownRunner, StepDownReceipt};
+use crate::exec::executor::{
+    ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownAttempt, StepDownOutcome,
+    StepDownReceipt,
+};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode};
+use crate::exec::tensor_store::{
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
+    StateSlotId,
+};
 use crate::v1::engine::Engine;
 
 /// Read-only execution target summary recorded on a [`CompiledForward`].
@@ -52,14 +59,31 @@ pub struct CompiledForward {
 }
 
 impl CompiledForward {
-    #[inline] pub fn fingerprint(&self) -> GraphFingerprint { self.graph.fingerprint }
-    #[inline] pub fn target(&self) -> TargetInfo { self.target }
-    #[inline] pub fn primary_mode(&self) -> Option<ResidencyMode> { self.ladder.primary().map(|p| p.residency_mode) }
+    #[inline]
+    pub fn fingerprint(&self) -> GraphFingerprint {
+        self.graph.fingerprint
+    }
+    #[inline]
+    pub fn target(&self) -> TargetInfo {
+        self.target
+    }
+    #[inline]
+    pub fn primary_mode(&self) -> Option<ResidencyMode> {
+        self.ladder.primary().map(|p| p.residency_mode)
+    }
     pub fn input_names(&self) -> Vec<&str> {
-        self.graph.inputs.iter().filter_map(|id| self.graph.values.get(id.index()).map(|v| v.name.as_str())).collect()
+        self.graph
+            .inputs
+            .iter()
+            .filter_map(|id| self.graph.values.get(id.index()).map(|v| v.name.as_str()))
+            .collect()
     }
     pub fn output_descs(&self) -> Vec<&TensorDesc> {
-        self.graph.outputs.iter().filter_map(|id| self.graph.value_desc(*id)).collect()
+        self.graph
+            .outputs
+            .iter()
+            .filter_map(|id| self.graph.value_desc(*id))
+            .collect()
     }
 }
 
@@ -78,7 +102,13 @@ pub struct ExecReceipt {
 
 #[inline]
 fn canonical_f64_bits(v: f64) -> u64 {
-    if v == 0.0 { 0 } else if v.is_nan() { 0x7ff8_0000_0000_0000 } else { v.to_bits() }
+    if v == 0.0 {
+        0
+    } else if v.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        v.to_bits()
+    }
 }
 
 /// Structural executable cache key (`cr-434` §6): keyed strictly by recorded [`GraphFingerprint`],
@@ -150,20 +180,113 @@ impl AuthorSession {
         self.next_child_seq = 1;
     }
 
-    #[inline] pub fn target(&self) -> TargetInfo { TargetInfo::from_backend(&self.backend) }
-    #[inline] pub fn stats(&self) -> &LiveBackendStats { self.backend.stats() }
-    #[inline] pub fn weights(&self) -> Option<&Arc<CheckpointWeightStore>> { self.weights.as_ref() }
-    #[inline] pub fn cached_plan_count(&self) -> usize { self.plan_cache.len() }
-    #[inline] pub fn plan_cache_hits(&self) -> u64 { self.plan_cache_hits }
-    #[inline] pub fn plan_cache_misses(&self) -> u64 { self.plan_cache_misses }
-    pub fn clear_plan_cache(&mut self) { self.plan_cache.clear(); }
+    #[inline]
+    pub fn target(&self) -> TargetInfo {
+        TargetInfo::from_backend(&self.backend)
+    }
+    #[inline]
+    pub fn stats(&self) -> &LiveBackendStats {
+        self.backend.stats()
+    }
+    #[inline]
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+    #[inline]
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+    #[inline]
+    pub fn tensor_store(&self) -> &DeviceTensorStore {
+        self.backend.tensor_store()
+    }
+    #[inline]
+    pub fn weights(&self) -> Option<&Arc<CheckpointWeightStore>> {
+        self.weights.as_ref()
+    }
+    #[inline]
+    pub fn cached_plan_count(&self) -> usize {
+        self.plan_cache.len()
+    }
+    #[inline]
+    pub fn plan_cache_hits(&self) -> u64 {
+        self.plan_cache_hits
+    }
+    #[inline]
+    pub fn plan_cache_misses(&self) -> u64 {
+        self.plan_cache_misses
+    }
+    pub fn clear_plan_cache(&mut self) {
+        self.plan_cache.clear();
+    }
+
+    pub fn import_tensor(
+        &mut self,
+        desc: TensorDesc,
+        bytes: &[u8],
+    ) -> AuthorResult<DeviceTensorId> {
+        Ok(self.backend.import_tensor(desc, bytes)?)
+    }
+
+    pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<Vec<u8>> {
+        Ok(self.backend.readback_tensor(handle)?)
+    }
+
+    pub fn retain_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<usize> {
+        Ok(self.backend.retain_tensor(handle)?)
+    }
+
+    pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<usize> {
+        Ok(self.backend.release_tensor(handle)?)
+    }
+
+    pub fn spill_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<u64> {
+        Ok(self.backend.spill_tensor(handle)?)
+    }
+
+    pub fn invalidate_tensor_generation(&mut self) -> u64 {
+        self.backend.invalidate_tensor_generation()
+    }
+
+    pub fn create_state(&mut self, initial: DeviceTensorId) -> AuthorResult<StateSlotId> {
+        Ok(self.backend.create_state(initial)?)
+    }
+
+    pub fn state_slot(&self, slot_id: StateSlotId) -> AuthorResult<StateSlot> {
+        Ok(self.backend.state_slot(slot_id)?)
+    }
+
+    pub fn commit_state(
+        &mut self,
+        slot_id: StateSlotId,
+        next: DeviceTensorId,
+    ) -> AuthorResult<StateSlot> {
+        Ok(self.backend.commit_state(slot_id, next)?)
+    }
+
+    pub fn abort_state(
+        &mut self,
+        slot_id: StateSlotId,
+        tentative_outputs: &[DeviceTensorId],
+    ) -> AuthorResult<StateSlot> {
+        Ok(self.backend.abort_state(slot_id, tentative_outputs)?)
+    }
+
+    pub fn drop_state(&mut self, slot_id: StateSlotId) -> AuthorResult<()> {
+        Ok(self.backend.drop_state(slot_id)?)
+    }
 
     /// Bind or rebind a [`CheckpointWeightStore`], honoring `#5332` weight invalidation on
     /// [`CudaExecBackend::bind_weight_source`] so updated weights/adapters reload cleanly.
     pub fn rebind_weights(&mut self, store: Arc<CheckpointWeightStore>) {
-        let same = self.weights.as_ref().is_some_and(|p| Arc::ptr_eq(p, &store));
+        let same = self
+            .weights
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &store));
         let (rev, digest) = (store.revision(), store.adapter_digest());
-        if !same || rev != self.bound_store_revision { self.plan_cache.clear(); }
+        if !same || rev != self.bound_store_revision {
+            self.plan_cache.clear();
+        }
         let cloned = Arc::clone(&store);
         self.backend.bind_weight_source(cloned);
         self.bound_store_revision = rev;
@@ -178,7 +301,11 @@ impl AuthorSession {
         Ok(digest)
     }
 
-    pub fn push_adapter(&mut self, name: impl Into<String>, overlay: impl Into<AdapterOverlay>) -> AuthorResult<u64> {
+    pub fn push_adapter(
+        &mut self,
+        name: impl Into<String>,
+        overlay: impl Into<AdapterOverlay>,
+    ) -> AuthorResult<u64> {
         let store = self.require_store("push_adapter")?;
         let digest = store.push_adapter(name, overlay)?;
         self.rebind_weights(store);
@@ -193,21 +320,50 @@ impl AuthorSession {
     }
 
     /// Drain in-flight work and release ephemeral arena and staging buffers.
-    pub fn drain_ephemeral(&mut self) { self.backend.drain_and_release_ephemeral(); }
+    pub fn drain_ephemeral(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
 
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {
-        self.weights.as_ref().map(Arc::clone).ok_or_else(|| AuthorError::InvalidOp {
-            op: format!("AuthorSession::{op}"),
-            detail: "no CheckpointWeightStore bound".into(),
-        })
+        self.weights
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: format!("AuthorSession::{op}"),
+                detail: "no CheckpointWeightStore bound".into(),
+            })
     }
 
     fn sync_store_if_mutated(&mut self) {
         if let Some(store) = self.weights.as_ref()
-            && (store.adapter_digest() != self.bound_adapter_digest || store.revision() != self.bound_store_revision)
+            && (store.adapter_digest() != self.bound_adapter_digest
+                || store.revision() != self.bound_store_revision)
         {
             let store = Arc::clone(store);
             self.rebind_weights(store);
+        }
+    }
+
+    fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool)> {
+        if self.spec.cancel.load(Ordering::Acquire) {
+            return Err(AuthorError::Cancelled);
+        }
+        self.sync_store_if_mutated();
+        let target = self.target();
+        let key = ExecutableKey::new(graph.fingerprint, &self.spec.hw_budget, target);
+        if let Some(hit) = self.plan_cache.get(&key) {
+            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
+            Ok((Arc::clone(hit), true))
+        } else {
+            let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
+            let c = Arc::new(CompiledForward {
+                graph: graph.clone(),
+                ladder,
+                target,
+            });
+            self.plan_cache.insert(key, Arc::clone(&c));
+            self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
+            Ok((c, false))
         }
     }
 
@@ -218,21 +374,9 @@ impl AuthorSession {
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
-        if self.spec.cancel.load(Ordering::Acquire) { return Err(AuthorError::Cancelled); }
-        self.sync_store_if_mutated();
-        let target = self.target();
-        let key = ExecutableKey::new(graph.fingerprint, &self.spec.hw_budget, target);
-        let (compiled, cache_hit) = if let Some(hit) = self.plan_cache.get(&key) {
-            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
-            (Arc::clone(hit), true)
-        } else {
-            let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
-            let c = Arc::new(CompiledForward { graph: graph.clone(), ladder, target });
-            self.plan_cache.insert(key, Arc::clone(&c));
-            self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
-            (c, false)
-        };
-        let (exec_out, step_down) = OomStepDownRunner::run(&compiled.graph, &compiled.ladder, &mut self.backend, inputs)?;
+        let (compiled, cache_hit) = self.resolve_compiled(graph)?;
+        let (exec_out, step_down) =
+            OomStepDownRunner::run(&compiled.graph, &compiled.ladder, &mut self.backend, inputs)?;
         let st = self.backend.stats();
         let receipt = ExecReceipt {
             graph_fingerprint: compiled.graph.fingerprint,
@@ -246,18 +390,106 @@ impl AuthorSession {
         };
         Ok((exec_out, receipt))
     }
+
+    /// Compile (or reuse cached) executable by recorded [`GraphFingerprint`] + active grant + target,
+    /// then execute with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s through
+    /// [`CudaExecBackend::execute_plan_with_bindings`] (preserving CUDA Graph capture/replay,
+    /// per-block streaming CUDA graphlets, zero host round-trips, and OOM step-down recovery).
+    pub fn execute_graph_with_bindings(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        let (compiled, cache_hit) = self.resolve_compiled(graph)?;
+        let mut attempts = Vec::with_capacity(compiled.ladder.plans.len());
+        let mut last_oom = String::from("empty plan ladder");
+
+        for (tier_index, plan) in compiled.ladder.plans.iter().enumerate() {
+            match self.backend.execute_plan_with_bindings(
+                &compiled.graph,
+                plan,
+                inputs,
+                output_bindings,
+            ) {
+                Ok(bound_out) => {
+                    attempts.push(StepDownAttempt {
+                        tier_index,
+                        residency_mode: plan.residency_mode,
+                        peak_total_vram_bytes: plan.peak_total_vram_bytes,
+                        outcome: StepDownOutcome::Succeeded,
+                    });
+                    let step_down = StepDownReceipt {
+                        winning_tier_index: tier_index,
+                        winning_mode: plan.residency_mode,
+                        step_downs: tier_index,
+                        attempts,
+                    };
+                    let st = self.backend.stats();
+                    let receipt = ExecReceipt {
+                        graph_fingerprint: compiled.graph.fingerprint,
+                        winning_mode: step_down.winning_mode,
+                        step_downs: step_down.step_downs,
+                        allocations_during_run: bound_out.allocations_during_run,
+                        pinned_bytes_uploaded_last_run: st.pinned_bytes_uploaded_last_run,
+                        streamed_bytes_h2d_last_run: st.streamed_bytes_h2d_last_run,
+                        cache_hit,
+                        step_down,
+                    };
+                    return Ok((bound_out, receipt));
+                }
+                Err(ExecError::OutOfMemory {
+                    location,
+                    requested_bytes,
+                    available_bytes,
+                }) => {
+                    let reason = format!(
+                        "OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)"
+                    );
+                    last_oom = reason.clone();
+                    attempts.push(StepDownAttempt {
+                        tier_index,
+                        residency_mode: plan.residency_mode,
+                        peak_total_vram_bytes: plan.peak_total_vram_bytes,
+                        outcome: StepDownOutcome::OutOfMemory { reason },
+                    });
+                    self.backend.drain_and_release_ephemeral();
+                }
+                Err(non_oom) => {
+                    self.backend.drain_ephemeral_keep_pinned();
+                    return Err(non_oom.into());
+                }
+            }
+        }
+
+        Err(ExecError::LadderExhausted {
+            attempted: attempts.len(),
+            last_error: last_oom,
+        }
+        .into())
+    }
 }
 
 impl ComputeHost for AuthorSession {
-    fn request_spec(&self) -> &RequestSpec { &self.spec }
+    fn request_spec(&self) -> &RequestSpec {
+        &self.spec
+    }
 
     fn next_child_id(&mut self) -> u64 {
-        let id = self.spec.request_id.saturating_mul(1000).saturating_add(self.next_child_seq);
+        let id = self
+            .spec
+            .request_id
+            .saturating_mul(1000)
+            .saturating_add(self.next_child_seq);
         self.next_child_seq = self.next_child_seq.saturating_add(1);
         id
     }
 
-    fn run_graph(&mut self, graph: &OpGraph, inputs: &BTreeMap<ValId, Vec<u8>>) -> AuthorResult<ComputeOutcome> {
+    fn run_graph(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> AuthorResult<ComputeOutcome> {
         let (exec, receipt) = self.execute_graph(graph, inputs)?;
         Ok(ComputeOutcome {
             exec,
