@@ -19,7 +19,7 @@ fn output_kind_matches(spec_output: OutputKind, desc_output: OperationOutputKind
         OutputKind::Video => desc_output == OperationOutputKind::Video,
         OutputKind::Audio => desc_output == OperationOutputKind::Audio,
         OutputKind::Text => desc_output == OperationOutputKind::Text,
-        OutputKind::Json => matches!(
+        OutputKind::Multi => matches!(
             desc_output,
             OperationOutputKind::Json | OperationOutputKind::Structured
         ),
@@ -129,7 +129,7 @@ pub(crate) fn verify_spec_matches_operations(
     }
 
     // Reject orphaned #[entrypoint] registrations on this package missing from spec.
-    for desc in operations.descriptors() {
+    for desc in operations.describe_all() {
         if (desc.package == spec.id || desc.package == canonical)
             && !expected_names.contains(desc.name)
         {
