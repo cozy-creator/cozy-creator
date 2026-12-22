@@ -402,18 +402,6 @@ fn run_machine(
         dev,
         allow_unpinned_kernels,
     );
-    if rental {
-        boot.at("rc-autoupdate");
-        crate::machine::rc_autoupdate::sync_strassen_on_boot(
-            &paths,
-            &grant.home,
-            &updates,
-            &gpus,
-            runtime.handle(),
-            rental,
-            dev,
-        );
-    }
     let sidecar_env = if !gpus.is_empty() && broken.is_none() {
         boot.at("sidecars");
         crate::machine::local_sidecars::ensure_on_boot(
@@ -422,7 +410,6 @@ fn run_machine(
             &updates,
             &gpus,
             runtime.handle(),
-            dev,
             rental,
             allow_unpinned_kernels,
         )
@@ -479,7 +466,6 @@ fn run_machine(
                     Arc::clone(&updates),
                     gpus.clone(),
                     runtime.handle().clone(),
-                    dev,
                     rental,
                     allow_unpinned_kernels,
                 ) {

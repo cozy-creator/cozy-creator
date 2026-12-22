@@ -461,7 +461,6 @@ impl InProcessHost {
                     &updates,
                     &gpus,
                     &runtime_for_sidecars,
-                    dev,
                     false,
                     false,
                 )
@@ -515,7 +514,6 @@ impl InProcessHost {
                             Arc::clone(&updates),
                             gpus.clone(),
                             runtime_for_sidecars.clone(),
-                            dev,
                             false,
                             false,
                         ) {

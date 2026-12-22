@@ -61,10 +61,7 @@ use platform::{
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    rc_autoupdate::{
-        file_sha256, is_rc_version, parse_manifest,
-        MANIFEST_ASSET, MANIFEST_ASSET_OLD, MANIFEST_BUNDLES_ASSET, MANIFEST_BUNDLES_ASSET_OLD,
-    },
+    rc_autoupdate::file_sha256,
     receipt::Gpu,
     update::{
         backup_strassen_targets, cleanup_strassen_backups, swap_strassen_items, Paths,
@@ -80,11 +77,9 @@ const CUDA_RUNTIME_STAMP: &str = ".cuda-runtime.sha256";
 
 /// Short TCP/TLS connect timeout so offline or firewalled machines fail open quickly (category a).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-/// Per-read silence bound for index and binary downloads (category a, design/liveness.md §4 a):
+/// Per-read silence bound for binary downloads (category a, design/liveness.md §4 a):
 /// resets on every received byte so slow links never fail whole transfers.
 const READ_SILENCE: Duration = tensorfs::fetch::STALL;
-/// Maximum size of a JSON / checksum / Sigstore text response (4 MiB).
-const MAX_TEXT_BYTES: usize = 4 << 20;
 /// Maximum size of a single archive or sidecar download (2 GiB safety cap).
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
@@ -99,34 +94,14 @@ use ::api::sidecars::parse_sm_arch;
 use strassen_kernels::pins::{KernelPinsReport, current_pins_report, is_valid_sha256_hex};
 
 /// Acquires the single cross-process exclusive file lock (`~/.cozy/sidecars/.install.lock`)
-/// serializing all GPU sidecar installs/refreshes across Engine boot, `SidecarHealer`,
-/// background `strassen-rc-dev` refresh, pod RC sync, `cozy doctor --install-gpu`, and
-/// `cozy update --sidecars` (`cl-1370`).
+/// serializing all GPU sidecar installs across Engine boot, `SidecarHealer`,
+/// `cozy doctor --install-gpu`, and `cozy update --sidecars` (`cl-1370`).
 pub(crate) fn acquire_sidecars_lock(home: &Home) -> io::Result<platform::lock::Held> {
     let sidecars_root = home.sidecars();
     fs::create_dir_all(&sidecars_root)?;
     platform::lock::LockFile::new(sidecars_root.join(".install.lock"))
         .lock(platform::lock::Kind::Exclusive)
         .map_err(io::Error::from)
-}
-
-/// Release channel chosen for local GPU sidecar provisioning.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReleaseChannel {
-    /// RC/dev build (`0.29.0-dev+g...`, `0.29.0-rc.1`, or `dev = true`): checks the moving
-    /// `strassen-rc-dev` manifest on `x86_64-unknown-linux-gnu` for newer `libvarena.so`.
-    RcDev { rc_minor: Option<String> },
-    /// Stable release build (`0.29.0`): pinned blobs only.
-    Stable { minor: Option<String> },
-}
-
-impl ReleaseChannel {
-    fn preferred_minor(&self) -> Option<&str> {
-        match self {
-            Self::RcDev { rc_minor } => rc_minor.as_deref(),
-            Self::Stable { minor } => minor.as_deref(),
-        }
-    }
 }
 
 /// Machine-readable error returned by local sidecar provisioning (handled fail-open at boot).
@@ -284,8 +259,6 @@ impl ActiveSidecarCache {
 
 /// Abstraction over HTTP fetching for deterministic offline unit tests.
 pub(crate) trait Transport {
-    /// Fetches UTF-8 text from `url`. Returns `Ok(None)` on HTTP 404, `Err` on network/429/5xx.
-    fn get_text(&self, url: &str) -> Result<Option<String>, ProvisionError>;
     /// Streams `url` into `dest`, returning the lowercase hex SHA-256 digest of the written bytes.
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError>;
 }
@@ -351,49 +324,6 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn get_text(&self, url: &str) -> Result<Option<String>, ProvisionError> {
-        let client = self.client(READ_SILENCE)?;
-        let url_owned = url.to_owned();
-        self.run_async(async move {
-            let response = client
-                .get(&url_owned)
-                .send()
-                .await
-                .map_err(|e| ProvisionError::new("network_error", format!("{url_owned}: {e}")))?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(ProvisionError::new(
-                    "rate_limited",
-                    format!("{url_owned}: HTTP {}", response.status().as_u16()),
-                ));
-            }
-            let response = response
-                .error_for_status()
-                .map_err(|e| ProvisionError::new("http_error", format!("{url_owned}: {e}")))?;
-            let mut buf = Vec::new();
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| {
-                    ProvisionError::new("network_error", format!("{url_owned}: {e}"))
-                })?;
-                if buf.len().saturating_add(chunk.len()) > MAX_TEXT_BYTES {
-                    return Err(ProvisionError::new(
-                        "response_too_large",
-                        format!("{url_owned}: exceeds {MAX_TEXT_BYTES} bytes"),
-                    ));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            let text = String::from_utf8(buf)
-                .map_err(|e| ProvisionError::new("invalid_utf8", format!("{url_owned}: {e}")))?;
-            Ok(Some(text))
-        })
-    }
-
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError> {
         let client = self.client(READ_SILENCE)?;
         let url_owned = url.to_owned();
@@ -448,24 +378,6 @@ impl Transport for HttpTransport {
 /// Use the same published targets as manual provisioning.
 pub(crate) fn detect_gpu_backend(gpus: &[Gpu], target_os: &str) -> Option<GpuBackend> {
     classify_gpu_capabilities(gpus.iter().map(|g| g.compute_cap.as_str()), target_os).0
-}
-
-/// Selects the Strassen release channel for this `cozy` build version and `dev` setting.
-pub(crate) fn select_release_channel(version: &str, dev: bool) -> ReleaseChannel {
-    let minor = minor_from_version(version);
-    if dev || is_rc_version(version) {
-        ReleaseChannel::RcDev { rc_minor: minor }
-    } else {
-        ReleaseChannel::Stable { minor }
-    }
-}
-
-fn minor_from_version(version: &str) -> Option<String> {
-    let clean = version.trim().trim_start_matches('v');
-    let mut parts = clean.split(['.', '-', '+']);
-    let major: u64 = parts.next()?.parse().ok()?;
-    let minor: u64 = parts.next()?.parse().ok()?;
-    Some(format!("{major}.{minor}.0"))
 }
 
 /// Checks whether all required native sidecars for `(target, backend)` are already installed.
@@ -674,26 +586,6 @@ fn has_any_file(dirs: &[&Path], names: &[&str]) -> bool {
         }
     }
     false
-}
-
-/// Fetches a text asset from `base_url` trying `primary` first, then `fallback`.
-fn fetch_with_fallback(
-    transport: &dyn Transport,
-    base_url: &str,
-    primary: &str,
-    fallback: &str,
-) -> Result<(String, String), ProvisionError> {
-    let base = base_url.trim_end_matches('/');
-    for asset in [primary, fallback] {
-        let url = format!("{base}/{asset}");
-        if let Some(text) = transport.get_text(&url)? {
-            return Ok((url, text));
-        }
-    }
-    Err(ProvisionError::new(
-        "manifest_missing",
-        format!("{base}/{primary} (and {fallback}) returned 404"),
-    ))
 }
 
 /// **Track 1 — Kernel Sidecars (`cr-404`, 100% `KERNEL_PINS`-driven):**
@@ -1246,174 +1138,6 @@ where
     Ok(runtime_items.into_iter().map(|i| i.name).collect())
 }
 
-// Refreshes only `libvarena.so` from `strassen-rc-dev`; never touches per-SM CUDA sidecars or
-// `.metallib`.
-#[allow(clippy::too_many_arguments)]
-fn sync_rc_dev_local<VM, VB>(
-    base_url: &str,
-    expected_target: &str,
-    expected_rc_minor: Option<&str>,
-    allow_http_loopback: bool,
-    dirs: &SidecarDirs,
-    staging_parent: &Path,
-    transport: &dyn Transport,
-    verify_rc_dev_manifest: &VM,
-    validate_item: &VB,
-) -> Result<Vec<String>, ProvisionError>
-where
-    VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
-    VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
-{
-    let (_manifest_url, manifest_text) =
-        fetch_with_fallback(transport, base_url, MANIFEST_ASSET, MANIFEST_ASSET_OLD)?;
-    let (bundles_url, bundles_text) = fetch_with_fallback(
-        transport,
-        base_url,
-        MANIFEST_BUNDLES_ASSET,
-        MANIFEST_BUNDLES_ASSET_OLD,
-    )?;
-    let signer = verify_rc_dev_manifest(&manifest_text, &bundles_url, &bundles_text)?;
-    tracing::debug!(
-        target: crate::config::MACHINE,
-        signer = %signer,
-        "verified strassen-rc-dev manifest for CUDA runtime"
-    );
-
-    let pinned_prefix = base_url.trim_end_matches('/').to_owned();
-    let manifest = parse_manifest(
-        &manifest_text,
-        expected_target,
-        expected_rc_minor,
-        Some(&pinned_prefix),
-        allow_http_loopback,
-    )
-    .map_err(|e| ProvisionError::new(e.code, e.message))?;
-
-    let mut pending = Vec::new();
-    for (name, entry) in &manifest.binaries {
-        if name != "libvarena.so" {
-            continue;
-        }
-        let kind = StrassenFileKind::Library;
-        // Skip if shadowed by a read-only system copy when our writable `lib_dir` doesn't own
-        // the active copy.
-        if !dirs.lib_dir.join(name).is_file()
-            && dirs.extra_lib_dirs.iter().any(|d| d.join(name).is_file())
-        {
-            continue;
-        }
-        let dest = dirs.lib_dir.join(name);
-        let local_sha = file_sha256(&dest).map_err(|e| {
-            ProvisionError::new("local_hash_error", format!("cannot hash {}: {e}", dest.display()))
-        })?;
-        if local_sha.as_deref() == Some(entry.sha256.as_str()) {
-            continue;
-        }
-        pending.push((name.clone(), kind, dest, entry.url.clone(), entry.sha256.clone()));
-    }
-
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let staging_dir = create_staging_dir(staging_parent, "local-rc-dev")?;
-    let _cleanup = StagingCleanup(staging_dir.clone());
-
-    let mut swap_items = Vec::with_capacity(pending.len());
-    let mut first_err: Option<ProvisionError> = None;
-    for (name, kind, target_path, url, expected_sha) in pending {
-        let staged = staging_dir.join(&name);
-        let actual_sha = match transport.download_to_file(&url, &staged) {
-            Ok(sha) => sha,
-            Err(err) => {
-                let _ = fs::remove_file(&staged);
-                tracing::warn!(
-                    target: crate::config::MACHINE,
-                    item = %name,
-                    "skipping strassen-rc-dev item whose download failed during local sync: {err}"
-                );
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                continue;
-            }
-        };
-        if actual_sha != expected_sha {
-            let _ = fs::remove_file(&staged);
-            let err = ProvisionError::new(
-                "sha256_mismatch",
-                format!(
-                    "{name}: downloaded sha256 {actual_sha} does not match manifest {expected_sha}"
-                ),
-            );
-            tracing::warn!(
-                target: crate::config::MACHINE,
-                item = %name,
-                "rejecting strassen-rc-dev item with sha256 mismatch during local sync: {err}"
-            );
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
-                ProvisionError::new("io_error", format!("chmod {}: {e}", staged.display()))
-            })?;
-        }
-        swap_items.push(StrassenSwapItem {
-            name,
-            kind,
-            staged,
-            symlink_target: None,
-            target: target_path,
-        });
-    }
-
-    let mut lib_dir_bufs = vec![staging_dir.clone()];
-    for dir in dirs.all_lib_dirs() {
-        let p = dir.to_path_buf();
-        if !lib_dir_bufs.contains(&p) {
-            lib_dir_bufs.push(p);
-        }
-    }
-    let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
-    let mut valid_items = Vec::with_capacity(swap_items.len());
-    for item in swap_items {
-        match validate_item(&item, &lib_dirs) {
-            Ok(()) => valid_items.push(item),
-            Err(err) => {
-                tracing::warn!(
-                    target: crate::config::MACHINE,
-                    item = %item.name,
-                    "skipping incompatible strassen-rc-dev item during local sync: {err}"
-                );
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-    }
-    if valid_items.is_empty() {
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        return Ok(Vec::new());
-    }
-
-    let backups = backup_strassen_targets(&valid_items).map_err(|e| {
-        ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
-    })?;
-    swap_strassen_items(&valid_items, &backups).map_err(|e| {
-        ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
-    })?;
-    cleanup_strassen_backups(&backups);
-
-    Ok(valid_items.into_iter().map(|i| i.name).collect())
-}
-
 /// Production validator for staged Strassen executables, shared libraries, per-SM sidecars, and `.metallib`.
 fn validate_staged_item(
     item: &StrassenSwapItem,
@@ -1583,12 +1307,10 @@ fn resolve_active_lib_dir(dirs: &SidecarDirs, target: &str, backend: &GpuBackend
 ///
 /// - CPU-only hosts (`gpus.is_empty()`): immediate no-op returning `None`.
 /// - Acquires the cross-process lock on `~/.cozy/sidecars/.install.lock` (`cl-1370`) so Engine
-///   boot, `SidecarHealer`, background `strassen-rc-dev` refresh, `cozy doctor --install-gpu`,
-///   and `cozy update --sidecars` never race on sidecar swaps.
+///   boot, `SidecarHealer`, `cozy doctor --install-gpu`, and `cozy update --sidecars` never race
+///   on sidecar swaps.
 /// - Warm boot when all required sidecars are already present AND pass ABI checks:
-///   returns immediately without blocking boot on GitHub; on local `-dev`/`-rc` Linux x86_64 builds
-///   (unless a manual `--strassen` override is active), spawns the `strassen-rc-dev` refresh
-///   asynchronously on `runtime` (rentals already synced via `rc_autoupdate::sync_strassen_on_boot`).
+///   returns immediately with zero network calls.
 /// - Cold boot or ABI-mismatched boot (missing or ABI-stale per-SM sidecar on local OR rental):
 ///   downloads, verifies (Sigstore + SHA-256 + `check_strassen_sidecar_abi`),
 ///   and atomically swaps ONLY missing/incompatible items fail-open, invalidating `updates`'s
@@ -1600,7 +1322,6 @@ pub(crate) fn ensure_on_boot(
     updates: &Arc<Updates>,
     gpus: &[Gpu],
     runtime: &tokio::runtime::Handle,
-    dev: bool,
     rental: bool,
     allow_unpinned_kernels: bool,
 ) -> Option<ProvisionedEnv> {
@@ -1651,18 +1372,6 @@ pub(crate) fn ensure_on_boot(
         }
     };
 
-    let channel = select_release_channel(::api::VERSION, dev);
-    let allow_rc_dev = matches!(channel, ReleaseChannel::RcDev { .. })
-        && release::TARGET == "x86_64-unknown-linux-gnu"
-        && !manual_override;
-    if manual_override && matches!(channel, ReleaseChannel::RcDev { .. }) {
-        tracing::info!(
-            target: crate::config::MACHINE,
-            "strassen-rc-dev routine refresh skipped: manual --strassen override is active"
-        );
-    }
-
-    let rc_dev_base = release::strassen_rc_dev_dir();
     let staging_parent = paths.update("local-sidecars");
     let download_url_override = ::api::env::environment()
         .get("COZY_DOWNLOAD_URL")
@@ -1670,54 +1379,6 @@ pub(crate) fn ensure_on_boot(
 
     let initial = check_completeness_for_host(&dirs, release::TARGET, &backend, manual_override);
     if initial.is_complete() {
-        // Warm boot: never block `serve` or Calcifer's `InProcessHost::boot_local` on GitHub.
-        // On non-rental `-dev`/`-rc` Linux x86_64 hosts, run a `libvarena.so`-only background
-        // refresh (rentals already synced synchronously in `rc_autoupdate::sync_strassen_on_boot`).
-        if !rental && allow_rc_dev {
-            let rc_minor = channel.preferred_minor().map(str::to_owned);
-            let bg_dirs = dirs.clone();
-            let bg_home = home.clone();
-            let bg_updates = Arc::clone(updates);
-            let bg_runtime = runtime.clone();
-            runtime.spawn_blocking(move || {
-                let Ok(_bg_lock) = acquire_sidecars_lock(&bg_home) else {
-                    return;
-                };
-                let transport = HttpTransport {
-                    runtime: bg_runtime,
-                };
-                match sync_rc_dev_local(
-                    &rc_dev_base,
-                    release::TARGET,
-                    rc_minor.as_deref(),
-                    false,
-                    &bg_dirs,
-                    &staging_parent,
-                    &transport,
-                    &|manifest, bundles_url, lines| {
-                        release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
-                            .map_err(|e| ProvisionError::new(e.code, e.message))
-                    },
-                    &validate_staged_item,
-                ) {
-                    Ok(updated) if !updated.is_empty() => {
-                        bg_updates.invalidate_strassen_sha256();
-                        tracing::info!(
-                            target: crate::config::MACHINE,
-                            "refreshed Strassen runtime libraries from strassen-rc-dev [{}]",
-                            updated.join(", ")
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            target: crate::config::MACHINE,
-                            "local strassen-rc-dev background refresh skipped: {err}"
-                        );
-                    }
-                }
-            });
-        }
         let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
         return Some(ProvisionedEnv {
             lib_dir,
@@ -1805,38 +1466,6 @@ pub(crate) fn ensure_on_boot(
                     target: crate::config::MACHINE,
                     "CUDA runtime provisioning skipped (offline or unavailable): {err}"
                 );
-            }
-        }
-        if allow_rc_dev {
-            match sync_rc_dev_local(
-                &rc_dev_base,
-                release::TARGET,
-                channel.preferred_minor(),
-                false,
-                &dirs,
-                &staging_parent,
-                &transport,
-                &|manifest, bundles_url, lines| {
-                    release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
-                        .map_err(|e| ProvisionError::new(e.code, e.message))
-                },
-                &validate_staged_item,
-            ) {
-                Ok(updated) if !updated.is_empty() => {
-                    swapped_any = true;
-                    tracing::info!(
-                        target: crate::config::MACHINE,
-                        "refreshed Strassen runtime libraries from strassen-rc-dev [{}]",
-                        updated.join(", ")
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        target: crate::config::MACHINE,
-                        "local strassen-rc-dev refresh skipped: {err}"
-                    );
-                }
             }
         }
     }
@@ -2100,7 +1729,6 @@ pub(crate) struct SidecarHealer {
     gpus: Vec<Gpu>,
     backend: GpuBackend,
     runtime: tokio::runtime::Handle,
-    dev: bool,
     rental: bool,
     allow_unpinned_kernels: bool,
     state: Mutex<HealerState>,
@@ -2114,7 +1742,6 @@ impl SidecarHealer {
         updates: Arc<Updates>,
         gpus: Vec<Gpu>,
         runtime: tokio::runtime::Handle,
-        dev: bool,
         rental: bool,
         allow_unpinned_kernels: bool,
     ) -> Option<Self> {
@@ -2126,7 +1753,6 @@ impl SidecarHealer {
             gpus,
             backend,
             runtime,
-            dev,
             rental,
             allow_unpinned_kernels,
             state: Mutex::new(HealerState::default()),
@@ -2214,7 +1840,6 @@ impl SidecarHealer {
             &self.updates,
             &self.gpus,
             &self.runtime,
-            self.dev,
             self.rental,
             self.allow_unpinned_kernels,
         );
@@ -2429,24 +2054,16 @@ mod tests {
     }
 
     struct MockTransport {
-        texts: Mutex<BTreeMap<String, Result<Option<String>, ProvisionError>>>,
         blobs: Mutex<BTreeMap<String, Result<Vec<u8>, ProvisionError>>>,
         downloaded_urls: Arc<Mutex<Vec<String>>>,
-        text_urls: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockTransport {
         fn new() -> Self {
             Self {
-                texts: Mutex::new(BTreeMap::new()),
                 blobs: Mutex::new(BTreeMap::new()),
                 downloaded_urls: Arc::new(Mutex::new(Vec::new())),
-                text_urls: Arc::new(Mutex::new(Vec::new())),
             }
-        }
-
-        fn set_text(&self, url: impl Into<String>, value: Result<Option<String>, ProvisionError>) {
-            self.texts.lock().unwrap().insert(url.into(), value);
         }
 
         fn set_blob(&self, url: impl Into<String>, bytes: Vec<u8>) {
@@ -2456,21 +2073,9 @@ mod tests {
         fn downloads(&self) -> Vec<String> {
             self.downloaded_urls.lock().unwrap().clone()
         }
-
-        fn text_requests(&self) -> Vec<String> {
-            self.text_urls.lock().unwrap().clone()
-        }
     }
 
     impl Transport for MockTransport {
-        fn get_text(&self, url: &str) -> Result<Option<String>, ProvisionError> {
-            self.text_urls.lock().unwrap().push(url.to_owned());
-            match self.texts.lock().unwrap().get(url) {
-                Some(res) => res.clone(),
-                None => Ok(None),
-            }
-        }
-
         fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError> {
             self.downloaded_urls.lock().unwrap().push(url.to_owned());
             let bytes = match self.blobs.lock().unwrap().get(url) {
@@ -2594,41 +2199,6 @@ mod tests {
         assert!(
             check_completeness_with(&mac_dirs, "aarch64-apple-darwin", &GpuBackend::Metal).is_complete()
         );
-    }
-
-    #[test]
-    fn release_channel_selection() {
-        assert_eq!(
-            select_release_channel("0.29.0-dev+g12345678", false),
-            ReleaseChannel::RcDev {
-                rc_minor: Some("0.29.0".into())
-            }
-        );
-        assert_eq!(
-            select_release_channel("0.29.0-rc.1", false),
-            ReleaseChannel::RcDev {
-                rc_minor: Some("0.29.0".into())
-            }
-        );
-        assert_eq!(
-            select_release_channel("0.29.0", true),
-            ReleaseChannel::RcDev {
-                rc_minor: Some("0.29.0".into())
-            }
-        );
-        assert_eq!(
-            select_release_channel("0.29.0", false),
-            ReleaseChannel::Stable {
-                minor: Some("0.29.0".into())
-            }
-        );
-        assert_eq!(
-            select_release_channel("0.29.4", false),
-            ReleaseChannel::Stable {
-                minor: Some("0.29.0".into())
-            }
-        );
-
     }
 
     #[test]
@@ -3023,7 +2593,6 @@ mod tests {
         .unwrap();
         assert_eq!(installed, vec!["libstrassen_kernels_sm90.so"]);
         assert_eq!(ok_transport.downloads(), vec![mirror_url]);
-        assert!(ok_transport.text_requests().is_empty());
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
             sm90_bytes
@@ -3047,7 +2616,6 @@ mod tests {
         .unwrap();
         assert!(warm.is_empty());
         assert!(warm_transport.downloads().is_empty());
-        assert!(warm_transport.text_requests().is_empty());
 
         // 4. `manual_strassen_override` preserves a valid dev `.so` even when digest differs from pin!
         let dev_so = b"dev-hotswap-sm90-custom-kernel".to_vec();
@@ -3130,7 +2698,6 @@ mod tests {
         assert_eq!(err.code, "unpinned_kernel_missing");
         assert!(err.message.contains("cmake --preset sm90"));
         assert!(unpinned_transport.downloads().is_empty());
-        assert!(unpinned_transport.text_requests().is_empty());
 
         // 6. macOS Apple Silicon `.metallib` pinned provisioning (`sm = "apple"`).
         let mac_tmp = tempfile::tempdir().unwrap();
@@ -3223,82 +2790,6 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("second sidecars lock must unblock once first drops");
         handle.join().unwrap();
-    }
-
-    #[test]
-    fn local_rc_dev_sync_ignores_kernel_sidecars_and_updates_only_libvarena() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        let lib_dir = tmp.path().join("lib");
-        let staging_parent = tmp.path().join("staging");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&lib_dir).unwrap();
-
-        let baked_varena = b"baked-varena";
-        let pinned_sm90 = b"pinned-sm90-untouched";
-        let new_varena = b"fresh-varena-v2";
-        fs::write(lib_dir.join("libvarena.so"), baked_varena).unwrap();
-        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), pinned_sm90).unwrap();
-
-        let dirs = SidecarDirs {
-            bin_dir: bin_dir.clone(),
-            lib_dir: lib_dir.clone(),
-            extra_bin_dirs: vec![],
-            extra_lib_dirs: vec![],
-        };
-        let rc_base = "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev";
-        let manifest = serde_json::json!({
-            "schema_version": 1,
-            "channel": "strassen-rc-dev",
-            "rc_branch": "rc/0.29.0",
-            "commit": "abcdef12",
-            "target": "x86_64-unknown-linux-gnu",
-            "binaries": {
-                "libstrassen_kernels_sm90.so": {
-                    "sha256": sha256_bytes(b"ignored-rc-dev-sm90"),
-                    "url": format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
-                    "kind": "library"
-                },
-                "libvarena.so": {
-                    "sha256": sha256_bytes(new_varena),
-                    "url": format!("{rc_base}/libvarena-abcdef12-linux-x86_64.so"),
-                    "kind": "library"
-                }
-            }
-        })
-        .to_string();
-
-        let transport = MockTransport::new();
-        transport.set_text(format!("{rc_base}/{MANIFEST_ASSET}"), Ok(Some(manifest)));
-        transport.set_text(
-            format!("{rc_base}/{MANIFEST_BUNDLES_ASSET}"),
-            Ok(Some("{\"bundle\":true}\n".into())),
-        );
-        transport.set_blob(
-            format!("{rc_base}/libvarena-abcdef12-linux-x86_64.so"),
-            new_varena.to_vec(),
-        );
-
-        let updated = sync_rc_dev_local(
-            rc_base,
-            "x86_64-unknown-linux-gnu",
-            Some("0.29.0"),
-            false,
-            &dirs,
-            &staging_parent,
-            &transport,
-            &|_, _, _| Ok("verified-rc-dev".into()),
-            &|_, _| Ok(()),
-        )
-        .unwrap();
-
-        assert_eq!(updated, vec!["libvarena.so"]);
-        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_varena);
-        assert_eq!(
-            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            pinned_sm90,
-            "strassen-rc-dev sync must never touch pinned CUDA sidecars"
-        );
     }
 
     #[test]

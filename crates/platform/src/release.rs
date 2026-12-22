@@ -3,7 +3,7 @@
 //! (`<archive>.sigstore.jsonl`, one Sigstore bundle per line) must verify as this repo's release
 //! workflow run from that release's own tag, pinned by GitHub repository id so a rename keeps
 //! verifying and a repo that takes an old name never does. Rolling RC `cozy` builds (`rc-dev.yaml`)
-//! and the moving `strassen-rc-dev` manifest are verified the same way (xs-248).
+//! are verified the same way (xs-248).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -28,9 +28,6 @@ pub struct Workflow {
     repository_id: &'static str,
     files: &'static [&'static str],
     refs: Vec<String>,
-    /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository
-    /// (used only by the moving `strassen-rc-dev` manifest).
-    allow_rc_branches: bool,
 }
 
 impl Workflow {
@@ -41,7 +38,6 @@ impl Workflow {
             repository_id: REPOSITORY_ID,
             files: &["cozy-publish.yaml"],
             refs: vec![format!("refs/tags/v{version}")],
-            allow_rc_branches: false,
         }
     }
 
@@ -52,19 +48,6 @@ impl Workflow {
             repository_id: REPOSITORY_ID,
             files: &["rc-dev.yaml"],
             refs: vec![format!("refs/heads/rc/{rc_version}")],
-            allow_rc_branches: false,
-        }
-    }
-
-    /// The workflows that signed the moving `strassen-rc-dev` manifest in `cozy-creator/cozy-creator`
-    /// from an `rc/X.Y.Z` branch (`rc-dev.yaml`, and the deleted `strassen-rc-dev.yaml` and
-    /// `_build-llama.yaml`, whose last signatures still cover the published manifest).
-    pub fn strassen_rc_dev() -> Self {
-        Self {
-            repository_id: REPOSITORY_ID,
-            files: &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"],
-            refs: vec![],
-            allow_rc_branches: true,
         }
     }
 
@@ -72,31 +55,17 @@ impl Workflow {
         if repository.is_empty() {
             return false;
         }
-        let exact = self.files.iter().any(|file| {
+        self.files.iter().any(|file| {
             self.refs
                 .iter()
                 .any(|at| signer == format!("{repository}/.github/workflows/{file}@{at}"))
-        });
-        let rc_branch = self.allow_rc_branches
-            && self.files.iter().any(|file| {
-                signer
-                    .strip_prefix(&format!("{repository}/.github/workflows/{file}@refs/heads/rc/"))
-                    .is_some_and(is_rc_branch_version)
-            });
-        exact || rc_branch
+        })
     }
 
     fn said(&self) -> String {
-        let workflows = self.files.join(" or ");
-        if self.refs.is_empty() && self.allow_rc_branches {
-            return format!(
-                "{workflows} of GitHub repository {} from refs/heads/rc/*",
-                self.repository_id
-            );
-        }
-        let rc = if self.allow_rc_branches { " or refs/heads/rc/*" } else { "" };
         format!(
-            "{workflows} of GitHub repository {} from {}{rc}",
+            "{} of GitHub repository {} from {}",
+            self.files.join(" or "),
             self.repository_id,
             self.refs.join(" or ")
         )
@@ -322,31 +291,6 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<Verifie
     } else {
         Err(format!("signed by {signer} (GitHub repository {id})"))
     }
-}
-
-fn is_rc_branch_version(rest: &str) -> bool {
-    let mut parts = rest.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(a), Some(b), Some(c), None)
-            if !a.is_empty() && !b.is_empty() && !c.is_empty()
-            && a.bytes().all(|x| x.is_ascii_digit())
-            && b.bytes().all(|x| x.is_ascii_digit())
-            && c.bytes().all(|x| x.is_ascii_digit())
-    )
-}
-
-/// Download directory URL for the moving Strassen RC-dev release (`strassen-rc-dev`).
-pub fn strassen_rc_dev_dir() -> String {
-    format!("{RELEASES}/download/strassen-rc-dev")
-}
-
-/// Verifies `strassen-rc-dev-manifest.json` against `strassen-rc-dev-manifest.json.sigstore.jsonl`
-/// signed by `strassen-rc-dev.yaml` in `cozy-creator/cozy-creator` on `refs/heads/rc/*`.
-pub fn strassen_rc_dev_manifest(manifest: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
-    use sha2::Digest as _;
-    let sha256 = hex::encode(sha2::Sha256::digest(manifest.as_bytes()));
-    attested(&sha256, bundles, lines, &Workflow::strassen_rc_dev())
 }
 
 /// Kind of file inside a Strassen runtime hot-swap update.
@@ -953,42 +897,20 @@ mod tests {
 
     #[test]
     fn workflow_signers() {
-        let wf = Workflow::strassen_rc_dev();
-        assert_eq!(wf.files, &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"]);
-        assert!(wf.allow_rc_branches);
-        assert!(wf.refs.is_empty());
-        assert!(wf.said().contains("strassen-rc-dev.yaml"));
-        assert!(wf.said().contains("rc-dev.yaml"));
-        assert!(wf.said().contains("_build-llama.yaml"));
-        assert!(wf.said().contains("refs/heads/rc/*"));
-        assert_eq!(
-            strassen_rc_dev_dir(),
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev"
-        );
-        // Empty attestation lines must refuse with `unattested`.
-        let err = strassen_rc_dev_manifest("{}", "bundles.jsonl", "").unwrap_err();
-        assert_eq!(err.code, "unattested");
-
         let repo = "https://github.com/cozy-creator/cozy-creator";
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/strassen-rc-dev.yaml@refs/heads/rc/0.29.0")));
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/master")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/feature")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/heads/rc/0.29.0")));
-
         // xs-248: versioned releases verify ONLY at their own exact tag (no master, no wildcard rc/*).
         let cozy_wf = Workflow::cozy("0.29.0");
         assert_eq!(cozy_wf.files, &["cozy-publish.yaml"]);
         assert_eq!(cozy_wf.refs, vec!["refs/tags/v0.29.0"]);
-        assert!(!cozy_wf.allow_rc_branches);
         assert!(cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/cozy-publish.yaml@refs/tags/v0.29.0")));
-        assert!(!cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.0")));
+        assert!(!cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/tags/v0.29.0")));
 
         let rc_wf = Workflow::rc_dev("0.29.0");
         assert_eq!(rc_wf.files, &["rc-dev.yaml"]);
         assert_eq!(rc_wf.refs, vec!["refs/heads/rc/0.29.0"]);
-        assert!(!rc_wf.allow_rc_branches);
+        assert!(rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
+        assert!(!rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.30.0")));
+        assert!(!rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/heads/rc/0.29.0")));
 
         assert_eq!(
             rc_dev_sums("0.29.0", "deadbeef  cozy\n", "SHA256SUMS.sigstore.jsonl", "")

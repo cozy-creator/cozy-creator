@@ -1,8 +1,7 @@
 //! A dev home's rentals run the open RC (cl-922; `dev = true`, crates/cli/DEV.md): its newest CI
 //! builds of the `cozy` binary on the rolling prerelease `rc-<x.y.z>` of `cozy-creator`. A freshly
 //! booted rental on a non-RC Engine (`!on_rc`) moves onto the open RC before admitting its first
-//! job (which in turn runs `rc_autoupdate::sync_on_boot()` to pull `strassen-rc-dev` before
-//! marking ready). Once on the RC, it advances to newer RC commits after each use, only while it
+//! job. Once on the RC, it advances to newer RC commits after each use, only while it
 //! is idle: no work queued for it, being sent or going there (cl-1201); never just to stay current
 //! while idle, which it ends (cl-1203). Legacy Python `cozy-runtime` / `tensorfs` wheel tracking
 //! is retired (`PR-CUTOVER-1`).
@@ -34,7 +33,7 @@ const RENTAL_PLATFORM: &str = "linux/x86_64";
 pub(crate) const MOVE: &str = "rc-";
 /// The key a freshly booted non-RC rental's initial bootstrap move to the RC is made under: `boot-rc-<rental>-<boot>`.
 /// Unlike [`MOVE`], this key is NOT yielded when work arrives so a rental booting from a stale stock image upgrades
-/// onto the open RC (and pulls `strassen-rc-dev` on boot) before accepting its first job.
+/// onto the open RC before accepting its first job.
 pub(crate) const BOOT_MOVE: &str = "boot-rc-";
 /// The reason code of a move to the RC that work sent to its machine ended before it was sent (cl-1201).
 pub(crate) const YIELDED: &str = "yielded";
