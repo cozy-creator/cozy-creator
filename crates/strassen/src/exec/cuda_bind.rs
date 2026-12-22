@@ -4,7 +4,6 @@
 //! else is refused here with [`ExecError::KernelRefused`] instead of being launched.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
@@ -57,6 +56,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
+        "cuda_backend::permute" => (OpTag::Permute, ANY),
+        "cuda_backend::pad_2d" => (OpTag::Pad2d, ANY),
         "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
         "block_enter" => (OpTag::BlockEnter, ANY),
         "block_exit" => (OpTag::BlockExit, ANY),
@@ -65,8 +66,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
 }
 
 /// Bind every compute node of `plan` to the CUDA kernel it names, refusing before any
-/// allocation or launch.
-pub(crate) fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+/// allocation or launch. Needs no GPU, so CPU tests can check a graph against it.
+pub fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
     for op in &plan.schedule {
         let ScheduleOp::ComputeNode {
             node_id,
@@ -505,6 +506,65 @@ fn check_operands(
                     ins[0].shape, outs[0].shape
                 )
             })
+        }
+        OpKind::Permute { dims: order } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let rank = x.shape.len();
+            let mut seen = [false; 6];
+            ensure(
+                rank <= 6
+                    && order.len() == rank
+                    && order
+                        .iter()
+                        .all(|&d| d < rank && !std::mem::replace(&mut seen[d], true)),
+                || {
+                    format!(
+                        "permute {order:?} of a rank-{rank} input (copy_strided runs rank <= 6)"
+                    )
+                },
+            )?;
+            let expect: Vec<usize> = order.iter().map(|&d| x.shape[d]).collect();
+            ensure(y.shape == expect && y.dtype == x.dtype, || {
+                format!(
+                    "permute output must be {expect:?} {}, got {:?} {}",
+                    x.dtype, y.shape, y.dtype
+                )
+            })?;
+            ensure(matches!(x.dtype.byte_size(), 1 | 2 | 4 | 8), || {
+                format!("copy_strided does not move {}", x.dtype)
+            })
+        }
+        OpKind::Pad2d {
+            pad_bottom,
+            pad_right,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            ensure(
+                x.shape.len() == 4
+                    && matches!(x.layout, Layout::Contiguous | Layout::Nchw)
+                    && matches!(y.layout, Layout::Contiguous | Layout::Nchw),
+                || {
+                    format!(
+                        "pad_2d runs 4D NCHW only, got {:?} {:?} -> {:?} {:?}",
+                        x.shape, x.layout, y.shape, y.layout
+                    )
+                },
+            )?;
+            let expect = x.shape[2]
+                .checked_add(*pad_bottom)
+                .zip(x.shape[3].checked_add(*pad_right))
+                .map(|(h, w)| [x.shape[0], x.shape[1], h, w]);
+            ensure(
+                expect.is_some_and(|e| y.shape == e) && y.dtype == x.dtype,
+                || {
+                    format!(
+                        "pad_2d output must be {expect:?} {}, got {:?} {}",
+                        x.dtype, y.shape, y.dtype
+                    )
+                },
+            )
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
         // touch no operands. An op without a `kernel_domain` entry was refused before this.

@@ -905,8 +905,36 @@ impl<'p> Net<'p> {
             op: self.scoped_op_name(name),
             detail: "rms_norm_weighted requires rank >= 1 input".to_owned(),
         })?;
-        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[dim]))?;
+        self.rms_norm_with_weight(name, &format!("{name}.weight"), &[dim], x, eps)
+    }
+
+    /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`
+    /// whose element count equals the normalized trailing dimension `dim` (e.g., Qwen-Image
+    /// VAE's `"{name}.gamma"` stored as `[C, 1, 1, 1]` or `[C, 1, 1]`).
+    pub fn rms_norm_with_weight(
+        &self,
+        name: &str,
+        weight_key: &str,
+        weight_shape: &[usize],
+        x: Value<'p>,
+        eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
         let op_name = self.scoped_op_name(name);
+        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
+        })?;
+        let w_numel = checked_shape_numel(weight_shape, &op_name)?;
+        if w_numel != dim {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "rms_norm_with_weight '{weight_key}' shape {weight_shape:?} ({w_numel} elems) != normalized dim {dim}"
+                ),
+            });
+        }
+        let weight = self.resolve_weight_checked(weight_key, Some(weight_shape))?;
         let prec = self
             .precision
             .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
