@@ -3521,3 +3521,131 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
         assert_ne!(LM_NO_MEDIA, qwen3_5::MODEL);
     }
 }
+
+#[test]
+fn cr451_failed_replacement_restores_target_and_draft_bytes_and_continuation() {
+    use strassen_llm::qwen3_5::MODEL;
+
+    let cfg = tiny_qwen35_config(true, true);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let mut backend = make_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut backend)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", make_vl_tokenizer());
+
+    with_request(&mut host, |req| {
+        let a = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+        let b = req.tokenize("qwen35", "red blue images", &TokenizeOpts::default())?;
+        let mut s = req.session("qwen35");
+        let prefill = GenerateOptions {
+            max_tokens: 0,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        block_on(req.generate(&mut s, &a, &MODEL, &prefill))?;
+
+        // Keep only host bytes. A live snapshot across B would force COW and mask in-place writes.
+        fn save<'r>(
+            req: &mut strassen::prelude::Request<'r>,
+            s: &strassen::prelude::Session<'r>,
+        ) -> AuthorResult<Vec<strassen::prelude::HostTensor>> {
+            let target = block_on(s.snapshot())?;
+            let draft = block_on(s.draft_snapshot())?;
+            let (k, v) = target.layer_kv(1).unwrap();
+            if let Some((dk, dv)) = draft.layer_kv(0) {
+                block_on(req.readback_many(&[k, v, dk, dv]))
+            } else {
+                block_on(req.readback_many(&[k, v]))
+            }
+        }
+        let expected = save(req, &s)?;
+        assert_eq!(expected.len(), 4);
+        let invalid = GenerateOptions {
+            max_tokens: 0,
+            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            ..GenerateOptions::default()
+        };
+        let error = block_on(req.generate(&mut s, &b, &MODEL, &invalid)).unwrap_err();
+        assert!(
+            error.to_string().contains("not valid complete JSON"),
+            "{error}"
+        );
+        assert_eq!(s.tokens(), a.ids());
+        assert_eq!(s.draft_consumed(), a.len());
+        assert_eq!(s.consumed(), a.len());
+        let restored = save(req, &s)?;
+        let target_ok = restored[..2] == expected[..2];
+        let draft_ok = restored[2..] == expected[2..];
+        assert!(
+            target_ok && draft_ok,
+            "failed rollback: target_ok={target_ok}, draft_ok={draft_ok}"
+        );
+
+        let mut next = a.clone();
+        next.push(&[16])?;
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            ..prefill
+        };
+        let resumed = block_on(req.generate(&mut s, &next, &MODEL, &opts))?;
+        let mut fresh = req.session("qwen35");
+        let isolated = block_on(req.generate(&mut fresh, &next, &MODEL, &opts))?;
+        assert_eq!(resumed.usage.cached as usize, a.len());
+        assert_eq!(resumed.tokens, isolated.tokens);
+        Ok::<_, AuthorError>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cr451_failed_prefill_publishes_no_reusable_prefix() {
+    use strassen::prelude::{Chat, Reasoning, Turn, UserPart};
+    use strassen_llm::qwen3_5::MODEL;
+
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let mut backend = make_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut backend)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", make_vl_tokenizer());
+
+    with_request(&mut host, |req| {
+        let content = [UserPart::Text("alpine lake")];
+        let turns = [Turn::System("system"), Turn::User(&content)];
+        let chat = Chat {
+            turns: &turns,
+            generation_prompt: true,
+            reasoning: Reasoning::Off,
+            tools: None,
+        };
+        let mut prompt = req.template("qwen35", &MODEL, &chat)?;
+        let mut s = req.session("qwen35").reusable();
+        let mut opts = GenerateOptions {
+            max_tokens: 0,
+            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            ..GenerateOptions::default()
+        };
+        let error = block_on(req.generate(&mut s, &prompt, &MODEL, &opts)).unwrap_err();
+        assert!(
+            error.to_string().contains("not valid complete JSON"),
+            "{error}"
+        );
+        prompt.push(&[16])?;
+        opts.grammar = None;
+        let mut other = req.session("qwen35").reusable();
+        let out = block_on(req.generate(&mut other, &prompt, &MODEL, &opts))?;
+        assert_eq!(
+            out.usage.cached, 0,
+            "failed prefill published a cache entry"
+        );
+        assert_eq!(block_on(s.snapshot())?.layer_count(), 0);
+        Ok::<_, AuthorError>(())
+    })
+    .unwrap();
+}
