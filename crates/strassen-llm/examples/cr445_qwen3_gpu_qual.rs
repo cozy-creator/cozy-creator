@@ -414,6 +414,7 @@ mod user_pkg {
 
         let mut prompt_b = shared.clone();
         let ext_b = req.tokenize(
+            "llm",
             " Focus specifically on coastal river deltas and tidal estuaries.",
             &TokenizeOpts::default(),
         )?;
