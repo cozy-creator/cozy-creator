@@ -209,40 +209,72 @@ fn allocate_arena_from_byte_lens(
         }
     }
     // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    let graph_inputs: std::collections::BTreeSet<ValId> = graph.inputs.iter().copied().collect();
     let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
         entry.1 = num_nodes;
     }
 
-    // Preserve source liveness through zero-copy Reshape and in-place QkNormRope consumers when
-    // outputs are internal so the CUDA backend can alias them with zero D2D copies while keeping
-    // the verifier's non-overlapping arena layout intact.
+    // Zero-byte arena aliasing for read-only `Reshape` views and last-use in-place `QkNormRope`
+    // outputs on GPU targets (`check.rs` verifies both invariants soundly). Eliminates up to
+    // 3.84 GiB of duplicate `[S, H]` Q/K/V/SDPA buffers on 15s video graphs while preserving
+    // zero-copy execution and exact lifetime safety.
+    let mut alias_of: BTreeMap<ValId, ValId> = BTreeMap::new();
+    let resolve_alias_root = |mut v: ValId, map: &BTreeMap<ValId, ValId>| -> ValId {
+        while let Some(&p) = map.get(&v) {
+            v = p;
+        }
+        v
+    };
     if target != ExecTarget::CpuRef {
-        for node in graph.nodes.iter().rev() {
-            match &node.op {
-                OpKind::Reshape { .. } => {
-                    if let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
-                        && !graph_outputs.contains(&out)
-                        && let Some(&(_, out_end)) = intervals.get(&out)
-                        && let Some(in_iv) = intervals.get_mut(&inp)
-                    {
-                        in_iv.1 = in_iv.1.max(out_end);
+        // Pass 1: Zero-byte read-only `Reshape` view aliases (forward order).
+        for node in &graph.nodes {
+            if let OpKind::Reshape { .. } = &node.op
+                && let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
+                && !graph_outputs.contains(&out)
+                && !graph_inputs.contains(&out)
+            {
+                let root = resolve_alias_root(inp, &alias_of);
+                if root != out
+                    && value_byte_lens.get(&out).copied() == value_byte_lens.get(&root).copied()
+                    && let Some(&(_, out_end)) = intervals.get(&out)
+                {
+                    alias_of.insert(out, root);
+                    if let Some(root_iv) = intervals.get_mut(&root) {
+                        root_iv.1 = root_iv.1.max(out_end);
                     }
                 }
-                OpKind::QkNormRope { .. } => {
+            }
+        }
+        // Pass 2: Last-use in-place `QkNormRope` aliases (safe iff root and all its Reshape views
+        // have no readers past `idx`, root is not a graph input, and Q/K roots are distinct).
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            if let OpKind::QkNormRope { .. } = &node.op
+                && node.inputs.len() >= 2
+                && node.outputs.len() >= 2
+            {
+                let r0 = resolve_alias_root(node.inputs[0], &alias_of);
+                let r1 = resolve_alias_root(node.inputs[1], &alias_of);
+                if r0 != r1 {
                     for slot in 0..2 {
-                        if let (Some(&inp), Some(&out)) =
-                            (node.inputs.get(slot), node.outputs.get(slot))
+                        let root = if slot == 0 { r0 } else { r1 };
+                        let out = node.outputs[slot];
+                        if !graph_inputs.contains(&root)
                             && !graph_outputs.contains(&out)
+                            && !alias_of.contains_key(&out)
+                            && value_byte_lens.get(&out).copied()
+                                == value_byte_lens.get(&root).copied()
+                            && intervals.get(&root).is_some_and(|&(_, end)| end <= idx)
                             && let Some(&(_, out_end)) = intervals.get(&out)
-                            && let Some(in_iv) = intervals.get_mut(&inp)
                         {
-                            in_iv.1 = in_iv.1.max(out_end);
+                            alias_of.insert(out, root);
+                            if let Some(root_iv) = intervals.get_mut(&root) {
+                                root_iv.1 = root_iv.1.max(out_end);
+                            }
                         }
                     }
                 }
-                _ => {}
             }
         }
         // Preserve tiny `[1, D]` source slices feeding `Expand -> Concat(axis=0)` segmented
@@ -287,7 +319,8 @@ fn allocate_arena_from_byte_lens(
         for (val, srcs) in tiny_expand_srcs {
             if let Some(&(_, end)) = intervals.get(&val) {
                 for src in srcs {
-                    if let Some(iv) = intervals.get_mut(&src) {
+                    let root = resolve_alias_root(src, &alias_of);
+                    if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
                 }
@@ -300,6 +333,9 @@ fn allocate_arena_from_byte_lens(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
+        if alias_of.contains_key(&val.id) {
+            continue;
+        }
         let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {}", val.id))
         })?;
@@ -331,11 +367,13 @@ fn allocate_arena_from_byte_lens(
         }
     }
 
-    // Order deterministically: earliest birth first, then largest size first for low fragmentation.
+    // Order deterministically: largest buffers FIRST (classic decreasing-size interval packing)
+    // so multi-GiB attention workspaces and FFN intermediates pack tightly at the base of the
+    // arena instead of being fragmented by scattered 6 KiB modulation slices!
     items.sort_by(|a, b| {
-        a.first_def
-            .cmp(&b.first_def)
-            .then_with(|| b.len.cmp(&a.len))
+        b.len
+            .cmp(&a.len)
+            .then_with(|| a.first_def.cmp(&b.first_def))
             .then_with(|| a.last_use.cmp(&b.last_use))
     });
 
@@ -422,6 +460,26 @@ fn allocate_arena_from_byte_lens(
                 workspace_slices.insert(node_id, slice);
             }
         }
+    }
+
+    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
+    // `QkNormRope` outputs from their allocated roots.
+    for &alias_val in alias_of.keys() {
+        let root = resolve_alias_root(alias_val, &alias_of);
+        let root_sl = value_slices.get(&root).copied().ok_or_else(|| {
+            PlanError::InvalidGraph(format!("missing root slice {root} for alias {alias_val}"))
+        })?;
+        let (first_def, last_use) = intervals.get(&alias_val).copied().unwrap_or((0, 0));
+        value_slices.insert(
+            alias_val,
+            ArenaSlice {
+                offset: root_sl.offset,
+                len: root_sl.len,
+                align: root_sl.align,
+                first_def,
+                last_use,
+            },
+        );
     }
 
     let vmm_window_bytes = round_vmm_window(total_arena_bytes)?;
@@ -1340,12 +1398,25 @@ pub fn plan_residency_ladder_with_policy(
         Ok(Some(peak_total))
     };
 
+    let mut full_resident_peak = None;
+    if arena.vmm_window_bytes > 2 * 1024 * 1024 * 1024 {
+        let block_sum: u64 = block_vmm_bytes.iter().sum();
+        tracing::info!(
+            num_blocks,
+            cap_mib = cap >> 20,
+            arena_vmm_mib = arena.vmm_window_bytes >> 20,
+            peak_act_mib = arena.peak_activation_bytes >> 20,
+            peak_ws_mib = arena.peak_workspace_bytes >> 20,
+            pinned_non_block_mib = pinned_non_block_vmm >> 20,
+            block_sum_mib = block_sum >> 20,
+            fixed_extra_mib = fixed_extra_vmm >> 20,
+            "strassen::planner ladder VRAM breakdown"
+        );
+    }
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
-    let full_resident_peak = if policy.allow_full_resident {
-        try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
-    } else {
-        None
-    };
+    if policy.allow_full_resident {
+        full_resident_peak = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?;
+    }
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
     // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
@@ -1404,16 +1475,33 @@ pub fn plan_residency_ladder_with_policy(
                 }
             }
         } else if max_k >= 1 && num_blocks - max_k >= 2 {
-            let _ = try_push_tier(
-                ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: max_k,
-                    tail_ring_slots: 2,
-                },
-                max_k,
-                2,
-                arena,
-                None,
-            )?;
+            // Emit max_k plus stepped-down partial-pin rungs (~80% and ~50% of max_k) so a tight
+            // runtime OOM steps down smoothly by a few blocks instead of collapsing straight to
+            // `FullDoubleBuffered` (0 pinned blocks)!
+            let mut prev_k: Option<usize> = None;
+            let k_80 = ((max_k * 4) / 5).max(1);
+            let k_50 = (max_k / 2).max(1);
+            for cand_k in [max_k, k_80, k_50] {
+                if prev_k == Some(cand_k) {
+                    continue;
+                }
+                if cand_k >= 1 && num_blocks - cand_k >= 2 {
+                    if try_push_tier(
+                        ResidencyMode::PartialResidentPin {
+                            pinned_prefix_blocks: cand_k,
+                            tail_ring_slots: 2,
+                        },
+                        cand_k,
+                        2,
+                        arena,
+                        None,
+                    )?
+                    .is_some()
+                    {
+                        prev_k = Some(cand_k);
+                    }
+                }
+            }
         }
     }
 

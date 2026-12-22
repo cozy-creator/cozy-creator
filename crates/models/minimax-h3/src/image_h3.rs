@@ -793,6 +793,7 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
         outlier_key_blocks: vec![false; config.dit.num_layers],
         sequence_parallel: false,
         ff_stripes: 1,
+        fold_norm_weights: false,
     };
     for step_idx in 0..config.num_pdd_heads {
         let g = Ops::record(

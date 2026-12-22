@@ -693,6 +693,7 @@ impl PH3ImagePlugin {
                                     outlier_key_blocks: outs.clone(),
                                     sequence_parallel: false,
                                     ff_stripes: 1,
+                                    fold_norm_weights: false,
                                 },
                                 text_len: t_len,
                                 cond_video_len: c_len,

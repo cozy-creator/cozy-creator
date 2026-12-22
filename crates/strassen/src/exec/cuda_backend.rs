@@ -1796,11 +1796,20 @@ impl LiveExecBackend {
             }
         }
 
+        let t_total = Instant::now();
+        let t_verify = Instant::now();
         let check_receipt = verify_schedule(graph, plan)?;
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
+        let t_prep = Instant::now();
         self.prepare(graph, plan)?;
         self.prepare_device_outputs(graph, plan, output_bindings)?;
+        let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+        let cap_before = self.stats.cuda_graphlet_captures;
+        let rep_before = self.stats.cuda_graphlet_replays;
+        let mut h2d_ms = 0.0_f64;
+        let mut compute_ms = 0.0_f64;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
         let allocs_before = self.allocations_since_ready();
@@ -2101,11 +2110,20 @@ impl LiveExecBackend {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
+        let t_total = Instant::now();
+        let t_verify = Instant::now();
         let check_receipt = verify_schedule(graph, plan)?;
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
+        let t_prep = Instant::now();
         self.prepare(graph, plan)?;
         self.prepare_device_outputs(graph, plan, output_bindings)?;
+        let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+        let cap_before = self.stats.cuda_graphlet_captures;
+        let rep_before = self.stats.cuda_graphlet_replays;
+        let mut h2d_ms = 0.0_f64;
+        let mut compute_ms = 0.0_f64;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
         let allocs_before = self.allocations_since_ready();
@@ -2154,7 +2172,11 @@ impl LiveExecBackend {
                         weights,
                         bytes,
                         ..
-                    } => self.weight_h2d(*slot, weights, *bytes)?,
+                    } => {
+                        let t0 = Instant::now();
+                        self.weight_h2d(*slot, weights, *bytes)?;
+                        h2d_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
                     ScheduleOp::SignalCopyReady { event, slot, .. } => {
                         self.signal_copy_ready(*event, *slot)?
                     }
@@ -2190,6 +2212,7 @@ impl LiveExecBackend {
                     used_pinned_keys,
                 } => {
                     self.cost_tracker.mark_compute_start();
+                    let t_cmp = Instant::now();
                     if !capture_safe || (end_op - start_op) < 2 {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
@@ -2205,6 +2228,7 @@ impl LiveExecBackend {
                             &used_pinned_keys,
                         )?;
                     }
+                    compute_ms += t_cmp.elapsed().as_secs_f64() * 1000.0;
                 }
             }
         }
@@ -2216,6 +2240,25 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
             self.cost_tracker.finish_run(None);
         }
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let free_vram_mib = self
+            .engine
+            .mem_info()
+            .map_or(0, |(used, total)| total.saturating_sub(used) >> 20);
+        tracing::info!(
+            mode = ?plan.residency_mode,
+            arena_mib = plan.arena.vmm_window_bytes >> 20,
+            peak_mib = plan.peak_total_vram_bytes >> 20,
+            free_vram_mib,
+            total_ms = format_args!("{total_ms:.1}"),
+            verify_ms = format_args!("{verify_ms:.1}"),
+            prepare_ms = format_args!("{prepare_ms:.1}"),
+            h2d_ms = format_args!("{h2d_ms:.1}"),
+            compute_ms = format_args!("{compute_ms:.1}"),
+            cap_delta = self.stats.cuda_graphlet_captures.saturating_sub(cap_before),
+            rep_delta = self.stats.cuda_graphlet_replays.saturating_sub(rep_before),
+            "strassen::cuda streaming step breakdown"
+        );
         let (host_outputs, device_outputs, ordered_outputs) =
             export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
 
@@ -2878,6 +2921,42 @@ impl LiveExecBackend {
                         continue;
                     }
 
+                    // Fused path 4c: Segmented `Modulate(LayerNorm|RmsNorm, weight: None, bias: None)`
+                    // reading `[1, D]` per-segment shift/scale directly from L1 cache without
+                    // materializing `[S, D]` Expand+Concat (used when Pass B `fused_mod_quant` does
+                    // not apply, e.g. striped FFN or tight streaming caps).
+                    if matches!(
+                        node.op,
+                        OpKind::Modulate {
+                            norm_kind: NormKind::LayerNorm | NormKind::RmsNorm,
+                            zero_centered: false,
+                            weight: None,
+                            bias: None,
+                            ..
+                        }
+                    ) && input_descs.len() == 3
+                        && input_descs[0].dtype == DType::Bf16
+                        && input_descs[1].dtype == DType::Bf16
+                        && input_descs[2].dtype == DType::Bf16
+                        && let Some(sh_segs) = opt.segmented_broadcast.get(&node.inputs[1])
+                        && let Some(sc_segs) = opt.segmented_broadcast.get(&node.inputs[2])
+                    {
+                        if let Some(state) = self.cuda_state.as_mut() {
+                            state.cached_quant_act = None;
+                            if let Ok(mut guard) = state.last_act_quant.lock() { *guard = None; }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() { *guard = None; }
+                        }
+                        self.exec_segmented_modulate(
+                            node,
+                            &input_descs,
+                            &resolved_inputs,
+                            &resolved_outputs,
+                            sh_segs,
+                            sc_segs,
+                        )?;
+                        continue;
+                    }
+
                     // Fused path 5 (Pilot 2): general Modulate/SiluMul prologue fusion (handles
                     // shift: None Modulate, FP8 rowwise, and standalone SiluMul -> quantized Linear).
                     if matches!(node.op, OpKind::Modulate { .. } | OpKind::SiluMul)
@@ -3232,6 +3311,75 @@ impl LiveExecBackend {
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            row_off += seg_rows;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_segmented_modulate(
+        &mut self,
+        node: &OpNode,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        output_slices: &[(ValId, ArenaSlice)],
+        shift_segs: &[(ArenaSlice, usize)],
+        scale_segs: &[(ArenaSlice, usize)],
+    ) -> Result<(), ExecError> {
+        let OpKind::Modulate { eps, norm_kind, .. } = &node.op else {
+            unreachable!();
+        };
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let stream = cuda.compute_stream();
+        let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA state".to_owned(),
+        })?;
+        let arena = state.arena.as_ref().ok_or_else(|| ExecError::Backend {
+            context: node.name.clone(),
+            detail: "missing CUDA arena".to_owned(),
+        })?;
+        let x_desc = input_descs[0];
+        let dim = *x_desc.shape.last().unwrap_or(&1);
+        let x_ptr = arena
+            .ptr_at(input_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let out_ptr = arena
+            .ptr_at(output_slices[0].1.offset as usize)
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let mut row_off = 0usize;
+        for (&(sh_sl, seg_rows), &(sc_sl, _)) in shift_segs.iter().zip(scale_segs.iter()) {
+            if seg_rows == 0 {
+                continue;
+            }
+            let byte_off = (row_off * dim * 2) as u64;
+            let sh_p = arena
+                .ptr_at(sh_sl.offset as usize)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            let sc_p = arena
+                .ptr_at(sc_sl.offset as usize)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            launch_cuda_adaln_modulate(
+                &cuda,
+                DType::Bf16,
+                *norm_kind,
+                out_ptr + byte_off,
+                x_ptr + byte_off,
+                None,
+                None,
+                Some(sh_p),
+                sc_p,
+                seg_rows as i64,
+                dim as i32,
+                seg_rows as i64,
+                eps.to_f32(),
+                stream,
+            )
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
             row_off += seg_rows;
         }
         Ok(())
@@ -3980,7 +4128,19 @@ fn analyze_cuda_schedule_range(
                         return true;
                     }
                     let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else { return false };
-                    if opt.fused_mod_quant.contains_key(&op_c) && cn.inputs.len() == 3 {
+                    if (opt.fused_mod_quant.contains_key(&op_c)
+                        || (matches!(
+                            cn.op,
+                            OpKind::Modulate {
+                                norm_kind: NormKind::LayerNorm | NormKind::RmsNorm,
+                                zero_centered: false,
+                                weight: None,
+                                bias: None,
+                                ..
+                            }
+                        ) && graph.value_desc(cn.inputs[0]).is_some_and(|d| d.dtype == DType::Bf16)))
+                        && cn.inputs.len() == 3
+                    {
                         if cn.inputs[1] != v && cn.inputs[2] != v {
                             return false;
                         }
@@ -4646,11 +4806,25 @@ impl ExecBackend for LiveExecBackend {
         // Validate packed-layout support for encoded weights (`Int8`, `Fp8`, `NvFp4`, `GgmlQ8_0`,
         // `GgmlQ4K`) and prepare all active adapter overlays (including per-ref `slot_with`
         // subsets) strictly BEFORE `Ready` (`cr-444` Standards #4, S2, R-U S4; `A11`).
-        let mut plan_weight_refs: Vec<WeightRef> = Vec::new();
         let mut seen_plan_keys: BTreeSet<WeightKey> = BTreeSet::new();
-        let mut check_and_record = |w: &WeightRef| -> Result<(), ExecError> {
+        let mut bake_weight_refs: Vec<WeightRef> = Vec::new();
+        let mut seen_bake_keys: BTreeSet<WeightKey> = BTreeSet::new();
+        let is_resident_pinned = |k: &WeightKey| -> bool {
+            #[cfg(feature = "cuda")]
+            if self.engine.is_cuda() {
+                return self
+                    .cuda_state
+                    .as_ref()
+                    .is_some_and(|s| s.pinned.contains_key(k));
+            }
+            self.cpu_pinned.contains_key(k)
+        };
+        let mut check_encoded = |w: &WeightRef| -> Result<(), ExecError> {
             let raw_key = (w.slot.clone(), w.key.clone());
             let scoped_key = w.scoped_cache_key();
+            if !seen_plan_keys.insert(scoped_key) {
+                return Ok(());
+            }
             if matches!(
                 w.encoding,
                 WeightEncoding::Int8
@@ -4670,23 +4844,30 @@ impl ExecBackend for LiveExecBackend {
                     ),
                 });
             }
-            if seen_plan_keys.insert(scoped_key) {
-                plan_weight_refs.push(w.clone());
-            }
             Ok(())
         };
         for w in required_pinned.values() {
-            check_and_record(w)?;
+            check_encoded(w)?;
+            let sk = w.scoped_cache_key();
+            if !is_resident_pinned(&sk) && seen_bake_keys.insert(sk) {
+                bake_weight_refs.push(w.clone());
+            }
         }
         for op in &plan.schedule {
             if let ScheduleOp::WeightH2D { weights, .. } = op {
                 for w in weights {
-                    check_and_record(w)?;
+                    check_encoded(w)?;
+                    let sk = w.scoped_cache_key();
+                    if seen_bake_keys.insert(sk) {
+                        bake_weight_refs.push(w.clone());
+                    }
                 }
             }
         }
-        if let Some(src) = self.weight_source.as_deref() {
-            src.prepare_adapters_for_refs(&plan_weight_refs)?;
+        if !bake_weight_refs.is_empty()
+            && let Some(src) = self.weight_source.as_deref()
+        {
+            src.prepare_adapters_for_refs(&bake_weight_refs)?;
         }
 
         // Q1 Option-B: move coldest persistent request tensors to the planner-owned,
@@ -7074,9 +7255,10 @@ impl LiveExecBackend {
             }
         }
 
-        // 2b. Dedicated non-arena quantized-activation scratch under FullResident so INT8/FP8
-        //     activation quantize reuse and fused AdaLN->INT8 never suffer arena overlap misses.
-        let required_quant_scratch: usize = if plan.residency_mode == ResidencyMode::FullResident {
+        // 2b. Dedicated non-arena quantized-activation scratch under FullResident /
+        //     PartialResidentPin / DoubleBuffered (capped at 512 MiB when streaming) so INT8/FP8
+        //     activation quantize reuse and fused AdaLN->INT8 work across both 32 GB & 24 GB GPUs.
+        let required_quant_scratch: usize = if plan.residency_mode != ResidencyMode::SingleSlot {
             let mut max_need: u64 = 0;
             for op in &plan.schedule {
                 if let ScheduleOp::ComputeNode {
@@ -7095,12 +7277,21 @@ impl LiveExecBackend {
                     max_need = max_need.max(need);
                 }
             }
-            usize::try_from(max_need).unwrap_or(0)
+            let cap = if plan.residency_mode == ResidencyMode::FullResident {
+                u64::MAX
+            } else {
+                512 * 1024 * 1024
+            };
+            if max_need <= cap {
+                usize::try_from(max_need).unwrap_or(0)
+            } else {
+                0
+            }
         } else {
             0
         };
         let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let need_quant_realloc = if plan.residency_mode != ResidencyMode::FullResident {
+        let need_quant_realloc = if required_quant_scratch == 0 {
             cur_quant_scratch > 0
         } else {
             cur_quant_scratch < required_quant_scratch

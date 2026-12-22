@@ -2060,6 +2060,7 @@ mod tests {
             outlier_key_blocks: vec![false; 3],
             sequence_parallel: true,
             ff_stripes: 1,
+            fold_norm_weights: false,
         };
         let g = Ops::record(
             &[

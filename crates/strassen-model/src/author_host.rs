@@ -26,8 +26,8 @@ use strassen::author::{
     TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
-    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveBackendStats,
-    LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
+    BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
+    PinnedDmaConfig, compute_lora_set_digest,
 };
 use strassen::prelude::{DType, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
@@ -125,7 +125,7 @@ fn build_engine_budget(
     // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
     // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
     // over-committing raw VRAM and triggering avoidable step-downs.
-    const CUDA_WORKSPACE_RESERVE: u64 = 1536 * 1024 * 1024;
+    const CUDA_WORKSPACE_RESERVE: u64 = 2048 * 1024 * 1024;
     let capped = match vram_cap_bytes {
         Some(cap) if cap > 0 => raw_usable.min(cap),
         _ => raw_usable,
@@ -175,7 +175,7 @@ fn build_real_budget(
     // Reserve realistic CUDA context + cuBLAS/cuDNN workspace headroom on >= 12 GiB GPUs so
     // the lookahead planner picks the exact maximum fitting prefix on Tier 0 instead of
     // over-committing raw VRAM and triggering avoidable step-downs.
-    const CUDA_WORKSPACE_RESERVE: u64 = 1536 * 1024 * 1024;
+    const CUDA_WORKSPACE_RESERVE: u64 = 2048 * 1024 * 1024;
     let capped = match vram_cap_bytes {
         Some(cap) if cap > 0 => raw_usable.min(cap),
         _ => raw_usable,
@@ -838,12 +838,6 @@ impl HostAuthorSession {
     /// [`CheckpointWeightStore`] without re-applying or re-baking adapters.
     pub fn rebind_weights(&mut self) {
         self.session.rebind_weights(Arc::clone(&self.store));
-    }
-
-    /// Borrow the underlying [`Engine`] owned by this session (for [`crate::ModelSession::engines`]).
-    #[inline]
-    pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
     }
 
     /// Configure whether [`Self::run_request`] automatically syncs `ctx.loras()` onto the
